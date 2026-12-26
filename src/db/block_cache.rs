@@ -1146,6 +1146,14 @@ impl SparseBlock {
     pub(super) fn key(&self, e: &DeltaEnt) -> &[u8] {
         &self.keys[e.key.0 as usize..(e.key.0 + e.key.1) as usize]
     }
+    /// The value of a key that holds one alone, the common key: known by one
+    /// compare, its length against the bytes left of its run.
+    #[inline(always)]
+    pub(super) fn one_value(&self, e: &DeltaEnt) -> Option<&[u8]> {
+        let run = &self.vals[e.run.0 as usize..(e.run.0 + e.run.1) as usize];
+        let (len, value) = run.split_first_chunk()?;
+        (u32::from_le_bytes(*len) as usize == value.len()).then_some(value)
+    }
     pub(super) fn each_value<F: FnMut(&[u8])>(&self, e: &DeltaEnt, mut f: F) {
         let run = &self.vals[e.run.0 as usize..(e.run.0 + e.run.1) as usize];
         let mut p = 0usize;
@@ -1941,6 +1949,52 @@ mod room_tests {
             b.begin(b"k");
             (0..40).for_each(|_| b.push(&[7u8; 128 << 10]));
             assert!(b.blk.vals.len() <= form_room(0) && b.refused > 0);
+        }
+    }
+}
+
+/// A delta's values as the walk of a sparse block hands them out, one alone
+/// by a compare and any other number by the loop, against the loop.
+#[cfg(test)]
+mod delta_values_tests {
+    use super::*;
+
+    /// Runs of no value, of one, of an empty one and of several, among them
+    /// two whose first is empty or as long as the other with its length: only
+    /// the lone ones are answered by the compare, with what the loop hands out.
+    #[test]
+    fn a_delta_of_one_value_alone_is_answered_by_the_compare() {
+        let runs: [&[&[u8]]; 9] = [
+            &[b"abc" as &[u8]],
+            &[],
+            &[b""],
+            &[b"abc", b"de"],
+            &[b"", b""],
+            &[b"", b"abcd"],
+            &[b"12345678", b"1234"],
+            &[&[7; 300]],
+            &[&[0; 4]],
+        ];
+        let mut blk = SparseBlock::with_room(1, 8, true);
+        for (i, run) in runs.iter().enumerate() {
+            let from = blk.vals.len() as u32;
+            for v in *run {
+                blk.vals.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                blk.vals.extend_from_slice(v);
+            }
+            blk.ents.push(DeltaEnt {
+                key: (0, 0),
+                cut: i as u32,
+                same: true,
+                run: (from, blk.vals.len() as u32 - from),
+            });
+        }
+        for (e, run) in blk.ents.iter().zip(runs) {
+            let lone = blk.one_value(e);
+            assert_eq!(lone, (run.len() == 1).then(|| run[0]), "{run:?}");
+            let mut looped = Vec::new();
+            blk.each_value(e, |v| looped.push(v.to_vec()));
+            assert_eq!(looped, run, "{run:?}");
         }
     }
 }

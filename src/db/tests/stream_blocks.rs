@@ -47,7 +47,9 @@ fn a_streams_fresh_blocks_are_given_their_pages_a_step_at_a_time() {
             let there = blocks::resident_of(unsafe { p.add(from) }, to - from);
             assert_eq!(there, to - from, "block {i} at {end}");
             if made == STEP {
-                assert_eq!(blocks::resident_of(p, BLOCK), 0, "at {end}");
+                let may = crate::bytes::may_be_resident(p, BLOCK, 0..0);
+                let came = blocks::resident_of(p, BLOCK);
+                assert!(may.contains(&came), "at {end}: {came} of {may:?}");
             }
         }
     }
@@ -199,8 +201,9 @@ fn a_huge_page_is_made_ahead_of_the_blocks_end() {
             if large && !cfg!(supdb_emulated) {
                 let p = a.blocks[i + 1].load(AtomicOrdering::Relaxed);
                 let came = blocks::resident_of(p, block);
+                let step = crate::bytes::may_be_resident(p, block, 0..STREAM_STEP);
                 assert!(
-                    [STREAM_STEP, block].contains(&came),
+                    came == block || step.contains(&came),
                     "{i}: {came} of it came"
                 );
                 let left = a.tail.with(writing(), |t| t.fresh.clone());

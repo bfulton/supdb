@@ -56,6 +56,65 @@ fn read() -> u64 {
     segment_open::KEY_ROWS_READ.with(|n| n.replace(0))
 }
 
+/// An open that writes an older version's manifest anew verifies each
+/// segment's key section once, whatever it removes: the check ahead of the
+/// slots is the one that composing its ordered index again asks for, which
+/// an open under any check does.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_open_of_an_older_version_verifies_each_segment_once() {
+    use crate::KeyCheck::{AtFirstRead, AtOpen, Never};
+    let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let from = from.join("tests/data/v0.1.0/merging/clear");
+    let dir = std::env::temp_dir().join(format!("supdb-next-old-once-{}", std::process::id()));
+    // The count is this thread's (`KEY_ROWS_READ`), and an open takes a
+    // thread for each processor it may run on (`open_threads`): one here.
+    // SAFETY: the set is written by the calls that take it, and is of the
+    // size passed.
+    unsafe {
+        let mut one: libc::cpu_set_t = std::mem::zeroed();
+        let cpu = usize::try_from(libc::sched_getcpu()).unwrap();
+        libc::CPU_SET(cpu, &mut one);
+        assert_eq!(
+            libc::sched_setaffinity(0, std::mem::size_of_val(&one), &one),
+            0
+        );
+    }
+    assert_eq!(std::thread::available_parallelism().unwrap().get(), 1);
+    // The merge's outputs, and its inputs beside them or gone.
+    for (check, inputs) in [AtOpen, AtFirstRead, Never]
+        .into_iter()
+        .flat_map(|c| [(c, true), (c, false)])
+    {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for e in std::fs::read_dir(&from).unwrap() {
+            let e = e.unwrap();
+            let name = e.file_name().into_string().unwrap();
+            let input = ["-0000000000000041", "pcs-"]
+                .iter()
+                .any(|p| name.contains(p));
+            if inputs || !input {
+                std::fs::copy(e.path(), dir.join(name)).unwrap();
+            }
+        }
+        let opts = Options {
+            key_check: check,
+            ..Options::default()
+        };
+        read();
+        let db = Db::open(&dir, opts.clone()).unwrap();
+        assert_eq!(read(), 2, "{check:?}, the inputs there: {inputs}");
+        db.close().unwrap();
+        // This version's now, which a second open does not check so.
+        let db = Db::open(&dir, opts).unwrap();
+        let again = if check == AtOpen { 2 } else { 0 };
+        assert_eq!(read(), again, "{check:?}, opened again");
+        db.close().unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A segment whose ordered index is gone is verified once by the open that
 /// composes it again, and by none where this process has verified it.
 #[test]

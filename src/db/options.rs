@@ -122,11 +122,13 @@ pub enum KeyCheck {
     /// stays failed; the read does not answer from the damaged bytes, nor
     /// take them for an absent key. A level-0 piece's Bloom is taken from its ordered index, where
     /// a store that checks so writes it; one whose index carries none that
-    /// checks out is opened verified, as `AtOpen` opens it. The ordered
-    /// indexes are checked at the open under every setting.
+    /// checks out is opened verified, as `AtOpen` opens it. So is every
+    /// segment by the one open that takes a store of an older version and
+    /// writes its manifest anew. The ordered indexes are checked at the open under every setting.
     AtFirstRead,
     /// Never, but by an open that has to compose a segment's ordered index
-    /// again, which verifies the section it takes the keys from: what it
+    /// again, which verifies the section it takes the keys from, as the one
+    /// that takes a store of an older version does of every segment: what it
     /// holds is read unchecked by any other open and by
     /// every read after it -- its keys, each record's extents and every
     /// value held inline in a record -- so damage there is answered as the

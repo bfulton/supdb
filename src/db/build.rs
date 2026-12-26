@@ -1864,6 +1864,11 @@ impl<'s> BuildCtx<'s> {
     /// PROTOTYPE: the walk over ranks `from..hi` with the block's resolved
     /// keys slipped in at their cuts; only keys not below `cursor` are
     /// emitted, which is every one after the first block.
+    ///
+    /// Never inlined, so that the loop has the registers to itself, as
+    /// `CachedBlock::walk` does, and a key of one value, the common one,
+    /// handed over by a compare ahead of the loop over several.
+    #[inline(never)]
     pub(super) fn walk_deltas<F: FnMut(&[u8], &[u8])>(
         &self,
         pr: &mut PartReader<'_>,
@@ -1896,7 +1901,10 @@ impl<'s> BuildCtx<'s> {
                 return Ok(seen);
             }
             let k = blk.key(e);
-            blk.each_value(e, |v| f(k, v));
+            match blk.one_value(e) {
+                Some(v) => f(k, v),
+                None => blk.each_value(e, |v| f(k, v)),
+            }
             seen += usize::from(e.holds_values());
             if e.same {
                 rank += 1;

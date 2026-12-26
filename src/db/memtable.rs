@@ -627,6 +627,11 @@ pub(super) struct Room {
     /// made due is about to be started, or found not to be
     /// (`Db::pieces_past`).
     pub(super) plan_owed: std::sync::atomic::AtomicBool,
+    /// The writer has asked for a plan and has no answer yet
+    /// (`Db::plan_asked`), apart from the mark above, which any plan clears,
+    /// one begun before the writer asked among them. And how often it has.
+    pub(super) plan_asked: std::sync::atomic::AtomicBool,
+    pub(super) plan_asks: AtomicU64,
     /// The readings that left a top under `SEAL_CAP_FLOOR`: a bound that
     /// does not fit a table beside the store's standing owners, which is
     /// counted and not squeezed for; a table is sealed no smaller than the
@@ -676,6 +681,9 @@ pub(super) struct PiecesOwed {
     /// The pieces standing as the wait began, with those the tables then
     /// frozen will add.
     pub(super) from: usize,
+    /// The merges landed when this wait last asked for a plan: asked for once
+    /// a landing, so that a merge due and refused is not waited for.
+    pub(super) asked: Option<u64>,
 }
 
 impl PiecesOwed {
@@ -733,6 +741,8 @@ impl Default for Room {
             hi_pieces: AtomicUsize::new(0),
             hi_held: AtomicU64::new(0),
             plan_owed: std::sync::atomic::AtomicBool::new(false),
+            plan_asked: std::sync::atomic::AtomicBool::new(false),
+            plan_asks: AtomicU64::new(0),
             // Set where the store is made, which knows its mode
             // (`Options::room`).
             piece_bytes: 0,
@@ -851,6 +861,7 @@ impl Room {
             until: handed.checked_add(price).unwrap_or(handed),
             seal,
             from: pieces + frozen * seal,
+            asked: None,
         }
     }
 

@@ -118,6 +118,38 @@ fn a_commit_and_a_scan_do_not_add_up_the_partitions() {
     }
 }
 
+/// A freeze, the undo of one and a live table replaced walk the partitions
+/// once each, for the empty table of forms their state is made with
+/// (`Reader::forms_for`): what the partitions come to is the state's before.
+#[test]
+fn a_state_with_another_live_table_does_not_add_up_the_partitions() {
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        ..Options::default()
+    };
+    let (mut db, d, keys) = partitioned("tables", 16, opts);
+    let op = db.op();
+    let mut table = None;
+    let freeze = keys_asked(|| table = Some(db.freeze().unwrap()));
+    let table = table.unwrap();
+    assert_eq!(in_op(&db, |st| st.frozen.len()), 1, "premise: a freeze");
+    let undone = keys_asked(|| db.unfreeze(&table));
+    assert_eq!(in_op(&db, |st| st.frozen.len()), 0, "premise: undone");
+    let fresh = std::sync::Arc::new(db.fresh_table().unwrap());
+    let replaced = keys_asked(|| db.set_mem_with(fresh.clone(), false));
+    drop(op);
+    let once = in_op(&db, |st| {
+        assert!(std::sync::Arc::ptr_eq(&st.mem, &fresh), "premise: replaced");
+        assert_eq!(st.part_totals.keys, keys as usize);
+        let once = keys_asked(|| drop(Reader::forms_for(&st.segs)));
+        assert!(once >= st.parts as u64, "premise: a walk asks each");
+        once
+    });
+    assert_eq!([freeze, undone, replaced], [once; 3]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// What the state says of its partitions and their pieces, and the walks
 /// that find a partition's pieces, against every pair of the two asked.
 pub(super) fn found_right(st: &State) {
@@ -1077,6 +1109,232 @@ fn a_shed_goes_by_the_tables_there_are_and_not_by_the_partitions() {
         assert!(seen == want, "a scan answers other values");
     }
     drop(h);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+type Values = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
+
+/// A scan of the whole store through `r`, held to `model`.
+fn scan_holds(r: &Reader, model: &Values, what: &str) {
+    let mut got = Vec::new();
+    r.scan(b"", usize::MAX, |k, v| got.push((k.to_vec(), v.to_vec())))
+        .unwrap();
+    let want = model
+        .iter()
+        .flat_map(|(k, vs)| vs.iter().map(|v| (k.clone(), v.clone())));
+    let at = got
+        .iter()
+        .cloned()
+        .zip(want.clone())
+        .position(|(g, w)| g != w);
+    assert_eq!(at, None, "{what}: the first value that differs");
+    assert_eq!(got.len(), want.count(), "{what}: the values");
+}
+
+/// A value appended and committed to the first `n` of every eleven keys from
+/// `at`, half of them keys the partitions hold and half between those.
+fn append_some(db: &mut Db, model: &mut Values, (at, n, keys): (u32, u32, u32)) {
+    for k in (0..keys).step_by(11).flat_map(|k| k + at..k + at + n) {
+        let mut name = key(k);
+        if k % 2 == 0 {
+            name.push(b'+');
+        }
+        let v = format!("{at}-{k}").into_bytes();
+        db.append(&name, &v);
+        model.entry(name).or_default().push(v);
+    }
+    db.commit().unwrap();
+}
+
+/// A store of partitions under two frozen tables and a live one, no key in
+/// two of the three, and what it holds. The older table is the larger, so
+/// that a place in the other's keys is one in its own. It lands for readers
+/// alone once `hold_seal_landing` lifts, and the seal behind it no sooner
+/// than it is durable, which `hold_seal_durable` keeps it from.
+fn over_two_frozen(
+    name: &str,
+    (forms, carry): (bool, bool),
+    cache: usize,
+) -> (Db, std::path::PathBuf, Values, u32) {
+    let opts = Options {
+        upkeep: Upkeep::Background(1),
+        l0_trigger: 1000,
+        zpages: ZPages::Off,
+        commit_forms: forms,
+        scan_cache_bytes: cache,
+        snapshot_carry: carry,
+        ..Options::default()
+    };
+    let (mut db, d, keys) = partitioned(&format!("{name}-{forms}-{cache}"), 4, opts);
+    let mut model: Values = (0..keys)
+        .map(|k| (key(k), vec![b"value-of-a-few-bytes".to_vec()]))
+        .collect();
+    db.hold_seal_landing(true);
+    db.hold_seal_durable(true);
+    append_some(&mut db, &mut model, (0, 3, keys));
+    db.seal().unwrap();
+    append_some(&mut db, &mut model, (3, 2, keys));
+    db.seal().unwrap();
+    append_some(&mut db, &mut model, (7, 1, keys));
+    assert_eq!(frozen(&db), 2, "premise: two frozen");
+    (db, d, model, keys)
+}
+
+/// The frozen tables of the state.
+fn frozen(db: &Db) -> usize {
+    in_op(db, |st| st.frozen.len())
+}
+
+/// The older of `over_two_frozen`'s tables landed for readers, the other not.
+fn older_lands(db: &Db) {
+    db.hold_seal_landing(false);
+    crate::bytes::wait_for("the older table's landing", || frozen(db) < 2);
+    assert_eq!(frozen(db), 1, "premise: one landed");
+}
+
+/// A handle that scanned over two frozen tables of different keys answers
+/// what the store holds once the older one landed: its snapshot goes on
+/// without the landed table's keys, and with those of the one that stands.
+#[test]
+fn a_handles_snapshot_loses_the_table_that_landed_and_no_other() {
+    for (forms, cache) in [(false, 0), (false, 64 << 10), (true, 0), (true, 1 << 10)] {
+        let what = format!("forms {forms}, cache {cache}");
+        let (mut db, d, mut model, keys) = over_two_frozen("landed", (forms, false), cache);
+        let h = db.reader().unwrap();
+        scan_holds(&h, &model, &format!("{what}, over both"));
+        let stood = db.shared.snap_stood.load(AtomicOrdering::Relaxed);
+        older_lands(&db);
+        scan_holds(&h, &model, &format!("{what}, the older landed"));
+        let now = db.shared.snap_stood.load(AtomicOrdering::Relaxed);
+        assert!(now > stood, "premise: {what}: the snapshot was carried");
+        append_some(&mut db, &mut model, (9, 1, keys));
+        scan_holds(&h, &model, &format!("{what}, after a commit"));
+        assert_eq!(frozen(&db), 1, "premise: one stands");
+        db.hold_seal_durable(false);
+        db.settle().unwrap();
+        scan_holds(&h, &model, &format!("{what}, both landed"));
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The writer's snapshot likewise, where its live table was frozen too since
+/// the writer last looked: the landed table's keys go from it, and the live
+/// ones become the newest frozen table's (`Options::snapshot_carry`).
+#[test]
+fn a_writers_snapshot_loses_the_table_that_landed_across_a_freeze() {
+    for cache in [0, 1 << 10, 64 << 10] {
+        let what = format!("cache {cache}");
+        let (mut db, d, mut model, keys) = over_two_frozen("froze", (true, true), cache);
+        // One partition's blocks: the others' are made from the snapshot as
+        // it is carried.
+        assert_eq!(db.scan(b"", 10, |_, _| ()).unwrap(), 10);
+        older_lands(&db);
+        let op = db.op();
+        db.freeze().unwrap();
+        drop(op);
+        in_op(&db, |st| {
+            let over = db.r.fs().over.borrow();
+            let over = over.as_ref().expect("premise: the writer has looked");
+            assert_eq!((over.frozen.len(), st.frozen.len()), (2, 2), "premise");
+            assert_eq!(st.lives, over.lives + 1, "premise: one freeze since");
+            assert!(
+                std::ptr::eq(
+                    over.frozen[1].as_ptr(),
+                    std::sync::Arc::as_ptr(&st.frozen[0])
+                ),
+                "premise: and one landing"
+            );
+        });
+        let built = db.shared.snap_builds.load(AtomicOrdering::Relaxed);
+        scan_holds(&db, &model, &format!("{what}, a landing and a freeze"));
+        let now = db.shared.snap_builds.load(AtomicOrdering::Relaxed);
+        assert_eq!(now, built, "premise: {what}: the snapshot was carried");
+        append_some(&mut db, &mut model, (9, 1, keys));
+        scan_holds(&db, &model, &format!("{what}, after a commit"));
+        db.hold_seal_durable(false);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The walk of a block's deltas where every record is rewritten, sixteen of
+/// them and more, against the values the deltas were made of: keys of no
+/// value, of one, of two and of eight, in turn and at random, from any key
+/// and to any limit, a key of no value counted in none.
+#[test]
+fn a_walk_of_a_full_block_of_deltas_hands_out_every_value() {
+    // `empty` cuts partitions of fewer keys than a block.
+    let (db, d) = empty("full-deltas", Options::default());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let mut db = Db::create(&d, Options::default()).unwrap();
+    (0..CACHE_BLOCK as u32).for_each(|k| db.put(&key(k), b"replaced"));
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut draw = |n: usize| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng >> 32) as usize % n
+    };
+    let _op = db.op();
+    let seg = db.segs()[0].clone();
+    assert_eq!(seg.raw().keys(), CACHE_BLOCK, "premise: a whole block");
+    for round in 0..40 {
+        let n = [16, 17, 33, CACHE_BLOCK][round % 4];
+        let mut blk = SparseBlock::default();
+        let mut model: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
+        for r in 0..n {
+            let count = [0, 1, 2, 8][if round < 8 { r % 4 } else { draw(4) }];
+            let values: Vec<Vec<u8>> = (0..count)
+                .map(|v| vec![(r * 8 + v) as u8; [0, 1, 4, 100, 300][draw(5)]])
+                .collect();
+            let k = seg.raw().key_at(r).unwrap().to_vec();
+            let (kat, vat) = (blk.keys.len() as u32, blk.vals.len() as u32);
+            blk.keys.extend_from_slice(&k);
+            for v in &values {
+                blk.vals.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                blk.vals.extend_from_slice(v);
+            }
+            blk.ents.push(DeltaEnt {
+                key: (kat, k.len() as u32),
+                cut: r as u32,
+                same: true,
+                run: (vat, blk.vals.len() as u32 - vat),
+            });
+            model.push((k, values));
+        }
+        for (from, limit) in [(0, usize::MAX), (0, 1 + draw(n)), (draw(n), 1 + draw(n))] {
+            let cursor = if from == 0 {
+                &[][..]
+            } else {
+                &model[from].0[..]
+            };
+            let want: Vec<_> = (model[from..].iter())
+                .filter(|(_, vs)| !vs.is_empty())
+                .take(limit)
+                .collect();
+            let want_out: Vec<(Vec<u8>, Vec<u8>)> = (want.iter())
+                .flat_map(|(k, vs)| vs.iter().map(|v| (k.clone(), v.clone())))
+                .collect();
+            let mut out = Vec::new();
+            let mut pr = PartReader::new(&db.r, &seg);
+            let seen = db
+                .build_ctx()
+                .walk_deltas(&mut pr, from..n, &blk, cursor, limit, |k, v| {
+                    out.push((k.to_vec(), v.to_vec()))
+                })
+                .unwrap();
+            assert_eq!(seen, want.len(), "round {round}, from {from} to {limit}");
+            assert!(out == want_out, "round {round}, from {from} to {limit}");
+        }
+    }
+    drop((_op, seg));
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

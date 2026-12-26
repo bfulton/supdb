@@ -1709,6 +1709,17 @@ impl One {
         })
     }
 
+    /// Whether the data file still holds a file at the place a slot lists
+    /// `row` for, whichever slot the table was made of: its first page under
+    /// the checksum the row carries. A page that could not be read is no
+    /// answer, and counts as there.
+    pub(crate) fn row_stands(&self, (_, base, len, head): &Row) -> bool {
+        if !within(*base, *len, self.s().end) {
+            return false;
+        }
+        self.head_at(*base, *len).map_or(true, |sum| sum == *head)
+    }
+
     /// The checksum a file's first page is listed under: the format's.
     fn head_sum(page: &[u8]) -> u32 {
         crate::block::crc32(page)
@@ -1716,14 +1727,18 @@ impl One {
 
     /// The checksum of a file's first page as the data file holds it.
     fn head_of(&self, e: &Ext) -> Result<u32> {
-        let loc = e.loc();
-        let n = e.len().min(GRAIN) as usize;
+        self.head_at(e.loc().base, e.len())
+    }
+
+    /// `head_of` for a file of `len` bytes at `base`.
+    fn head_at(&self, base: u64, len: u64) -> Result<u32> {
+        let n = len.min(GRAIN) as usize;
         let mut page = vec![0u8; n];
         #[cfg(test)]
         if self.fail_head.swap(false, Ordering::Relaxed) {
             return Err(Error::from_raw_os_error(libc::EIO));
         }
-        self.file.with(|f| f.read_exact_at(&mut page, loc.base))?;
+        self.file.with(|f| f.read_exact_at(&mut page, base))?;
         Ok(One::head_sum(&page))
     }
 
@@ -4076,6 +4091,7 @@ mod tests {
             c.end - HEAD
         );
         assert!(matches!(one.on_device("par-1.sup"), Some(Ok(true))));
+        assert!(rows.iter().all(|r| one.row_stands(r)));
         // Removing one name of two keeps the file.
         one.remove("par-1.sup").unwrap();
         assert_eq!(read(&one, "par-2.sup"), a);
@@ -4086,6 +4102,13 @@ mod tests {
             .with(|f| f.write_all_at(&[0x55u8; 64], at))
             .unwrap();
         assert!(matches!(one.on_device("par-2.sup"), Some(Ok(false))));
+        // So does a row of a slot, whatever the table holds.
+        let of = |name: &str| rows.iter().find(|r| r.0 == name).unwrap();
+        assert!(!one.row_stands(of("par-1.sup")));
+        assert!(one.row_stands(of("ord-1.oidx")));
+        assert!(!one.row_stands(&("x".to_string(), 1 << 40, 10, 0)));
+        one.fail_head.store(true, Ordering::Relaxed);
+        assert!(one.row_stands(of("par-1.sup")), "no answer is not a no");
         // A page that cannot be read says neither.
         one.fail_head.store(true, Ordering::Relaxed);
         let e = one.on_device("par-2.sup").unwrap().unwrap_err();

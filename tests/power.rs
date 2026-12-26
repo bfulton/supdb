@@ -642,6 +642,39 @@ fn a_tear_lays_a_file_whole_by_pages_and_by_sectors() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Seeds side by side are two tears of a cut, whichever of them is even,
+/// and a slot no sync covered is torn under every seed that asks for it
+/// (`Mode::TearSlot`), where a plain tear lays some of them whole.
+#[test]
+fn seeds_side_by_side_tear_apart_and_a_slot_asked_for_is_torn() {
+    let d = scratch("cut-layer-seeds");
+    let s = cutfs::watch(&[&d]);
+    let laid = |mode: Mode| {
+        let f = std::fs::File::create(d.join("manifest")).unwrap();
+        f.sync_all().unwrap();
+        sync_dir(&d);
+        std::fs::write(d.join("manifest"), [2u8; 8 * 512]).unwrap();
+        s.restore(mode);
+        (std::fs::read(d.join("manifest")).unwrap(), s.torn().len())
+    };
+    let plain: Vec<_> = (0..65).map(|n| laid(Mode::Tear(n))).collect();
+    for even in [0, 1] {
+        let apart = (even..64).step_by(2).filter(|&n| plain[n] != plain[n + 1]);
+        let apart = apart.count();
+        assert!(apart > 16, "from {even}: {apart} of 32 pairs apart");
+    }
+    assert!(
+        plain.iter().any(|(_, torn)| *torn == 0),
+        "premise: a plain tear lays a slot whole"
+    );
+    for n in 0..64 {
+        let (bytes, torn) = laid(Mode::TearSlot(n));
+        assert_eq!(torn, 1, "seed {n} left the slot whole: {bytes:?}");
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A sector written twice since its sync is laid in some tear as the first
 /// write left it, and a file unlinked or renamed over with no barrier
 /// behind it as it stood when its name went.
@@ -1151,10 +1184,9 @@ fn every_step(name: &str, opts: Options, n: usize, tears: u64) {
     every_step_but(name, opts, n, tears, None);
     // What the matrix is for, each held to having happened in it: a cut
     // that lost a commit, and where each cut is torn twice, one that tore a
-    // slot. Whether a tear meets a slot's write in flight is the threads'
-    // timing: a matrix torn once tore one slot in its first runs and none
-    // under a loaded machine, and each runs beside one torn twice in its
-    // test, which holds the premise there.
+    // slot: its second tears tear every slot no sync has covered at their
+    // cut (`Mode::TearSlot`), since a matrix whose draws alone tore one
+    // tore none where the machine was slow.
     let now = CUT_COUNTS.with(|c| c.get());
     let (torn, lost) = (now[0] - at[0], now[1] - at[1]);
     eprintln!("{name}: cuts with a slot torn {torn}, reopened short of the commits made {lost}");
@@ -1193,8 +1225,12 @@ fn every_step_but(
     let mut fails = Vec::new();
     let most = most_fails();
     for at in from..=total + 1 {
-        for mode in std::iter::once(Mode::Drop).chain((0..tears).map(|t| Mode::Tear(at * 131 + t)))
-        {
+        // The second tear is the one held to a slot's (`every_step`).
+        let tear = |t: u64| match t {
+            1 => Mode::TearSlot(at * 131 + t),
+            _ => Mode::Tear(at * 131 + t),
+        };
+        for mode in std::iter::once(Mode::Drop).chain((0..tears).map(tear)) {
             clear(&d);
             s.restore(Mode::Drop);
             if let Some(f) = skip {
@@ -1478,6 +1514,7 @@ fn an_index_written_behind_has_its_name_from_the_directorys_next_sync() {
         ordered_commits(&mut db, 0, RUN).unwrap();
         db.flush().unwrap();
         common::wait_for("the index written", || db.seal_waits().ords_behind == 1);
+        slot_waited(&s);
         let first = common::ord_names(&d);
         assert_eq!(first.len(), 1, "premise: {first:?}");
         if later {
@@ -1485,6 +1522,11 @@ fn an_index_written_behind_has_its_name_from_the_directorys_next_sync() {
             db.delete(b"o00000!");
             ordered_commits(&mut db, RUN, RUN + 1).unwrap();
             db.flush().unwrap();
+            // The flush is answered ahead of the slot that names its segment,
+            // without which the open has the commit from the log and no index
+            // to compose.
+            common::wait_for("the index's write", || db.seal_waits().ords_held > 0);
+            slot_waited(&s);
         }
         s.cut_now();
         db.hold_ords_behind(false);
@@ -2991,9 +3033,14 @@ fn an_open_after_a_failed_sync_takes_only_what_the_device_holds() {
                         armed &= !hit;
                         hit.then_some(libc::EIO)
                     }));
-                    let failed = batch(&mut db, 2)
-                        .and_then(|()| db.flush())
-                        .and_then(|()| db.settle());
+                    // The run's close syncs the file too, on the seal's
+                    // thread, and where it is first the writer's sync has
+                    // none to make: held until that one is made.
+                    db.hold_seal_landing(runs);
+                    let _release = db.release_seal_after(std::time::Duration::from_secs(30));
+                    let failed = batch(&mut db, 2);
+                    db.hold_seal_landing(false);
+                    let failed = failed.and_then(|()| db.flush()).and_then(|()| db.settle());
                     if s.faults() == 0 {
                         // Under a cipher a run's records go to the log.
                         assert!(runs && form.contains("cipher"), "{tag}: premise");
@@ -10781,7 +10828,11 @@ fn a_slot_torn_inside_a_drain_beside_a_merge_reopens_to_every_acknowledged_write
         let (mut torn, mut cuts) = (0u64, 0u64);
         let mut fails = Vec::new();
         for at in from + 1..=total + 1 {
-            for mode in [Mode::Drop, Mode::Tear(at * 131), Mode::Tear(at * 131 + 1)] {
+            for mode in [
+                Mode::Drop,
+                Mode::Tear(at * 131),
+                Mode::TearSlot(at * 131 + 1),
+            ] {
                 clear(&d);
                 s.restore(Mode::Drop);
                 s.cut_at(at);
@@ -13081,7 +13132,9 @@ fn owed_and_reopened(d: &Path, opts: &Options, most: usize, tag: &str) -> (usize
     (held, rebuilt)
 }
 
-/// Whether a slot synced since the last segment took its name says so.
+/// Whether a slot's sync, begun since the last segment took its name, says
+/// so. It has returned once the thread that makes it, the segment work's, is
+/// seen past it: at the write of an index, which is behind it.
 fn slot_behind_the_segment(s: &cutfs::Session) -> bool {
     let trail = s.trail();
     let last = |f: &dyn Fn(&str) -> bool| trail.iter().rposition(|l| f(l));
@@ -13092,13 +13145,21 @@ fn slot_behind_the_segment(s: &cutfs::Session) -> bool {
     named.is_some() && slot > named
 }
 
+/// The wait until `slot_behind_the_segment`.
+fn slot_waited(s: &cutfs::Session) {
+    common::wait_for_with(
+        || slot_behind_the_segment(s),
+        || format!("the slot behind the segment: {:#?}", s.trail()),
+    );
+}
+
 /// The write of an index owed parked at `at`, and the wait until it stands
 /// there with the segment named by a slot on the device.
 fn parked(s: &cutfs::Session, db: &Db, at: Behind) -> (common::Go, impl Fn(&Db, &cutfs::Session)) {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     let go = common::Go::default();
     let there = std::sync::Arc::new(AtomicBool::new(false));
-    let was = db.seal_waits().ords_behind;
+    let was = db.seal_waits();
     let index = |w: &str, p: &Path| w == "fsync" && named(p, "ord-");
     let (g, t) = (go.0.clone(), there.clone());
     let park = move || {
@@ -13121,14 +13182,11 @@ fn parked(s: &cutfs::Session, db: &Db, at: Behind) -> (common::Go, impl Fn(&Db, 
     }
     let wait = move |db: &Db, s: &cutfs::Session| {
         common::wait_for("the index's write to stand there", || match at {
-            Behind::Unwritten => db.seal_waits().ords_owed == 1,
-            Behind::Named => db.seal_waits().ords_behind > was,
+            Behind::Unwritten => db.seal_waits().ords_held > was.ords_held,
+            Behind::Named => db.seal_waits().ords_behind > was.ords_behind,
             _ => there.load(SeqCst),
         });
-        common::wait_for_with(
-            || slot_behind_the_segment(s),
-            || format!("the slot behind the segment, {at:?}: {:#?}", s.trail()),
-        );
+        slot_waited(s);
     };
     (go, wait)
 }

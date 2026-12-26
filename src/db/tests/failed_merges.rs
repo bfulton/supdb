@@ -1815,6 +1815,83 @@ fn a_store_that_owes_its_opens_merges_is_not_idle() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A look of the segment work at itself (`Maint::second_look`) made at `now`
+/// behind what its turn does first, and whether it slept: a sleep ends at
+/// once.
+fn look_slept(m: &mut Maint, now: std::time::Instant) -> bool {
+    let slept = |m: &Maint| {
+        let idle = &m.shared.idle;
+        idle.sleeps.load(AtomicOrdering::Relaxed) + idle.clock_sleeps.load(AtomicOrdering::Relaxed)
+    };
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let before = slept(m);
+    m.idle_plan();
+    m.sweep_spares();
+    m.run_spare_look();
+    std::thread::current().unpark();
+    m.second_look_due(now, &rx);
+    slept(m) > before
+}
+
+/// An open owes merges only where it finds a range due by its deletes: a
+/// store made, or opened with nothing due, sleeps at the second look that
+/// finds it at rest, ahead of the second an open's merges wait for.
+#[test]
+fn an_open_that_finds_nothing_due_sleeps_at_its_second_look() {
+    let d = scratch("dead-none-owed");
+    let opened = |db: &mut Db, what: &str| {
+        db.with_maint(|m| {
+            m.quiet_looks = 0;
+            m.opened();
+            assert!(m.open_plan.is_none(), "{what}");
+            let now = std::time::Instant::now();
+            assert!(!look_slept(m, now), "{what}: asleep at one look");
+            assert!(look_slept(m, now), "{what}: awake past two");
+            Ok(())
+        })
+        .unwrap()
+    };
+    let mut db = Db::create(&d, opts()).unwrap();
+    opened(&mut db, "a store made");
+    write(&mut db, &mut Model::new(), 0..100, 0);
+    db.flush().unwrap();
+    drop(db);
+    let mut db = Db::open(&d, opts()).unwrap();
+    assert!(db.levels().0 > 0, "premise: a store with segments");
+    opened(&mut db, "a store with nothing due");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The merges an open finds due are begun once the store has been open for
+/// `OPEN_PLAN_AFTER`: at no look ahead of it, at none of which the segment
+/// work sleeps, and at the first look past it.
+#[test]
+fn an_opens_merges_wait_until_it_has_been_open_for_a_while() {
+    let (d, mut db) = due_and_unmerged("dead-owed-found", MERGE_BYTES_CAP);
+    db.with_maint(|m| {
+        let before = std::time::Instant::now();
+        m.opened();
+        let at = m.open_plan.expect("a range is due");
+        assert!(at >= before + OPEN_PLAN_AFTER);
+        assert!(at <= std::time::Instant::now() + OPEN_PLAN_AFTER);
+        let short = std::time::Duration::from_nanos(1);
+        for _ in 0..3 {
+            assert!(!look_slept(m, at - short), "asleep over merges owed");
+        }
+        assert!(m.compacting.is_empty(), "begun ahead of its time");
+        assert!(!look_slept(m, at));
+        assert!(!m.compacting.is_empty(), "not begun at its time");
+        assert!(m.open_plan.is_none(), "owed past its beginning");
+        Ok(())
+    })
+    .unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.levels(), (6, 0));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The merges a store was opened with wait while a seal's segments are
 /// published and not durable: what they publish would name those.
 #[test]

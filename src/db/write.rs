@@ -1468,6 +1468,72 @@ impl Db {
         }
     }
 
+    /// Whether the log holds what the slot `older` lacks of the slot taken,
+    /// which covers up to `sealed`: the frames from where `older` covers to
+    /// there. With each segment it names in place (`open_refusals`), that slot
+    /// then still leads to the store, and an open that writes over it asks, to
+    /// know whether the segments it does not name have another copy
+    /// (`Seg::check`). Of a store closed in order it leads nowhere: the log
+    /// file went, or the inputs of a merge.
+    ///
+    /// The log is walked with nothing applied, and that ends at the first
+    /// frame of a log that begins past where `older` covers. What is not told
+    /// counts as leading there: a run or a range held that begins where the
+    /// frames leave a gap (`starts`, `None` where a run's start is not known)
+    /// is taken to fill it, one that begins before the gap is not, as in the
+    /// open's own walk (`cov_at`), and a file may fail to be read. Damage does
+    /// not, which refuses an open by that slot too. A sequence two files hold
+    /// is passed over here.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn older_log_reaches(
+        dir: &Path,
+        older: &Manifest,
+        listed: &[String],
+        sealed: u64,
+        starts: Option<&[u64]>,
+    ) -> bool {
+        if older.covered >= sealed {
+            return true;
+        }
+        let Some(starts) = starts else {
+            return true;
+        };
+        let walk = || -> Result<u64> {
+            let chain = Db::log_ids(listed);
+            let (mut at, mut link, mut first) = (older.covered, None, true);
+            for (i, &id) in chain.iter().enumerate() {
+                let prev = i.checked_sub(1).map(|b| chain[b]);
+                let walk = Wal::walk_of(older.place, prev, id, &mut link)?;
+                if matches!(walk, LogWalk::Covered) {
+                    continue;
+                }
+                let ended;
+                (at, _, ended) = Wal::replay(
+                    &Db::wal_path(dir, id),
+                    id,
+                    at,
+                    at,
+                    std::mem::take(&mut first),
+                    walk.place(),
+                    None,
+                    &mut link,
+                    &Default::default(),
+                    |_, _, _, _| {},
+                    |next, upto| Ok(if starts.contains(&next) { upto } else { next }),
+                )?;
+                if ended || at >= sealed {
+                    break;
+                }
+            }
+            Ok(if starts.contains(&at) { sealed } else { at })
+        };
+        walk().map_or_else(
+            |e| e.kind() != std::io::ErrorKind::InvalidData,
+            |at| at >= sealed,
+        )
+    }
+
     /// Where runs of ordered ingest stand, or ranges a run's piece holds,
     /// the open takes them into pieces, writes their ranges and removes
     /// their files as it walks the log (`fill_runs`), before the replay
