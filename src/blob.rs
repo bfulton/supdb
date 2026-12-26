@@ -4955,13 +4955,16 @@ mod tests {
                 };
                 let mut w = crate::SegmentWriter::create(&path, &opts).expect("create");
                 w.set_inline_max(inline);
+                w.set_max_extent_values(1);
                 for i in 0..60u8 {
                     w.begin(&[b'k', i]).expect("begin");
                     w.value(&[i; 3000]);
                     w.end().expect("end");
                 }
-                // A block of its own, so that none is begun at the record after.
+                // Two runs, the second a block of its own, so that none is
+                // begun at the record after.
                 w.begin(b"l").expect("begin");
+                w.value(&[7; 3000]);
                 w.value(&[7; 70_000]);
                 w.end().expect("end");
                 w.begin(b"none").expect("begin");
@@ -4978,7 +4981,10 @@ mod tests {
                 assert_eq!(read(file.clone(), sums), Ok(n), "{what}");
                 let word = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
                 assert!(word(entry(1) + 8) > 8192, "premise, {what}: chunks to cut");
-                let last = blob.exts_at(60).unwrap().1[0];
+                let runs = blob.exts_at(60).unwrap().1;
+                let [_, last] = *runs else {
+                    panic!("premise, {what}: two runs: {:?}", &*runs);
+                };
                 assert_eq!(
                     (last.block as usize, last.off + last.len),
                     (n - 1, word(entry(n - 1) + 12)),

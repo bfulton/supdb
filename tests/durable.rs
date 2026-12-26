@@ -24479,8 +24479,8 @@ fn a_table_answers_for_its_records_before_the_inputs_go(
         ),
         ("no block", vec![zeroed(table + 8, table + 16)]),
     ];
-    // Where the blocks are several these are rows of checksums alone, which
-    // a store without them does not have.
+    // Where the blocks are several these are of their rows alone, which a
+    // store without checksums does not read.
     if held == 1 || sums {
         damages.push(("the last 88 bytes", vec![zeroed(end - 88, end)]));
     }
