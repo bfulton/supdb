@@ -74,7 +74,6 @@ impl Reader {
         Ok(Reader {
             shared: self.shared.clone(),
             counted: false,
-            merge_asks: self.shared.merge_asks,
             understudy: false,
             looks: LOOKS_NONE,
             scan_ns: std::cell::Cell::new([0; 6]),
@@ -148,7 +147,6 @@ impl Reader {
             Reader {
                 shared: self.shared.clone(),
                 counted: false,
-                merge_asks: self.shared.merge_asks,
                 understudy: false,
                 looks: LOOKS_NONE,
                 scan_ns: std::cell::Cell::new([0; 6]),
@@ -290,7 +288,6 @@ impl Reader {
         let r = Reader {
             shared: self.shared.clone(),
             counted,
-            merge_asks: self.shared.merge_asks,
             understudy: false,
             looks: if rests {
                 LOOKS_READER_RESTS
@@ -1818,7 +1815,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn copy_ask_open(&self) -> bool {
-        self.shared.copy_ask.load(AtomicOrdering::Acquire) != COPY_SHUT
+        self.shared.read_asks.load(AtomicOrdering::Acquire) & COPY_BITS != COPY_SHUT
     }
 
     /// A test's: the next seal's directory fsync for its names

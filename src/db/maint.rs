@@ -1003,11 +1003,11 @@ impl Maint {
     /// Whether a read has asked for the front seal's segments from memory
     /// (`Reader::ask_copy`).
     fn copy_asked(&self) -> bool {
-        self.shared.copy_ask.load(AtomicOrdering::Acquire) == COPY_ASKED
+        self.shared.read_asks.load(AtomicOrdering::Acquire) & COPY_BITS == COPY_ASKED
     }
 
     fn copy_ask(&self, to: u8) {
-        self.shared.copy_ask.store(to, AtomicOrdering::Release);
+        set_copy_ask(&self.shared.read_asks, to);
     }
 
     /// The charge of the copies the front seal's segments `names` are lent

@@ -1527,7 +1527,6 @@ impl Reader {
         Reader {
             shared: self.shared.clone(),
             counted: false,
-            merge_asks: self.shared.merge_asks,
             understudy: true,
             looks: LOOKS_UNDERSTUDY,
             scan_ns: std::cell::Cell::new([0; 6]),
