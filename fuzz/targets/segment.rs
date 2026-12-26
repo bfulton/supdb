@@ -34,7 +34,8 @@ struct Said {
     at: Vec<Option<Vec<u8>>>,
     gets: Vec<Option<Vec<Vec<u8>>>>,
     counts: Vec<Option<u64>>,
-    scan: Option<Pairs>,
+    /// Or the words it was refused with.
+    scan: Result<Pairs, String>,
     scan_counts: Option<Counts>,
 }
 
@@ -100,8 +101,8 @@ fn said<B: Bytes>(b: &Blob<B>, probes: &[Vec<u8>]) -> Said {
                 p.push((k.to_vec(), v.to_vec()))
             }
         })
-        .ok()
-        .map(|_| p);
+        .map(|_| p)
+        .map_err(|e| e.to_string());
     let mut c = Vec::new();
     let scan_counts = b
         .scan_counts(b"", n, |k: &[u8], n: u64| {
@@ -119,7 +120,7 @@ fn said<B: Bytes>(b: &Blob<B>, probes: &[Vec<u8>]) -> Said {
     );
     // One reader's walks against each other: what one reads whole the other
     // counts, the keys of no value aside.
-    if scan.is_some() {
+    if scan.is_ok() {
         let Some(mut counted) = scan_counts.clone() else {
             panic!("a scan reads the keys that a count of them refuses");
         };
@@ -201,8 +202,12 @@ fn may_differ(words: &str) -> bool {
     .any(|w| words.contains(w))
 }
 
-/// Two readers of the same bytes give one answer, and one refuses what the
-/// other refuses.
+/// Two readers of the same bytes, `a` lent them and `b` copying, give one
+/// answer, and one refuses what the other refuses, but in a scan: the lending
+/// one holds a plain block whole to its checksums at the first key that names
+/// it, since it keeps the block for the keys after, and the copying one the
+/// chunks a run spans, so a damaged chunk that no run touches refuses the
+/// lending scan alone.
 fn alike(a: &Said, b: &Said, who: &str) {
     assert_eq!(a.keys, b.keys, "{who}: keys");
     for (i, (x, y)) in a.at.iter().zip(&b.at).enumerate() {
@@ -214,7 +219,11 @@ fn alike(a: &Said, b: &Said, who: &str) {
     for (i, (x, y)) in a.counts.iter().zip(&b.counts).enumerate() {
         assert_eq!(x, y, "{who}: count {i}");
     }
-    assert_eq!(a.scan, b.scan, "{who}: scan");
+    match (&a.scan, &b.scan) {
+        (Err(_), Err(_)) => (),
+        (Err(e), Ok(_)) if e == "supdb: block checksum mismatch" => (),
+        (x, y) => assert_eq!(x, y, "{who}: scan"),
+    }
     assert_eq!(a.scan_counts, b.scan_counts, "{who}: scan_counts");
 }
 

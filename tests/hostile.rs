@@ -817,6 +817,67 @@ fn a_run_of_no_bytes_asks_nothing_of_a_damaged_block() {
     assert!(read(b"c").is_err(), "served from what was read for `b`");
 }
 
+/// A damaged chunk of a plain block that no run of a scan touches refuses the
+/// scan of a reader that is lent the block, which holds it whole at the first
+/// key that names it, though that key have no bytes there, and not the scan
+/// of one that copies the chunks a run spans. The key in the chunk is refused
+/// by both.
+#[test]
+fn a_chunk_no_run_touches_refuses_the_scan_that_is_lent_its_block_alone() {
+    let m: Model = [
+        (b"a".to_vec(), Vec::new()),
+        (b"b".to_vec(), vec![vec![2u8; 600], vec![3u8; 700]]),
+        (b"c".to_vec(), vec![vec![4u8; 5000]]),
+    ]
+    .into();
+    let mut b = written("hostile-chunk-apart", &m, 0, |_| ());
+    let row = block_row(&b, 0);
+    assert_eq!((blocks_of(&b), b[row + 24]), (1, 4), "premise: chunk sums");
+    let word = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+    let (stored, chunk) = (word(&b, row + 8) as usize, 4096);
+    assert!((chunk + 1..=2 * chunk).contains(&stored), "premise: two");
+    let sums = row + 32;
+    // The second chunk's own word, `c`'s alone to read.
+    b[sums + 4] ^= 1;
+    type Scan = supdb::Result<Vec<(Vec<u8>, Vec<u8>)>>;
+    fn scan<B: Bytes>(blob: &Blob<B>, limit: usize) -> Scan {
+        let mut got = Vec::new();
+        blob.scan(
+            b"",
+            limit,
+            kv(&mut |k: &[u8], v: &[u8]| got.push((k.to_vec(), v.to_vec()))),
+        )?;
+        Ok(got)
+    }
+    let lent = Blob::open(SliceBytes(&b)).unwrap();
+    let copied = Blob::open(Copying(b.clone())).unwrap();
+    let (_, e, _) = copied.exts_at_full(0).unwrap();
+    assert!(
+        !e[0].is_inline() && e[0].len == 0,
+        "premise: `a` in the block"
+    );
+    let (_, e, _) = copied.exts_at_full(1).unwrap();
+    assert!(
+        (e[0].off + e[0].len) as usize <= chunk,
+        "premise: `b` apart"
+    );
+    // The first key of a value ends the scan, short of the damaged chunk.
+    let said = scan(&lent, 1).unwrap_err().to_string();
+    assert_eq!(said, "supdb: block checksum mismatch");
+    let b_alone: Vec<_> = (m[&b"b"[..]].iter())
+        .map(|v| (b"b".to_vec(), v.clone()))
+        .collect();
+    assert_eq!(scan(&copied, 1).unwrap(), b_alone);
+    for r in [
+        lent.read_all(b"c", vf(&mut |_| ())),
+        copied.read_all(b"c", vf(&mut |_| ())),
+        scan(&lent, 9).map(|_| 0),
+        scan(&copied, 9).map(|_| 0),
+    ] {
+        assert_eq!(r.unwrap_err().to_string(), "supdb: block checksum mismatch");
+    }
+}
+
 /// A read of a short run of a compressed block asks memory for the chunks it
 /// spans and not for the length the block's row claims, which is its word
 /// and no checksum's: a few bytes of a file had a read ask for that length.

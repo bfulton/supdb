@@ -2884,13 +2884,19 @@ pub fn margin(limit: u64) -> u64 {
 }
 
 /// The limit the tables' room is read from (`Options::room_top`) under a
-/// group's: an eighth of it left out, for what a store takes between two
-/// readings that no step has shown yet -- tables that landed behind a pin,
-/// a seal's copy, a merge's buffers and the freed pages the allocator
-/// keeps, which come at once where handles scan.
+/// group's: an eighth of it left out, `TABLES_KEPT_OUT` at most, for what a
+/// store takes between two readings that no step has shown yet -- tables
+/// that landed behind a pin, a seal's copy, a merge's buffers and the freed
+/// pages the allocator keeps, which come at once where handles scan. Those
+/// are the store's and not the limit's in size: a part of a large limit
+/// would take the whole room of a store beside a program that fills most
+/// of it.
 pub fn tables_limit(limit: u64) -> u64 {
-    limit - limit / 8
+    limit - (limit / 8).min(TABLES_KEPT_OUT)
 }
+
+/// The most `tables_limit` leaves out.
+pub const TABLES_KEPT_OUT: u64 = 64 << 20;
 
 /// What a store's own files hold of the memory where they are memory files,
 /// whose pages the kernel cannot take back: none for a store whose files are
@@ -2922,10 +2928,19 @@ pub fn outputs_most(limit: u64, part: u64) -> usize {
         .max(1)
 }
 
-/// The least of a stated memory a store's plaintext is given, and the block
-/// caches' share before they grow: an eighth.
+/// The least of a stated memory a store's plaintext is counted at, whatever
+/// its cache holds, and the block caches' share before they grow: an eighth.
 pub fn stated_least(memory: u64) -> u64 {
     memory.min(i64::MAX as u64) / 8
+}
+
+/// What a store's cache of plaintext keeps of a stated memory whatever the
+/// other owners hold: a quarter. Over the eighth it is counted at
+/// (`stated_least`), and the rest is past the statement where the others fill
+/// it: at an eighth, a load beside scans took longer and waited on its merges
+/// for longer.
+pub fn stated_kept(memory: u64) -> u64 {
+    memory.min(i64::MAX as u64) / 4
 }
 
 /// What the handles' memos of decoded groups have of a stated memory
