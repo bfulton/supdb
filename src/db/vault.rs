@@ -8278,6 +8278,28 @@ pub(crate) fn on_device(path: impl AsRef<Path>) -> bool {
     }
 }
 
+/// Whether the data file of the store in one file at `dir` holds each of the
+/// segments `names` at the place a slot lists it for in `rows`, whichever
+/// slot the table was made of (`One::row_stands`). The rows of the files
+/// beside them, which a store makes again, are not asked for, and a segment
+/// with no row counts as there.
+pub(crate) fn rows_stand(dir: &Path, names: &[String], rows: &[onefile::Row]) -> bool {
+    let stands = |one: &One, name: &str| {
+        let row = rows.iter().find(|r| r.0 == name);
+        row.is_none_or(|r| one.row_stands(r))
+    };
+    names.iter().all(|n| match behind(&dir.join(n)) {
+        Behind::One(one, name) => stands(&one, &name),
+        #[cfg(feature = "cipher")]
+        Behind::Vault(v, name) => {
+            let disk = v.files().get(&name).and_then(|e| e.disk.clone());
+            let (one, disk) = (v.one(), disk.map(|d| d.name()));
+            one.zip(disk).is_none_or(|(one, disk)| stands(one, &disk))
+        }
+        Behind::Plain | Behind::Fitted(_) => true,
+    })
+}
+
 /// The envelope a slot read named for `path`, where it is a place in the
 /// data file, read through the tag of every chunk, beside the cache: the
 /// error of the first that fails. Nothing is asked of an envelope that is a

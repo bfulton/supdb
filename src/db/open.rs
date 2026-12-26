@@ -1900,12 +1900,18 @@ impl Db {
                     .chain(covs.map(|(a, _)| a))
                     .collect::<Vec<_>>()
             });
-            let kept = one.as_ref().map(|o| &**o.one());
+            // In one file the table is of the slot taken, and the older one's
+            // segments are asked for at the places that slot lists.
             let slot = MANIFEST_SLOTS[o.slot];
-            let there =
-                || Db::open_refusals(dir, slot, &o.names, &listed, held.is_some(), kept, false);
+            let there = || match o.extents.is_empty() {
+                true => {
+                    Db::open_refusals(dir, slot, &o.names, &listed, held.is_some(), None, false)
+                        .is_ok()
+                }
+                false => vault::rows_stand(dir, &o.names, &o.extents),
+            };
             if past_older.is_empty()
-                || there().is_err()
+                || !there()
                 || !Db::older_log_reaches(dir, o, &listed, sealed, starts.as_deref())
             {
                 past_older.clear();
