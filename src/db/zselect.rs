@@ -2910,10 +2910,19 @@ pub fn outputs_most(limit: u64, part: u64) -> usize {
         .max(1)
 }
 
-/// The least of a stated memory a store's plaintext is given, and the block
-/// caches' share before they grow: an eighth.
+/// The least of a stated memory a store's plaintext is counted at, whatever
+/// its cache holds, and the block caches' share before they grow: an eighth.
 pub fn stated_least(memory: u64) -> u64 {
     memory.min(i64::MAX as u64) / 8
+}
+
+/// What a store's cache of plaintext keeps of a stated memory whatever the
+/// other owners hold: a quarter. Over the eighth it is counted at
+/// (`stated_least`), and the rest is past the statement where the others fill
+/// it: at an eighth, a load beside scans took longer and waited on its merges
+/// for longer.
+pub fn stated_kept(memory: u64) -> u64 {
+    memory.min(i64::MAX as u64) / 4
 }
 
 /// What the handles' memos of decoded groups have of a stated memory

@@ -365,7 +365,8 @@ pub struct Options {
     /// each that lands for as long as a read holds it, or a thread of the
     /// store's past a tenth of a second, which the next freeze waits; an eighth for
     /// the writer's block cache and one for the handles' together, and
-    /// under a cipher an eighth for the plaintext. The block forms that only
+    /// under a cipher a quarter for the plaintext, an eighth of it past what
+    /// the others leave where they fill the memory. The block forms that only
     /// a snapshot's state still has, once the writer has replaced them: for
     /// each state a held snapshot keeps, as much as the writer's block cache
     /// held. And under a cipher the
