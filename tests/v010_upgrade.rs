@@ -300,6 +300,110 @@ fn an_upgrade_reads_whole_what_the_older_slot_does_not_name() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+/// `store` with its older slot leading nowhere: of `merging` the inputs gone,
+/// as the merge's last step leaves it, and of `sealed` the log file, retired
+/// behind the next.
+fn with_no_older_way(kind: &str, form: &str, cipher: bool) -> Files {
+    let mut store = fixture(&format!("{kind}/{form}"));
+    if kind == "merging" {
+        let [inputs, _] = inputs_and_outputs(&store, cipher);
+        store.retain(|n, _| !inputs.contains(n));
+    } else {
+        store.remove("wal-00000000").expect("premise: the log");
+        store.insert("wal-00000001".into(), Vec::new());
+    }
+    store
+}
+
+/// Where the older slot leads nowhere, an upgrade reads no segment whole: the
+/// inputs of a merge gone, the log retired or begun past where that slot
+/// covers, the slot missing, or torn.
+#[test]
+fn an_upgrade_reads_none_whole_where_the_older_slot_leads_nowhere() {
+    let d = scratch("v010-up-nowhere");
+    let read = |store: &Files, cipher: bool, what: &str| {
+        for check in [KeyCheck::AtOpen, KeyCheck::AtFirstRead] {
+            lay(&d, store);
+            let db = Db::open(&d, opts(cipher, check)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let read = db.seal_waits().open_read_whole;
+            assert_eq!(read, 0, "{what}, {check:?}: read whole");
+            db.close().unwrap();
+        }
+    };
+    for (kind, &(form, cipher)) in both_kinds() {
+        let store = with_no_older_way(kind, form, cipher);
+        read(&store, cipher, &format!("{kind}, {form}"));
+    }
+    for &(form, cipher) in forms() {
+        let mut store = fixture(&format!("sealed/{form}"));
+        let torn = store.get_mut("manifest").unwrap();
+        let mid = torn.len() / 2;
+        torn[mid] ^= 1;
+        read(&store, cipher, &format!("{form}, the older slot torn"));
+        store.remove("manifest");
+        read(&store, cipher, &format!("{form}, one slot"));
+    }
+    // A log that begins past where the older slot covers: that slot's covered
+    // sequence, first of its body, taken below the log's first frame.
+    let mut store = fixture("files-clear/store");
+    let slot = store.get_mut("manifest.alt").unwrap();
+    assert_eq!(
+        slot[25..33],
+        829u64.to_le_bytes(),
+        "premise: what it covers"
+    );
+    slot[25..33].copy_from_slice(&800u64.to_le_bytes());
+    let end = 25 + u32::from_le_bytes(slot[17..21].try_into().unwrap()) as usize;
+    let crc = common::crc32c_from(common::crc32c_from(0, &slot[9..17]), &slot[25..end]);
+    slot[21..25].copy_from_slice(&crc.to_le_bytes());
+    let taken = common::plain_slot(slot).expect("premise: the slot reads");
+    assert_eq!(taken.covered, 800, "premise: and covers less");
+    read(&store, false, "the log begins past the older slot");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// And a value block damaged there is answered at the reads of that block:
+/// the store opens and serves every other record.
+#[test]
+fn a_damaged_value_refuses_no_store_the_older_slot_cannot_read() {
+    for kind in ["merging", "sealed"] {
+        let store = with_no_older_way(kind, "clear", false);
+        let d = scratch(&format!("v010-up-value-{kind}"));
+        let mut blocks = 0;
+        for seg in store.keys().filter(|n| is_segment(n)) {
+            let of_one = |w: &[u8]| w[0] != 0 && w.iter().all(|x| *x == w[0]);
+            let Some(at) = store[seg].windows(200).position(of_one) else {
+                continue;
+            };
+            blocks += 1;
+            let mut bad = store.clone();
+            bad.get_mut(seg).unwrap()[at] ^= 1;
+            for check in [KeyCheck::AtOpen, KeyCheck::AtFirstRead] {
+                let what = format!("{kind}, {check:?}: a value of {seg}");
+                lay(&d, &bad);
+                let db = Db::open(&d, opts(false, check)).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let mut refused = 0;
+                for i in 0..40u8 {
+                    let mut read = Vec::new();
+                    let key = format!("key{i:05}");
+                    match db.read_all(key.as_bytes(), vf(&mut |v| read.push(v.to_vec()))) {
+                        Err(_) => refused += 1,
+                        Ok(_) => {
+                            let len = if i % 4 == 0 { 1000 } else { 100 };
+                            assert_eq!(read, [vec![i; len]], "{what}: {key}");
+                        }
+                    }
+                }
+                assert!((1..=5).contains(&refused), "{what}: {refused} refused");
+                // A close would merge the block, and be refused by it.
+                db.crash();
+            }
+        }
+        assert!(blocks > 0, "premise: {kind}: a segment with value blocks");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
 /// A damaged segment with nothing beside it to remove: refused as found, the
 /// store put right by the segment put back.
 #[test]

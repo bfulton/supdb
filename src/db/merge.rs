@@ -2807,7 +2807,7 @@ pub struct SealWaits {
     pub log_dry_walks: u64,
     /// Bytes of segments the open read whole before it removed a file that
     /// may have held the same records, or wrote over an older version's slot
-    /// that did not name them: what a merge a crash cut short of its last step
+    /// that led to them another way: what a merge a crash cut short of its last step
     /// wrote, and nothing where no such file or slot stood.
     pub open_read_whole: u64,
     pub freeze_ns: u64,
