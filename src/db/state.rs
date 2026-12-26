@@ -3208,18 +3208,51 @@ impl<T> RetireList<T> {
 
     /// The chain from `first`, items no pin holds, freed: by this thread
     /// where it is little or that one is far behind (`GIVEN_MOST`), and
-    /// otherwise by the one that is there for it.
-    fn see_off(&self, first: *mut RetireNode<T>, pins: &impl PinTable) {
+    /// otherwise by the one that is there for it. Where it looks little, it
+    /// is asked again without the items that give nothing back
+    /// (`RetireList::free_earlier`): until those are gone, what they share
+    /// with a later one looks held by another.
+    fn see_off(&self, mut first: *mut RetireNode<T>, pins: &impl PinTable) {
         let freer = pins.freer();
         let freer = freer.filter(|f| f.open.load(AtomicOrdering::Acquire));
         if let Some(f) = freer {
             let waits = self.given_bytes.load(AtomicOrdering::Relaxed);
-            if waits < GIVEN_MOST && self.dear(first) && f.ready() {
+            let much = waits < GIVEN_MOST
+                && (self.dear(first) || self.free_earlier(&mut first) && self.dear(first));
+            if much && f.ready() {
                 self.hand(first, f);
                 return;
             }
         }
         self.free(first, freer, &AtomicUsize::new(0));
+    }
+
+    /// The items of the chain from `first` that a later one has the bytes of
+    /// (`RetireList::counted_by`) freed, which gives nothing back while that
+    /// one stands, and the rest left as the chain; whether there were any.
+    #[cold]
+    #[inline(never)]
+    fn free_earlier(&self, first: &mut *mut RetireNode<T>) -> bool {
+        let mut earlier = std::ptr::null_mut();
+        let mut at: *mut *mut RetireNode<T> = first;
+        // SAFETY: the caller's chain, off the list, whose nodes are its alone;
+        // `at` is where the chain names the node looked at.
+        unsafe {
+            while let Some(node) = (*at).as_mut() {
+                let by = (self.counted_by)(&node._item);
+                let by = by.map(|(by, me)| (by.0.load(AtomicOrdering::Relaxed), me));
+                if by.is_some_and(|(by, me)| by != 0 && by != me) {
+                    let p = *at;
+                    *at = node.next;
+                    node.next = earlier;
+                    earlier = p;
+                } else {
+                    at = &mut node.next;
+                }
+            }
+        }
+        self.free(earlier, None, &AtomicUsize::new(0));
+        !earlier.is_null()
     }
 
     /// Whether freeing the chain from `first` is more than a sweep does
