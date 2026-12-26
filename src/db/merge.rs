@@ -900,6 +900,17 @@ thread_local! {
         const { std::cell::Cell::new((ORDERED, 0)) };
 }
 
+/// Whether a walk over `n` keeps them in order, noted for a test.
+pub(super) fn walks_ordered(n: usize) -> bool {
+    let ordered = n >= ordered_from();
+    #[cfg(test)]
+    ORDERED_HERE.set((
+        ORDERED_HERE.get().0,
+        ORDERED_HERE.get().1 + usize::from(ordered),
+    ));
+    ordered
+}
+
 /// `ORDERED`, or a test's own.
 fn ordered_from() -> usize {
     #[cfg(test)]
@@ -2407,6 +2418,9 @@ pub(super) struct SealCounts {
     /// Drains that paid the sync they owed beside their seal
     /// (`Options::drain_syncs_beside`).
     pub(super) drains_beside: AtomicU64,
+    /// Trailers whose first write met the writer's sync of their file still
+    /// under way (`Db::trailer_waits`).
+    pub(super) trailers_waited: AtomicU64,
     /// Drains that found a merge in flight and left their scheduling owed
     /// to its landing (`Maint::flush_owed`), and the landings that paid
     /// it.

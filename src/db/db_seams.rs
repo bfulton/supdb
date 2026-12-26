@@ -1744,6 +1744,10 @@ impl Db {
         f: &mut vault::Watch,
         upto: u64,
     ) -> std::io::Result<()> {
+        #[cfg(test)]
+        if shared.presync_seam.load(AtomicOrdering::Acquire) & PRESYNC_PANIC != 0 {
+            std::panic::resume_unwind(Box::new("a test's panic at the presync"));
+        }
         if shared.presync_seam.load(AtomicOrdering::Acquire) & PRESYNC_HOLD != 0 {
             shared
                 .presync_seam

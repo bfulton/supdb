@@ -228,68 +228,18 @@ def judged(q):
     return (lower(q) or bool(RATE.search(q))) and not UNPAIRED.search(q)
 
 
-# Measurement only: every sync of both sides, by thread, with the journal's commits over it.
-import collections as _c, statistics as _s
-SO = None
-
-
-def shim():
-    """{variable: value} for a process whose syncs are kept."""
-    global SO
-    if SO is None:
-        at = tempfile.mkdtemp(prefix="jsync-")
-        SO = os.path.join(at, "jsync.so")
-        subprocess.run(["cc", "-O2", "-w", "-shared", "-fPIC", "-o", SO, os.path.join(os.path.dirname(os.path.abspath(__file__)), "jsync.c")], check=True)
-        dev = os.stat(at).st_dev
-        part = os.path.basename(os.path.realpath(f"/sys/dev/block/{os.major(dev)}:{os.minor(dev)}"))
-        info = glob.glob(f"/proc/fs/jbd2/{part}-*/info")
-        print(f"jsync: stores on {part}, journal {info}", flush=True)
-        SO = (SO, info[0] if info else "/dev/null", f"/sys/class/block/{part}/stat")
-    return dict(LD_PRELOAD=SO[0], JBD_INFO=SO[1], BLK_STAT=SO[2], SUPDB_LAG_MARK="1")
-
-
-def told(marks, logs):
-    """What a side's closing flushes waited for, ordered and shuffled apart."""
-    E = []
-    for g in logs:
-        pid = g.split(".")[-1]
-        for l in open(g):
-            t, th, call, f, x, y, ta, tb, fa, fb, at = l.rstrip("\n").split("|")
-            f = "log" if f.startswith("wal") else "run" if f.startswith("direct") else "segment" if f.startswith(("par", "seal")) else "slot" if f.startswith("manifest") else "ord" if f.startswith("ord") else "dir"
-            E.append(("writer" if t == pid else th.replace("supdb-", ""), f, float(x), float(y), int(tb) - int(ta), int(fb) - int(fa), int(at)))
-    E.sort(key=lambda e: e[2])
-    X, s, sy = _c.defaultdict(list), None, None
+# Measurement only: every load of both sides, from the suite's own marks.
+def loads(marks):
+    kinds, s, seen = [], None, 0
     for l in marks.splitlines():
-        q = re.match(r"phasemark \S+ load (\w+) ([\d.]+)", l)
-        if not q:
-            continue
-        t = float(q[2])
-        if q[1] == "start":
-            s, sy = t, None
-        elif q[1] == "sync":
-            sy = t
-        elif s and sy:
-            W = [e for e in E if e[3] > s and e[2] < t]
-            w = [e for e in W if e[0] == "writer" and e[3] <= t]
-            if w:
-                X["ordered" if any(e[1] == "run" for e in W) else "shuffled"].append((s, sy, t, w[-1], W))
-    ms = lambda v: "/".join("%.2f" % (1e3 * q) for q in _s.quantiles(v, n=4))
-    for k, R in sorted(X.items()):
-        if len(R) < 4:
-            continue
-        side = _c.Counter()
-        for s, sy, t, w, W in R:
-            for e in W:
-                if e[0] != "writer":
-                    side[f"{e[0]}.{e[1]}" + ("" if e[2] < w[3] and e[3] > w[2] else ".after" if e[2] >= w[3] else ".ahead")] += 1
-        mid = _s.median(t - sy for _, sy, t, _, _ in R)
-        far = [r for r in R if r[2] - r[1] > 1.4 * mid]
-        two = lambda R: ",".join(f"{a}:{b}" for a, b in sorted(_c.Counter(r[3][4] for r in R).items()))
-        out = f"{k} n {len(R)} load {ms([r[2] - r[0] for r in R])} flush {ms([r[2] - r[1] for r in R])} = before {ms([r[3][2] - r[1] for r in R])} sync {ms([r[3][3] - r[3][2] for r in R])} after {ms([r[2] - r[3][3] for r in R])} commits {two(R)} at {_s.median(r[3][6] for r in R):.0f} MB beside {dict(side)}"
-        if far:
-            m = lambda i, j: 1e3 * _s.median(r[i] - r[j] if i < 3 else 0 for r in far)
-            out += f" FAR {len(far)}: flush {m(2, 1):.2f} before {1e3 * _s.median(r[3][2] - r[1] for r in far):.2f} sync {1e3 * _s.median(r[3][3] - r[3][2] for r in far):.2f} after {1e3 * _s.median(r[2] - r[3][3] for r in far):.2f} commits {two(far)}"
-        yield out
+        q = re.match(r"phasemark \S+ (load\S*) (\w+) ([\d.]+)", l)
+        if q and q[2] == "start":
+            s = float(q[3])
+        elif q and q[2] == "end" and s:
+            kinds.append(round(1e5 * (float(q[3]) - s)))
+        elif l and not q and kinds and kinds[-1] != "|" and not l.startswith("loadphases"):
+            kinds.append("|")
+    return " ".join(map(str, kinds))
 
 
 def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
@@ -302,8 +252,6 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
     """
     first, places = i % 2, (0, 1) if i // 2 % 2 else (1, 0)
     arm, passes, size = test.split(":")
-    if size == "10009":
-        bins, size = [bins[0]] * 2, "10000"
     root = tempfile.mkdtemp(prefix="supdb-duet-")
     try:
         page = os.path.join(root, "page")
@@ -330,8 +278,7 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
                         TMPDIR=os.path.join(d, "tmp"),
                         BENCH_DUET_RUN=str(i),
                         **meets,
-                        **shim(),
-                        SYNC_LOG=os.path.join(d, "syncs"),
+                        SUPDB_LAG_MARK="1",
                     ),
                     stdout=subprocess.DEVNULL,
                     stderr=err,
@@ -346,8 +293,7 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
                 with open(os.path.join(d, "err"), errors="replace") as f:
                     raise DidNotRun(f"{test}: {('base', 'head')[side]} ended {end}: {f.read()[-1500:]}")
             with open(os.path.join(d, "err"), errors="replace") as f:
-                for said in told(f.read(), glob.glob(os.path.join(d, "syncs.*"))):
-                    print(f"syncs {test} run {i} {('base', 'head')[side]} {said}", flush=True)
+                print(f"loads {test} run {i} {('base', 'head')[side]} {loads(f.read())}", flush=True)
             rows = glob.glob(os.path.join(d, "**", "*.json"), recursive=True)
             rows = [json.load(open(r)) for r in rows]
             ms = [m for r in rows for m in r["measurements"]]

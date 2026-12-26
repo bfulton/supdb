@@ -5619,18 +5619,23 @@ fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
     let (mut met, mut answered) = (0, 0);
+    // Of the writes refused, a partition's: the rest are its index's.
+    let parts = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     for k in 1.. {
         clear(&d);
         s.restore(Mode::Drop);
         let faults = s.faults();
         let mut db = Db::create(&d, opts.clone()).unwrap();
         let mut left = k;
+        let parts = parts.clone();
         s.fault(Box::new(move |w, p| {
-            let out = named(p, "par-") || named(p, "ord-");
-            if left == 0 || !out || !writes_to(w) || !on_a_merge() {
+            if left == 0 || !an_output(w, p) || !on_a_merge() {
                 return None;
             }
             left -= 1;
+            if left == 0 && a_merges_partition(p) {
+                parts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             (left == 0).then_some(libc::ENOSPC)
         }));
         let mut full = 0;
@@ -5690,8 +5695,13 @@ fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
             break;
         }
     }
-    eprintln!("{name}: {met} writes refused, {answered} answered by a call");
+    let parts = parts.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!("{name}: {met} writes refused, {parts} a partition's, {answered} answered by a call");
     assert!(met > 3, "premise: a merge's writes were refused: {met}");
+    assert!(
+        parts > 0 && parts < met,
+        "premise: a partition's and its index's: {parts} of {met}"
+    );
     // Off, whether the settle is what meets it is the background's timing.
     assert!(
         answered > 0 || !partition_on_flush,
@@ -5703,7 +5713,13 @@ fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
 
 /// A write of a merge's outputs, a partition's or its index's.
 fn an_output(w: &str, p: &std::path::Path) -> bool {
-    writes_to(w) && (named(p, "par-") || named(p, "ord-"))
+    writes_to(w) && (a_merges_partition(p) || named(p, "ord-"))
+}
+
+/// Whether a merge writes its partition at `p`: under the name it has until
+/// it lands (`compact-`), and never under the partition's own.
+fn a_merges_partition(p: &std::path::Path) -> bool {
+    named(p, "compact-")
 }
 
 /// A store that leaves its merges to the background, each of a merge's calls
@@ -5838,20 +5854,25 @@ fn a_merges_sync_that_finds_no_room_is_kept_and_not_put_off() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A merge's write that fails for anything but room is the next commit's to
-/// tell, and no merge put off.
+/// A merge's write that fails for anything but room, of its partition or of
+/// the index, is the next commit's to tell, and no merge put off.
 #[test]
 fn a_merges_failed_write_is_told_to_a_commit() {
-    let d = scratch("merge-eio");
-    let s = cutfs::watch(&[&d]);
-    let (db, told, _, _) = refused_for_long(&d, &s, libc::EIO, an_output, true);
-    let e = told.expect("a commit answers it");
-    assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
-    let stats = db.stats();
-    assert_eq!((stats.merges_put_off, stats.merge_put_off_for), (0, None));
-    drop(db);
-    drop(s);
-    let _ = std::fs::remove_dir_all(&d);
+    for partition in [true, false] {
+        let d = scratch(&format!("merge-eio-{partition}"));
+        let s = cutfs::watch(&[&d]);
+        let hits = move |w: &str, p: &std::path::Path| {
+            an_output(w, p) && a_merges_partition(p) == partition
+        };
+        let (db, told, _, _) = refused_for_long(&d, &s, libc::EIO, hits, true);
+        let e = told.expect("a commit answers it");
+        assert_eq!(e.raw_os_error(), Some(libc::EIO), "{partition}: {e}");
+        let stats = db.stats();
+        assert_eq!((stats.merges_put_off, stats.merge_put_off_for), (0, None));
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// A seal over more partitions than it holds files open for syncs the
@@ -12412,7 +12433,7 @@ fn an_open_under_a_cipher_frees_an_envelopes_temp_name_before_it_needs_room() {
 /// each file made is refused while it stands, and every open answers with
 /// every key: the copy of a log whose pages the kernel keeps, the copies the
 /// mark of a lost directory sync asks for, the slot written over one
-/// that marks a name pending, the second slot made, a run's finish, a log set
+/// of an older release, the second slot made, a run's finish, a log set
 /// aside, and an ordered index made again. The retired log file and the data file wait for
 /// the directory's own barrier, and so for the copies and the second slot.
 #[test]
@@ -12436,7 +12457,7 @@ fn an_open_has_the_room_of_every_file_of_nobodys_at_every_step() {
     let steps = [
         ("kept", "seal-held.tmp", Some("x-held.tmp")),
         ("dir-lost", "seal-held.tmp", Some("x-held.tmp")),
-        ("marked", "manifest", None),
+        ("older", "manifest", None),
         ("one-slot", "manifest.alt", Some("manifest.alt")),
         ("index", "ord-", None),
         ("run", "cov-", None),
@@ -12502,18 +12523,16 @@ fn an_open_has_the_room_of_every_file_of_nobodys_at_every_step() {
                 match step {
                     "dir-lost" => std::fs::write(d.join("dir-lost"), []).unwrap(),
                     "one-slot" => std::fs::remove_file(d.join("manifest.alt")).unwrap(),
-                    "marked" => {
+                    "older" => {
                         let slots = ["manifest", "manifest.alt"].map(|n| d.join(n));
-                        let read = |p| common::plain_slot(&std::fs::read(p).unwrap()).unwrap();
-                        let [a, b] = slots.each_ref().map(read);
-                        let (mut m, older) = match a.seq > b.seq {
+                        let [a, b] = slots.each_ref().map(|p| std::fs::read(p).unwrap());
+                        let seq = |b: &[u8]| common::plain_slot(b).unwrap().seq;
+                        let (newest, older) = match seq(&a) > seq(&b) {
                             true => (a, &slots[1]),
                             false => (b, &slots[0]),
                         };
-                        assert!(!m.names.is_empty(), "{tag}: premise: a name to mark");
-                        m.seq += 1;
-                        m.names[0].1 = true;
-                        std::fs::write(older, common::plain_slot_bytes(&m)).unwrap();
+                        let v3 = common::manifest_v3_of(&newest, seq(&newest) + 1);
+                        std::fs::write(older, v3).unwrap();
                     }
                     "index" => {
                         let index = |n: &&String| n.starts_with("ord-");

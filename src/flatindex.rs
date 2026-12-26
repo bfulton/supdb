@@ -4386,8 +4386,14 @@ mod compact_tests {
 
         let (mut answered, mut refused) = (0, 0);
         let regions = [ix.dir, ix.recs].map(|(at, len)| at..at + len);
-        for at in regions.into_iter().flatten().filter(|&at| at < wrote) {
-            for flip in [1u8, 2, 4, 0x40, 0x80, 0xff] {
+        let ats = regions.into_iter().flatten().filter(|&at| at < wrote);
+        // Under Miri a byte in 31, and two of its changes.
+        let (step, flips): (_, &[u8]) = match cfg!(miri) {
+            true => (31, &[1, 0x80]),
+            false => (1, &[1, 2, 4, 0x40, 0x80, 0xff]),
+        };
+        for at in ats.step_by(step) {
+            for &flip in flips {
                 let mut sec = sec.to_vec();
                 sec[at] ^= flip;
                 let sec = as_in_file(&sec);
@@ -4414,7 +4420,8 @@ mod compact_tests {
                 }
             }
         }
-        assert!(answered > 1_000 && refused > 100, "{answered} {refused}");
+        let few = if cfg!(miri) { 5 } else { 100 };
+        assert!(answered > 1_000 && refused > few, "{answered} {refused}");
     }
 
     /// Every run shape a writer makes comes back from a compact record as
