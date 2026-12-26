@@ -638,6 +638,254 @@ fn pieces_stand_beside_no_top(name: &str, stated: bool) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What a piece takes the merges is every merge's, the later ones' the more,
+/// and what a seal owes is that for the pieces it adds, from the seal before
+/// and more by as much as the pieces are past the allowance; paid by its time
+/// short of the stop, and by the pieces taken wherever they stand.
+#[test]
+fn a_seal_owes_what_its_pieces_take_the_merges() {
+    let room = Room::default();
+    assert_eq!(room.piece_ns(), 0, "nothing measured");
+    room.merged(100, 1_000_000);
+    assert_eq!(room.piece_ns(), 10_000);
+    room.merged(1, 1_000_000);
+    assert_eq!(room.merged_pieces.load(AtomicOrdering::Relaxed), 51);
+    assert_eq!(room.piece_ns(), 1_500_000 / 51);
+    room.seal_pieces.store(30, AtomicOrdering::Relaxed);
+
+    let ago = |s| std::time::Instant::now().checked_sub(std::time::Duration::from_secs(s));
+    // Sixty seconds' worth, and the more by as much as they are past.
+    let owed = |handed, pieces| room.owed(200, pieces, 0, 2_000_000_000, handed);
+    let early = owed(ago(65), 230);
+    assert_eq!((early.allow, early.stop, early.from), (200, 251, 230));
+    assert!(!early.paid(230, 0), "69 seconds are owed, and 65 paid");
+    assert!(early.paid(200, 0), "a seal's pieces taken");
+    assert!(!early.paid(201, 0), "and one fewer");
+    assert!(early.paid(170, 1) && !early.paid(171, 1), "a table to land");
+    assert_eq!(room.owed(200, 230, 2, 0, None).from, 290);
+    let late = owed(ago(80), 230);
+    assert!(late.paid(251, 0) && late.paid(221, 1), "the time paid");
+    assert!(!late.paid(252, 0) && !late.paid(222, 1), "past the stop");
+    let far = owed(ago(1000), 1000);
+    assert!(!far.paid(971, 0) && far.paid(970, 0), "the pieces alone");
+    assert!(
+        !owed(None, 201).paid(201, 0),
+        "from now, with no seal before"
+    );
+
+    let floor = std::time::Duration::from_secs(5);
+    let park = |o: Option<&PiecesOwed>| PiecesOwed::park(o, floor);
+    assert_eq!((park(None), park(Some(&late))), (floor, floor));
+    assert_eq!(
+        park(Some(&owed(None, 230))),
+        floor,
+        "no longer than the floor"
+    );
+    assert!(park(Some(&early)) < floor, "nor past its time");
+}
+
+/// Rows of a kilobyte over the whole of the keys, sealed.
+fn seal_over_the_keys(db: &mut Db, round: u32) {
+    sealed_over_the_keys(db, round).unwrap();
+}
+
+fn sealed_over_the_keys(db: &mut Db, round: u32) -> crate::Result<()> {
+    for i in 0..1000u32 {
+        let k = i.wrapping_mul(2_654_435_761) ^ round;
+        db.append(&k.to_be_bytes(), &[7; 1024]);
+    }
+    db.commit().and_then(|_| db.seal())
+}
+
+/// A store whose room leaves its pieces the least they are given, each
+/// standing for `room_piece` bytes and taking the merges longer than any
+/// wait of a test's.
+fn past_its_pieces(name: &str, inject: &std::sync::Arc<ZInject>, more: Options) -> (PathBuf, Db) {
+    const LIMIT: u64 = 64 << 20;
+    inject.set_room(LIMIT, LIMIT, 0);
+    inject.set_room_piece(SEAL_CAP_FLOOR as u64);
+    inject.set_piece_ns(u64::MAX - 1);
+    let dir = fresh(name);
+    let opts = Options {
+        zpages_inject: Some(inject.clone()),
+        zpages: ZPages::Off,
+        seal_max_pct: 0,
+        ..more
+    };
+    let db = Db::create(&dir, opts).unwrap();
+    (dir, db)
+}
+
+/// A wait for the merges is held to the allowance it began at: one that
+/// rises while it waits does not end it with the merge still in flight. And
+/// the next seal's time is counted from its end.
+#[test]
+fn a_wait_for_the_pieces_keeps_the_allowance_it_began_at() {
+    let inject = std::sync::Arc::new(ZInject::new());
+    let two = Options {
+        l0_trigger: 2,
+        ..Options::default()
+    };
+    let (dir, mut db) = past_its_pieces("pieces-once", &inject, two);
+    let sh = db.r.shared.clone();
+    let room = sh.table_pool.2.as_ref().unwrap();
+    let at = AtomicOrdering::Relaxed;
+    // The wait's one way out its wake.
+    sh.set_wait_floor(std::time::Duration::from_secs(600));
+    db.hold_merge_landing(true);
+    for round in 0..2 {
+        seal_over_the_keys(&mut db, round);
+    }
+    crate::bytes::wait_for("a merge at its hold, the seals landed", || {
+        sh.in_merge.load(at) > 0 && sh.in_seal.load(at) == 0
+    });
+    let parks = sh.room_wakers.counts().0;
+    let let_go = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = {
+        let (sh, let_go) = (sh.clone(), let_go.clone());
+        std::thread::spawn(move || {
+            let parked = |n| {
+                crate::bytes::wait_for("the writer's look", || {
+                    sh.room_wakers.counts().0 > parks + n
+                })
+            };
+            parked(0);
+            sh.table_pool
+                .2
+                .as_ref()
+                .unwrap()
+                .piece_allow
+                .store(1000, at);
+            sh.room_wakers.wake();
+            parked(1);
+            let_go.store(true, at);
+            Db::set_hold(&sh.merge_hold, MERGE_HOLD_LANDING, false);
+        })
+    };
+    let before = std::time::Instant::now();
+    seal_over_the_keys(&mut db, 2);
+    assert!(db.seal_handed.is_some_and(|t| t > before), "from this seal");
+    assert!(let_go.load(at), "out with the merge in flight");
+    assert_eq!(room.piece_waits.load(at), 1);
+    release.join().unwrap();
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Nobody waits for a merge that cannot come: one that fails lets the writer
+/// go that waited for it, whatever a piece is taken to take, and its inputs,
+/// which no merge reads again, are waited for by no later seal. A failed
+/// merge measures nothing.
+#[test]
+fn a_writer_past_its_pieces_goes_on_from_a_merge_that_failed() {
+    let inject = std::sync::Arc::new(ZInject::new());
+    let two = Options {
+        l0_trigger: 2,
+        ..Options::default()
+    };
+    let (dir, mut db) = past_its_pieces("pieces-failed", &inject, two);
+    let sh = db.r.shared.clone();
+    let room = sh.table_pool.2.as_ref().unwrap();
+    let at = AtomicOrdering::Relaxed;
+    db.hold_merge_start(true);
+    seal_over_the_keys(&mut db, 0);
+    db.settle().unwrap();
+    // A block of the first piece's values that no longer reads as written.
+    let first = {
+        let _op = db.op();
+        db.segs()[0].name.clone()
+    };
+    let mut bytes = std::fs::read(dir.join(&first)).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0xff;
+    {
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join(&first))
+            .unwrap();
+        f.write_all_at(&bytes[middle..=middle], middle as u64)
+            .unwrap();
+    }
+    seal_over_the_keys(&mut db, 1);
+    // With no table frozen, the one wait before a freeze is for the pieces.
+    crate::bytes::wait_for("a merge in flight, the seals landed", || {
+        sh.in_merge.load(at) > 0 && sh.in_seal.load(at) == 0
+    });
+    let parks = sh.room_wakers.counts().0;
+    let release = {
+        let sh = sh.clone();
+        std::thread::spawn(move || {
+            crate::bytes::wait_for("the writer's park", || sh.room_wakers.counts().0 > parks);
+            Db::set_hold(&sh.merge_hold, MERGE_HOLD_START, false);
+        })
+    };
+    // A failure is answered to the call that finds it.
+    let (done, over) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let told = (2..12).filter(|&round| sealed_over_the_keys(&mut db, round).is_err());
+        let told = told.count();
+        let _ = done.send((db, told));
+    });
+    let (db, told) = over
+        .recv_timeout(std::time::Duration::from_secs(50))
+        .expect("the writer waits for a merge that failed");
+    assert!(told > 0, "the premise, a merge failed");
+    release.join().unwrap();
+    assert_eq!(
+        sh.seal_counts.merges.load(at),
+        0,
+        "the premise, none landed"
+    );
+    assert_eq!(room.merged_ns.load(at), 0, "a failed merge measured");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A writer that lands its own seals and merges waits for none of them past
+/// its pieces' allowance; and the merge it plans there takes the ranges that
+/// give back what a seal adds and no more, as many as are due within it.
+#[test]
+fn past_the_pieces_allowed_a_merge_takes_what_a_seal_adds() {
+    let inject = std::sync::Arc::new(ZInject::new());
+    let more = Options {
+        publish_in_background: false,
+        partition_bytes: Some(256 << 10),
+        l0_trigger: 3,
+        ..Options::default()
+    };
+    let (dir, mut db) = past_its_pieces("pieces-inline", &inject, more);
+    let sh = db.r.shared.clone();
+    let room = sh.table_pool.2.as_ref().unwrap();
+    let at = AtomicOrdering::Relaxed;
+    for round in 0..12 {
+        seal_over_the_keys(&mut db, round);
+    }
+    db.flush().unwrap();
+    assert!(sh.seal_counts.merges.load(at) > 0, "the premise, merges");
+    assert_eq!(room.piece_waits.load(at), 0, "a wait on itself");
+    let parts = db.levels().0;
+    assert!(parts >= 8, "the premise, {parts} partitions");
+
+    // Two pieces over every range, a piece under the trigger.
+    (12..14).for_each(|round| seal_over_the_keys(&mut db, round));
+    db.settle().unwrap();
+    assert_eq!(db.levels().1, 2 * parts, "the premise, two over each");
+    assert_eq!(room.seal_pieces.load(at), parts, "what a seal adds");
+    let mut takes = |allow: usize, adds: usize| {
+        room.piece_allow.store(allow, at);
+        room.seal_pieces.store(adds, at);
+        db.with_maint(|m| Ok(m.cap_due(m.merge_due(2, false).unwrap()).len()))
+            .unwrap()
+    };
+    assert_eq!(takes(2 * parts, 1), parts, "all, at the allowance");
+    let past = 2 * parts - 1;
+    let (one, two, three) = (takes(past, 1), takes(past, 2), takes(past, 3));
+    assert_eq!((one, two, three, takes(past, 5)), (1, 1, 2, 3));
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What a store may have is its limit less what others hold of it: the
 /// process's other anonymous bytes, the group's shared memory, and nothing
 /// of the store's own; a memory stated is the store's whole.
