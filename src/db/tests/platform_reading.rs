@@ -390,9 +390,16 @@ fn every_owner_is_out_of_the_memory_stated() {
 /// once there is: no landing reads the room for a store that is only read.
 #[test]
 fn a_cache_of_a_stated_memory_keeps_to_its_grant_and_asks_for_more() {
+    for level in [1, 3] {
+        a_cache_keeps_to_its_grant(Upkeep::Background(level));
+    }
+}
+
+fn a_cache_keeps_to_its_grant(upkeep: Upkeep) {
     let dir = fresh("cache-grant");
     let opts = Options {
         memory_budget: Some(64 << 20),
+        upkeep,
         ..Options::default()
     };
     let mut db = Db::create(&dir, opts).unwrap();
@@ -407,9 +414,13 @@ fn a_cache_of_a_stated_memory_keeps_to_its_grant_and_asks_for_more() {
     for i in (0..30_000u32).step_by(3) {
         db.append(&i.to_be_bytes(), b"more");
     }
+    let shared = db.shared.clone();
+    let (own, at) = (shared.own(), AtomicOrdering::Relaxed);
+    let seed = own.cache_seed() as usize;
+    // The tables made to hold everything: nothing is left to grant, to the
+    // pass the commit wakes either, which asks as it builds.
+    own.tables.fetch_add(64 << 20, at);
     db.commit().unwrap();
-    let own = db.r.shared.own();
-    let at = AtomicOrdering::Relaxed;
     let handle = db.reader().unwrap();
     let scans = |db: &Db| {
         for _ in 0..12 {
@@ -419,9 +430,8 @@ fn a_cache_of_a_stated_memory_keeps_to_its_grant_and_asks_for_more() {
         }
         [own.writers.load(at), own.handles.load(at)]
     };
-    let seed = own.cache_seed() as usize;
-    // The tables made to hold everything: nothing is left to grant.
-    own.tables.fetch_add(64 << 20, at);
+    let grants = || own.cache_grants.each_ref().map(|g| g.load(at));
+    assert_eq!(grants(), [seed; 2], "the premise: the first grants alone");
     for held in scans(&db) {
         assert!(held > 0 && held <= 2 * seed, "{held} of a grant of {seed}");
     }
