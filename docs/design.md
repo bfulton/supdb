@@ -508,14 +508,12 @@ open understands.
   the clear an append and a sync of the run's file. Replay takes the batch
   whole or stops before it.
 - **A seal** writes its segment under a temporary name, renames it, syncs it,
-  gives it to readers, and then names it in a manifest: a
-  failed sync leaves the table answering, or copies in memory, which reads
-  after a flush are given ahead of the syncs. A crash before the manifest leaves a
-  file none names, and the open replays the log. Its index may follow: an open
-  remakes one.
-- **A manifest** is written into the slot that is not the newest known
-  durable, and synced. A crash tears at most that slot; the
-  open takes the other.
+  gives it to readers, and then names it in a manifest: a failed sync leaves the
+  table answering, or copies in memory, which reads after a flush are given
+  ahead of the syncs. A crash before the manifest leaves a file none names, and
+  the open replays the log. Its index may follow: an open remakes one.
+- **A manifest** is written into the slot that is not the newest known durable,
+  and synced. A crash tears at most that slot; the open takes the other.
 - **A merge** starts only over inputs that a manifest on the device names, and
   its inputs are retired once a manifest names its outputs.
 

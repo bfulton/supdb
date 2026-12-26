@@ -94,6 +94,9 @@ the open, and refuses a newer one by its version.
 - A read beside a load in random order asks only the unmerged segments that reach
   its key's partition. One such segment cut at bounds a merge had since moved made
   every read ask, and every scan walk, all of the store's.
+- A `flush` of a store of files on Linux no longer waits for the ordered indexes of
+  the segments it wrote. They stand in memory, 16 MiB at most, and are written a
+  moment later. A store killed before that makes them again at its next open.
 - An `open` of a large store checks its segments on several cores.
 - A store under a cipher writes only as many merge outputs and form files at
   once as an eighth of its memory limit holds, and at least one. A form file's
@@ -246,12 +249,13 @@ the open, and refuses a newer one by its version.
   leaves of an ordered load's place is damaged or cut short. They could come back
   after a second crash. Such an open is now refused, or finds the place another way.
 - An open after a crash keeps a merge's inputs until it has read what the merge
-  wrote. Where a crash came in the short time between a merge's end and the removal
-  of its inputs, and the merged file was damaged as well, the open removed the
-  inputs, the one whole copy of those records, and then answered, or refused the
-  store. It now refuses the store with every file in place. After such a crash the
-  open takes as long as reading that merge's output does; any other is as it was.
-  Under `KeyCheck::Never` nothing is read first.
+  wrote and held its block table to every run its records name. Where a crash
+  came in the short time between a merge's end and the removal of its inputs,
+  and the merged file was damaged as well, the open removed the inputs, the one
+  whole copy of those records, and then answered, or refused the store. It now
+  refuses the store with every file in place. After such a crash the open takes
+  as long as reading that merge's output does; any other is as it was. Under
+  `KeyCheck::Never` nothing is read first.
 - A key whose inline value is longer than 16 MiB, with `Options::inline_bytes`
   raised that far, reads back from a store under a cipher, where it read as
   absent.

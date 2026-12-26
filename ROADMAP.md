@@ -712,6 +712,11 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **A failed barrier the rules call kept.** `CLAUDE.md` names a failed barrier
   among the failures that are kept, and the store makes one good with guards
   first. Done when the owner's rule and the source say the same.
+- **A slot forged with its checksum.** A manifest slot changed and given its
+  checksum again can still be taken where it names a covered sequence that is
+  too high, or, in a store kept in one file, wrong places for its files. Done
+  when it is decided what an open holds each to and at what price, and a test
+  forges both.
 - **A segment's checksum in the slot.** A manifest slot names a segment by its
   file name, which for a partition or a piece gives its key range, and in a store
   kept in one file by its length and its first page's checksum too. A checksum of
@@ -842,6 +847,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   have to be told that a chunk of it failed. Until then [a caller moves the file
   aside](docs/encryption.md#what-a-change-to-the-directory-does). Done when the
   open after such a failure makes the index again, held by a test.
+- **An index written at its landing.** Under a cipher, and in a store kept in
+  one file, the ordered index of a seal is written and synced as its segment
+  lands, where a store of files in the clear writes it a moment behind
+  (`Options::ords_behind`). Done when both write it behind too, with the crash
+  states between the landing and the name built by the power tests, or the wait
+  is priced and stated.
 - **An index made again under a cipher gets its file at the next flush alone.**
   The open makes a missing ordered index in memory, and its file is written with
   the next manifest, so a store that is only read makes it again at every open,
@@ -1042,6 +1053,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   when one rule serves a store in the clear and one under a cipher, and is no
   slower at a scan of one key, of 100 and of 200,000, over pieces that share no
   key and pieces that share all, with `cost` where it was for few pieces.
+- **The pieces over a partition, searched for twice.** A publish works out which
+  level-0 pieces lie over each partition (`State::piece_runs`), and a scan and
+  the general read search for them again. Taken from there a long scan runs a
+  few instructions fewer and a point read a few more. Done when a store with no
+  piece leaves before the look, and `cost` reads the scan lower and the point
+  read no higher.
 - **The form slots of a replaced state.** Each state the store publishes has a
   pointer for the form of every block, empty or not (`State::forms`), and a scan
   whose callback is slow keeps every state replaced while it runs. Done when a

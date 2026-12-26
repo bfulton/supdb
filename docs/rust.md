@@ -303,7 +303,8 @@ refused until the store is reopened.
   the store](design.md#amplification) past that, and up to three more being
   sealed. A cache of merged scan results, the writer's, and as much again for
   the handles that scan, or twice that while some sit idle
-  (`Options::scan_cache_bytes`). The tables being sealed and the cache each
+  (`Options::scan_cache_bytes`). Up to 16 MiB of ordered indexes on their way to
+  their files. The tables being sealed and the cache each
   start from an eighth of the memory, and the cache grows into what the store's
   files leave free. The memory is the limit of the process's control group, or
   the machine's where it has none. State `Options::memory_budget` where the
