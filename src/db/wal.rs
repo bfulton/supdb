@@ -539,12 +539,11 @@ pub(super) fn wal_stream_at(f: u64) -> u64 {
 }
 
 /// Whether a log of the store could have the place a slot says, `at` in the
-/// file `id`: one a store counts to, not inside its header, which is
-/// longer where it holds a link (`linked`), and at an offset whose
-/// arithmetic does not wrap (`wal_file_end`). The slot is
-/// sealed under the store's key, and what one says is held to this all the
-/// same: a walk begun inside the header opens no record, and would answer
-/// for the log's end what is its beginning.
+/// file `id`: one a store counts to, not inside its header, which is longer
+/// where it holds a link (`linked`), and at an offset whose arithmetic does
+/// not wrap (`wal_file_end`). The slot is sealed under the store's key, and
+/// what one says is held to this all the same: a walk begun inside the header
+/// opens no record, and would answer for the log's end what is its beginning.
 #[cfg(feature = "cipher")]
 pub(super) fn wal_place_may_be(id: u64, linked: bool, at: u64) -> bool {
     let head = if linked {

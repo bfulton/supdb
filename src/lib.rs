@@ -95,6 +95,8 @@
 //! - The store's writer is `&mut Db`, which a callback of a read through
 //!   `&Db` does not have.
 
+// Every public item says what it is.
+#![cfg_attr(not(test), warn(missing_docs))]
 // Every `unsafe` of the library says why it is sound.
 #![cfg_attr(not(test), warn(clippy::undocumented_unsafe_blocks))]
 
@@ -130,13 +132,10 @@ compile_error!("supdb's engine runs on little-endian machines, and this target i
 ))]
 compile_error!("supdb's engine runs on 64-bit machines, and this target is not one");
 
-// The format modules below came from the design artifact rather than being
-// written here; every one holds to -D warnings now, `block` and `flatindex`
-// with `dead_code` allowed on the wasm target alone, where their writer
-// halves have no caller.
+// The format modules. `block` and `flatindex` allow `dead_code` on the wasm
+// target alone, where their writer halves have no caller.
 /// The on-disk format's fixed quantities: the superblock magic and geometry.
-/// Not owned by any writer -- two of them exist and three readers parse what
-/// either produced.
+/// `db::SegmentWriter` writes them and every reader parses them.
 mod format;
 // The atomics of the lock-free protocols: std's, or loom's under `cfg(loom)`.
 // The engine's alone, which wasm does not compile.
@@ -146,6 +145,10 @@ mod sync;
 /// What the litmus tests on both sides of the wall share.
 #[cfg(all(test, not(target_family = "wasm")))]
 mod litmus;
+
+/// The one maker of the unit tests' scratch places.
+#[cfg(all(test, not(target_family = "wasm")))]
+mod scratch;
 
 /// Blocks: the unit a segment's values are packed and checksummed in. On
 /// wasm its writer half (`BlockBuilder`, `compress`, the chunk writer and
@@ -176,12 +179,12 @@ pub mod db;
 // has no caller, because there is no writer there. Allowed on that target
 // only, so that dead code is still reported in a native build.
 #[cfg_attr(target_family = "wasm", allow(dead_code))]
-/// The flat key index, including the builders a segment writer drives.
-/// Public for the same reason as `index`: a bulk writer for sorted,
-/// write-once input is a legitimate second producer of this format, and
-/// one is priced against the general path. The lint allowance is the only
-/// concession to making the module public -- its `len()` methods predate
-/// the exposure.
+/// A segment's key index, read where it lies in the file: its layout, the
+/// hash that finds a key in it (`key_hash`, `KeyHash`, `Seed`), and the
+/// functions a writer of segments builds one by. `Blob` reads a file through
+/// it; a program names it to hash a key once for several files, to give
+/// segments a seed (`db::SegmentOptions::seed`), or to size a file ahead
+/// (`reserve`).
 #[allow(clippy::len_without_is_empty)]
 pub mod flatindex;
 /// The ordered index a scan seeks through: one companion file per segment,

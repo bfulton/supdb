@@ -121,19 +121,18 @@ unsafe impl<T: Send + Sync> Send for IdCache<T> {}
 // SAFETY: as `Send`'s.
 unsafe impl<T: Send + Sync> Sync for IdCache<T> {}
 
-/// PROTOTYPE: a snapshot's main run against one partition: where the
-/// run's positions fall against the partition's block boundaries, and
-/// where each key of the run cuts the partition's walk, encoded as
-/// `Reader::cache_owner_of` encodes a cut. Both are functions of the run and the
-/// partition, kept with the snapshot under the partition's blob id. The
-/// cuts were searched for at every build instead, a binary search over
-/// the block's heads per snapshot key, six mispredicted branches a key
-/// by the simulator's count and a quarter of a build's. They were then
-/// walked for the whole run at once, with the boundaries: half a
-/// millisecond of every upkeep pass that replaced the snapshot, over
-/// seven thousand keys, for the eight or twenty blocks the burst built.
-/// A block's keys cut inside its own ranks, so each block's cuts are
-/// walked on its first build or walk and no other block's (`cuts_of`).
+/// A snapshot's main run against one partition: where the run's positions
+/// fall against the partition's block boundaries, and where each key of the
+/// run cuts the partition's walk, encoded as `Reader::cache_owner_of` encodes
+/// a cut. Both are functions of the run and the partition, kept with the
+/// snapshot under the partition's blob id. The cuts were searched for at
+/// every build instead, a binary search over the block's heads per snapshot
+/// key, six mispredicted branches a key by the simulator's count and a
+/// quarter of a build's. They were then walked for the whole run at once,
+/// with the boundaries: half a millisecond of every upkeep pass that replaced
+/// the snapshot, over seven thousand keys, for the eight or twenty blocks the
+/// burst built. A block's keys cut inside its own ranks, so each block's cuts
+/// are walked on its first build or walk and no other block's (`cuts_of`).
 pub(super) struct SnapBounds {
     pub(super) at: Vec<u32>,
     /// The cut of each entry over the partition, `at[0]` on (`Cuts`),
@@ -265,14 +264,14 @@ impl SnapBounds {
 }
 pub(super) type SnapById = IdCache<SnapBounds>;
 
-/// PROTOTYPE: per entry of a `PieceBounds`, the piece's ranks against the
+/// Per entry of a `PieceBounds`, the piece's ranks against the
 /// partition, as `BlockTable::piece_ranks` holds them.
 pub(super) type PieceRanks = Vec<Option<std::sync::Arc<Vec<u32>>>>;
 
-/// PROTOTYPE: a builder ahead of the reader in flight: its thread while
-/// it runs, the forms it sends, the flag that stops it, the write log's
-/// length its forms cover, and the keys written from there on, for the
-/// install to splice into them.
+/// A builder ahead of the reader in flight: its thread while it runs, the
+/// forms it sends, the flag that stops it, the write log's length its forms
+/// cover, and the keys written from there on, for the install to splice into
+/// them.
 pub(super) struct Ahead {
     pub(super) handle: Option<std::thread::JoinHandle<()>>,
     pub(super) rx: std::sync::mpsc::Receiver<Built>,
@@ -296,11 +295,11 @@ pub(super) struct Ahead {
     pub(super) posted: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-/// PROTOTYPE: the keys written since a builder ahead took its watermark,
-/// each as (key offset, key length) in the live memtable's arena, a run
-/// of writes to one key filed once, in key order once settled so an
-/// install finds a block's run of them by two searches. Its memory is
-/// the writes between two builders, and it leaves with the builder.
+/// The keys written since a builder ahead took its watermark, each as (key
+/// offset, key length) in the live memtable's arena, a run of writes to one
+/// key filed once, in key order once settled so an install finds a block's
+/// run of them by two searches. Its memory is the writes between two
+/// builders, and it leaves with the builder.
 pub(super) struct Since {
     /// The keys' bytes, copied as they are filed: a search over the
     /// memtable's arena for each compare read twenty-two cold lines an
@@ -406,8 +405,8 @@ impl Since {
     }
 }
 
-/// PROTOTYPE: one form built ahead: the mark of the state it was built
-/// over (`State::forms_gen`), the partition by name, the block, and the form.
+/// One form built ahead: the mark of the state it was built over
+/// (`State::forms_gen`), the partition by name, the block, and the form.
 pub(super) struct Built {
     pub(super) gen: u64,
     pub(super) name: String,
@@ -436,10 +435,10 @@ pub(super) struct AheadForm {
 /// last block (none where it is open).
 pub(super) type BlockBounds = (Option<Vec<u8>>, Option<Vec<u8>>);
 
-/// PROTOTYPE: forms the builder sends in one message.
+/// Forms the builder sends in one message.
 pub(super) const AHEAD_BATCH: usize = 64;
 
-/// PROTOTYPE: a commit as the builder ahead holds it: the state's mark
+/// A commit as the builder ahead holds it: the state's mark
 /// (`State::forms_gen`), the watermark, the write log's length and the entry
 /// count, all of one commit.
 pub(super) struct AtCommit {
@@ -467,17 +466,17 @@ impl Reader {
         share * 100.0 >= f64::from(pct)
     }
 
-    /// PROTOTYPE: the builder ahead of the reader, on a handle of its
-    /// own: a state under the mark `gen` (`State::forms_gen`) held under the last commit's
+    /// The builder ahead of the reader, on a handle of its own: a state under
+    /// the mark `gen` (`State::forms_gen`) held under the last commit's
     /// watermark `wm`, a snapshot of the `live_len` entries that commit
-    /// covers, and every block a piece or an unsealed key overlays built
-    /// from the partitions, the pieces and the memtables, each form sent
-    /// back as it is built. Stops when told, when the state has moved on
-    /// before it held it, or when the store has dropped the channel's
-    /// other end. A block with no overlay is clean and needs no form;
-    /// one past the wide bound is the store's to walk.
-    /// One that cannot be built, and a partition whose bounds do not read,
-    /// is counted (`form_not_made`) and left to the scans that meet it.
+    /// covers, and every block a piece or an unsealed key overlays built from
+    /// the partitions, the pieces and the memtables, each form sent back as
+    /// it is built. Stops when told, when the state has moved on before it
+    /// held it, or when the store has dropped the channel's other end. A
+    /// block with no overlay is clean and needs no form; one past the wide
+    /// bound is the store's to walk. One that cannot be built, and a
+    /// partition whose bounds do not read, is counted (`form_not_made`) and
+    /// left to the scans that meet it.
     pub(super) fn build_ahead_job(
         &self,
         at: AtCommit,
@@ -688,21 +687,18 @@ pub(super) fn thread_cpu_ns() -> u64 {
 }
 
 impl Reader {
-    /// PROTOTYPE: the keeper's snapshot, over the memtables `k` names,
-    /// carried into the state `st`: unchanged where the memtables are
-    /// the same, which is a merge; at a freeze, brought current to the
-    /// old live table's end -- a frozen table is complete -- and made the
-    /// table's own, the run's order and so its bounds the same, under a
-    /// live run of nothing; when the seal lands, its base dropped and the
-    /// live runs kept, the base's arena and the values it copied going
-    /// with the frozen table. Nothing else carries.
+    /// The snapshot `s`, over the live table `live` and the frozen ones
+    /// `frozen`, carried into the state `st`: unchanged where the memtables
+    /// are the same; at a freeze, brought current to the old live table's
+    /// end -- a frozen table is complete -- and made the table's own, the
+    /// run's order and so its bounds the same, under a live run of nothing.
+    /// Nothing else carries.
     pub(super) fn carry_snapshot(
         &self,
         s: std::sync::Arc<Snapshot>,
         live: &std::sync::Arc<MemTable>,
         frozen: &[std::sync::Arc<MemTable>],
         st: &State,
-        landing: bool,
     ) -> Option<std::sync::Arc<Snapshot>> {
         let same_mem = std::sync::Arc::ptr_eq(&st.mem, live);
         let same_frozen = st.frozen.len() == frozen.len()
@@ -715,24 +711,6 @@ impl Reader {
             return Some(s);
         }
         debug_assert_eq!(s.bases.len(), frozen.len(), "a base a frozen table");
-        // The live runs hold the live table's entries alone, so a landing
-        // that keeps the live table keeps them and their bounds, and drops
-        // the bases that named the tables it sealed: the oldest, since
-        // seals land in the order they were handed.
-        let retired = frozen.len().wrapping_sub(st.frozen.len());
-        if landing
-            && same_mem
-            && st.frozen.len() < frozen.len()
-            && st
-                .frozen
-                .iter()
-                .zip(&frozen[retired..])
-                .all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
-        {
-            return Some(std::sync::Arc::new(
-                s.with_bases(s.bases[retired..].to_vec()),
-            ));
-        }
         let froze = st.frozen.len() == frozen.len() + 1
             && std::sync::Arc::ptr_eq(&st.frozen[frozen.len()], live)
             && st

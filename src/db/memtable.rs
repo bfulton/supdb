@@ -135,6 +135,9 @@ pub(super) struct StoreBytes {
     /// The bytes of the forms the builder ahead has made and the writer has
     /// not taken (`FormsMade`).
     pub(super) forms_made: AtomicUsize,
+    /// The bytes of the ordered indexes in memory with no file behind them
+    /// yet (`OrdHeld`), and of the ones there was no room to write.
+    pub(super) ords: AtomicUsize,
     /// The handles' memos of decoded groups (`zfile::ZMemo`), the writer's
     /// and the store's own threads' among them, each at the most it may
     /// come to from its first group to its handle's drop (`grant_memo`);
@@ -172,6 +175,37 @@ impl FormsMade {
 impl Drop for FormsMade {
     fn drop(&mut self) {
         self.taken(self.bytes);
+    }
+}
+
+/// An ordered index in memory, in the store's count of them
+/// (`StoreBytes::ords`) until its file is put in its place or the last of
+/// its readers has gone.
+pub(super) struct OrdHeld {
+    own: std::sync::Arc<StoreBytes>,
+    bytes: AtomicUsize,
+}
+
+impl OrdHeld {
+    pub(super) fn new(own: &std::sync::Arc<StoreBytes>, bytes: usize) -> OrdHeld {
+        own.ords.fetch_add(bytes, AtomicOrdering::Relaxed);
+        OrdHeld {
+            own: own.clone(),
+            bytes: AtomicUsize::new(bytes),
+        }
+    }
+}
+
+impl crate::bytes::MapHeld for OrdHeld {
+    fn filed(&self) {
+        let held = self.bytes.swap(0, AtomicOrdering::Relaxed);
+        self.own.ords.fetch_sub(held, AtomicOrdering::Relaxed);
+    }
+}
+
+impl Drop for OrdHeld {
+    fn drop(&mut self) {
+        crate::bytes::MapHeld::filed(self);
     }
 }
 
@@ -277,7 +311,7 @@ impl StoreBytes {
     /// one of them took is in the forms' count and its cache's both, and of
     /// a memory stated a file its writer announced and reads back is in the
     /// plaintext and in what was announced: counted twice, to the safe side.
-    pub(super) fn by_owner(&self) -> [(&'static str, u64); 10] {
+    pub(super) fn by_owner(&self) -> [(&'static str, u64); 11] {
         let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed) as u64;
         let kept = |i: usize| self.pools[i].get().map_or(0, |p| p.counts().0) as u64;
         [
@@ -297,6 +331,7 @@ impl StoreBytes {
                 ld(&self.forms_kept) + ld(&self.forms_over),
             ),
             ("forms being made", ld(&self.forms_made)),
+            ("indexes owed", ld(&self.ords)),
         ]
     }
 
@@ -1345,15 +1380,14 @@ pub(super) struct MemTable {
     /// word points at with `SLIM_FAT`.
     pub(super) slim_entries: bool,
     pub(super) slim: Slab<u64>,
-    /// With `refs`, the second staging arena: a value stays a copy until
-    /// the writer's buffer has carried its record to the file, which is a
-    /// piece of a megabyte at a time, so the chunks of several commits
-    /// wait in an arena together. The writer fills one arena to about a
-    /// piece and turns to the other; an arena is reset -- its pages
-    /// reused -- once no head names a chunk in it and every reader pinned
-    /// before its last chunk was converted has gone, as an index is
-    /// retired (`upkeep_staging`). A head says which arena with
-    /// `REF_ARENA2`.
+    /// With `refs`, the second staging arena: a value stays a copy until the
+    /// writer's buffer has carried its record to the file, which is a piece
+    /// of a megabyte at a time, so the chunks of several commits wait in an
+    /// arena together. The writer fills one arena to about a piece and turns
+    /// to the other; an arena is reset -- its pages reused -- once no head
+    /// names a chunk in it and every reader pinned before its last chunk was
+    /// converted has gone, as an index is retired. A head says which arena
+    /// with `REF_ARENA2`.
     pub(super) vals2: ByteArena,
     pub(super) keys: ByteArena,
     pub(super) vals: ByteArena,
@@ -2544,6 +2578,12 @@ pub(super) struct PieceWords {
     pub(super) n: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The pieces this thread's reads were handed to ask.
+    pub(super) static PIECES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl PieceWords {
     /// No piece's word yet: what `ask` fills, in place. Made where the
     /// read keeps it and never moved: handed back by value from the
@@ -2563,6 +2603,8 @@ impl PieceWords {
     #[inline(always)]
     pub(super) fn ask(&mut self, l0: &[std::sync::Arc<Seg>], key: &[u8]) {
         debug_assert!(self.n == 0, "one read asks its pieces once");
+        #[cfg(test)]
+        PIECES_ASKED.with(|n| n.set(n.get() + l0.len()));
         let mut n = 0;
         for (seg, w) in l0.iter().rev().zip(self.w.iter_mut()) {
             let word = seg.word(key);
@@ -4625,7 +4667,7 @@ pub(super) struct Slot {
     /// the raw form as the fence says.
     pub(super) znopage: AtomicU64,
     /// The memo's hits and misses on this handle's thread, taken at each
-    /// dispatch (`zfile::memo_take`).
+    /// dispatch.
     pub(super) zmemohits: AtomicU64,
     pub(super) zmemomisses: AtomicU64,
     /// The point reads' counts from the memo (`zfile::PointCounts`):
@@ -5317,7 +5359,7 @@ impl Readers {
         s.page.store(to, AtomicOrdering::SeqCst);
     }
 
-    /// Whether `slot` says it holds nothing of any file (`page_idle`).
+    /// Whether `slot` says it holds nothing of any file (`page_idle_at`).
     pub(super) fn page_is_idle_at(&self, s: &Slot) -> bool {
         s.page.load(AtomicOrdering::Relaxed) == u64::MAX
     }
@@ -5338,7 +5380,7 @@ impl Readers {
         self.page_set_at(s, u64::MAX);
     }
 
-    /// The end of `page_idle`: what the reader is lent from here it holds.
+    /// The end of `page_idle_at`: what the reader is lent from here it holds.
     pub(super) fn page_back(&self, slot: usize) {
         self.page_back_at(&self.slots[slot]);
     }

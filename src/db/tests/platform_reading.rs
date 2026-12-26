@@ -1,7 +1,7 @@
 use super::*;
 
 fn fresh(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let dir = crate::scratch::path(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -83,6 +83,17 @@ fn a_landing_beside_the_open_reads_no_platform() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store whose memory limit is moved by this thread alone: the segment
+/// work's thread reads the platform once a second and sizes the store by it
+/// (`Maint::limit_note`), over whatever limit a test had set.
+fn nobody_else_looks() -> Options {
+    Options {
+        publish_in_background: false,
+        upkeep: Upkeep::Inline,
+        ..Options::default()
+    }
+}
+
 /// Every quantity a store takes from the memory limit is taken again from
 /// one that has moved (`Db::limit_moved`): the kept tables' bytes, the
 /// frozen tables', the block cache's own budget, the two pools' caps, what a
@@ -90,7 +101,7 @@ fn a_landing_beside_the_open_reads_no_platform() {
 #[test]
 fn a_moved_limit_moves_all_that_was_sized_by_it() {
     let d = fresh("limit-moved-all");
-    let opts = Options::default();
+    let opts = nobody_else_looks();
     let db = Db::create(&d, opts.clone()).unwrap();
     let s = &db.shared;
     let sized = || {
@@ -139,7 +150,7 @@ fn a_moved_limit_moves_all_that_was_sized_by_it() {
 fn the_others_step_goes_with_the_memory_they_give_back() {
     const MB: u64 = 1 << 20;
     let d = fresh("step-back");
-    let opts = Options::default();
+    let opts = nobody_else_looks();
     let db = Db::create(&d, opts.clone()).unwrap();
     let step = &db.shared.table_pool.2.as_ref().unwrap().step;
     Db::limit_moved(&opts, &db.shared, 1000 * MB);
@@ -289,7 +300,7 @@ fn every_owner_is_out_of_the_memory_stated() {
         unsafe { src.free(block, bytes) };
     }
     let held: Vec<u64> = own.by_owner().iter().map(|(_, n)| n >> 20).collect();
-    assert_eq!(held, [1, 2, 4, 8, 16, 32, 64, 128, 0, 0]);
+    assert_eq!(held, [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0]);
     // The replaced forms, those a pin keeps and those the next publish
     // retires.
     own.forms_kept.store(256 * MB, at);
@@ -298,6 +309,10 @@ fn every_owner_is_out_of_the_memory_stated() {
     assert_eq!(budget(&own).budget, LEAVES - ((255 + 768) << 20));
     own.forms_kept.store(0, at);
     own.forms_over.store(0, at);
+    let ord = OrdHeld::new(&own, 512 * MB);
+    assert_eq!(own.by_owner()[10].1, 512 << 20);
+    assert_eq!(budget(&own).budget, LEAVES - ((255 + 512) << 20));
+    drop(ord);
     assert_eq!(budget(&own).budget, LEAVES - (255 << 20));
 
     // The caches' floors, ten megabytes each, of which they hold two and
@@ -864,8 +879,9 @@ fn past_its_pieces_unplanned(name: &str) -> (PathBuf, Db) {
     assert!(pieces > parts, "the premise, {pieces} pieces over {parts}");
     let (sh, at) = (&db.r.shared, AtomicOrdering::Relaxed);
     let room = sh.table_pool.2.as_ref().unwrap();
-    let held = (sh.in_merge.load(at), sh.in_seal.load(at));
-    assert_eq!((held, room.plan_owed.load(at)), ((0, 0), false));
+    assert_eq!((sh.in_merge.load(at), sh.in_seal.load(at)), (0, 0));
+    // The settle answers before its turn ends, which clears the mark.
+    crate::bytes::wait_for("no plan owed", || !room.plan_owed.load(at));
     assert_eq!(room.plan_asks.load(at), 0);
     (dir, db)
 }
@@ -1063,10 +1079,7 @@ fn a_store_of_memory_files_reads_its_budget_without_them() {
     const STATED: u64 = 4 << 30;
     const FILE: u64 = 300 << 20;
     for paged in [false, true] {
-        let d = std::env::temp_dir().join(format!(
-            "supdb-next-mem-files-{paged}-{}",
-            std::process::id()
-        ));
+        let d = crate::scratch::path(&format!("mem-files-{paged}"));
         let _ = std::fs::remove_dir_all(&d);
         let opts = Options {
             memory_budget: Some(STATED),
@@ -1112,7 +1125,7 @@ fn a_store_of_memory_files_reads_its_budget_without_them() {
 /// its making and at an open, and not of the limit.
 #[test]
 fn a_made_and_an_opened_store_size_the_cache_by_what_is_left() {
-    let d = std::env::temp_dir().join(format!("supdb-next-left-{}", std::process::id()));
+    let d = crate::scratch::path("left");
     let _ = std::fs::remove_dir_all(&d);
     let inject = std::sync::Arc::new(ZInject::new());
     inject.set_room(3 << 30, 2 << 30, 0);
@@ -1137,7 +1150,7 @@ fn a_made_and_an_opened_store_size_the_cache_by_what_is_left() {
 fn a_grant_not_filled_is_out_of_no_tables_room_and_no_step() {
     const MIB: u64 = 1 << 20;
     const LIMIT: u64 = 3 << 30;
-    let d = std::env::temp_dir().join(format!("supdb-next-granted-{}", std::process::id()));
+    let d = crate::scratch::path("granted");
     let _ = std::fs::remove_dir_all(&d);
     let inject = std::sync::Arc::new(ZInject::new());
     inject.set_room(LIMIT, 900 * MIB, 0);
@@ -1178,7 +1191,7 @@ fn a_grant_not_filled_is_out_of_no_tables_room_and_no_step() {
 #[test]
 fn a_table_a_pin_holds_is_out_of_the_tables_room() {
     const LIMIT: u64 = 3 << 30;
-    let d = std::env::temp_dir().join(format!("supdb-next-pinned-{}", std::process::id()));
+    let d = crate::scratch::path("pinned");
     let _ = std::fs::remove_dir_all(&d);
     let inject = std::sync::Arc::new(ZInject::new());
     inject.set_room(LIMIT, 100 << 20, 0);
@@ -1406,7 +1419,7 @@ fn a_replaced_tables_copy_is_left_out_once() {
 /// where no look of the upkeep's keeps it too.
 #[test]
 fn a_frozen_table_is_no_pins() {
-    let d = std::env::temp_dir().join(format!("supdb-next-frozen-{}", std::process::id()));
+    let d = crate::scratch::path("frozen");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         freeze_settles: true,

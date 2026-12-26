@@ -4,10 +4,7 @@ use std::collections::BTreeMap;
 type Model = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
 
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "supdb-next-failed-merge-{name}-{}",
-        std::process::id()
-    ));
+    let d = crate::scratch::path(&format!("failed-merge-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -251,7 +248,10 @@ fn a_store_of_no_partitions_over_a_damaged_piece_goes_on_committing() {
     let scan_and_plan = |db: &mut Db| {
         db.scan(b"", 1, |_, _| ()).unwrap();
         db.with_maint(|m| {
+            // Joined here, and landed by no second look of the plan's.
+            hold_starts(m, true);
             m.idle_plan();
+            hold_starts(m, false);
             while !m.compacting.is_empty() {
                 m.join_merge(0)?;
             }
@@ -314,8 +314,10 @@ fn a_close_answers_a_merge_that_fails_past_its_settle() {
         let mut db = Db::open(&d, opts()).unwrap();
         db.scan(b"", 1, |_, _| ()).unwrap();
         db.with_maint(|m| {
+            hold_starts(m, true);
             m.idle_plan();
             assert_eq!(m.compacting.len(), 1, "premise: a merge in flight");
+            hold_starts(m, false);
             Ok(())
         })
         .unwrap();
@@ -1414,6 +1416,7 @@ fn a_form_file_of_a_merge_in_flight_stays_on_record() {
 #[test]
 fn a_job_found_on_the_way_to_a_sleep_leaves_no_plan_owed() {
     let d = scratch("late-job");
+    SECOND.set(Some(std::time::Duration::from_millis(20)));
     let mut db = Db::create(
         &d,
         Options {
@@ -1557,6 +1560,7 @@ fn a_settle_waits_for_no_while_a_failed_merge_is_held_off() {
 /// due; where the deletes make nothing due the damage is no settle's.
 #[test]
 fn a_merge_an_open_began_over_damage_answers_the_settle_and_no_commit() {
+    SECOND.set(Some(std::time::Duration::from_millis(20)));
     // The ranges in one merge, and each in one of its own, the damaged
     // one's chained from the first's landing.
     for (share, due, cap) in [
@@ -1687,7 +1691,10 @@ fn a_merge_an_open_could_not_begin_refuses_no_commit() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// `Db::hold_merge_start`, by the segment work itself.
+/// `Db::hold_merge_start`, by the segment work itself: a plan looks again
+/// where a second merge may run (`Maint::plan_merges`), and lands one it has
+/// begun that ended meanwhile, so a test that counts what a plan began holds
+/// it until it has.
 fn hold_starts(m: &Maint, on: bool) {
     Db::set_hold(&m.shared.merge_hold, MERGE_HOLD_START, on);
 }
@@ -1724,8 +1731,11 @@ fn a_merge_chained_from_a_seals_beside_an_opens_is_asked_for() {
                 crate::bytes::wait_for("both to finish", || {
                     m.compacting.iter().all(|c| c.handle.is_finished())
                 });
+                hold_starts(m, true);
                 m.collect();
-                Ok(m.compacting.iter().map(|c| c.unasked).collect::<Vec<_>>())
+                let chained = m.compacting.iter().map(|c| c.unasked).collect::<Vec<_>>();
+                hold_starts(m, false);
+                Ok(chained)
             })
             .unwrap();
         assert!(!chained.is_empty(), "premise: a merge chained");
@@ -1754,8 +1764,11 @@ fn a_join_between_an_opens_merges_asks_for_none() {
             assert!(m.compacting.iter().all(|c| c.join), "premise");
             assert_eq!(m.compacting.len(), 1, "premise: a join in flight");
             crate::bytes::wait_for("it to finish", || m.compacting[0].handle.is_finished());
+            hold_starts(m, true);
             m.collect();
-            Ok(m.compacting.iter().map(|c| c.unasked).collect::<Vec<_>>())
+            let chained = m.compacting.iter().map(|c| c.unasked).collect::<Vec<_>>();
+            hold_starts(m, false);
+            Ok(chained)
         })
         .unwrap();
     assert!(!chained.is_empty(), "premise: a merge chained");
@@ -1813,6 +1826,85 @@ fn a_store_that_owes_its_opens_merges_is_not_idle() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A look of the segment work at itself (`Maint::second_look`) made at `now`
+/// behind what its turn does first, and whether it slept: a sleep ends at
+/// once.
+fn look_slept(m: &mut Maint, now: std::time::Instant) -> bool {
+    let slept = |m: &Maint| {
+        let idle = &m.shared.idle;
+        idle.sleeps.load(AtomicOrdering::Relaxed) + idle.clock_sleeps.load(AtomicOrdering::Relaxed)
+    };
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let before = slept(m);
+    m.idle_plan();
+    m.sweep_spares();
+    m.run_spare_look();
+    std::thread::current().unpark();
+    m.second_look_due(now, &rx);
+    slept(m) > before
+}
+
+/// An open owes merges only where it finds a range due by its deletes: a
+/// store made, or opened with nothing due, sleeps at the second look that
+/// finds it at rest, ahead of the second an open's merges wait for.
+#[test]
+fn an_open_that_finds_nothing_due_sleeps_at_its_second_look() {
+    let d = scratch("dead-none-owed");
+    let opened = |db: &mut Db, what: &str| {
+        db.with_maint(|m| {
+            m.quiet_looks = 0;
+            m.opened();
+            assert!(m.open_plan.is_none(), "{what}");
+            let now = std::time::Instant::now();
+            assert!(!look_slept(m, now), "{what}: asleep at one look");
+            assert!(look_slept(m, now), "{what}: awake past two");
+            Ok(())
+        })
+        .unwrap()
+    };
+    let mut db = Db::create(&d, opts()).unwrap();
+    opened(&mut db, "a store made");
+    write(&mut db, &mut Model::new(), 0..100, 0);
+    db.flush().unwrap();
+    drop(db);
+    let mut db = Db::open(&d, opts()).unwrap();
+    assert!(db.levels().0 > 0, "premise: a store with segments");
+    opened(&mut db, "a store with nothing due");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The merges an open finds due are begun once the store has been open for
+/// `OPEN_PLAN_AFTER`: at no look ahead of it, at none of which the segment
+/// work sleeps, and at the first look past it.
+#[test]
+fn an_opens_merges_wait_until_it_has_been_open_for_a_while() {
+    let (d, mut db) = due_and_unmerged("dead-owed-found", MERGE_BYTES_CAP);
+    db.with_maint(|m| {
+        let before = std::time::Instant::now();
+        m.opened();
+        let at = m.open_plan.expect("a range is due");
+        assert!(at >= before + OPEN_PLAN_AFTER);
+        assert!(at <= std::time::Instant::now() + OPEN_PLAN_AFTER);
+        let short = std::time::Duration::from_nanos(1);
+        for _ in 0..3 {
+            assert!(!look_slept(m, at - short), "asleep over merges owed");
+        }
+        assert!(m.compacting.is_empty(), "begun ahead of its time");
+        hold_starts(m, true);
+        assert!(!look_slept(m, at));
+        assert!(!m.compacting.is_empty(), "not begun at its time");
+        hold_starts(m, false);
+        assert!(m.open_plan.is_none(), "owed past its beginning");
+        Ok(())
+    })
+    .unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.levels(), (6, 0));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The merges a store was opened with wait while a seal's segments are
 /// published and not durable: what they publish would name those.
 #[test]
@@ -1822,7 +1914,9 @@ fn an_opens_merges_wait_for_a_seal_between_its_phases() {
         db.with_maint(|m| {
             let now = std::time::Instant::now();
             m.open_plan = Some(now);
+            hold_starts(m, true);
             m.open_look(now);
+            hold_starts(m, false);
             Ok((m.open_plan.is_none(), m.compacting.len()))
         })
         .unwrap()
@@ -2162,8 +2256,12 @@ fn a_join_waits_for_the_merge_that_is_due() {
             crate::bytes::wait_for("the merge's end", || m.merge_finished());
             // No read since the last landing, or this one plans for it.
             m.chain_life = m.scan_life();
+            // Landed by the plan's own second look, it would have the join
+            // begun behind it at once.
+            hold_starts(m, true);
             m.collect();
             let begun = m.compacting.iter().map(|c| c.inputs.len()).sum::<usize>();
+            hold_starts(m, false);
             let _op = m.op();
             m.join_compact()?;
             Ok((begun, m.segs().iter().filter(|s| s.bare).count()))

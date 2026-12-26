@@ -15,7 +15,7 @@ use supdb::{Db, Options, Reader, SyncPolicy};
 mod common;
 mod cutfs;
 
-use common::{scratch, vf};
+use common::{scratch, vf, Go};
 
 const KEYS: u64 = 400;
 
@@ -404,24 +404,6 @@ fn names_a_segment(d: &Path, p: &Path) -> bool {
         && !common::seg_names(d).is_empty()
 }
 
-/// What lifts a hold of the layer's, by its drop too: a test that fails with
-/// the hold standing lets go of the thread it parked, whose wait would else
-/// run out inside the layer, where a panic ends the whole binary.
-#[derive(Default)]
-struct Go(Arc<AtomicBool>);
-
-impl Go {
-    fn lift(&self) {
-        self.0.store(true, SeqCst);
-    }
-}
-
-impl Drop for Go {
-    fn drop(&mut self) {
-        self.lift();
-    }
-}
-
 /// The copies standing once the seal's own of the frozen table has gone
 /// with the table, which a landing retires and a look behind the last pin
 /// frees: what is left is the segments'. Read again behind the count, whose
@@ -658,11 +640,11 @@ fn a_reader_reads_on_as_the_files_take_their_copies_places() {
     // The reader stands and the memory is given back: it reads the files.
     let copies = db.copies_watch();
     assert_eq!(segments_copies(&copies), 0, "charged past the swap");
+    // Its index a moment later, written behind the flush.
     #[cfg(not(supdb_emulated))]
-    assert!(
-        mapped(&d) >= 2,
-        "the segment and its index, from their files"
-    );
+    common::wait_for("the segment and its index, from their files", || {
+        mapped(&d) >= 2
+    });
     let from = reads.load(SeqCst);
     common::wait_for("reads from the file", || reads.load(SeqCst) > from + 1000);
     stop.store(true, SeqCst);
@@ -672,6 +654,45 @@ fn a_reader_reads_on_as_the_files_take_their_copies_places() {
     drop(db);
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A flush answered from copies, with the store closed or checkpointed ahead
+/// of the segment's sync: the segment is lent from its file by the time the
+/// indexes owed are written, so its own is, and no open composes it.
+#[test]
+fn a_segment_lent_from_a_copy_has_its_index_at_the_close_and_a_checkpoint() {
+    for by in ["close", "checkpoint"] {
+        let (d, c) = (scratch("copy-ords"), common::scratch_name("copy-ords-to"));
+        let opts = common::files(Options::default());
+        let (s, mut db, go) = a_held_flush(&d, opts.clone(), false, |_| ());
+        common::wait_for("the copy", || db.seal_waits().landings_copied == 1);
+        assert_eq!(db.seal_waits().copies_back, 0, "premise: lent from it");
+        // Its index waits for the file too, however late it is.
+        let owed = std::time::Instant::now();
+        common::wait_for("an index late", || owed.elapsed().as_millis() > 1200);
+        let w = db.seal_waits();
+        assert_eq!((w.ords_owed, w.ords_behind), (1, 0), "{by}");
+        go.lift();
+        let at = match by {
+            "close" => {
+                db.close().unwrap();
+                &d
+            }
+            _ => {
+                db.checkpoint(&c).unwrap();
+                drop(db);
+                &c
+            }
+        };
+        drop(s);
+        let db = Db::open(at, opts).unwrap();
+        assert_eq!(db.ord_rebuilt(), 0, "{by}");
+        assert!(wrong(&db.reader().unwrap(), KEYS).is_empty(), "{by}");
+        drop(db);
+        for d in [&d, &c] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
 }
 
 /// The directory's sync of the segment's name comes behind the publish from

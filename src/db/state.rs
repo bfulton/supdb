@@ -205,20 +205,25 @@ pub(super) struct State {
     /// the partitions there is a price that grows with the store.
     pub(super) part_totals: PartTotals,
     /// Whether every level-0 piece is aligned to a partition -- its fence
-    /// one partition's -- so a read finds the pieces over its key by
-    /// binary search instead of a walk over all of them; see
-    /// `pieces_over`. Refreshed by `sort_segs`.
+    /// one partition's -- and with it which order the pieces of `segs` have
+    /// (`sort_segs`, which refreshes it): by range and then by age, or by
+    /// age alone.
     pub(super) l0_aligned: bool,
     /// How many of `segs` are partitions, which sort first.
     pub(super) parts: usize,
-    /// Each partition's run of pieces in `segs[parts..]`, by the
-    /// partition's place, where every piece is aligned to one
-    /// (`l0_aligned`); empty where no piece stands or one is unaligned,
-    /// and then a read consults them all. What `pieces_aligned_over`
-    /// finds by two searches of the pieces, taken once where the segments
-    /// are published (`State::placing`) for the point read that asks at
-    /// every key (`pieces_placed`, `Reader::read_placed`).
+    /// Each partition's run of pieces, by the partition's place: in
+    /// `segs[parts..]` where every piece is aligned to one (`l0_aligned`),
+    /// and in `placed` otherwise; empty where no piece stands or no
+    /// partition does, and then a read consults every piece there is.
+    /// Taken once where the segments are published (`State::placing`) for
+    /// the point read that asks at every key (`pieces_placed`,
+    /// `Reader::read_placed`).
     pub(super) piece_runs: Vec<(u32, u32)>,
+    /// The pieces that meet each partition's range, oldest first, one
+    /// partition's after another's, where a piece is aligned to none: such
+    /// a piece is in the run of every partition it meets. Empty where every
+    /// piece is aligned.
+    pub(super) placed: std::sync::Arc<[std::sync::Arc<Seg>]>,
     /// The upper fence of every partition but the last, which has none,
     /// as a word and a length (`fence_word`), for the point read's search
     /// (`State::part_of`); empty where a
@@ -460,6 +465,8 @@ impl State {
         #[cfg(test)]
         PARTS_READ.with(|n| n.set(n.get() + 1));
         let bytes = self.forms_bytes.load(AtomicOrdering::Relaxed);
+        // Its second hold on the pieces first, or none reads as its last.
+        self.placed = Default::default();
         if *room > 0 {
             let last = |s: &&std::sync::Arc<Seg>| std::sync::Arc::strong_count(s) == 1;
             let segs = self.segs.iter().filter(last).map(|s| s.file_bytes());
@@ -809,6 +816,7 @@ pub(super) struct Shared {
     pub(super) ahead_cold: AtomicU64,
     /// Ordered indexes the open rebuilt from their segments
     /// (`Seg::open_ord`); see `Db::ord_rebuilt`.
+    #[cfg(feature = "testing")]
     pub(super) ord_rebuilt: AtomicU64,
     /// Ordered indexes a live store rebuilt as it installed a segment it
     /// wrote, a seal's, a merge's or a promotion's; see
@@ -1054,7 +1062,7 @@ pub(super) struct Shared {
     /// measurement cannot make that mistake.
     pub(super) form_takes: AtomicU64,
     /// Partitions whose forms were carried across a merge that rewrote
-    /// them over the same keys; see `carry_forms`.
+    /// them over the same keys.
     pub(super) forms_rebased: AtomicU64,
     /// Sparse forms kept across such a rewrite with their deltas' cuts
     /// resolved again, and the deltas resolved
@@ -1114,6 +1122,9 @@ pub(super) struct Shared {
     /// covered sequence, so one ordered index's name.
     #[cfg(test)]
     pub(super) twin_next_merge: std::sync::atomic::AtomicU8,
+    /// How long a second of the segment work's clock is ([`SECOND`]).
+    #[cfg(test)]
+    pub(super) second: Option<std::time::Duration>,
     #[cfg(test)]
     pub(super) last_merge_first: AtomicU64,
     /// The merge outputs whose writers started a helper.
@@ -1169,8 +1180,9 @@ pub(super) struct Shared {
     /// waits out (`Reader::settle_idle`); `usize::MAX` until the open has
     /// claimed it.
     pub(super) writer_pin: AtomicUsize,
-    /// The closes scans began over a shared live table no handle wrote,
-    /// and those settled (`Reader::leave_idle`): `Db::share_idle_counts`.
+    /// The closes scans began over a shared live table no handle wrote, and
+    /// those settled (`Reader::leave_idle`): `Stats::share_closed` and
+    /// `Stats::share_settled`.
     pub(super) share_idle: [AtomicU64; 2],
     /// Whether the store shares its live table on demand
     /// (`Options::shares`), resolved at the open.
@@ -1269,6 +1281,9 @@ pub(super) struct Shared {
     /// What the segment work did, wherever it runs: see `SealWaits`, and
     /// the nanoseconds of each landing and each merge's landing.
     pub(super) seal_counts: SealCounts,
+    /// The ordered indexes landed or composed by an open whose files are
+    /// not written yet (`Options::ords_behind`).
+    pub(super) ords: std::sync::Arc<OrdsOwed>,
     /// A flush's drain stamped step by step (`SUPDB_DRAIN_STEPS`).
     pub(super) drain_steps: DrainSteps,
     /// Seals handed to the segment work and not yet durable, and whether a
@@ -1315,8 +1330,8 @@ pub(super) struct Shared {
     /// whether one did (`Db::seal_landing_hold_expired`).
     #[cfg(feature = "testing")]
     pub(super) seal_landing_bound: std::sync::Mutex<(Option<std::time::Instant>, bool)>,
-    /// A test's: the seal threads waiting at a hold of `SEAL_HOLD_LANDING`
-    /// or `SEAL_HOLD_SYNC` (`Reader::seals_at_landing_hold`).
+    /// A test's: the threads waiting at a hold of `SEAL_HOLD_LANDING`,
+    /// `SEAL_HOLD_SYNC` or `SEAL_HOLD_ORDS` (`Reader::seals_at_landing_hold`).
     #[cfg(feature = "testing")]
     pub(super) seals_at_landing: AtomicUsize,
     /// A test's: the clock of `Maint::failing` stopped while set: a range
@@ -3087,8 +3102,8 @@ impl<T> RetireList<T> {
 
     /// An item's bytes counted (`RetireList::weight`), ahead of its push:
     /// with it from here on where an item before it that keeps the same thing
-    /// has them counted already (`RetireList::counted_by`), and as waiting for a
-    /// pin again where that one was handed over.
+    /// has them counted already (`RetireList::counted_by`), and as waiting
+    /// for a pin again where that one was handed over.
     #[inline]
     fn weigh(&self, item: &T) {
         let bytes = (self.weight)(item);
@@ -3793,6 +3808,17 @@ impl Shared {
         &self.table_pool.3
     }
 
+    /// `second`, a wait of one second on the segment work's clock, as long
+    /// as the store's test says it is ([`SECOND`]).
+    #[inline(always)]
+    pub(super) fn second(&self, second: std::time::Duration) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(of_test) = self.second {
+            return of_test;
+        }
+        second
+    }
+
     /// A test's (`twin_next_merge`): the id a merge output is named by,
     /// the output's own or, where the test asked for the twin, the one
     /// before it's.
@@ -4099,6 +4125,13 @@ impl Shared {
             let spare = unsafe { Box::from_raw(p) };
             let _ = vault::remove_file(*spare);
         }
+    }
+
+    /// Whether the store last advised its segment mappings for reads far
+    /// apart (`Reader::advise`).
+    #[inline(always)]
+    pub(super) fn advised_far(&self) -> bool {
+        self.advice.load(AtomicOrdering::Relaxed) & ADVICE_FAR != 0
     }
 
     /// Every wait's floor (`Reader::set_wait_floor`).

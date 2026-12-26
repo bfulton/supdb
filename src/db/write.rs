@@ -45,7 +45,7 @@ const HEARD_MAX: usize = 16;
 
 impl Db {
     /// Buffered until `commit`; visible to this handle's reads immediately,
-    /// which is the read-your-writes contract `Store::read_all` set.
+    /// so the writer reads its own writes.
     ///
     /// A key longer than [`MAX_KEY_LEN`] bytes or a value longer than
     /// [`MAX_VALUE_LEN`] is refused: nothing of it is written, and the next
@@ -303,6 +303,29 @@ impl Db {
         match names.iter().chain(logs).find(past) {
             Some(n) => Err(err(&format!(
                 "refused: {n} has a number no store counts to; nothing was removed"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// The end each segment the slot taken names (`names`) gives in its name
+    /// held to what the slot covers, `sealed`: every slot covers to the end
+    /// of every segment it names (`manifest_image`), so the log an open
+    /// replays from there holds nothing a segment does. One that covers less
+    /// would have its log read again over its segments, and one that ends
+    /// past it ranks above segments sealed after it.
+    pub(super) fn ends_refusal(
+        dir: &Path,
+        slot: &str,
+        sealed: u64,
+        names: &[String],
+    ) -> Result<()> {
+        let past = |n: &&String| Db::name_end_seq(n).is_some_and(|end| end > sealed);
+        match names.iter().find(past) {
+            Some(n) => Err(err(&format!(
+                "refused: the manifest slot {slot} covers the store up to sequence {sealed} and \
+                 names {}, which ends past it; nothing was removed",
+                vault::shown(dir, n)
             ))),
             None => Ok(()),
         }
@@ -880,11 +903,12 @@ impl Db {
     /// cover: opened with its key section's checksum row read, every key
     /// walked, the first and last held to the range its name gives, and every
     /// value read through its block's checksum; if not, what was wrong first.
-    /// `None` for one that opens and whose blocks carry none, of which that
-    /// cannot be said. A segment another release made is the error. Nothing
-    /// is written: an open asks this before it has decided, so not through
-    /// `Seg::open`, which makes a damaged ordered index again.
-    fn reads_whole(dir: &Path, name: &str) -> Result<Option<Result<()>>> {
+    /// `None` for one whose blocks carry none, of which that cannot be said,
+    /// where its keys read and its block table holds (`Blob::reads_whole`). A
+    /// segment another release made is the error. Nothing is written: an open
+    /// asks this before it has decided, so not through `Seg::open`, which makes
+    /// a damaged ordered index again.
+    pub(super) fn reads_whole(dir: &Path, name: &str) -> Result<Option<Result<()>>> {
         let opened = vault::map(dir.join(name))
             .and_then(|m| Blob::open_with(m, Default::default()).map_err(std::io::Error::from))
             .map_err(|e| Seg::refused(dir, name, e));
@@ -907,7 +931,7 @@ impl Db {
             ))));
         }
         if !blob.block_checksums() {
-            return Ok(None);
+            return Ok(blob.reads_whole(&|| ()).err().map(Err));
         }
         // The limit is a bound the walk never reaches, well under the
         // sum a rank is added to. By the piece under a cipher, whose
@@ -1444,6 +1468,72 @@ impl Db {
         }
     }
 
+    /// Whether the log holds what the slot `older` lacks of the slot taken,
+    /// which covers up to `sealed`: the frames from where `older` covers to
+    /// there. With each segment it names in place (`open_refusals`), that slot
+    /// then still leads to the store, and an open that writes over it asks, to
+    /// know whether the segments it does not name have another copy
+    /// (`Seg::check`). Of a store closed in order it leads nowhere: the log
+    /// file went, or the inputs of a merge.
+    ///
+    /// The log is walked with nothing applied, and that ends at the first
+    /// frame of a log that begins past where `older` covers. A run, or a range
+    /// held, that begins just where the frames leave a gap (`starts`) is taken
+    /// to fill it, and one that begins before the gap is not, as in the open's
+    /// own walk (`cov_at`). What cannot be told counts as reaching: a run
+    /// whose start is not known (`starts` is `None`), a file that fails to be
+    /// read. Damage does not, which refuses an open by that slot too. A
+    /// sequence two files hold is passed over here.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn older_log_reaches(
+        dir: &Path,
+        older: &Manifest,
+        listed: &[String],
+        sealed: u64,
+        starts: Option<&[u64]>,
+    ) -> bool {
+        if older.covered >= sealed {
+            return true;
+        }
+        let Some(starts) = starts else {
+            return true;
+        };
+        let walk = || -> Result<u64> {
+            let chain = Db::log_ids(listed);
+            let (mut at, mut link, mut first) = (older.covered, None, true);
+            for (i, &id) in chain.iter().enumerate() {
+                let prev = i.checked_sub(1).map(|b| chain[b]);
+                let walk = Wal::walk_of(older.place, prev, id, &mut link)?;
+                if matches!(walk, LogWalk::Covered) {
+                    continue;
+                }
+                let ended;
+                (at, _, ended) = Wal::replay(
+                    &Db::wal_path(dir, id),
+                    id,
+                    at,
+                    at,
+                    std::mem::take(&mut first),
+                    walk.place(),
+                    None,
+                    &mut link,
+                    &Default::default(),
+                    |_, _, _, _| {},
+                    |next, upto| Ok(if starts.contains(&next) { upto } else { next }),
+                )?;
+                if ended || at >= sealed {
+                    break;
+                }
+            }
+            Ok(if starts.contains(&at) { sealed } else { at })
+        };
+        walk().map_or_else(
+            |e| e.kind() != std::io::ErrorKind::InvalidData,
+            |at| at >= sealed,
+        )
+    }
+
     /// Where runs of ordered ingest stand, or ranges a run's piece holds,
     /// the open takes them into pieces, writes their ranges and removes
     /// their files as it walks the log (`fill_runs`), before the replay
@@ -1888,11 +1978,11 @@ impl Db {
     /// Replace a key's values with one new value: a delete and an append in
     /// the same batch, so a read after the commit sees the new value alone
     /// and a crash sees both or neither. This is the update YCSB means, and
-    /// what `Store::put` and every single-value engine do; `append` is the
-    /// other verb, and using it for an update piled every Zipfian rewrite
-    /// onto its key until each read walked the pile. A put of a key above
-    /// every key the store holds replaces nothing and is written as an
-    /// append is, so puts in key order are ordered ingest too.
+    /// what every single-value engine does; `append` is the other verb, and
+    /// using it for an update piled every Zipfian rewrite onto its key until
+    /// each read walked the pile. A put of a key above every key the store
+    /// holds replaces nothing and is written as an append is, so puts in key
+    /// order are ordered ingest too.
     ///
     /// A key or a value past the limits `append` names is refused as
     /// `append` refuses it.
@@ -4199,7 +4289,7 @@ impl Db {
                 } else {
                     name
                 };
-                let ordf = write_ord_ahead(&dir, &name, &ord)?;
+                let ordf = shared.home(&dir).land_ord(&name, &ord)?;
                 shared.drain_steps.stamp(4);
                 Db::name_run(&dir, id, &tmp, &name, Some(&shared.no_links))?;
                 shared.drain_steps.stamp(5);
@@ -4263,7 +4353,7 @@ impl Db {
                 } else {
                     name
                 };
-                let ordf = write_ord_ahead(&dir, &name, &ord)?;
+                let ordf = shared.home(&dir).land_ord(&name, &ord)?;
                 shared.drain_steps.stamp(4);
                 Db::name_run(&dir, id, &tmp, &name, Some(&shared.no_links))?;
                 shared.drain_steps.stamp(5);

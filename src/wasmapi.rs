@@ -40,9 +40,8 @@ const MAX_OBJECT: u64 = u32::MAX as u64;
 // Named explicitly rather than left to the default. `env` is what the JS side
 // passes (`instantiate` builds `{ env: host }`), and naming it is what makes
 // these wasm *imports* rather than undefined symbols: on rustc 1.98 the bare
-// block stopped linking with "undefined symbol: supdb_host_read". Nothing in
-// CI builds the wasm module, so that break was invisible until a toolchain
-// update surfaced it here.
+// block stopped linking with "undefined symbol: supdb_host_read".
+// `scripts/check.sh wasm` builds and links the module.
 #[link(wasm_import_module = "env")]
 extern "C" {
     /// Total bytes of the host's object, as the JavaScript number it is
@@ -326,11 +325,14 @@ pub unsafe extern "C" fn supdb_free(ptr: *mut u8, len: u32) {
 
 // ------------------------------------------------------------------ errors --
 
+/// The last failure's words, UTF-8: `supdb_error_len` bytes, until the next
+/// call.
 #[no_mangle]
 pub extern "C" fn supdb_error_ptr() -> *const u8 {
     STATE.with(|s| s.borrow().err.as_ptr())
 }
 
+/// The length of the last failure's words.
 #[no_mangle]
 pub extern "C" fn supdb_error_len() -> u32 {
     STATE.with(|s| s.borrow().err.len() as u32)
@@ -343,6 +345,7 @@ pub extern "C" fn supdb_error_kind_ptr() -> *const u8 {
     STATE.with(|s| s.borrow().kind.as_ptr())
 }
 
+/// The length of the last failure's kind.
 #[no_mangle]
 pub extern "C" fn supdb_error_kind_len() -> u32 {
     STATE.with(|s| s.borrow().kind.len() as u32)
@@ -449,6 +452,8 @@ pub extern "C" fn supdb_open_host() -> u32 {
     }
 }
 
+/// Close the reader `h`. A handle that is closed or was never open is left
+/// alone.
 #[no_mangle]
 pub extern "C" fn supdb_close(h: u32) {
     STATE.with(|s| {
