@@ -2084,13 +2084,14 @@ pub struct Options {
     /// The store's, chosen where it is made: a store opens the way its
     /// manifest says it is kept, whatever this says, and a store of files
     /// is not rewritten. A checkpoint of a store kept so is a store of
-    /// files, each copied out. Under `Encryption::Cipher` the files kept
+    /// files: what the data file holds is copied out, and a run's segment,
+    /// a file of the directory's, is linked as a store of files links it. Under `Encryption::Cipher` the files kept
     /// there are the store's envelopes, a segment's, its ordered index's
     /// and its form file's, each an extent under the name it had in the
     /// directory, and the manifest that lists their places is sealed as a
     /// slot is (`vault::Vault::one`); `supdb-cipheronefile` and
     /// `supdb-ingestcipherautoonefile` are those arms. Refused beside the manifest's shape that
-    /// names a segment before its sync (`manifest_pending`), which the
+    /// names a segment before its seal is done (`manifest_pending`), which the
     /// room's reuse rests on. Off; `supdb-onefile` is the arm.
     #[doc(hidden)]
     pub one_file: bool,
@@ -3287,19 +3288,6 @@ impl Options {
     /// the builds at a merge's output finish -- so that no site restates
     /// the option. A conversion's plan asks for the form its partition is
     /// not served in (`Maint::z_start`).
-    /// Whether a build whose file rides the data file's sync
-    /// (`BuildPlan::rides`) syncs it once named all the same
-    /// (`BuildPlan::sync`): a build that drops its output, whose pages are
-    /// written back as it goes, and every build where the partition's raw
-    /// pages are dropped behind the form (`zpages_drop_raw`). A page of the
-    /// data file still dirty at a drop is left in the cache by the advice,
-    /// and at the drop a second on too where nothing has synced the file
-    /// between (`zpages_drop_again`): the build's sync, before the attach
-    /// whose drop it is, is the one the drops stand on.
-    pub(super) fn z_build_syncs(&self, drop_output: bool) -> bool {
-        drop_output || self.zpages_drop_raw
-    }
-
     pub(super) fn z_stride_ask(&self) -> zfile::StrideAsk {
         match self.zpages_stride {
             ZStride::Off | ZStride::Chosen => zfile::StrideAsk::No,
@@ -3635,8 +3623,6 @@ impl Options {
             && !self.adaptive_shape
     }
 
-    /// How a table's blocks are made, for `MemTable::new`.
-    /// How the store's tables make their blocks, from `pool`, the store's.
     /// The cap a fresh shared live table's values take: `shared_table_bytes`
     /// where it is set, and otherwise the seal's `threshold`.
     pub(super) fn shared_cap(&self, threshold: usize) -> usize {
@@ -4194,6 +4180,7 @@ impl Options {
         }
     }
 
+    /// How the store's tables make their blocks, from `pool`, the store's.
     pub(super) fn block_shape(&self, pool: &TablePool) -> BlockShape {
         BlockShape {
             index_populated: self.index_populated,

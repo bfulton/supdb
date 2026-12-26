@@ -638,6 +638,10 @@ mod piece_words;
 #[path = "db/tests/snap_arena.rs"]
 mod snap_arena;
 
+#[cfg(test)]
+#[path = "db/tests/held_sweep.rs"]
+mod held_sweep;
+
 #[cfg(all(test, target_os = "linux", feature = "cipher"))]
 #[path = "db/tests/cipher_looks.rs"]
 mod cipher_looks;
@@ -755,6 +759,9 @@ mod promotions;
 #[cfg(test)]
 #[path = "db/tests/failed_merges.rs"]
 mod failed_merges;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "db/tests/unlinks.rs"]
+mod unlinks;
 
 #[cfg(test)]
 #[path = "db/tests/merges_refused.rs"]

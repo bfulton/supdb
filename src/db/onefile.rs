@@ -1471,14 +1471,6 @@ impl One {
         Ok(())
     }
 
-    /// `ExtFile::ride` for the file under `name`, by a caller that has
-    /// closed it.
-    pub(crate) fn ride(&self, name: &str) {
-        if let Some(e) = self.s().names.get(name) {
-            self.rides(e);
-        }
-    }
-
     /// `b` made a name of the file `a` names, which loses that name: a
     /// rename. A file that had `b` loses it. `None` where `a` is no file
     /// of the table.
@@ -1977,10 +1969,20 @@ impl One {
     /// synced: one file of a copy of the store. `None` where it is no file
     /// of the table.
     pub(crate) fn copy_out(self: &Arc<One>, name: &str, to: &Path) -> Option<Result<u64>> {
+        self.copy_into(name, || OsFile::create_new(to))
+    }
+
+    /// `copy_out` into the file `made` makes once the table has one under
+    /// `name`: a test's is one whose sync fails.
+    fn copy_into(
+        self: &Arc<One>,
+        name: &str,
+        made: impl FnOnce() -> Result<OsFile>,
+    ) -> Option<Result<u64>> {
         let u = self.using(name)?;
         Some((|| {
             let h = ExtFile::over(u, false)?;
-            let out = OsFile::create_new(to)?;
+            let out = made()?;
             let mut buf = vec![0u8; 1 << 20];
             let (mut at, len) = (0u64, h.len());
             while at < len {
@@ -1989,7 +1991,7 @@ impl One {
                 out.write_all_at(&buf[..n], at)?;
                 at += n as u64;
             }
-            out.sync_all()?;
+            out.sync_all().map_err(super::vault::sync_failed)?;
             Ok(len)
         })())
     }
@@ -3474,8 +3476,9 @@ mod tests {
         // A segment no sync has covered is refused.
         let e = one.image(1, &names, &with).unwrap_err();
         assert!(e.to_string().contains("no sync has covered"), "{e}");
-        // Its index rides the segment's sync; a form file written after
-        // it rides nothing yet.
+        // Its index rides the segment's sync; one written after it rides
+        // nothing yet, a form file's name standing for any file beside
+        // a segment.
         let ord = one.make("ord-1.oidx").unwrap();
         ord.write_all_at(&bytes(5000, 10), 0).unwrap();
         ord.ride();
@@ -3491,7 +3494,7 @@ mod tests {
         assert!(one.image(2, &names, &with).is_err());
         seg.sync().unwrap();
         let rows = One::parse(2, &one.image(2, &names, &with).unwrap()).unwrap();
-        assert_eq!(rows.len(), 3, "the form file rode the second sync");
+        assert_eq!(rows.len(), 3, "the third file rode the second sync");
         // A name that is no file of the table is the directory's: left out.
         let rows = One::parse(3, &one.image(3, &["pcs-7.sup".to_string()], &[]).unwrap()).unwrap();
         assert!(rows.is_empty());
@@ -3769,6 +3772,20 @@ mod tests {
             let e = g.write_all_at(&data, 0).unwrap_err();
             assert!(no_room_for(&e), "{e}");
         }
+    }
+
+    /// A copy out of the data file whose own sync fails answers a failed sync,
+    /// of the failure's kind: `/dev/null` takes the writes and has no fsync.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_copy_out_whose_sync_fails_answers_a_failed_sync() {
+        let d = scratch("copy-out-sync");
+        let one = One::create(&d).unwrap();
+        put(&one, "seg-1.sup", &bytes(5000, 43));
+        let null = || OsFile::options().write(true).open("/dev/null");
+        let e = one.copy_into("seg-1.sup", null).unwrap().unwrap_err();
+        assert!(crate::db::vault::is_sync_failure(&e), "unmarked: {e}");
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
     }
 
     /// A move whose copy fails gives back the room it found.

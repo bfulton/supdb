@@ -119,7 +119,7 @@ impl Maint {
                 }
                 // The mapping's pages are no seek's now: out of this
                 // process's tables, and out of the cache where it lets
-                // them go.
+                // them go. An index in memory with no file keeps its own.
                 seg.ord.advise_dontneed();
                 if let Some(name) = Db::ord_name_for(&seg.name) {
                     if let Ok(f) = vault::open(self.dir.join(&name)) {
@@ -2041,14 +2041,6 @@ impl Maint {
         }
     }
 
-    /// The rewarm's thread joined, where a settle
-    /// asks that nothing the segment work started is still running.
-    pub(super) fn z_rewarm_join(&mut self) {
-        if let Some(h) = self.z_rewarm.take() {
-            let _ = h.join();
-        }
-    }
-
     /// The kernel's read of the form files the store asked for, waited
     /// out: the live partitions'
     /// form files on disk, each mapped by its path so the wait holds
@@ -3958,9 +3950,7 @@ impl Maint {
             self.opts.zpages_min_bytes(),
             self.opts.zpages_drop_behind && past,
         );
-        plan.rides = self.opts.one_file;
         plan.drop_output = !past;
-        plan.sync = self.opts.z_build_syncs(plan.drop_output);
         (plan.stride_sparse, plan.stride_sparse_later) = self.z_sparse_now();
         plan.ahead = ZBUILD_AHEAD;
         plan.group_bytes = zpages::ZGROUP_BYTES;
@@ -4823,7 +4813,7 @@ impl Maint {
                     if vault::rename(self.dir.join(&name), &dead).is_ok() {
                         self.spares.push(dead);
                     } else {
-                        let _ = vault::remove_file(self.dir.join(&name));
+                        self.unlink_retired(self.dir.join(&name));
                     }
                     zfile::ZEvents::add(&ev.ahead_recoded, 1);
                 }
@@ -4914,6 +4904,14 @@ impl Maint {
                 return;
             }
         };
+        // One builder of a form file at a time: its temporary name, and under
+        // a cipher its envelope's, are made of the file's name alone.
+        debug_assert!(
+            !(self.z_builder_holds(&seg.name)
+                || self.z_ahead_holds(&seg.name)
+                || self.z_finishing(&seg.name)),
+            "a second build of a form file"
+        );
         let out = self.dir.join(zfile::zpg_name(id, end));
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         // A build ahead leaves the raw form's cache as it found it while
@@ -4935,7 +4933,6 @@ impl Maint {
             self.opts.zpages_min_bytes(),
             self.opts.zpages_drop_behind && (!dormant || past),
         );
-        plan.rides = self.opts.one_file;
         plan.verify = seg.build_verify(&self.shared.store_checks);
         // A conversion's file goes the same way where the option says
         // (`Options::zpages_convert_drops_output`), and is asked back
@@ -4951,13 +4948,6 @@ impl Maint {
         } else {
             self.z_sparse_now()
         };
-        // Where the file rides (`BuildPlan::rides`), only a file written
-        // back as it was built: its pages are on the device and its sync
-        // asks for the flush alone; one kept dirty for the install wrote
-        // its pages in its sync, 50-160 ms each at five million keys on the
-        // thread racing the eviction front. And every build where the raw
-        // pages are dropped behind the form (`Options::z_build_syncs`).
-        plan.sync = self.opts.z_build_syncs(plan.drop_output);
         plan.ahead = ZBUILD_AHEAD;
         plan.group_bytes = zpages::ZGROUP_BYTES;
         // The coding: the selector's pick where it chooses one, taken
@@ -4988,14 +4978,6 @@ impl Maint {
         plan.own_decode = true;
         // A partition's own build -- its first, a retry, a rebuild, a build
         // ahead -- asks what the options ask of the stride form.
-        // A conversion's file is kept, serves at once and was written whole
-        // into the page cache beside the mixes it is bought under: where it
-        // rides, synced here, on the builder's thread, or its pages reach
-        // the device at the kernel's choosing and their flush is the next
-        // commit's to pay.
-        if convert {
-            plan.sync = true;
-        }
         // A conversion asks for the form its partition is not served in:
         // the stride form alone of a block file's, so that a partition the
         // form declines serves on as it was, and nothing of a stride file's.
@@ -5396,7 +5378,7 @@ impl Maint {
                     if vault::rename(&out, &dead).is_ok() {
                         self.spares.push(dead);
                     } else {
-                        let _ = vault::remove_file(&out);
+                        self.unlink_retired(out);
                     }
                     zfile::ZEvents::add(&ev.build_orphaned, 1);
                 }

@@ -1075,15 +1075,6 @@ pub(super) fn stands_in(have: u64, of: u64) -> bool {
     have.saturating_mul(2) >= of
 }
 
-/// The store's segment work: a seal's landing, a merge's and a piece
-/// merge's, a promotion, the manifest that names what is live, and the WAL
-/// files and temp names retired once the manifest covers what they held.
-/// Every change it makes to the live set is published by a
-/// compare-and-swap of the state pointer against whatever is current,
-/// made again over a state another thread published first -- the
-/// writer's publishes change the memtables and nothing this holds -- and
-/// its own handle pins what it reads, so the writer need not be the thread
-/// that runs it.
 /// The thread that makes a pending publish durable beside the seal's fsync
 /// (`Maint::land_readable`, `Options::manifest_pending`): one per segment
 /// work, parked between landings and woken by each. A thread spawned for
@@ -1269,11 +1260,37 @@ pub(super) struct FailedMerge {
 /// again, wrote the same merges at each of its lives and landed none.
 pub(super) const OPEN_PLAN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// A retired file whose unlink failed (`Maint::unlink_retired`): when it is
+/// tried again, and the wait before that, doubled at each failure from the
+/// failed merges' first wait to their most.
+pub(super) struct UnlinkOwed {
+    pub(super) path: PathBuf,
+    pub(super) at: std::time::Instant,
+    pub(super) wait: std::time::Duration,
+}
+
+/// The unlinks owed that one turn of the segment work tries again.
+pub(super) const UNLINKS_A_TURN: usize = 4;
+
+/// The unlinks owed that are kept to be tried again. The names past it are
+/// counted (`Stats::unlinks_failed`) and left to the next open, which
+/// removes every file no manifest names.
+pub(super) const UNLINKS_OWED_MOST: usize = 1024;
+
 /// The wait before a merge that failed is planned again, at its first
 /// failure and at most.
 pub(super) const MERGE_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
 pub(super) const MERGE_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(64);
 
+/// The store's segment work: a seal's landing, a merge's and a piece
+/// merge's, a promotion, the manifest that names what is live, and the WAL
+/// files and temp names retired once the manifest covers what they held.
+/// Every change it makes to the live set is published by a
+/// compare-and-swap of the state pointer against whatever is current,
+/// made again over a state another thread published first -- the
+/// writer's publishes change the memtables and nothing this holds -- and
+/// its own handle pins what it reads, so the writer need not be the thread
+/// that runs it.
 pub(super) struct Maint {
     /// Its view of the store: a slot of the engine's own, pinned for each
     /// of its operations as the writer's is, and tables of its own it
@@ -1286,6 +1303,8 @@ pub(super) struct Maint {
     /// Files retired for the idle tick to unlink, off the path of whoever
     /// waits for the landing that retired them.
     pub(super) spares: Vec<PathBuf>,
+    /// Retired files whose unlink failed, in the order they were retired.
+    pub(super) unlinks_owed: Vec<UnlinkOwed>,
     /// A merge a flush that does not partition started in the background:
     /// collected at the first commit after it finishes, where a merge the
     /// seals start waits for the next seal, since a store that has stopped

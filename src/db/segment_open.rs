@@ -113,7 +113,8 @@ impl Seg {
     /// store's mappings of them unmapped, then the files' clean pages
     /// dropped. Neither changes a byte, and a later read of the raw form
     /// reads them back from the file, which both files' syncs have made the
-    /// device's.
+    /// device's. An index with no file (`OrdIndex::open_in_memory`) keeps its
+    /// memory.
     pub(super) fn drop_raw_pages(&self, dir: &Path, ev: &zfile::ZEvents) {
         self.blob.advise_dontneed();
         self.ord.advise_dontneed();
@@ -429,15 +430,30 @@ impl Seg {
         vault::reworded(&e, format!("segment {}: {e}", vault::shown(dir, name)))
     }
 
-    pub(super) fn open_full(
-        dir: &Path,
-        name: &str,
-        random: bool,
-        advise_ord: bool,
-        verify: bool,
-        row: KeyRow,
-        facts: Option<(BlockedBloom, Tombs)>,
-    ) -> Result<Seg> {
+    /// Whether segment `name`, which a slot names, reads as one: mapped, its
+    /// superblock and its key section's checksum row held, its first and last
+    /// keys in the range its name gives, and nothing written, its ordered
+    /// index not asked for. The row is held where the open holds it and,
+    /// `removes`, where a read would, what is about to go being the one other
+    /// copy; whether it was is the answer.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn check(dir: &Path, name: &str, opts: &Options, removes: bool) -> Result<bool> {
+        let row = match opts.key_check {
+            KeyCheck::AtFirstRead if !removes => KeyRow::Known,
+            KeyCheck::Never => KeyRow::Known,
+            _ => KeyRow::Verify,
+        };
+        Seg::map(dir, name, opts.segment.checksums, row)?;
+        if !Db::holds_keys_of(dir, name, Db::name_fits) {
+            return Err(Seg::refused(dir, name, err(OUT_OF_RANGE)));
+        }
+        Ok(row == KeyRow::Verify)
+    }
+
+    /// Segment `name` mapped and its superblock read, `verify` and
+    /// `row` as `open` has them.
+    fn map(dir: &Path, name: &str, verify: bool, row: KeyRow) -> Result<Blob<MmapBytes>> {
         let src = vault::map(dir.join(name)).map_err(|e| {
             // A manifest naming a segment that is not on disk is a damaged
             // store, not a missing file, and saying so is the difference
@@ -453,8 +469,7 @@ impl Seg {
                 vault::context(e, &format!("segment {shown}"))
             }
         })?;
-        let file_len = crate::bytes::Bytes::len(&src);
-        let blob = Blob::open_with(
+        Blob::open_with(
             src,
             crate::blob::BlobOptions {
                 verify_checksums: verify,
@@ -462,7 +477,20 @@ impl Seg {
                 ..Default::default()
             },
         )
-        .map_err(|e| Seg::refused(dir, name, std::io::Error::from(e)))?;
+        .map_err(|e| Seg::refused(dir, name, std::io::Error::from(e)))
+    }
+
+    pub(super) fn open_full(
+        dir: &Path,
+        name: &str,
+        random: bool,
+        advise_ord: bool,
+        verify: bool,
+        row: KeyRow,
+        facts: Option<(BlockedBloom, Tombs)>,
+    ) -> Result<Seg> {
+        let blob = Seg::map(dir, name, verify, row)?;
+        let file_len = crate::bytes::Bytes::len(blob.source());
         // A plain segment opened outside a phase of point reads keeps
         // the kernel's default advice, which reads around a fault; a
         // paged mapping's envelope is opened advised for reads far
@@ -755,9 +783,10 @@ impl Seg {
     /// or an older release's (`ordindex::SOURCE_SYNCED`) -- is composed again from the
     /// segment's keys exactly as its writer composed it, written synced
     /// under its name, and mapped. The walk is one pass over the key
-    /// section, on an open after a crash and nowhere else. `None`, with
-    /// nothing written, where it is to be composed and `known` says that the
-    /// keys were not verified.
+    /// section, on an open after a crash and nowhere else. Where there is no
+    /// room to write it, the open goes on over the index in memory, and the
+    /// next one composes it again. `None`, with nothing written, where it is
+    /// to be composed and `known` says that the keys were not verified.
     pub(super) fn open_ord(
         dir: &Path,
         name: &str,
@@ -786,7 +815,11 @@ impl Seg {
             Err(e) => e,
         };
         let b = Seg::read_around(blob, random, || Seg::ord_builder(blob, Walk::OrdRebuild))?;
-        write_ord(dir, name, &b.finish_bound_in(row))?;
+        let bytes = b.finish_bound_in(row);
+        if !Seg::ord_written(dir, name, &bytes)? {
+            let ord = crate::ordindex::OrdIndex::open_in_memory(&bytes, blob.keys(), row)?;
+            return Ok(Some((ord, true)));
+        }
         let ord = crate::ordindex::OrdIndex::open_bound(&path, blob.keys(), row).map_err(|e| {
             vault::context(
                 std::io::Error::from(e),
@@ -794,6 +827,25 @@ impl Seg {
             )
         })?;
         Ok(Some((ord, true)))
+    }
+
+    /// An index an open composed again written under its name (`write_ord`), or
+    /// `false` where there was no room for it (`no_room`): a file the store
+    /// can do without refuses no store.
+    #[cold]
+    #[inline(never)]
+    fn ord_written(dir: &Path, name: &str, bytes: &[u8]) -> Result<bool> {
+        match write_ord(dir, name, bytes) {
+            Err(e) if no_room(&e).is_some() => {
+                // Part of one is no index, and the room it takes is the
+                // store's.
+                if let Some(o) = Db::ord_name_for(name) {
+                    let _ = vault::remove_file(dir.join(format!("{o}.tmp")));
+                }
+                Ok(false)
+            }
+            r => r.map(|()| true),
+        }
     }
 
     /// The builder an open composes `blob`'s ordered index in again, every
@@ -835,9 +887,16 @@ impl Seg {
     /// Bloom and tombstone flags its open walked for (`piece_facts`), so the
     /// next open under `KeyCheck::AtFirstRead` takes them from there: a new
     /// file renamed over the old, as an open's rebuild of an index is.
-    pub(super) fn write_facts(dir: &Path, name: &str, seg: &Seg) -> Result<()> {
+    ///
+    /// Where there is no room to write it (`ord_written`) the next open walks
+    /// for the facts again, and the index is handed back for this one.
+    pub(super) fn write_facts(
+        dir: &Path,
+        name: &str,
+        seg: &Seg,
+    ) -> Result<Option<crate::ordindex::IndexBytes>> {
         let Some(bloom) = seg.bloom.as_ref() else {
-            return Ok(());
+            return Ok(None);
         };
         let blob = &seg.blob.0;
         let b = Seg::ord_builder(blob, Walk::WriteFacts)?;
@@ -850,20 +909,27 @@ impl Seg {
         // (`ordindex::SOURCE_AT`), or the open after refuses it.
         let ord =
             crate::ordindex::with_facts(b.finish_bound_in(row), &piece_facts(bloom, tombs, row));
-        write_ord(dir, name, &ord)
+        Ok((!Seg::ord_written(dir, name, &ord)?).then_some(ord))
     }
 
     /// The ordered index taken again from its file, as the open takes it,
     /// once the open has written it again from this piece's keys
     /// (`write_facts`) over one it took that was another piece's: counted
-    /// as rebuilt (`Db::ord_rebuilt`).
-    pub(super) fn retake_ord(&mut self, dir: &Path, name: &str, advise_ord: bool) -> Result<()> {
+    /// as rebuilt (`Db::ord_rebuilt`). From `unwritten` where there was no
+    /// room for it, the file being the other piece's still.
+    pub(super) fn retake_ord(
+        &mut self,
+        dir: &Path,
+        name: &str,
+        advise_ord: bool,
+        unwritten: Option<crate::ordindex::IndexBytes>,
+    ) -> Result<()> {
         let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
-        let mut ord = crate::ordindex::OrdIndex::open_bound(
-            &dir.join(oname),
-            self.blob.0.keys(),
-            key_row_crc(&self.blob.0)?,
-        )?;
+        let (keys, row) = (self.blob.0.keys(), key_row_crc(&self.blob.0)?);
+        let mut ord = match unwritten {
+            Some(b) => crate::ordindex::OrdIndex::open_in_memory(&b, keys, row)?,
+            None => crate::ordindex::OrdIndex::open_bound(&dir.join(oname), keys, row)?,
+        };
         if let Some(first) = self.blob.0.key_at(0) {
             ord.learn_prefix(first);
         }
@@ -889,11 +955,12 @@ impl Seg {
     /// index the open rebuilt from its keys, read unverified, is opened
     /// again so. The ordered index itself is checked at the open, as every
     /// open checks it. Out of line of every other open.
-    #[inline(never)]
+    ///
     /// `damage` is where a failure of one of its pieces is kept for the
     /// store (`StoreChecks`), and `carried` the checks the same file's reader
     /// under another name made, a promotion's: taken over, what was
     /// verified and what failed under them stands.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_first_read(
         dir: &Path,
@@ -914,11 +981,13 @@ impl Seg {
             let mut seg =
                 Seg::open_full(dir, name, false, advise_ord, verify, KeyRow::Verify, None)?;
             seg.ord_rebuilt |= rebuilt;
+            let mut unwritten = None;
             if walked {
-                Seg::write_facts(dir, name, &seg).map_err(|e| Seg::refused(dir, name, e))?;
+                unwritten =
+                    Seg::write_facts(dir, name, &seg).map_err(|e| Seg::refused(dir, name, e))?;
             }
             if misbound && !seg.ord_rebuilt {
-                seg.retake_ord(dir, name, advise_ord)
+                seg.retake_ord(dir, name, advise_ord, unwritten)
                     .map_err(|e| Seg::refused(dir, name, e))?;
             }
             if random {

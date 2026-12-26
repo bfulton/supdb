@@ -267,7 +267,7 @@ pub struct ZCounts {
     /// a walk of the partition's records by the kernel's count, or the
     /// test's seam in its place.
     pub cover_looks: u64,
-    /// Form files synced once named, on their build's thread.
+    /// Form files synced before they were named, on their build's thread.
     pub build_synced: u64,
     /// Drops of a build's own output held to the kernel's count and asked
     /// again because the count after found pages left: a cold envelope's
@@ -687,6 +687,12 @@ pub struct Stats {
     pub upkeep_look_lives: u64,
     /// Replaced tables the published state keeps for that look.
     pub replaced_kept: usize,
+    /// Files the store retired whose unlink failed, over its life.
+    pub unlinks_failed: u64,
+    /// Of those, the ones still there, to be tried again at waits that
+    /// double. A store closed with some leaves them to its next open, which
+    /// removes every file no manifest names.
+    pub unlinks_owed: u64,
     /// What a store kept in one file has done with its data file, or
     /// `None` for a store of files (`Options::one_file`).
     pub one: Option<OneCounts>,

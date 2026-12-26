@@ -622,15 +622,6 @@ pub(crate) fn select_lower_bound(n: usize, below: impl Fn(usize) -> bool) -> usi
     lo + usize::from(len == 1 && below(lo))
 }
 
-/// PROTOTYPE: the lines a walk of block `b` from rank `from` for `n`
-/// entries touches first, by the block's form: a copy's or a sparse
-/// block's buffers, and the partition's records a sparse or clean walk
-/// streams. Nothing is waited for, and a block not yet built has nothing
-/// to fetch.
-/// PROTOTYPE: a form's own buffers pulled toward the core, without the
-/// partition's records a walk would also want: what a splice needs,
-/// whose lower bound over the entries and the keys is six dependent
-/// misses into two cold allocations.
 /// The wide form in a slot, for writing, and `None` for any other form or
 /// an empty slot. The slot is looked at through a shared borrow first:
 /// `Arc::make_mut` proves its uniqueness with a locked exchange on the
@@ -645,6 +636,10 @@ pub(super) fn wide_mut(slot: &mut Option<std::sync::Arc<Cached>>) -> Option<&mut
     }
 }
 
+/// PROTOTYPE: a form's own buffers pulled toward the core, without the
+/// partition's records a walk would also want: what a splice needs,
+/// whose lower bound over the entries and the keys is six dependent
+/// misses into two cold allocations.
 pub(super) fn prefetch_form(form: &Cached) {
     match form {
         Cached::Block(blk) => blk.prefetch(),
@@ -653,10 +648,6 @@ pub(super) fn prefetch_form(form: &Cached) {
     }
 }
 
-/// A copy's claim to be its block's records answers for the key sequence of
-/// the partition its build read and no other (`KeySeq`): the walk's start takes the entry by its rank on
-/// that answer alone (`Reader::splice_run`'s compare covers the patch, so no
-/// store state the tests build tells the two apart there).
 /// A scan that ends at a key walks a page at a time and stops in the page
 /// its end is in: what it walks past the end is counted, since its answer is
 /// the same however far it goes on.

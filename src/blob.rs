@@ -1888,7 +1888,6 @@ impl<B: Bytes> Blob<B> {
         }
     }
 
-    /// Number of distinct keys.
     /// Blocks decompressed so far by this reader.
     pub fn decodes(&self) -> u64 {
         self.decodes.load(AtomicOrdering::Relaxed)
@@ -1904,6 +1903,7 @@ impl<B: Bytes> Blob<B> {
         self.id.0
     }
 
+    /// Number of distinct keys.
     pub fn keys(&self) -> usize {
         match &self.index {
             Index::Flat { idx, .. } => idx.len(),

@@ -201,11 +201,6 @@ pub(super) enum Reject {
     Identity(String),
 }
 
-/// The stored filter `words`, held to the running engine: the trailer's
-/// signature and parameters are the engine's, the words are the size the
-/// engine builds for `nkeys`, and every key of `fence` tests present. Each
-/// failure is an identity refusal, since the file is whole and of something
-/// this engine does not compute.
 /// A form file's filter, with the hash its words were taken by
 /// (`Blob::key_hash`) settled where the file opens: a read's ask of it
 /// tests the one tag that says the filter is there and how a key reaches
@@ -252,6 +247,11 @@ impl ZFilter {
     }
 }
 
+/// The stored filter `words`, held to the running engine: the trailer's
+/// signature and parameters are the engine's, the words are the size the
+/// engine builds for `nkeys`, and every key of `fence` tests present. Each
+/// failure is an identity refusal, since the file is whole and of something
+/// this engine does not compute.
 fn engine_filter(
     t: &Trailer,
     words: &[u8],
@@ -576,7 +576,12 @@ fn coded_record_to<F: FnMut(&[u8], &[u8])>(
     Ok(true)
 }
 
-/// A position in a covered partition (3.10), for the merge that walks a
+/// The bytes of the next entry's page a cursor asks for at the last group
+/// of a page: the header, the directory and
+/// the start of the first group, sixteen lines.
+const ZGROUP_AHEAD: usize = 1024;
+
+/// A position in a covered partition, for the merge that walks a
 /// partition a key at a time beside the pieces over it
 /// (`Reader::scan_merged`): the entry the rank falls in, its group held in
 /// the cursor's own buffer across the calls that walk it, the record's
@@ -590,11 +595,6 @@ fn coded_record_to<F: FnMut(&[u8], &[u8])>(
 /// The cursor holds the thread's group buffer for its life; a read of a
 /// covered partition made inside the walk makes a buffer of its own, as a
 /// callback's nested read does.
-/// The bytes of the next entry's page a cursor asks for at the last group
-/// of a page: the header, the directory and
-/// the start of the first group, sixteen lines.
-const ZGROUP_AHEAD: usize = 1024;
-
 pub(super) struct ZCursor<'a> {
     memo: &'a ZMemo,
     zfile: &'a ZFile,
@@ -5782,14 +5782,14 @@ impl ZFile {
             + self.stride().map_or(0, StrideBody::heap_bytes)
     }
 
-    /// A group's decode begun: whether it is the one in sixteen this
-    /// thread counts (`ZFile::decodes16`), with its start where this form
-    /// file times the decodes it counts (`ZFile::time_decodes`).
     /// The decoder this file's block-coded groups are decoded by.
     fn dec(&self) -> Dec {
         Dec::of(self.own_decoder, self.flat_decoder).with_slack(self.flat_slack)
     }
 
+    /// A group's decode begun: whether it is the one in sixteen this
+    /// thread counts (`ZFile::decodes16`), with its start where this form
+    /// file times the decodes it counts (`ZFile::time_decodes`).
     fn decode_tick(&self) -> (bool, Option<std::time::Instant>) {
         thread_local! {
             static TICK: Cell<u32> = const { Cell::new(0) };
@@ -6731,7 +6731,7 @@ pub(super) struct ZEvents {
     /// Looks at whether a partition's records stand in for its form file
     /// (`ZCounts::cover_looks`).
     pub cover_looks: AtomicU64,
-    /// Form files synced once named (`ZCounts::build_synced`).
+    /// Form files synced by their build (`ZCounts::build_synced`).
     pub build_synced: AtomicU64,
     /// Drops of a build's own output asked again, and held drops that met
     /// their bound with pages left (`ZCounts::drops_again`,
@@ -7098,8 +7098,7 @@ pub(super) struct Built {
     pub wall_us: u64,
     pub cpu_us: u64,
     pub majflt: u64,
-    /// The file's sync once named, microseconds (`BuildPlan::sync`); zero
-    /// where it was not asked for.
+    /// The file's sync, before its name, microseconds.
     pub sync_us: u64,
     /// The body and coding the file holds.
     pub coding: FileCoding,
@@ -7407,6 +7406,11 @@ trait PieceSink {
     fn put(&mut self, at: u64, piece: &[u8]) -> Result<()>;
 }
 
+/// The file a build's writer makes under the temporary name, kept for the
+/// build's syncs through it (`name_built`); made again where a stride
+/// writer's late decline hands the name to the block body's.
+type WriterFile = std::cell::RefCell<Option<super::vault::File>>;
+
 /// The build's sink: a piece written to the file whole, and handed to the
 /// device with a hint at once, nothing waited for -- or, where the file is
 /// to stay out of the page cache (`BuildPlan::drop_output`), the piece
@@ -7414,11 +7418,6 @@ trait PieceSink {
 /// file are cached at once: a build ahead beside a raw form that fits, whose
 /// dirty pages pushed the raw form's out until the file was dropped whole
 /// at its end, and the raw form's refaults read as the group's pressure.
-/// The file a build's writer makes under the temporary name, kept for the
-/// build's syncs through it (`name_built`); made again where a stride
-/// writer's late decline hands the name to the block body's.
-type WriterFile = std::cell::RefCell<Option<super::vault::File>>;
-
 struct FileSink<'a> {
     file: &'a super::vault::File,
     drop: bool,
@@ -7750,24 +7749,6 @@ pub(super) struct BuildPlan {
     /// controller has not bought, beside a raw form that fits its budget,
     /// whose reads want the cache the file would take.
     pub drop_output: bool,
-    /// The store is kept in one file, whose manifest lists a file only
-    /// once a sync of the data file has covered it: the build's file rides
-    /// that sync (`vault::ride`) and syncs nothing of its own before its
-    /// name, which a store of files makes durable at the directory's next
-    /// sync (`name_built`).
-    pub rides: bool,
-    /// Where the file rides (`rides`), it is synced (`fdatasync`) once it
-    /// has its name all the same, on the build's own thread: its pages
-    /// reach the device by `sync_file_range`, which asks for no flush of
-    /// the device's write-back cache, and the next fsync anyone issues pays
-    /// that flush. The sync asks for that flush alone, and its error is the
-    /// file's: a build that drops its output read every writeback error as
-    /// it dropped each piece (`drop_written_range`), so a flush that fails
-    /// is one a crash may tear the file over, and a file a crash tore is a
-    /// file found on disk, checked page by page as its reads first touch it
-    /// and built again where a page is refused. A file that does not ride
-    /// is synced before its name whatever this says.
-    pub sync: bool,
     /// The store's test seams (`Options::zpages_inject`), of which a build
     /// reads the drops it is not to ask (`ZInject::skip_drops`).
     pub inject: Option<std::sync::Arc<ZInject>>,
@@ -7841,8 +7822,6 @@ impl BuildPlan {
             hold: None,
             life: None,
             drop_output: false,
-            rides: false,
-            sync: false,
             inject: None,
             stride: StrideAsk::No,
             stride_spans: None,
@@ -7907,8 +7886,8 @@ impl BuildPlan {
 /// build and loop the rebuild.
 ///
 /// The file is written to `out` with `.tmp` appended, in pieces, the
-/// resident part and the trailer last, and renamed into place, unsynced: a
-/// derived file the store regenerates. The raw records are dropped from the
+/// resident part and the trailer last, synced and renamed into place
+/// (`name_built`). The raw records are dropped from the
 /// page cache behind the walk, a window at a time, where the plan says so.
 ///
 /// A partition is declined, with no file written, for a record region
@@ -8257,15 +8236,6 @@ fn name_built(
     mut b: Built,
     written: Option<super::vault::File>,
 ) -> Result<Outcome> {
-    // Every sync of the file through the handle its writer wrote it by,
-    // its result the build's: an open made after the writes is a
-    // description the kernel owes no error of theirs to.
-    let sync_written = || {
-        written
-            .as_ref()
-            .ok_or_else(|| super::err("z build: the writer's file is not kept"))
-            .and_then(|f| f.sync_data())
-    };
     // The cancel's last look, before the file gets its name; a build past
     // it renames whatever landed meanwhile, and the collect finds the
     // target gone and the file an orphan.
@@ -8280,17 +8250,21 @@ fn name_built(
     }
     // The bytes before the name, the sync's result checked here: a build
     // whose sync failed is a build that failed, its file removed, and no
-    // name of it is made. A store kept in one file names a file only once
-    // a sync of its data file has covered it, and the file rides that
-    // sync (`vault::ride`), as an ordered index does.
-    let rides = plan.rides;
-    if !rides {
-        let t = std::time::Instant::now();
-        sync_written().inspect_err(|_| {
+    // name of it is made, in a store kept in one file too: a form serves
+    // reads from its attach on, and one left to the store's next sync
+    // served from pages whose writeback could still fail, by a sync that
+    // told nobody who read them. Through the handle its writer wrote it
+    // by: an open made after the writes is a description the kernel owes
+    // no error of theirs to.
+    let t = std::time::Instant::now();
+    written
+        .as_ref()
+        .ok_or_else(|| super::err("z build: the writer's file is not kept"))
+        .and_then(|f| f.sync_data())
+        .inspect_err(|_| {
             let _ = super::vault::remove_file(tmp);
         })?;
-        b.sync_us = (t.elapsed().as_micros() as u64).max(1);
-    }
+    b.sync_us = (t.elapsed().as_micros() as u64).max(1);
     super::vault::rename(tmp, out).inspect_err(|_| {
         let _ = super::vault::remove_file(tmp);
     })?;
@@ -8305,24 +8279,10 @@ fn name_built(
     ) {
         let skip = || plan.drop_skipped();
         let cold: Option<&dyn Fn() -> bool> = plan.drop_output.then_some(&skip);
-        let d = super::vault::persist_form(dir, seg, form, !rides || plan.sync, cold).inspect_err(
-            |_| {
-                let _ = super::vault::remove_file(out);
-            },
-        )?;
-        b.drops.add(d.asks, d.left);
-    }
-    // In a store kept in one file a manifest lists the form file only once
-    // a sync has covered it: the build's own, where the plan asks for one,
-    // and otherwise the store's next (`vault::ride`).
-    if rides && plan.sync {
-        let t = std::time::Instant::now();
-        sync_written().inspect_err(|_| {
+        let d = super::vault::persist_form(dir, seg, form, cold).inspect_err(|_| {
             let _ = super::vault::remove_file(out);
         })?;
-        b.sync_us = (t.elapsed().as_micros() as u64).max(1);
-    } else {
-        super::vault::ride(out);
+        b.drops.add(d.asks, d.left);
     }
     Ok(Outcome::Built(b))
 }
@@ -10857,8 +10817,6 @@ pub(super) const SAMPLE_GROUPS: usize = 32;
 /// leave and the third fits what the second compressed to.
 pub(super) const SAMPLE_CHAIN: usize = 3;
 
-/// `blob`'s sample, see [`Sample`]; `floor` is the record bytes under which
-/// the partition is declined (`Options::zpages_min_bytes`).
 /// The fill's shape a sample and a build take from the options: the
 /// decoded bytes a group is cut at, the coding of the groups that compress,
 /// whether every tail is stored raw, and which encoder writes the block
@@ -10899,6 +10857,8 @@ impl FillShape {
     }
 }
 
+/// `blob`'s sample, see [`Sample`]; `floor` is the record bytes under which
+/// the partition is declined (`Options::zpages_min_bytes`).
 pub(super) fn sample(
     blob: &Blob<MmapBytes>,
     id: u64,
