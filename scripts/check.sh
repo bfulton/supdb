@@ -1016,10 +1016,10 @@ for g in $groups; do
       # (scripts/costs.py).
       python3 scripts/costs.py --red || exit 1
       python3 scripts/costs.py || exit 1
-      # The second reader, written from docs/layout.md alone, reads every
-      # checked-in store in the clear to what its expected.txt says, its red
-      # inputs (a segment's key section, or its extension, damaged) first
-      # (scripts/layout.py).
+      # The second reader, written from docs/layout.md alone, reads each
+      # checked-in store in the clear that has an expected.txt to what that
+      # says, its red inputs (a segment's key section, or its extension,
+      # damaged) first (scripts/layout.py).
       for f in tests/data/v4/*/ tests/data/v0.1.0/*-clear/; do
         python3 scripts/layout.py --red "$f" || exit 1
         python3 scripts/layout.py "$f" || exit 1
