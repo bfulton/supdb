@@ -1048,12 +1048,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **The closing sync of a never-synced ordered load.** A flush that closes a run
   of ordered ingest syncs the run's file on the writer's thread while the seal's
   thread writes the run's trailer into it. On one hosted processor that sync
-  takes one of two times, some three times apart, and the longer in about a
-  third of the loads, in a build against itself too. A trailer that waits a
-  bounded time for the sync gained there and cost a little on processors where
-  the long sync is rare; a wait with no bound lost more. Untried is a wait
-  chosen by what the store's own last sync took. Done when the gain is kept and
-  no other processor's median is below the base's.
+  takes one of two times, the longer in about a third of the loads, in a build
+  against itself too. A trailer that waits a bounded time for the sync cut the
+  long loads there and hardly moved the usual one, and cost the usual one a
+  little on processors where the long sync is rare. A wait with no bound lost on
+  a slow disk. Untried is a wait chosen by what the store's own last sync took.
+  Done when the gain is kept and no other processor's usual load is slower.
 - **The order a scan keeps the pieces in.** A scan that merges level-0 pieces
   compares the next key of every piece at each key it returns (`scan_merged`).
   Under a cipher, from sixteen pieces on, it keeps them in the order of those
@@ -1345,12 +1345,11 @@ Work on what holds the engine, not on the engine itself.
   compared within one count of pieces, and one build reads level with itself
   there.
 - **A machine that times one build's sync apart from the other's.** One hosted
-  machine took over half as long again for the writer's sync of an ordered run
-  in one build as in the other, in every run of three tests, the calls on the
-  file being the same in both. It has not come again, and no build has been read
-  against itself on such a machine. Done when a duet that meets one says whether
-  the machine or the build does it, by a second process of the base in the same
-  runs.
+  machine took longer for the writer's sync of an ordered run in one build than
+  in the other, in every run of three tests, the calls on the file being the
+  same in both. It has not come again, and no build has been read against itself
+  on such a machine. Done when a duet that meets one says whether the machine or
+  the build does it, by a second process of the base in the same runs.
 - **What a duet cannot time.** `perf` runs both builds on one CPU ([The
   duet](bench/DESIGN.md#the-duet)), so nothing fails a merge that slows
   threads that contend, readers beside a writer, a cold read, a cold open or a
