@@ -4244,7 +4244,7 @@ mod tests {
         checker: Checker,
         /// What `model_raw` last said, and of what: a cell stands still for
         /// hours of steps, and the model is a search.
-        raw_said: std::cell::Cell<((u64, u64, u64), f64)>,
+        raw_said: std::cell::Cell<Option<([u64; 3], f64)>>,
     }
 
     impl Sim {
@@ -4288,11 +4288,13 @@ mod tests {
         }
 
         fn model_raw(&self, budget: u64, hash: u64, records: u64) -> f64 {
-            let of = (budget, hash, records);
-            if self.raw_said.get().0 != of {
-                self.raw_said.set((of, model_raw(budget, hash, records)));
+            let of = [budget, hash, records];
+            if let Some((_, said)) = self.raw_said.get().filter(|was| was.0 == of) {
+                return said;
             }
-            self.raw_said.get().1
+            let said = model_raw(budget, hash, records);
+            self.raw_said.set(Some((of, said)));
+            said
         }
 
         fn model(&self) -> Model {
