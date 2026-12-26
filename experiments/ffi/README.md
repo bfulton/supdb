@@ -10,9 +10,8 @@ lead measured natively could be narrower through a binding. Two halves:
   `supdb` arm opened and read through the writer's own handle. A read is
   `Reader::read_all`, which lends each value to a callback. `get_borrow`
   hands that pointer out -- valid only over a store at rest, as the
-  harness's is, loaded and settled before it is read, and until the next
-  commit, flush or close, or the thread's next read for a value decoded out
-  of a compact form: after a commit the store's own thread may free
+  harness's is, loaded and flushed before it is read, and until the next
+  commit, flush or close: after a commit the store's own thread may free
   what the pointer names at any moment, since nothing pins the store once
   the read returns; for a key with more than one value the first is copied
   into the handle as it is handed over, and that copy is valid until the

@@ -1,7 +1,6 @@
 //! Point reads, and the calls a scan starts by.
 
 use super::*;
-use crate::ordindex::Stands;
 
 impl Reader {
     /// The memtable bytes at which the next commit seals: the larger of
@@ -64,22 +63,46 @@ impl Reader {
         }
     }
 
+    /// The partitions' file bytes and their key and value bytes: the two
+    /// sizes `seal_threshold` can take the store by.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn sized_bytes(&self) -> (u64, u64) {
+        let _e = self.entered();
+        let st = self.state();
+        (st.store_bytes, st.data_bytes)
+    }
+
     /// Order `pieces` by first key and check the chain: every piece's first
     /// key, taken as a fence, must lie strictly above what came before it
     /// (the partition's last key, then the previous piece's last key) and
     /// inside the range. Returns each piece's fence boundary, or `None` when
-    /// something overlaps, or a piece's first or last key does not read, and
-    /// a merge is what is needed: it refuses a damaged input by its name.
+    /// something overlaps and a merge is what is needed.
     pub(super) fn promotion_chain(
         &self,
         range: &Fence,
         floor: Option<Vec<u8>>,
         pieces: &mut [usize],
     ) -> Option<Vec<Vec<u8>>> {
-        self.reads_pinned();
         if pieces.is_empty() {
             return None;
         }
+        let first_of = |si: usize| -> Option<Vec<u8>> {
+            let b = self.segs()[si].raw();
+            if b.keys() == 0 {
+                None
+            } else {
+                b.key_at(0).map(|k| k.to_vec())
+            }
+        };
+        let last_of = |si: usize| -> Option<Vec<u8>> {
+            let b = self.segs()[si].raw();
+            if b.keys() == 0 {
+                None
+            } else {
+                b.key_at(b.keys() - 1).map(|k| k.to_vec())
+            }
+        };
         // An empty piece has nothing to promote; leave it to the merge.
         if pieces.iter().any(|&si| self.segs()[si].blob.keys() == 0) {
             self.z_refused("promotion: an empty piece");
@@ -97,39 +120,19 @@ impl Reader {
             ));
             return None;
         }
-        // Each piece's first and last key where they lie, which the caller's
-        // pin holds, in the order of the first.
-        let mut ends = Vec::with_capacity(pieces.len());
-        for &si in pieces.iter() {
-            let s = &self.segs()[si];
-            match (s.first_key(), s.last_key()) {
-                (Ok(Some(first)), Ok(last)) => ends.push((first, last, si)),
-                (first, last) => {
-                    self.z_refused(&format!(
-                        "promotion: an end of {} does not read: {:?} {:?}",
-                        s.name,
-                        first.err(),
-                        last.err()
-                    ));
-                    return None;
-                }
-            }
-        }
-        ends.sort_by_key(|&(first, ..)| first);
-        for (at, (_, _, si)) in pieces.iter_mut().zip(&ends) {
-            *at = *si;
-        }
+        pieces.sort_by_key(|&si| first_of(si));
         let mut bounds = Vec::with_capacity(pieces.len());
-        let mut prev_last = floor.as_deref();
-        for (first, last, si) in ends {
+        let mut prev_last: Option<Vec<u8>> = floor;
+        for &si in pieces.iter() {
+            let first = first_of(si)?;
             // Strictly above everything before it: the fence that opens
             // at the piece's first key above the last key before it.
-            if prev_last.is_some_and(|pl| pl >= first) {
+            if prev_last.as_ref().is_some_and(|pl| *pl >= first) {
                 self.z_refused(&format!(
                     "promotion: {} first {} not above {}",
                     self.segs()[si].name,
-                    String::from_utf8_lossy(first),
-                    String::from_utf8_lossy(prev_last.unwrap_or_default())
+                    String::from_utf8_lossy(&first),
+                    String::from_utf8_lossy(prev_last.as_deref().unwrap_or_default())
                 ));
                 return None;
             }
@@ -143,25 +146,25 @@ impl Reader {
             // (`tests/fences.rs`). So the fence is taken above whichever
             // of the two is higher, and a key that is the range's lower
             // fence, the empty key over the open one among them, has none.
-            let below: &[u8] = match prev_last {
-                Some(pl) if pl > range.0.as_slice() => pl,
+            let below: &[u8] = match &prev_last {
+                Some(pl) if pl.as_slice() > range.0.as_slice() => pl,
                 _ => &range.0,
             };
-            let b = match fence_above(below, first) {
+            let b = match fence_above(below, &first) {
                 Some(b) if range.1.as_ref().is_none_or(|h| b < h.as_slice()) => b.to_vec(),
                 Some(_) => {
                     self.z_refused(&format!(
                         "promotion: {} first {} outside the range",
                         self.segs()[si].name,
-                        String::from_utf8_lossy(first)
+                        String::from_utf8_lossy(&first)
                     ));
                     return None;
                 }
-                None if first <= range.0.as_slice() => {
+                None if first.as_slice() <= range.0.as_slice() => {
                     self.z_refused(&format!(
                         "promotion: {} first {} outside the range",
                         self.segs()[si].name,
-                        String::from_utf8_lossy(first)
+                        String::from_utf8_lossy(&first)
                     ));
                     return None;
                 }
@@ -169,13 +172,13 @@ impl Reader {
                     self.z_refused(&format!(
                         "promotion: {} first {} parts from the key before it past a fence's length",
                         self.segs()[si].name,
-                        String::from_utf8_lossy(first)
+                        String::from_utf8_lossy(&first)
                     ));
                     return None;
                 }
             };
             bounds.push(b);
-            prev_last = last;
+            prev_last = last_of(si);
         }
         Some(bounds)
     }
@@ -190,26 +193,50 @@ impl Reader {
         }
     }
 
+    // The starvation lesson that shaped `merge_due`: EVERY range that is
+    // over its bound merges in one job, not just the worst. A per-range
+    // merge has to run once per range where the whole-store merge ran once,
+    // so picking a single range per seal starved it -- with sixteen ranges
+    // and one merge in flight, pieces accumulated faster than they were
+    // consumed and a read ended up walking ten of them. That starvation
+    // cost more than the whole-store rewrite it replaced (the canonical read
+    // comparison went from 0.846x to 0.561x), which is the measurement that
+    // produced the rule.
+
     pub(super) fn l0_len(&self) -> usize {
         self.segs().iter().filter(|s| s.level == 0).count()
     }
 
+    /// Every value for `key`, in append order: partitions first, then L0
+    /// oldest to newest, then the frozen memtables oldest first, then the
+    /// live one.
+    ///
+    /// `may_hold` is the routing F38-F41 settled. A partition answers from
+    /// its fence in two comparisons and no memory beyond the `Seg`; an L0
+    /// segment answers from a Bloom in one cache line. Neither can produce
+    /// a false negative, so a skipped segment is a segment that provably
+    /// holds nothing for this key.
+    /// Put the segment mappings in `random` if they are not already there.
+    ///
+    /// A no-op unless the mode actually changes, so the steady state costs a
+    /// `Cell` load and a compare. On a change it is one `madvise` per live
+    /// segment -- a cost priced over a store of several segments, since the
+    /// earlier measurement was over a single mapping.
     /// Will this scan walk enough contiguous bytes for readahead to pay?
     ///
     /// The span is the limit times what a key costs on disk, taken from the
     /// segments themselves rather than assumed (`Db::mean_key_bytes_of`). It
     /// does not need to be tight: the crossing it is compared against is flat
     /// for a factor of three either side.
-    ///
-    /// `None` where the span is nought, which one test asks of both: the
-    /// scan is of no key, or nothing is sealed, and a scan answered from the
-    /// memtable touches no mapping, so the segments are left as they are.
-    #[inline(always)]
-    pub(super) fn scan_wants_readahead(&self, limit: usize) -> Option<bool> {
-        match limit.saturating_mul(self.state().mean_key_bytes) {
-            0 => None,
-            n => Some(n >= self.opts.scan_readahead_bytes),
+    pub(super) fn scan_wants_readahead(&self, limit: usize) -> bool {
+        let mean = self.state().mean_key_bytes;
+        if mean == 0 {
+            // Nothing sealed: the scan is answered from the memtable and
+            // touches no mapping, so the advice is moot. Say no and leave the
+            // segments as they are rather than switching them for nothing.
+            return false;
         }
+        limit.saturating_mul(mean) >= self.opts.scan_readahead_bytes
     }
 
     /// A read, scan or point, for the read mode the idle seals follow
@@ -259,18 +286,14 @@ impl Reader {
             }
             // A handle's read ends the write-only stretch too, said once a
             // commit as its count is.
-            self.shared
-                .write_quiet
-                .store(false, AtomicOrdering::Release);
+            if self.opts.merge_parallel_quiet > 0 {
+                self.shared
+                    .write_quiet
+                    .store(false, AtomicOrdering::Release);
+            }
         }
     }
 
-    /// Put the segment mappings in `random` if they are not already there.
-    ///
-    /// A no-op unless the mode actually changes, so the steady state costs a
-    /// `Cell` load and a compare. On a change it is one `madvise` per live
-    /// segment -- a cost priced over a store of several segments, since the
-    /// earlier measurement was over a single mapping.
     #[inline]
     pub(super) fn advise(&self, random: bool) {
         if self.opts.read_advice != ReadAdvice::Adaptive || self.advice_random() == random {
@@ -285,49 +308,28 @@ impl Reader {
     #[cold]
     #[inline(never)]
     pub(super) fn advise_switch(&self, random: bool) {
-        let word = &self.shared.advice;
-        if random {
-            word.fetch_or(ADVICE_FAR, AtomicOrdering::AcqRel);
-            self.far_again();
-        } else {
-            word.fetch_and(!ADVICE_FAR, AtomicOrdering::AcqRel);
+        self.set_advice_random(random);
+        // Segments only. A segment's pages are walked in whichever way the
+        // workload is walking them, so the advice follows the phase; the
+        // ordered companion is reached only by a binary search and a
+        // form file only by point reads and counts, and both are left on
+        // `MADV_RANDOM` in both.
+        for s in self.segs() {
+            if random {
+                s.blob.advise_random();
+            } else {
+                s.blob.advise_normal();
+            }
         }
     }
 
-    /// The advice of a scan from `from`: the phase, and for a `long` one,
-    /// long enough to want readahead, the segments it reads first. Each
-    /// partition after them is asked of as the walk moves on to it
-    /// (`scan_enter`). The walk finds its first partition again: asked of
-    /// there, every short scan paid for the question.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn advise_scan(&self, long: bool, from: &[u8]) {
-        self.advise(!long);
-        if long {
-            let np = self.state().parts;
-            self.scan_enters(self.first_reaching(np, from), true);
-        }
-    }
-
-    /// Which phase the store advises its segment mappings by: `true` is
-    /// reads far apart, which are advised `MADV_RANDOM` but while the page
-    /// cache has room standing unused for what they bring in
-    /// (`Maint::fill_look`) or the writer commits with nobody reading
-    /// (`Maint::quiet_look`).
+    /// Which mode the segment mappings are in: `true` is `MADV_RANDOM`.
     ///
     /// The store's own record of what it last asked for, which is what a
     /// check needs to compare against the mappings themselves -- the
     /// interesting failure is the two disagreeing.
     pub fn advice_random(&self) -> bool {
-        self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FAR != 0
-    }
-
-    /// Whether a segment opened now is advised `MADV_RANDOM`: as the store's
-    /// first ones were, but while a fill stands. A long scan leaves the
-    /// kernel's advice to those it walks (`scan_enters`).
-    pub(super) fn opens_random(&self) -> bool {
-        self.opts.read_advice.starts_random()
-            && self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FILL == 0
+        self.shared.advice_random.load(AtomicOrdering::Relaxed)
     }
 
     /// Whether reads route to the pieces over their range, for a test to
@@ -343,7 +345,6 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pieces_ranked(&self) -> (usize, usize) {
-        self.await_landing();
         let _entered = self.entered();
         let (mut ranked, mut n) = (0, 0);
         for s in self.segs().iter().filter(|s| s.level == 0) {
@@ -362,7 +363,6 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pieces_with_ranks(&self) -> (usize, usize, usize) {
-        self.await_landing();
         let _entered = self.entered();
         let (mut ranked, mut bounded, mut n) = (0, 0, 0);
         for s in self.segs().iter().filter(|s| s.level == 0) {
@@ -406,15 +406,6 @@ impl Reader {
         self.shared.merge_cap_cuts.load(AtomicOrdering::Relaxed)
     }
 
-    /// The times the writers of seals and merges went from holding their
-    /// blocks to holding their records, or back, over the store's life
-    /// (`SegmentWriter::hold_records`).
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn writer_turns(&self) -> u64 {
-        self.shared.writer_turns.load(AtomicOrdering::Relaxed)
-    }
-
     /// A test's: each merge started from here on ends its outputs ahead
     /// of a key once their records pass `at` bytes, short of the key
     /// section's limit, which it leaves alone (`Emitter::cut`; the table's
@@ -449,7 +440,6 @@ impl Reader {
     /// nothing anywhere said so -- the only symptom was a scan that lost 12%
     /// out of core. A check needs to be able to ask.
     pub fn ords_advised(&self) -> (usize, usize) {
-        self.await_landing();
         let _entered = self.entered();
         (
             self.segs().iter().filter(|s| s.ord.advised()).count(),
@@ -472,7 +462,6 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpages_advised(&self) -> (usize, usize) {
-        self.await_landing();
         let _entered = self.entered();
         let (mut advised, mut total) = (0, 0);
         for z in self.segs().iter().filter_map(|s| s.z.get()) {
@@ -482,6 +471,20 @@ impl Reader {
         (advised, total)
     }
 
+    /// What the second form (`Options::zpages`) has done over the store's
+    /// life, whichever handle did it: the reads and counts it answered, the
+    /// reads of a partition that went to the raw form and why, the scans it
+    /// stood aside for, what building and attaching form files did, and the
+    /// form files as the segments hold them now. Zero throughout without the
+    /// option, but for the partitions it counts and the files the open's
+    /// sweep removed, which runs under either setting.
+    ///
+    /// Read from the slots, the store's shared words and the live segments
+    /// alone: the reads' counts are on the slots' lines, which a handle's
+    /// release leaves where they are, so a threaded pass's handles dropped
+    /// before the counters are read are in the sum.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     /// A test's: the raw form's touches through `Seg::raw` on segments with
     /// a form file installed, and the reads a cursor over a stride file
     /// made through the form file's door (`ZFile::raw_reads`), summed over
@@ -490,7 +493,6 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn raw_touches(&self) -> u64 {
-        self.await_landing();
         let _entered = self.entered();
         self.segs()
             .iter()
@@ -500,13 +502,18 @@ impl Reader {
             .sum()
     }
 
+    /// Each partition's form file in key order: the partition's lower
+    /// fence and keys, the file's bytes (a raw-tailed one holds about half
+    /// again the bytes a key of a block-coded one at the suite's shape), and
+    /// the groups decoded from it over its life, counted in
+    /// sixteens (`ZFile::decodes16`). For a test, and the suite's per-mix
+    /// heat line (`SUPDB_MIX_HEAT`), which says where the decodes land.
     /// The partitions the hot-raw policy holds raw, by lower fence, with
     /// the reads counted on them (`Seg::hot_read`, `Seg::hot_scan`), for a
     /// test.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_raw_heat(&self) -> Vec<(Vec<u8>, u64)> {
-        self.await_landing();
         let _entered = self.entered();
         self.segs()
             .iter()
@@ -526,13 +533,7 @@ impl Reader {
     /// it over its life (`ZHeat`): a listing for a probe of which
     /// partitions the reads go to, which allocates and pins the state for
     /// its walk, so it is read between passes and not inside one.
-    ///
-    /// A raw-tailed file holds about half again the bytes a key of a
-    /// block-coded one at the suite's shape, and the decodes are counted in
-    /// sixteens (`ZFile::decodes16`). The suite's per-mix heat line
-    /// (`SUPDB_MIX_HEAT`) says by it where the decodes land.
     pub fn zpage_heat(&self) -> Vec<ZHeat> {
-        self.await_landing();
         let _entered = self.entered();
         let mut out = Vec::new();
         for seg in self.segs().iter().filter(|s| s.level > 0) {
@@ -570,7 +571,6 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn piece_bounds(&self) -> Vec<(usize, usize, Vec<u32>)> {
-        self.await_landing();
         let _entered = self.entered();
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);
@@ -585,20 +585,7 @@ impl Reader {
         out
     }
 
-    /// What the second form (`Options::zpages`) has done over the store's
-    /// life, whichever handle did it: the reads and counts it answered, the
-    /// reads of a partition that went to the raw form and why, the scans it
-    /// stood aside for, what building and attaching form files did, and the
-    /// form files as the segments hold them now. Zero throughout without the
-    /// option, but for the partitions it counts and the files the open's
-    /// sweep removed, which runs under either setting.
-    ///
-    /// Read from the slots, the store's shared words and the live segments
-    /// alone: the reads' counts are on the slots' lines, which a handle's
-    /// release leaves where they are, so a threaded pass's handles dropped
-    /// before the counters are read are in the sum.
     pub fn zpage_counts(&self) -> ZCounts {
-        self.await_landing();
         let _entered = self.entered();
         let rd = &self.shared.readers;
         let ev = &self.shared.z;
@@ -690,7 +677,6 @@ impl Reader {
             convert_ask_unmoved: get(&ev.convert_ask_unmoved),
             job_end_drives: get(&ev.job_end_drives),
             cross_raw_asks: get(&ev.cross_raw_asks),
-            cross_ask_bytes: get(&ev.cross_ask_bytes),
             buy_crosses: get(&ev.buy_crosses),
             land_budget_reads: get(&ev.land_budget_reads),
             raw_redrops: get(&ev.raw_redrops),
@@ -736,11 +722,9 @@ impl Reader {
             census_read_faults: rd.stat(|s| &s.zcrflt),
             census_scans: rd.stat(|s| &s.zcscans),
             census_scan_faults: rd.stat(|s| &s.zcsflt),
-            census_scan_keys: rd.stat(|s| &s.zcskeys),
             census_stamped: rd.stat(|s| &s.zcstamped),
             census_busy_ns: rd.stat(|s| &s.zcfwall),
             census_cpu_ns: rd.stat(|s| &s.zcfcpu),
-            census_read_wait_ns: get(&ev.read_waits),
             census_t_f_ns: get(&ev.census_costs[0]),
             census_t_hit_ns: get(&ev.census_costs[1]),
             census_t_hit_scan_ns: get(&ev.census_costs[2]),
@@ -795,17 +779,10 @@ impl Reader {
             ask_join_ms: get(&ev.ask_join_ms),
             rewarm_trims: get(&ev.rewarm_trims),
             rewarm_trim_bytes: get(&ev.rewarm_trim_bytes),
-            fill_looks: get(&ev.fill_looks),
-            fills: get(&ev.fills),
-            fill_ends: get(&ev.fill_ends),
-            seg_advices: get(&ev.seg_advices),
-            quiets: get(&ev.quiets),
             raw_rewarms: get(&ev.raw_rewarms),
             raw_rewarm_files: get(&ev.raw_rewarm_files),
             raw_rewarm_bytes: get(&ev.raw_rewarm_bytes),
             raw_rewarm_short: get(&ev.raw_rewarm_short),
-            refills: get(&ev.refills),
-            refill_left: get(&ev.refill_left),
             raw_settles: get(&ev.raw_settles),
             raw_settle_ms: get(&ev.raw_settle_ms),
             raw_maps: get(&ev.raw_maps),
@@ -871,6 +848,10 @@ impl Reader {
         (self.ord_served.get(), self.ord_declined.get())
     }
 
+    /// Point reads this handle answered by the read of a partition and
+    /// the live table alone, and by the layered read of every source in
+    /// its common shape; a read counted in neither took the general read. A
+    /// handle's own count, as `ord_point_reads` is.
     /// A test's: the length of the live table this handle reads as it was
     /// last carried, not carried here.
     #[cfg(feature = "testing")]
@@ -894,8 +875,6 @@ impl Reader {
             cond_again: self.cond_again.get(),
             cache_bindings: ld(&sh.cache_bindings),
             cache_growths: ld(&sh.cache_growths),
-            cache_cuts: ld(&sh.cache_cuts[0]),
-            cache_cuts_returned: ld(&sh.cache_cuts[1]),
             cache_copies_grants: ld(&sh.cache_copies_grants),
             cache_copies_revokes: ld(&sh.cache_copies_revokes),
             forms_trims: ld(&sh.trims),
@@ -915,10 +894,6 @@ impl Reader {
         self.placed_live_probes.get()
     }
 
-    /// Point reads this handle answered by the read of a partition and
-    /// the live table alone, and by the layered read of every source in
-    /// its common shape; a read counted in neither took the general read. A
-    /// handle's own count, as `ord_point_reads` is.
     pub fn point_lean_reads(&self) -> (u64, u64) {
         (self.lone_reads.get(), self.layer_reads.get())
     }
@@ -985,7 +960,7 @@ impl Reader {
             Some(true) if seg.raw().key_at(rank) == Some(key) => Some(
                 seg.raw()
                     .values_at(rank, &mut *f)
-                    .map_err(|e| seg.said("segment read", e))?,
+                    .map_err(|e| vault::context(std::io::Error::from(e), "segment read"))?,
             ),
             _ => None,
         };
@@ -1078,6 +1053,18 @@ impl Reader {
         self
     }
 
+    /// `key`'s values in a partition read from its form file
+    /// (`Options::zpages`), or from the raw form, which `raw` reads, where
+    /// the partition has no form file in service or a check of the form file
+    /// failed on this read: counted either way, on this handle's line.
+    ///
+    /// The form file answers or it does not before a value is handed to `f`,
+    /// so a read that falls back has emitted nothing and the raw read does
+    /// not repeat a value.
+    ///
+    /// Out of line on purpose, as `part_via_ord` is: its one call site
+    /// invites the compiler to inline it, and inlined it grows `read_all`,
+    /// which every point read runs.
     /// Whether the gate says the compact form: every dispatch to the form
     /// asks first, one relaxed load of a word on its own line, so an
     /// attached cell under the raw gate (the trial, or a form file attached
@@ -1135,18 +1122,6 @@ impl Reader {
         at
     }
 
-    /// `key`'s values in a partition read from its form file
-    /// (`Options::zpages`), or from the raw form, which `raw` reads, where
-    /// the partition has no form file in service or a check of the form file
-    /// failed on this read: counted either way, on this handle's line.
-    ///
-    /// The form file answers or it does not before a value is handed to `f`,
-    /// so a read that falls back has emitted nothing and the raw read does
-    /// not repeat a value.
-    ///
-    /// Out of line on purpose, as `part_via_ord` is: its one call site
-    /// invites the compiler to inline it, and inlined it grows `read_all`,
-    /// which every point read runs.
     #[inline(never)]
     pub(super) fn part_read_z<F: FnMut(&[u8])>(
         &self,
@@ -1165,7 +1140,7 @@ impl Reader {
         };
         let served = z
             .read_all(&self.zmemo, seg.blob.for_zfile(), key, f)
-            .map_err(|e| seg.said("segment read", e))?;
+            .map_err(|e| vault::context(e, "segment read"))?;
         self.zmemo_take();
         match served {
             zfile::ZRead::Served { n, decoded } => {
@@ -1196,7 +1171,7 @@ impl Reader {
         let raw = || {
             seg.raw()
                 .count(key)
-                .map_err(|e| seg.said("segment count", e))
+                .map_err(|e| vault::context(std::io::Error::from(e), "segment count"))
         };
         if !self.z_on() {
             return raw();
@@ -1267,7 +1242,7 @@ impl Reader {
         };
         let r = z
             .scan_at(&self.zmemo, seg.blob.for_zfile(), rank, n, f)
-            .map_err(|e| seg.said("segment scan", e))?;
+            .map_err(|e| vault::context(e, "segment scan"))?;
         self.zmemo_take();
         self.zbump_by(|s| &s.zscangroups, r.decoded);
         self.zbump_by(|s| &s.zinplace, r.inplace);
@@ -1309,7 +1284,7 @@ impl Reader {
     ) -> Result<usize> {
         seg.raw()
             .scan_either(rank, n, f)
-            .map_err(|e| seg.said("segment scan", e))
+            .map_err(|e| vault::context(e, "segment scan"))
     }
 
     /// A scan's seek of a partition: the rank of the first key at or after
@@ -1389,7 +1364,7 @@ impl Reader {
         let raw = |f: &mut F| {
             seg.raw()
                 .values_at(rank, &mut *f)
-                .map_err(|e| seg.said("segment scan read", e))
+                .map_err(|e| vault::context(std::io::Error::from(e), "segment scan read"))
         };
         if !self.z_on() {
             return raw(f);
@@ -1399,7 +1374,7 @@ impl Reader {
         };
         let served = z
             .values_at(&self.zmemo, seg.blob.for_zfile(), rank, f)
-            .map_err(|e| seg.said("segment scan read", e))?;
+            .map_err(|e| vault::context(e, "segment scan read"))?;
         self.zmemo_take();
         match served {
             zfile::ZRead::Served { n, decoded } => {
@@ -1454,7 +1429,9 @@ impl Reader {
             self.raw_scan(seg, rank, n, f)?
         };
         if got < n {
-            return Err(seg.stopped_short());
+            return Err(err(
+                "segment scan: a partition's walk stopped short of its key count",
+            ));
         }
         Ok(got)
     }
@@ -1477,15 +1454,14 @@ impl Reader {
         // Through `scan_either`, which takes the walk by the piece where a
         // source lends by the piece refuses the walk over a section held
         // whole (`Blob::scan_whole`), in the branch a refused walk takes:
-        // a store under a cipher's segments, and one read through its own
-        // checks (`Bytes::piecewise`).
+        // a store under a cipher's segments (`Bytes::piecewise`).
         let r = if n > 1 && self.shared.raw_ahead.load(AtomicOrdering::Relaxed) {
             blob.prefetch_ranks(rank, n, SCAN_RAW_AHEAD_CAP);
             blob.scan_either(rank, n, &mut *f)
         } else {
             blob.scan_either(rank, n, &mut *f)
         };
-        r.map_err(|e| seg.said("segment scan", e))
+        r.map_err(|e| vault::context(e, "segment scan"))
     }
 
     /// `Blob::values_at` for the block cache: the values of the record at
@@ -1505,7 +1481,7 @@ impl Reader {
         } else {
             seg.raw()
                 .values_at(rank, &mut *f)
-                .map_err(|e| seg.said("block cache read", e))
+                .map_err(|e| vault::context(std::io::Error::from(e), "block cache read"))
         }
     }
 
@@ -1547,19 +1523,14 @@ impl Reader {
 
     /// `OrdIndex::seek_exact` for the block cache: the rank of the first
     /// key at or after `key`, the key count past every key, and whether
-    /// the key there is `key`, `None` where its record does not read. Through the form file's fence and one group
+    /// the key there is `key`. Through the form file's fence and one group
     /// where `zc` says so (`ZFile::seek`, a group decoded counted on this
     /// handle's line, a check that failed a fallback to the heads), the
     /// heads and the raw records otherwise. The fence seek answers for the
     /// whole partition and takes no floor; `floor` is the heads' gallop
     /// hint, the rank the key before this one resolved to
     /// (`OrdIndex::seek_exact_from`).
-    pub(super) fn cache_seek_exact(
-        &self,
-        seg: &Seg,
-        key: &[u8],
-        floor: usize,
-    ) -> (usize, Option<bool>) {
+    pub(super) fn cache_seek_exact(&self, seg: &Seg, key: &[u8], floor: usize) -> (usize, bool) {
         let keys = seg.blob.keys();
         if let Some(z) = self.zc(seg) {
             let r = z.seek(&self.zmemo, key);
@@ -1570,14 +1541,15 @@ impl Reader {
                         self.zbump(|s| &s.zscangroups);
                     }
                     let rank = rank.min(keys);
-                    return (rank, Some(rank < keys && at == Ordering::Equal));
+                    return (rank, rank < keys && at == Ordering::Equal);
                 }
                 zfile::ZSeek::Fallback => self.zbump(|s| &s.zfallbacks),
                 zfile::ZSeek::Out | zfile::ZSeek::NoPage => {}
             }
         }
         let (rank, exact) = seg.ord.seek_exact_from(floor, key, |r| seg.raw().key_at(r));
-        (rank, same_at(seg, key, rank, exact))
+        let same = rank < keys && exact.unwrap_or_else(|| seg.raw().key_at(rank) == Some(key));
+        (rank, same)
     }
 
     /// The rank of the first of `seg`'s keys not below `cursor`, and
@@ -1593,10 +1565,11 @@ impl Reader {
     /// function holds the scan to the shape it was counted in (`cost`, the
     /// `scan` probe).
     #[inline(never)]
-    pub(super) fn scan_seek(&self, seg: &Seg, cursor: &[u8]) -> (usize, Option<bool>) {
+    pub(super) fn scan_seek(&self, seg: &Seg, cursor: &[u8]) -> (usize, bool) {
         if self.zc(seg).is_some() {
             return self.cache_seek_exact(seg, cursor, 0);
         }
+        let keys = seg.blob.keys();
         let (rank, exact) = seg.ord.seek_exact_hint(
             cursor,
             |r| seg.raw().key_at(r),
@@ -1606,9 +1579,20 @@ impl Reader {
                 fs.dir_prefetches.set(fs.dir_prefetches.get() + 1);
             },
         );
-        (rank, same_at(seg, cursor, rank, exact))
+        let same = rank < keys && exact.unwrap_or_else(|| seg.raw().key_at(rank) == Some(cursor));
+        (rank, same)
     }
 
+    /// The block whose key range holds `key`, and the key's cut as the
+    /// forms carry it (`BuildCtx::cut_known`), by `cache_seek_exact`. Over
+    /// the raw form whether the key at the rank is `key` comes from the
+    /// heads where they can say, as it does at a scan's start: asked of
+    /// the record, it was a cold line in the record region for every write
+    /// a settle filed, and the record parse was the largest leaf of the
+    /// settle's samples after the lag burst at three hundred thousand keys;
+    /// and a batch resolved in key order hands each key the rank the key
+    /// before it reached as `floor`, so the heads' seek gallops from one
+    /// answer to the next over warm heads.
     /// The block a settle may file `key` under with its cut unresolved: the
     /// one the ordered index's samples name (`Options::settle_lazy_raw` for
     /// a raw partition's)
@@ -1616,9 +1600,7 @@ impl Reader {
     /// (`ZFile::owner_span`), where they name one, and where the
     /// partition's table holds no form for it that a patch reads the cut
     /// of -- none, or a wide one, which files keys by slot. `None` asks for
-    /// the exact resolve. A form is no reason for one either where the
-    /// settle has resolved the writes it may (`FormsState::exact_left`): the
-    /// settle drops it.
+    /// the exact resolve.
     pub(super) fn lazy_block(
         &self,
         at: usize,
@@ -1649,29 +1631,14 @@ impl Reader {
                 }
             },
             // A raw partition's from the samples alone
-            // (`Options::settle_lazy_raw`), and for a caller's handle out of
-            // core, whose settle has a bound: its scan settles every write of
-            // the store since its last, wherever its own range lies, and the
-            // exact resolve reads the record of each key whose head ties, an
-            // update's always.
-            None => {
-                let bound = self.fs().exact_left.get() != u32::MAX;
-                sampled(self.opts.settle_lazy_raw || bound)?
-            }
+            // (`Options::settle_lazy_raw`).
+            None => sampled(self.opts.settle_lazy_raw)?,
         };
         let tables = self.fs().tables.borrow();
         let held = tables.get(at)?.borrow();
         match held.as_ref() {
             Some(t) => {
-                let free = matches!(t.slots.get(b)?.as_deref(), None | Some(Cached::Wide(_)));
-                if free {
-                    return Some(b);
-                }
-                let left = self.fs().exact_left.get();
-                if left != 0 && left != u32::MAX {
-                    self.fs().exact_left.set(left - 1);
-                }
-                (left == 0).then_some(b)
+                matches!(t.slots.get(b)?.as_deref(), None | Some(Cached::Wide(_))).then_some(b)
             }
             None => Some(b),
         }
@@ -1682,31 +1649,23 @@ impl Reader {
     /// cut and whether the record there is its key, in key order, each
     /// seek from the rank before it (`Options::rebase_recuts_sparse`).
     /// False where a key resolves outside the block, which the same
-    /// boundaries rule out and a form is dropped for all the same, or where
-    /// a published one may not be copied (`copy_refused`); the
+    /// boundaries rule out and a form is dropped for all the same; the
     /// form is this table's own afterwards, a published one copied first.
     pub(super) fn recut_sparse(
         &self,
         seg: &Seg,
-        (p, b): (usize, usize),
+        b: usize,
         form: &mut std::sync::Arc<Cached>,
     ) -> bool {
-        if std::sync::Arc::strong_count(form) > 1 && self.copy_refused(p, b, form) {
-            return false;
-        }
         let Cached::Sparse(sb) = std::sync::Arc::make_mut(form) else {
             return false;
         };
-        // Refused over the records the rewrite replaced.
-        sb.refused = None;
         let mut floor = b * CACHE_BLOCK;
         let keys = &sb.keys;
         for e in sb.ents.iter_mut() {
             let (at, len) = e.key;
             let key = &keys[at as usize..(at + len) as usize];
-            let (rank, Some(same)) = self.cache_seek_exact(seg, key, floor) else {
-                return false;
-            };
+            let (rank, same) = self.cache_seek_exact(seg, key, floor);
             let owner = if same { rank } else { rank.saturating_sub(1) };
             if owner / CACHE_BLOCK != b || rank < floor {
                 return false;
@@ -1733,79 +1692,10 @@ impl Reader {
         true
     }
 
-    /// Every block `key` may stand in let go from the table of partition `at`,
-    /// for a write no record that reads places: no form of them stands for the
-    /// write, and none is made while the table does (`BlockTable::unplaced`).
-    #[cold]
-    #[inline(never)]
-    pub(super) fn unplaced(&self, at: usize, seg: &Seg, key: &[u8]) {
-        let tables = self.fs().tables.borrow();
-        let mut held = tables[at].borrow_mut();
-        let Some(table) = held.as_mut() else {
-            return;
-        };
-        for b in blocks_past_lost(seg, key, &mut table.unplaced) {
-            // An empty slot of complete tables says a clean block, to the
-            // writer and to who reads its forms.
-            if self.unlist(at, b, table) == 0 && self.opts.commit_forms() && self.slot.is_none() {
-                table.marked[b] = true;
-                self.publish_marker(at, b);
-            }
-        }
-        self.fs().tables_complete.set(false);
-    }
-
-    /// `scan_seek`'s answer for a cursor it stopped short of at a record that
-    /// does not read: the cursor's rank by the records that do, and `None`
-    /// beside the first of those it may be where they do not say.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn start_past_lost(&self, seg: &Seg, cursor: &[u8]) -> (usize, Option<bool>) {
-        match place_past_lost(seg, cursor) {
-            Stands::At(rank, same) => (rank, Some(same)),
-            Stands::Among(lost) => (lost.start, None),
-        }
-    }
-
-    /// The block and the cut a key created since the snapshot is filed under in
-    /// a table of `seg`, the blocks it may stand in added to `unplaced` where no
-    /// record that reads places it. For a caller's handle out of core the block
-    /// the index's samples name, the cut left to the build as its settle leaves
-    /// it (`lazy_block`): a handle's first walk of a partition files every such
-    /// key of it, a record read for each otherwise.
-    pub(super) fn filed_owner(
-        &self,
-        seg: &Seg,
-        key: &[u8],
-        unplaced: &mut Vec<(u32, u32)>,
-    ) -> (usize, u32) {
-        let far = self.slot.is_some()
-            && (self.fs().exact_left.get() != u32::MAX
-                || out_of_core(&self.opts, self.shared.zgate.load()));
-        if let Some(b) = far.then(|| seg.ord.floor_stride(key)).flatten() {
-            self.fs().lazy_cuts.add(0, 1);
-            return (b, LAZY_CUT);
-        }
-        let (b, cut) = self.cache_owner_of(seg, key, 0);
-        if cut == LAZY_CUT {
-            blocks_past_lost(seg, key, unplaced);
-        }
-        (b, cut)
-    }
-
-    /// The block whose key range holds `key`, and the key's cut as the
-    /// forms carry it (`BuildCtx::cut_known`), by `cache_seek_exact`. Over
-    /// the raw form whether the key at the rank is `key` comes from the
-    /// heads where they can say, as it does at a scan's start: asked of
-    /// the record, it was a cold line in the record region for every write
-    /// a settle filed, and the record parse was the largest leaf of the
-    /// settle's samples after the lag burst at three hundred thousand keys;
-    /// and a batch resolved in key order hands each key the rank the key
-    /// before it reached as `floor`, so the heads' seek gallops from one
-    /// answer to the next over warm heads.
     pub(super) fn cache_owner_of(&self, seg: &Seg, key: &[u8], floor: usize) -> (usize, u32) {
         let (rank, same) = self.cache_seek_exact(seg, key, floor);
-        owner_at(seg, key, rank, same)
+        let owner = if same { rank } else { rank.saturating_sub(1) };
+        (owner / CACHE_BLOCK, ((rank as u32) << 1) | same as u32)
     }
 
     /// `cache_owner_of` over the raw form's heads for a key whose stride
@@ -1818,39 +1708,37 @@ impl Reader {
         key: &[u8],
         plan: crate::ordindex::SeekPlan,
     ) -> (usize, u32) {
+        let keys = seg.blob.keys();
         let (rank, exact) = seg
             .ord
             .seek_exact_planned(plan, key, |r| seg.raw().key_at(r));
-        owner_at(seg, key, rank, same_at(seg, key, rank, exact))
+        let same = rank < keys && exact.unwrap_or_else(|| seg.raw().key_at(rank) == Some(key));
+        let owner = if same { rank } else { rank.saturating_sub(1) };
+        (owner / CACHE_BLOCK, ((rank as u32) << 1) | same as u32)
     }
 
+    /// `Blob::key_at` for the block cache, the key copied into `out`:
+    /// whether the rank holds one. Through the form file where `zc` says
+    /// so (`ZFile::key_at_into`, counted as a walk's parts are) and through
+    /// the door otherwise.
     /// The keys that bound block `b` of `seg` for a splice (`BlockBounds`):
     /// the block's first record's key, or the lower fence for the first
     /// block, and the next block's first record's key, or the upper fence
     /// past the last.
-    pub(super) fn block_bounds(&self, seg: &Seg, b: usize) -> Result<BlockBounds> {
-        let lo = match b {
-            0 => (!seg.lo.is_empty()).then(|| seg.lo.clone()),
-            _ => self.block_key(seg, b)?,
+    pub(super) fn block_bounds(&self, seg: &Seg, b: usize) -> BlockBounds {
+        let lo = if b == 0 {
+            (!seg.lo.is_empty()).then(|| seg.lo.clone())
+        } else {
+            let mut k = Vec::new();
+            self.cache_key_at(seg, b * CACHE_BLOCK, &mut k).then_some(k)
         };
-        let hi = self.block_key(seg, b + 1)?;
-        Ok((lo, hi.or_else(|| seg.hi.clone())))
-    }
-
-    /// The key block `b` of `seg` begins at, or none past the last block. A
-    /// rank the segment has whose key does not read is damage, and never the
-    /// segment's end: a block bounded so would take the writes of every
-    /// block after it.
-    fn block_key(&self, seg: &Seg, b: usize) -> Result<Option<Vec<u8>>> {
-        let rank = b * CACHE_BLOCK;
-        if rank >= seg.blob.keys() {
-            return Ok(None);
-        }
         let mut k = Vec::new();
-        match self.cache_key_at(seg, rank, &mut k) {
-            true => Ok(Some(k)),
-            false => Err(err("block cache: a rank did not resolve")),
-        }
+        let hi = if self.cache_key_at(seg, (b + 1) * CACHE_BLOCK, &mut k) {
+            Some(k)
+        } else {
+            seg.hi.clone()
+        };
+        (lo, hi)
     }
 
     /// Whether a bounds walk places boundaries by their heads
@@ -1859,10 +1747,6 @@ impl Reader {
         (self.opts.bounds_by_heads, &self.shared.asks)
     }
 
-    /// `Blob::key_at` for the block cache, the key copied into `out`:
-    /// whether the rank holds one. Through the form file where `zc` says
-    /// so (`ZFile::key_at_into`, counted as a walk's parts are) and through
-    /// the door otherwise.
     pub(super) fn cache_key_at(&self, seg: &Seg, rank: usize, out: &mut Vec<u8>) -> bool {
         if let Some(z) = self.zc(seg) {
             let r = z.key_at_into(&self.zmemo, rank, out);
@@ -1960,6 +1844,17 @@ impl Reader {
         }
     }
 
+    /// A point read's pass over a store with tombstones: the sources newest
+    /// first -- the live table, the frozen tables newest first, the pieces
+    /// newest first -- to the newest one holding a tombstone for `key`,
+    /// whose place among the sources (as `read_all` numbers them) is where
+    /// live values begin, zero where none does. A piece is asked only where
+    /// it has tombstones at all. What the pass found of each source it
+    /// probed comes back beside the cut, for the reads after it to take: a
+    /// `put` is a delete and an append, so every store an update has
+    /// reached has tombstones, and the value pass probed the live table,
+    /// the frozen tables and each piece's filter a second time, 1,658
+    /// instructions a read against 1,492 by callgrind.
     /// A frozen table's hash of `key`, under the table's own seed
     /// (`MemTable::hash_with`): the read's word where it was taken under
     /// that seed, and the key hashed again otherwise, since each table
@@ -1987,113 +1882,6 @@ impl Reader {
         }
     }
 
-    /// Whether the newest value `key` holds is `expect` (`None` for a key
-    /// that holds none): what a conditional write asks.
-    pub(super) fn holds_newest(&self, key: &[u8], expect: Option<&[u8]>) -> Result<bool> {
-        let entered = self.entered();
-        self.read_begin();
-        let mut got = Vec::new();
-        let n = self.newest_in::<false>(self.state(), key, &mut got);
-        let n = entered.finish(n)?;
-        Ok((n > 0).then_some(got.as_slice()) == expect)
-    }
-
-    /// The newest value `key` holds in `st`, into `out`, and one for it, or
-    /// zero for a key that holds none. The sources are asked newest first,
-    /// and the first that holds a value of the key or a tombstone over it
-    /// answers, from that one value: what this costs does not follow what
-    /// the key holds. With `BELOW` the live table is left out, its caller
-    /// having found the key in it nowhere.
-    #[inline(never)]
-    pub(super) fn newest_in<const BELOW: bool>(
-        &self,
-        st: &State,
-        key: &[u8],
-        out: &mut Vec<u8>,
-    ) -> Result<u64> {
-        let mut found = |v: Option<&[u8]>| {
-            out.clear();
-            out.extend_from_slice(v.unwrap_or_default());
-            Ok(u64::from(v.is_some()))
-        };
-        let (segs, mem) = (&st.segs, &*st.mem);
-        let mem_empty = BELOW || mem.holds_none();
-        let kw = Reader::table_word(st, mem_empty, key);
-        let np = segs.partition_point(|s| s.level > 0);
-        let at = st.part_of(key);
-        if np == 0 {
-            self.count_unshaped();
-        }
-        if !mem_empty {
-            let hash = kw.map_or(0, |kw| mem.prefetch_hashed(mem.hash_with(key, kw)));
-            let look = mem
-                .get_with(hash, key, self.len_bound.get())
-                .map(|e| mem.look(e));
-            if let Some(l) = look {
-                let newest = match &l.copy {
-                    Some(c) => match c.0.values().next_back() {
-                        None => c.1.then_some(None),
-                        v => Some(v),
-                    },
-                    None => mem.chain_newest(l.e, self.wm()),
-                };
-                if let Some(v) = newest {
-                    return found(v);
-                }
-            }
-        }
-        for fr in st.frozen.iter().rev() {
-            let e = fr.get_with(Reader::frozen_hash(fr, key, kw), key, MemTable::ALL);
-            if let Some(v) = e.and_then(|e| fr.chain_newest(e, SEE_ALL)) {
-                return found(v);
-            }
-        }
-        let raw = |seg: &Seg, w: SegWord, out: &mut Vec<u8>| {
-            seg.raw()
-                .newest_hashed(key, seg.bits(w), out)
-                .map_err(|e| vault::context(std::io::Error::from(e), "segment read"))
-        };
-        let l0 = st.pieces_over(np, at);
-        let mut words = PieceWords::unasked();
-        words.ask_all(l0, key);
-        for (j, seg) in l0.iter().rev().enumerate() {
-            if let Some(w) = words.held(j, seg, key) {
-                if let Some(is) = raw(seg, w, out)? {
-                    return Ok(u64::from(is));
-                }
-            }
-        }
-        let mut word = None;
-        let part = segs[..np]
-            .get(at)
-            .filter(|s| s.may_hold_lazy(key, &mut word));
-        let Some(seg) = part else { return Ok(0) };
-        // Through its form file where that serves it, whose block holds
-        // the few values most keys have: the raw form's pages may be out.
-        if self.opts.zpages != ZPages::Off && self.z_on() {
-            let n = self.part_count_z(seg, key)?;
-            if n <= u64::from(super::memtable::COUNT_WALKED) {
-                return self.newest_z(seg, key, out).map(|n| n.min(1));
-            }
-        }
-        let w = word.unwrap_or_else(|| seg.word(key));
-        Ok(u64::from(raw(seg, w, out)? == Some(true)))
-    }
-
-    /// The last of the values of `key` that a read of its partition hands
-    /// over, through the partition's form file, into `out`, and how many.
-    fn newest_z(&self, seg: &Seg, key: &[u8], out: &mut Vec<u8>) -> Result<u64> {
-        let mut last = |v: &[u8]| {
-            out.clear();
-            out.extend_from_slice(v);
-        };
-        self.part_read_z(seg, key, &mut last, |seg, f| {
-            seg.raw()
-                .read_all_fixed_hashed(key, seg.bits(seg.word(key)), f)
-                .map_err(|e| vault::context(std::io::Error::from(e), "segment read"))
-        })
-    }
-
     /// The key's word under the live table's seed for a read over every
     /// source (`read_sources`, `count_in`), taken only where a table will
     /// ask for it. With the live table empty and no frozen table standing,
@@ -2109,17 +1897,6 @@ impl Reader {
         (!mem_empty || !st.frozen.is_empty()).then(|| KeyWord::of(&st.mem.head.seed, key))
     }
 
-    /// A point read's pass over a store with tombstones: the sources newest
-    /// first -- the live table, the frozen tables newest first, the pieces
-    /// newest first -- to the newest one holding a tombstone for `key`,
-    /// whose place among the sources (as `read_all` numbers them) is where
-    /// live values begin, zero where none does. A piece is asked only where
-    /// it has tombstones at all. What the pass found of each source it
-    /// probed comes back beside the cut, for the reads after it to take: a
-    /// `put` is a delete and an append, so every store an update has
-    /// reached has tombstones, and the value pass probed the live table,
-    /// the frozen tables and each piece's filter a second time, 1,658
-    /// instructions a read against 1,492 by callgrind.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn tomb_pass<'s>(
         &self,
@@ -2132,6 +1909,7 @@ impl Reader {
         words: &PieceWords,
     ) -> (usize, Probed<'s>) {
         let mem = &*st.mem;
+        let fr_ix = 1 + l0.len();
         let mut probed = Probed::default();
         if !mem_empty {
             let got = mem
@@ -2140,26 +1918,9 @@ impl Reader {
             let masked = got.as_ref().is_some_and(|l| mem.look_tomb(l, self.wm()));
             probed.mem = Some(got);
             if masked {
-                return (1 + l0.len() + st.frozen.len(), probed);
+                return (fr_ix + st.frozen.len(), probed);
             }
         }
-        self.tomb_below::<false>(st, l0, key, kw, words, probed)
-    }
-
-    /// `tomb_pass` below the live table, for a read (`COUNT` false) and for
-    /// a count, which reads no value and so walks no long chain of a frozen
-    /// table for its tombstone.
-    #[inline(always)]
-    pub(super) fn tomb_below<'s, const COUNT: bool>(
-        &self,
-        st: &'s State,
-        l0: &[std::sync::Arc<Seg>],
-        key: &[u8],
-        kw: Option<KeyWord>,
-        words: &PieceWords,
-        mut probed: Probed<'s>,
-    ) -> (usize, Probed<'s>) {
-        let fr_ix = 1 + l0.len();
         // The frozen tables newest first: the newest holding a tombstone is
         // the cut.
         for (i, fr) in st.frozen.iter().enumerate().rev() {
@@ -2167,15 +1928,7 @@ impl Reader {
             if let Some(slot) = probed.frozen.get_mut(i) {
                 *slot = Some(got);
             }
-            let tomb = |e: Entry<'_>| {
-                if COUNT {
-                    fr.chain_counted(Reader::frozen_hash(fr, key, kw), key, e, SEE_ALL)
-                        .1
-                } else {
-                    fr.has_tomb(e, SEE_ALL)
-                }
-            };
-            if got.is_some_and(tomb) {
+            if got.is_some_and(|e| fr.has_tomb(e, SEE_ALL)) {
                 return (fr_ix + i, probed);
             }
         }
@@ -2183,21 +1936,18 @@ impl Reader {
             if !seg.tombs {
                 continue;
             }
-            // A piece whose record for the key does not read cuts, and is
-            // held: the value pass or the count begins at it, and answers the
-            // damage.
-            let tomb = match words.held(l0.len() - 1 - i, seg, key) {
+            let exts = match words.held(l0.len() - 1 - i, seg, key) {
                 None => None,
-                Some(w) => seg.raw().tomb_hashed(key, seg.bits(w)),
+                Some(w) => seg.raw().lookup_hashed(key, seg.bits(w)),
             };
             if i < 64 {
-                if tomb.is_some() {
+                if exts.is_some() {
                     probed.held |= 1 << i;
                 } else {
                     probed.absent |= 1 << i;
                 }
             }
-            if tomb == Some(true) {
+            if exts.is_some_and(|exts| exts.iter().any(|e| e.is_tombstone())) {
                 return (1 + i, probed);
             }
         }
@@ -2237,15 +1987,6 @@ impl Reader {
         r
     }
 
-    /// Whether the page a cursor has just read is one to hand over: as a
-    /// read's end asks (`stands`), since a cursor hands its pages over
-    /// before its read ends.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn page_stands(&self) -> Result<()> {
-        self.stands(Ok(()))
-    }
-
     /// `read_all` for a store under a cipher, from the census's test at the
     /// read's start on: the start's slow half, the read, and the end's slow
     /// half with the answer in hand, which replaces it with the failure a
@@ -2258,14 +1999,6 @@ impl Reader {
         self.end_slow(r)
     }
 
-    /// Every value for `key`, in append order: partitions first, then L0
-    /// oldest to newest, then the frozen memtables oldest first, then the
-    /// live one.
-    ///
-    /// A partition answers from its fence in two comparisons and no memory
-    /// beyond the `Seg`; an L0 segment answers from a Bloom in one cache
-    /// line. Neither can produce a false negative, so a skipped segment is a
-    /// segment that provably holds nothing for this key.
     #[inline(always)]
     pub(super) fn read_all_in<F: FnMut(&[u8]), const PAGED: bool>(
         &self,
@@ -2287,7 +2020,9 @@ impl Reader {
         if !PAGED {
             self.advise(true);
             self.note_read(false);
-            if self.looks_at_start() {
+            if self.attn.get() != 0
+                && (self.attn_open.get() != 0 || self.shared.zgate.word() != ZGATE_RAW)
+            {
                 // SAFETY: a read of a field of `self`, which is borrowed;
                 // volatile only so that it is a load of its own (above).
                 if unsafe { std::ptr::read_volatile(self.attn.as_ptr()) } & (ATTN_PAGED | ATTN_LAZY)
@@ -2449,12 +2184,7 @@ impl Reader {
     /// `had` is that word where the read took it already, with the ask
     /// for the partition's first slot (`Fell`, `Reader::place_at`).
     #[inline(always)]
-    pub(super) fn placed_word(
-        &self,
-        seg: &Seg,
-        key: &[u8],
-        had: Option<SegWord>,
-    ) -> crate::flatindex::IndexHash {
+    pub(super) fn placed_word(&self, seg: &Seg, key: &[u8], had: Option<SegWord>) -> u64 {
         debug_assert!(!seg.below_lo(key) && seg.hi.as_ref().is_none_or(|h| key < h.as_slice()));
         debug_assert!(seg.bloom.is_none(), "a partition carries no filter: each of Seg's three constructors gives a level-1 (`par-`) segment `bloom: None`");
         seg.bits(match had {
@@ -2537,7 +2267,7 @@ impl Reader {
         };
         // The live table first: the values of the key's chain newest
         // first, the first `live_n` of `live`. They are slices of the
-        // table's arenas.
+
         let mh = mem.hash_with(key, kw);
         // A table that rewrites in place is read through a copy of the
         // chain under its record's lock, and its values are slices of the
@@ -2642,7 +2372,9 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key, part_word), f)
                 {
                     Ok(k) => n += k,
-                    Err(e) => return Some(Err(st.part_read_failed(key, e))),
+                    Err(e) => {
+                        return Some(Err(vault::context(std::io::Error::from(e), "segment read")))
+                    }
                 }
             }
         }
@@ -2769,7 +2501,9 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key, None), f)
                 {
                     Ok(k) => n += k,
-                    Err(e) => return Some(Err(st.part_read_failed(key, e))),
+                    Err(e) => {
+                        return Some(Err(vault::context(std::io::Error::from(e), "segment read")))
+                    }
                 }
             }
         }
@@ -2859,7 +2593,9 @@ impl Reader {
                     .read_all_fixed_hashed(key, self.placed_word(seg, key, part_word), f)
                 {
                     Ok(k) => below = k,
-                    Err(e) => return Some(Err(st.part_read_failed(key, e))),
+                    Err(e) => {
+                        return Some(Err(vault::context(std::io::Error::from(e), "segment read")))
+                    }
                 }
             }
         }
@@ -2938,7 +2674,7 @@ impl Reader {
         mut f: F,
     ) -> Result<u64> {
         let (segs, mem) = (&st.segs, &*st.mem);
-        let mem_empty = BELOW || mem.holds_none();
+        let mem_empty = BELOW || mem.is_empty();
         // The key's word once under the live table's seed (`KeyWord`),
         // and under its own by each other source, a fold of two multiplies
         // for the suite's keys: each source hashing the key itself by FNV, a byte at a time and a multiply a
@@ -2972,11 +2708,7 @@ impl Reader {
         // ask was 44 instructions a read of the read pass for nothing.
         // Without them D read 0.90-0.95x and the scrambled D 0.95-0.97x at
         // three hundred thousand keys.
-        let tombs = if BELOW {
-            st.older_tombstones()
-        } else {
-            st.has_tombstones() || (!mem_empty && self.unbounded())
-        };
+        let tombs = st.has_tombstones() || (!mem_empty && self.unbounded());
         let mut words = PieceWords::unasked();
         words.ask_all(l0, key);
         if !part_z && tombs {
@@ -3009,7 +2741,7 @@ impl Reader {
         let seg_read_w = |seg: &Seg, w: SegWord, f: &mut F| {
             seg.raw()
                 .read_all_fixed_hashed(key, seg.bits(w), f)
-                .map_err(|e| seg.said("segment read", e))
+                .map_err(|e| vault::context(std::io::Error::from(e), "segment read"))
         };
         // The partition's, by the word a step above took where one did.
         let seg_read =
@@ -3098,9 +2830,10 @@ impl Reader {
         Ok(n)
     }
 
-    /// The sorted snapshot of every unsealed key, one entry a key: the
-    /// frozen table's first, then the live one's first `live_len` entries.
-    /// The count is the caller's, taken once, since
+    /// The sorted snapshot of every unsealed key (frozen table first, then
+    /// live), one entry per key.
+    /// The snapshot over the frozen table and the live one's first
+    /// `live_len` entries: the count is the caller's, taken once, since
     /// the writer may be appending while this builds, and what the
     /// snapshot covers is what the log replay must not file again.
     /// Inline in each of its two callers, `snapshot_to` as before the
@@ -3502,24 +3235,12 @@ impl Reader {
     /// scan's callback does. The cursor copies each value it hands over,
     /// where `scan` lends its callback each value in place: a caller who
     /// can take a scan's values in a callback takes them with no copy.
-    ///
-    /// A cursor left standing keeps in memory and on disk what it reads, as
-    /// a snapshot does (`snapshot`), the store's replacements of it beside
-    /// it. Made inside another operation of this handle's and kept past it,
-    /// it keeps everything the store replaces meanwhile.
-    ///
-    /// One given to `std::mem::forget` keeps its state until the handle is
-    /// dropped. Where the cursor was the store's own (`Db::cursor`), that is
-    /// until the store closes, and under a cipher the store keeps in its
-    /// cache what its last write read as well.
     pub fn cursor(&self, from: &[u8], limit: usize) -> Cursor<'_> {
         let entered = self.entered();
         self.note_read(true);
         self.read_begins::<true>(true);
         let view = self.view();
         self.cursor_made();
-        self.cursor_ends();
-        let stamped = self.zcensus_lapse();
         Cursor {
             r: self,
             view,
@@ -3530,7 +3251,6 @@ impl Reader {
             page: self.cursor_page(),
             bufs: CursorBufs::take(),
             at: 0,
-            stamped,
         }
     }
 
@@ -3543,18 +3263,6 @@ impl Reader {
             .chain(self.frozen())
             .map(|m| page_of(m.key_bytes() + m.value_bytes(), m.len()))
             .fold(page_of(self.state().mean_key_bytes, 1), usize::min)
-    }
-
-    /// `Shared::await_owed_landing` for a look by this handle, unless the
-    /// look is made inside a read of the handle's own -- its callback, or
-    /// while a cursor of it stands. Such a look is of the state the read
-    /// holds, which the landing does not change: a wait would keep the
-    /// read's pin, and what the pin holds, for nothing.
-    #[inline]
-    pub(super) fn await_landing(&self) {
-        if self.depth.get() == 0 {
-            self.shared.await_owed_landing();
-        }
     }
 
     /// `wait` run with nothing of the store's files lent to this handle's
@@ -3574,7 +3282,7 @@ impl Reader {
     pub(super) fn unlent<R>(&self, wait: impl FnOnce() -> R) -> R {
         let slot = self.slot.or(self.pin_slot);
         match (&self.shared.pager, slot) {
-            (Some(_), Some(_)) if self.lends() => {
+            (Some(_), Some(_)) if self.depth.get() > 0 && !self.page_snap.get() => {
                 self.shared.readers.page_idle_at(self.own());
                 let r = wait();
                 self.shared.readers.page_back_at(self.own());
@@ -3603,12 +3311,6 @@ impl Reader {
                 return wait();
             };
             let slot = &self.shared.readers.slots[slot];
-            // Of what the slot holds the word given up above says all, in the
-            // checked build's counts too.
-            let idle = cfg!(debug_assertions) && self.shared.readers.page_is_idle_at(slot);
-            if idle {
-                pager::debug_pinned(true);
-            }
             self.shared.readers.unpin_at(slot);
             // What waited for this pin alone, freed now: nothing sweeps
             // for a writer that is parked.
@@ -3617,9 +3319,6 @@ impl Reader {
             }
             let r = wait();
             self.shared.readers.pin_at(slot);
-            if idle {
-                pager::debug_pinned(false);
-            }
             let p = self.shared.state.load(AtomicOrdering::Acquire);
             self.held.store(p, AtomicOrdering::Relaxed);
             r
@@ -3693,16 +3392,6 @@ impl Reader {
         p.crowded()
     }
 
-    /// Whether a wait of this reader's, in a store under a cipher, has
-    /// something to give up: not where no operation is pinned nor under a
-    /// snapshot's pin, and not inside another wait, whose word the inner
-    /// one's end would take back with the outer one still waiting.
-    fn lends(&self) -> bool {
-        self.depth.get() > 0
-            && !self.page_snap.get()
-            && !self.shared.readers.page_is_idle_at(self.own())
-    }
-
     /// `unlent` as a guard, for a step that is all file operations and
     /// takes the handle's owner by `&mut`: a manifest written and synced,
     /// names unlinked. Each is a wait on the device, milliseconds, pinned
@@ -3710,159 +3399,11 @@ impl Reader {
     pub(super) fn unlend(&self) -> Unlent {
         let slot = self.slot.or(self.pin_slot);
         match (&self.shared.pager, slot) {
-            (Some(_), Some(slot)) if self.lends() => {
+            (Some(_), Some(slot)) if self.depth.get() > 0 && !self.page_snap.get() => {
                 self.shared.readers.page_idle_at(self.own());
                 Unlent(Some((self.shared.clone(), slot)))
             }
             _ => Unlent(None),
-        }
-    }
-
-    /// What a scan that finds the log or the state moved settles before it
-    /// walks. A handle of the caller's has no commit to look at its grant of
-    /// the records' place at, and looks here. Out of line, so that a scan's
-    /// entry is what it was without the look (`cost`, the `scan` probe).
-    #[inline(never)]
-    fn settle_moved(&self) -> Result<()> {
-        if self.counted {
-            self.hold_budget_look();
-        }
-        let bound = self.slot.is_some() && out_of_core(&self.opts, self.shared.zgate.load());
-        let most = if bound { HANDLE_EXACT_MOST } else { u32::MAX };
-        self.fs().exact_left.set(most);
-        self.settle_pending()
-    }
-
-    /// `scan_body` under `ReadAdvice::Prefetch`, which never changes mode:
-    /// the segments are asked for the value bytes the scan will walk, before
-    /// it walks them, and a scan longer than one window of the asks is walked
-    /// a window at a time, so that what is asked for is what is walked next.
-    /// Out of line, and `f` taken whole: a scan that lent it from its own
-    /// frame kept it in memory for every other advice as well (`cost`, the
-    /// `scan` probe). The walks are over a pointer to it, one type whatever
-    /// the caller's.
-    #[cold]
-    #[inline(never)]
-    fn scan_asked<F: FnMut(&[u8], &[u8]), const STOPS: bool>(
-        &self,
-        from: &[u8],
-        limit: usize,
-        span: usize,
-        mut f: F,
-    ) -> Result<usize> {
-        let f: &mut dyn FnMut(&[u8], &[u8]) = &mut f;
-        let window = page_of(self.state().mean_key_bytes, 1);
-        // A walk that stops at its bytes says where itself, and is one walk:
-        // its first window is asked for.
-        if !STOPS && limit > window {
-            return self.scan_windows(from, limit, window, f);
-        }
-        self.prefetch_walk(from, limit.min(window));
-        self.scan_walked::<_, STOPS>(from, limit, span, true, f)
-    }
-
-    /// Ask the segments for the value bytes a scan of `limit` keys from
-    /// `from` walks (`ReadAdvice::Prefetch`), and say how many were asked
-    /// for. The scan ends by the key that is `limit` past `from` in the
-    /// partitions, and by that key of each piece: the first of them ends
-    /// the ask in every segment. Keys deleted in a newer source take the
-    /// scan on past it, over bytes fetched as they are touched. A plan that
-    /// cannot be built is dropped with its error, and leaves a scan that
-    /// fetches as it goes and not one that fails.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn prefetch_walk(&self, from: &[u8], limit: usize) -> u64 {
-        let segs = self.segs();
-        let np = segs.partition_point(|s| s.level > 0);
-        let mut end: Option<&[u8]> = None;
-        let first = self.first_reaching(np, from);
-        let mut left = limit;
-        for seg in &segs[first..np] {
-            let at = seg.raw().seek(from);
-            let held = seg.blob.keys() - at;
-            if held > left {
-                end = seg.raw().key_at(at + left);
-                break;
-            }
-            left -= held;
-        }
-        for seg in &segs[np..] {
-            let at = seg.raw().seek(from).saturating_add(limit);
-            end = [end, seg.raw().key_at(at)].into_iter().flatten().min();
-        }
-        let mut asked = 0;
-        // The partitions the walk reaches, and every piece.
-        let ahead = segs[first..np]
-            .iter()
-            .take_while(|s| end.is_none_or(|e| s.lo.as_slice() < e));
-        for seg in ahead.chain(&segs[np..]) {
-            #[cfg(debug_assertions)]
-            self.fs().asked_segs.set(self.fs().asked_segs.get() + 1);
-            let raw = seg.raw();
-            let n = end.map_or(seg.blob.keys(), |e| raw.seek(e)) - raw.seek(from);
-            if n > 0 {
-                asked += raw.prefetch_scan(from, n).unwrap_or(0);
-            }
-        }
-        #[cfg(debug_assertions)]
-        {
-            let fs = self.fs();
-            fs.asked.set(fs.asked.get() + asked);
-            fs.asks.set(fs.asks.get() + 1);
-        }
-        asked
-    }
-
-    /// A scan of more than a window of the asks, over the one state and at
-    /// the one commit this read pinned, `window` keys at a time: each walk
-    /// asks for its own values as it starts, at the first key after the last
-    /// the walk before it gave; an error where a full one gave none. The
-    /// walks are one scan to whoever counts them.
-    fn scan_windows(
-        &self,
-        from: &[u8],
-        limit: usize,
-        window: usize,
-        f: &mut dyn FnMut(&[u8], &[u8]),
-    ) -> Result<usize> {
-        let mut seen = 0usize;
-        let mut next: Vec<u8> = from.to_vec();
-        let mut last: Vec<u8> = Vec::new();
-        let counts = || {
-            let (tick, s) = (self.fs().scan_tick.get(), self.slot.map(|_| self.own()));
-            (tick, s.map(|s| s.hit.load(AtomicOrdering::Relaxed)))
-        };
-        loop {
-            let want = (limit - seen).min(window);
-            let mut handed = false;
-            let before = counts();
-            // Each walk advised by the scan's whole span, as the scan in
-            // one walk is.
-            self.prefetch_walk(&next, want);
-            let n = self.scan_walked::<_, false>(&next, want, limit, seen == 0, |k, v| {
-                handed = true;
-                if last.as_slice() != k {
-                    last.clear();
-                    last.extend_from_slice(k);
-                }
-                f(k, v)
-            })?;
-            // Counted by the block path, which every walk of it is.
-            let after = counts();
-            if seen > 0 && after.0 != before.0 {
-                self.uncount_scan(after.1 != before.1);
-            }
-            seen += n;
-            if n < want || seen >= limit {
-                return Ok(seen);
-            }
-            if !handed {
-                return Err(page_of_no_values());
-            }
-            // The least key above the last: the last with a zero after it.
-            next.clear();
-            next.extend_from_slice(&last);
-            next.push(0);
         }
     }
 
@@ -4053,7 +3594,6 @@ impl Reader {
         span: usize,
         mut f: F,
     ) -> Result<(usize, Option<Vec<u8>>)> {
-        self.fs_back();
         let fits = self.rest_keys(at, most);
         let want = fits.unwrap_or(most.min(SCAN_REST));
         let mut last: Vec<u8> = Vec::new();
@@ -4164,39 +3704,18 @@ impl Reader {
         from: &[u8],
         limit: usize,
         span: usize,
-        f: F,
-    ) -> Result<usize> {
-        if self.opts.read_advice == ReadAdvice::Prefetch {
-            return self.scan_asked::<F, STOPS>(from, limit, span, f);
-        }
-        self.scan_walked::<F, STOPS>(from, limit, span, true, f)
-    }
-
-    /// `scan_body` past what `ReadAdvice::Prefetch` asks for. `first` is
-    /// false for a walk that is the same scan going on (`scan_windows`): it
-    /// is no scan to whoever counts them, and takes the path that stands,
-    /// the forms being given up and taken back at a scan's start alone.
-    #[inline(always)]
-    fn scan_walked<F: FnMut(&[u8], &[u8]), const STOPS: bool>(
-        &self,
-        from: &[u8],
-        limit: usize,
-        span: usize,
-        first: bool,
         mut f: F,
     ) -> Result<usize> {
-        let long = match self.scan_wants_readahead(span) {
-            Some(long) => long,
-            // Asked of the span, which is the product's own: a walk of a
-            // longer scan (`scan_rested`, `scan_below`, `Cursor::fill`) is
-            // of one key at the least, so a limit of nought is a scan's
-            // whole span.
-            None if span == 0 => return Ok(0),
-            None => false,
-        };
-        debug_assert!(limit > 0, "a walk of no key in a scan of {span}");
-        if self.opts.read_advice == ReadAdvice::Adaptive && (long | !self.advice_random()) {
-            self.advise_scan(long, from);
+        self.advise(!self.scan_wants_readahead(span));
+        // `Prefetch` never changes mode, so `advise` above is a no-op for it.
+        // Instead the segments are told exactly which value bytes this scan
+        // will walk, before it walks them. Errors are dropped: a plan that
+        // cannot be built is a scan that fetches the way it always did, not a
+        // scan that fails.
+        if self.opts.read_advice == ReadAdvice::Prefetch {
+            for seg in self.segs() {
+                let _ = seg.raw().prefetch_scan(from, limit);
+            }
         }
         let gen = self.state().gen;
         // The snapshot outlives writes on both paths. With the block
@@ -4225,18 +3744,9 @@ impl Reader {
             self.share_scanned
                 .set(self.share_scanned.get().saturating_add(limit as u64));
         }
-        let forms_off = !STOPS
-            && cache_on
-            && partitioned
-            && if first {
-                self.forms_off_scan(from)
-            } else {
-                self.forms_off_now.get()
-            };
+        let forms_off = !STOPS && cache_on && partitioned && self.forms_off_scan(from);
         let use_cache = !STOPS && cache_on && partitioned && !forms_off;
-        if !first {
-            // Counted at its start.
-        } else if forms_off {
+        if forms_off {
             self.signal_scan();
             self.shared
                 .forms_off_scans
@@ -4245,7 +3755,7 @@ impl Reader {
             self.count_unshaped();
             self.note_merged_scan();
         }
-        if let (true, true, Some(_)) = (first, self.counted, self.slot) {
+        if let (true, Some(_)) = (self.counted, self.slot) {
             let s = self.own();
             s.scans.fetch_add(1, AtomicOrdering::Relaxed);
             if use_cache {
@@ -4301,7 +3811,7 @@ impl Reader {
         // short of every write this one's look took from the log.
         if (use_cache || STOPS) && moved {
             let t = self.tick_start();
-            self.settle_moved()?;
+            self.settle_pending()?;
             self.scan_tick(2, t);
         }
         let t = self.tick_start();
@@ -4321,7 +3831,6 @@ impl Reader {
         // three, for a number nothing read.
         if use_cache {
             let seen = self.scan_blocks(from, limit, unsealed, &mut f)?;
-            self.note_walked(seen);
             // A walk that stopped at a window cut short of its sources says
             // so in its count's top bit (`WALK_CUT`), which no count of keys
             // reaches: one test of the answer in hand, where a compare with
@@ -4349,7 +3858,7 @@ impl Reader {
         // routed flush this is the shape the store is in. An earlier
         // version had this path, a refactor dropped it, and the scan axis
         // paid for it.
-        if !self.state().segs_bare && !self.state().pieces_stand() {
+        if !self.state().segs_bare && !self.segs().iter().any(|s| s.level == 0) {
             return self.scan_partitions(from, limit, mc, unsealed, f);
         }
         self.scan_merged::<F, false>(from, limit, mc, unsealed, f)
@@ -4415,7 +3924,7 @@ impl Reader {
         if cfg!(feature = "cipher") && stops {
             return self.scan_merged::<_, true>(from, limit, mc, &unsealed, f);
         }
-        if !self.state().segs_bare && !self.state().pieces_stand() {
+        if !self.state().segs_bare && !self.segs().iter().any(|s| s.level == 0) {
             return self.scan_partitions(from, limit, mc, &unsealed, f);
         }
         self.scan_merged::<_, false>(from, limit, mc, &unsealed, f)
@@ -4456,44 +3965,8 @@ impl Reader {
         Ok(snap)
     }
 
-    /// This handle's note, its log position and what it keeps over the
-    /// state's sources moved to `st`, a state published since the one they
-    /// are of: carried where they stand in it, dropped where they do not.
-    #[inline(never)]
-    pub(super) fn log_moved(&self, st: &State) {
-        // The keys kept for scans inside a scan are the old state's,
-        // whatever else is carried.
-        *self.fs().nested_keys.borrow_mut() = None;
-        if self.rebase_tables(st) {
-            return;
-        }
-        // Asked of the note before the note moves to `st`.
-        let stands = self.snapshot_stands(st);
-        self.note_over(st);
-        self.fs().log_gen.set(st.gen);
-        // A new state counts its own scans from zero, so the count
-        // this handle last maintained at belongs to the old one.
-        self.fs().scans_seen.set(0);
-        if !stands {
-            self.fs().log_seen.set(0);
-            self.fs().snap_entries.set(0);
-            *self.fs().scan_keys.borrow_mut() = None;
-            self.fs().snap_added.borrow_mut().clear();
-            self.fs().snap_stale.borrow_mut().clear();
-        }
-        // A handle's tables stand with its snapshot, and the writes it
-        // has read and not settled with them; the writer's, which the
-        // state's forms are copies of, are `rebase_tables`'s to carry.
-        if stands && self.slot.is_some() && self.fs().cache_used.get() {
-            self.carry_tables(st);
-        } else {
-            self.drop_blocks_for(1);
-        }
-        if self.fs().tables.borrow().len() != st.segs.len() {
-            *self.fs().tables.borrow_mut() = Db::tables_for(st.segs.len());
-        }
-    }
-
+    /// PROTOTYPE: every cached block dropped, and the flag that says a
+    /// write need not look.
     /// PROTOTYPE: the writes since this handle last looked, from the
     /// memtable's log: the keys created since the snapshot, for filing,
     /// and every write's key, for settling into the block it landed in
@@ -4508,13 +3981,49 @@ impl Reader {
     pub(super) fn sync_log(&self) -> bool {
         let st = self.state();
         let mut moved = false;
-        if self.fs().log_gen.get() != st.gen {
-            self.log_moved(st);
+        if self.fs().log_gen.get() != st.gen && self.rebase_tables(st) {
             moved = true;
+        } else if self.fs().log_gen.get() != st.gen {
+            moved = true;
+            // Asked of the note before the note moves to `st`.
+            let stands = self.snapshot_stands(st);
+            self.note_over(st);
+            self.fs().log_gen.set(st.gen);
+            // A new state counts its own scans from zero, so the count
+            // this handle last maintained at belongs to the old one.
+            self.fs().scans_seen.set(0);
+            // The keys kept for scans inside a scan are the old state's.
+            *self.fs().nested_keys.borrow_mut() = None;
+            if !stands {
+                self.fs().log_seen.set(0);
+                self.fs().snap_entries.set(0);
+                *self.fs().scan_keys.borrow_mut() = None;
+                self.fs().snap_added.borrow_mut().clear();
+                self.fs().snap_stale.borrow_mut().clear();
+            }
+            self.fs().pending.borrow_mut().clear();
+            self.drop_blocks_for(1);
+            if self.fs().tables.borrow().len() != st.segs.len() {
+                *self.fs().tables.borrow_mut() = Db::tables_for(st.segs.len());
+            }
         }
         let mem = &st.mem;
-        let n = mem.log_end(self.log_bound.get());
+        let mut n = mem.log_end(self.log_bound.get());
         let seen = self.fs().log_seen.get();
+        // In steps of `UPKEEP_YIELD_ENTRIES` where the pass yields
+        // (`Options::upkeep_yields`): the caller settles each step before
+        // it reads the next, and asks between them whether the writer
+        // wants its upkeep back. A step is not a short pass.
+        // Nor is any of it read before what the frozen tables left is
+        // settled (`settle_pending_more`).
+        if self.understudy && self.opts.upkeep_yields {
+            let step = if self.fs().pending_frozen.borrow().is_empty() {
+                UPKEEP_YIELD_ENTRIES
+            } else {
+                0
+            };
+            n = n.min(seen.saturating_add(step));
+        }
         if seen == n {
             debug_assert!(
                 moved || self.fs().pending.borrow().is_empty(),
@@ -4536,17 +4045,6 @@ impl Reader {
             self.fs().log_seen.set(n);
             return true;
         }
-        self.file_log(mem, seen..n, file);
-        self.fs().log_seen.set(n);
-        true
-    }
-
-    /// `sync_log`'s walk over the log's entries `run`: the slots created
-    /// since the snapshot, the slots written since its runs were copied,
-    /// and with `file` every write for the settle. Out of line, a loop over
-    /// every entry of the log with the registers to itself.
-    #[inline(never)]
-    fn file_log(&self, mem: &MemTable, run: std::ops::Range<usize>, file: bool) {
         let covered = self.fs().snap_entries.get();
         let mut added = self.fs().snap_added.borrow_mut();
         let mut pending = self.fs().pending.borrow_mut();
@@ -4564,7 +4062,7 @@ impl Reader {
             .as_ref()
             .map_or(usize::MAX, |(_, s)| s.log_at);
         let mut stale = self.fs().snap_stale.borrow_mut();
-        for i in run {
+        for i in seen..n {
             let (id, new) = mem.log_at(i);
             if i >= run_at {
                 stale.insert(id as u32);
@@ -4594,6 +4092,8 @@ impl Reader {
                 }
             }
         }
+        self.fs().log_seen.set(n);
+        true
     }
 
     /// Whether this handle's scan snapshot stands in `st`, a state
@@ -4608,8 +4108,7 @@ impl Reader {
     /// landing. The log position, the keys created since the snapshot and
     /// the slots written since its runs were copied are the live table's,
     /// and stand with it. Offered to `st` for the handles after, since a
-    /// publish starts a state with no snapshot, where this handle has filed
-    /// nothing into it (`publish_snapshot`).
+    /// publish starts a state with no snapshot.
     pub(super) fn snapshot_stands(&self, st: &State) -> bool {
         let kept = {
             let over = self.fs().over.borrow();
@@ -4643,21 +4142,7 @@ impl Reader {
                     return false;
                 }
                 let retired = over.frozen.len() - st.frozen.len();
-                let bases = &snap.bases[retired..];
-                // The state's, where another handle was here first: this one
-                // without its landed bases, or a longer one, for which this
-                // one goes and which the next scan takes. Copied by each, a
-                // list of every unsealed key was held once a handle. One
-                // past this handle's commit is none it may take
-                // (`refresh_snapshot_to`).
-                let there = self
-                    .adopt_snapshot()
-                    .filter(|s| s.live_len <= self.mem_len() && s.rank() >= snap.rank_over(bases));
-                *snap = match there {
-                    Some(s) if s.live_as(snap) => s,
-                    Some(_) => return false,
-                    None => std::sync::Arc::new(snap.with_bases(bases.to_vec())),
-                };
+                *snap = std::sync::Arc::new(snap.with_bases(snap.bases[retired..].to_vec()));
             }
             *g = st.gen;
             snap.clone()
@@ -4666,70 +4151,4 @@ impl Reader {
         self.publish_snapshot(&kept);
         true
     }
-}
-
-/// Whether the key at `rank` of `seg`, the first not below `key` by a seek's
-/// answer, is `key`: by the heads where they said (`exact`) and by the record
-/// otherwise, `None` where that does not read.
-#[inline(always)]
-fn same_at(seg: &Seg, key: &[u8], rank: usize, exact: Option<bool>) -> Option<bool> {
-    if rank >= seg.blob.keys() {
-        return Some(false);
-    }
-    exact.or_else(|| seg.raw().key_at(rank).map(|k| k == key))
-}
-
-/// The block that owns `key` by the seek's answer, and its cut as the forms
-/// carry it (`BuildCtx::cut_known`).
-#[inline(always)]
-fn owner_at(seg: &Seg, key: &[u8], rank: usize, same: Option<bool>) -> (usize, u32) {
-    let Some(same) = same else {
-        return owner_past_lost(seg, key);
-    };
-    let owner = if same { rank } else { rank.saturating_sub(1) };
-    (owner / CACHE_BLOCK, ((rank as u32) << 1) | same as u32)
-}
-
-/// Where `key` stands among `seg`'s records, for a seek that stopped at one
-/// that does not read.
-#[cold]
-#[inline(never)]
-pub(super) fn place_past_lost(seg: &Seg, key: &[u8]) -> Stands {
-    (seg.ord).place_past_lost(key, |r| seg.raw().key_at(r))
-}
-
-/// `owner_at` for a key whose seek stopped at a record that does not read. One
-/// that no record which reads places is given the first lost record's block and
-/// an unresolved cut: whoever files it lets go of every block it may stand in
-/// (`Reader::unplaced`).
-#[cold]
-#[inline(never)]
-fn owner_past_lost(seg: &Seg, key: &[u8]) -> (usize, u32) {
-    match place_past_lost(seg, key) {
-        Stands::At(rank, same) => owner_at(seg, key, rank, Some(same)),
-        Stands::Among(lost) => (lost.start / CACHE_BLOCK, LAZY_CUT),
-    }
-}
-
-/// The blocks `key` may stand in where no record that reads places it, none
-/// where one does: a block holds its records and the keys past its last one, so
-/// that the record before the lost ones counts. `held` keeps each once, with
-/// the first record the key may be (`BlockTable::unplaced`).
-#[cold]
-#[inline(never)]
-pub(super) fn blocks_past_lost(
-    seg: &Seg,
-    key: &[u8],
-    held: &mut Vec<(u32, u32)>,
-) -> std::ops::Range<usize> {
-    let Stands::Among(lost) = place_past_lost(seg, key) else {
-        return 0..0;
-    };
-    let blocks = lost.start.saturating_sub(1) / CACHE_BLOCK..lost.end.div_ceil(CACHE_BLOCK);
-    for b in blocks.clone() {
-        if held.iter().all(|&(h, _)| h as usize != b) {
-            held.push((b as u32, lost.start as u32));
-        }
-    }
-    blocks
 }

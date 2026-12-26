@@ -13,10 +13,10 @@
 //! Four traps this file is built around, all found by design rather than by
 //! accident:
 //!
-//! * **Granularity.** The read path reads what it checks: the 4 KiB chunks
-//!   the run spans of a plain block with a checksum a chunk, and any other
-//!   stored block whole. A plan at extent granularity would be a subset of
-//!   what is read and this test would fail it.
+//! * **Granularity.** The read path reads a whole stored block per extent --
+//!   verification and decompression want the enclosing bytes -- so the plan
+//!   must be block-granular. A plan at extent granularity would be a subset
+//!   of what is read and this test would fail it.
 //! * **The open boundary.** `open` reads the superblock probe, the key index
 //!   and the block table, and those are resident afterwards; the plan covers
 //!   only reads after open. So every comparison here snapshots the log after
@@ -371,24 +371,8 @@ fn the_plan_is_exact_through_compressed_blocks_too() {
 fn open_ranges_names_exactly_what_open_reads() {
     let path = common::scratch("openplan").join("store.supdb");
     build(&path, 60, false);
-    plans_what_it_opens(std::fs::read(&path).unwrap());
-    // A segment whose head reserve holds copies of the key section's parts.
-    let path = common::scratch("openplan-reserve").join("segment.supdb");
-    let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
-    w.set_head_reserve(64 << 10);
-    for k in 0..400u32 {
-        w.begin(format!("key-{k:05}").as_bytes()).unwrap();
-        w.value(&[7u8; 300]);
-        w.end().unwrap();
-    }
-    w.finish(1).unwrap();
     let data = std::fs::read(&path).unwrap();
-    let copy = 1024 + 12 * 8;
-    assert_ne!(data[copy..copy + 8], [0; 8], "premise: a copy of the fence");
-    plans_what_it_opens(data);
-}
 
-fn plans_what_it_opens(data: Vec<u8>) {
     let probe = supdb::blob::open_probe() as usize;
     let plan = supdb::blob::open_ranges(&data[..probe], data.len() as u64).expect("open plan");
     assert_eq!(plan, merged(&plan));

@@ -120,12 +120,12 @@ fn rounds(n: u64, pair: Pair) -> u64 {
             delay(jitter(i, 2));
             // The retirement: the push, then the read of the pins, the
             // sweep's or the quiet sweep's look's.
-            t.list.push(0, i, *item);
+            t.list.push(i, *item);
             if pair == Pair::Asym {
                 t.rd.sync_pins();
             }
             let pinned = if pair == Pair::Leave {
-                t.rd.walk_pins(0) != u64::MAX
+                t.rd.walk_pins() != u64::MAX
             } else {
                 t.rd.read_in_flight(u64::MAX, |_| false)
             };
@@ -141,13 +141,10 @@ fn rounds(n: u64, pair: Pair) -> u64 {
                 missed += 1;
             }
             if asym {
-                // The other thread's pin, given up on this one: counted here
-                // first, since a debug build counts each thread's own.
-                super::pager::debug_pinned(true);
                 t.rd.unpin_at(&t.rd.slots[slot]);
             }
             // Nothing pinned now: the round's item freed before the next.
-            t.list.sweep(&t.rd);
+            t.list.sweep(|low| t.rd.oldest_for(low));
             assert_eq!(t.list.len(), 0);
             t.retire_done.store(i, Release);
         }
