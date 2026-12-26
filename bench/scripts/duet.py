@@ -267,7 +267,7 @@ def steps(text):
         if m:
             ph=m[2]; at[m[3]]=float(m[4])
             if m[3]=="start": last=None
-            if m[3]=="end" and last and "sync" in at: out[ph].append((1e3*(at["end"]-at["start"]),1e3*(at["sync"]-at["start"]),1e3*(at["end"]-at["sync"]),last))
+            if m[3]=="end" and last and "sync" in at: out["shuffled" if "sorted" in last else "ordered"].append((1e3*(at["end"]-at["start"]),1e3*(at["sync"]-at["start"]),1e3*(at["end"]-at["sync"]),last))
         elif l.startswith("drainsteps us") and ph:
             w=l.split()[2:]; last={a:float(b) for a,b in zip(w[::2],w[1::2]) if b!="-"}
     return out
@@ -304,7 +304,7 @@ def line(rows):
     return s
 
 
-HUNT = {"10000": 0, "10001": 1, "10002": 2, "10003": 3, "10008": 8, "10009": 9}
+HUNT = {"10000": 0, "10001": 1, "10002": 2, "10003": 3, "10004": 4, "10005": 5, "10006": 6, "10008": 8, "10009": 9}
 
 
 def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
@@ -379,10 +379,9 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
                 got_steps = steps(err_text)
             for l in longest(err_text):
                 print(f"long {test} run {i} {('base', 'head')[side]} {'first' if side == first else 'second'}: {l}", flush=True)
-            rows = got_steps.get("load", [])
-            if rows:
+            for kind, rows in got_steps.items():
                 q = lambda k: " ".join("%.2f" % x for x in st.quantiles([r[k] for r in rows], n=4))
-                print(f"steps {test} run {i} {('base', 'head')[side]}: {line(rows)}; quarters load {q(0)} write {q(1)} close {q(2)}", flush=True)
+                print(f"steps {kind} {test} run {i} {('base', 'head')[side]}: {line(rows)}; quarters load {q(0)} write {q(1)} close {q(2)}", flush=True)
         SAID.clear()
         SAID.update(first=first, place1=places.index(1), got=[dict(g) for g in got])
         # What one side's suite does not record is judged on neither, and

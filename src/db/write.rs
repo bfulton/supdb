@@ -4062,7 +4062,8 @@ impl Db {
         // either thread could take it from the other. A logged run's file
         // is a memory file, with no watch and nothing a sync makes
         // durable: it has no presync.
-        let presync = (self.draining && !inline_readable && !logged).then(|| w.file_written());
+        let presync = (self.draining && !inline_readable && !logged && DrainSteps::hunt() != 6)
+            .then(|| w.file_written());
         // Whether that sync, with the barrier the run's name may owe, is all
         // that keeps the drain from its early answer: the seal's phases are
         // then the ask's to take (`SealJob::early_hint`). What the log may
@@ -4265,13 +4266,21 @@ impl Db {
         // files a size rotation closed as a seal's does.
         let wals = std::mem::take(&mut self.closed_wals);
         let handed = {
-            let synced_first = presync.is_some() && DrainSteps::hunt() == 3;
+            let hunt = if presync.is_some() { DrainSteps::hunt() } else { 0 };
+            let synced_first = hunt == 3;
             let job = move |readable: &SealReadable| -> Result<Vec<String>> {
                 seal_hold_wait(&shared, SEAL_HOLD_LANDING);
                 if synced_first {
                     shared.drain_steps.until(14);
                 }
+                if hunt == 4 {
+                    let shared = shared.clone();
+                    super::merge::hunt_hold_by(Box::new(move || shared.drain_steps.until(14)));
+                }
                 let done = finish(w, &keys);
+                if hunt == 5 {
+                    shared.drain_steps.until(14);
+                }
                 after(readable, done)
             };
             self.hand_early = answers;

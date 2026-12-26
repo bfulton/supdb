@@ -2267,6 +2267,24 @@ pub(super) const DRAIN_STEP_NAMES: [&str; 19] = [
     "beside",
 ];
 
+type Hold = Box<dyn FnOnce()>;
+thread_local! {
+    /// Measurement only: what this thread waits for before a trailer's first write.
+    static HOLD: std::cell::RefCell<Option<Hold>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Measurement only.
+pub(super) fn hunt_hold() {
+    if let Some(f) = HOLD.with(|h| h.borrow_mut().take()) {
+        f();
+    }
+}
+
+/// Measurement only.
+pub(super) fn hunt_hold_by(f: Hold) {
+    HOLD.with(|h| *h.borrow_mut() = Some(f));
+}
+
 impl DrainSteps {
     pub(super) fn new() -> DrainSteps {
         DrainSteps {
