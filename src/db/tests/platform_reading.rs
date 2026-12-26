@@ -868,8 +868,9 @@ fn past_its_pieces_unplanned(name: &str) -> (PathBuf, Db) {
     assert!(pieces > parts, "the premise, {pieces} pieces over {parts}");
     let (sh, at) = (&db.r.shared, AtomicOrdering::Relaxed);
     let room = sh.table_pool.2.as_ref().unwrap();
-    let held = (sh.in_merge.load(at), sh.in_seal.load(at));
-    assert_eq!((held, room.plan_owed.load(at)), ((0, 0), false));
+    assert_eq!((sh.in_merge.load(at), sh.in_seal.load(at)), (0, 0));
+    // The settle answers before its turn ends, which clears the mark.
+    crate::bytes::wait_for("no plan owed", || !room.plan_owed.load(at));
     assert_eq!(room.plan_asks.load(at), 0);
     (dir, db)
 }
