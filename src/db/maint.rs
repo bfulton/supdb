@@ -48,7 +48,7 @@ impl Maint {
         // A store opened with pieces and no partition is shaped now, and
         // what is due by its deletes once it has been open for a while.
         self.shape_if_read(true);
-        self.open_plan = Some(std::time::Instant::now() + OPEN_PLAN_AFTER);
+        self.open_plan = Some(std::time::Instant::now() + self.shared.second(OPEN_PLAN_AFTER));
         loop {
             self.shared
                 .maint_cpu_ns
@@ -470,7 +470,7 @@ impl Maint {
         let now = std::time::Instant::now();
         if self
             .short_last
-            .is_some_and(|t| now.duration_since(t) < SHORT_LOOK_PERIOD)
+            .is_some_and(|t| now.duration_since(t) < self.shared.second(SHORT_LOOK_PERIOD))
         {
             return;
         }
@@ -483,7 +483,8 @@ impl Maint {
     /// pays nothing a turn for it -- the clock's check is the turn's one
     /// test either way.
     pub(super) fn relook(&mut self) {
-        self.short_last = std::time::Instant::now().checked_sub(SHORT_LOOK_PERIOD);
+        self.short_last =
+            std::time::Instant::now().checked_sub(self.shared.second(SHORT_LOOK_PERIOD));
     }
 
     /// `second_look` past its clock, out of line: once a second, so the
@@ -822,14 +823,19 @@ impl Maint {
             && self.opts.merge_chains()
             && self.opts.compact()
             && plannable)
-            .then_some(SHORT_LOOK_PERIOD);
+            .then_some(self.shared.second(SHORT_LOOK_PERIOD));
         let short = (!self.z_auto && self.opts.forms_fit_when_short && parts)
             .then(|| {
-                self.short_last
-                    .map(|t| SHORT_LOOK_PERIOD.saturating_sub(t.elapsed()))
+                self.short_last.map(|t| {
+                    self.shared
+                        .second(SHORT_LOOK_PERIOD)
+                        .saturating_sub(t.elapsed())
+                })
             })
             .flatten();
-        let trim = self.trim_clock.then_some(SHORT_LOOK_PERIOD);
+        let trim = self
+            .trim_clock
+            .then_some(self.shared.second(SHORT_LOOK_PERIOD));
         let retire = (self.zsel.retires_at()).map(|at| at.saturating_sub(self.z_now()));
         [plan, short, trim, retire].into_iter().flatten().min()
     }
@@ -3324,10 +3330,11 @@ impl Maint {
         if self.unlinks_owed.len() < UNLINKS_OWED_MOST
             && !self.unlinks_owed.iter().any(|o| o.path == path)
         {
+            let wait = self.shared.second(MERGE_RETRY_FIRST);
             self.unlinks_owed.push(UnlinkOwed {
                 path,
-                at: std::time::Instant::now() + MERGE_RETRY_FIRST,
-                wait: MERGE_RETRY_FIRST,
+                at: std::time::Instant::now() + wait,
+                wait,
             });
             self.unlinks_counted();
         }

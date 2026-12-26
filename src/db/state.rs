@@ -1114,6 +1114,9 @@ pub(super) struct Shared {
     /// covered sequence, so one ordered index's name.
     #[cfg(test)]
     pub(super) twin_next_merge: std::sync::atomic::AtomicU8,
+    /// How long a second of the segment work's clock is ([`SECOND`]).
+    #[cfg(test)]
+    pub(super) second: Option<std::time::Duration>,
     #[cfg(test)]
     pub(super) last_merge_first: AtomicU64,
     /// The merge outputs whose writers started a helper.
@@ -3791,6 +3794,17 @@ impl Shared {
     #[inline(always)]
     pub(super) fn own(&self) -> &StoreBytes {
         &self.table_pool.3
+    }
+
+    /// `second`, a wait of one second on the segment work's clock, as long
+    /// as the store's test says it is ([`SECOND`]).
+    #[inline(always)]
+    pub(super) fn second(&self, second: std::time::Duration) -> std::time::Duration {
+        #[cfg(test)]
+        if let Some(of_test) = self.second {
+            return of_test;
+        }
+        second
     }
 
     /// A test's (`twin_next_merge`): the id a merge output is named by,

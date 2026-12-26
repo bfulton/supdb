@@ -765,6 +765,8 @@ impl Db {
                 #[cfg(test)]
                 twin_next_merge: std::sync::atomic::AtomicU8::new(0),
                 #[cfg(test)]
+                second: SECOND.get(),
+                #[cfg(test)]
                 last_merge_first: AtomicU64::new(0),
                 merge_helpers: AtomicU64::new(0),
                 reads_near: std::sync::atomic::AtomicBool::new(false),
@@ -3119,6 +3121,8 @@ impl Db {
             join_parts: AtomicU64::new(0),
             #[cfg(test)]
             twin_next_merge: std::sync::atomic::AtomicU8::new(0),
+            #[cfg(test)]
+            second: SECOND.get(),
             #[cfg(test)]
             last_merge_first: AtomicU64::new(0),
             merge_helpers: AtomicU64::new(0),

@@ -3558,6 +3558,7 @@ fn a_settle_waits_for_the_engines_operations() {
 /// is freed or handed over only once it is put back.
 #[test]
 fn a_settle_waits_for_a_list_in_other_hands() {
+    SECOND.set(Some(std::time::Duration::from_millis(20)));
     let (dir, mut db, seg) = store_of_much("settle-taken");
     let sh = db.shared.clone();
     let r = db.reader().unwrap();
