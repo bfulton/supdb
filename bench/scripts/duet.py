@@ -116,7 +116,7 @@ PASSES = (
 # second waits for both writes, and one build against itself reads as two
 # shapes, one below level and one above. A load syncs: two at one moment wait
 # out each other's bytes, and the side that writes more is timed no slower.
-TURNS = ("recover", "load", "multi")
+TURNS = ("recover", "load")
 # The suite's others (`Passes::NAMES`, src/run.rs), each with why not.
 # `threads-held` is no name of a pass: it is the threaded mixes a row runs for
 # FASTER's guarantee alone, whose arms no build of a duet has.
@@ -238,8 +238,6 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
     """
     first, places = i % 2, (0, 1) if i // 2 % 2 else (1, 0)
     arm, passes, size = test.split(":")
-    if i == 0:
-        print(f"{test}: {'by turns' if passes in TURNS else 'side by side'}", flush=True)
     root = tempfile.mkdtemp(prefix="supdb-duet-")
     try:
         page = os.path.join(root, "page")
@@ -265,6 +263,7 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
                         env,
                         TMPDIR=os.path.join(d, "tmp"),
                         BENCH_DUET_RUN=str(i),
+                        MALLOC_ARENA_MAX="1",
                         **meets,
                     ),
                     stdout=subprocess.DEVNULL,
@@ -1107,7 +1106,7 @@ def self_test():
         assert math.isclose(run([a, numbered], "supdb:scan:10000", 0, 7)["scan entries_per_s"][0], math.log(1.07))
         # An open's two sides and a load's run one after the other, base first
         # and head first by turns, and those of every other pass at one moment.
-        assert TURNS == ("recover", "load", "multi")
+        assert TURNS == ("recover", "load")
         seen, there = os.path.join(d, "seen"), os.path.join(d, "there")
         with open(os.path.join(d, "turned"), "w") as f:
             f.write(
