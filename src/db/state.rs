@@ -1318,8 +1318,8 @@ pub(super) struct Shared {
     /// whether one did (`Db::seal_landing_hold_expired`).
     #[cfg(feature = "testing")]
     pub(super) seal_landing_bound: std::sync::Mutex<(Option<std::time::Instant>, bool)>,
-    /// A test's: the seal threads waiting at a hold of `SEAL_HOLD_LANDING`
-    /// or `SEAL_HOLD_SYNC` (`Reader::seals_at_landing_hold`).
+    /// A test's: the threads waiting at a hold of `SEAL_HOLD_LANDING`,
+    /// `SEAL_HOLD_SYNC` or `SEAL_HOLD_ORDS` (`Reader::seals_at_landing_hold`).
     #[cfg(feature = "testing")]
     pub(super) seals_at_landing: AtomicUsize,
     /// A test's: the clock of `Maint::failing` stopped while set: a range

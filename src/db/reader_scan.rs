@@ -2614,7 +2614,8 @@ impl Reader {
 
     /// A test's: the seals waiting now at a hold of `Db::hold_seal_landing`,
     /// each having written nothing, or of `Db::hold_seal_sync`, each with its
-    /// segments in place and unsynced. A handle's, and so the writer's: a test
+    /// segments in place and unsynced, and the segment work at one of
+    /// `Db::hold_ords_behind`. A handle's, and so the writer's: a test
     /// whose writer closes a run at the hold reads it from a thread beside
     /// it.
     #[cfg(feature = "testing")]
