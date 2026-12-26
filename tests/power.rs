@@ -13077,7 +13077,8 @@ fn a_life_that_ends_before_an_owed_index_is_written_loses_nothing() {
 #[cfg(target_os = "linux")]
 fn a_damaged_index_is_composed_again_by_each_open_until_one_is_written() {
     use supdb::KeyCheck::{AtFirstRead, AtOpen};
-    let spoil: [(&str, fn(&mut Vec<u8>)); 4] = [
+    type Spoil = fn(&mut Vec<u8>);
+    let spoil: [(&str, Spoil); 4] = [
         ("empty", |b| b.clear()),
         ("short", |b| b.truncate(b.len() / 2)),
         ("zeroed", |b| b.fill(0)),
