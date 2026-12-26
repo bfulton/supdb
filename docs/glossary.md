@@ -77,9 +77,12 @@ The symbols of the [cost tables](design.md#amplification):
   own index (`Blob` reads one, `SegmentWriter` writes one).
 - **superblock.** A segment's first 4,096 bytes: a header, written twice,
   and an extension that says where every region lies (`format::SUPER`).
-- **records first.** The order of a segment a store writes: superblock, key
-  section, blocks, block table (`Layout::RecordsFirst`). With
-  `Options::inline_bytes` at 0 the blocks come first (`Layout::BlocksFirst`).
+- **records first.** The order of a segment whose runs lie mostly in its
+  records: superblock, key section, blocks, block table
+  (`Layout::RecordsFirst`). A seal and a merge write the blocks ahead of the
+  key section where they outweigh its records (`Layout::RecordsHeld`), and
+  with `Options::inline_bytes` at 0 the blocks always come first
+  (`Layout::BlocksFirst`).
 - **magic.** The bytes at the head of a file that say what it is and at
   which version (`format::MAGIC`).
 - **key section.** The index: header, records, fence, directory, hash table
@@ -242,13 +245,14 @@ The symbols of the [cost tables](design.md#amplification):
   `Options::seal_bytes`, `Reader::seal_threshold`). (2) Under a cipher,
   *sealed* means encrypted and authenticated (`WAL_HEAD_SEALED`).
 - **landing.** Installing the output of a seal or a merge in the state. A
-  seal lands twice: *readable*, when its segments are published, and
-  *durable*, when their syncs have returned and a manifest names them. Seals
-  land in the order they were handed (`Maint::land_front_readable`,
+  seal lands twice: *readable*, when its segments are published, their syncs
+  returned, and *durable*, when a manifest names them. Seals
+  land in the order they were handed (`Maint::step_front`,
   `Db::land_seal`).
 - **the segment work.** The background thread that changes the set of
   segments: landings, merges, promotions, manifests (`Maint`).
-- **settle.** (1) Wait for the seals and merges in flight (`Db::settle`).
+- **settle.** (1) Wait for the seals and merges in flight, and merge what
+  was put off and what is due by its deletes (`Db::settle`).
   (2) File recent writes into the block cache (`Reader::settle_pending`,
   `tests/settle.rs`).
 - **retire.** Take out of use what something newer has replaced
@@ -262,8 +266,9 @@ The symbols of the [cost tables](design.md#amplification):
   run's name fails, the name is given a second entry, the *guard*
   `<name>.guard`, and the directory is synced again; an open gives a guarded
   file its name back. Where that fails too the failure is kept, and the
-  empty file `dir-lost` tells the next open (`Db::guard_names`,
-  `DIR_LOST_MARK`).
+  empty file `dir-lost` tells the next open, which makes the names anew
+  (`Db::guard_names`, `vault::DIR_LOST_MARK`). Any other failed sync of the
+  directory leaves `dir-lost` at once (`vault::sync_dir`).
 
 ## The manifest and the open
 
@@ -273,9 +278,9 @@ The symbols of the [cost tables](design.md#amplification):
   `manifest` and `manifest.alt`. The one holding the newest manifest known
   durable is never written (`SlotChoice`). (2) A reader's place in the
   reader table (`Readers::pin`). (3) A place in a hash table.
-- **pending.** Of a name in a slot: a segment named before its sync, which
-  the open takes only once it reads back whole. An arm
-  (`Options::manifest_pending`).
+- **pending.** Of a name in a slot: a segment named before its sync, as an
+  option of 0.1.0 had it. No slot is written so now, and an open passes over
+  one that is (`MANIFEST_PENDING`).
 - **fall back.** An open taking the older slot because the newer fails its
   check (`MANIFEST_SLOTS`, `Db::open`).
 - **store format version.** One number for the layout of a store's files,
@@ -373,8 +378,8 @@ The symbols of the [cost tables](design.md#amplification):
 - **publish.** Install a new state by one compare-and-swap. The writer and
   the segment work both publish (`Db::swap_state`).
 - **epoch.** A counter bumped at each publish that replaces something. What
-  was replaced is freed once no reader is pinned before the bump
-  (`Readers`).
+  was replaced is freed once no pin older than the bump reaches it
+  (`Readers`, `Pins::holds`).
 - **pin.** A reader recording the epoch it read at, for the length of an
   operation (`Readers::pin`).
 - **handle.** The read API on another thread (`Reader`, `Db::reader`).
@@ -442,8 +447,9 @@ The symbols of the [cost tables](design.md#amplification):
 - **cost.** The group that counts, by function, the instructions a store in
   the clear pays an operation, against the base (`scripts/cost.sh`).
 - **switch.** An environment variable that reruns the tests in another
-  shape: `SUPDB_TEST_STRIDE`, the stride form forced, or
-  `SUPDB_TEST_ONEFILE`, the store in one file.
+  shape: `SUPDB_TEST_STRIDE`, the stride form forced,
+  `SUPDB_TEST_ONEFILE`, the store in one file, or `SUPDB_TEST_FIRST_READ`,
+  the key sections checked as they are read.
 - **arm.** (1) An option kept so that the suite can price a shape against
   the default in one process (`Options`). (2) In the suite: see below.
 - **experiment.** An option that is no default and that no release promises.

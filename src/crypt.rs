@@ -158,6 +158,11 @@ fn refused(msg: &str) -> Error {
     Error::new(ErrorKind::InvalidData, format!("supdb: {msg}"))
 }
 
+/// A caller's argument no envelope is made with (`ErrorKind::Refused`).
+fn misuse(msg: &str) -> Error {
+    Error::new(ErrorKind::InvalidInput, format!("supdb: {msg}"))
+}
+
 /// An authenticated cipher, keyed: the caller's.
 ///
 /// One instance is one key. Both calls work in place, and the tag travels
@@ -172,6 +177,11 @@ fn refused(msg: &str) -> Error {
 pub trait Aead {
     /// Encrypt `buf` in place under `nonce`, bind `aad` to it, and return
     /// the tag over both.
+    ///
+    /// A cipher that cannot encrypt panics, having no error to answer. A
+    /// store under it takes that as the failure of what it was writing: a
+    /// commit whose record it was answers it and drops its batch, as where
+    /// the device refuses the write.
     fn encrypt(&self, nonce: &[u8; NONCE], aad: &[u8], buf: &mut [u8]) -> [u8; TAG];
 
     /// Verify `tag` over `aad` and `buf` and decrypt `buf` in place. `false`
@@ -225,12 +235,13 @@ impl<A: Aead + ?Sized> KeyWrap for A {
     fn wrap(&self, key: &[u8], context: &[u8]) -> std::io::Result<Vec<u8>> {
         let mut nonce = [0u8; NONCE];
         random(&mut nonce)?;
-        let mut out = Vec::with_capacity(NONCE + key.len() + TAG);
-        out.extend_from_slice(&nonce);
-        out.extend_from_slice(key);
-        let tag = self.encrypt(&nonce, context, &mut out[NONCE..]);
-        out.extend_from_slice(&tag);
-        Ok(out)
+        // Zeroed where the cipher panics, which may leave the key as it was.
+        let mut out = Wiped(Vec::with_capacity(NONCE + key.len() + TAG));
+        out.0.extend_from_slice(&nonce);
+        out.0.extend_from_slice(key);
+        let tag = self.encrypt(&nonce, context, &mut out.0[NONCE..]);
+        out.0.extend_from_slice(&tag);
+        Ok(std::mem::take(&mut out.0))
     }
 
     fn unwrap(&self, wrapped: &[u8], context: &[u8], out: &mut [u8]) -> std::io::Result<bool> {
@@ -262,19 +273,32 @@ impl Header {
     pub const LEN: usize = 48;
 
     /// A header for `plain_len` bytes of plaintext in stored chunks of
-    /// `1 << chunk_shift`. Refuses a shift outside the bounds and a length
-    /// whose chunks a thirty-two-bit index cannot count.
+    /// `1 << chunk_shift`. A shift outside `MIN_CHUNK_SHIFT..=MAX_CHUNK_SHIFT`
+    /// and a length whose chunks a thirty-two-bit index cannot count are
+    /// answered [`crate::ErrorKind::Refused`].
     pub fn new(
         plain_len: u64,
         chunk_shift: u32,
         id: [u8; 16],
         key_id: u64,
     ) -> crate::Result<Header> {
+        Header::made(plain_len, chunk_shift, id, key_id, misuse).map_err(crate::Error::from)
+    }
+
+    /// `new`, its refusals made by `no`: a caller's argument, or the bytes
+    /// of a header read.
+    fn made(
+        plain_len: u64,
+        chunk_shift: u32,
+        id: [u8; 16],
+        key_id: u64,
+        no: impl Fn(&str) -> Error,
+    ) -> Result<Header> {
         if !(MIN_CHUNK_SHIFT..=MAX_CHUNK_SHIFT).contains(&chunk_shift) {
-            return Err(crate::Error::from(refused(&format!(
+            return Err(no(&format!(
                 "an encrypted object's chunk shift is {chunk_shift}, outside \
                  {MIN_CHUNK_SHIFT}..={MAX_CHUNK_SHIFT}"
-            ))));
+            )));
         }
         let mut prefix = [0u8; 8];
         prefix.copy_from_slice(&sha256(&id)[..8]);
@@ -288,13 +312,13 @@ impl Header {
         // The index is the nonce's last four bytes, and the stored length
         // has to be a number.
         let too_long = || {
-            refused(&format!(
+            no(&format!(
                 "{plain_len} bytes is more than an encrypted object of chunk shift \
                  {chunk_shift} can hold"
             ))
         };
         if h.chunks() > 1 << 32 {
-            return Err(crate::Error::from(too_long()));
+            return Err(too_long());
         }
         DATA_START
             .checked_add(plain_len)
@@ -304,6 +328,9 @@ impl Header {
     }
 
     /// The header the first `Header::LEN` bytes of a stored object hold.
+    /// One of another version than this build's is
+    /// `crate::ErrorKind::Unsupported`, and any other that cannot be a
+    /// header is damage.
     pub fn parse(bytes: &[u8]) -> crate::Result<Header> {
         let Some(b) = bytes.get(..Header::LEN) else {
             return Err(crate::Error::from(refused(
@@ -319,16 +346,22 @@ impl Header {
         let u64_at = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
         let version = u32_at(8);
         if version != VERSION {
-            return Err(crate::Error::from(refused(&format!(
-                "an encrypted object of version {version}; this reader reads version {VERSION}"
-            ))));
+            return Err(crate::Error::from(Error::new(
+                ErrorKind::Unsupported,
+                format!(
+                    "supdb: an encrypted object of version {version}; this reader reads \
+                     version {VERSION}"
+                ),
+            )));
         }
-        Header::new(
+        Header::made(
             u64_at(16),
             u32_at(12),
             b[24..40].try_into().unwrap(),
             u64_at(40),
+            refused,
         )
+        .map_err(crate::Error::from)
     }
 
     /// The header of the object `src` holds, read without a key: what a
@@ -667,8 +700,10 @@ pub(crate) fn hkdf_sha256(salt: &[u8], ikm: &[u8], info: &[u8], out: &mut [u8]) 
 /// How `encrypt` lays an envelope out.
 #[derive(Clone, Copy, Debug)]
 pub struct EncryptOptions {
-    /// Plaintext bytes a chunk, as a shift. A smaller chunk is less to
-    /// decrypt for a small read and more tags.
+    /// Stored bytes a chunk, its ciphertext and its tag together, as a
+    /// shift: a chunk holds the plaintext of `Header::chunk_len`, which is
+    /// sixteen bytes less. A smaller chunk is less to decrypt for a small
+    /// read and more tags.
     pub chunk_shift: u32,
     /// The caller's word for the key in use, stored in the header.
     pub key_id: u64,
@@ -1023,6 +1058,17 @@ pub(crate) fn checked_header<B: Bytes + ?Sized>(src: &B) -> Result<Header> {
     Ok(hdr)
 }
 
+/// A header read in an envelope of a store's own, whose format the manifest
+/// has said and the open has taken: another version there is a changed byte,
+/// and no later release's file.
+#[cfg(feature = "cipher")]
+pub(crate) fn of_a_store<T>(r: Result<T>) -> Result<T> {
+    r.map_err(|e| match e.kind() {
+        ErrorKind::Unsupported => refused(&format!("a changed byte in a header: {e}")),
+        _ => e,
+    })
+}
+
 /// What a chunk that fails its tag is refused with.
 fn chunk_refused(c: u64) -> Error {
     refused(&format!(
@@ -1264,6 +1310,9 @@ struct Kept {
     asked: AtomicU64,
     #[cfg(test)]
     no_look: std::sync::atomic::AtomicBool,
+    /// The turns of a wait that left the core.
+    #[cfg(test)]
+    naps: AtomicU64,
 }
 
 /// The memory a bounded reader's kept chunks take, by the page.
@@ -1358,6 +1407,21 @@ impl Bound {
 
 #[cfg(not(target_family = "wasm"))]
 impl Kept {
+    /// A turn of the wait for a chunk another thread fills, the `turn`th. A
+    /// fill of a source at hand takes about as long as the first turns, which
+    /// keep the core; one that reads a slow source takes as long as that
+    /// does, and the turns past them leave the core to others.
+    #[cold]
+    #[inline(never)]
+    fn wait(&self, turn: u32) {
+        if turn < 256 {
+            return std::hint::spin_loop();
+        }
+        #[cfg(test)]
+        self.naps.fetch_add(1, Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_micros(100));
+    }
+
     fn new(hdr: &Header, opts: &ReadOptions) -> Option<Kept> {
         #[cfg(test)]
         KEPT_MADE.with(|m| m.set(m.get() + 1));
@@ -1397,6 +1461,8 @@ impl Kept {
             asked: AtomicU64::new(0),
             #[cfg(test)]
             no_look: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            naps: AtomicU64::new(0),
         })
     }
 
@@ -1641,14 +1707,14 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
             Some(stored) => take(stored),
             // One read for the chunk and its tag, and a copy: a source that
             // cannot lend is one whose reads are the cost.
-            None => SCRATCH.with(|s| {
-                let mut buf = s.stored.take();
+            None => {
+                let mut buf = SCRATCH.try_with(|s| s.stored.take()).unwrap_or_default();
                 buf.clear();
                 buf.resize(n + TAG, 0);
                 let r = self.src.read_at(at, &mut buf).map(|()| take(&buf));
-                s.stored.set(buf);
-                r
-            })?,
+                let _ = SCRATCH.try_with(|s| s.stored.set(buf));
+                r?
+            }
         }
         if !self.aead.decrypt(&self.hdr.nonce(c), &self.aad, dst, &tag) {
             // Whatever the cipher left there is not plaintext anyone may see.
@@ -1660,32 +1726,36 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
 
     /// Chunk `c`'s plaintext for a reader that does not keep it: decrypted
     /// into the place the thread remembers it in, unless it is there
-    /// already.
+    /// already. A read made as the thread's locals are destroyed, by another
+    /// local's drop, may find this one gone: its chunk is remembered nowhere,
+    /// and zeroed after.
     fn with_chunk<R>(&self, c: u64, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
-        SCRATCH.with(|s| {
-            let mut memo = s.memo.take();
-            if memo.len() < REMEMBERED {
-                memo.resize_with(REMEMBERED, Remembered::default);
-            }
-            let places = (REMEMBERED_BYTES / self.hdr.chunk_len()).clamp(1, REMEMBERED);
-            let slot = &mut memo[(c % places as u64) as usize];
-            // Nobody's while it is being filled: an error below leaves it so.
-            let held = slot.of.take() == Some((self.id, c));
-            let r = if held {
-                Ok(())
-            } else {
-                slot.plain.clear();
-                slot.plain.resize(self.hdr.chunk_plain_len(c), 0);
-                self.open_chunk(c, &mut slot.plain)
-                    .inspect_err(|_| slot.plain.clear())
-            };
-            let r = r.map(|()| {
-                slot.of = Some((self.id, c));
-                f(&slot.plain)
-            });
-            s.memo.set(memo);
-            r
-        })
+        let mut memo = SCRATCH.try_with(|s| s.memo.take()).unwrap_or_default();
+        if memo.len() < REMEMBERED {
+            memo.resize_with(REMEMBERED, Remembered::default);
+        }
+        let places = (REMEMBERED_BYTES / self.hdr.chunk_len()).clamp(1, REMEMBERED);
+        let slot = &mut memo[(c % places as u64) as usize];
+        // Nobody's while it is being filled: an error below leaves it so.
+        let held = slot.of.take() == Some((self.id, c));
+        let r = if held {
+            Ok(())
+        } else {
+            slot.plain.clear();
+            slot.plain.resize(self.hdr.chunk_plain_len(c), 0);
+            self.open_chunk(c, &mut slot.plain)
+                .inspect_err(|_| slot.plain.clear())
+        };
+        let r = r.map(|()| {
+            slot.of = Some((self.id, c));
+            f(&slot.plain)
+        });
+        let mut memo = Some(memo);
+        let _ = SCRATCH.try_with(|s| s.memo.set(memo.take().unwrap_or_default()));
+        for m in memo.iter_mut().flatten() {
+            wipe(&mut m.plain);
+        }
+        r
     }
 
     /// Whether chunk `c` is kept, decrypting it into its place if the reader
@@ -1707,6 +1777,7 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
         let n = self.hdr.chunk_plain_len(c);
         let from = self.hdr.plain_off(c);
         let to = from + n as u64;
+        let mut looks_at = 0u32;
         loop {
             match state.load(Ordering::Acquire) {
                 READY => return Ok(true),
@@ -1754,8 +1825,13 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
                     }
                     return Ok(true);
                 }
-                // Another thread is decrypting it: microseconds.
-                _ => std::thread::yield_now(),
+                // Another thread is filling it, and its `Filling` ends the
+                // wait however the fill ends: with the chunk, or with its
+                // place given back for this thread to fill.
+                _ => {
+                    k.wait(looks_at);
+                    looks_at = looks_at.saturating_add(1);
+                }
             }
         }
     }
@@ -2938,6 +3014,78 @@ mod tests {
             let b = e.kept.as_ref().unwrap().bound.as_ref().unwrap();
             assert_eq!(b.held.load(Ordering::Relaxed), keep_bytes);
             assert_eq!(resident(&e), keep_bytes);
+        }
+    }
+
+    /// A reader that waits for a chunk another thread is filling from a slow
+    /// source leaves the core, and its wait ends with the fill: with the
+    /// chunk where that succeeds, and where it fails with the chunk filled by
+    /// the reader that waited.
+    #[test]
+    fn a_wait_for_a_slow_fill_leaves_the_core_and_ends_with_it() {
+        /// Holds the second chunk's first read until it is let go, and fails
+        /// it then where it is told to.
+        struct Slow {
+            data: Vec<u8>,
+            fails: bool,
+            asked: std::sync::atomic::AtomicBool,
+            go: std::sync::atomic::AtomicBool,
+        }
+        impl Bytes for Slow {
+            fn len(&self) -> u64 {
+                self.data.len() as u64
+            }
+            fn read_at(&self, off: u64, dst: &mut [u8]) -> Result<()> {
+                if off == (D + S) as u64 && !self.asked.swap(true, Ordering::AcqRel) {
+                    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                    while !self.go.load(Ordering::Acquire) {
+                        assert!(std::time::Instant::now() < end, "never let go");
+                        std::hint::spin_loop();
+                    }
+                    if self.fails {
+                        return Err(std::io::Error::other("the source failed"));
+                    }
+                }
+                SliceBytes(&self.data).read_at(off, dst)
+            }
+        }
+        let p = plain(4 * C);
+        let at = |c: usize| (c * C + 3) as u64;
+        for fails in [false, true] {
+            let slow = Slow {
+                data: envelope(&p, 9, 5, 11),
+                fails,
+                asked: Default::default(),
+                go: Default::default(),
+            };
+            let e = open(slow, 11, u64::MAX).unwrap();
+            let naps = || e.kept.as_ref().unwrap().naps.load(Ordering::Relaxed);
+            let until = |what: &str, f: &dyn Fn() -> bool| {
+                let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !f() {
+                    if std::time::Instant::now() > end {
+                        // Both threads end before this one says so.
+                        e.source().go.store(true, Ordering::Release);
+                        panic!("never: {what}");
+                    }
+                    std::hint::spin_loop();
+                }
+            };
+            std::thread::scope(|s| {
+                let first = s.spawn(|| e.slice_at(at(1), 9).map(<[u8]>::to_vec));
+                until("the fill at its source", &|| {
+                    e.source().asked.load(Ordering::Acquire)
+                });
+                assert_eq!(naps(), 0, "nobody waits yet");
+                let second = s.spawn(|| e.slice_at(at(1), 9).map(<[u8]>::to_vec));
+                until("a wait that leaves the core", &|| naps() >= 3);
+                e.source().go.store(true, Ordering::Release);
+                let want = p[C + 3..C + 12].to_vec();
+                assert_eq!(first.join().unwrap(), (!fails).then(|| want.clone()));
+                assert_eq!(second.join().unwrap(), Some(want));
+            });
+            // The first chunk at the open and the second, once each.
+            assert_eq!(e.aead.decrypts.load(Ordering::Relaxed), 2, "{fails}");
         }
     }
 

@@ -33,11 +33,12 @@
 //! phase timed apart and left out.
 //!
 //! Each phase is a function of its own, out of line (`updates`, `reads`,
-//! `rmws`, `rmws_resized`, `rmws_appended`), run once for the first
+//! `rmws`, `rmws_resized`, `rmws_appended`, `reads_scanned`), run once for the first
 //! operation and once for the rest, so that callgrind's toggle on its exact
 //! name counts the phase's operations and nothing else: `scripts/cost.sh`'s
 //! `shared_update`, `shared_read` and their `_mixed` twins, and its
-//! `shared_rmw`, `shared_rmw_resized` and `shared_rmw_appended`
+//! `shared_rmw`, `shared_rmw_resized`, `shared_rmw_appended` and
+//! `shared_read_scanned`
 //! (`--toggle-collect=shared_copy::reads`, a phase's instructions over
 //! KEYS, up to 200,000, operations).
 
@@ -161,6 +162,22 @@ fn updates(
 #[inline(never)]
 fn reads(r: &supdb::Reader, keys: &[Vec<u8>], sink: &mut Sink, at: std::ops::Range<usize>) -> u64 {
     let mut n = 0;
+    for j in at {
+        n += r.read_all(&keys[j], |v: &[u8]| sink.take(v)).unwrap();
+    }
+    n
+}
+
+/// `reads`, by a handle that has scanned: a function of its own for its
+/// name, which the opaque zero keeps the compiler from folding into the other.
+#[inline(never)]
+fn reads_scanned(
+    r: &supdb::Reader,
+    keys: &[Vec<u8>],
+    sink: &mut Sink,
+    at: std::ops::Range<usize>,
+) -> u64 {
+    let mut n = std::hint::black_box(0);
     for j in at {
         n += r.read_all(&keys[j], |v: &[u8]| sink.take(v)).unwrap();
     }
@@ -395,6 +412,14 @@ fn main() {
             (ops - firsts) as u64,
             "in place but a key's first, which read two values",
         );
+        // The reads again, by a handle that has scanned and keeps its list
+        // of the unsealed keys.
+        assert_eq!(r.scan(b"", 10, |_, _| {}).unwrap(), 10);
+        n = 0;
+        timed("read-scanned", &mut |at| {
+            n += reads_scanned(&r, &keys, &mut sink, at)
+        });
+        assert_eq!(n, ops as u64, "every read found its key");
         std::hint::black_box(sink.sum);
         drop(r);
         drop(db);
