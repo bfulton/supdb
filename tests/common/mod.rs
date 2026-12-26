@@ -106,6 +106,26 @@ pub fn wait_for_with(mut done: impl FnMut() -> bool, what: impl FnOnce() -> Stri
     }
 }
 
+/// What lifts a hold of the layer's, by its drop too: a test that fails with
+/// the hold standing lets go of the thread it parked, whose wait would else
+/// run out inside the layer, where a panic ends the whole binary.
+#[allow(dead_code)]
+#[derive(Default)]
+pub struct Go(pub std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+#[allow(dead_code)]
+impl Go {
+    pub fn lift(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl Drop for Go {
+    fn drop(&mut self) {
+        self.lift();
+    }
+}
+
 /// A scan's callback as a trait object. `scan` and `read_all` are generic
 /// over the callback, so every closure handed to one compiles its own copy
 /// of the engine's whole read path into the test binary: `tests/db.rs` held

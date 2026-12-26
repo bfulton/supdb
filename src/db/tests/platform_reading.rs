@@ -289,7 +289,7 @@ fn every_owner_is_out_of_the_memory_stated() {
         unsafe { src.free(block, bytes) };
     }
     let held: Vec<u64> = own.by_owner().iter().map(|(_, n)| n >> 20).collect();
-    assert_eq!(held, [1, 2, 4, 8, 16, 32, 64, 128, 0, 0]);
+    assert_eq!(held, [1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0]);
     // The replaced forms, those a pin keeps and those the next publish
     // retires.
     own.forms_kept.store(256 * MB, at);
@@ -298,6 +298,10 @@ fn every_owner_is_out_of_the_memory_stated() {
     assert_eq!(budget(&own).budget, LEAVES - ((255 + 768) << 20));
     own.forms_kept.store(0, at);
     own.forms_over.store(0, at);
+    let ord = OrdHeld::new(&own, 512 * MB);
+    assert_eq!(own.by_owner()[10].1, 512 << 20);
+    assert_eq!(budget(&own).budget, LEAVES - ((255 + 512) << 20));
+    drop(ord);
     assert_eq!(budget(&own).budget, LEAVES - (255 << 20));
 
     // The caches' floors, ten megabytes each, of which they hold two and

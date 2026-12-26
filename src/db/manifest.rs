@@ -1492,6 +1492,9 @@ pub(super) fn manifest_names_v4_parse(
 /// has its envelope written and synced here, before the manifest that
 /// names it exists in any form, and the order a crash is survived by is
 /// the plain store's: a manifest names only what is durable.
+///
+/// Every slot covers to the end of every segment it names, which an open
+/// holds it to (`Db::ends_refusal`).
 pub(super) fn manifest_image(
     dir: &Path,
     seq: u64,
@@ -1500,6 +1503,15 @@ pub(super) fn manifest_image(
     says: u32,
     names: &[String],
 ) -> Result<Vec<u8>> {
+    // What a seal's or a run's landing raises the covered sequence to, a
+    // merge's output takes as its end, a promotion keeps, and an open names
+    // the run it takes by.
+    debug_assert!(
+        names
+            .iter()
+            .all(|n| Db::name_end_seq(n).is_none_or(|end| end <= covered_seq)),
+        "a slot that covers to {covered_seq} names a segment that ends past it: {names:?}"
+    );
     match vault::stored(dir) {
         vault::Stored::Files => Ok(manifest_encode(seq, covered_seq, needs_log, says, names)),
         #[cfg(feature = "cipher")]
@@ -2941,15 +2953,14 @@ mod store_format {
         db.commit().unwrap();
         db.hold_seal_durable(true);
         db.seal().unwrap();
-        // The seal's segment renamed into place, and its ordered index,
-        // which has its name once synced: until then a copy may find it
-        // under neither of its two names.
+        // The seal's segment renamed into place, its ordered index in
+        // memory until the seal has landed (`Options::ords_behind`).
         let renamed = |d: &Path| {
             let names: Vec<String> = std::fs::read_dir(d)
                 .unwrap()
                 .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
                 .collect();
-            names.iter().any(|n| n.ends_with(".sup")) && names.iter().any(|n| n.ends_with(".oidx"))
+            names.iter().any(|n| n.ends_with(".sup"))
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !renamed(&d) {
@@ -3501,6 +3512,21 @@ mod store_format {
         for ranges in good {
             let e = open(ranges);
             assert!(!e.contains(words), "{ranges:?}: {e}");
+        }
+    }
+
+    /// What a slot covers is held to the end of each segment it names, to
+    /// the sequence: at the end is the seal's own slot, and one below it is
+    /// refused, wherever the name stands among the others.
+    #[test]
+    fn a_slot_covers_to_the_end_of_every_segment_it_names() {
+        let par = |id, end| fenced_name(NAME_PAR, id, end, b"", None);
+        let asked = |names: &[String]| Db::ends_refusal(Path::new("."), "manifest", 9, names);
+        asked(&[]).unwrap();
+        asked(&[par(1, 9), Db::seg_name(2, 8), par(3, 9)]).unwrap();
+        for past in [par(4, 10), Db::seg_name(4, 10)] {
+            let e = asked(&[par(1, 9), past, par(3, 9)]).unwrap_err();
+            assert!(e.to_string().contains("which ends past it"), "{e}");
         }
     }
 

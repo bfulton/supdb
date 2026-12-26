@@ -86,8 +86,10 @@ struct Applied {
     bytes: Vec<u8>,
 }
 
-fn frames_of(buf: &[u8], paged: bool, id: u64) -> Frames {
-    let mut got = Applied::default();
+/// Into `got`, whose room it takes: a log is walked thousands of times.
+fn frames_of(buf: &[u8], paged: bool, id: u64, mut got: Applied) -> Frames {
+    got.records.clear();
+    got.bytes.clear();
     let r = Wal::replay_frames(
         buf,
         paged,
@@ -108,8 +110,8 @@ fn frames_of(buf: &[u8], paged: bool, id: u64) -> Frames {
 
 /// The walk of a paged file's stream, copied out whole (`wal_unlay`),
 /// its length answered in the file's bytes.
-fn frames_as_stream(stream: &[u8], head: usize, id: u64) -> Frames {
-    let (r, got) = frames_of(stream, false, id);
+fn frames_as_stream(stream: &[u8], head: usize, id: u64, got: Applied) -> Frames {
+    let (r, got) = frames_of(stream, false, id, got);
     (
         r.map(|(next, valid, ended)| (next, wal_file_end(valid, head as u64), ended)),
         got,
@@ -215,7 +217,7 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
         );
 
         GATHERED.with(|g| g.set(0));
-        let whole = frames_of(&file, true, id);
+        let whole = frames_of(&file, true, id, Applied::default());
         assert_eq!(
             GATHERED.with(|g| g.get()),
             to_gather,
@@ -223,7 +225,7 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
         );
         assert_eq!(
             whole,
-            frames_as_stream(&stream, head, id),
+            frames_as_stream(&stream, head, id, Applied::default()),
             "the whole log, batches {batches:?}"
         );
         assert_eq!(
@@ -237,6 +239,7 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
         // the rest.
         let last = file.len().saturating_sub(2 * WAL_PAGE as usize);
         let step = if file.len() > 100_000 { 331 } else { 97 };
+        let (mut lies, mut out) = (Applied::default(), Applied::default());
         for cut in (0..last).step_by(step).chain(last..file.len()) {
             let f = &file[..cut];
             let stream = wal_unlay(f, head);
@@ -252,28 +255,34 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
             if cut < head {
                 continue;
             }
+            let got = frames_of(f, true, id, lies);
+            let want = frames_as_stream(&stream, head, id, out);
             assert_eq!(
-                frames_of(f, true, id),
-                frames_as_stream(&stream, head, id),
+                got,
+                want,
                 "cut at {cut} of {}, batches {batches:?}",
                 file.len()
             );
+            (lies, out) = (got.1, want.1);
             cuts += 1;
         }
         // A bit changed: in a frame, a length, a page header.
         for _ in 0..400 {
             let at = head + draw((file.len() - head) as u64) as usize;
-            let mut bad = file.clone();
-            bad[at] ^= 1 << draw(8);
-            let got = frames_of(&bad, true, id);
+            let bit = 1 << draw(8);
+            file[at] ^= bit;
+            let got = frames_of(&file, true, id, lies);
+            let want = frames_as_stream(&wal_unlay(&file, head), head, id, out);
             assert_eq!(
                 got,
-                frames_as_stream(&wal_unlay(&bad, head), head, id),
+                want,
                 "a bit of byte {at} of {} changed, batches {batches:?}",
                 file.len()
             );
             damaged += usize::from(got != whole);
             refused += usize::from(got.0.is_err());
+            file[at] ^= bit;
+            (lies, out) = (got.1, want.1);
         }
     }
     assert!(

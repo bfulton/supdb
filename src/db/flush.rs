@@ -444,6 +444,7 @@ impl Db {
             l0_aligned: cur.l0_aligned,
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
+            placed: cur.placed.clone(),
             fence_words: cur.fence_words.clone(),
             segs_tombs: cur.segs_tombs,
             segs_bare: cur.segs_bare,
@@ -1306,7 +1307,7 @@ impl Db {
                 // Before the segment's own rename, so that whoever finds
                 // the segment finds its index too, under one name or the
                 // other (`Seg::open_landed`).
-                let ordf = write_ord_ahead(&dir, &name, &ord)?;
+                let ordf = shared.home(&dir).land_ord(&name, &ord)?;
                 shared.drain_steps.stamp(4);
                 vault::rename(tmp.as_path(), dir.join(&name))?;
                 shared.drain_steps.stamp(5);
@@ -2314,6 +2315,7 @@ impl Db {
             l0_aligned: cur.l0_aligned,
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
+            placed: cur.placed.clone(),
             fence_words: cur.fence_words.clone(),
             segs_tombs: cur.segs_tombs,
             segs_bare: cur.segs_bare,
@@ -2745,6 +2747,7 @@ impl Db {
                 l0_aligned: cur.l0_aligned,
                 parts: cur.parts,
                 piece_runs: cur.piece_runs.clone(),
+                placed: cur.placed.clone(),
                 fence_words: cur.fence_words.clone(),
                 segs_tombs: cur.segs_tombs,
                 segs_bare: cur.segs_bare,

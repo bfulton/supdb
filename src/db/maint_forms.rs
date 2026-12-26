@@ -5203,10 +5203,9 @@ impl Maint {
         if stride == 0 {
             return;
         }
-        if self
-            .trim_last
-            .is_some_and(|t| now.saturating_duration_since(t) < SHORT_LOOK_PERIOD)
-        {
+        if self.trim_last.is_some_and(|t| {
+            now.saturating_duration_since(t) < self.shared.second(SHORT_LOOK_PERIOD)
+        }) {
             return;
         }
         self.trim_last = Some(now);

@@ -122,11 +122,13 @@ pub enum KeyCheck {
     /// stays failed; the read does not answer from the damaged bytes, nor
     /// take them for an absent key. A level-0 piece's Bloom is taken from its ordered index, where
     /// a store that checks so writes it; one whose index carries none that
-    /// checks out is opened verified, as `AtOpen` opens it. The ordered
-    /// indexes are checked at the open under every setting.
+    /// checks out is opened verified, as `AtOpen` opens it. So is every
+    /// segment by the one open that takes a store of an older version and
+    /// writes its manifest anew. The ordered indexes are checked at the open under every setting.
     AtFirstRead,
     /// Never, but by an open that has to compose a segment's ordered index
-    /// again, which verifies the section it takes the keys from: what it
+    /// again, which verifies the section it takes the keys from, as the one
+    /// that takes a store of an older version does of every segment: what it
     /// holds is read unchecked by any other open and by
     /// every read after it -- its keys, each record's extents and every
     /// value held inline in a record -- so damage there is answered as the
@@ -2252,6 +2254,28 @@ pub struct Options {
     /// Linux: those publish behind their syncs. Off, every flush does.
     #[doc(hidden)]
     pub drain_lands_copied: bool,
+    /// The ordered index of a seal, and of a merge a flush waits for, is
+    /// written behind its landing: kept in memory, which the segment's
+    /// readers read, and written, synced and named by the segment work a
+    /// moment after a flush has been answered, a second after the landing
+    /// where none is, or where a `settle`, a checkpoint or the close asks.
+    /// One an open composes again is written so too.
+    ///
+    /// No flush waits for the index's bytes. A store that dies before they
+    /// are written composes the index again at its next open, and a segment
+    /// merged away before has none written. A failed write, sync or rename
+    /// is kept as a seal's is (`SyncPolicy`); of a merge's index and one an
+    /// open composed a failed sync alone, any other leaving it in memory
+    /// for the segment's life and the next open to compose it.
+    ///
+    /// Up to 16 MiB of them stand in memory, less where the store is near
+    /// its memory's limit; one past that is written at its landing. So is
+    /// every one under a cipher, in a store kept in one file, off Linux,
+    /// under `KeyCheck::Never`, whose open may compose none, and where the
+    /// segment work has no thread (`publish_in_background`). Off, every one
+    /// is.
+    #[doc(hidden)]
+    pub ords_behind: bool,
     /// A flush over writes no sync has covered pays the sync it owes on
     /// the writer's thread while the seal thread writes the segment --
     /// the frames of the log, the files and runs left loose before it and
@@ -4534,6 +4558,7 @@ impl Default for Options {
             drain_names_partition: true,
             drain_answers_readable: true,
             drain_lands_copied: true,
+            ords_behind: true,
             drain_syncs_beside: true,
             #[cfg(feature = "testing")]
             close_readable_inline: true,

@@ -571,7 +571,7 @@ impl Db {
             let segs_tombs = false;
             let segs_bare = false;
             let parts_scan = false;
-            let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
+            let (parts, piece_runs, placed, fence_words) = State::placing(&segs, l0_aligned);
             let layout = segs
                 .iter()
                 .take_while(|s| s.level > 0)
@@ -614,6 +614,7 @@ impl Db {
                 l0_aligned,
                 parts,
                 piece_runs,
+                placed,
                 fence_words,
                 segs_tombs,
                 segs_bare,
@@ -765,6 +766,8 @@ impl Db {
                 #[cfg(test)]
                 twin_next_merge: std::sync::atomic::AtomicU8::new(0),
                 #[cfg(test)]
+                second: SECOND.get(),
+                #[cfg(test)]
                 last_merge_first: AtomicU64::new(0),
                 merge_helpers: AtomicU64::new(0),
                 reads_near: std::sync::atomic::AtomicBool::new(false),
@@ -800,6 +803,7 @@ impl Db {
                 snap_lean_builds: AtomicU64::new(0),
                 snap_refreshes: AtomicU64::new(0),
                 next_seg: AtomicU64::new(next_seg),
+                ords: std::sync::Arc::new(OrdsOwed::new(&opts, dir, &block_pool)),
                 seal_counts: SealCounts::default(),
                 drain_steps: DrainSteps::new(),
                 in_seal: AtomicUsize::new(0),
@@ -1656,6 +1660,7 @@ impl Db {
         )?;
         Db::number_refusal(&live, &listed)?;
         Db::fences_refusal(taken, &live)?;
+        Db::ends_refusal(dir, taken, sealed, &live)?;
         let said = (told, manifest.has_log);
         Db::log_refusal(dir, taken, said, needs_log, place, &listed)?;
         if !told && needs_log == 0 {
@@ -1805,6 +1810,100 @@ impl Db {
             &mut open_synced,
             &mut wal_opened,
         )?;
+        // The last refusal ahead of what the open removes and writes: the
+        // segments the slot names held to what they are, before a slot of an
+        // older version is written over, a temp name, a retired log file or a
+        // segment goes, or a run is taken into a piece. So an open refused for
+        // one of them leaves the store as it found it: the inputs of a merge
+        // whose output is damaged are the one whole copy of its records, and
+        // the older slot may be all that names them. An upgrade writes over that
+        // slot, so it holds every key section, as the indexes it composes again
+        // would behind it. What is verified here is not verified again where it is opened.
+        //
+        // A run whose records a segment holds is removed below, and where the
+        // system refuses hard links that segment is a copy of it: it counts
+        // among what goes. One the open takes does not: its file stays until
+        // its piece is durable, so the key sections this open does not verify
+        // stay so here, left to their first read under `KeyCheck::AtFirstRead`
+        // and to none under `Never`, and a refusal that the open comes to when
+        // it opens the segment stands behind the run's taking: under the
+        // first, of the pieces its first and last key lie in, and under both,
+        // of an ordered index's making. The run's commits are in its piece by
+        // then, and the segment put back, the next open reads them.
+        //
+        // An empty run file asks for none of it: no run began in it, and it
+        // goes once the open has taken the store (`empty_tmps`, below).
+        //
+        // A segment no slot names under a name an earlier open linked to a run
+        // goes with the run (`relinked`, below), and any other is an orphan.
+        let linked = |name: &String| {
+            Db::name_id(name).is_some_and(|id| {
+                let tmp = format!("direct-{id:08}.tmp");
+                listed.binary_search(&tmp).is_ok()
+            })
+        };
+        let (relinked, unnamed): (Vec<&String>, Vec<&String>) = on_disk
+            .iter()
+            .filter(|n| !named.has(n))
+            .partition(|n| linked(n));
+        let unnamed: Vec<String> = unnamed.into_iter().cloned().collect();
+        let mut run_files = Vec::new();
+        for name in &listed {
+            let Some(id) = Db::run_id(name) else {
+                continue;
+            };
+            let tmp: PathBuf = dir.join(name);
+            let len = vault::len(&tmp)?;
+            let note = match len {
+                0 => None,
+                _ => Db::run_placed(&tmp, &listed, &live, id, run_walks.get(&id))?,
+            };
+            run_files.push((id, tmp, len, note));
+        }
+        run_files.sort_unstable();
+        let run_named = |id: u64| live.iter().any(|n| Db::name_id(n) == Some(id));
+        let run_goes = |id: u64, len: u64, note: Option<(u64, bool)>| {
+            let held =
+                |(s, _): (u64, bool)| s < sealed || ranges.iter().any(|&(a, b, _)| a <= s && s < b);
+            len > 0 && (run_named(id) || note.is_some_and(held))
+        };
+        let run_held = run_files
+            .iter()
+            .any(|&(id, _, len, note)| run_goes(id, len, note));
+        let mut checked: Vec<String> = Vec::new();
+        let removes = sweeps || run_held || !unnamed.is_empty();
+        // The files that go and may hold the one whole copy of a record: the
+        // segments no slot names, and the runs a segment holds. An envelope
+        // neither slot names is not among them: its key was in the slots.
+        let going: Vec<&str> = unnamed.iter().map(String::as_str).collect();
+        let runs_going: Vec<u64> = run_files
+            .iter()
+            .filter(|&&(id, _, len, note)| run_goes(id, len, note))
+            .map(|&(id, ..)| id)
+            .collect();
+        let mut read_whole = 0;
+        let rest = || {
+            if let Some(h) = &opening {
+                h.rest();
+            }
+        };
+        let runs_stand = run_files.iter().any(|&(_, _, len, _)| len > 0);
+        if removes || runs_stand || upgrade {
+            for name in &live {
+                let whole = going.iter().any(|n| Db::may_hold(name, n))
+                    || runs_going.iter().any(|&id| Db::name_id(name) >= Some(id));
+                let (held, read) = Seg::check(dir, name, &opts, (removes, upgrade, whole), &rest)
+                    .map_err(|e| match removes {
+                    true => vault::reworded(&e, format!("{e}; {KEPT_BESIDE}")),
+                    false => e,
+                })?;
+                read_whole += read;
+                if held {
+                    checked.push(name.clone());
+                }
+                rest();
+            }
+        }
         // From here the open removes and writes, and what is nobody's goes
         // first, but for what went ahead of the copies above.
         if kept.is_empty() {
@@ -1851,51 +1950,18 @@ impl Db {
         // life's renames durable before the file is there to say they are.
         manifest_make_slots(dir, opts.fail_open_dir_sync(), true)?;
         // The retired log files (`spare_extra`, below), where the log has been
-        // walked, ahead of what needs room: of the slot this open writes over
-        // one of another version, and otherwise of the runs' finish, behind
-        // the check of the segments, whose refusal leaves the store as found.
-        let spares_go = || {
-            for n in listed.iter().filter(|_| dry_walked) {
-                if Db::spare_id(n).is_some() {
-                    let _ = vault::remove_file(dir.join(n));
-                }
-            }
-        };
-        if upgrade {
-            spares_go();
-        }
-        // A name an earlier open linked to a run it finished and named in no
-        // slot, before the run is taken again below: the run's temp name is
-        // the same file. But one that is all that says where its run starts
-        // (`Db::run_start_by_name`) stands until the finish has written the
-        // run a note and a slot names its piece (`placing`). The other
-        // segments no slot names go once those the slot names check out
-        // (`unnamed`, below).
-        let linked = |name: &String| {
-            Db::name_id(name).is_some_and(|id| {
-                let tmp = format!("direct-{id:08}.tmp");
-                listed.binary_search(&tmp).is_ok()
-            })
-        };
-        let (relinked, unnamed): (Vec<&String>, Vec<&String>) = on_disk
-            .iter()
-            .filter(|n| !named.has(n))
-            .partition(|n| linked(n));
-        let mut placing: Vec<&String> = Vec::new();
-        for name in relinked {
-            let run = Db::name_id(name).expect("a linked name has its run's id");
-            let tmp = dir.join(format!("direct-{run:08}.tmp"));
-            if SegmentWriter::run_start_of(&tmp)?.is_none() {
-                placing.push(name);
-            } else {
-                let _ = vault::remove_file(dir.join(name));
+        // walked: behind the check of the segments, whose refusal leaves the
+        // store as found, and ahead of what needs room, the slots an upgrade
+        // writes and the runs' finish.
+        for n in listed.iter().filter(|_| dry_walked) {
+            if Db::spare_id(n).is_some() {
+                let _ = vault::remove_file(dir.join(n));
             }
         }
-        let unnamed: Vec<String> = unnamed.into_iter().cloned().collect();
         // A data file beside a store of files is nobody's: a creation's
         // that never wrote its manifest, or what a store made over this
         // one left. One that holds anything beside no slot was refused
-        // above.
+        // above. Its room is a full disk's for the slots an upgrade writes.
         if one.is_none()
             && listed
                 .binary_search_by(|n| n.as_str().cmp(onefile::NAME))
@@ -1925,59 +1991,35 @@ impl Db {
                 take(&mut tear),
             )?;
         }
+        // A name an earlier open linked to a run it finished and named in no
+        // slot, before the run is taken again below: the run's temp name is
+        // the same file. But one that is all that says where its run starts
+        // (`Db::run_start_by_name`) stands until the finish has written the
+        // run a note and a slot names its piece (`placing`). The other
+        // segments no slot names go once those the slot names check out
+        // (`unnamed`, below).
+        let mut placing: Vec<&String> = Vec::new();
+        for name in relinked {
+            let run = Db::name_id(name).expect("a linked name has its run's id");
+            let tmp = dir.join(format!("direct-{run:08}.tmp"));
+            if SegmentWriter::run_start_of(&tmp)?.is_none() {
+                placing.push(name);
+            } else {
+                let _ = vault::remove_file(dir.join(name));
+            }
+        }
         // Orphans: files a crash left behind from a merge or a seal whose
         // manifest never landed, or a merge's inputs whose unlink a crash
         // came before. The manifest says what is live, so anything else is
-        // removed rather than kept; and only once every segment the slot
-        // names checks out, since the inputs of a merge whose output does not
-        // are the one whole copy of its records. Ahead of the runs' finish
-        // and of an index made again, which take room a full disk has only in
-        // these.
+        // removed rather than kept: behind the check of every segment the slot
+        // names, and behind both slots where an upgrade wrote them, since the
+        // older one may be what names these. Ahead of the runs' finish and of
+        // an index made again, which take room a full disk has only in these.
         // Under a cipher the segments the directory holds are known by the
         // slots that name them, and an envelope neither slot names is
         // nobody's and goes here, with a temp name of the marker's that a
         // creation's crash or a rewrap left.
         //
-        // And before a run is taken into a piece below, so that an open
-        // refused for a segment the slot names leaves the run as it found it.
-        // What is verified here is not verified again where it is opened.
-        //
-        // A run whose records a segment holds is removed below, and where the
-        // system refuses hard links that segment is a copy of it: it counts
-        // among what goes. One the open takes does not: its file stays until
-        // its piece is durable, so the key sections this open does not verify
-        // stay so here, left to their first read under `KeyCheck::AtFirstRead`
-        // and to none under `Never`, and a refusal that the open comes to when
-        // it opens the segment stands behind the run's taking: under the
-        // first, of the pieces its first and last key lie in, and under both,
-        // of an ordered index's making. The run's commits are in its piece by
-        // then, and the segment put back, the next open reads them.
-        //
-        // An empty run file asks for none of it: no run began in it, and it
-        // goes once the open has taken the store (`empty_tmps`, below).
-        let mut run_files = Vec::new();
-        for name in &listed {
-            let Some(id) = Db::run_id(name) else {
-                continue;
-            };
-            let tmp: PathBuf = dir.join(name);
-            let len = vault::len(&tmp)?;
-            let note = match len {
-                0 => None,
-                _ => Db::run_placed(&tmp, &listed, &live, id, run_walks.get(&id))?,
-            };
-            run_files.push((id, tmp, len, note));
-        }
-        run_files.sort_unstable();
-        let run_named = |id: u64| live.iter().any(|n| Db::name_id(n) == Some(id));
-        let run_goes = |id: u64, len: u64, note: Option<(u64, bool)>| {
-            let held =
-                |(s, _): (u64, bool)| s < sealed || ranges.iter().any(|&(a, b, _)| a <= s && s < b);
-            len > 0 && (run_named(id) || note.is_some_and(held))
-        };
-        let run_held = run_files
-            .iter()
-            .any(|&(id, _, len, note)| run_goes(id, len, note));
         // An ordered index or a form file whose segment the slot does not
         // name goes here too: an index outlives its segment by a crash window
         // at either end, written before a seal's rename, and still there
@@ -1993,49 +2035,14 @@ impl Db {
             .into_iter()
             .filter(|n| matches!(name_kind(n), Some((Named::Index, _))) && !claimed.contains(n))
             .collect();
-        let mut checked: Vec<String> = Vec::new();
-        let removes = sweeps || run_held || !unnamed.is_empty();
-        // The files that go and may hold the one whole copy of a record: the
-        // segments no slot names, and the runs a segment holds. An envelope
-        // neither slot names is not among them: its key was in the slots.
-        let going: Vec<&str> = unnamed.iter().map(String::as_str).collect();
-        let runs_going: Vec<u64> = run_files
-            .iter()
-            .filter(|&&(id, _, len, note)| run_goes(id, len, note))
-            .map(|&(id, ..)| id)
-            .collect();
-        let mut read_whole = 0;
-        let rest = || {
-            if let Some(h) = &opening {
-                h.rest();
-            }
-        };
-        let runs_stand = run_files.iter().any(|&(_, _, len, _)| len > 0);
+        // Checked above, with every segment the slot names.
+        for name in &unnamed {
+            let _ = vault::remove_file(dir.join(name));
+        }
         if removes || runs_stand {
-            for name in &live {
-                let whole = going.iter().any(|n| Db::may_hold(name, n))
-                    || runs_going.iter().any(|&id| Db::name_id(name) >= Some(id));
-                let (held, read) = Seg::check(dir, name, &opts, (removes, whole), &rest).map_err(
-                    |e| match removes {
-                        true => vault::reworded(&e, format!("{e}; {KEPT_BESIDE}")),
-                        false => e,
-                    },
-                )?;
-                read_whole += read;
-                if held {
-                    checked.push(name.clone());
-                }
-                rest();
-            }
-            for name in &unnamed {
-                let _ = vault::remove_file(dir.join(name));
-            }
             if let Some(h) = &held {
                 h.vault().sweep()?;
             }
-        }
-        if !upgrade {
-            spares_go();
         }
         // The names alone, which the store's table would hold until it closes.
         for name in &retired {
@@ -2647,19 +2654,26 @@ impl Db {
             jobs.push(std::sync::Mutex::new((name.as_str(), made)));
         }
         let advise_ord = opts.read_advice != ReadAdvice::Normal;
+        // An index the open composes again is written behind it, as a
+        // landing's is.
+        let ords = std::sync::Arc::new(OrdsOwed::new(&opts, dir, &block_pool));
+        let home = Home {
+            dir,
+            ords: Some(&ords),
+        };
         let open_one = |(name, made): (&str, Option<(BlockedBloom, Tombs)>)| -> Result<_> {
             let checks = opts.segment.checksums;
             let read = |made: Option<_>| match made {
                 // A piece this open made of a run, a moment ago.
                 Some(fact) => {
-                    Seg::open_landed(dir, name, starts_random, advise_ord, checks, Some(fact))
+                    Seg::open_landed(home, name, starts_random, advise_ord, checks, Some(fact))
                 }
                 // A segment the open checked a moment ago, its key section
                 // verified by that read: opened as one this process has
                 // read, under every check (`Seg::open`'s `verify_index`), so
                 // that nothing checks it again.
                 None if checked.iter().any(|n| n == name) => Seg::open_full(
-                    dir,
+                    home,
                     name,
                     starts_random,
                     advise_ord,
@@ -2668,7 +2682,7 @@ impl Db {
                     None,
                 ),
                 None => Seg::open(
-                    dir,
+                    home,
                     name,
                     starts_random,
                     advise_ord,
@@ -2758,7 +2772,7 @@ impl Db {
         // turns verify what is left and return it (`ATTN_LAZY`).
         let lazy_keys = segs.iter().any(|s| s.on_key_checks());
         let l0_aligned = sort_segs(&mut segs);
-        let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
+        let (parts, piece_runs, placed, fence_words) = State::placing(&segs, l0_aligned);
         // A store reopened under `Always` attaches the form files it finds
         // for its partitions. One that does not check out is counted and
         // the partition is read from the raw form until a settle builds it
@@ -2973,6 +2987,7 @@ impl Db {
             l0_aligned,
             parts,
             piece_runs,
+            placed,
             fence_words,
             segs_tombs,
             segs_bare,
@@ -3120,6 +3135,8 @@ impl Db {
             #[cfg(test)]
             twin_next_merge: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
+            second: SECOND.get(),
+            #[cfg(test)]
             last_merge_first: AtomicU64::new(0),
             merge_helpers: AtomicU64::new(0),
             reads_near: std::sync::atomic::AtomicBool::new(false),
@@ -3155,6 +3172,7 @@ impl Db {
             snap_lean_builds: AtomicU64::new(0),
             snap_refreshes: AtomicU64::new(0),
             next_seg: AtomicU64::new(next_seg),
+            ords,
             seal_counts: SealCounts::default(),
             drain_steps: DrainSteps::new(),
             in_seal: AtomicUsize::new(0),

@@ -387,7 +387,7 @@ impl Seg {
     /// `verify` reads the block checksums as blocks are read, and `row`
     /// says whether the key index's checksum row is read here, once.
     pub(super) fn open(
-        dir: &Path,
+        home: Home<'_>,
         name: &str,
         random: bool,
         advise_ord: bool,
@@ -397,11 +397,11 @@ impl Seg {
     ) -> Result<Seg> {
         match key_check {
             KeyCheck::AtFirstRead => {
-                Seg::open_first_read(dir, name, random, advise_ord, verify, damage, None)
+                Seg::open_first_read(home, name, random, advise_ord, verify, damage, None)
             }
             k => {
                 let mut seg = Seg::open_full(
-                    dir,
+                    home,
                     name,
                     random,
                     advise_ord,
@@ -457,21 +457,21 @@ impl Seg {
     /// the tombstone flag come from the writer (`facts`) where it has
     /// them, so no record is walked at the landing.
     pub(super) fn open_landed(
-        dir: &Path,
+        home: Home<'_>,
         name: &str,
         random: bool,
         advise_ord: bool,
         verify: bool,
         facts: Option<(BlockedBloom, Tombs)>,
     ) -> Result<Seg> {
-        Seg::open_full(dir, name, random, advise_ord, verify, KeyRow::Known, facts)
+        Seg::open_full(home, name, random, advise_ord, verify, KeyRow::Known, facts)
     }
 
     /// `open_landed` for a segment in its place whose sync is still running:
     /// its ordered index has its name only once synced (`sync_landing`), and
     /// stands under its temp name before.
     pub(super) fn open_landing(
-        dir: &Path,
+        home: Home<'_>,
         name: &str,
         random: bool,
         advise_ord: bool,
@@ -479,7 +479,7 @@ impl Seg {
         facts: Option<(BlockedBloom, Tombs)>,
     ) -> Result<Seg> {
         Seg::open_full(
-            dir,
+            home,
             name,
             random,
             advise_ord,
@@ -496,7 +496,7 @@ impl Seg {
     #[cold]
     #[inline(never)]
     pub(super) fn open_copied(
-        dir: &Path,
+        home: Home<'_>,
         name: &str,
         random: bool,
         advise_ord: bool,
@@ -505,13 +505,14 @@ impl Seg {
         blocks_sum: Option<u32>,
     ) -> Result<Seg> {
         let row = KeyRow::Copied(blocks_sum);
-        Seg::open_full(dir, name, random, advise_ord, verify, row, facts)
+        Seg::open_full(home, name, random, advise_ord, verify, row, facts)
     }
 
     /// Whether the segment and its ordered index are both lent from memory
     /// still: nothing a reader is handed of it then rests on a sync.
     pub(super) fn copied(&self) -> bool {
-        self.blob.source().copied() && self.ord.source().copied()
+        let ord = self.ord.source();
+        self.blob.source().copied() && (ord.copied() || ord.no_file())
     }
 
     /// `charge`, of both copies, kept for as long as the segment's stands:
@@ -578,7 +579,10 @@ impl Seg {
     /// keys in the range its name gives, and nothing written, its ordered
     /// index not asked for. The row is held where the open holds it and,
     /// `removes`, where a read would, what is about to go being the one other
-    /// copy; whether it was is the answer.
+    /// copy; whether it was is the answer. It is held under every check where
+    /// the open writes an older version's slots anew (`upgrade`): one of them
+    /// may be the one other way to the records, and the older version's ordered
+    /// indexes are composed again, which verifies the row behind the slots.
     ///
     /// `whole`, of a segment that may hold the records of a file about to go
     /// (`Db::may_hold`), every byte a read could need is read, and how many is
@@ -596,15 +600,17 @@ impl Seg {
         dir: &Path,
         name: &str,
         opts: &Options,
-        (removes, whole): (bool, bool),
+        (removes, upgrade, whole): (bool, bool, bool),
         rest: &dyn Fn(),
     ) -> Result<(bool, u64)> {
         let row = match opts.key_check {
+            _ if upgrade => KeyRow::Verify,
             KeyCheck::AtFirstRead if !removes => KeyRow::Unread,
             KeyCheck::Never => KeyRow::Unread,
             _ => KeyRow::Verify,
         };
         let blob = Seg::map(dir, name, opts.segment.checksums, row)?;
+        let whole = whole && opts.key_check != KeyCheck::Never;
         let read = match whole && row == KeyRow::Verify {
             true => blob
                 .reads_whole(rest)
@@ -657,7 +663,7 @@ impl Seg {
     }
 
     pub(super) fn open_full(
-        dir: &Path,
+        home: Home<'_>,
         name: &str,
         random: bool,
         advise_ord: bool,
@@ -665,6 +671,7 @@ impl Seg {
         row: KeyRow,
         facts: Option<(BlockedBloom, Tombs)>,
     ) -> Result<Seg> {
+        let dir = home.dir;
         let copy = match row {
             KeyRow::Copied(sum) => Seg::map_copied(dir, name, verify, sum),
             _ => None,
@@ -709,13 +716,11 @@ impl Seg {
             // key whose piece is damaged says nothing of the file's range,
             // and the reads of that piece answer for it.
             if row != KeyRow::Verify {
-                let own = key_row_crc(&blob).is_ok_and(|crc| {
-                    crate::ordindex::OrdIndex::open_bound(&dir.join(&oname), blob.keys(), crc)
-                        .is_ok()
-                });
+                let own = key_row_crc(&blob)
+                    .is_ok_and(|crc| home.open_ord(&oname, blob.keys(), crc).is_ok());
                 if !own {
                     return Seg::open_full(
-                        dir,
+                        home,
                         name,
                         random,
                         advise_ord,
@@ -730,14 +735,14 @@ impl Seg {
             }
         }
         let ends = (first.unwrap_or_default(), last);
-        let found = Seg::open_ord(dir, name, &oname, &blob, ends, random, row)
+        let found = Seg::open_ord(home, name, &oname, &blob, ends, random, row)
             .map_err(|e| Seg::refused(dir, name, e))?;
         // An index is written again from keys that have been verified alone:
         // out of a damaged key it would take the place of a good one, and
         // the segment be refused behind it.
         let Some((mut ord, ord_rebuilt)) = found else {
             let row = KeyRow::Verify;
-            return Seg::open_full(dir, name, random, advise_ord, verify, row, facts);
+            return Seg::open_full(home, name, random, advise_ord, verify, row, facts);
         };
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
@@ -1163,7 +1168,7 @@ impl Seg {
     /// next one composes it again. `None`, with nothing written, where it is
     /// to be composed and `known` says that nobody verified the keys (`Unread`, `Reopened`).
     pub(super) fn open_ord(
-        dir: &Path,
+        home: Home<'_>,
         name: &str,
         oname: &str,
         blob: &Blob<MmapBytes>,
@@ -1171,24 +1176,33 @@ impl Seg {
         random: bool,
         known: KeyRow,
     ) -> Result<Option<(crate::ordindex::OrdIndex, bool)>> {
-        let path = dir.join(oname);
+        let path = home.dir.join(oname);
         let row = key_row_crc(blob)?;
+        let whose = |ord: crate::ordindex::OrdIndex| match known {
+            KeyRow::Reopened => Ok(ord),
+            _ => ord.of_ends(first_key, last_key),
+        };
         let at = |p: &Path| {
             let open = match known {
                 KeyRow::Copied(_) => crate::ordindex::OrdIndex::open_copied,
                 _ => crate::ordindex::OrdIndex::open_bound,
             };
-            open(p, blob.keys(), row).and_then(|ord| match known {
-                KeyRow::Reopened => Ok(ord),
-                _ => ord.of_ends(first_key, last_key),
-            })
+            open(p, blob.keys(), row).and_then(whose)
         };
-        // The temp name first: the seal's thread takes the one away as it
-        // gives the other.
-        let found = if matches!(known, KeyRow::Landing | KeyRow::Copied(_)) {
-            at(&dir.join(format!("{oname}.tmp"))).or_else(|_| at(&path))
-        } else {
-            at(&path)
+        // One in memory still first: the file its name may have is an older
+        // one, which it was composed in place of. Then the temp name: the
+        // seal's thread takes the one away as it gives the other.
+        let owed = home.owed(oname).and_then(|m| {
+            crate::ordindex::OrdIndex::open_owed(m, blob.keys(), row)
+                .and_then(whose)
+                .ok()
+        });
+        let found = match owed {
+            Some(ord) => Ok(ord),
+            None if matches!(known, KeyRow::Landing | KeyRow::Copied(_)) => {
+                at(&home.dir.join(format!("{oname}.tmp"))).or_else(|_| at(&path))
+            }
+            None => at(&path),
         };
         let first = match found {
             Ok(ord) => return Ok(Some((ord, false))),
@@ -1197,7 +1211,11 @@ impl Seg {
         };
         let b = Seg::read_around(blob, random, || Seg::ord_builder(blob, Walk::OrdRebuild))?;
         let bytes = b.finish_bound_in(row);
-        if !Seg::ord_written(dir, name, &bytes)? {
+        if let Some(m) = home.owe(name, &bytes) {
+            let ord = crate::ordindex::OrdIndex::open_owed(m, blob.keys(), row)?;
+            return Ok(Some((ord, true)));
+        }
+        if !Seg::ord_written(home.dir, name, &bytes, |e| no_room(e).is_some())? {
             let ord = crate::ordindex::OrdIndex::open_in_memory(&bytes, blob.keys(), row)?;
             return Ok(Some((ord, true)));
         }
@@ -1210,14 +1228,20 @@ impl Seg {
         Ok(Some((ord, true)))
     }
 
-    /// An index an open composed again written under its name (`write_ord`), or
-    /// `false` where there was no room for it (`no_room`): a file the store
-    /// can do without refuses no store.
+    /// An index the store can do without written under its name
+    /// (`write_ord`), or `false`, and nothing of it left, where that fails
+    /// in a way that is `let_go`: for one an open writes, no room (`no_room`),
+    /// since a file the store can do without refuses no store.
     #[cold]
     #[inline(never)]
-    fn ord_written(dir: &Path, name: &str, bytes: &[u8]) -> Result<bool> {
+    pub(super) fn ord_written(
+        dir: &Path,
+        name: &str,
+        bytes: &[u8],
+        let_go: impl FnOnce(&std::io::Error) -> bool,
+    ) -> Result<bool> {
         match write_ord(dir, name, bytes) {
-            Err(e) if no_room(&e).is_some() => {
+            Err(e) if let_go(&e) => {
                 // Part of one is no index, and the room it takes is the
                 // store's.
                 if let Some(o) = Db::ord_name_for(name) {
@@ -1269,10 +1293,11 @@ impl Seg {
     /// next open under `KeyCheck::AtFirstRead` takes them from there: a new
     /// file renamed over the old, as an open's rebuild of an index is.
     ///
+    /// Written behind the open where the store writes them so (`Home::owe`).
     /// Where there is no room to write it (`ord_written`) the next open walks
     /// for the facts again, and the index is handed back for this one.
     pub(super) fn write_facts(
-        dir: &Path,
+        home: Home<'_>,
         name: &str,
         seg: &Seg,
     ) -> Result<Option<crate::ordindex::IndexBytes>> {
@@ -1290,7 +1315,11 @@ impl Seg {
         // (`ordindex::SOURCE_AT`), or the open after refuses it.
         let ord =
             crate::ordindex::with_facts(b.finish_bound_in(row), &piece_facts(bloom, tombs, row));
-        Ok((!Seg::ord_written(dir, name, &ord)?).then_some(ord))
+        if home.owe(name, &ord).is_some() {
+            return Ok(None);
+        }
+        let written = Seg::ord_written(home.dir, name, &ord, |e| no_room(e).is_some())?;
+        Ok((!written).then_some(ord))
     }
 
     /// The ordered index taken again from its file, as the open takes it,
@@ -1300,7 +1329,7 @@ impl Seg {
     /// room for it, the file being the other piece's still.
     pub(super) fn retake_ord(
         &mut self,
-        dir: &Path,
+        home: Home<'_>,
         name: &str,
         advise_ord: bool,
         unwritten: Option<crate::ordindex::IndexBytes>,
@@ -1309,7 +1338,7 @@ impl Seg {
         let (keys, row) = (self.blob.0.keys(), key_row_crc(&self.blob.0)?);
         let mut ord = match unwritten {
             Some(b) => crate::ordindex::OrdIndex::open_in_memory(&b, keys, row)?,
-            None => crate::ordindex::OrdIndex::open_bound(&dir.join(oname), keys, row)?,
+            None => home.open_ord(&oname, keys, row)?,
         };
         if let Some(first) = self.blob.0.key_at(0) {
             ord.learn_prefix(first);
@@ -1343,7 +1372,7 @@ impl Seg {
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn open_first_read(
-        dir: &Path,
+        home: Home<'_>,
         name: &str,
         random: bool,
         advise_ord: bool,
@@ -1351,6 +1380,7 @@ impl Seg {
         damage: &std::sync::Arc<crate::flatindex::StoreChecks>,
         carried: Option<std::sync::Arc<crate::flatindex::PieceChecks>>,
     ) -> Result<Seg> {
+        let dir = home.dir;
         // `misbound`: the index is another piece's, its heads with its
         // facts, and is written again from this piece's keys and taken
         // again, counted as rebuilt.
@@ -1359,16 +1389,21 @@ impl Seg {
         // order (`Walk`).
         let checked = |walked: bool, rebuilt: bool, misbound: bool| -> Result<Seg> {
             let mut seg =
-                Seg::open_full(dir, name, false, advise_ord, verify, KeyRow::Verify, None)?;
+                Seg::open_full(home, name, false, advise_ord, verify, KeyRow::Verify, None)?;
             seg.ord_rebuilt |= rebuilt;
             let mut unwritten = None;
             if walked {
                 unwritten =
-                    Seg::write_facts(dir, name, &seg).map_err(|e| Seg::refused(dir, name, e))?;
+                    Seg::write_facts(home, name, &seg).map_err(|e| Seg::refused(dir, name, e))?;
             }
-            if misbound && !seg.ord_rebuilt {
-                seg.retake_ord(dir, name, advise_ord, unwritten)
+            let misbound = misbound && !seg.ord_rebuilt;
+            // One the walk left in memory is the one that will be written,
+            // and the segment reads that one.
+            if misbound || walked && home.owes(name) {
+                let rebuilt = seg.ord_rebuilt || misbound;
+                seg.retake_ord(home, name, advise_ord, unwritten)
                     .map_err(|e| Seg::refused(dir, name, e))?;
+                seg.ord_rebuilt = rebuilt;
             }
             if random {
                 seg.blob.advise_random();
@@ -1388,7 +1423,8 @@ impl Seg {
             None
         } else {
             let oname = Db::ord_name_for(name).ok_or_else(|| err("segment name is malformed"))?;
-            match crate::ordindex::read_facts(&dir.join(oname))
+            match home
+                .facts_of(&oname)
                 .and_then(|(f, n)| stored_facts(&f, n).map(|f| (f, n)))
             {
                 Some(f) => Some(f),
@@ -1398,7 +1434,7 @@ impl Seg {
         let keys = facts.as_ref().map(|(_, n)| *n);
         let row = facts.as_ref().map(|((_, _, r), _)| *r);
         let mut seg = Seg::open_full(
-            dir,
+            home,
             name,
             random,
             advise_ord,
@@ -1590,7 +1626,7 @@ impl Seg {
     /// (`KeyCheck::AtFirstRead`) lends by the piece too, in the clear.
     #[cold]
     #[inline(never)]
-    fn shown(&self) -> &str {
+    pub(super) fn shown(&self) -> &str {
         if !crate::bytes::Bytes::authenticated(self.blob.0.source()) {
             return &self.name;
         }

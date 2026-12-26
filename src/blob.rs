@@ -2770,6 +2770,23 @@ impl<B: Bytes> Blob<B> {
         let Some((sec, idx)) = self.flat() else {
             return self.values_at_pieces(rank, f).map_err(crate::Error::from);
         };
+        // A record of one value first, each kind by its header, with none of
+        // the parse of any other: the value in the record itself, or its run
+        // in a block.
+        #[cfg(not(target_family = "wasm"))]
+        if let Some((recs, dir)) = idx.regions(sec) {
+            if let Some((value, _)) = idx.one_value_in(recs, dir, rank) {
+                f(value);
+                return Ok(1);
+            }
+            if let Some(e) = idx.one_run_in(recs, dir, rank) {
+                self.walked(rank, e)?;
+                return Ok(self.with_extent(*e, |run| {
+                    f(run);
+                    Ok(1)
+                })?);
+            }
+        }
         let read = idx.with_record_at(sec, rank, |exts, tail| {
             self.read_ranked(rank, exts, tail, &mut f)
         });
@@ -4784,6 +4801,120 @@ mod tests {
             other.walked(8, &run(29)).unwrap();
             one.walked(5, &run(0)).unwrap();
             assert!(one.walked(6, &run(9)).is_err(), "with none between");
+        }
+    }
+
+    /// The common record of values in blocks, read by `values_at` without the
+    /// parse of any other, is read as every other is: the same values handed
+    /// out, the same count and the same words where it is refused. Of records
+    /// of each kind as written, and of the same with any of their bytes or
+    /// their directory's changed under an open that asks no checksum of them,
+    /// by ranks in their order, one past the last and one again.
+    #[test]
+    fn the_one_run_of_a_record_is_read_as_any_record_is() {
+        let dir = std::env::temp_dir().join(format!("supdb-next-one-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join("segment.supdb");
+        let opts = crate::SegmentOptions::default();
+        let mut w = crate::SegmentWriter::create(&path, &opts).expect("create");
+        w.set_inline_max(4);
+        let kinds: [(&str, &[usize], bool); 9] = [
+            ("a", &[300], false),
+            ("bb", &[7], false),
+            ("ccc", &[300], true),
+            ("dddd", &[3], false),
+            ("e", &[40, 40], false),
+            ("f", &[40, 9], true),
+            ("g", &[0], false),
+            ("h", &[5000], false),
+            ("i", &[300], false),
+        ];
+        for (i, (key, lens, tomb)) in kinds.iter().enumerate() {
+            w.begin(key.as_bytes()).expect("begin");
+            for (j, len) in lens.iter().enumerate() {
+                w.value(&vec![(i * 16 + j) as u8; *len]);
+            }
+            w.end_with(*tomb).expect("end");
+        }
+        w.finish(1).expect("finish");
+        let good = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        type Said = (std::result::Result<u64, String>, Vec<Vec<u8>>);
+        let open = |b: &[u8]| {
+            let opts = BlobOptions {
+                verify_index: false,
+                ..Default::default()
+            };
+            Blob::open_with(VecBytes(b.to_vec()), opts)
+        };
+        let ranks = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 8, 0];
+        // What each of a file's ranks says, by the common record's way where
+        // it takes it and by every other's, each of a reader of its own, and
+        // how many the first took.
+        let both = |b: &[u8]| -> Option<(Vec<Said>, Vec<Said>, usize)> {
+            let (one, any) = (open(b).ok()?, open(b).ok()?);
+            let mut took = 0;
+            let got = ranks.map(|rank| {
+                let (sec, idx) = one.flat().expect("in memory");
+                took += usize::from(
+                    (idx.regions(sec)).is_some_and(|(r, d)| idx.one_run_in(r, d, rank).is_some()),
+                );
+                let mut vals = Vec::new();
+                let n = one.values_at(rank, |v: &[u8]| vals.push(v.to_vec()));
+                (n.map_err(|e| e.to_string()), vals)
+            });
+            let want = ranks.map(|rank| {
+                let (sec, idx) = any.flat().expect("in memory");
+                let mut vals = Vec::new();
+                let read = idx.with_record_at(sec, rank, |exts, tail| {
+                    any.read_ranked(rank, exts, tail, |v: &[u8]| vals.push(v.to_vec()))
+                });
+                let n = read.unwrap_or_else(|| any.no_values(rank));
+                (n.map_err(|e| e.to_string()), vals)
+            });
+            Some((got.to_vec(), want.to_vec(), took))
+        };
+        let (got, want, took) = both(&good).expect("open");
+        assert_eq!(got, want);
+        assert_eq!(
+            took, 7,
+            "premise: 300, 7, a delete's, 5000 and 300, two again"
+        );
+
+        let (at, len) = {
+            let blob = open(&good).expect("open");
+            let (sec, idx) = blob.flat().expect("in memory");
+            let (recs, dir) = idx.regions(sec).expect("regions");
+            let within = |r: &[u8]| (r.as_ptr() as usize - sec.as_ptr() as usize, r.len());
+            let (r, d) = (within(recs), within(dir));
+            let from = r.0.min(d.0);
+            let sec_at = good
+                .windows(sec.len())
+                .position(|w| w == sec)
+                .expect("there");
+            (sec_at + from, (r.0 + r.1).max(d.0 + d.1) - from)
+        };
+        let (mut taken, mut refused) = (0, std::collections::BTreeSet::new());
+        for i in at..at + len {
+            for flip in [1u8, 2, 4, 0x10, 0x40, 0x80, 0xff] {
+                let mut b = good.clone();
+                b[i] ^= flip;
+                let Some((got, want, took)) = both(&b) else {
+                    continue;
+                };
+                assert_eq!(got, want, "byte {} of the records by {flip:#x}", i - at);
+                taken += took;
+                refused.extend(got.into_iter().filter_map(|(n, _)| n.err()));
+            }
+        }
+        assert!(taken > 1_000, "premise: read the common way, {taken}");
+        for words in [SHARED_RUN, "extent runs past its block", "does not read"] {
+            assert!(
+                refused.iter().any(|e| e.contains(words)),
+                "premise: refused for {words:?}: {refused:?}"
+            );
         }
     }
 

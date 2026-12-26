@@ -48,7 +48,7 @@ impl Maint {
         // A store opened with pieces and no partition is shaped now, and
         // what is due by its deletes once it has been open for a while.
         self.shape_if_read(true);
-        self.open_plan = Some(std::time::Instant::now() + OPEN_PLAN_AFTER);
+        self.open_plan = Some(std::time::Instant::now() + self.shared.second(OPEN_PLAN_AFTER));
         loop {
             self.shared
                 .maint_cpu_ns
@@ -83,6 +83,10 @@ impl Maint {
             self.sweep_spares();
             self.unlink_owed();
             self.run_spare_look();
+            // Kept where it fails (`pay_ord`), and told by what comes next.
+            if self.ords_look().is_ok_and(|wrote| wrote) {
+                continue;
+            }
             std::thread::park_timeout(self.poll_floor());
         }
         self.sweep_spares();
@@ -169,6 +173,7 @@ impl Maint {
                 drop(op);
             }
             MaintJob::Ask(ask, reply) => {
+                let drained = matches!(ask, MaintAsk::Drain { .. });
                 let out = self.answer(ask);
                 // A failed sync or barrier kept here, before this thread
                 // writes anything more or the writer reads the answer
@@ -186,6 +191,9 @@ impl Maint {
                 // answer, off its wait.
                 if let Err(e) = self.sync_owed_slot(true) {
                     self.post(e);
+                }
+                if drained {
+                    self.flush_answered = Some(std::time::Instant::now());
                 }
             }
             #[cfg(feature = "testing")]
@@ -233,8 +241,9 @@ impl Maint {
                 }
                 self.join_seal(true)?;
                 self.waited_for = self.opts.compact() && self.opts.partition_on_flush;
+                self.flush_waits = self.waited_for;
                 let out = self.drain();
-                self.waited_for = false;
+                (self.waited_for, self.flush_waits) = (false, false);
                 self.shared.drain_steps.stamp(12);
                 out
             }
@@ -255,7 +264,8 @@ impl Maint {
                 self.join_z_finishes();
                 self.z_join_asks();
                 self.z_raw_settle();
-                self.sync_owed_slot(true)
+                self.sync_owed_slot(true)?;
+                self.pay_ords()
             }
             MaintAsk::Checkpoint(dest) => {
                 // Every seal landed and durable, and the slot a drain left
@@ -263,6 +273,7 @@ impl Maint {
                 // nothing lands while this thread links it.
                 self.join_seal(false)?;
                 self.sync_owed_slot(true)?;
+                self.pay_ords()?;
                 // The checkpoint's own syncs are of the caller's directory:
                 // a failed one lost nothing of the store's and is the
                 // checkpoint's answer, once (`vault::unmarked`), where a
@@ -470,7 +481,7 @@ impl Maint {
         let now = std::time::Instant::now();
         if self
             .short_last
-            .is_some_and(|t| now.duration_since(t) < SHORT_LOOK_PERIOD)
+            .is_some_and(|t| now.duration_since(t) < self.shared.second(SHORT_LOOK_PERIOD))
         {
             return;
         }
@@ -483,7 +494,8 @@ impl Maint {
     /// pays nothing a turn for it -- the clock's check is the turn's one
     /// test either way.
     pub(super) fn relook(&mut self) {
-        self.short_last = std::time::Instant::now().checked_sub(SHORT_LOOK_PERIOD);
+        self.short_last =
+            std::time::Instant::now().checked_sub(self.shared.second(SHORT_LOOK_PERIOD));
     }
 
     /// `second_look` past its clock, out of line: once a second, so the
@@ -573,7 +585,7 @@ impl Maint {
 
     /// Whether the seal queue is stopped, by this thread's word or by the
     /// flag another raised it with (`Shared::wedge`).
-    fn stopped(&self) -> bool {
+    pub(super) fn stopped(&self) -> bool {
         self.seals_stopped || self.shared.seal_wedged.load(AtomicOrdering::Acquire)
     }
 
@@ -621,6 +633,7 @@ impl Maint {
             // put back a step at a time (`quiet_look`).
             && self.quiet.is_empty()
             && self.retiring_tmps.is_empty()
+            && (stopped || !self.shared.ords.any())
             && (stopped || self.open_plan.is_none()))
         {
             return false;
@@ -822,14 +835,19 @@ impl Maint {
             && self.opts.merge_chains()
             && self.opts.compact()
             && plannable)
-            .then_some(SHORT_LOOK_PERIOD);
+            .then_some(self.shared.second(SHORT_LOOK_PERIOD));
         let short = (!self.z_auto && self.opts.forms_fit_when_short && parts)
             .then(|| {
-                self.short_last
-                    .map(|t| SHORT_LOOK_PERIOD.saturating_sub(t.elapsed()))
+                self.short_last.map(|t| {
+                    self.shared
+                        .second(SHORT_LOOK_PERIOD)
+                        .saturating_sub(t.elapsed())
+                })
             })
             .flatten();
-        let trim = self.trim_clock.then_some(SHORT_LOOK_PERIOD);
+        let trim = self
+            .trim_clock
+            .then_some(self.shared.second(SHORT_LOOK_PERIOD));
         let retire = (self.zsel.retires_at()).map(|at| at.saturating_sub(self.z_now()));
         [plan, short, trim, retire].into_iter().flatten().min()
     }
@@ -1025,10 +1043,13 @@ impl Maint {
         for name in names {
             let seg = self.dir.join(name);
             let ord = Db::ord_name_for(name)?;
-            // Under its temp name until its sync has answered.
-            let tmp = vault::len(self.dir.join(format!("{ord}.tmp")));
-            bytes +=
-                vault::len(seg).ok()? + tmp.or_else(|_| vault::len(self.dir.join(ord))).ok()?;
+            bytes += vault::len(seg).ok()?;
+            // One in memory already is lent as it is, and no copy made.
+            if self.shared.ords.of(&ord).is_none() {
+                // Under its temp name until its sync has answered.
+                let tmp = vault::len(self.dir.join(format!("{ord}.tmp")));
+                bytes += tmp.or_else(|_| vault::len(self.dir.join(ord))).ok()?;
+            }
         }
         let bytes = usize::try_from(bytes).ok()?;
         if bytes > self.opts.seal_bytes {
@@ -1079,7 +1100,7 @@ impl Maint {
             // walk of every record. The walk and the row's check were three
             // quarters of the segment work's time over an ordered load,
             // inside the sync the load ends in.
-            let (dir, random) = (&self.dir, self.opens_random());
+            let (dir, random) = (self.shared.home(&self.dir), self.opens_random());
             let advise_ord = self.opts.read_advice != ReadAdvice::Normal;
             let checks = self.opts.segment.checksums;
             let fact = facts.get(i).cloned().flatten();
@@ -1357,6 +1378,8 @@ impl Maint {
         }
         self.join_finishes();
         let _ = self.sync_owed_slot(true);
+        // Kept where it fails, which the close answers (`Db::close_ended`).
+        let _ = self.pay_ords();
         self.one_look(true);
     }
 
@@ -1550,6 +1573,9 @@ impl Maint {
             manifest_seq,
             slot,
             slot_sync_due: None,
+            flush_answered: None,
+            ords_again: None,
+            flush_waits: false,
             slot_unsynced: false,
             slot_covers: covered_seq,
             retiring_wals,
@@ -3044,7 +3070,7 @@ impl Maint {
             self.limit_look();
         }
         let l0_aligned = sort_segs(&mut segs);
-        let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
+        let (parts, piece_runs, placed, fence_words) = State::placing(&segs, l0_aligned);
         // One fresh table for every attempt: a landing that lost the swap
         // installs the same empty table on its retry. Made by the caller
         // only where the table it retires is live, the one branch that
@@ -3152,6 +3178,7 @@ impl Maint {
                 l0_aligned,
                 parts,
                 piece_runs: piece_runs.clone(),
+                placed: placed.clone(),
                 fence_words: fence_words.clone(),
                 segs_tombs,
                 segs_bare,
@@ -3261,7 +3288,10 @@ impl Maint {
         };
         let claimed = live.binary_search(&fields).is_ok();
         if !claimed {
-            self.unlink_retired(self.dir.join(Db::ord_name(fields.0, fields.1)));
+            let ord = Db::ord_name(fields.0, fields.1);
+            let unwritten = self.shared.ords.forget(&ord);
+            SealCounts::add(&self.shared.seal_counts.ords_unwritten, unwritten);
+            self.unlink_retired(self.dir.join(ord));
         }
         // A form file is named by the same two fields and claimed by the same
         // test: a promotion keeps them, so the retired name and the live one
@@ -3324,10 +3354,11 @@ impl Maint {
         if self.unlinks_owed.len() < UNLINKS_OWED_MOST
             && !self.unlinks_owed.iter().any(|o| o.path == path)
         {
+            let wait = self.shared.second(MERGE_RETRY_FIRST);
             self.unlinks_owed.push(UnlinkOwed {
                 path,
-                at: std::time::Instant::now() + MERGE_RETRY_FIRST,
-                wait: MERGE_RETRY_FIRST,
+                at: std::time::Instant::now() + wait,
+                wait,
             });
             self.unlinks_counted();
         }
@@ -4196,7 +4227,7 @@ impl Maint {
             let random = self.opens_random();
             let first_read = |checks| {
                 Seg::open_first_read(
-                    &self.dir,
+                    self.shared.home(&self.dir),
                     new,
                     random,
                     self.opts.read_advice != ReadAdvice::Normal,
@@ -4207,7 +4238,7 @@ impl Maint {
             };
             let plain = || {
                 Seg::open_full(
-                    &self.dir,
+                    self.shared.home(&self.dir),
                     new,
                     random,
                     self.opts.read_advice != ReadAdvice::Normal,
