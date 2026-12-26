@@ -579,7 +579,10 @@ impl Seg {
     /// keys in the range its name gives, and nothing written, its ordered
     /// index not asked for. The row is held where the open holds it and,
     /// `removes`, where a read would, what is about to go being the one other
-    /// copy; whether it was is the answer.
+    /// copy; whether it was is the answer. It is held under every check where
+    /// the open writes an older version's slots anew (`upgrade`): one of them
+    /// may be the one other way to the records, and the older version's ordered
+    /// indexes are composed again, which verifies the row behind the slots.
     ///
     /// `whole`, of a segment that may hold the records of a file about to go
     /// (`Db::may_hold`), every byte a read could need is read, and how many is
@@ -597,15 +600,17 @@ impl Seg {
         dir: &Path,
         name: &str,
         opts: &Options,
-        (removes, whole): (bool, bool),
+        (removes, upgrade, whole): (bool, bool, bool),
         rest: &dyn Fn(),
     ) -> Result<(bool, u64)> {
         let row = match opts.key_check {
+            _ if upgrade => KeyRow::Verify,
             KeyCheck::AtFirstRead if !removes => KeyRow::Unread,
             KeyCheck::Never => KeyRow::Unread,
             _ => KeyRow::Verify,
         };
         let blob = Seg::map(dir, name, opts.segment.checksums, row)?;
+        let whole = whole && opts.key_check != KeyCheck::Never;
         let read = match whole && row == KeyRow::Verify {
             true => blob
                 .reads_whole(rest)
