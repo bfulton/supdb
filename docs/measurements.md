@@ -543,7 +543,8 @@ are near (`Options::zpages_land_scans_far`). Buying the form is then an attach
   --size 10000000 --bound 1342177280 --ops-div 30 --reps 1`, at `5648ab5`.
 - Two builders (`Options::zpages_ahead_builders`) read C 1.46x and 1.39x over
   one. `bench ab --arms supdb,supdb-zahead2gap --size 10000000 --bound 1342177280
-  --passes load,mixes --ops-div 1 --reps 2`, swapped, at `671ed1d`.
+  --passes load,mixes --ops-div 1 --reps 2`, swapped, at `671ed1d`. Beside a
+  load the second starts only once the first leaves landings waiting.
 
 ### Form files built at a merge's finish
 
@@ -642,7 +643,9 @@ still dirty by the kernel's count is owed again, six times at most.
 Where a partition's keys are a fixed prefix and a run of numbers, each with one
 value of one width, the stride form holds the values alone, so a point read
 computes its value's place and reads one or two pages. A build asks for it where
-the values fit the budget (`Options::zpages_stride_room`), and the segment work
+the values and the level-0 pieces fit the budget, or are past it by no more than
+the block form's decodes are worth, where the block form is no smaller, and
+where no budget can be read (`Options::zpages_stride_room`), and the segment work
 converts a partition once the saving would repay it
 (`Options::zpages_stride_convert`).
 
@@ -748,7 +751,50 @@ before the same command).
 
 In memory, a syncing commit made near reads returns once the upkeep thread
 trails by at most a quarter of a percent of the keys, or by one batch where that
-is more (`Options::upkeep_pace_syncs_bp`).
+is more (`Options::upkeep_pace_syncs_bp`). A commit that has waited fifty
+milliseconds returns with at most four times that behind. Where a scan is the
+likelier next operation it waits for the whole of its batch, a small one too. In
+all the commits are held for one second and a quarter of the time and no more
+(`PaceLeft`).
+
+A burst over one, ten and a hundred percent of three million keys, behind
+the writer's own scans, is held for up to 0.40, 0.16 and 1.7 s where nothing
+bounds it, and at any of its commits for at most 0.54 s past a quarter of its
+time so far, so the bound lets none of them go: the first scan after the
+full rewrite takes at most 2.1 ms with it and without. At ten million keys the
+bursts are held for up to 0.79, 1.0 and 3.7 s, and at most 0.58 s past the
+quarter: what comes back grows with the burst's time, so the second does not
+have to.
+`pace_probe 3000000 burst DIR` in `bench/`, and 10000000, three runs a side by
+turns, the bound's side at `47cfe35c6` and the other at `92d8ef64d` with the
+probe laid in.
+
+Beside a handle that scans without a pause no burst ends. Three shuffled
+passes over three million keys under a memory limit of 1,024 MiB, no memory
+stated, four runs a side by turns. `eee5b8bca` has the pace without the bound
+and gives it up for the compact form early in the load:
+
+| | `eee5b8bca` | `92d8ef64d`, no bound | the bound |
+|---|---|---|---|
+| values that do not compress, s | 20-23, one killed | 69-114 | 20-21 |
+| of them held, s | 6-8 | 52-80 | 5 |
+| scanned beside, million entries/s | 2-22 | 77-87 | 69-85 |
+| values all alike, s | all four killed | 41-120 | 25-56 |
+| of them held, s | | 19-79 | 5-6 |
+| scanned beside, million entries/s | | 8-19 | 5-6 |
+
+The bound is bought with those scans: where they are short and at random
+places they read about a third of what they did, by the medians.
+
+Over the same passes in the keys' own order the pace holds the commits for
+about 2 s in all three, and the bound costs and buys nothing: 8.3-11.1 s with it
+against 9.0-9.6 at `92d8ef64d` and 9.3-9.8 at `eee5b8bca` where the values do
+not compress, two runs a side, and 10.2-17.9 against 9.6-13.7 and 11.0-11.4
+where they are all alike, nine runs a side and two at `eee5b8bca`, medians 10.9
+and 10.4 s; the scans read 176-187 million entries/s against 188-223 and
+158-167, and 6.7-14.7 against 6.9-12.0 and 6.2-7.9.
+`pace_probe 3000000 random DIR`, `alike`, `random-ordered` and
+`alike-ordered`, the same commits, each run in a memory group of its own.
 
 - At three million keys under 1.25 GiB the pass after a full rewrite reads 3.29x
   and 2.43x, and the bursts pay 0.70-0.86x. With no bound, at a million and three
@@ -761,13 +807,37 @@ is more (`Options::upkeep_pace_syncs_bp`).
   supdb,supdb-pacesyncsraw --size 3000000 --bound 1342177280 --passes $ROW,lag
   --ops-div 10 --reps 3`, swapped, at `ac7a816`.
 
-### The upkeep pass does not yield to a scan
+### A small batch settled at its commit
 
-A pass that yields between its steps leaves the scan its work, so the writer
-waits it out (`Options::upkeep_yields` off). Yielding, the pass after a burst at
-three million keys under 1.25 GiB takes 0.82-1.20 s against 62-92 ms.
-`bench ab --arms supdb,supdb-passyield --size 3000000 --bound 1342177280 --passes
-load,lag --ops-div 10 --reps 2`, swapped, at `8fa06a4`.
+With a scan since the last commit, a commit that does not sync settles a small
+batch itself, so that the next scan finds it done, but only where the upkeep
+thread has filed all it was lent before (`Lend::caught_up`). Behind, the thread is
+most often in a pass, and the commit would wait that out and then settle
+everything the thread was behind by. The batch is lent there instead.
+
+A million keys, a burst of twenty thousand writes, a scan, a commit of a hundred
+writes and the next scan of 500 entries, three runs a side by turns: the small
+commit takes 4 µs against 52-56 ms, and the scan after it 49-51 µs against
+88-97. `pace_probe 1000000 behind DIR` in `bench/`, at `9aa391dae` and at
+`146963a90`, before the condition, with the probe laid in.
+
+A commit that seals hands its upkeep over a second time as one that does not
+sync, so a store that syncs every commit gains too. Three shuffled passes over
+three million keys with values all alike, beside one scanning handle under a
+memory limit of 1,024 MiB, five runs a side by turns:
+
+| | before | with the condition |
+|---|---|---|
+| commits waited for a pass, s | 0.5-4.7 | 0.0 |
+| commits over 200, 400 and 600 ms, in all | 12, 5, 4 | 16, 1, 0 |
+| longest commit, ms | 181-946 | 182-518 |
+| time in all, s | 18-39 | 19-44 |
+
+At a million keys under 330 MiB beside four handles it buys nothing that shows:
+9.4 s at the median before and 10.3 with it, the longest commit 1.0 and 1.2 s,
+three of 22 runs killed on each side. The commits there wait for merges.
+`pace_probe 3000000 alike DIR` and `pace_probe 1000000 alike DIR 4`, the same
+commits, each run in a memory group of its own.
 
 ## Crashes
 
@@ -869,6 +939,7 @@ today's `python3 scripts/groupmem.py`, whose head has the steps.
 
 The segment work asks once a second whether the partitions' raw bytes exceed the
 budget, and fits the forms only where they do (`Options::forms_fit_when_short`).
+The trim thread starts at the first look that finds it short.
 At ten million keys under 1.25 GiB E reads 1.11x and 1.31x and the point mixes do
 not resolve.
 `bench ab --arms supdb,supdb-fitshort --size 10000000 --bound 1342177280 --passes

@@ -161,6 +161,11 @@ and makes their ciphers with your constructor. It derives the key of each wrap
 and of each manifest slot by HKDF-SHA-256, from code of the crate's own: the
 library links no cryptographic crate.
 
+**The kernel.** The store needs no filesystem feature and no privilege. It does
+need a kernel that takes back the pages of a memory file (`madvise` with
+`MADV_REMOVE`, which a sandbox may refuse): where it does not, `create` and
+`open` are refused, a store v0.1.0 opened there included.
+
 `open` refuses a store that is not under the cipher it was given, and a
 store under a cipher is refused where none is given. `supdb::cipher_key_id`
 reads back the `key_id` of a directory without the key.
@@ -185,21 +190,23 @@ what an open reads of each file, not the store. Unset, the cache follows the
 room: the memory the process may use, less what the process itself holds and a
 margin, read again as the store runs. What the store holds in plaintext is
 memory the kernel cannot take back, as it can take back a plain store's page
-cache, so the store gives way itself as the process grows. Where the store's
-memory is stated (`Options::memory_budget`), the cache is that less a margin,
-and at least 64 MiB, or all of a smaller one, whatever the process holds. A size
-you set is held whatever the process does beside it, except while one read holds
-more than it: what a read is lent stays until the read ends or rests, and a
-key's values are read in one piece, so a key whose values outrun the cache holds
-it past its size for that read. A scan or a cursor made outside any other read
-rests by the bytes of the records it passes, deleted ones among them: four
-mebibytes between two rests, or eight where its keys are so few that no key
-section is read to tell, and at the least one key. A file being written is in
-memory whole until it is sealed into the directory, so beside the cache the
-store holds what it has in flight, a seal's or a merge's output
-(`Options::seal_bytes`, `partition_bytes`). The store's own work waits for a
-cache that has run past its budget, and a read of yours waits only for one
-further past it. What the cache does not count is what any store holds in the
+cache, so the store gives way itself as the process grows. Where you state the
+memory (`Options::memory_budget`), the cache is what that leaves beside the
+unsealed writes and the block cache's share. What it holds is counted in whole
+pages of memory, so a chunk of 4,080 bytes read far from any other counts as the
+two pages it lies in. A size you set is held whatever the process does beside
+it, except while one read holds more than it: what a read is lent stays until
+the read ends or rests, and a key's values are read in one piece, so a key whose
+values outrun the cache holds it past its size for that read. A scan or a cursor
+made outside any other read rests by the bytes of the records it passes, deleted
+ones among them: four mebibytes between two rests, or eight where its keys are
+so few that no key section is read to tell, and at the least one key. A file
+being written is in memory whole until it is sealed into the directory, so
+beside the cache the store holds what it has in flight, a seal's or a merge's
+output (`Options::seal_bytes`, `partition_bytes`). The store's own work waits
+for a cache that has run past its budget, and a read of yours waits only for one
+further past it; while a commit waits for a merge to make room for it, it is the
+other way round. What the cache does not count is what any store holds in the
 process: its unsealed writes and the [block
 cache](glossary.md#the-standard-terms), merged results of scans, which has a
 budget of its own (`Options::scan_cache_bytes`).
@@ -221,27 +228,30 @@ as any store's are.
 
 A file's bytes are checked where they are decrypted. This is what a change made
 to the directory without the key does. A refused `open` leaves the directory as
-found. `tests/cipher.rs` and the `vault` module's tests hold each row.
+found. Each row is held by the tests it names, of `tests/cipher.rs`,
+`tests/durable.rs`, `tests/refused.rs` or the `vault` module.
 
-| What is changed | What the store does |
-|---|---|
-| a byte of the marker | the `open` is refused |
-| a byte of a segment's envelope header | the `open` is refused |
-| a byte of a segment's or ordered index's chunk | the read that first wants it is an error, and so is every read and write after it; where the `open` itself reads an index's chunk, the index is made again from the segment |
-| a byte of a form file | the form goes out of service, and reads go to the segment |
-| an index, or another segment, put under a segment's name | its first chunk fails its check |
-| a segment put under its index's name | the check fails, and the index is made again |
-| a byte of the newer manifest slot | the `open` takes the older slot, as after a torn write, or is refused where [a file it needs is gone](rust.md#damage) |
-| a slot's version byte, raised | the `open` is refused, as of a newer release's store |
-| a byte of a log record the newest slot covers | nothing: the slot says the place in the log where what it covers ends, and the `open` reads nothing before it |
-| a byte of a log record past that, which a page's header names as durable | the `open` is refused |
-| a byte of a log record no header names yet | the log ends before it, as at a torn write, or the `open` is refused where a mark names more |
-| a byte of the header of a log file the `open` walks | the `open` is refused |
-| a log file from a history the store left behind | the `open` is refused: each record's tag covers the one before it, a file's header holds the tag of the last record before the file, and a slot the tag of the last record it covers. Of a file from before the slot's place only the page headers are read |
-| with [a mark you hold](#a-mark-you-hold): the store replaced by another under the same key, or taken back to before the mark, or its log cut before it | the `open` is refused |
+| What is changed | What the store does | Test |
+|---|---|---|
+| a byte of the marker | the `open` is refused | `the_marker_refuses_what_is_not_the_store` |
+| a byte of a segment's envelope header | the `open` is refused | `a_changed_version_word_in_a_stores_envelope_is_damage` |
+| a byte of a segment's or ordered index's chunk | the read that first wants it is an error, and so is every read and write after it; where the `open` itself reads an index's chunk, the index is made again from the segment | `a_changed_byte_is_refused_or_is_where_the_log_ends` |
+| a byte of a form file | the form goes out of service, and reads go to the segment | `a_changed_byte_in_a_form_file_takes_the_form_out_of_service_and_not_the_store` |
+| an index, or another segment, put under a segment's name | its first chunk fails its check | `a_file_in_another_kinds_place_fails_its_check` |
+| a segment put under its index's name | the check fails, and the index is made again | `a_file_in_another_kinds_place_fails_its_check` |
+| a byte of the newer manifest slot | the `open` takes the older slot, as after a torn write, or is refused where [a file it needs is gone](rust.md#damage) | `a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused` |
+| a slot's version byte, raised | the `open` is refused, as of a newer release's store | `a_sealed_manifest_of_a_newer_layout_is_refused_and_not_taken_for_torn` |
+| a byte of a log record the newest slot covers | nothing: the slot says the place in the log where what it covers ends, and the `open` reads no record before it, only page headers | `a_sealed_log_with_a_covered_record_changed_opens_whole` |
+| a byte of a log record past that, which a page's header names as durable | the `open` is refused | `damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher` |
+| a byte of a log record no header names yet | the log ends before it, as at a torn write, or the `open` is refused where a mark names more | `a_changed_byte_is_refused_or_is_where_the_log_ends` |
+| a byte of the header of a log file at the slot's place or after it | the `open` is refused | `a_changed_byte_in_a_logs_header_is_refused` |
+| a log file from a history the store left behind | the `open` is refused: each record's tag covers the one before it, a file's header holds the tag of the last record before the file, and a slot the tag of the last record it covers. Of a file from before the slot's place only the page headers are read | `a_log_file_from_another_history_after_a_cut_is_refused`, `a_log_file_from_another_history_behind_its_own_is_refused`, `a_retired_log_put_back_from_another_history_is_not_read` |
+| the empty file `dir-lost` put there, which is in the clear with no tag and says a sync of the directory failed | the next `open` makes the names of the logs, the runs, the slots and the segments a slot does not know durable anew, syncs the directory, and answers as it would have | `a_directory_sync_whose_failure_was_kept_is_made_by_the_next_open` |
+| with [a mark you hold](#a-mark-you-hold): the store replaced by another under the same key, or taken back to before the mark, or its log cut before it | the `open` is refused | `a_store_behind_the_mark_or_another_store_is_refused` |
 
 A log header the store wrote for another file, which a crash at a rotation
-leaves, reads as a log with nothing in it.
+leaves, reads as a log with nothing in it
+(`a_loose_log_chained_in_place_opens_either_side_of_the_write`).
 
 #### A mark you hold
 

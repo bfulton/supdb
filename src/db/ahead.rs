@@ -28,6 +28,21 @@ impl<T> Default for IdCache<T> {
 }
 
 impl<T> IdCache<T> {
+    /// A second cache of the values this one holds, each counted once more:
+    /// for a segment that replaces another over the same bytes.
+    pub(super) fn again(&self) -> IdCache<T> {
+        let to = IdCache::default();
+        let mut p = self.head.load(AtomicOrdering::Acquire);
+        while !p.is_null() {
+            // SAFETY: published whole by `put` and freed only with the
+            // cache.
+            let n = unsafe { &*p };
+            to.put(n.id, n.val.clone());
+            p = n.next;
+        }
+        to
+    }
+
     /// `f` on every value, for `Reader::memory_census`.
     pub(super) fn each(&self, mut f: impl FnMut(&T)) {
         let mut p = self.head.load(AtomicOrdering::Acquire);
@@ -38,6 +53,14 @@ impl<T> IdCache<T> {
             f(&n.val);
             p = n.next;
         }
+    }
+
+    /// A test's: nothing cached from here on. What was is leaked, for a
+    /// reader that has it.
+    #[cfg(all(test, target_os = "linux", feature = "cipher", feature = "testing"))]
+    pub(super) fn forget(&self) {
+        self.head
+            .store(std::ptr::null_mut(), AtomicOrdering::Release);
     }
 
     pub(super) fn get(&self, id: u64) -> Option<std::sync::Arc<T>> {
@@ -95,12 +118,13 @@ impl<T> Drop for IdCache<T> {
 // SAFETY: the entries are immutable once published and shared as `Arc`s,
 // which is what `Send + Sync` of `T` covers.
 unsafe impl<T: Send + Sync> Send for IdCache<T> {}
+// SAFETY: as `Send`'s.
 unsafe impl<T: Send + Sync> Sync for IdCache<T> {}
 
 /// PROTOTYPE: a snapshot's main run against one partition: where the
 /// run's positions fall against the partition's block boundaries, and
 /// where each key of the run cuts the partition's walk, encoded as
-/// `owner_of` encodes a cut. Both are functions of the run and the
+/// `Reader::cache_owner_of` encodes a cut. Both are functions of the run and the
 /// partition, kept with the snapshot under the partition's blob id. The
 /// cuts were searched for at every build instead, a binary search over
 /// the block's heads per snapshot key, six mispredicted branches a key
@@ -112,8 +136,11 @@ unsafe impl<T: Send + Sync> Sync for IdCache<T> {}
 /// walked on its first build or walk and no other block's (`cuts_of`).
 pub(super) struct SnapBounds {
     pub(super) at: Vec<u32>,
-    /// Each entry's cut, `u32::MAX` until its block's are written; an
-    /// entry outside every block keeps it, as a key with no cut.
+    /// The cut of each entry over the partition, `at[0]` on (`Cuts`),
+    /// `u32::MAX` until its block's are written. Of the partition's own
+    /// span of the run and no more, since a run is over every partition of
+    /// the store: a word for each of its keys in each partition's bounds
+    /// was memory by the keys times the partitions.
     pub(super) cuts: Box<[AtomicU32]>,
     /// Per block, whether its cuts are written -- set after them, so a
     /// reader that finds it set finds them all. The bounds are shared
@@ -122,7 +149,49 @@ pub(super) struct SnapBounds {
     pub(super) ready: Box<[std::sync::atomic::AtomicBool]>,
 }
 
+/// The cuts of a run's entries over one partition, by the entry's position
+/// in the run.
+#[derive(Clone, Copy)]
+pub(super) struct Cuts<'c> {
+    /// The position of the first.
+    from: usize,
+    cuts: &'c [AtomicU32],
+}
+
+impl Cuts<'_> {
+    /// The cut of the run's entry `i`, `u32::MAX` where it is not known.
+    #[inline]
+    pub(super) fn of(self, i: usize) -> u32 {
+        self.cuts
+            .get(i.wrapping_sub(self.from))
+            .map_or(u32::MAX, |c| c.load(AtomicOrdering::Relaxed))
+    }
+}
+
 impl SnapBounds {
+    /// The bounds `at` of a run, no block's cuts written.
+    pub(super) fn new(at: Vec<u32>) -> SnapBounds {
+        let span = match (at.first(), at.last()) {
+            (Some(&lo), Some(&hi)) => (hi - lo) as usize,
+            _ => 0,
+        };
+        SnapBounds {
+            cuts: (0..span).map(|_| AtomicU32::new(u32::MAX)).collect(),
+            ready: (1..at.len())
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect(),
+            at,
+        }
+    }
+
+    /// The cuts as they stand.
+    pub(super) fn cuts(&self) -> Cuts<'_> {
+        Cuts {
+            from: self.at.first().map_or(0, |&lo| lo as usize),
+            cuts: &self.cuts,
+        }
+    }
+
     /// The run's keys over block `b`.
     #[inline]
     pub(super) fn over(&self, b: usize) -> usize {
@@ -133,16 +202,16 @@ impl SnapBounds {
     /// entries over the block, `at[b]..at[b + 1]`, where each cuts the
     /// partition's walk, from one forward walk along the index heads
     /// from the block's first rank, since every key over the block is at
-    /// or past it. Indexed by the entry's position in `snap`.
+    /// or past it.
     pub(super) fn cuts_of(
         &self,
         rd: &Reader,
         b: usize,
         seg: &Seg,
         snap: &Snapshot,
-    ) -> Result<&[AtomicU32]> {
+    ) -> Result<Cuts<'_>> {
         if self.ready[b].load(AtomicOrdering::Acquire) {
-            return Ok(&self.cuts);
+            return Ok(self.cuts());
         }
         // A covered partition's cuts are the build's, found where its one cursor stops at each key
         // (`PartReader::scan_until`, `PartReader::cut`): left unresolved
@@ -150,13 +219,15 @@ impl SnapBounds {
         // block not marked ready, so a build that reads the raw form later
         // takes them this way as before.
         if rd.zc(seg).is_some() {
-            return Ok(&self.cuts);
+            return Ok(self.cuts());
         }
         let lo = self.at[b] as usize;
-        let hi = (self.at[b + 1] as usize).min(self.cuts.len());
+        let hi = self.at[b + 1] as usize;
+        let from = self.at[0] as usize;
         let keys = seg.blob.keys();
         let mut r = (b * CACHE_BLOCK).min(keys);
         let mut kbuf = Vec::new();
+        let lost = std::cell::Cell::new(None);
         // Through the form file where the handle reads it: each key's cut
         // by the fence and one group, the group the memo holds after the
         // first; over the heads and the raw records otherwise, each from
@@ -167,21 +238,29 @@ impl SnapBounds {
                 .get(i)
                 .ok_or_else(|| err("block cache: a snapshot bound did not resolve"))?;
             let same = if via_z {
-                let (c, at) = rd.cache_cut(seg, r, keys, k);
+                let (c, at) = cut_reads(seg, rd.cache_cut(seg, r, keys, k))?;
                 r = c;
                 r < keys && at == Ordering::Equal
             } else {
-                r = seg.ord.advance_below(r, k, |j| seg.raw().key_at(j));
+                r = seg.ord.advance_below(r, k, |j| key_or_lost(seg, j, &lost));
                 r < keys
                     && match seg.ord.whole_key_at(r, &mut kbuf) {
                         Some(w) => w == k,
-                        None => seg.raw().key_at(r) == Some(k),
+                        None => match seg.raw().key_at(r) {
+                            Some(at) => at == k,
+                            // Where the walk did not ask, its head is
+                            // already past the key's.
+                            None => {
+                                bounds_read(seg, &lost)?;
+                                false
+                            }
+                        },
                     }
             };
-            self.cuts[i].store(((r as u32) << 1) | same as u32, AtomicOrdering::Relaxed);
+            self.cuts[i - from].store(((r as u32) << 1) | same as u32, AtomicOrdering::Relaxed);
         }
         self.ready[b].store(true, AtomicOrdering::Release);
-        Ok(&self.cuts)
+        Ok(self.cuts())
     }
 }
 pub(super) type SnapById = IdCache<SnapBounds>;
@@ -199,7 +278,8 @@ pub(super) struct Ahead {
     pub(super) rx: std::sync::mpsc::Receiver<Built>,
     /// The builder's word: zero to go on, `AHEAD_STOP`, or `AHEAD_REST`.
     pub(super) stop: std::sync::Arc<std::sync::atomic::AtomicU8>,
-    /// The generation it builds over: its forms are of that state alone.
+    /// What it builds over (`State::forms_gen`): its forms are of the states
+    /// under that mark alone.
     pub(super) gen: u64,
     /// The write log's length at the commit the builder took its
     /// watermark from: every write logged from here on is one its forms
@@ -326,14 +406,16 @@ impl Since {
     }
 }
 
-/// PROTOTYPE: one form built ahead: the state's generation it was built
-/// at, the partition by name, the block, and the form.
+/// PROTOTYPE: one form built ahead: the mark of the state it was built
+/// over (`State::forms_gen`), the partition by name, the block, and the form.
 pub(super) struct Built {
     pub(super) gen: u64,
     pub(super) name: String,
     /// Up to `AHEAD_BATCH` of one partition's forms: a message per form
     /// cost the install 150 ns to receive each and a name each.
     pub(super) forms: Vec<AheadForm>,
+    /// What they hold, until the writer's cache counts them.
+    pub(super) made: FormsMade,
 }
 
 /// A form the builder ahead built, as it sends it.
@@ -343,10 +425,9 @@ pub(super) struct AheadForm {
     /// form's buffers, which another core wrote.
     pub(super) bytes: usize,
     pub(super) form: Cached,
-    /// The keys that bound the block (`Reader::block_bounds`), read by
-    /// the builder under and none
-    /// otherwise, for the install to read itself.
-    pub(super) bounds: Option<BlockBounds>,
+    /// The keys that bound the block (`Reader::block_bounds`), which the
+    /// install splices the writes since by.
+    pub(super) bounds: BlockBounds,
 }
 
 /// A block's range for a splice: its first record's key, or the
@@ -358,8 +439,8 @@ pub(super) type BlockBounds = (Option<Vec<u8>>, Option<Vec<u8>>);
 /// PROTOTYPE: forms the builder sends in one message.
 pub(super) const AHEAD_BATCH: usize = 64;
 
-/// PROTOTYPE: a commit as the builder ahead holds it: the state's
-/// generation, the watermark, the write log's length and the entry
+/// PROTOTYPE: a commit as the builder ahead holds it: the state's mark
+/// (`State::forms_gen`), the watermark, the write log's length and the entry
 /// count, all of one commit.
 pub(super) struct AtCommit {
     pub(super) gen: u64,
@@ -369,15 +450,6 @@ pub(super) struct AtCommit {
 }
 
 impl Reader {
-    /// PROTOTYPE: the builder ahead of the reader, on a handle of its
-    /// own: the state of generation `gen` held under the last commit's
-    /// watermark `wm`, a snapshot of the `live_len` entries that commit
-    /// covers, and every block a piece or an unsealed key overlays built
-    /// from the partitions, the pieces and the memtables, each form sent
-    /// back as it is built. Stops when told, when the state has moved on
-    /// before it held it, or when the store has dropped the channel's
-    /// other end. A block with no overlay is clean and needs no form;
-    /// one past the wide bound is the store's to walk.
     /// Whether the builder ahead builds a partition's blocks: the share of
     /// the pages a build reads -- the form file's where one serves, else
     /// the record region's -- that the page cache holds is at least
@@ -395,6 +467,17 @@ impl Reader {
         share * 100.0 >= f64::from(pct)
     }
 
+    /// PROTOTYPE: the builder ahead of the reader, on a handle of its
+    /// own: a state under the mark `gen` (`State::forms_gen`) held under the last commit's
+    /// watermark `wm`, a snapshot of the `live_len` entries that commit
+    /// covers, and every block a piece or an unsealed key overlays built
+    /// from the partitions, the pieces and the memtables, each form sent
+    /// back as it is built. Stops when told, when the state has moved on
+    /// before it held it, or when the store has dropped the channel's
+    /// other end. A block with no overlay is clean and needs no form;
+    /// one past the wide bound is the store's to walk.
+    /// One that cannot be built, and a partition whose bounds do not read,
+    /// is counted (`form_not_made`) and left to the scans that meet it.
     pub(super) fn build_ahead_job(
         &self,
         at: AtCommit,
@@ -420,13 +503,26 @@ impl Reader {
             copy_dense: true,
             ..self.build_ctx()
         };
-        // Under a budget, the forms queued for the install are bounded
-        // by it too: the store sheds past the budget only as it installs.
-        let budget = self.cache_budget();
-        let mut sent = 0usize;
+        // Under a budget, the forms queued for the install are held to it
+        // with the writer's cache and the forms pins keep: none is made
+        // that the writer would have to shed for. The writer's budget as it
+        // has grown and was cut since is read at each batch.
+        let own = &self.shared.table_pool.3;
+        let past = || {
+            let grown = own.writer_grown.load(AtomicOrdering::Acquire);
+            let budget = self.whole_budget().max(grown);
+            let beside = own.forms_beside(self.cache_own());
+            let held = own.writers.load(AtomicOrdering::Relaxed) + beside;
+            budget > 0 && held > budget
+        };
+        let none_made = || FormsMade {
+            own: own.clone(),
+            bytes: 0,
+        };
         let np = self.segs().partition_point(|s| s.level > 0);
         let l0 = &self.segs()[np..];
-        for (pi, seg) in self.segs()[..np].iter().enumerate() {
+        let met = pieces_met(&self.segs()[..np], l0);
+        for ((pi, seg), met) in self.segs()[..np].iter().enumerate().zip(met.iter()) {
             // A partition whose pages the page cache does not hold is the
             // scans' to build from, block by block, not the builder's to
             // read whole from the device.
@@ -435,7 +531,13 @@ impl Reader {
                 continue;
             }
             let nblocks = seg.blocks();
-            let (pieces, piece_ranks) = ctx.table_bounds(seg, l0)?;
+            let (pieces, piece_ranks) = match ctx.table_bounds(seg, l0, met) {
+                Ok(at) => at,
+                Err(e) => {
+                    self.form_not_made(&e);
+                    continue;
+                }
+            };
             let table = BlockTable {
                 slots: (0..nblocks).map(|_| None).collect(),
                 dense: (0..nblocks).map(|_| None).collect(),
@@ -454,17 +556,22 @@ impl Reader {
                 dirty: vec![false; nblocks],
                 marked: vec![false; nblocks],
                 unbuildable: Vec::new(),
+                unplaced: Vec::new(),
                 layout: 0,
                 blob: seg.blob.id(),
                 keyseq: seg.keyseq,
-                _charge: TableCharge::new(&self.shared.tables_bytes, nblocks),
+                _charge: TableCharge::new(&self.shared.own().block_tables, nblocks),
             };
             if table.clean_throughout() {
                 continue;
             }
-            table.snap_at(self, seg, &unsealed)?;
+            if let Err(e) = table.snap_at(self, seg, &unsealed) {
+                self.form_not_made(&e);
+                continue;
+            }
             let src = Sources { seg, l0 };
             let mut forms: Vec<AheadForm> = Vec::with_capacity(AHEAD_BATCH);
+            let mut made = none_made();
             for b in 0..=nblocks {
                 let full = forms.len() == AHEAD_BATCH || (b == nblocks && !forms.is_empty());
                 if full {
@@ -474,8 +581,9 @@ impl Reader {
                         gen: at.gen,
                         name: seg.name.clone(),
                         forms: std::mem::replace(&mut forms, Vec::with_capacity(AHEAD_BATCH)),
+                        made: std::mem::replace(&mut made, none_made()),
                     };
-                    if tx.send(built).is_err() || (budget > 0 && sent > budget) {
+                    if tx.send(built).is_err() || past() {
                         return Ok(());
                     }
                     posted.store(true, std::sync::atomic::Ordering::Release);
@@ -512,15 +620,29 @@ impl Reader {
                     self.shared.forms_events[8].fetch_add(1, AtomicOrdering::Relaxed);
                     continue;
                 }
-                let form = ctx.materialize(src, None, &table, b, &unsealed)?;
+                let form = match ctx.materialize(src, None, &table, b, &unsealed) {
+                    Ok(form) => form,
+                    Err(e) => {
+                        self.form_not_made(&e);
+                        continue;
+                    }
+                };
                 if matches!(form, Cached::Clean | Cached::Wide(_)) {
                     self.shared.forms_events[8].fetch_add(1, AtomicOrdering::Relaxed);
                     continue;
                 }
+                // A block with no end that reads is left to the walks, which
+                // answer the damage where they meet it.
+                let bounds = match self.block_bounds(seg, b) {
+                    Ok(at) => at,
+                    Err(e) => {
+                        self.form_not_made(&e);
+                        continue;
+                    }
+                };
                 self.shared.forms_events[9].fetch_add(1, AtomicOrdering::Relaxed);
                 let bytes = self.fbytes(&form);
-                sent += bytes;
-                let bounds = Some(self.block_bounds(seg, b));
+                made.add(bytes);
                 forms.push(AheadForm {
                     block: b as u32,
                     bytes,

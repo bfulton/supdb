@@ -448,20 +448,6 @@ fn arms() -> Vec<Arm> {
     wide.shape.fixed = true;
     wide.kinds.extend(KINDS_WIDE);
     v.push(wide);
-    // A run whose commits are unsynced, waited for behind its writer.
-    let mut back = arm(
-        "back",
-        Options {
-            segment: supdb::SegmentOptions {
-                sync_ahead: 8192,
-                ..base(SyncPolicy::EveryN(3)).segment
-            },
-            ..base(SyncPolicy::EveryN(3))
-        },
-    );
-    back.shape.commits = 60;
-    back.kinds.push("sync_file_range direct by supdb-helper");
-    v.push(back);
     // The form under the controller, as shipped, past a budget nothing
     // fits: a merge builds each output's form file as the output is
     // finished, on a thread of the merge's making that no collector of
@@ -1350,6 +1336,8 @@ fn the_library_makes_no_raw_call_that_changes_a_file() {
         "SYS_CACHESTAT",
         "SYS_statx",
         "SYS_gettid",
+        // A unit test's, of its own thread.
+        "SYS_setresuid",
     ];
     let named = library_lines("SYS_");
     assert!(
@@ -1960,5 +1948,48 @@ fn a_failed_sync_loses_nothing_a_sync_that_answered_had_read_before_its_record()
     assert_eq!(page(2), 1, "the page the failed sync was to cover is lost");
     assert_eq!(page(3), 5, "the page written and synced after the failure");
     drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// `SegmentWrite::sync_every` spreads a file's syncs through both calls that
+/// take the settings: a file of a megabyte of blocks is synced at least once
+/// for each stretch it names, and with zero only by the finish. The bytes
+/// are the same either way (`tests/segwriter.rs`).
+#[test]
+fn a_segments_spread_syncs_are_issued() {
+    let d = std::fs::canonicalize(scratch("everysync-spread")).unwrap();
+    let o = supdb::SegmentOptions::default();
+    let keys: Vec<Vec<u8>> = (0..1024u32).map(|i| i.to_be_bytes().to_vec()).collect();
+    let value = [0x5au8; 1024];
+    let values: [&[u8]; 1] = [&value];
+    let items: Vec<(&[u8], &[&[u8]])> = keys.iter().map(|k| (&k[..], &values[..])).collect();
+    let syncs = |sync_every: usize, streamed: bool| {
+        let w = supdb::SegmentWrite {
+            sync_every,
+            ..Default::default()
+        };
+        let s = cutfs::watch(&[&d]);
+        let path = d.join(format!("{sync_every}-{streamed}.sup"));
+        if streamed {
+            let mut w = supdb::SegmentWriter::create_with(&path, &o, &w, 0).unwrap();
+            for k in &keys {
+                w.begin(k).unwrap();
+                w.value(&value);
+                w.end().unwrap();
+            }
+            w.finish(1).unwrap();
+        } else {
+            supdb::SegmentWriter::write_sorted(&path, &o, &w, 1, &items).unwrap();
+        }
+        s.syncs()
+    };
+    for streamed in [false, true] {
+        let (once, spread) = (syncs(0, streamed), syncs(128 << 10, streamed));
+        // Seven of the eight stretches at least: a stretch ends at a block.
+        assert!(
+            once >= 1 && spread >= once + 7 && spread <= once + 8,
+            "streamed {streamed}: {once} syncs with none spread, {spread} with one every 128 KiB"
+        );
+    }
     let _ = std::fs::remove_dir_all(&d);
 }

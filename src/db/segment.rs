@@ -86,13 +86,40 @@ pub(super) fn fence_hex(b: &[u8]) -> String {
     hex(b)
 }
 
+/// The byte a pair of hex digits spells, in either case.
+fn hex_byte(&[h, l]: &[u8; 2]) -> Option<u8> {
+    let digit = |b: u8| char::from(b).to_digit(16);
+    Some((digit(h)? << 4 | digit(l)?) as u8)
+}
+
+/// The bytes `s` spells in hex, `None` where it is not pairs of digits.
 pub(super) fn unhex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
+    let (pairs, []) = s.as_bytes().as_chunks::<2>() else {
         return None;
+    };
+    pairs.iter().map(hex_byte).collect()
+}
+
+/// `key` against the bytes `s` spells in hex, compared where they stand, and
+/// `None` where `unhex` gives none, whatever stands ahead of what is wrong:
+/// a landing asks it of every segment it opens.
+pub(super) fn cmp_hex(key: &[u8], s: &str) -> Option<std::cmp::Ordering> {
+    use std::cmp::Ordering;
+    let (pairs, []) = s.as_bytes().as_chunks::<2>() else {
+        return None;
+    };
+    let mut rest = key.iter();
+    let mut ord = Ordering::Equal;
+    for pair in pairs {
+        let b = hex_byte(pair)?;
+        if ord.is_eq() {
+            ord = rest.next().map_or(Ordering::Less, |k| k.cmp(&b));
+        }
     }
-    (0..s.len() / 2)
-        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
-        .collect()
+    if ord.is_eq() && rest.next().is_some() {
+        ord = Ordering::Greater;
+    }
+    Some(ord)
 }
 
 /// The signature of `BlockedBloom`'s layout: what a stored filter is
@@ -263,7 +290,7 @@ impl BlockedBloom {
     /// there: `BLOOM_SIG` moves with any edit to it, and `zpages` pins the
     /// words.
     pub(super) fn hash(kh: &flatindex::KeyHash, key: &[u8]) -> u64 {
-        BlockedBloom::finalize(kh.hash(key))
+        BlockedBloom::finalize(kh.hash(key).bits())
     }
 
     /// The filter a walk of a segment's keys would build, from the keys'
@@ -326,9 +353,6 @@ impl BlockedBloom {
         self.maybe_contains_hash(BlockedBloom::hash(kh, key))
     }
 
-    /// `maybe_contains` for a key whose hash (`BlockedBloom::hash`) the
-    /// caller has: a point read through a form file hashes its key once
-    /// for the key table and for this.
     /// `maybe_contains` for a key whose word in the segment's key index
     /// (`Seg::word`) the caller has.
     #[inline]
@@ -344,6 +368,9 @@ impl BlockedBloom {
         prefetch_lines(self.blocks[bi].0.as_ptr() as *const u8, 64);
     }
 
+    /// `maybe_contains` for a key whose hash (`BlockedBloom::hash`) the
+    /// caller has: a point read through a form file hashes its key once
+    /// for the key table and for this.
     #[inline]
     pub(super) fn maybe_contains_hash(&self, h: u64) -> bool {
         let (bi, probes) = self.slots_of(h);
@@ -398,6 +425,10 @@ pub(super) struct Merging {
     pub(super) fences: Option<Vec<Fence>>,
     pub(super) handle: MergeHandle,
     pub(super) why: (usize, bool),
+    /// A join of small partitions (`Maint::join_ranges`).
+    pub(super) join: bool,
+    /// Begun by the store's open and by nobody's ask (`Maint::unasked`).
+    pub(super) unasked: bool,
     pub(super) began: Option<std::time::Instant>,
     /// The ids the merge's outputs took (`Emitter::take_id`), for the
     /// removal of what it wrote where it lands nothing
@@ -438,7 +469,10 @@ impl Merging {
 
 /// Whether two merges, each its inputs and its fences, would touch the
 /// same thing: an input both take, or a range both rewrite. The first
-/// partitioning (no fences) takes every segment and meets everything.
+/// partitioning (no fences) takes every segment and meets everything. The
+/// fences are each merge's own, disjoint and in key order, and one side's
+/// names and ranges are searched for each of the other's: two merges of
+/// small partitions hold thousands each.
 pub(super) fn merges_meet(
     a_inputs: &[String],
     a_fences: Option<&[Fence]>,
@@ -448,9 +482,9 @@ pub(super) fn merges_meet(
     let (Some(a), Some(b)) = (a_fences, b_fences) else {
         return true;
     };
-    b_inputs.iter().any(|n| a_inputs.contains(n))
-        || a.iter()
-            .any(|(lo, hi)| b.iter().any(|(blo, bhi)| fences_overlap(lo, hi, blo, bhi)))
+    let among = Among::of(a_inputs);
+    b_inputs.iter().any(|n| among.has(n))
+        || a.iter().any(|(lo, hi)| !fences_met(b, lo, hi).is_empty())
 }
 
 /// A form file build in flight on the builder's thread (`Maint::z_step`):
@@ -715,8 +749,6 @@ pub(super) fn out_of_core(opts: &Options, gate: u8) -> bool {
     }
 }
 
-/// `name` no longer being built at its merge's output finish: one entry
-/// taken out, since an output is built once.
 /// A build's end at a merge's finish, returned or unwound, said where it
 /// is dropped: its name taken off the builds in flight, its slot given
 /// back, then whoever waits for a slot or for every build woken
@@ -742,6 +774,8 @@ impl Drop for ZFinishEnd {
     }
 }
 
+/// `name` no longer being built at its merge's output finish: one entry
+/// taken out, since an output is built once.
 pub(super) fn z_finish_release(shared: &Shared, name: &str) {
     let mut names = shared
         .z_finish_names
@@ -788,18 +822,40 @@ pub(super) struct ZReading {
     pub(super) attach_per_file: f64,
 }
 
-/// Waits for every build at a merge's output finish to end.
 /// The form file builder's job, a build or a warm, said ended on its
-/// thread: counted first, so that a turn the wake brings finds it ended
+/// thread as this drops, whichever way it ends: counted first, so that a
+/// turn the wake brings finds it ended
 /// (`ZCounts::job_ends`), then the second form's settle woken
 /// (`Shared::z_job_wakers`), then the segment work's thread, after the
 /// wait, which an unpark of the thread first could end before the wake
-/// read its slot.
-pub(super) fn z_job_end(shared: &Shared, wake: Option<std::thread::Thread>) {
-    zfile::ZEvents::add(&shared.z.job_ends, 1);
-    shared.z_job_wakers.wake();
-    if let Some(t) = wake {
-        t.unpark();
+/// read its slot. A job that unwound past the count left the ends one short
+/// of the starts for the store's life, and a settle waiting out its long
+/// floor.
+pub(super) struct ZJobEnd {
+    pub(super) shared: std::sync::Arc<Shared>,
+    pub(super) wake: Option<std::thread::Thread>,
+}
+
+#[cfg(test)]
+impl ZJobEnd {
+    /// A test's: a job of `kind` panics here where one is asked to
+    /// (`Shared::panic_zjob`).
+    pub(super) fn panics(&self, kind: u8) {
+        let (acq, rel) = (AtomicOrdering::Relaxed, AtomicOrdering::AcqRel);
+        let asked = &self.shared.panic_zjob;
+        if asked.compare_exchange(kind, 0, rel, acq).is_ok() {
+            panic!("a test's panic of a form file's job");
+        }
+    }
+}
+
+impl Drop for ZJobEnd {
+    fn drop(&mut self) {
+        zfile::ZEvents::add(&self.shared.z.job_ends, 1);
+        self.shared.z_job_wakers.wake();
+        if let Some(t) = self.wake.take() {
+            t.unpark();
+        }
     }
 }
 
@@ -812,6 +868,8 @@ pub(super) fn spent<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Waits for every build at a merge's output finish to end.
+///
 /// Inline, the look alone where nothing builds; the wait out of line,
 /// woken at each build's end (`Shared::z_finish_wakers`).
 #[inline]
@@ -849,11 +907,15 @@ impl ZJob {
         }
     }
 
-    pub(super) fn join(self) {
-        let _ = match self {
-            ZJob::Build(h) => h.join().map(|_| ()),
-            ZJob::Warm(h) => h.join().map(|_| ()),
-        };
+    /// Joined, with the failure of a build that had one.
+    pub(super) fn join(self) -> Option<std::io::Error> {
+        match self {
+            ZJob::Build(h) => thread_joined("joins a build of a form", h).ok()?.err(),
+            ZJob::Warm(h) => {
+                let _ = thread_joined("joins a build of a form", h);
+                None
+            }
+        }
     }
 }
 
@@ -877,7 +939,7 @@ pub(super) enum ZKind {
 /// a reader pinned before the take may be walking it, and the sweep frees
 /// it past every such pin -- and its file renamed to a dead name: the path
 /// of the dead name, for the caller to unlink where nobody waits, or
-/// `None` where there was nothing to retire or the rename failed.
+/// `None` where there was nothing to retire or nothing is left to unlink.
 pub(super) fn z_retire_cell(shared: &Shared, dir: &Path, seg: &Seg) -> Option<PathBuf> {
     if !z_take_cell(shared, seg, false) {
         return None;
@@ -895,27 +957,70 @@ pub(super) fn z_take_cell(shared: &Shared, seg: &Seg, drop: bool) -> bool {
     if p.is_null() {
         return false;
     }
-    let tag = shared.readers.bump();
     if drop {
         // SAFETY: taken from the cell above and owned here until the push;
         // the retire list frees it past every pinned reader.
         unsafe { &*p }.drop_cache();
     }
-    shared.retired_z.push(tag, RetiredZ(p));
-    shared.retired_z.sweep(|low| shared.readers.oldest_for(low));
-    shared.owe();
+    z_retire(shared, seg, p, drop.then(|| seg.blob.id()));
     true
 }
 
-/// `seg`'s form file on disk renamed to a dead name for the idle sweep to
-/// unlink: the dead name's path, or `None` where the rename failed.
+/// `old`, which its caller has just taken or replaced in `seg`'s cell,
+/// retired: as published when the segment was, since the cell is a word a
+/// snapshot that holds the segment may read at any time. `back` is
+/// `RetiredZ::back`.
+pub(super) fn z_retire(shared: &Shared, seg: &Seg, old: *mut zfile::ZFile, back: Option<u64>) {
+    let born = seg.born.load(AtomicOrdering::Relaxed);
+    let old = RetiredZ { z: old, back };
+    retire_in(&shared.readers, &shared.retired_z, born, old);
+    shared.owe();
+}
+
+/// The form file a release took out of `seg`'s cell (`z_take_cell`) put in
+/// it again, where a snapshot has kept it since: whether one was. Attached
+/// from its name instead, each release and way back under one snapshot left
+/// it one more file open and mapped. One the same file's reader before this
+/// one gave up (`Seg::returned`) stays where it waits, and this one's is
+/// attached from the name: a snapshot older than `seg` walks it, and what
+/// `seg` retires waits for no such snapshot (`Seg::born`).
+pub(super) fn z_take_back(shared: &Shared, seg: &Seg) -> bool {
+    let id = seg.blob.id();
+    let waits = |r: &RetiredZ| {
+        // SAFETY: in the list's hands, which free it last.
+        r.back == Some(id) && !unsafe { &*r.z }.damaged()
+    };
+    let born = seg.born.load(AtomicOrdering::Relaxed);
+    let Some(old) = shared.retired_z.take_back(&shared.readers, born, waits) else {
+        return false;
+    };
+    let p = old.into_raw();
+    if seg.z.put_back(p) {
+        return true;
+    }
+    z_retire(shared, seg, p, Some(id));
+    false
+}
+
+/// `seg`'s copy of its heads given back, by `z_retire`'s rule, for a later
+/// look's sweep: whether it had one.
+pub(super) fn heads_retire(shared: &Shared, seg: &Seg) -> bool {
+    let Some(buf) = seg.disown_heads() else {
+        return false;
+    };
+    let born = seg.born.load(AtomicOrdering::Relaxed);
+    retire_bumped(&shared.readers, &shared.retired_heads, born, buf);
+    true
+}
+
+/// `seg`'s form file on disk taken out of service: renamed to a dead name
+/// for the idle sweep to unlink, the dead name's path, or removed here, with
+/// `None`, where it cannot wait under another name (`vault::put_aside`).
 pub(super) fn z_dead_rename(shared: &Shared, dir: &Path, seg: &Seg) -> Option<PathBuf> {
     let (id, end) = (Db::name_id(&seg.name)?, Db::name_end_seq(&seg.name)?);
     let n = shared.next_dead.fetch_add(1, AtomicOrdering::Relaxed);
     let dead = dir.join(zfile::zpg_dead_name(n));
-    vault::rename(dir.join(zfile::zpg_name(id, end)), &dead)
-        .ok()
-        .map(|_| dead)
+    vault::put_aside(dir.join(zfile::zpg_name(id, end)), &dead).then_some(dead)
 }
 
 /// A segment's raw form behind one door. `Seg::blob` was the `Blob` itself
@@ -968,6 +1073,11 @@ impl SegBlob {
     /// The index section's size.
     pub(super) fn index_bytes(&self) -> usize {
         self.0.index_bytes()
+    }
+
+    /// The most the segment's data blocks take of its file.
+    pub(super) fn block_region_most(&self) -> u64 {
+        self.0.block_region_most()
     }
 
     /// Whether any run lies in a data block: where none does, each is in
@@ -1023,6 +1133,10 @@ pub(super) struct SegLazy {
     /// Set where its return to the plain mapping failed: kept, never
     /// retried, the segment read through its checks for the open's life.
     pub(super) no_return: std::sync::atomic::AtomicBool,
+    /// The segment this one was returned as, over the same mapping: whose
+    /// it is, from then on, to say how the mapping is advised
+    /// (`Maint::advice_follows`). Set under the lock of `Shared::near`.
+    pub(super) heir: std::sync::OnceLock<std::sync::Weak<Seg>>,
     /// Whether nothing holds the key section to its checksum row: an open
     /// under `KeyCheck::Never` of a file this process did not write, or a
     /// promotion of one. What a form build that copies the section's
@@ -1044,11 +1158,48 @@ impl SegLazy {
             #[cfg(feature = "testing")]
             facts_walked: false,
             no_return: Default::default(),
+            heir: Default::default(),
             unverified: true,
             build_checks: Default::default(),
         }
     }
+
+    /// What a segment its open verified whole keeps, under
+    /// `KeyCheck::AtFirstRead`.
+    pub(super) fn verified() -> SegLazy {
+        SegLazy {
+            unverified: false,
+            ..SegLazy::unverified()
+        }
+    }
 }
+
+/// What an open of a segment knows of the bytes it opens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyRow {
+    /// Nothing: the key index's checksum row is read back.
+    Verify,
+    /// That this process has just verified them, or written them.
+    Known,
+    /// Nothing, and nothing is asked of them: an ordered index is composed
+    /// from no key of theirs.
+    Unread,
+    /// As `Unread`, of a file this process reads under another name: its
+    /// ordered index was held to its keys as that name was opened, and keys
+    /// damaged since are their reads' to answer.
+    Reopened,
+    /// That this process has just written them and their sync has not
+    /// answered: the ordered index may stand under its temp name
+    /// (`sync_landing`).
+    Landing,
+}
+
+/// A segment's reader lies at the segment's start, so that a read hands it
+/// on with no sum made: behind the other fields, where the compiler lays
+/// it once the fields of the reader's source have no more spare values than
+/// theirs (`bytes::Own`), a read through a form file adds the reader's
+/// place two and a half times and a scan once an entry.
+const _: () = assert!(std::mem::offset_of!(Seg, blob) == 0);
 
 pub(super) struct Seg {
     pub(super) blob: SegBlob,
@@ -1066,6 +1217,12 @@ pub(super) struct Seg {
     #[cfg(feature = "testing")]
     pub(super) raw_touches: AtomicU64,
     pub(super) name: String,
+    /// Whether this mapping was left the kernel's advice by a long scan
+    /// (`Reader::scan_enters`) or in a stretch of commits with nobody
+    /// reading (`Reader::quiet_begins`), each of which lists it: written
+    /// under the lock of the scans' list, and handed on with the mapping or
+    /// the form file (`Maint::advice_follows`).
+    pub(super) near: std::sync::atomic::AtomicBool,
     /// PROTOTYPE: for a level-0 piece aligned to a partition, each of its
     /// keys' rank in that partition, shifted left one, with the low bit
     /// set when the partition holds the key: where the key cuts a block's
@@ -1151,15 +1308,26 @@ pub(super) struct Seg {
     /// (`Seg::walk_bare`), and while one that does stands the scans take
     /// the merge paths (`State::segs_bare`).
     pub(super) bare: bool,
+    /// How many records here hold no value: what makes a range due by its
+    /// deletes (`dead_due`).
+    pub(super) dels: usize,
     /// The key and value bytes the segment holds, as its writer recorded
     /// them; for a segment that recorded none, two thirds of its file,
     /// the ratio `seal_threshold` is calibrated at.
     pub(super) data: u64,
+    /// The epoch the segment was opened at, before any state named it,
+    /// where a landing says so (`Maint::count_install`) or a return to the
+    /// plain mapping does (`Maint::key_check_return`), and zero where the
+    /// store's open found it: what is replaced in its own words is retired
+    /// as published then, since a snapshot may read those words at any time
+    /// but reaches the segment only if it ends no earlier (`Slot::upto`).
+    pub(super) born: AtomicU64,
     /// The partition's form file (`Options::zpages`), once one is attached:
-    /// set once, never cleared, freed with the segment. A segment that
-    /// replaces another -- a merge's output, a promotion's re-open -- starts
-    /// with an empty cell, and its reads go to the raw form until the
-    /// form file is attached again.
+    /// taken out where it leaves service, and given up with the segment. A
+    /// segment over the same bytes as the one it replaces -- one returned to
+    /// the plain mapping, a promotion's re-open -- holds the same form file
+    /// (`Seg::take_over`); a merge's output is another file and starts with
+    /// an empty cell, its reads the raw form's until one is attached.
     pub(super) z: zfile::ZCell,
     /// Why a partition was given no form file, for the life of the segment,
     /// as `zfile::Decline::code` numbers the reasons (`zfile::DECLINED_FAILED`
@@ -1237,7 +1405,17 @@ pub(super) struct Seg {
     /// the store reads as out of core and the raw form serves this
     /// partition (`Options::heads_owned`); none otherwise. Set and taken
     /// by the segment work's thread alone.
-    pub(super) heads: std::sync::Mutex<Option<HeadsBuf>>,
+    pub(super) heads: std::sync::Mutex<Option<std::sync::Arc<HeadsBuf>>>,
+}
+
+/// Whether `dels` deletes in the pieces over a partition of `keys` keys
+/// make it due a merge whatever the count of pieces: a quarter of the keys.
+/// The deletes of a queue or of a bulk delete come in one or two seals,
+/// which are too few pieces to be due by, and their values stand, and are
+/// stepped over by every scan, until a merge. At a quarter a merge writes
+/// at most four keys for each delete it settles.
+pub(super) fn dead_due(dels: usize, keys: usize) -> bool {
+    dels > 0 && dels >= keys / 4
 }
 
 /// A merge's fences from the ranges `given` to it: the partitions standing
@@ -1260,22 +1438,23 @@ pub(super) fn resolve_fences(parts: &[Fence], pieces: &[Fence], given: &[Fence])
     }
     // A piece over one partition, which is every piece cut at the standing
     // fences, reaches into no other and grows nothing.
-    let wide: Vec<_> = pieces
+    let mut wide: Vec<_> = pieces
         .iter()
         .map(|(lo, hi)| fences_met(parts, lo, hi))
         .filter(|r| r.len() > 1)
         .collect();
-    loop {
-        let mut grew = false;
-        for r in &wide {
-            let over = &mut taken[r.clone()];
-            if over.contains(&true) && over.contains(&false) {
-                over.fill(true);
-                grew = true;
-            }
+    // The wide ones that reach into each other are one run of partitions,
+    // however long the chain of them, and any of it taken takes it all: one
+    // pass over them from the lowest partition up.
+    wide.sort_unstable_by_key(|r| r.start);
+    let mut wide = wide.into_iter().peekable();
+    while let Some(mut run) = wide.next() {
+        while let Some(r) = wide.next_if(|r| r.start < run.end) {
+            run.end = run.end.max(r.end);
         }
-        if !grew {
-            break;
+        let over = &mut taken[run];
+        if over.contains(&true) {
+            over.fill(true);
         }
     }
     let fences: Vec<Fence> = parts
@@ -1736,6 +1915,29 @@ mod merge_fences {
         (lo.as_bytes().to_vec(), hi.map(|h| h.as_bytes().to_vec()))
     }
 
+    /// Whether two merges meet costs what their inputs and ranges come to,
+    /// not their product.
+    #[test]
+    fn two_merges_are_held_apart_by_searches() {
+        let asked = |n: usize| {
+            let names = |of: &str| (0..4 * n).map(|i| format!("{of}-{i}")).collect::<Vec<_>>();
+            let bound = |i: usize| format!("k{i:08}");
+            let ranges = |odd: usize| -> Vec<Fence> {
+                let at = |i: usize| 2 * i + odd;
+                let one = |i| f(&bound(at(i)), Some(&bound(at(i) + 1)));
+                (0..n).map(one).collect()
+            };
+            let (a, b) = (ranges(0), ranges(1));
+            let was = (NAMES_READ.get(), RANGES_READ.get());
+            assert!(!merges_meet(&names("a"), Some(&a), &names("b"), Some(&b)));
+            let now = (NAMES_READ.get(), RANGES_READ.get());
+            (now.0 - was.0, now.1 - was.1)
+        };
+        let (few, many) = (asked(500), asked(1000));
+        assert!(few.0 > 0 && few.1 > 0, "the premise: {few:?}");
+        assert!(many.0 < 3 * few.0 && many.1 < 3 * few.1, "{few:?} {many:?}");
+    }
+
     /// The searches of a tiling answer what a walk of it does, for every
     /// range over it: aligned to one tile, over several, inside one, at the
     /// ends, open on either side, and empty; and the ranges a merge's own
@@ -1873,18 +2075,37 @@ pub(super) trait Ranged {
 
 impl Ranged for Fence {
     fn lo(&self) -> &[u8] {
+        #[cfg(test)]
+        RANGES_READ.with(|n| n.set(n.get() + 1));
         &self.0
     }
     fn hi(&self) -> Option<&[u8]> {
+        #[cfg(test)]
+        RANGES_READ.with(|n| n.set(n.get() + 1));
         self.1.as_deref()
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's: the segments' fences this thread's searches read.
+    pub(super) static FENCES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// And of ranges that are no segment's.
+    pub(super) static RANGES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A test's: the names this thread's searches of names read (`Among`),
+    /// at the most.
+    pub(super) static NAMES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl Ranged for std::sync::Arc<Seg> {
     fn lo(&self) -> &[u8] {
+        #[cfg(test)]
+        FENCES_READ.with(|n| n.set(n.get() + 1));
         &self.lo
     }
     fn hi(&self) -> Option<&[u8]> {
+        #[cfg(test)]
+        FENCES_READ.with(|n| n.set(n.get() + 1));
         self.hi.as_deref()
     }
 }
@@ -1911,6 +2132,54 @@ pub(super) fn fences_met<R: Ranged>(
     from..from + met
 }
 
+/// Each partition's pieces, by their places in `l0`, in its order: the
+/// pieces that meet its range. One walk of the pieces, each finding its
+/// partitions, for whoever asks it of every partition.
+pub(super) fn pieces_met(parts: &[std::sync::Arc<Seg>], l0: &[std::sync::Arc<Seg>]) -> PiecesMet {
+    let over: Vec<_> = l0.iter().map(|p| fences_met(parts, &p.lo, &p.hi)).collect();
+    // Each partition's count, then where its places begin, then, as they
+    // are laid down, where they end.
+    let mut ends = vec![0u32; parts.len() + 1];
+    for met in &over {
+        for n in &mut ends[met.start + 1..met.end + 1] {
+            *n += 1;
+        }
+    }
+    let mut total = 0;
+    for n in &mut ends {
+        total += *n;
+        *n = total;
+    }
+    let mut places = vec![0u32; total as usize];
+    for (j, met) in over.into_iter().enumerate() {
+        for at in &mut ends[met] {
+            places[*at as usize] = j as u32;
+            *at += 1;
+        }
+    }
+    ends.pop();
+    PiecesMet { ends, places }
+}
+
+/// What `pieces_met` finds, in one run of places and not a list a partition.
+pub(super) struct PiecesMet {
+    /// Where each partition's places end, the next one's beginning there.
+    ends: Vec<u32>,
+    places: Vec<u32>,
+}
+
+impl PiecesMet {
+    /// Each partition's, in the partitions' order.
+    pub(super) fn iter(&self) -> impl Iterator<Item = impl Iterator<Item = usize> + '_> + '_ {
+        let mut from = 0;
+        self.ends.iter().map(move |&to| {
+            let of = &self.places[from..to as usize];
+            from = to as usize;
+            of.iter().map(|&j| j as usize)
+        })
+    }
+}
+
 /// The partition of `parts` at exactly these fences, if one is: `parts`
 /// are a state's partitions, in key order and no two opening at one key.
 pub(super) fn part_at<R: Ranged>(parts: &[R], lo: &[u8], hi: &Option<Vec<u8>>) -> Option<usize> {
@@ -1928,13 +2197,15 @@ pub(super) fn part_at<R: Ranged>(parts: &[R], lo: &[u8], hi: &Option<Vec<u8>>) -
 pub(super) struct Among<'a>(Vec<&'a str>);
 
 impl<'a> Among<'a> {
-    pub(super) fn of(names: &'a [String]) -> Among<'a> {
-        let mut v: Vec<&str> = names.iter().map(String::as_str).collect();
+    pub(super) fn of(names: impl IntoIterator<Item = &'a String>) -> Among<'a> {
+        let mut v: Vec<&str> = names.into_iter().map(String::as_str).collect();
         v.sort_unstable();
         Among(v)
     }
 
     pub(super) fn has(&self, name: &str) -> bool {
+        #[cfg(test)]
+        NAMES_READ.with(|n| n.set(n.get() + 1 + self.0.len().checked_ilog2().map_or(0, u64::from)));
         self.0.binary_search(&name).is_ok()
     }
 }
@@ -2029,6 +2300,9 @@ pub(super) const RUN_FAULT_SHORT: u8 = 5;
 /// tail behind its whole pieces, fails having written nothing.
 #[cfg(all(test, feature = "testing"))]
 pub(super) const RUN_FAULT_TAIL: u8 = 6;
+/// The copy of a run's note is refused, the note written
+/// (`SegmentWriter::set_run_start`).
+pub(super) const RUN_FAULT_NOTE: u8 = 7;
 /// The bits of `AlignedWriter::fault` a test's seam sets.
 pub(super) const RUN_FAULT_SEAM: u8 = 0x07;
 /// A test's writeback error is set on the writer (`HelperFault`): every
