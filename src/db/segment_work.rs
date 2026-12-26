@@ -1293,6 +1293,9 @@ pub(super) enum AskedInto {
 /// its own handle pins what it reads, so the writer need not be the thread
 /// that runs it.
 pub(super) struct Maint {
+    /// The ordered indexes the last flush left owed are to be written
+    /// (`Maint::indexes_look`).
+    pub(super) indexes_due: bool,
     /// Its view of the store: a slot of the engine's own, pinned for each
     /// of its operations as the writer's is, and tables of its own it
     /// never fills.

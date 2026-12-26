@@ -81,6 +81,7 @@ impl Maint {
             self.one_look(false);
             self.second_look(rx);
             self.sweep_spares();
+            self.indexes_look();
             self.unlink_owed();
             self.run_spare_look();
             std::thread::park_timeout(self.poll_floor());
@@ -169,6 +170,7 @@ impl Maint {
                 drop(op);
             }
             MaintJob::Ask(ask, reply) => {
+                let drained = matches!(ask, MaintAsk::Drain { .. });
                 let out = self.answer(ask);
                 // A failed sync or barrier kept here, before this thread
                 // writes anything more or the writer reads the answer
@@ -187,6 +189,10 @@ impl Maint {
                 if let Err(e) = self.sync_owed_slot(true) {
                     self.post(e);
                 }
+                // The indexes its landings owe too, or once the merges it
+                // started have taken in what they do.
+                self.indexes_due = drained;
+                self.indexes_look();
             }
             #[cfg(feature = "testing")]
             MaintJob::Pause(..) => unreachable!("taken by the loop, before a pin"),
@@ -195,6 +201,23 @@ impl Maint {
                 panic!("a test's panic of the segment work (Db::panic_segment_work)")
             }
         }
+    }
+
+    /// The indexes owed written since a flush was answered, once nothing in
+    /// flight may take a segment of theirs away unwritten.
+    fn indexes_look(&mut self) {
+        if self.indexes_due && self.sealing.is_empty() && self.compacting.is_empty() {
+            self.indexes_due = false;
+            self.pay_indexes();
+        }
+    }
+
+    fn pay_indexes(&mut self) {
+        let live = {
+            let _op = self.op();
+            self.live_names()
+        };
+        owed::pay(&self.dir, &live);
     }
 
     /// The builds at the merges' finishes and the crossing's rewarm waited
@@ -256,7 +279,7 @@ impl Maint {
                 self.z_join_asks();
                 self.z_raw_settle();
                 self.sync_owed_slot(true)?;
-                owed::pay(&self.dir);
+                self.pay_indexes();
                 Ok(())
             }
             MaintAsk::Checkpoint(dest) => {
@@ -265,7 +288,7 @@ impl Maint {
                 // nothing lands while this thread links it.
                 self.join_seal(false)?;
                 self.sync_owed_slot(true)?;
-                owed::pay(&self.dir);
+                self.pay_indexes();
                 // The checkpoint's own syncs are of the caller's directory:
                 // a failed one lost nothing of the store's and is the
                 // checkpoint's answer, once (`vault::unmarked`), where a
@@ -1364,7 +1387,8 @@ impl Maint {
         }
         self.join_finishes();
         let _ = self.sync_owed_slot(true);
-        owed::pay(&self.dir);
+        self.pay_indexes();
+        owed::forget(&self.dir);
         self.one_look(true);
     }
 
@@ -1546,6 +1570,7 @@ impl Maint {
         }
         let now = std::time::Instant::now();
         Ok(Maint {
+            indexes_due: false,
             r,
             dir: dir.to_path_buf(),
             dir_held,

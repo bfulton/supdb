@@ -1594,12 +1594,13 @@ impl StoreLock {
             match f.try_lock() {
                 Ok(()) if !vault::is_at(&f, &path)? => continue,
                 Ok(()) => {
+                    owed::forget(dir);
                     return Ok(StoreLock {
                         dir: None,
                         dir_owed: false,
                         file: f,
                         pid: std::process::id(),
-                    })
+                    });
                 }
                 Err(e) => return Err(StoreLock::refusal(dir, e)),
             }

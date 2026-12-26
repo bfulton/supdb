@@ -227,22 +227,41 @@ pub(crate) mod owed {
         list().retain(|o| o.path != path);
     }
 
-    /// Every index owed in `dir` written, synced and named. One that cannot
-    /// be is left to the next open, which composes it again: no commit rests
-    /// on it.
-    pub(super) fn pay(dir: &Path) {
+    /// Nothing is owed in `dir`, whose store is opened or gone.
+    pub(super) fn forget(dir: &Path) {
+        list().retain(|o| o.path.parent() != Some(dir));
+    }
+
+    /// Every index owed in `dir` of a segment `live` names written, synced,
+    /// named and put in the memory's place. One that cannot be is left to
+    /// the next open, which composes it again, and read from memory until
+    /// then: no commit rests on it.
+    pub(super) fn pay(dir: &Path, live: &[String]) {
+        // By the index's name, which a promotion's new name leaves.
+        let live: Vec<PathBuf> = live
+            .iter()
+            .filter_map(|n| Some(dir.join(Db::ord_name_for(n)?)))
+            .collect();
+        let t = std::time::Instant::now();
+        let (mut n, mut bytes) = (0, 0);
         loop {
             let next = list()
                 .iter()
-                .find(|o| o.path.parent() == Some(dir))
+                .find(|o| live.contains(&o.path))
                 .and_then(|o| Some((o.path.clone(), o.seg.clone(), o.map.plain()?)));
             let Some((path, seg, map)) = next else {
-                return;
+                break;
             };
-            if write_ord(dir, &seg, map.whole()).is_err() {
-                let _ = vault::remove_file(path.with_extension("oidx.tmp"));
+            match write_ord(dir, &seg, map.whole()) {
+                Ok(()) => drop(map.file_over(&path)),
+                Err(_) => drop(vault::remove_file(path.with_extension("oidx.tmp"))),
             }
+            (n, bytes) = (n + 1, bytes + map.len_whole());
             drop_at(&path);
+        }
+        if n > 0 && std::env::var_os("SUPDB_OWED_TRACE").is_some() {
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            eprintln!("owed: {n} indexes, {bytes} bytes, {ms:.2} ms");
         }
     }
 }
