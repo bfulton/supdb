@@ -422,7 +422,8 @@ impl StoreCipher {
     /// group's limit or the machine's) less what the process itself
     /// holds, less a margin, read again as the store runs, shared between
     /// the stores of the process that follow it, and sixty-four mebibytes
-    /// at least; or, where the caller states the memory
+    /// at least, or an eighth of the limit where that is less; or, where the
+    /// caller states the memory
     /// (`Options::memory_budget`), what that leaves beside the store's
     /// tables and its block cache's share. Plaintext the store holds is memory the kernel cannot
     /// take back, where a store in the clear's page cache gives way to
@@ -2042,7 +2043,7 @@ impl super::pager::Room for PlatformRoom {
     fn floor(&self) -> u64 {
         match &self.0 {
             Some((least, _)) => *least,
-            None => ROOM_FLOOR,
+            None => room_floor(PLATFORM_LIMIT.load(Ordering::Relaxed)),
         }
     }
     /// What the cache gives way to at once: this store's announcements,
@@ -2077,7 +2078,8 @@ impl PlatformRoom {
             true => who.held(),
             false => held.iter().map(|&(_, h)| h).sum(),
         };
-        let slack = super::zfile::unreclaimable_slack(all)?;
+        let (slack, limit) = super::zfile::unreclaimable_slack(all)?;
+        PLATFORM_LIMIT.store(limit, Ordering::Relaxed);
         PLATFORM_ROOMS.fetch_add(1, Ordering::Relaxed);
         if room_traced() {
             trace_room(slack);
@@ -2340,9 +2342,17 @@ fn trace_room(slack: i64) {
 }
 
 /// The least a cache that follows the platform's room is given: sixty-four
-/// mebibytes.
+/// mebibytes, or an eighth of the limit where that is less. A least the
+/// limit does not hold beside the tables and a merge's output is one the
+/// cache keeps while the process is killed for it.
 #[cfg(feature = "cipher")]
-const ROOM_FLOOR: u64 = 64 << 20;
+fn room_floor(limit: u64) -> u64 {
+    (64 << 20).min(limit / 8)
+}
+
+/// The limit the platform's room was last read under (`room_floor`).
+#[cfg(feature = "cipher")]
+static PLATFORM_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -10911,6 +10921,27 @@ pub(crate) mod tests {
             drop(held);
             let _ = std::fs::remove_dir_all(&real);
         }
+    }
+
+    /// The least of a cache that follows the platform's room is a share of a
+    /// small limit, of the one its room was last read under.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn the_least_of_a_following_cache_is_a_share_of_a_small_limit() {
+        use super::super::pager::Room;
+        const MIB: u64 = 1 << 20;
+        for (limit, least) in [(192, 24), (256, 32), (512, 64), (4096, 64)] {
+            assert_eq!(room_floor(limit * MIB), least * MIB, "{limit} MiB");
+        }
+        let room = PlatformRoom(None, Arc::default());
+        assert!(room
+            .read(&Pager::new(0), std::time::Duration::ZERO)
+            .is_some());
+        let limit = super::super::zfile::read_budget(super::super::zfile::Usage::Left)
+            .unwrap()
+            .limit;
+        assert_eq!(PLATFORM_LIMIT.load(Ordering::Relaxed), limit);
+        assert_eq!(room.floor(), room_floor(limit));
     }
 
     /// No child is forked while a reading of the room is taken: its copy of
