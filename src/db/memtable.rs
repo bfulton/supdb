@@ -775,18 +775,31 @@ pub(super) struct MemTable {
     pub(super) recs_bound: AtomicUsize,
 }
 
-/// `Reader::merge_asks`: a scan the cache did not serve asks for the
+/// `Shared::read_asks`: a scan the cache did not serve asks for the
 /// store's partitioning (`Options::adaptive_shape`).
 pub(super) const MERGE_ASKS_SHAPE: u8 = 1;
-/// `Reader::merge_asks`: such a scan asks the shared form's way out
+/// `Shared::read_asks`: such a scan asks the shared form's way out
 /// (`Options::shares`, `Reader::leave_idle`).
 pub(super) const MERGE_ASKS_SHARE: u8 = 2;
 
-/// `Shared::copy_ask`: no segments to ask for, segments a read may ask for,
-/// and asked.
+/// `Shared::read_asks`, in `COPY_BITS`: no segments to ask for, segments a read may
+/// ask for, and asked.
+pub(super) const COPY_BITS: u8 = 12;
 pub(super) const COPY_SHUT: u8 = 0;
-pub(super) const COPY_OPEN: u8 = 1;
-pub(super) const COPY_ASKED: u8 = 2;
+pub(super) const COPY_OPEN: u8 = 4;
+pub(super) const COPY_ASKED: u8 = 8;
+
+/// `COPY_BITS` of `Shared::read_asks` made `to`: by the segment work alone, beside
+/// the read that turns `COPY_OPEN` into `COPY_ASKED`, whose turn is over one
+/// way or the other: shut in the moment between, which asks for nothing. The
+/// options' bits stay.
+pub(super) fn set_copy_ask(asks: &std::sync::atomic::AtomicU8, to: u8) {
+    asks.fetch_and(!COPY_BITS, AtomicOrdering::AcqRel);
+    if to != COPY_SHUT {
+        asks.fetch_or(to, AtomicOrdering::Release);
+    }
+}
+
 /// The reads a handle makes over the table before it asks. A read of the table
 /// costs a microsecond more than one of the segment and a copy 0.3 ms a
 /// megabyte, so a copy of a load of ten thousand keys is paid for by some
@@ -795,7 +808,7 @@ pub(super) const COPY_ASKED: u8 = 2;
 /// two behind a load asks for nothing.
 pub(super) const COPY_ASKS: u32 = 32;
 
-/// `Reader::merge_asks` as the options resolve it at the open.
+/// `Shared::read_asks` as the options resolve it at the open.
 pub(super) fn merge_asks_of(opts: &Options) -> u8 {
     (if opts.adaptive_shape {
         MERGE_ASKS_SHAPE

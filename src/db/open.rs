@@ -619,7 +619,6 @@ impl Db {
                 same_blocks_asked: [AtomicU64::new(0), AtomicU64::new(0)],
                 frozen_sorts: AtomicU64::new(0),
                 unshaped_wake: std::sync::atomic::AtomicBool::new(false),
-                copy_ask: std::sync::atomic::AtomicU8::new(COPY_SHUT),
                 maint_thread: std::sync::OnceLock::new(),
                 idle_asleep: IdleFlag::default(),
                 idle: IdleCounts::default(),
@@ -753,7 +752,7 @@ impl Db {
                 shares: opts.shares(),
                 ended: std::sync::atomic::AtomicBool::new(false),
                 index_facts: opts.key_check == KeyCheck::AtFirstRead,
-                merge_asks: merge_asks_of(&opts),
+                read_asks: std::sync::atomic::AtomicU8::new(merge_asks_of(&opts)),
                 share_counts: Default::default(),
                 share_populated: AtomicU64::new(0),
                 shared_write_hold_us: AtomicU64::new(0),
@@ -896,13 +895,11 @@ impl Db {
                 .ok_or_else(|| internal("reader table: the engine's slots are taken"))?;
             shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
             let pin_slot = Some(writer_pin);
-            let merge_asks = shared.merge_asks;
             let undo_on = opts.put_in_place && !opts.held_frames;
             let line = SlotLine::of(&shared.readers, None, pin_slot);
             let r = Reader {
                 shared,
                 counted: false,
-                merge_asks,
                 understudy: false,
                 looks: LOOKS_NONE,
                 scan_ns: std::cell::Cell::new([0; 6]),
@@ -2853,7 +2850,6 @@ impl Db {
             same_blocks_asked: [AtomicU64::new(0), AtomicU64::new(0)],
             frozen_sorts: AtomicU64::new(0),
             unshaped_wake: std::sync::atomic::AtomicBool::new(false),
-            copy_ask: std::sync::atomic::AtomicU8::new(COPY_SHUT),
             maint_thread: std::sync::OnceLock::new(),
             idle_asleep: IdleFlag::default(),
             idle: IdleCounts::default(),
@@ -2987,7 +2983,7 @@ impl Db {
             shares: opts.shares(),
             ended: std::sync::atomic::AtomicBool::new(false),
             index_facts: opts.key_check == KeyCheck::AtFirstRead,
-            merge_asks: merge_asks_of(&opts),
+            read_asks: std::sync::atomic::AtomicU8::new(merge_asks_of(&opts)),
             share_counts: Default::default(),
             share_populated: AtomicU64::new(0),
             shared_write_hold_us: AtomicU64::new(0),
@@ -3134,13 +3130,11 @@ impl Db {
             .ok_or_else(|| internal("reader table: the engine's slots are taken"))?;
         shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
         let pin_slot = Some(writer_pin);
-        let merge_asks = shared.merge_asks;
         let line = SlotLine::of(&shared.readers, None, pin_slot);
         let undo_on = opts.put_in_place && !opts.held_frames;
         let r = Reader {
             shared,
             counted: false,
-            merge_asks,
             understudy: false,
             looks: LOOKS_NONE,
             scan_ns: std::cell::Cell::new([0; 6]),

@@ -1450,12 +1450,7 @@ impl Reader {
     /// handle's own line, as its other statistics are, and nothing at all
     /// without the option.
     pub(super) fn count_unshaped(&self) {
-        // The seal of a flush that is answered ahead of its syncs makes the
-        // store's first partition, so every read it is asked for by is here.
-        if self.shared.copy_ask.load(AtomicOrdering::Relaxed) == COPY_OPEN {
-            self.ask_copy();
-        }
-        if self.merge_asks == 0 {
+        if self.shared.read_asks.load(AtomicOrdering::Relaxed) == 0 {
             return;
         }
         self.merge_asked();
@@ -1474,10 +1469,14 @@ impl Reader {
         if n < COPY_ASKS {
             return;
         }
-        let ask = &self.shared.copy_ask;
+        let ask = &self.shared.read_asks;
+        let was = ask.load(AtomicOrdering::Relaxed);
+        if was & COPY_BITS != COPY_OPEN {
+            return;
+        }
         let asked = ask.compare_exchange(
-            COPY_OPEN,
-            COPY_ASKED,
+            was,
+            was & !COPY_BITS | COPY_ASKED,
             AtomicOrdering::AcqRel,
             AtomicOrdering::Relaxed,
         );
@@ -1492,10 +1491,16 @@ impl Reader {
     /// partitioning a store with pieces and no partition asks for.
     #[inline(never)]
     pub(super) fn merge_asked(&self) {
-        if self.merge_asks & MERGE_ASKS_SHARE != 0 && self.opts.scan_block_cache && self.sharing() {
+        let asks = self.shared.read_asks.load(AtomicOrdering::Relaxed);
+        // The seal of a flush that is answered ahead of its syncs makes the
+        // store's first partition, so every read it is asked for by is here.
+        if asks & COPY_BITS == COPY_OPEN {
+            self.ask_copy();
+        }
+        if asks & MERGE_ASKS_SHARE != 0 && self.opts.scan_block_cache && self.sharing() {
             self.leave_idle();
         }
-        if self.merge_asks & MERGE_ASKS_SHAPE == 0 {
+        if asks & MERGE_ASKS_SHAPE == 0 {
             return;
         }
         match (self.counted, self.slot) {

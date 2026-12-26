@@ -421,8 +421,8 @@ fn an_ask_for_a_copy_wakes_the_segment_work() {
     // of: the wake is its park's one way out ahead of the time.
     db.shared.maint_thread.set(std::thread::current()).unwrap();
     let r = db.reader().unwrap();
-    let ask = &db.shared.copy_ask;
-    ask.store(COPY_OPEN, AtomicOrdering::Release);
+    let ask = &db.shared.read_asks;
+    set_copy_ask(ask, COPY_OPEN);
     let woken = || {
         let at = std::time::Instant::now();
         std::thread::park_timeout(std::time::Duration::from_secs(20));
@@ -431,10 +431,38 @@ fn an_ask_for_a_copy_wakes_the_segment_work() {
     // A wake left from before this test is spent.
     std::thread::current().unpark();
     std::thread::park();
-    while ask.load(AtomicOrdering::Acquire) == COPY_OPEN {
+    while ask.load(AtomicOrdering::Acquire) & COPY_BITS == COPY_OPEN {
         r.ask_copy();
     }
     assert!(woken(), "asked, and nobody woken");
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The ask for a copy shares its byte with what the options have the reads
+/// ask: each of its turns leaves theirs as it found it.
+#[test]
+fn an_ask_for_a_copy_leaves_the_options_asks() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-copied-byte-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        publish_in_background: false,
+        adaptive_shape: true,
+        ..Options::default()
+    };
+    let db = Db::create(&dir, opts).unwrap();
+    let r = db.reader().unwrap();
+    let byte = || db.shared.read_asks.load(AtomicOrdering::Acquire);
+    assert_eq!(byte(), MERGE_ASKS_SHAPE, "the premise: an option's ask");
+    set_copy_ask(&db.shared.read_asks, COPY_OPEN);
+    assert_eq!(byte(), MERGE_ASKS_SHAPE | COPY_OPEN);
+    for _ in 0..COPY_ASKS {
+        r.count_unshaped();
+    }
+    assert_eq!(byte(), MERGE_ASKS_SHAPE | COPY_ASKED, "asked by the reads");
+    set_copy_ask(&db.shared.read_asks, COPY_SHUT);
+    assert_eq!(byte(), MERGE_ASKS_SHAPE);
     drop(r);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);

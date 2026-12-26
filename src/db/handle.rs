@@ -51,13 +51,6 @@ pub struct Reader {
     /// maintenance regime counts; the writer's own and the builder's are
     /// the engine's and are not.
     pub(super) counted: bool,
-    /// What a scan the block cache did not serve asks besides its count
-    /// (`Reader::count_unshaped`): bit 0 the partitioning it asks for
-    /// (`Options::adaptive_shape`), bit 1 the shared form's way out
-    /// (`Options::shares`, `Reader::leave_idle`). One byte of the handle's
-    /// own, so that a store that asks neither pays the one test it paid
-    /// for the first alone (`cost`).
-    pub(super) merge_asks: u8,
     /// What this handle's looks for an ask to give the forms up are to do
     /// (`abandon_asked`): nothing, the understudy's, or a rest alone, the
     /// writer's in a store under a cipher.
