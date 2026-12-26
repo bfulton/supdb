@@ -2149,6 +2149,9 @@ impl Maint {
             None
         };
         self.seal_landed = true;
+        if let Some(room) = &self.shared.table_pool.2 {
+            room.seal_pieces.store(names.len(), AtomicOrdering::Relaxed);
+        }
         self.publish_segs_with(segs, Some(table), fresh);
         self.shared.drain_steps.stamp(17);
         if self.shared.landing_owed.load(AtomicOrdering::Relaxed) {
@@ -3694,16 +3697,26 @@ impl Maint {
     /// merged eleven times each while the others stood at 40 and 58
     /// pieces. A store that keeps up merges in the order it did: its due
     /// ranges hold the trigger's count, and the tie is the lowest key's.
+    ///
+    /// Past the pieces the room allows, where the writer waits for the merge
+    /// to land (`Db::pieces_over`), no more ranges than give back the pieces a
+    /// seal adds (`pieces_wanted`): what the writer waits for, and the
+    /// shortest merge that ends its wait.
     pub(super) fn cap_due(&self, due: Vec<Fence>) -> Vec<Fence> {
         let cap = self.opts.merge_bytes_cap();
         if cap == 0 || !self.opts.merge_chains() || due.len() <= 1 {
             return due;
         }
-        let from = self.most_pieces(&due);
+        let (from, held) = self.most_pieces(&due);
+        let wanted = self.pieces_wanted();
         let parts = &self.segs()[..self.segs().partition_point(|s| s.level > 0)];
         let mut taken: Vec<Fence> = Vec::new();
         let mut bytes = 0u64;
-        for f in due.into_iter().skip(from) {
+        let mut gives = 0usize;
+        for (f, n) in due.into_iter().zip(held).skip(from) {
+            if gives >= wanted {
+                break;
+            }
             let size = part_at(parts, &f.0, &f.1)
                 .and_then(|i| vault::len(self.dir.join(&parts[i].name)).ok())
                 .unwrap_or(0);
@@ -3711,15 +3724,32 @@ impl Maint {
                 break;
             }
             bytes = bytes.saturating_add(size);
+            gives += n;
             taken.push(f);
         }
         taken
     }
 
+    /// The pieces after which a merge takes no further range: those the last
+    /// seal added, where more stand than the room allows, and no bound
+    /// otherwise.
+    fn pieces_wanted(&self) -> usize {
+        match &self.shared.table_pool.2 {
+            Some(room)
+                if pieces_standing(self.segs())
+                    > room.piece_allow.load(AtomicOrdering::Relaxed) =>
+            {
+                room.seal_pieces.load(AtomicOrdering::Relaxed).max(1)
+            }
+            _ => usize::MAX,
+        }
+    }
+
     /// Which of `due`, the due ranges in key order, holds the most pieces
-    /// cut at its fences: the first of those that hold as many. One walk
-    /// of the pieces, each found among the ranges by its lower fence.
-    pub(super) fn most_pieces(&self, due: &[Fence]) -> usize {
+    /// cut at its fences, the first of those that hold as many, and how many
+    /// each holds. One walk of the pieces, each found among the ranges by its
+    /// lower fence.
+    pub(super) fn most_pieces(&self, due: &[Fence]) -> (usize, Vec<usize>) {
         // The search below is by the lower fence, and the tie is the
         // lowest key's: both rest on the ranges' order.
         debug_assert!(due.windows(2).all(|w| w[0].0 < w[1].0));
@@ -3732,7 +3762,7 @@ impl Maint {
             }
         }
         let most = held.iter().copied().max().unwrap_or(0);
-        held.iter().position(|&n| n == most).unwrap_or(0)
+        (held.iter().position(|&n| n == most).unwrap_or(0), held)
     }
 
     /// Try to promote the aligned pieces of each of `due`'s ranges instead

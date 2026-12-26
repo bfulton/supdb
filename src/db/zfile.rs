@@ -11016,6 +11016,9 @@ pub struct ZInject {
     /// room's reading: the reading fed back with what the store's own
     /// seals make (`set_room_piece`).
     pub room_piece: AtomicU64,
+    /// What a piece takes the merges, nanoseconds, in the writer's waits;
+    /// `u64::MAX` as measured (`set_piece_ns`).
+    pub piece_ns: AtomicU64,
     /// The margin of the budget set (`set_margin`).
     pub margin: AtomicU64,
 }
@@ -11048,6 +11051,7 @@ impl Default for ZInject {
             room_others: AtomicU64::new(0),
             room_kernel: AtomicU64::new(0),
             room_piece: AtomicU64::new(0),
+            piece_ns: AtomicU64::new(u64::MAX),
             margin: AtomicU64::new(0),
         }
     }
@@ -11105,6 +11109,17 @@ impl ZInject {
     /// and the heap's bytes, as they do, fed back through the seam.
     pub fn set_room_piece(&self, bytes: u64) {
         self.room_piece.store(bytes, Ordering::Release);
+    }
+
+    /// What a level-0 piece is taken to take the merges, in the waits of a
+    /// writer past the pieces its room allows: a second and more has it wait
+    /// for the merges' landings, and nothing for them only past its stop.
+    pub fn set_piece_ns(&self, ns: u64) {
+        self.piece_ns.store(ns, Ordering::Release);
+    }
+
+    pub(crate) fn piece_ns(&self) -> Option<u64> {
+        Some(self.piece_ns.load(Ordering::Acquire)).filter(|&ns| ns != u64::MAX)
     }
 
     /// What the reading holds more a piece standing (`set_room_piece`).

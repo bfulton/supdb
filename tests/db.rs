@@ -23822,9 +23822,18 @@ fn merge_holds_off_under_the_parked_writer(
 /// The pieces a store's seals make stand as bytes no top makes room for,
 /// and a writer that outruns its merges would take the room in them: once
 /// the pieces standing cost more than one table's share, the live table's
-/// top, the writer waits for a merge's landing before it hands another
-/// seal (`Db::pieces_over`), and is woken by it; with no merge in flight
-/// nothing would retire a piece, and it goes on. The room's reading is fed
+/// top, the writer pays each seal the time its pieces take the merges, and
+/// past what two merges more give back it waits for them before it hands
+/// another (`Db::pieces_over`), and is woken by a landing; with no merge in
+/// flight nothing would retire a piece, and it goes on.
+///
+/// With a piece at a time no wait sees out, at the allowance; with a piece
+/// that takes nothing, at what two merges give back past it, and there
+/// whatever the time; and before any merge has landed, which is what
+/// measures one, at the allowance again. Over one partition, and over so
+/// many that a landing gives back fewer pieces than the next seal adds: no
+/// commit returns with more pieces than that and what one seal adds. The
+/// room's reading is fed
 /// back through the seam: the others hold four megabytes more a piece
 /// standing, so the top falls as the pieces stand and is nothing at eight
 /// of them, where the first four's merge is in flight.
@@ -23837,19 +23846,39 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
             .find(|(k, _)| k == name)
             .map_or(0, |(_, v)| *v)
     };
-    for (name, merges) in [("room-pieces", true), ("room-pieces-unmerged", false)] {
+    let (one, many) = (common::machine_options().partition_bytes, Some(1 << 20));
+    // Past any wait of a test's, and nothing.
+    let (dear, free) = (Some(u64::MAX - 1), Some(0));
+    for (name, parts, piece, cycles) in [
+        ("room-pieces", one, dear, 5),
+        ("room-pieces-many", many, dear, 5),
+        ("room-pieces-free", one, free, 5),
+        ("room-pieces-many-free", many, free, 5),
+        ("room-pieces-unmeasured", one, None, 1),
+        ("room-pieces-unmerged", one, dear, 0),
+    ] {
+        let merges = cycles > 0;
+        // With no merge due the pieces stand under the trigger, and nothing
+        // is in flight to retire one.
+        let trigger = match (merges, parts == one) {
+            (true, true) => 4,
+            (true, false) => 2,
+            (false, _) => 1000,
+        };
         let d = scratch(name);
         let inject = std::sync::Arc::new(supdb::ZInject::new());
         inject.set_room(mb(60), mb(18), mb(6));
         inject.set_room_piece(mb(4));
+        if let Some(ns) = piece {
+            inject.set_piece_ns(ns);
+        }
         let mut db = Db::create(
             &d,
             Options {
                 seal_bytes: 1 << 20,
                 seal_max_pct: 0,
-                // With no merge due the pieces stand under the trigger,
-                // and nothing is in flight to retire one.
-                l0_trigger: if merges { 4 } else { 1000 },
+                l0_trigger: trigger,
+                partition_bytes: parts,
                 zpages_inject: Some(inject),
                 ..common::machine_options()
             },
@@ -23870,12 +23899,13 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
             db.commit().unwrap();
         };
         let mut most = 0;
+        // The most the allowance, two merges' pieces and a seal's were.
+        let (mut allow, mut gives, mut adds) = (0, 0, 0);
         // Five times over where merges run: a merge held in flight, the
         // writer loading until it waits on it, the merge let go once the
         // writer is parked on it. The pieces are held each time; the loop
         // does not walk.
-        let cycles = if merges { 5 } else { 1 };
-        for cycle in 1..=cycles {
+        for cycle in 1..=cycles.max(1) {
             db.hold_merge_landing(merges);
             // Started before the first load, and by no reading of the
             // writer's: the load that waits returns only once the merge is
@@ -23885,9 +23915,20 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
             let released = merges.then(|| merge_holds_off_under_the_parked_writer(&db, waits));
             let mut woke = None;
             for round in 0..2000 {
+                allow = allow.max(census(&db, "room_piece_allow_n"));
+                gives = gives.max(census(&db, "room_piece_gives_n"));
                 load(&mut db);
                 let pieces = census(&db, "room_pieces_n");
                 most = most.max(pieces);
+                adds = adds.max(db.levels().0.max(1) as u64);
+                let two = if piece == free { gives } else { 0 };
+                // Or as many as stand with no merge due.
+                let due = (trigger as u64 - 1) * adds;
+                assert!(
+                    !merges || allow == 0 || pieces <= due.max(allow + two) + adds,
+                    "{name}: cycle {cycle}: {pieces} pieces stand, {allow} allowed, \
+                     {two} of two merges, {due} before one and {adds} of a seal"
+                );
                 if census(&db, "room_piece_waits_n") >= cycle {
                     // The load that waited has returned: the writer was
                     // woken no later than now.
@@ -23930,11 +23971,23 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
             );
             // Eight pieces take the top to nothing; the seal that made the
             // ninth was handed before its landing read so.
-            assert!(most <= 10, "{name}: {most} pieces stood at most");
-            assert!(
-                census(&db, "room_top") > 0,
-                "{name}: with the pieces retired the top is a table's again"
-            );
+            if parts == one && piece != free {
+                assert!(most <= 10, "{name}: {most} pieces stood at most");
+            }
+            if piece == free && parts == one {
+                let before = allow.max(trigger as u64 - 1) + adds;
+                assert!(most > before, "the premise, past the allowance: {most}");
+            }
+            if parts == many {
+                assert!(adds > 4, "the premise, many partitions: {adds}");
+            }
+            // Under two pieces a partition no merge is due.
+            if parts == one {
+                assert!(
+                    census(&db, "room_top") > 0,
+                    "{name}: with the pieces retired the top is a table's again"
+                );
+            }
         } else {
             assert_eq!(waits, 0, "{name}: nothing in flight, nothing waited for");
             assert!(most > 24, "{name}: the pieces stood past the allowance");

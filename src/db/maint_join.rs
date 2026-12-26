@@ -713,7 +713,7 @@ impl Maint {
                 self.compacting.len()
             );
         }
-        let began = self.merge_trace.then(std::time::Instant::now);
+        let began = std::time::Instant::now();
         let live_keys: usize = self
             .segs()
             .iter()
@@ -1282,6 +1282,14 @@ impl Maint {
             "a join of {} partitions left as many",
             inputs.len()
         );
+        // Before the publish wakes a writer that waits: what it owes is
+        // taken from this merge too.
+        if let Some(room) = &self.shared.table_pool.2 {
+            let pieces = inputs.iter().filter(|n| !n.starts_with("par-")).count();
+            if pieces > 0 {
+                room.merged(pieces as u64, began.elapsed().as_nanos() as u64);
+            }
+        }
         self.publish_segs(merged);
         self.publish()?;
         self.shared
@@ -1307,7 +1315,7 @@ impl Maint {
         &mut self,
         ran: Result<MergeOut>,
         inputs: &[String],
-        began: Option<std::time::Instant>,
+        began: std::time::Instant,
         why: (usize, bool),
     ) -> Result<Vec<std::sync::Arc<Seg>>> {
         let MergeOut {
@@ -1322,7 +1330,7 @@ impl Maint {
             eprintln!(
                 "mergetrace land t={:.6} ran_ms {:.1} outputs {} mb {:.1} inflight {} trigger {} chain {}",
                 mono_secs(),
-                began.map_or(0.0, |b| b.elapsed().as_secs_f64() * 1e3),
+                began.elapsed().as_secs_f64() * 1e3,
                 outputs.len(),
                 bytes as f64 / (1u64 << 20) as f64,
                 self.compacting.len(),
