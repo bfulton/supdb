@@ -1444,10 +1444,9 @@ pub(super) struct Maint {
     /// it; the open reads it from the manifest it took and hands it here
     /// with the manifests it wrote itself counted.
     pub(super) manifest_seq: u64,
-    /// The store's table of the files it keeps in its data file, where it
-    /// is kept in one (`Options::one_file`): told each manifest the device
-    /// holds, which is what frees the room no manifest
-    /// from it on lists.
+    /// The store's table of the files it keeps in its data file, where it is
+    /// kept in one (`Options::one_file`): told each manifest the device
+    /// holds, which is what frees the room no manifest from it on lists.
     pub(super) one: Option<std::sync::Arc<onefile::One>>,
     /// What the last look that found nothing left to do had read
     /// (`one_look`): the table's count of what could give it a file to

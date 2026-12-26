@@ -1180,8 +1180,9 @@ pub(super) struct Shared {
     /// waits out (`Reader::settle_idle`); `usize::MAX` until the open has
     /// claimed it.
     pub(super) writer_pin: AtomicUsize,
-    /// The closes scans began over a shared live table no handle wrote,
-    /// and those settled (`Reader::leave_idle`): `Stats::share_closed` and `Stats::share_settled`.
+    /// The closes scans began over a shared live table no handle wrote, and
+    /// those settled (`Reader::leave_idle`): `Stats::share_closed` and
+    /// `Stats::share_settled`.
     pub(super) share_idle: [AtomicU64; 2],
     /// Whether the store shares its live table on demand
     /// (`Options::shares`), resolved at the open.

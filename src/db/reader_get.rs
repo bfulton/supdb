@@ -966,17 +966,17 @@ impl Reader {
     /// index (`Options::point_via_ord`), or `None` where the hash must
     /// answer.
     ///
-    /// Only where the index holds whole keys (`OrdIndex::uniform`): with
-    /// any other a head can tie another key's, and the tie is broken by
-    /// reading records, which is the probe's cost over again. The heads
-    /// place the key at a rank or nowhere, and nowhere is believed as
-    /// every scan's seek believes the index. A rank is checked: its record
-    /// is read for the values, and one that does not hold the key sends
-    /// the read to the hash and is counted, since the index is checked
-    /// against its segment at open by the key count and its row's checksum,
-    /// and a rank it gave wrongly must not return another key's values. The record is
-    /// read twice, for its key and then for its values, the second over
-    /// lines the first left warm.
+    /// Only where the index holds whole keys (`OrdIndex::uniform`): with any
+    /// other a head can tie another key's, and the tie is broken by reading
+    /// records, which is the probe's cost over again. The heads place the key
+    /// at a rank or nowhere, and nowhere is believed as every scan's seek
+    /// believes the index. A rank is checked: its record is read for the
+    /// values, and one that does not hold the key sends the read to the hash
+    /// and is counted, since the index is checked against its segment at open
+    /// by the key count and its row's checksum, and a rank it gave wrongly
+    /// must not return another key's values. The record is read twice, for
+    /// its key and then for its values, the second over lines the first left
+    /// warm.
     ///
     /// Out of line on purpose. Its one call site invites the compiler to
     /// inline it, and inlined it grows `read_all`, which every point read
@@ -4524,12 +4524,12 @@ impl Reader {
         }
     }
 
-    /// The writes since this handle last looked, from the
-    /// memtable's log: the keys created since the snapshot, for filing,
-    /// and every write's key, for settling into the block it landed in
-    /// when the cache is in use. A new generation -- a seal, a join, a
-    /// merge, a fresh memtable -- makes this handle's tables and snapshot
-    /// stale, so they are dropped and the log is read from its start.
+    /// The writes since this handle last looked, from the memtable's log: the
+    /// keys created since the snapshot, for filing, and every write's key,
+    /// for settling into the block it landed in when the cache is in use. A
+    /// new generation -- a seal, a join, a merge, a fresh memtable -- makes
+    /// this handle's tables and snapshot stale, so they are dropped and the
+    /// log is read from its start.
     ///
     /// Whoever is answered that something moved settles what was read
     /// (`settle_pending`) before the snapshot moves and before it returns:
