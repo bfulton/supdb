@@ -4556,7 +4556,7 @@ impl Default for Options {
             drain_names_partition: true,
             drain_answers_readable: true,
             drain_lands_copied: true,
-            ords_behind: true,
+            ords_behind: false,
             drain_syncs_beside: true,
             #[cfg(feature = "testing")]
             close_readable_inline: true,
