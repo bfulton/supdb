@@ -911,11 +911,18 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   scans under a small stated memory the room for tables shrinks between two
   seals, and the level-0 pieces' allowance and the stop past it fall with it, so
   a writer that was under the stop is past it and waits for the merge in flight.
-  One run in several has a stretch where the room seals tables of a third the
-  size, and a commit there waits several times longer still. What cuts the room
-  there is not known. Done when a trace of such a run, second by second, of the
-  room (`Options::room_top`), what is held back from it and the tables names it,
-  and no commit of that load waits longer than its own pieces owe.
+  At 13.9 million keys and 128 MiB stated, the longest commit of a load is 0.67
+  to 0.83 s in three runs, where `57feb118e` has 0.24 to 0.45 in six; the
+  longest scan is 0.63 to 0.66 s against 0.21 to 0.55, and the load itself 60 to
+  64 s against 176 to 206 (`beside_scans load 13900000 1 128 DIR cipher` at
+  `4b7543413`, in `bench/` by `cargo run --release --no-default-features
+  --features cipher --example`, the two builds by turns). The longest wait for
+  the pieces is most of the longest commit in each. One run in several has a
+  stretch where the room seals tables of a third the size, and a commit there
+  waits several times longer still. What cuts the room there is not known. Done
+  when a trace of such a run, second by second, of the room
+  (`Options::room_top`), what is held back from it and the tables names it, and
+  no commit of that load waits longer than its own pieces owe.
 - **The merges behind an encrypted load under a small stated memory.** Beside
   two long scans the load takes longer than it did before the store was held to
   its statement. Two merges beside each other are each charged their whole time,
