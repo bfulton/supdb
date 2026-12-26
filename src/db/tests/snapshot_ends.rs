@@ -3774,6 +3774,31 @@ fn a_form_retired_twice_is_counted_until_the_last_is_freed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The most the writer's cache and what pins keep of its forms are counted
+/// to come to together as `f` retires some, held to what they came to before
+/// it: a form is moved from one count to the other, and is never in both.
+fn counted_as_it_retires(db: &Db, f: impl FnOnce()) {
+    let sum = |sh: &Shared| {
+        let own = sh.own();
+        let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed);
+        ld(&own.writers) + ld(&own.forms_kept)
+    };
+    let before = sum(&db.shared);
+    let most = std::rc::Rc::new(std::cell::Cell::new((0, 0)));
+    AT_RETIRED.set(Some(Box::new({
+        let most = most.clone();
+        move |sh: &Shared| {
+            let (n, was) = most.get();
+            most.set((n + 1, was.max(sum(sh))));
+        }
+    })));
+    f();
+    AT_RETIRED.set(None);
+    let (n, most) = most.get();
+    assert!(n > 0 && most > 0, "premise: published, and retired");
+    assert!(most <= before, "{most} bytes counted of {before}");
+}
+
 /// The writer's cache given up is out of its count before what a state or a
 /// reader keeps of it is counted as that: whoever sums the store's bytes
 /// meanwhile, on another thread, finds no form in both.
@@ -3811,5 +3836,102 @@ fn a_cache_given_up_is_never_counted_beside_what_is_kept_of_it() {
     drop(op);
     drop(r);
     db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// So is a block the writer lets go of alone, whether from the table in its
+/// hand or shed from another partition's.
+#[test]
+fn a_block_let_go_of_is_never_counted_beside_what_is_kept_of_it() {
+    let (dir, mut db) = published(
+        "snapshot-ends-one-block",
+        Options {
+            partition_bytes: Some(64 << 10),
+            scan_cache_bytes: 64 << 20,
+            ..inline()
+        },
+    );
+    let r = db.reader().unwrap();
+    sees_all(&r);
+    for i in (0..4000u32).step_by(7) {
+        db.put(&i.to_be_bytes(), &[2; 100]);
+    }
+    db.commit().unwrap();
+    db.sweep_retired_forms();
+    let op = db.op();
+    let tables = db.fs().tables.borrow();
+    let mut held = tables[0].borrow_mut();
+    let first = held.as_mut().unwrap();
+    counted_as_it_retires(&db, || {
+        db.unlist(0, 0, first);
+    });
+    // Nothing of the first partition is left to shed.
+    for b in 1..first.slots.len() {
+        db.unlist(0, b, first);
+    }
+    db.set_cache_bytes(db.fs().cache_bytes.get() + (64 << 20));
+    counted_as_it_retires(&db, || db.shed(0, 0, first));
+    let left = tables[1].borrow();
+    let shed = left.as_ref().unwrap().slots.iter().all(|s| s.is_none());
+    assert!(shed, "premise: another partition's");
+    drop((left, held));
+    drop((tables, op, r));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// And so are the forms of partitions a merge rewrote, which the writer drops
+/// at its look at the new state.
+#[test]
+fn the_forms_of_rewritten_partitions_are_never_counted_twice() {
+    let opts = Options {
+        partition_bytes: Some(64 << 10),
+        l0_trigger: 1,
+        ..inline()
+    };
+    let (dir, mut db) = published("snapshot-ends-rewritten", opts);
+    let r = db.reader().unwrap();
+    sees_all(&r);
+    for i in (0..4000u32).step_by(7) {
+        db.put(&i.to_be_bytes(), &[2; 100]);
+    }
+    db.commit().unwrap();
+    sees_all(&db);
+    db.put(&5u32.to_be_bytes(), &[2; 100]);
+    db.commit().unwrap();
+    // A caller's pin, for which what it can read of the old state is kept.
+    let mut c = endless(&r);
+    assert!(c.next_value().unwrap().is_some());
+    let op = db.op();
+    let st = db.state();
+    // A wide form a reader's walk holds, in a partition that is carried: it
+    // goes at the look, which makes none.
+    let wide = std::sync::Arc::new(Cached::Wide(WideBlock {
+        sorted: vec![(0, 0); 1000],
+        ..WideBlock::default()
+    }));
+    {
+        let tables = db.fs().tables.borrow();
+        let mut held = tables[0].borrow_mut();
+        db.unlist(0, 0, held.as_mut().unwrap());
+        held.as_mut().unwrap().slots[0] = Some(wide.clone());
+    }
+    db.set_cache_bytes(db.fs().cache_bytes.get() + db.fbytes(&wide));
+    counted_as_it_retires(&db, || assert!(db.rebase_tables(st), "carried"));
+    let was = std::mem::take(&mut *db.fs().tables.borrow_mut());
+    // The tables as a rewrite of every partition finds them: of layouts the
+    // state has none of.
+    for t in &was {
+        t.borrow_mut().as_mut().expect("a table").layout = u64::MAX;
+    }
+    *db.fs().tables.borrow_mut() = was;
+    let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed);
+    let own = db.shared.own();
+    let (cache, kept) = (ld(&own.writers), ld(&own.forms_kept));
+    counted_as_it_retires(&db, || assert!(db.rebase_tables(st), "carried"));
+    assert_eq!(ld(&own.forms_kept) - kept, cache, "premise: all of it kept");
+    drop((op, c));
+    drop(r);
+    drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }

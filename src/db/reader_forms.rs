@@ -442,10 +442,11 @@ impl Reader {
                         complete = false;
                     }
                     if let Some(f) = t.slots[b].take() {
+                        let bytes = self.uncount(&f);
                         if std::sync::Arc::strong_count(&f) > 1 {
                             self.leave_form(p, b, &f);
                         }
-                        self.note_freed(self.fbytes(&f));
+                        self.note_freed(bytes);
                     }
                     t.dirty[b] = false;
                     t.marked[b] = true;
@@ -2694,7 +2695,9 @@ impl Reader {
 
     /// `leave_form` for every form of a table the writer drops whole, the
     /// one of partition `p` in the state or of none: where a caller's pin
-    /// stands, since with none no pin keeps what a replaced state holds.
+    /// stands, since with none no pin keeps what a replaced state holds. Each
+    /// is out of the writer's count before it is in the other
+    /// (`Reader::uncount`).
     pub(super) fn leave_table(&self, p: usize, t: &BlockTable) {
         if !self.opts.commit_forms() || !self.shared.readers.a_caller_stands() {
             return;
@@ -2702,10 +2705,24 @@ impl Reader {
         for (b, form) in t.slots.iter().enumerate() {
             if let Some(form) = form {
                 if std::sync::Arc::strong_count(form) > 1 && !matches!(**form, Cached::Clean) {
+                    // Of a cache given up whole nothing is left to take off.
+                    if self.fs().cache_bytes.get() > 0 {
+                        self.uncount(form);
+                    }
                     self.leave_form(p, b, form);
                 }
             }
         }
+    }
+
+    /// `form`, which the writer lets go of, out of the bytes of its cache:
+    /// before it is counted as kept by others, so that whoever sums the two
+    /// meanwhile finds it in neither and never in both
+    /// (`StoreBytes::unfilled`).
+    pub(super) fn uncount(&self, form: &Cached) -> usize {
+        let bytes = self.fbytes(form);
+        self.set_cache_bytes(self.fs().cache_bytes.get() - bytes);
+        bytes
     }
 
     /// Where a key's block stands: its partition, its block,
@@ -5008,11 +5025,10 @@ impl Reader {
         retract: bool,
     ) -> Option<(std::sync::Arc<Cached>, usize)> {
         let c = table.slots[b].take()?;
+        let bytes = self.uncount(&c);
         if retract {
             self.let_go(p, b, &c, table);
         }
-        let bytes = self.fbytes(&c);
-        self.set_cache_bytes(self.fs().cache_bytes.get() - bytes);
         self.note_freed(bytes);
         let at = std::mem::replace(&mut table.listed[b], u32::MAX);
         if at != u32::MAX {
@@ -5128,9 +5144,8 @@ impl Reader {
                 // form for has none published. This branch once took the
                 // slot and the bytes and nothing else, so a budget alone
                 // left the form standing.
+                let bytes = self.uncount(&c);
                 self.let_go(p, b, &c, t);
-                let bytes = self.fbytes(&c);
-                self.set_cache_bytes(self.fs().cache_bytes.get() - bytes);
                 self.note_freed(bytes);
                 let at = std::mem::replace(&mut t.listed[b], u32::MAX);
                 drop(held);
