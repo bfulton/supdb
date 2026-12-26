@@ -73,4 +73,11 @@ jobs:
           PAIR_AB: ${{ inputs.ab }}
           PAIR_SIZES: ${{ inputs.sizes }}
           PAIR_DUETS: ${{ inputs.duets }}
-        run: sh scripts/check.sh pair
+        # Measurement only: the sweep over the copy's places, which prints its own table.
+        run: |
+          lscpu | grep -E 'Model name|L2|L3'
+          cd bench
+          cargo build --release --no-default-features --config scripts/duet.toml --example place_sweep
+          for a in '1024 100000' '2048 50000' '4096 25000'; do
+            taskset -c 1 target/release/examples/place_sweep $a 12 30
+          done

@@ -3873,10 +3873,10 @@ impl SegmentWriter {
         let mut at = self.blocks.len() - std::mem::take(&mut self.pending_blocks.count);
         let mut to = self.section_at;
         let mut read = from;
-        // Measurement only: the first block starts 2,516 bytes into its page.
-        const START: usize = 2516;
-        self.out.write_all(&[0u8; START])?;
-        to += START as u64;
+        // Measurement only: the first block starts so many bytes into its page.
+        let start: usize = std::env::var("PLACE_START").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        self.out.write_all(&vec![0u8; start])?;
+        to += start as u64;
         loop {
             if read < ended {
                 part.resize((ended - read).min(most) as usize, 0);
@@ -4509,6 +4509,8 @@ impl SegmentWriter {
             if held.is_ok()
                 && matches!(self.pending_blocks.holds, Holds::Smaller)
                 && !self.marks
+                // Measurement only: the old order, the records first.
+                && std::env::var_os("PLACE_START").is_none_or(|v| v != "old")
                 && self.pending_blocks.bytes > self.recs_len.max(self.held_least())
             {
                 held = self.hold_records();

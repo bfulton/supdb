@@ -5150,8 +5150,37 @@ fn consume(v: &[u8]) -> usize {
 /// into the fixed buffer where it fits, and into the thread's vector past
 /// that. Apart from the suite's case, so that one stays a branch and a few
 /// moves where it is inlined.
+/// Measurement only: where in a page a value past the suite's size is copied
+/// (`examples/place_sweep.rs`); the suite's own buffer at `usize::MAX`, and
+/// every line read with nothing copied at `usize::MAX - 1`.
+pub static PLACE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+#[repr(align(4096))]
+struct Placed(std::cell::UnsafeCell<[u8; 16384]>);
+// SAFETY: one thread of the sweep reads and writes it.
+unsafe impl Sync for Placed {}
+static PLACED: Placed = Placed(std::cell::UnsafeCell::new([0; 16384]));
+
 #[inline(never)]
 fn consume_any(v: &[u8]) {
+    let place = PLACE.load(std::sync::atomic::Ordering::Relaxed);
+    if place == usize::MAX - 1 {
+        let mut sum = 0u64;
+        for line in v.chunks_exact(64) {
+            sum = sum.wrapping_add(u64::from_le_bytes(line[..8].try_into().expect("eight bytes")));
+        }
+        std::hint::black_box(sum);
+        return;
+    }
+    if place != usize::MAX {
+        assert!(place < 4096 && v.len() <= 8192);
+        // SAFETY: in the buffer's bounds by the assertion, and `v` is lent by an engine.
+        unsafe {
+            let p = PLACED.0.get().cast::<u8>().add(place);
+            std::ptr::copy_nonoverlapping(v.as_ptr(), p, v.len());
+            std::hint::black_box(std::slice::from_raw_parts(p, v.len()));
+        }
+        return;
+    }
     if v.len() <= SINK_FIXED {
         SINK_BUF.with(|s| {
             let p = s.get().cast::<u8>();
