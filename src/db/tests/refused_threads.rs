@@ -30,6 +30,40 @@ fn key(i: u32) -> Vec<u8> {
     format!("a{i:04}").into_bytes()
 }
 
+/// A pending slot whose helper is refused its thread is synced by the segment
+/// work itself, which holds nothing of the cache of plaintext meanwhile: a
+/// checked build asks at each sync (`pager::holds_nothing`).
+#[cfg(all(feature = "cipher", feature = "testing", target_os = "linux"))]
+#[test]
+fn a_pending_slot_synced_by_the_segment_work_holds_nothing_of_the_cache() {
+    let d = scratch("manifest");
+    let opts = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(9)),
+        manifest_pending: true,
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    refuse(&db, REFUSE_MANIFEST);
+    for i in (0..500).rev() {
+        db.put(&key(i), b"v");
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    assert!(
+        !standing(&db, REFUSE_MANIFEST),
+        "premise: the thread refused"
+    );
+    db.close().unwrap();
+    let db = Db::open(&d, opts).unwrap();
+    for i in 0..500 {
+        assert_eq!(values(&db, &key(i)), [b"v"], "key {i}");
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// What hands the seal whose thread is refused.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hands {

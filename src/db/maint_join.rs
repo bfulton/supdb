@@ -221,11 +221,7 @@ impl Maint {
     /// stands. And it leaves fewer partitions than it took
     /// (`start_compact`), so the joins that landings start end.
     pub(super) fn join_ranges(&mut self, last: bool) -> Result<bool> {
-        if !(self.opts.join_partitions() && self.opts.compact() && self.opts.promote())
-            || !self.compacting.is_empty()
-            || !self.sealing.is_empty()
-            || self.seal_between_phases()
-        {
+        if !self.joins_now() {
             return Ok(false);
         }
         // Empty ones that no link can fold are merged below, as the small
@@ -270,6 +266,27 @@ impl Maint {
             self.merge_unstarted = None;
         }
         Ok(folded || !self.compacting.is_empty())
+    }
+
+    /// Whether a join may begin: no seal or merge is in flight.
+    fn joins_now(&self) -> bool {
+        self.opts.join_partitions()
+            && self.opts.compact()
+            && self.opts.promote()
+            && self.compacting.is_empty()
+            && self.sealing.is_empty()
+            && !self.seal_between_phases()
+    }
+
+    /// The ranges that hold no key given to neighbours where a settle landed
+    /// the last merge that was due, and no small partition joined, which is
+    /// a landing's to ask for. Not where a join or a fold failed before,
+    /// which no settle makes again.
+    pub(super) fn fold_emptied(&mut self) -> Result<()> {
+        if self.joins_now() && !self.failing.iter().any(|f| f.join) {
+            self.fold_ranges(false)?;
+        }
+        Ok(())
     }
 
     /// Whether the partition at `i` may be given another range, or merged
@@ -1188,7 +1205,7 @@ impl Maint {
             self.flush_merge = false;
         }
         let t = std::time::Instant::now();
-        let ran = self.r.unlent(|| handle.join());
+        let ran = self.r.unlent(|| thread_joined("joins a merge", handle));
         let panicked = ran.is_err();
         let ran = ran.unwrap_or_else(|_| Err(std::io::Error::other("compaction thread panicked")));
         let merged = match self.merged_set(ran, &inputs, began, why) {
@@ -1385,7 +1402,7 @@ impl Drop for Db {
                     t.unpark();
                 }
                 if let Some(h) = a.handle.take() {
-                    let _ = self.r.unlent(|| h.join());
+                    let _ = self.r.unlent(|| thread_joined("joins the segment work", h));
                 }
             }
         }

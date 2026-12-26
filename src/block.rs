@@ -649,7 +649,14 @@ pub fn read_chunked_range(
     }
     let first = a / cs;
     let last = (b.saturating_sub(1)) / cs;
-    let end = ((last + 1) * cs).min(uncompressed);
+    // Where chunk `i` ends: the last one's end may be past what a 32-bit host
+    // counts.
+    let past = |i: usize| {
+        (i + 1)
+            .checked_mul(cs)
+            .map_or(uncompressed, |p| p.min(uncompressed))
+    };
+    let end = past(last);
     if a > b || b > uncompressed || end.saturating_sub(first * cs) > dst.len() {
         return Err(bad("a range outside the block"));
     }
@@ -680,7 +687,7 @@ pub fn read_chunked_range(
             return Err(bad("chunk checksum mismatch"));
         }
         let lo = (i - first) * cs;
-        let hi = ((i + 1) * cs).min(uncompressed) - first * cs;
+        let hi = past(i) - first * cs;
         if raw.len() == hi - lo {
             dst[lo..hi].copy_from_slice(raw);
         } else {

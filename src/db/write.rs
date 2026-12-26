@@ -467,7 +467,9 @@ impl Db {
         // and two files of one job, which may have one first page, by their
         // fences, so there the keys are asked too; and since a file written
         // there since may have taken a part of the place alone, behind the
-        // first page, the whole of it is read.
+        // first page, the whole of it is read: under a cipher through the
+        // tag of every chunk, which no other file's bytes have, and beside
+        // the cache, since this open's hold on it rests nowhere.
         for n in live {
             let shown = vault::shown(dir, n);
             let refused = |why: &str| {
@@ -475,10 +477,21 @@ impl Db {
                     "refused: the manifest slot {slot} names {shown}, {why}; nothing was removed"
                 )))
             };
+            let part_gone = |e: std::io::Error| {
+                refused(&format!(
+                    "past a damaged slot, and {} does not hold it whole ({e})",
+                    onefile::NAME
+                ))
+            };
             let here = one.and_then(|o| o.on_device(n));
             if cipher {
                 if !vault::on_device(dir.join(n)) {
                     return refused("which is missing from the directory");
+                }
+                if fell_back {
+                    if let Err(e) = vault::place_reads_whole(dir.join(n)) {
+                        return part_gone(e);
+                    }
                 }
             } else if let Some(there) = here {
                 let there = there.map_err(|e| {
@@ -493,10 +506,7 @@ impl Db {
                 }
                 if fell_back {
                     if let Some(Err(e)) = Db::reads_whole(dir, n)? {
-                        return refused(&format!(
-                            "past a damaged slot, and {} does not hold it whole ({e})",
-                            onefile::NAME
-                        ));
+                        return part_gone(e);
                     }
                 }
             } else if listed.binary_search(n).is_err() {
@@ -1515,7 +1525,9 @@ impl Db {
         }
         let chain = Db::log_ids(listed);
         let mut named = 0u64;
-        for &id in &chain {
+        // The files before the slot's place are none of the walk's, here as
+        // there (`Wal::walk_of`).
+        for &id in chain.iter().filter(|&&id| place.is_none_or(|p| id >= p.id)) {
             named = named.max(Wal::durable_named(&Db::wal_path(dir, id), id)?);
         }
         let mut covs: Vec<(u64, u64)> = covs.iter().map(|&(a, b, _)| (a, b)).collect();
@@ -2779,6 +2791,7 @@ impl Db {
     #[cold]
     #[inline(never)]
     pub(super) fn forget_cut_entries(&mut self) {
+        self.take_back_upkeep();
         *self.fs().scan_keys.borrow_mut() = None;
         self.fs().snap_added.borrow_mut().clear();
         self.fs().snap_stale.borrow_mut().clear();
@@ -2995,6 +3008,7 @@ impl Db {
         if mem.log_len() == mem.committed_log() {
             return Ok(());
         }
+        self.take_back_upkeep();
         // The fresh table and its copy need blocks: one the kernel or the
         // allocator will not give leaves the batch where it is, and is
         // kept as any batch that cannot be dropped is (`rollback`).
@@ -3750,6 +3764,8 @@ impl Db {
         let Some(d) = self.direct.as_mut() else {
             return Ok(());
         };
+        // Under a cipher nothing here waits for the device: the file is one
+        // of memory, whose name nothing is owed.
         if d.unsynced {
             if let Err(e) = d.w.sync() {
                 return Err(self.run_failed(e));
@@ -3833,6 +3849,7 @@ impl Db {
     /// run's table is frozen under it, what the run has not committed cut
     /// from it at the freeze: the caller has it in `fresh`, or has none.
     pub(super) fn close_direct_under(&mut self, fresh: std::sync::Arc<MemTable>) -> Result<()> {
+        self.take_back_upkeep();
         *self.fs().scan_keys.borrow_mut() = None;
         self.fs().snap_added.borrow_mut().clear();
         self.drop_blocks_for(4);

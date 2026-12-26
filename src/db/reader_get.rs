@@ -63,16 +63,6 @@ impl Reader {
         }
     }
 
-    /// The partitions' file bytes and their key and value bytes: the two
-    /// sizes `seal_threshold` can take the store by.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn sized_bytes(&self) -> (u64, u64) {
-        let _e = self.entered();
-        let st = self.state();
-        (st.store_bytes, st.data_bytes)
-    }
-
     /// Order `pieces` by first key and check the chain: every piece's first
     /// key, taken as a fence, must lie strictly above what came before it
     /// (the partition's last key, then the previous piece's last key) and
@@ -3307,7 +3297,7 @@ impl Reader {
     pub(super) fn unlent<R>(&self, wait: impl FnOnce() -> R) -> R {
         let slot = self.slot.or(self.pin_slot);
         match (&self.shared.pager, slot) {
-            (Some(_), Some(_)) if self.depth.get() > 0 && !self.page_snap.get() => {
+            (Some(_), Some(_)) if self.lends() => {
                 self.shared.readers.page_idle_at(self.own());
                 let r = wait();
                 self.shared.readers.page_back_at(self.own());
@@ -3336,6 +3326,12 @@ impl Reader {
                 return wait();
             };
             let slot = &self.shared.readers.slots[slot];
+            // Of what the slot holds the word given up above says all, in the
+            // checked build's counts too.
+            let idle = cfg!(debug_assertions) && self.shared.readers.page_is_idle_at(slot);
+            if idle {
+                pager::debug_pinned(true);
+            }
             self.shared.readers.unpin_at(slot);
             // What waited for this pin alone, freed now: nothing sweeps
             // for a writer that is parked.
@@ -3344,6 +3340,9 @@ impl Reader {
             }
             let r = wait();
             self.shared.readers.pin_at(slot);
+            if idle {
+                pager::debug_pinned(false);
+            }
             let p = self.shared.state.load(AtomicOrdering::Acquire);
             self.held.store(p, AtomicOrdering::Relaxed);
             r
@@ -3417,6 +3416,16 @@ impl Reader {
         p.crowded()
     }
 
+    /// Whether a wait of this reader's, in a store under a cipher, has
+    /// something to give up: not where no operation is pinned nor under a
+    /// snapshot's pin, and not inside another wait, whose word the inner
+    /// one's end would take back with the outer one still waiting.
+    fn lends(&self) -> bool {
+        self.depth.get() > 0
+            && !self.page_snap.get()
+            && !self.shared.readers.page_is_idle_at(self.own())
+    }
+
     /// `unlent` as a guard, for a step that is all file operations and
     /// takes the handle's owner by `&mut`: a manifest written and synced,
     /// names unlinked. Each is a wait on the device, milliseconds, pinned
@@ -3424,7 +3433,7 @@ impl Reader {
     pub(super) fn unlend(&self) -> Unlent {
         let slot = self.slot.or(self.pin_slot);
         match (&self.shared.pager, slot) {
-            (Some(_), Some(slot)) if self.depth.get() > 0 && !self.page_snap.get() => {
+            (Some(_), Some(slot)) if self.lends() => {
                 self.shared.readers.page_idle_at(self.own());
                 Unlent(Some((self.shared.clone(), slot)))
             }
@@ -3619,6 +3628,7 @@ impl Reader {
         span: usize,
         mut f: F,
     ) -> Result<(usize, Option<Vec<u8>>)> {
+        self.fs_back();
         let fits = self.rest_keys(at, most);
         let want = fits.unwrap_or(most.min(SCAN_REST));
         let mut last: Vec<u8> = Vec::new();

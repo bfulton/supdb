@@ -6,6 +6,13 @@ use super::*;
 pub(super) const OUT_OF_RANGE: &str =
     "it holds keys outside the range its name gives, as another segment's file does";
 
+#[cfg(test)]
+thread_local! {
+    /// The segments this thread mapped under a verification of their key
+    /// sections (`Seg::map`).
+    pub(super) static KEY_ROWS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The keys of a segment on their way into an ordered index, counted
 /// against the bytes its records hold (`Seg::keys_within`).
 pub(super) struct KeysWithin {
@@ -332,7 +339,7 @@ impl Seg {
                     if k == KeyCheck::AtOpen {
                         KeyRow::Verify
                     } else {
-                        KeyRow::Known
+                        KeyRow::Unread
                     },
                     None,
                 )?;
@@ -440,8 +447,8 @@ impl Seg {
     #[inline(never)]
     pub(super) fn check(dir: &Path, name: &str, opts: &Options, removes: bool) -> Result<bool> {
         let row = match opts.key_check {
-            KeyCheck::AtFirstRead if !removes => KeyRow::Known,
-            KeyCheck::Never => KeyRow::Known,
+            KeyCheck::AtFirstRead if !removes => KeyRow::Unread,
+            KeyCheck::Never => KeyRow::Unread,
             _ => KeyRow::Verify,
         };
         Seg::map(dir, name, opts.segment.checksums, row)?;
@@ -454,6 +461,8 @@ impl Seg {
     /// Segment `name` mapped and its superblock read, `verify` and
     /// `row` as `open` has them.
     fn map(dir: &Path, name: &str, verify: bool, row: KeyRow) -> Result<Blob<MmapBytes>> {
+        #[cfg(test)]
+        KEY_ROWS_READ.with(|n| n.set(n.get() + u64::from(row == KeyRow::Verify)));
         let src = vault::map(dir.join(name)).map_err(|e| {
             // A manifest naming a segment that is not on disk is a damaged
             // store, not a missing file, and saying so is the difference
@@ -786,7 +795,7 @@ impl Seg {
     /// section, on an open after a crash and nowhere else. Where there is no
     /// room to write it, the open goes on over the index in memory, and the
     /// next one composes it again. `None`, with nothing written, where it is
-    /// to be composed and `known` says that the keys were not verified.
+    /// to be composed and `known` says that nobody verified the keys (`Unread`).
     pub(super) fn open_ord(
         dir: &Path,
         name: &str,
@@ -811,7 +820,7 @@ impl Seg {
         };
         let first = match found {
             Ok(ord) => return Ok(Some((ord, false))),
-            Err(_) if known != KeyRow::Verify => return Ok(None),
+            Err(_) if known == KeyRow::Unread => return Ok(None),
             Err(e) => e,
         };
         let b = Seg::read_around(blob, random, || Seg::ord_builder(blob, Walk::OrdRebuild))?;
@@ -952,8 +961,7 @@ impl Seg {
     /// none that check out is opened verifying every piece, as
     /// `KeyCheck::AtOpen` opens it, and its index written again with the
     /// facts its open walked for (`write_facts`); a segment whose ordered
-    /// index the open rebuilt from its keys, read unverified, is opened
-    /// again so. The ordered index itself is checked at the open, as every
+    /// index has to be composed again is opened verified for it. The ordered index itself is checked at the open, as every
     /// open checks it. Out of line of every other open.
     ///
     /// `damage` is where a failure of one of its pieces is kept for the
@@ -1022,9 +1030,15 @@ impl Seg {
             random,
             advise_ord,
             verify,
-            KeyRow::Known,
+            KeyRow::Unread,
             facts.map(|((b, t, _), _)| (b, t)),
         )?;
+        // A partition whose index was composed again was opened verified for
+        // it, and has no facts to walk for.
+        if seg.ord_rebuilt && keys.is_none() {
+            seg.lazy = Some(Box::new(SegLazy::verified()));
+            return Ok(seg);
+        }
         // An index the open rebuilt from the piece's keys -- another
         // piece's by its count, or by the row it is bound to
         // (`ordindex::SOURCE_AT`), whose facts are that piece's as well --

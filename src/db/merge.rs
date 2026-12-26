@@ -1606,7 +1606,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         slicer.push(k);
         Ok(())
     })
-    .map_err(|e| UnreadInput::named(e, &inputs))?;
+    .map_err(|e| UnreadInput::named(e, &dir, &inputs))?;
     let Some((slices, given, total)) = slicer.finish() else {
         return Ok(MergeOut::default());
     };
@@ -1696,12 +1696,16 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
                 a.at(&blobs, i, rank);
             }
             let Some((_, exts, tail)) = blobs[i].exts_at_full(rank) else {
-                return Err(input_read_failed(&inputs[i], blobs[i].unread_record(rank)));
+                return Err(input_read_failed(
+                    &dir,
+                    &inputs[i],
+                    blobs[i].unread_record(rank),
+                ));
             };
             if !blocks[i].takes_all(&exts) {
                 let why = "supdb: two keys name the same bytes of a block";
                 let e = std::io::Error::new(std::io::ErrorKind::InvalidData, why);
-                return Err(input_read_failed(&inputs[i], e));
+                return Err(input_read_failed(&dir, &inputs[i], e));
             }
             if exts.iter().any(|e| e.is_tombstone()) {
                 start = j;
@@ -1721,7 +1725,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
             for (i, exts, tail) in &records[start..] {
                 blobs[*i]
                     .values_of(exts, tail, |v| w.value(v))
-                    .map_err(|e| input_read_failed(&inputs[*i], e))?;
+                    .map_err(|e| input_read_failed(&dir, &inputs[*i], e))?;
             }
             Ok(())
         });
@@ -1729,7 +1733,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         records.clear();
         put
     })
-    .map_err(|e| UnreadInput::named(e, &inputs))?;
+    .map_err(|e| UnreadInput::named(e, &dir, &inputs))?;
     steps.step("values");
     if let Some(c) = &counts {
         c.merge_syncs.fetch_add(em.syncs, AtomicOrdering::Relaxed);
@@ -1745,7 +1749,9 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
     // given, a key short of its values or a rank short of its key, and
     // its outputs replace its inputs: refused here, before they are named.
     vault::check(&dir)?;
-    vault::persist(&dir, || Db::with_ords(&out.names))?;
+    // Waited for holding nothing, as each output's is (`rest_output`): the
+    // write takes its turn behind any other envelope's.
+    rest.unheld(|| vault::persist(&dir, || Db::with_ords(&out.names)))?;
     // The directory's fsync that names the outputs is the caller's, after
     // this returns (`compact_job`), outside the step timed here.
     steps.step("finish");
@@ -1804,9 +1810,9 @@ impl UnreadInput {
     /// names (`input_read_failed`).
     #[cold]
     #[inline(never)]
-    fn named(e: std::io::Error, inputs: &[String]) -> std::io::Error {
+    fn named(e: std::io::Error, dir: &Path, inputs: &[String]) -> std::io::Error {
         match e.downcast::<UnreadInput>() {
-            Ok(UnreadInput(i, why)) => input_read_failed(&inputs[i], why),
+            Ok(UnreadInput(i, why)) => input_read_failed(dir, &inputs[i], why),
             Err(e) => e,
         }
     }
@@ -1825,17 +1831,24 @@ impl std::error::Error for UnreadInput {}
 /// read as it was written, and otherwise the error, the input with it.
 #[cold]
 #[inline(never)]
-pub(super) fn input_read_failed(name: &str, e: std::io::Error) -> std::io::Error {
-    input_failed("compact", name, e)
+pub(super) fn input_read_failed(dir: &Path, name: &str, e: std::io::Error) -> std::io::Error {
+    input_failed(dir, "compact", name, e)
 }
 
 /// `input_read_failed`, for the work `what` names: a merge's read, or a
-/// promotion's open of a segment under its new name.
-pub(super) fn input_failed(what: &str, name: &str, e: std::io::Error) -> std::io::Error {
+/// promotion's open of a segment under its new name. The words name it as the
+/// store's messages do (`vault::shown`), and the damage by its own name.
+pub(super) fn input_failed(
+    dir: &Path,
+    what: &str,
+    name: &str,
+    e: std::io::Error,
+) -> std::io::Error {
+    let input = format!("{what} input {}", vault::shown(dir, name));
     if e.kind() == std::io::ErrorKind::InvalidData && !vault::is_sync_failure(&e) {
-        InputDamage::error(name, format!("{what} input {name}: {e}"))
+        InputDamage::error(name, format!("{input}: {e}"))
     } else {
-        vault::context(e, &format!("{what} input {name}"))
+        vault::context(e, &input)
     }
 }
 
@@ -1878,18 +1891,7 @@ pub(super) fn merge_open_inputs<R: MergeRest>(
                 ..Default::default()
             },
         )
-        .map_err(|e| {
-            // Damage the input's own checks found is the input's
-            // (`InputDamage`); any other failure is worded keeping a
-            // failed sync's mark (`vault::context`).
-            let e = std::io::Error::from(e);
-            let input = format!("{what} input {}", vault::shown(dir, name));
-            if e.kind() == std::io::ErrorKind::InvalidData && !vault::is_sync_failure(&e) {
-                InputDamage::error(name, format!("{input}: {e}"))
-            } else {
-                vault::context(e, &input)
-            }
-        })?;
+        .map_err(|e| input_failed(dir, what, name, e.into()))?;
         if let Some(c) = counts {
             let (asks, bytes) = b.open_ahead();
             c.merge_ahead_asks.fetch_add(asks, AtomicOrdering::Relaxed);

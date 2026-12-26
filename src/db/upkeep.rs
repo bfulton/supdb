@@ -1797,8 +1797,13 @@ impl Db {
     /// held for until the thread has filed it. Whether it was left lent
     /// with no pass waited for.
     pub(super) fn finish_hand(&mut self) -> bool {
-        if self.fs_home() && !matches!(self.upkeep_hand, Hand::Inline | Hand::File | Hand::Settle) {
-            self.hand_over_upkeep(false);
+        let own = matches!(self.upkeep_hand, Hand::Inline | Hand::File | Hand::Settle);
+        if self.fs_home() {
+            if !own {
+                self.hand_over_upkeep(false);
+            }
+        } else if own {
+            self.r.fs_back();
         }
         match std::mem::take(&mut self.upkeep_hand) {
             Hand::Lend => true,
@@ -1870,8 +1875,12 @@ impl Db {
             // Holding nothing of the store's files for the wait
             // (`Reader::unlent`): the thread waited for reads them through
             // the cache this operation's pin would otherwise hold shut.
-            self.r
-                .unlent(|| std::thread::park_timeout(std::time::Duration::from_millis(1)));
+            self.r.unlent(|| {
+                parked(
+                    "holds a commit for the upkeep's pass",
+                    std::time::Duration::from_millis(1),
+                )
+            });
         }
         lend.holds.fetch_add(1, AtomicOrdering::Relaxed);
         lend.hold_ns
@@ -1895,8 +1904,12 @@ impl Db {
             // Holding nothing of the store's files for the wait
             // (`Reader::unlent`): the thread waited for reads them through
             // the cache this operation's pin would otherwise hold shut.
-            self.r
-                .unlent(|| std::thread::park_timeout(std::time::Duration::from_millis(1)));
+            self.r.unlent(|| {
+                parked(
+                    "holds a commit for the upkeep's pass",
+                    std::time::Duration::from_millis(1),
+                )
+            });
         }
         lend.holds.fetch_add(1, AtomicOrdering::Relaxed);
         lend.hold_ns
@@ -1925,8 +1938,12 @@ impl Db {
             // pass it waited for: the pass's builds filled the cache, the
             // evictor waited for this pin, and the pass waited a breath
             // for the evictor and gave its forms up.
-            self.r
-                .unlent(|| std::thread::sleep(std::time::Duration::from_micros(50)));
+            self.r.unlent(|| {
+                slept(
+                    "waits for the upkeep's last pass",
+                    std::time::Duration::from_micros(50),
+                )
+            });
         }
         self.take_back_upkeep();
     }
@@ -1934,9 +1951,7 @@ impl Db {
     /// The upkeep home, after the pass in flight: what the writer's own
     /// publishes do before they swap the state.
     pub(super) fn take_back_upkeep(&self) {
-        if !self.fs_home() {
-            let _ = self.fs();
-        }
+        self.r.fs_back();
     }
 
     /// A test's: the upkeep thread's next pass fails before its first
@@ -1971,6 +1986,7 @@ impl Db {
         let mut unwound = if self.fs_home() {
             None
         } else {
+            let _waits = self.r.unlend();
             self.bring_fs_home()
         };
         if let Some(mut u) = self.upkeeper.take() {
@@ -1978,7 +1994,7 @@ impl Db {
             self.shared.upkeep.wake();
             if let Some(h) = u.handle.take() {
                 // And a panic outside a pass, at the thread's own end.
-                unwound = unwound.or(h.join().err());
+                unwound = unwound.or(self.r.unlent(|| thread_joined("joins the upkeep", h)).err());
             }
         }
         unwound
@@ -2627,7 +2643,7 @@ impl Db {
                 th.unpark();
             }
             if let Some(h) = t.handle.take() {
-                let _ = h.join();
+                let _ = self.r.unlent(|| thread_joined("joins the trimmer", h));
             }
         }
     }

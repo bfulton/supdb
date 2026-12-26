@@ -205,7 +205,6 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
         lives: cur.lives,
         replaced: std::sync::Mutex::new(Vec::new()),
         mean_key_bytes: cur.mean_key_bytes,
-        store_bytes: cur.store_bytes,
         data_bytes: cur.data_bytes,
         l0_aligned: cur.l0_aligned,
         parts: cur.parts,
@@ -2086,18 +2085,21 @@ fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
 }
 
 /// Forms given up are dropped by the end of the writer's operation that gave
-/// them up, wherever it ends: a fill that fails past the look, a settle for
-/// a handle that does, and a freeze's walk of the bounds. Left to the next
+/// them up, wherever it ends: a fill that fails past the look, a checked
+/// build's own walk of the bounds, a settle for a handle that fails, and a
+/// freeze's walk of the bounds. Left to the next
 /// scan of the writer's, its settle stopped at the first look and the scan
 /// walked forms short of the writes after it.
 #[cfg(feature = "testing")]
 #[test]
 fn forms_given_up_are_dropped_wherever_the_writers_operation_ends() {
-    const N: u32 = 20_000;
     // Alike past what a head holds, so that a walk of the bounds reads the
     // keys themselves.
     let key = |i: u32| format!("{:08} alike for the head {:04}", i / 1000, i % 1000).into_bytes();
-    for end in ["fill", "handle", "freeze"] {
+    for end in ["fill", "check", "handle", "freeze"] {
+        // The check walks the bounds of a run of the live table's keys, which a
+        // batch has past a few thousand of them alone.
+        let n: u32 = if end == "check" { 250_000 } else { 20_000 };
         let dir =
             std::env::temp_dir().join(format!("supdb-next-given-{end}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2114,13 +2116,13 @@ fn forms_given_up_are_dropped_wherever_the_writers_operation_ends() {
             },
         )
         .unwrap();
-        for i in 0..N {
+        for i in 0..n {
             db.put(&key(i), b"old");
         }
         db.flush().unwrap();
         db.settle().unwrap();
         let write = |db: &mut Db, at: u32| {
-            for i in (at..N).step_by(50) {
+            for i in (at..n).step_by(50) {
                 db.put(&key(i), b"new");
             }
         };
@@ -2141,7 +2143,7 @@ fn forms_given_up_are_dropped_wherever_the_writers_operation_ends() {
                 i += 1;
             })
             .unwrap();
-            assert_eq!(i, N);
+            assert_eq!(i, n);
         };
         if end != "freeze" {
             scan(&db, 0);
@@ -2158,11 +2160,17 @@ fn forms_given_up_are_dropped_wherever_the_writers_operation_ends() {
                 reader_forms::SETTLE_FAILS.set(true);
                 db.commit().unwrap();
             }
+            "check" => {
+                write(&mut db, 1);
+                reader_forms::CHECK_PRESSED.set(true);
+                db.commit().unwrap();
+                assert!(!reader_forms::CHECK_PRESSED.take(), "premise: no check");
+            }
             "handle" => {
                 write(&mut db, 1);
                 db.commit().unwrap();
                 // Few, and no scan before them: the commit files nothing.
-                for i in (1..N).step_by(500) {
+                for i in (1..n).step_by(500) {
                     db.put(&key(i), b"new");
                 }
                 db.commit().unwrap();
@@ -2658,6 +2666,76 @@ fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
     assert!(steps > 400 * (to - from), "premise: steps inside callbacks");
 }
 
+/// An open looks at the files of the store by the envelope each is in, a
+/// few a segment however many segments there are: a walk of them all for
+/// each would grow by the square of the segments.
+#[test]
+fn an_open_looks_at_a_few_files_a_segment() {
+    let looks = |n: u32| {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-cipher-many-{n}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = || Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(9)),
+            partition_bytes: Some(16 << 10),
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts()).unwrap();
+        for i in 0..n {
+            db.put(format!("k{i:08}").as_bytes(), &[i as u8; 100]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.close().unwrap();
+        let db = Db::open(&dir, opts()).unwrap();
+        let segs = db.segments() as u64;
+        let looked = db.vault.as_ref().unwrap().vault().looked();
+        let mut seen = 0;
+        db.scan(b"", usize::MAX, |_, _| seen += 1).unwrap();
+        assert_eq!(seen, n, "the sweep took a file of the store's");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+        (segs, looked)
+    };
+    for n in [8_000, 16_000] {
+        let (segs, looked) = looks(n);
+        assert!(segs >= u64::from(n) / 400, "premise: {segs} segments");
+        assert!(looked <= 16 * segs, "{looked} looks at {segs} segments");
+    }
+}
+
+/// A handle asked where a key stands reads the store's files as its reads
+/// do: holding the cache for it, beside a snapshot too, whose handle holds
+/// nothing between its operations.
+#[test]
+fn a_keys_sources_are_read_under_a_hold_of_the_cache() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-cipher-debug-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(4)),
+        ..Options::default()
+    };
+    let mut db = Db::create(&dir, opts).unwrap();
+    for i in 0..2_000u32 {
+        db.put(format!("k{i:08}").as_bytes(), b"v");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let r = db.reader().unwrap();
+    let idle = || r.shared.readers.page_is_idle_at(r.own());
+    r.snapshot();
+    assert!(idle(), "premise: nothing held between two operations");
+    let said = r.debug_key(b"k00001000");
+    assert!(said.contains("partition 0"), "premise: {said}");
+    assert!(said.contains("cache held true"), "{said}");
+    assert!(idle(), "held past its end");
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A handle of a paged store has its looks at every outermost end, so a
 /// list it keeps spares none (`ends_beside_a_list`).
 #[test]
@@ -2681,4 +2759,179 @@ fn staged_keys_in_a_list_stay_with_who_filed_them_past_a_merge() {
         std::env::temp_dir().join(format!("supdb-next-keys-kept-filed-{}", std::process::id()));
     super::kept_memory::staged_keys_beneath_a_merge(db, 3_000, |i| rest_key(i as u32));
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Every look at the writer's upkeep takes it home from the thread that has
+/// it, a wait that holds nothing of the cache where the look is by itself,
+/// which a checked build asks; and that leaves what a read is lent as it was
+/// where the look is made in the read's callback. What the slot says shows
+/// it: `page` moves to the epoch as a wait that gave it up ends.
+#[test]
+fn a_look_at_the_upkeep_leaves_a_read_what_it_was_lent() {
+    let mut db = store_of_keys("look-home", 3_000);
+    let readers = &db.shared.clone().readers;
+    let own = db.r.pin_slot.unwrap();
+    let page = || readers.slots[own].page.load(AtomicOrdering::SeqCst);
+    type Look = dyn Fn(&Db);
+    let looks: &[(&str, &Look)] = &[
+        ("forms_walks", &|d| {
+            let _ = d.forms_walks();
+        }),
+        ("build_kinds", &|d| {
+            let _ = d.build_kinds();
+        }),
+        ("wide_walks", &|d| {
+            let _ = d.wide_walks();
+        }),
+        ("copy_starts", &|d| {
+            let _ = d.copy_starts();
+        }),
+        ("copy_patches", &|d| {
+            let _ = d.copy_patches();
+        }),
+        ("copy_packs", &|d| {
+            let _ = d.copy_packs();
+        }),
+        ("settle_density", &|d| {
+            let _ = d.settle_density();
+        }),
+        ("settle_refusals", &|d| {
+            let _ = d.settle_refusals();
+        }),
+        ("settle_built", &|d| {
+            let _ = d.settle_built();
+        }),
+        ("settle_built_listed", &|d| {
+            let _ = d.settle_built_listed();
+        }),
+        ("settle_shed", &|d| {
+            let _ = d.settle_shed();
+        }),
+        ("lazy_cuts", &|d| {
+            let _ = d.lazy_cuts();
+        }),
+        ("settle_short", &|d| {
+            let _ = d.settle_short();
+        }),
+        ("seeks_planned", &|d| {
+            let _ = d.seeks_planned();
+        }),
+        ("patch_asks", &|d| {
+            let _ = d.patch_asks();
+        }),
+        ("settle_ahead_asks", &|d| {
+            let _ = d.settle_ahead_asks();
+        }),
+        ("dir_prefetches", &|d| {
+            let _ = d.dir_prefetches();
+        }),
+        ("block_cache_bytes", &|d| {
+            let _ = d.block_cache_bytes();
+        }),
+        ("forms_by_partition", &|d| {
+            let _ = d.forms_by_partition();
+        }),
+        ("memory_census", &|d| {
+            let _ = d.memory_census();
+        }),
+        ("block_state", &|d| {
+            let _ = d.block_state(&rest_key(7));
+        }),
+        ("debug_key", &|d| {
+            let _ = d.debug_key(&rest_key(7));
+        }),
+        ("forms_tables_complete", &|d| {
+            let _ = d.forms_tables_complete();
+        }),
+        ("a handle's build_kinds", &|d| {
+            let _ = d.r.build_kinds();
+        }),
+    ];
+    for (name, look) in looks {
+        let lend = |db: &mut Db| {
+            db.scan(b"", 100, |_, _| ()).unwrap();
+            db.put(&rest_key(7), b"again");
+            db.commit().unwrap();
+            assert!(!db.r.fs_home(), "{name}: premise: the upkeep is lent");
+        };
+        lend(&mut db);
+        look(&db);
+        assert!(db.r.fs_home(), "{name}: home");
+        lend(&mut db);
+        let mut ran = 0;
+        db.read_all(&rest_key(7), |_| {
+            ran += 1;
+            assert!(!db.r.fs_home(), "{name}: premise: lent inside the read");
+            let (was, epoch) = (page(), readers.bump());
+            assert!(
+                was < epoch,
+                "{name}: premise: the read holds what it is lent"
+            );
+            look(&db);
+            assert_eq!(page(), was, "{name}: what the read is lent was given up");
+            assert!(db.r.fs_home(), "{name}: home inside the read");
+        })
+        .unwrap();
+        assert_eq!(ran, 1);
+    }
+    drop(db);
+    let dir = format!("supdb-next-keys-look-home-{}", std::process::id());
+    std::fs::remove_dir_all(std::env::temp_dir().join(dir)).unwrap();
+}
+
+/// The writer waits for the upkeep it lent before it touches the forms,
+/// holding nothing of the cache, which a checked build asks: at a commit that
+/// takes the forms back, the scans gone quiet
+/// (`Options::scan_forms_off_stale_writes`) or a handle made
+/// (`Db::hand_over_upkeep`), as its table becomes a shared one, and at a
+/// freeze that settles.
+#[test]
+fn the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache() {
+    for what in ["quiet", "handle", "share", "freeze"] {
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-lent-{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(15)),
+            #[cfg(feature = "testing")]
+            freeze_settles: what == "freeze",
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        for i in 0..3_000 {
+            db.put(&rest_key(i), b"v");
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let handle = (what == "handle").then(|| db.reader().unwrap());
+        db.scan(b"", 100, |_, _| ()).unwrap();
+        db.put(&rest_key(7), b"again");
+        db.commit().unwrap();
+        assert!(!db.r.fs_home(), "{what}: premise: the upkeep is lent");
+        match what {
+            "share" => {
+                let _op = db.op();
+                db.share().unwrap();
+            }
+            "freeze" => db.seal().unwrap(),
+            _ => {
+                db.r.forms_off_now.set(true);
+                if what == "quiet" {
+                    // The writes since the last scan at their bound.
+                    let _op = db.op();
+                    db.forms_off_life = db.shared.scans_life.load(AtomicOrdering::Relaxed);
+                    db.forms_off_log = (db.r.state().lives, db.r.mem().log_len());
+                    db.forms_off_quiet = u64::from(db.opts.scan_forms_off_stale_writes());
+                }
+                let was = db.forms_off_stale_exits();
+                db.put(&rest_key(7), b"and again");
+                db.commit().unwrap();
+                assert!(!db.r.forms_off_now.get(), "{what}: premise: taken back");
+                let quiet = u64::from(what == "quiet");
+                assert_eq!(db.forms_off_stale_exits(), was + quiet, "{what}");
+            }
+        }
+        drop((handle, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

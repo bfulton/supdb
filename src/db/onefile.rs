@@ -1395,6 +1395,7 @@ impl One {
     /// here is one of the store's files as any other: the kernel tells it
     /// to no description opened after.
     pub(crate) fn sync(&self) -> Result<()> {
+        super::vault::door_waits("syncs the data file");
         let b = self.sync_begun.fetch_add(1, Ordering::AcqRel) + 1;
         self.failed_sync(FAIL_TABLE)
             .and_then(|()| self.file.with(|f| f.sync_data()))

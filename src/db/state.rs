@@ -140,10 +140,6 @@ pub(super) struct State {
     /// segments there measured 5% of an in-core scan. Refreshed by
     /// `sort_segs`, which every mutation of `segs` already ends with.
     pub(super) mean_key_bytes: usize,
-    /// The partitions' bytes on disk, refreshed with the segment set: what
-    /// a merge rewrites, and what the seal was sized against before
-    /// `data_bytes`.
-    pub(super) store_bytes: u64,
     /// The partitions' key and value bytes (`Seg::data`), refreshed with
     /// the segment set: what the seal is sized against, so the cadence
     /// does not move when the record format changes the file's density.
@@ -2284,6 +2280,7 @@ pub(super) const REFUSE_AHEAD: u8 = 4;
 /// The segment work's own thread, made as the store is (`Db::go_away`):
 /// asked for ahead of the store by `REFUSE_AT_MAKING`.
 pub(super) const REFUSE_MAINT: u8 = 8;
+pub(super) const REFUSE_MANIFEST: u8 = 16;
 
 #[cfg(test)]
 thread_local! {

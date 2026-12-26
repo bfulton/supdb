@@ -3959,6 +3959,12 @@ impl ZFile {
             Err(e) if e.kind() == ErrorKind::NotFound => return Err(Reject::Missing),
             Err(e) => return Err(Reject::Damage(format!("the file does not open: {e}"))),
         };
+        // No form is made of a segment with a run in a block
+        // (`Decline::BlockBacked`), and the walks here ask no run of a
+        // block whether another key has it.
+        if blob.blocks() > 0 {
+            return Err(Reject::Identity("its segment has blocks".into()));
+        }
         // The advice before the attach's own reads -- the trailer, the
         // resident part, the sampled pages: under the kernel's default each
         // would pull a readahead window in around it, most of a small
