@@ -73,4 +73,11 @@ jobs:
           PAIR_AB: ${{ inputs.ab }}
           PAIR_SIZES: ${{ inputs.sizes }}
           PAIR_DUETS: ${{ inputs.duets }}
+          DUET_TRACE: /tmp/duet-trace
         run: sh scripts/check.sh pair
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: duet-trace-${{ matrix.machine }}
+          if-no-files-found: ignore
+          path: /tmp/duet-trace/
