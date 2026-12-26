@@ -369,12 +369,16 @@ grow the store's files, six rewrites at most, and then once under a held
 snapshot. The cell is what the held rewrite added to the store's files and to
 the process's memory, less what the last one before it added.
 
-- The engine's background work is joined after each batch of a rewrite: a
-  snapshot keeps what each merge beside it replaced, and one merge more or
+- The engine's background work is joined after each batch of a rewrite: what a
+  store holds as it is read is what its merges have left, and one merge more or
   fewer is another figure.
 - One entry is scanned before the process's memory is read. Supdb keeps the
   tables a rewrite replaced until its upkeep looks at them, which a scan
   brings, so the figure is of a store that is scanned as well as written.
+- Files a store removed count while it still holds them, and are counted once it
+  gives no more of them back: supdb's own thread lets go the last mapping of a
+  file a merge replaced, and a settle does not wait for it. Where files are
+  still going after a tenth of a second the quantity is left out.
 - Pages of its file an engine may write again are not counted as its store's.
   LMDB takes a rewrite's pages from its free list, and its file can keep its
   length while the snapshot keeps the whole store it replaced.
@@ -849,8 +853,9 @@ comparator wins is an open target in `ROADMAP.md`.
 - **The last sync's commits under one barrier a sync.** Damage among the
   commits of the very last sync before a crash reads as a torn tail, not as
   damage. It buys the durable ordered load a second sync it does not make.
-  A store reopened under `EveryN` or `Explicit` reads damage among the commits
-  it replayed so too, until a commit stands behind its first sync.
+  A store reopened after that crash reads damage among those commits so too,
+  under every `SyncPolicy`, until a commit of its own is on the device: the
+  page header written with that commit names every commit the open replayed.
 - **The durable ordered load's drain.** Supdb's `sync` makes the run's segment
   and ordered index before it answers. It buys the reads after it, which answer
   from a routed segment.
@@ -878,9 +883,11 @@ comparator wins is an open target in `ROADMAP.md`.
   it the log a killed store's open replays. It buys a bound on the bytes
   written a byte stored while the table can grow, which is to a store of about
   9 GiB ([Amplification](../docs/design.md#amplification)).
-- **The durable shuffled recovery's two syncs.** An open under
-  `SyncPolicy::Always` makes durable what it replayed before it answers. It
-  buys readers that never read a commit a power cut can still take.
+- **The recovery's syncs.** An open makes durable what it replayed before it
+  answers, under every `SyncPolicy`: a buffered arm's open after a kill
+  writes out the log its load left unsynced. It buys readers that never read
+  a commit a power cut can still take, and an open that can tell damage to a
+  synced commit from the log's end.
 - **The open after a kill.** An open after a process's death has the device take
   what that process left of its log and reads it back from there, before it
   believes a page of it (`supdb:recover` and `supdb-ingest:recover`, declared in
@@ -1045,6 +1052,25 @@ one it takes from the other, and the ratio of their rates stands. The method
 is that of Bulej et al., *Duet Benchmarking* (2020), with one CPU for their
 two.
 
+An open and a load are the passes whose two sides run one after the other
+(`TURNS`, `scripts/duet.py`), on the same CPU, the base first in one run and
+the head in the next, because what they wait for is the device. An open starts
+with a wait for its log to be written back, and two that open at one moment ask
+one device for it: the side served second waits for both writes, and one build
+against itself reads as two shapes, one below level and one above. A load
+syncs: beside another it waits out the other's bytes with its own, so the two
+end together whichever of them wrote more, and what the head writes more than
+the base is in neither's time. The load written as puts (`load-put`) meets its
+other side as every other pass does.
+
+By turns, what the host takes from one side it does not take from the other,
+and a stall in one of the two stays in that run's ratio. So on a host whose
+disk stalls one side alone in more than a tenth of the runs, a loss of a fifth
+mostly ends unsettled, which fails nothing. A load by turns finds next to
+nothing on a machine whose disk swings from run to run, and on a steady one
+seldom a loss under three in a hundred. Neither reads slower for it: one build
+against itself is not taken for a loss.
+
 Both leave their meeting alike: once both have come they sleep to one moment
 and wake by turns, one first in one round and the other in the next. The side
 that came last, were it to go straight on, would start its clock with the rest
@@ -1061,12 +1087,13 @@ cheaper load. A duet's rate of point reads is thus of a store in use: what a
 load leaves the first reads after it, it does not see. A row's pass follows its
 load at once.
 
-A load, each of its commits and an open last a few turns or less, so the clock
-of each leaves out what its thread waited for the CPU, able to run, by the
-kernel's own count (`/proc/thread-self/schedstat`). By the wall, one part in
-twenty more of work can read as twice the time. What the thread waits for the
-device or for another thread stays in. A pass of two hundred milliseconds or
-more has the turns of both in it and is timed by the wall.
+A load, each of its commits and an open last a few turns or less, so where the
+two sides meet the clock of each leaves out what its thread waited for the CPU,
+able to run, by the kernel's own count (`/proc/thread-self/schedstat`). By the
+wall, one part in twenty more of work can read as twice the time. What the
+thread waits for the device or for another thread stays in. A pass of two
+hundred milliseconds or more has the turns of both in it and is timed by the
+wall.
 
 A rate found slower is printed run by run, and `pair.yml` makes named tests
 again on machines of their own (`duets`, `machines`): what is one processor's
@@ -1101,6 +1128,19 @@ reads so there, and what is the engine's reads so on each.
   the suite's own among them: its buffer is a fixed one whose place is the
   build's, clear of a page's end in the three builds looked at. To sample a layout as one samples a rate is
   Curtsinger and Berger's, *Stabilizer* (2013).
+- **One heap** for every thread of both sides in a pass that opens store after
+  store in one process (`ONE_HEAP`, `scripts/duet.py`: `multi`), by
+  `MALLOC_ARENA_MAX=1`. glibc gives a new thread a heap that an ended thread
+  left, and which one hangs on the order the last store's threads ended in. One
+  whose pages went back to the kernel has the seal fault them in again: 140
+  faults in one store's seal and 280 in another's, by nothing the store being
+  timed does, and 240 in every one's in one heap (`perf record -e page-faults
+  -c 1 bench run --scale quick --reps 1 --min-pass-ms 300 --arms supdb --top
+  10000 --bottom 10000 --passes multi` at `78a6f2aee`, without the variable and
+  with it). A change that has a store's threads end in another order moves how
+  often each comes, and read slower for that alone. Every other pass has the
+  heaps a user's program has: with one lock for every thread it would be
+  another program.
 - **The verdict** is read after 8, 12, 18, 27 and 40 runs, by Student's t over
   the runs' log ratios. *Slower* is by two in a hundred at least, at a chance
   of one in a hundred thousand, and has to hold by the runs' signs as well,
@@ -1160,7 +1200,9 @@ reads so there, and what is the engine's reads so on each.
   judged as if the base were that much slower, so a change that loses more
   than it declared still fails. The line is spent once the base has it.
 - **What it cannot see**: threads that contend across cores, since they share
-  one; the rate of readers beside a writer, which on one CPU is the kernel's
+  one; which heap a new thread is given where a process opens store after
+  store, about a tenth of a millisecond a store; the rate of readers beside a
+  writer, which on one CPU is the kernel's
   division of it, and the tails there; a cold read, a cold open and the first
   read after an open, which are the device's answer; the tail of a read; a
   burst of updates too short to share; a write made by a call of its own

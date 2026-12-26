@@ -62,25 +62,11 @@ fn uvarint_len(mut v: u64) -> usize {
     n
 }
 
-/// How many blocks a sequence of runs is cut into.
-///
-/// The rule is the writer's, and it is the whole of it: a run that does not
-/// fit beside what is staged starts a new block, and a builder at or over the
-/// block size is flushed after the push. So a run larger than a block is a
-/// block by itself and a key's values stay contiguous. Inline runs are not
-/// passed here -- they never reach a block.
-fn blocks_for(runs: impl Iterator<Item = usize>, block_size: usize) -> usize {
-    let mut staged = 0usize;
-    let mut blocks: usize = runs.map(|n| cut(&mut staged, n, block_size)).sum();
-    if staged != 0 {
-        blocks += 1;
-    }
-    blocks
-}
-
 /// One run through the cut, as the writer does it: a run that does not fit
 /// beside what is staged closes a block first, and a builder at or over the
-/// block size is flushed after the push. Returns how many blocks closed, and
+/// block size is flushed after the push. So a run larger than a block is a
+/// block by itself and a key's values stay contiguous. Inline runs are not
+/// passed here -- they never reach a block. Returns how many blocks closed, and
 /// leaves what is still staged in `staged` -- which the last block takes.
 fn cut(staged: &mut usize, n: usize, block_size: usize) -> usize {
     let mut closed = 0;
@@ -99,13 +85,26 @@ fn cut(staged: &mut usize, n: usize, block_size: usize) -> usize {
     closed
 }
 
-/// The longest run this planner will size, which is the longest one the
-/// writer will store: an extent addresses its run with a `u32`, and a run
-/// past that is refused rather than written. The headroom below that limit is
-/// for the record framing's own 4-byte rounding, and it matters where a usize
-/// is 32 bits and the limit is `usize::MAX` -- there the rounding is what
-/// overflows, not the length.
+/// The longest run this planner sizes as one extent: an extent addresses its
+/// run with a `u32`, and the writer cuts a longer one into several
+/// (`extents`). The headroom below that limit is for the record framing's own
+/// 4-byte rounding, and it matters where a usize is 32 bits and the limit is
+/// `usize::MAX` -- there the rounding is what overflows, not the length.
 const MAX_RUN: usize = (u32::MAX as usize) - 8;
+
+/// The shortest run the writer may cut into several extents: an extent counts
+/// fewer than this many values, and each takes a byte or more.
+const CUT_RUN: usize = 1 << 30;
+
+/// The most extents the writer cuts a run of `run` bytes into
+/// (`SegmentWriter::end_cut`). A bound, since where it cuts is between
+/// values: any two neighbours cut by length hold more than a `u32` counts
+/// between them, their prefixes, which a run of one width goes without,
+/// included; and one cut by its values holds `CUT_RUN` less one of them.
+fn extents(run: usize) -> usize {
+    let run = run as u64;
+    (run.saturating_mul(4) / u64::from(u32::MAX) + run / (CUT_RUN as u64 - 1) + 1) as usize
+}
 
 /// Whether a writer writes compact records unless told otherwise:
 /// `SegmentOptions::compact_records`'s default, kept here because the
@@ -178,36 +177,45 @@ impl Planner {
     /// [`run_len`] turns a key's value lengths into the second. Keys must
     /// arrive in the order they will be written, which is key order.
     pub fn push(&mut self, key_len: usize, run_len: usize) {
-        // A key the writer cannot frame with a u16 length, or a run it cannot
-        // address with a u32 extent, is refused here too: a planner that
-        // returned a number for a segment that cannot exist would be sizing a
-        // reserve for a file nobody can write.
-        if key_len > u16::MAX as usize || run_len > MAX_RUN {
+        // A key the writer cannot frame with a u16 length is refused here
+        // too: a planner that returned a number for a segment that cannot
+        // exist would be sizing a reserve for a file nobody can write.
+        if key_len > u16::MAX as usize {
             self.viable = false;
             return;
         }
         if self.keys.is_multiple_of(self.sample_stride) {
             self.sampled.push(key_len as u32);
         }
-        let inline = self.inline_max > 0 && run_len <= self.inline_max;
+        let inline = self.inline_max > 0 && run_len <= self.inline_max && run_len <= MAX_RUN;
+        let cuts = if !inline && run_len >= CUT_RUN {
+            extents(run_len)
+        } else {
+            1
+        };
         // One record per key, compact when its run is inline and short, by
         // the rule the writer's `stream_record` applies. Checked, as
         // `plan_inline` checks the same sum -- unchecked it would wrap where
         // a usize is 32 bits and hand back a reserve for the wrapped total,
         // which is a wrong number rather than a refusal.
-        match self.rec_bytes.checked_add(flatindex::segment_record_len(
-            key_len,
-            run_len,
-            inline,
-            self.compact,
-        )) {
+        let record = if cuts > 1 {
+            flatindex::record_len_tail(key_len, cuts, 0)
+        } else {
+            flatindex::segment_record_len(key_len, run_len, inline, self.compact)
+        };
+        match self.rec_bytes.checked_add(record) {
             Some(n) => self.rec_bytes = n,
             None => {
                 self.viable = false;
                 return;
             }
         }
-        if !inline {
+        if cuts > 1 {
+            // A block an extent, the one before them closed, and one more
+            // for what the last leaves staged moving the cuts after it.
+            self.blocks += cuts + 1 + usize::from(self.staged != 0);
+            self.staged = 0;
+        } else if !inline {
             self.blocks += cut(&mut self.staged, run_len, self.block_size);
         }
         self.keys += 1;
@@ -233,7 +241,9 @@ impl Planner {
     /// answer. It is taken at its worst alignment, where the section starts
     /// one byte before a page boundary and cuts one piece more than it
     /// otherwise would. That is four bytes, and the 8-aligned boundary behind
-    /// the row can move by eight because of them. Nothing else rounds.
+    /// the row can move by eight because of them. A run of a gigabyte or more
+    /// may be cut into several extents, whose number is taken at its bound.
+    /// Nothing else rounds.
     ///
     /// `None` when what was pushed cannot be a segment: a key over 64 KiB, or
     /// a key section past the flat index's limits. The writer would refuse it
@@ -382,32 +392,40 @@ pub fn from_totals(
     if keys == 0 {
         return for_lengths(&[], block_size, inline_max);
     }
-    // The worst case for every part of the reserve is the same one: keys as
-    // long as the longest, runs as long as the longest, as many of both as
-    // the totals allow.
-    let per_key_run = run_bytes.div_ceil(keys).max(1).min(max_run_len);
-    // Full records, which are never shorter than compact ones, so the
-    // bound holds for a writer of either.
-    let mut p = Planner::new(block_size, inline_max).compact_records(false);
+    // Keys as long as the longest, each with a full record, which is never
+    // shorter than a compact one, so the bound holds for a writer of either.
+    let mut p = Planner::new(block_size, 0).compact_records(false);
     for _ in 0..keys {
-        p.push(max_key_len, per_key_run);
+        p.push(max_key_len, 0);
     }
-    let mut need = p.finish()?;
-
-    // `for_lengths` on an even shape cuts the blocks evenly, and an uneven one
-    // cuts more. Every block but the last holds more than `block_size -
-    // max_run_len`, so that is the worst count; a run at or over a block is
-    // its own block, and then one block per key is the worst there is.
-    let worst_blocks = if max_run_len >= block_size {
-        keys
-    } else {
-        run_bytes.div_ceil(block_size - max_run_len).min(keys)
-    };
-    let even_blocks = blocks_for(std::iter::repeat_n(per_key_run, keys), block_size);
-    if worst_blocks > even_blocks {
-        need.table = flatindex::block_table_len(worst_blocks);
+    // The most the inline runs put in the records: every byte there is, or
+    // every key's run as long as an inline one may be, and each record's
+    // padding.
+    let inline_run = inline_max.min(max_run_len);
+    if inline_run > 0 {
+        let runs = keys.saturating_mul(inline_run).min(run_bytes);
+        p.rec_bytes = p.rec_bytes.checked_add(runs.checked_add(3 * keys)?)?;
     }
-    Some(need)
+    // The most blocks the runs past `inline_max` are cut into, at the most
+    // keys that have one. Every block but the last holds more than
+    // `block_size - max_run_len`; a run at or over a block is its own block,
+    // and then one block per key is the worst there is.
+    if max_run_len > inline_max {
+        let runs = (run_bytes / (inline_max + 1)).min(keys);
+        p.blocks = if max_run_len >= block_size {
+            runs
+        } else {
+            run_bytes.div_ceil(block_size - max_run_len).min(runs)
+        };
+        // And the extents of a run long enough to be cut, over all of them.
+        if max_run_len >= CUT_RUN {
+            let cuts = extents(run_bytes) + 3 * (run_bytes / CUT_RUN);
+            let extent = flatindex::record_len_tail(0, 2, 0) - flatindex::record_len_tail(0, 1, 0);
+            p.blocks = p.blocks.checked_add(cuts)?;
+            p.rec_bytes = p.rec_bytes.checked_add(cuts.checked_mul(extent)?)?;
+        }
+    }
+    p.finish()
 }
 
 /// The reserve that holds all four pieces, laid out as `finish` lays them:
@@ -427,6 +445,16 @@ fn fits(table: usize, row: usize, fence: usize, dir: usize) -> usize {
 mod tests {
     use super::*;
 
+    /// How many blocks a sequence of runs is cut into.
+    fn blocks_for(runs: impl Iterator<Item = usize>, block_size: usize) -> usize {
+        let mut staged = 0usize;
+        let mut blocks: usize = runs.map(|n| cut(&mut staged, n, block_size)).sum();
+        if staged != 0 {
+            blocks += 1;
+        }
+        blocks
+    }
+
     #[test]
     fn a_run_of_one_width_carries_no_prefixes() {
         assert_eq!(run_len(&[8, 8, 8]), 24);
@@ -437,6 +465,16 @@ mod tests {
         assert_eq!(run_len(&[]), 0);
         // Past 127 the varint takes a second byte.
         assert_eq!(run_len(&[200, 1]), 2 + 200 + 1 + 1);
+    }
+
+    /// Runs no memory holds are a sum that does not fit, not a panic.
+    #[test]
+    fn a_run_past_every_file_sizes_nothing() {
+        for run in [1usize << 62, usize::MAX, usize::MAX / 4 + 1] {
+            let mut p = Planner::new(65_536, 256);
+            p.push(16, run);
+            assert_eq!(p.finish(), None, "{run}");
+        }
     }
 
     #[test]
@@ -471,6 +509,42 @@ mod tests {
                 .expect("boundable")
                 .bytes();
             assert!(bound >= exact, "bound {bound} below exact {exact}");
+        }
+        // Runs of two lengths, one of them inline: their mean is neither,
+        // and which side of `inline_max` it falls says nothing of either.
+        for (block, inline, short, long, every) in [
+            (64 << 10, 256, 100, 269, 6),
+            (64 << 10, 256, 250, 269, 2),
+            (1 << 20, 1024, 1024, 1100, 2),
+            (4096, 256, 1, 100_000, 50),
+            (4096, 256, 255, 257, 1000),
+            (4096, 1 << 20, 100, 9000, 3),
+        ] {
+            for n in [1usize, 100, 5000, 40_000] {
+                for flip in [false, true] {
+                    let keys: Vec<(usize, usize)> = (0..n)
+                        .map(|i| {
+                            (
+                                16,
+                                if (i % every == 0) == flip {
+                                    long
+                                } else {
+                                    short
+                                },
+                            )
+                        })
+                        .collect();
+                    let total = keys.iter().map(|k| k.1).sum();
+                    let exact = for_lengths_as(&keys, block, inline, false).expect("plannable");
+                    let bound = from_totals(n, 16, short.max(long), total, block, inline)
+                        .expect("boundable");
+                    let of = |r: Reserve| [r.table, r.row, r.fence, r.directory, r.bytes()];
+                    assert!(
+                        of(bound).iter().zip(of(exact)).all(|(b, e)| *b >= e),
+                        "{n} keys of {short} and {long}, inline {inline}: {bound:?} below {exact:?}"
+                    );
+                }
+            }
         }
     }
 
@@ -517,12 +591,37 @@ mod tests {
         assert!(p.finish().is_none());
     }
 
+    /// A run past what an extent addresses is sized, inline or not, as the
+    /// writer cuts it: for no fewer extents than it can be cut into.
     #[test]
-    fn a_run_past_what_an_extent_addresses_is_refused_rather_than_sized() {
-        let mut p = Planner::new(4096, 0);
-        p.push(16, 100);
-        p.push(16, MAX_RUN + 1);
-        assert!(p.finish().is_none());
+    #[cfg(target_pointer_width = "64")]
+    fn a_run_past_what_an_extent_addresses_is_sized_as_several() {
+        let max = u32::MAX as usize;
+        for run in [MAX_RUN + 1, max + 10, 5 * max] {
+            for inline in [0, usize::MAX] {
+                let keys = [(16, 100), (16, run), (16, 100)];
+                let one = for_lengths(&[(16, 100); 3], 64 << 10, inline).expect("plannable");
+                let many = for_lengths(&keys, 64 << 10, inline).expect("plannable");
+                assert!(many.table > one.table, "{run} inline {inline}");
+                assert!(many.fence >= one.fence);
+            }
+            let many = for_lengths(&[(16, 100), (16, run)], 64 << 10, 256).unwrap();
+            let bound = from_totals(2, 16, run, run + 100, 64 << 10, 256);
+            // The bound takes the bytes that may be inline at two such runs.
+            let bound = bound.unwrap();
+            assert!(bound.table >= many.table && bound.bytes() >= many.bytes());
+        }
+        // Halves of the limit and a byte: an extent each. Bytes one at a
+        // time, prefixed: two bytes a value, and no more than an extent
+        // counts.
+        assert!(extents(3 * (max / 2 + 2)) >= 3);
+        for values in [CUT_RUN, max, 3 * max] {
+            assert!(extents(values) >= (2 * values).div_ceil(max));
+            assert!(extents(values) >= values.div_ceil(CUT_RUN - 1));
+        }
+        // A run that may hold too many values for one extent, short as it is.
+        let short = |run| for_lengths(&[(3, run)], 64 << 10, 0).unwrap().table;
+        assert!(short(CUT_RUN) > short(CUT_RUN - 1));
     }
 
     #[test]

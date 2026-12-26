@@ -14,14 +14,30 @@
 //! batch acknowledged on stdout once its commit returned. The parent kills
 //! it with SIGKILL after `ACKS` acknowledgements and records every one it
 //! read.
+//!
+//! `gen.rs <out> pending <clear|cipher>` makes a store of files under
+//! `manifest_pending` instead (`pending`), without an `expected.txt`.
+//!
+//! `gen.rs <out> merging <clear|cipher>` makes a store of files as a kill
+//! leaves it between a merge's manifest and the unlink of its inputs
+//! (`merging`), without an `expected.txt`: the newer slot names the output,
+//! and the older one the inputs, which stand.
+//!
+//! `gen.rs <out> sealed <clear|cipher>` makes one as a kill leaves it behind a
+//! seal and ahead of its log file's retirement (`sealed`), of the same records.
+//!
+//! `gen.rs <out> merged <clear|cipher>` makes a store in one file closed in
+//! order after a merge (`merged`), of the same records: the older slot names
+//! the inputs, whose room in the data file still holds them.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ring::aead::{Aad, LessSafeKey, Nonce, Tag, UnboundKey, AES_256_GCM};
-use supdb::{Db, Encryption, Options, StoreCipher};
+use supdb::{Db, Encryption, Options, StoreCipher, SyncPolicy};
 
 /// AES-256-GCM as v0.1.0's `tests/common` defines it.
 pub struct Gcm(LessSafeKey);
@@ -322,9 +338,186 @@ fn child(dir: &Path, one_file: bool, cipher_on: bool) -> ! {
     unreachable!()
 }
 
+/// A store under `manifest_pending`, of two lives, whose newest slot names
+/// its one segment pending and whose older slot names nothing. It ends by
+/// `abort`, with a commit in the log behind the segment.
+fn pending(dir: &Path, cipher_on: bool) -> ! {
+    // The first life's one commit takes the log past `seal_bytes`, and the
+    // log goes on in its next file: an open keeps the last one live.
+    let opts = |seal_bytes| Options {
+        sync: SyncPolicy::EveryN(1000),
+        manifest_pending: true,
+        direct_ingest: false,
+        compact: false,
+        ..options(false, cipher_on, seal_bytes)
+    };
+    let mut db = Db::create(dir, opts(3000)).unwrap();
+    for i in 0..60 {
+        db.put(format!("sealed{i:03}").as_bytes(), &val("s", i));
+    }
+    db.commit().unwrap();
+    drop(db);
+    let mut db = Db::open(dir, opts(1 << 20)).unwrap();
+    db.seal().unwrap();
+    while dir.join("wal-00000000").exists() {
+        std::thread::yield_now();
+    }
+    db.put(b"logged", b"behind the segment");
+    db.commit().unwrap();
+    std::process::abort();
+}
+
+/// What `merging`'s store holds under key `i`, of forty.
+fn merging_record(i: usize) -> (Vec<u8>, Vec<u8>) {
+    let len = if i % 4 == 0 { 1000 } else { 100 };
+    (format!("key{i:05}").into_bytes(), vec![i as u8; len])
+}
+
+/// A partition, and a flush that seals a piece beside it and merges the two.
+/// Each file the store makes meanwhile is given a second name under `out`,
+/// which keeps what the merge unlinks, and the slots are copied behind it.
+fn merging(dir: &Path, out: &Path, cipher_on: bool) {
+    let mut db = Db::create(dir, options(false, cipher_on, 1 << 20)).unwrap();
+    let mut fill = |db: &mut Db, part: usize| {
+        for i in (part..40).step_by(2) {
+            let (k, v) = merging_record(i);
+            db.put(&k, &v);
+        }
+        db.commit().unwrap();
+    };
+    fill(&mut db, 0);
+    db.flush().unwrap();
+    std::fs::create_dir_all(out).unwrap();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                for e in std::fs::read_dir(dir).unwrap().flatten() {
+                    let n = e.file_name().into_string().unwrap();
+                    let made = ["x-", "seg-", "pcs-", "par-", "ord-"]
+                        .iter()
+                        .any(|p| n.starts_with(p));
+                    if made && !n.ends_with(".tmp") {
+                        let _ = std::fs::hard_link(e.path(), out.join(n));
+                    }
+                }
+            }
+        });
+        fill(&mut db, 1);
+        db.flush().unwrap();
+        done.store(true, Ordering::Relaxed);
+    });
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let n = e.file_name().into_string().unwrap();
+        // The lock is made by any open, and an empty run file holds nothing.
+        if !out.join(&n).exists() && n != "LOCK" && !n.starts_with("direct-") {
+            std::fs::copy(e.path(), out.join(n)).unwrap();
+        }
+    }
+    drop(db);
+    whole_by_either_slot(dir, out, cipher_on);
+}
+
+/// The store in `out` whole by either slot, to the release that wrote it.
+fn whole_by_either_slot(dir: &Path, out: &Path, cipher_on: bool) {
+    for gone in ["", "manifest", "manifest.alt"] {
+        let t = dir.with_extension("read");
+        std::fs::create_dir_all(&t).unwrap();
+        for e in std::fs::read_dir(out).unwrap().flatten() {
+            if e.file_name() != gone {
+                std::fs::copy(e.path(), t.join(e.file_name())).unwrap();
+            }
+        }
+        let db = Db::open(&t, options(false, cipher_on, 1 << 20)).unwrap();
+        for (k, v) in (0..40).map(merging_record) {
+            let mut read = Vec::new();
+            db.read_all(&k, |v| read.push(v.to_vec())).unwrap();
+            assert_eq!(read, [v], "without {gone:?}");
+        }
+        drop(db);
+        std::fs::remove_dir_all(&t).unwrap();
+    }
+}
+
+/// A partition, and a piece sealed beside it whose log file stands: the newer
+/// slot names both, and the older one the partition, the log holding the rest.
+fn sealed(dir: &Path, out: &Path, cipher_on: bool) {
+    let mut db = Db::create(dir, options(false, cipher_on, 1 << 20)).unwrap();
+    // The records of 1,000 bytes last: a sealed piece has value blocks.
+    for part in [1, 0] {
+        for i in (part..40).step_by(2) {
+            let (k, v) = merging_record(i);
+            db.put(&k, &v);
+        }
+        db.commit().unwrap();
+        if part == 1 {
+            db.flush().unwrap();
+        }
+    }
+    let slots = || ["manifest", "manifest.alt"].map(|n| std::fs::read(dir.join(n)).unwrap());
+    let before = slots();
+    db.seal().unwrap();
+    while slots() == before {
+        std::thread::yield_now();
+    }
+    db.settle().unwrap();
+    std::fs::create_dir_all(out).unwrap();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let n = e.file_name().into_string().unwrap();
+        if n != "LOCK" && !n.starts_with("direct-") {
+            std::fs::copy(e.path(), out.join(n)).unwrap();
+        }
+    }
+    drop(db);
+    whole_by_either_slot(dir, out, cipher_on);
+}
+
+/// A partition, a flush that seals a piece beside it and merges the two, and
+/// a close: one file, whose bytes at the inputs' places nothing wrote over.
+fn merged(dir: &Path, out: &Path, cipher_on: bool) {
+    let mut db = Db::create(dir, options(true, cipher_on, 1 << 20)).unwrap();
+    for part in [0, 1] {
+        for i in (part..40).step_by(2) {
+            let (k, v) = merging_record(i);
+            db.put(&k, &v);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+    }
+    db.close().unwrap();
+    std::fs::create_dir_all(out).unwrap();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let n = e.file_name().into_string().unwrap();
+        if n != "LOCK" && !n.starts_with("direct-") {
+            std::fs::copy(e.path(), out.join(n)).unwrap();
+        }
+    }
+    whole_by_either_slot(dir, out, cipher_on);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let out = PathBuf::from(&args[1]);
+    if args[2] == "pending" {
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        pending(&out.join("store"), args[3] == "cipher");
+    }
+    if args[2] == "merging" {
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        return merging(&out.join("live"), &out.join("store"), args[3] == "cipher");
+    }
+    if args[2] == "sealed" {
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        return sealed(&out.join("live"), &out.join("store"), args[3] == "cipher");
+    }
+    if args[2] == "merged" {
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        return merged(&out.join("live"), &out.join("store"), args[3] == "cipher");
+    }
     let one_file = match args[2].as_str() {
         "files" => false,
         "onefile" => true,

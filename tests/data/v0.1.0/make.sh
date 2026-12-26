@@ -27,4 +27,26 @@ for kind in files onefile; do
         rm -rf "$tmp"
     done
 done
+# The program ends itself by abort, so its exit is no word on it.
+for c in clear cipher; do
+    out="$here/pending/$c"
+    tmp="${TMPDIR:-/tmp}/supdb-v010-pending-$c-$$"
+    "$bin" "$tmp" pending "$c" || true
+    test -e "$tmp/store/wal-00000001"
+    rm -rf "$out"
+    mkdir -p "$here/pending"
+    mv "$tmp/store" "$out"
+    rm -rf "$tmp"
+done
+for s in merging sealed merged; do
+    for c in clear cipher; do
+        out="$here/$s/$c"
+        tmp="${TMPDIR:-/tmp}/supdb-v010-$s-$c-$$"
+        "$bin" "$tmp" "$s" "$c"
+        rm -rf "$out"
+        mkdir -p "$here/$s"
+        mv "$tmp/store" "$out"
+        rm -rf "$tmp"
+    done
+done
 du -sh "$here"
