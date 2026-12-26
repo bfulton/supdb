@@ -2765,13 +2765,14 @@ pub struct SealWaits {
     /// Those whose files took the copies' places once synced.
     pub copies_back: u64,
     /// Ordered indexes written behind their segments' landings, or behind
-    /// the open that composed them (`Options::ords_behind`); those never
-    /// written, their segment merged away first; those owed now; and those
-    /// written at the landing, there being no room to keep them, or let go,
-    /// refused a step of their write.
+    /// the open that composed them (`Options::ords_behind`).
     pub ords_behind: u64,
+    /// Those never written, their segment merged away first.
     pub ords_unwritten: u64,
+    /// Those owed now.
     pub ords_owed: u64,
+    /// Those written at the landing, there being no room to keep them, or
+    /// let go, refused a step of their write.
     pub ords_refused: u64,
     /// Those that met a test's hold (`Db::hold_ords_behind`).
     pub ords_held: u64,
