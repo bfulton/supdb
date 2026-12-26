@@ -671,7 +671,7 @@ block cache keeps merged copies of what scans read.
 | `src/db/options.rs`, `src/db/bounds.rs`, `src/db/modes.rs`, `src/db/stats.rs` | what a store is opened with and counts |
 | `src/db/wal.rs`, `src/db/db_log.rs` | the log |
 | `src/db/memtable.rs`, `src/db/snapshot.rs` | the live table and its ordered snapshot |
-| `src/db/segment.rs`, `src/db/segment_writer.rs`, `src/db/segment_open.rs` | a segment held, written and opened |
+| `src/db/segment.rs`, `src/db/segment_writer.rs`, `src/db/segment_open.rs`, `src/db/ords.rs` | a segment held, written, opened |
 | `src/db/merge.rs` | a merge's plan and walk |
 | `src/db/manifest.rs`, `src/db/open.rs` | the manifest, and a store's open |
 | `src/db/state.rs`, `src/db/handle.rs`, `src/db/txn.rs`, `src/db/forked.rs` | the published state, the two handles, a transaction, a fork |

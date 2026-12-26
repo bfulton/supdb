@@ -808,6 +808,7 @@ impl Maint {
         let read_ahead = self.merge_window();
         let ahead_shares = self.opts.merge_ahead_shares;
         let zfinish = self.z_finish_plan_repicked();
+        let waited = self.waited_for;
         let job_inputs = inputs.clone();
         let kept_fences = fences.clone();
         let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -848,6 +849,7 @@ impl Maint {
                 read_ahead,
                 ahead_shares,
                 zfinish,
+                waited,
             });
             // A test's hold before the landing (`Db::hold_merge_landing`),
             // the merge's outputs written and their directory fsynced.
@@ -1353,7 +1355,7 @@ impl Maint {
             let keeps_keys = kept_keys.next_if(|n| *n == name).is_some();
             let random = self.opens_random();
             let mut out = Seg::open(
-                &self.dir,
+                self.shared.home(&self.dir),
                 name,
                 random,
                 self.opts.read_advice != ReadAdvice::Normal,

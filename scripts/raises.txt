@@ -815,3 +815,5 @@ tests/data/couplings.txt	src/db.rs cipher test	168	170	slot_words: every word of
 tests/data/couplings.txt	src/db.rs crypt test	104	107	slot_words: every word of a slot sealed again under the store's key by the vault's seam
 tests/data/couplings.txt	src/db.rs vault::tests test	60	61	slot_words: every word of a slot sealed again under the store's key by the vault's seam
 tests/data/couplings.txt	src/db.rs vault::shown code	5	6	the open's refusal of a slot that names a segment ending past what it covers names the segment by its label under a cipher
+tests/data/hidden.txt	Options::ords_behind	0	1	a segment's ordered index written behind its landing: off in the tests that hold a landing with its index, and the arm the suite is to price the shape by
+tests/data/couplings.txt	src/db.rs unlent/unlend code	44	45	an ordered index written behind its landing waits on the device holding nothing of the cache

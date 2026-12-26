@@ -803,6 +803,7 @@ impl Db {
                 snap_lean_builds: AtomicU64::new(0),
                 snap_refreshes: AtomicU64::new(0),
                 next_seg: AtomicU64::new(next_seg),
+                ords: std::sync::Arc::new(OrdsOwed::new(&opts, dir)),
                 seal_counts: SealCounts::default(),
                 drain_steps: DrainSteps::new(),
                 in_seal: AtomicUsize::new(0),
@@ -2651,19 +2652,26 @@ impl Db {
             jobs.push(std::sync::Mutex::new((name.as_str(), made)));
         }
         let advise_ord = opts.read_advice != ReadAdvice::Normal;
+        // An index the open composes again is written behind it, as a
+        // landing's is.
+        let ords = std::sync::Arc::new(OrdsOwed::new(&opts, dir));
+        let home = Home {
+            dir,
+            ords: Some(&ords),
+        };
         let open_one = |(name, made): (&str, Option<(BlockedBloom, Tombs)>)| -> Result<_> {
             let checks = opts.segment.checksums;
             let read = |made: Option<_>| match made {
                 // A piece this open made of a run, a moment ago.
                 Some(fact) => {
-                    Seg::open_landed(dir, name, starts_random, advise_ord, checks, Some(fact))
+                    Seg::open_landed(home, name, starts_random, advise_ord, checks, Some(fact))
                 }
                 // A segment the open checked a moment ago, its key section
                 // verified by that read: opened as one this process has
                 // read, under every check (`Seg::open`'s `verify_index`), so
                 // that nothing checks it again.
                 None if checked.iter().any(|n| n == name) => Seg::open_full(
-                    dir,
+                    home,
                     name,
                     starts_random,
                     advise_ord,
@@ -2672,7 +2680,7 @@ impl Db {
                     None,
                 ),
                 None => Seg::open(
-                    dir,
+                    home,
                     name,
                     starts_random,
                     advise_ord,
@@ -3162,6 +3170,7 @@ impl Db {
             snap_lean_builds: AtomicU64::new(0),
             snap_refreshes: AtomicU64::new(0),
             next_seg: AtomicU64::new(next_seg),
+            ords,
             seal_counts: SealCounts::default(),
             drain_steps: DrainSteps::new(),
             in_seal: AtomicUsize::new(0),

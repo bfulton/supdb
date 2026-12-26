@@ -100,7 +100,7 @@ fn sparse(bytes: Vec<u8>, want: &Pairs) {
 }
 
 fn open(dir: &Path, name: &str) -> Result<Seg> {
-    Seg::open_copied(dir, name, false, false, true, None, None)
+    Seg::open_copied(Home::at(dir), name, false, false, true, None, None)
 }
 
 /// Whether a mapping of a file of `dir` lies at `at`.
@@ -265,7 +265,7 @@ fn damaged(dir: PathBuf, name: String, sum: Option<u32>) {
     let mid = bad.len() / 2;
     bad[mid] ^= 1;
     std::fs::write(&ord, &bad).unwrap();
-    let seg = Seg::open_copied(&dir, &name, false, false, true, None, sum).unwrap();
+    let seg = Seg::open_copied(Home::at(&dir), &name, false, false, true, None, sum).unwrap();
     assert!(
         seg.ord_rebuilt && !seg.copied(),
         "one of the two is no copy"

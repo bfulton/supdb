@@ -1307,7 +1307,7 @@ impl Db {
                 // Before the segment's own rename, so that whoever finds
                 // the segment finds its index too, under one name or the
                 // other (`Seg::open_landed`).
-                let ordf = write_ord_ahead(&dir, &name, &ord)?;
+                let ordf = shared.home(&dir).land_ord(&name, &ord)?;
                 shared.drain_steps.stamp(4);
                 vault::rename(tmp.as_path(), dir.join(&name))?;
                 shared.drain_steps.stamp(5);

@@ -141,6 +141,9 @@ pub(super) const SEAL_HOLD_SYNC: u16 = 256;
 /// thread returned (`Db::hold_landing_slot`).
 #[cfg(feature = "testing")]
 pub(super) const SEAL_HOLD_SLOT: u16 = 512;
+/// The segment work held with indexes to write behind their landings and
+/// none of them begun (`Db::hold_ords_behind`).
+pub(super) const SEAL_HOLD_ORDS: u16 = 1024;
 
 /// A test's holds on the merge (`Shared::merge_hold`): the merge thread
 /// held before it returns its outputs; a planned merge made to wait for the
@@ -1449,6 +1452,12 @@ pub(super) struct Maint {
     /// (`write_slot`) and every move of `slot` follows such a write; a
     /// publish before that sync writes the same slot, over it.
     pub(super) slot_sync_due: Option<vault::File>,
+    /// The ordered indexes landed and not written yet (`OrdsOwed`): due as
+    /// soon as nothing lands, a drain having been answered; and since when
+    /// the store has been at rest, where none has, and the live table and
+    /// its length then (`Maint::ords_look`).
+    pub(super) ords_due: bool,
+    pub(super) ords_rest: Option<(std::time::Instant, (usize, usize))>,
     /// Whether the newest slot written is not known durable: written and
     /// its fdatasync owed (`slot_sync_due`), failed, or not reached. Set at
     /// every slot's write and cleared where `slot` lands, so that a merge

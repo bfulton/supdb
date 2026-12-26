@@ -83,6 +83,7 @@ impl Maint {
             self.sweep_spares();
             self.unlink_owed();
             self.run_spare_look();
+            self.ords_look();
             std::thread::park_timeout(self.poll_floor());
         }
         self.sweep_spares();
@@ -169,6 +170,7 @@ impl Maint {
                 drop(op);
             }
             MaintJob::Ask(ask, reply) => {
+                let drained = matches!(ask, MaintAsk::Drain { .. });
                 let out = self.answer(ask);
                 // A failed sync or barrier kept here, before this thread
                 // writes anything more or the writer reads the answer
@@ -187,6 +189,8 @@ impl Maint {
                 if let Err(e) = self.sync_owed_slot(true) {
                     self.post(e);
                 }
+                self.ords_due |= drained;
+                self.ords_look();
             }
             #[cfg(feature = "testing")]
             MaintJob::Pause(..) => unreachable!("taken by the loop, before a pin"),
@@ -255,7 +259,8 @@ impl Maint {
                 self.join_z_finishes();
                 self.z_join_asks();
                 self.z_raw_settle();
-                self.sync_owed_slot(true)
+                self.sync_owed_slot(true)?;
+                self.pay_ords()
             }
             MaintAsk::Checkpoint(dest) => {
                 // Every seal landed and durable, and the slot a drain left
@@ -263,6 +268,7 @@ impl Maint {
                 // nothing lands while this thread links it.
                 self.join_seal(false)?;
                 self.sync_owed_slot(true)?;
+                self.pay_ords()?;
                 // The checkpoint's own syncs are of the caller's directory:
                 // a failed one lost nothing of the store's and is the
                 // checkpoint's answer, once (`vault::unmarked`), where a
@@ -622,6 +628,7 @@ impl Maint {
             // put back a step at a time (`quiet_look`).
             && self.quiet.is_empty()
             && self.retiring_tmps.is_empty()
+            && (stopped || !self.shared.ords.any())
             && (stopped || self.open_plan.is_none()))
         {
             return false;
@@ -1031,10 +1038,13 @@ impl Maint {
         for name in names {
             let seg = self.dir.join(name);
             let ord = Db::ord_name_for(name)?;
-            // Under its temp name until its sync has answered.
-            let tmp = vault::len(self.dir.join(format!("{ord}.tmp")));
-            bytes +=
-                vault::len(seg).ok()? + tmp.or_else(|_| vault::len(self.dir.join(ord))).ok()?;
+            bytes += vault::len(seg).ok()?;
+            // One in memory already is lent as it is, and no copy made.
+            if self.shared.ords.of(&ord).is_none() {
+                // Under its temp name until its sync has answered.
+                let tmp = vault::len(self.dir.join(format!("{ord}.tmp")));
+                bytes += tmp.or_else(|_| vault::len(self.dir.join(ord))).ok()?;
+            }
         }
         let bytes = usize::try_from(bytes).ok()?;
         if bytes > self.opts.seal_bytes {
@@ -1085,7 +1095,7 @@ impl Maint {
             // walk of every record. The walk and the row's check were three
             // quarters of the segment work's time over an ordered load,
             // inside the sync the load ends in.
-            let (dir, random) = (&self.dir, self.opens_random());
+            let (dir, random) = (self.shared.home(&self.dir), self.opens_random());
             let advise_ord = self.opts.read_advice != ReadAdvice::Normal;
             let checks = self.opts.segment.checksums;
             let fact = facts.get(i).cloned().flatten();
@@ -1363,6 +1373,8 @@ impl Maint {
         }
         self.join_finishes();
         let _ = self.sync_owed_slot(true);
+        // Kept where it fails, which the close answers (`Db::close_ended`).
+        let _ = self.pay_ords();
         self.one_look(true);
     }
 
@@ -1556,6 +1568,8 @@ impl Maint {
             manifest_seq,
             slot,
             slot_sync_due: None,
+            ords_due: false,
+            ords_rest: None,
             slot_unsynced: false,
             slot_covers: covered_seq,
             retiring_wals,
@@ -3268,7 +3282,11 @@ impl Maint {
         };
         let claimed = live.binary_search(&fields).is_ok();
         if !claimed {
-            self.unlink_retired(self.dir.join(Db::ord_name(fields.0, fields.1)));
+            let ord = Db::ord_name(fields.0, fields.1);
+            if self.shared.ords.forget(&ord) {
+                SealCounts::add(&self.shared.seal_counts.ords_unwritten, 1);
+            }
+            self.unlink_retired(self.dir.join(ord));
         }
         // A form file is named by the same two fields and claimed by the same
         // test: a promotion keeps them, so the retired name and the live one
@@ -4204,7 +4222,7 @@ impl Maint {
             let random = self.opens_random();
             let first_read = |checks| {
                 Seg::open_first_read(
-                    &self.dir,
+                    self.shared.home(&self.dir),
                     new,
                     random,
                     self.opts.read_advice != ReadAdvice::Normal,
@@ -4215,7 +4233,7 @@ impl Maint {
             };
             let plain = || {
                 Seg::open_full(
-                    &self.dir,
+                    self.shared.home(&self.dir),
                     new,
                     random,
                     self.opts.read_advice != ReadAdvice::Normal,

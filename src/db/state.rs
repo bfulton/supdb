@@ -1279,6 +1279,9 @@ pub(super) struct Shared {
     /// What the segment work did, wherever it runs: see `SealWaits`, and
     /// the nanoseconds of each landing and each merge's landing.
     pub(super) seal_counts: SealCounts,
+    /// The ordered indexes landed or composed by an open whose files are
+    /// not written yet (`Options::ords_behind`).
+    pub(super) ords: std::sync::Arc<OrdsOwed>,
     /// A flush's drain stamped step by step (`SUPDB_DRAIN_STEPS`).
     pub(super) drain_steps: DrainSteps,
     /// Seals handed to the segment work and not yet durable, and whether a
