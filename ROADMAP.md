@@ -597,9 +597,13 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   calls `malloc_trim`, which gives an arena's pages back under that arena's
   lock, and a writer that allocates in it waits. Under `strace`, which makes
   each call longer, four runs of five at a million keys held the writer 87 to
-  306 ms in a `futex`; how long it waits with no tracer is not measured. Done
-  when it is, and either no commit waits over 60 ms by it or the price is
-  stated in `bench/DESIGN.md`.
+  306 ms in a `futex`. With no tracer, by stacks sampled in the process with a
+  program that is not in this tree, the few longest commits of ten-minute runs
+  of mixed reads and writes under 3.5 GiB waited on it, and none did in the
+  shape of `bench/examples/beside_scans.rs writes 3000000 50 128 DIR` under 276
+  MiB, where the long commits wait for a seal to land. Done when no commit waits
+  over 60 ms by it, counted by a program in this tree, or the price is stated in
+  `bench/DESIGN.md`.
 - **The look for a landing's room waits for frees handed over before it.** The
   trim thread frees what it was given, unlinked files among it, and then looks
   (`trim_loop`). Done when the ask and the look are stamped at a landing under a
@@ -1244,11 +1248,14 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   `tests/zpages.rs`). No drop is repeated without end (`DROP_ASKS`,
   `REDROP_ASKS`). Done when the look counts what is on its way, and a count
   under a bound says whether what the drops leave is worth taking.
-- **The free lists count against a stated memory.** Beside handles that
-  scan, a store of a stated memory holds up to its half again and more in the
-  allocator's free lists between two trims: 250 MiB resident for 128 stated,
-  78 of it tables and 57 other bytes in use. Done when the free lists are
-  drawn from the stated memory or stay under a tenth of it.
+- **The free lists count against a stated memory.** Beside handles that scan, a
+  store of a stated memory holds up to its half again and more in the
+  allocator's free lists between two trims: 250 MiB resident for 128 stated, 78
+  of it tables and 57 other bytes in use. In a group of 276 MiB 3 of 24 runs
+  with 128 stated are killed (`bench/examples/beside_scans.rs writes 3000000 50
+  128 DIR` at `bab8981e4`), and whether by these lists is not known. Done when
+  it is, and the free lists are drawn from the stated memory or stay under a
+  tenth of it.
 - **A sample's costs follow the values.** The compact form's costs are of
   the last sample, and a store is sampled again only when it suspects: values
   that turn cheaper to decode keep the dearer line until then.
