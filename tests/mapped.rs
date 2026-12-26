@@ -105,7 +105,7 @@ fn a_closed_store_under_a_cipher_holds_no_memory_file() {
     let opts = || Options {
         encryption: supdb::Encryption::Cipher(cipher.clone()),
         seal_bytes: 256 << 10,
-        ..common::defaults()
+        ..Options::default()
     };
     let key = |k: u32| format!("key-{k:08}").into_bytes();
     for round in 0..2 {

@@ -6,7 +6,7 @@
 
 mod capped;
 mod common;
-use capped::{capped_store, hold_to, merging, piece_in, until, until_planned, Held};
+use capped::{capped_store, hold_to, merging, piece_in, until, Held};
 use common::seg_names;
 use supdb::Db;
 
@@ -44,9 +44,8 @@ fn a_plan_that_collects_a_landing_plans_again_from_the_landed_store() {
     db.hold_merge_landing(true);
     let piece = |db: &mut Db, keys: &[Vec<u8>]| piece_in(db, &fences, &all, keys);
     for _ in 0..4 {
-        let plans = db.seal_waits().plans;
         piece(&mut db, &keys);
-        until_planned(&db, plans, 1);
+        until("the seal's landing", &|| !db.in_flight().0);
     }
     assert_eq!(db.stats().merges_in_flight, 1);
     let first = merging(&d, &fences, &all, &mut seen);
