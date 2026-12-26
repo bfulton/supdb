@@ -38,13 +38,15 @@ for c in clear cipher; do
     mv "$tmp/store" "$out"
     rm -rf "$tmp"
 done
-for c in clear cipher; do
-    out="$here/merging/$c"
-    tmp="${TMPDIR:-/tmp}/supdb-v010-merging-$c-$$"
-    "$bin" "$tmp" merging "$c"
-    rm -rf "$out"
-    mkdir -p "$here/merging"
-    mv "$tmp/store" "$out"
-    rm -rf "$tmp"
+for s in merging sealed; do
+    for c in clear cipher; do
+        out="$here/$s/$c"
+        tmp="${TMPDIR:-/tmp}/supdb-v010-$s-$c-$$"
+        "$bin" "$tmp" "$s" "$c"
+        rm -rf "$out"
+        mkdir -p "$here/$s"
+        mv "$tmp/store" "$out"
+        rm -rf "$tmp"
+    done
 done
 du -sh "$here"

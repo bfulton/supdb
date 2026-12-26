@@ -2806,8 +2806,9 @@ pub struct SealWaits {
     /// stood beside headers naming past the slot, and none otherwise.
     pub log_dry_walks: u64,
     /// Bytes of segments the open read whole before it removed a file that
-    /// may have held the same records: what a merge a crash cut short of its
-    /// last step wrote, and nothing where no such file stood.
+    /// may have held the same records, or wrote over an older version's slot
+    /// that did not name them: what a merge a crash cut short of its last step
+    /// wrote, and nothing where no such file or slot stood.
     pub open_read_whole: u64,
     pub freeze_ns: u64,
     /// Freezes by the tables frozen ahead of them, none to
