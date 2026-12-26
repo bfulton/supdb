@@ -625,9 +625,12 @@ fn view_checked(page: &[u8]) -> Result<PageView<'_>, ZError> {
 /// record and no second one there, and the keys end where the first payload
 /// begins. The rest of a changed directory is caught at the decode, whose
 /// length the payload no longer fits, at a record's parse, or where a group's
-/// records do not end with its bytes, and the page leaves service there. A
-/// group of whole images whose first rank alone changed is not caught by a
-/// read that begins inside it and ends short of its end. Every view the store
+/// records do not end with its bytes, and the page leaves service there. Two
+/// changes are not caught: a group of whole images whose first rank alone
+/// changed, by a read that begins inside it and ends short of its end; and a
+/// group's key in the directory, which steers a search alone, so that a read
+/// can look in the group beside and answer that a stored key is absent. A
+/// store opened again checks each page anew. Every view the store
 /// takes of a verified page is this one (`ZFile::view`).
 pub fn view_trusted(page: &[u8]) -> Result<PageView<'_>, ZError> {
     view_with(page, false)

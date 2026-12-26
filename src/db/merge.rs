@@ -2399,8 +2399,8 @@ pub(super) struct SealCounts {
     /// The times the greatest key was counted again from every segment and
     /// table (`Db::recount_max_key`).
     pub(super) max_key_counts: AtomicU64,
-    /// Drains answered once their seal was readable, with its fsync and
-    /// its manifest left to the segment work's loop
+    /// Drains answered once their seal's segments were in place, with its
+    /// landings, its fsync and its manifest left to the segment work's loop
     /// (`Options::drain_answers_readable`).
     pub(super) drains_early: AtomicU64,
     /// Seals published from copies of their segments in memory, their syncs
@@ -2756,7 +2756,8 @@ pub struct SealWaits {
     /// The times a dropped batch had the greatest key counted again from
     /// every segment and table: only one that had raised it.
     pub max_key_counts: u64,
-    /// Drains answered once their seal was readable
+    /// Drains answered once their seal's segments were in place, with the
+    /// rest left to the segment work's loop
     /// (`Options::drain_answers_readable`).
     pub drains_early: u64,
     /// Seals published from copies of their segments in memory ahead of

@@ -746,11 +746,10 @@ pub(super) struct FormsState {
     pub(super) shed_seed: std::cell::Cell<u64>,
     /// Keys written since the last scan on the block path, as (key offset,
     /// key length, created) in the live memtable's arena, with a run of
-    /// writes to one key recorded once. A write used to seek the key in its
-    /// partition to drop the block it lands in; the suite's ycsb-A, which
-    /// follows a scan phase, paid that seek twice an update and lost a fifth.
-    /// The next scan drops and files the distinct keys at once, and a mix
-    /// that never scans never pays.
+    /// writes to one key recorded once. The next scan drops the blocks they
+    /// land in and files the distinct keys at once: a write that sought its
+    /// key in its partition to drop the block itself would pay that seek in
+    /// a mix that never scans.
     pub(super) pending: std::cell::RefCell<Vec<(u32, u32, bool, u32)>>,
     /// Writes read from a table's log, as `pending` holds them, that the
     /// table has been frozen since: each list with its table, whose arena
@@ -1195,8 +1194,6 @@ pub(super) struct LooseWal {
     pub(super) file: vault::File,
 }
 
-/// A store, open for writing: the one writer, which also reads
-/// (`Db::reader` makes a handle for another thread).
 /// A store open for reading and writing, by one owner.
 ///
 /// `Db::create` makes one and `Db::open` opens one. A write is staged until
