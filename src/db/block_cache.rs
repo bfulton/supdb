@@ -1154,14 +1154,6 @@ impl SparseBlock {
         let (len, value) = run.split_first_chunk()?;
         (u32::from_le_bytes(*len) as usize == value.len()).then_some(value)
     }
-    /// `each_value` of a key that holds none or several. Out of line, so that
-    /// the walk of the deltas has no loop inside its own to keep its place
-    /// on the stack for.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn values_of<F: FnMut(&[u8])>(&self, e: &DeltaEnt, f: &mut F) {
-        self.each_value(e, f);
-    }
     pub(super) fn each_value<F: FnMut(&[u8])>(&self, e: &DeltaEnt, mut f: F) {
         let run = &self.vals[e.run.0 as usize..(e.run.0 + e.run.1) as usize];
         let mut p = 0usize;
@@ -1969,8 +1961,7 @@ mod delta_values_tests {
 
     /// Runs of no value, of one, of an empty one and of several, among them
     /// two whose first is empty or as long as the other with its length: only
-    /// the lone ones are answered by the compare, and each hands out what the
-    /// loop does.
+    /// the lone ones are answered by the compare, with what the loop hands out.
     #[test]
     fn a_delta_of_one_value_alone_is_answered_by_the_compare() {
         let runs: [&[&[u8]]; 9] = [
@@ -2001,11 +1992,9 @@ mod delta_values_tests {
         for (e, run) in blk.ents.iter().zip(runs) {
             let lone = blk.one_value(e);
             assert_eq!(lone, (run.len() == 1).then(|| run[0]), "{run:?}");
-            let (mut looped, mut out) = (Vec::new(), Vec::new());
+            let mut looped = Vec::new();
             blk.each_value(e, |v| looped.push(v.to_vec()));
-            blk.values_of(e, &mut |v: &[u8]| out.push(v.to_vec()));
             assert_eq!(looped, run, "{run:?}");
-            assert_eq!(out, run, "{run:?}");
         }
     }
 }

@@ -1866,9 +1866,8 @@ impl<'s> BuildCtx<'s> {
     /// emitted, which is every one after the first block.
     ///
     /// Never inlined, so that the loop has the registers to itself, as
-    /// `CachedBlock::walk` does, and a key of one value handed over with no
-    /// loop inside this one: with either gone its count and its place were
-    /// read back from the stack at every entry.
+    /// `CachedBlock::walk` does, and a key of one value, the common one,
+    /// handed over by a compare ahead of the loop over several.
     #[inline(never)]
     pub(super) fn walk_deltas<F: FnMut(&[u8], &[u8])>(
         &self,
@@ -1904,7 +1903,7 @@ impl<'s> BuildCtx<'s> {
             let k = blk.key(e);
             match blk.one_value(e) {
                 Some(v) => f(k, v),
-                None => blk.values_of(e, &mut |v: &[u8]| f(k, v)),
+                None => blk.each_value(e, |v| f(k, v)),
             }
             seen += usize::from(e.holds_values());
             if e.same {
