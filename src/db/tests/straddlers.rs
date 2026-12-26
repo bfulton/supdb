@@ -61,6 +61,10 @@ const KEYS: u32 = 24_000;
 /// and of each other's, and the newer ones values and tombstones over theirs,
 /// at the fences and beside them among the rest.
 fn straddled(name: &str, opts: Options) -> Straddled {
+    straddled_of(name, opts, key)
+}
+
+fn straddled_of(name: &str, opts: Options, key: fn(u32) -> Vec<u8>) -> Straddled {
     let dir = std::env::temp_dir().join(format!("supdb-next-strad-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
@@ -381,4 +385,86 @@ fn a_newer_piece_that_begins_below_an_older_one_stands_after_it() {
     let ages: Vec<u64> = run.iter().map(|p| p.seq).collect();
     assert_eq!(ages, [newest, newest + 1], "oldest first");
     assert!(run[1].lo < run[0].lo, "premise: the newer begins below");
+}
+
+/// Keys no head tells apart from the five hundred of their group, and of two
+/// lengths: a search among them asks the records.
+fn tied(k: u32) -> Vec<u8> {
+    let long = if k % 500 == 7 { "x" } else { "" };
+    format!("{:02}-of-a-group-{:03}{long}", k / 500, k % 500).into_bytes()
+}
+
+/// A scan over a piece that reaches past its range, a record of which just
+/// below the range's end does not read, is refused or whole, whichever
+/// record it is and wherever the scan ends: never one that lacks what the
+/// piece holds between that record and the end.
+#[test]
+fn a_lost_record_below_a_range_end_is_no_end_of_the_piece() {
+    use std::os::unix::fs::FileExt;
+    let opts = Options {
+        zpages: ZPages::Off,
+        scan_block_cache: false,
+        one_file: false,
+        key_check: KeyCheck::Never,
+        ..Options::default()
+    };
+    let s = straddled_of("lost", opts, tied);
+    let (mut refused, mut whole) = (0, 0);
+    let all = fences(&s.db);
+    for fence in all.iter().step_by(all.len() / 4) {
+        // The oldest piece on both sides of the fence.
+        let (seg, end) = {
+            let _in = s.db.r.entered();
+            let st = s.db.r.state();
+            let on_both = |q: &&std::sync::Arc<Seg>| q.lo < *fence && q.may_reach(fence);
+            let Some(q) = st.segs[st.parts..].iter().find(on_both) else {
+                continue;
+            };
+            (q.clone(), q.raw().seek(fence))
+        };
+        let path = s.dir.join(&seg.name);
+        let bytes = std::fs::read(&path).unwrap();
+        let dir = directory(&bytes);
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        for lost in end - 6..end {
+            let slot = dir + 4 * lost;
+            let gone = 0xffff_fff0u32.to_le_bytes();
+            file.write_all_at(&gone, slot as u64).unwrap();
+            assert!(seg.raw().key_at(lost).is_none(), "premise: it is lost");
+            let below = s.model.range(..fence.clone()).rev().take(12);
+            let froms: Vec<Vec<u8>> = below.map(|(k, _)| k.clone()).collect();
+            for from in &froms {
+                for limit in 1..14 {
+                    let want: Vec<(Vec<u8>, Vec<u8>)> = s
+                        .model
+                        .range(from.clone()..)
+                        .take(limit)
+                        .flat_map(|(k, vs)| vs.iter().map(|v| (k.clone(), v.clone())))
+                        .collect();
+                    let mut got = Vec::new();
+                    match s
+                        .db
+                        .scan(from, limit, |k, v| got.push((k.to_vec(), v.to_vec())))
+                    {
+                        Ok(_) => {
+                            assert!(got == want, "rank {lost} of {end} lost, {from:?}, {limit}");
+                            whole += 1;
+                        }
+                        Err(_) => refused += 1,
+                    }
+                }
+            }
+            file.write_all_at(&bytes[slot..slot + 4], slot as u64)
+                .unwrap();
+        }
+    }
+    assert!(refused > 100 && whole > 100, "premise: {refused}, {whole}");
+    s.end();
+}
+
+/// Where the key section's directory lies in a segment's file
+/// (`docs/layout.md`).
+fn directory(bytes: &[u8]) -> usize {
+    let word = |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap()) as usize;
+    word(24) + word(word(24) + 80)
 }

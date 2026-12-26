@@ -2086,6 +2086,16 @@ impl Reader {
         // at the range's upper fence, sought once here, which is where the
         // next range's seek finds it. With no partition, every piece.
         let aligned = self.state().l0_aligned;
+        // Where the search stops at a record that does not read, the ones
+        // behind it may be below the fence too: no end then, so that the
+        // walk comes to that record in this range and refuses it.
+        let range_end = |s: &Seg, to: &[u8]| {
+            let key_at = |r| s.raw().key_at(r);
+            match s.ord.seek_exact(s.cursor_from(to), key_at) {
+                (rank, None) if key_at(rank).is_none() => s.blob.keys(),
+                (rank, _) => rank,
+            }
+        };
         let seek_l0 = |pi: usize, from: &[u8]| -> Vec<Cur> {
             let to = parts.get(pi).and_then(|p| p.hi.as_deref());
             let to = to.filter(|_| !aligned);
@@ -2096,7 +2106,7 @@ impl Reader {
                     let seek = |at| s.ord.seek(s.cursor_from(at), |r| s.raw().key_at(r));
                     let rank = seek(from);
                     let end = match to {
-                        Some(to) if s.may_reach(to) => seek(to),
+                        Some(to) if s.may_reach(to) => range_end(s, to),
                         _ => s.blob.keys(),
                     };
                     Cur {
