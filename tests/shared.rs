@@ -31,7 +31,7 @@ fn options(seal_bytes: usize) -> Options {
 }
 
 /// Every value of `k`, oldest first, through `db`.
-fn values(db: &Db, k: &[u8]) -> Vec<Vec<u8>> {
+fn values(db: &supdb::Reader, k: &[u8]) -> Vec<Vec<u8>> {
     let mut got = Vec::new();
     db.read_all(k, vf(&mut |v| got.push(v.to_vec())))
         .unwrap_or_else(|e| panic!("read of {:?}: {e}", String::from_utf8_lossy(k)));
@@ -2664,6 +2664,38 @@ enum LetGo {
     ScanPut,
 }
 
+/// A snapshot is its handle's and no thread's: one taken on this thread is
+/// let go on another, or goes with its handle there.
+#[test]
+fn a_snapshot_is_let_go_and_dropped_on_another_thread() {
+    let d = scratch("snapshot-moves");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    for drops in [false, true] {
+        db.put(b"k", b"0");
+        db.commit().unwrap();
+        let r = db.reader().unwrap();
+        r.snapshot();
+        db.put(b"k", b"1");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let r = r;
+                assert_eq!(values(&r, b"k"), vec![b"0".to_vec()], "{drops}");
+                if !drops {
+                    r.release();
+                    assert_eq!(values(&r, b"k"), vec![b"1".to_vec()]);
+                }
+            });
+        });
+        db.put(b"k", b"2");
+        db.flush().unwrap();
+        assert_eq!(values(&db, b"k"), vec![b"2".to_vec()]);
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A freeze waits out a write made inside an operation that began under a
 /// snapshot, once the snapshot has been let go there: the slot's pin is the
 /// snapshot's still, and the write is in flight all the same. The write is
@@ -3399,6 +3431,41 @@ fn another_threads_read_of_a_key_an_rmw_writes_over_waits_for_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A value a read-modify-write is too long to write over in place is put
+/// beside the old one: no overwrite is counted, and another thread's read
+/// made while the closure runs waits for nothing and reads the new value
+/// whole, as the closure is given the old one.
+#[test]
+fn a_long_value_an_rmw_replaces_is_put_beside_the_old_one() {
+    let _w = Watchdog::arm("a read beside a long value's rmw waited on it");
+    let d = scratch("rmw-beside");
+    let db = Db::create(&d, options(1 << 20)).unwrap();
+    let (r, other) = (db.reader().unwrap(), db.reader().unwrap());
+    // Held, so that an overwrite in place would wait for good.
+    db.reader().unwrap().hold_rewrites(true);
+    for len in [257, 1000] {
+        let key = [b"long-", &(len as u32).to_be_bytes()[..]].concat();
+        let (first, second) = (vec![b'a'; len], vec![b'b'; len]);
+        assert!(r.put(&key, &first).unwrap());
+        let mut given = Vec::new();
+        assert!(r
+            .rmw(&key, &second, |v| {
+                given.push(v.to_vec());
+                let (reads, key) = (db.reader().unwrap(), &key);
+                let read = std::thread::scope(|s| {
+                    s.spawn(move || handle_values(&reads, key)).join().unwrap()
+                });
+                assert_eq!(read, vec![second.clone()], "{len} bytes");
+            })
+            .unwrap());
+        assert_eq!(r.rewrites_made(), 0, "{len} bytes in place");
+        assert_eq!(given, vec![first], "{len} bytes: the value replaced");
+        assert_eq!(handle_values(&other, &key), vec![second], "{len} bytes");
+    }
+    drop((r, other, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A handle past the reader table's first 256 slots writes the shared
 /// table as any handle does: its slot's count of shared writes is in the
 /// chunk the table made beside its slot (`Grown::reach`).
@@ -3505,7 +3572,7 @@ fn a_callback_asks_anything_of_the_store_and_waits_for_nothing() {
                 db.sync().unwrap();
                 other.release();
                 // Refused in a store under a cipher, and at once.
-                match db.checkpoint(&copies.join(call)) {
+                match db.checkpoint(copies.join(call)) {
                     Ok(()) => assert!(!what.contains("cipher"), "{what}"),
                     Err(e) => assert!(
                         what.contains("cipher") && e.kind() == supdb::ErrorKind::Unsupported,

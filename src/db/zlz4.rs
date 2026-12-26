@@ -65,7 +65,8 @@ pub struct Effort {
     /// Zero: the shortest path over the longest match at every position.
     /// Else the lazy parse: a match taken where none of the next `lazy`
     /// positions starts a longer one, and the positions it covers only
-    /// inserted, searched by nothing.
+    /// inserted, searched by nothing. A match is asked no further ahead
+    /// than its own length, whatever this says.
     pub lazy: u32,
     /// Under the lazy parse, the positions inside a match of `skip_min` or
     /// more taken are not inserted either, but for the last `RESUME`
@@ -241,9 +242,11 @@ impl Encoder {
             // longer by more than the `k - 1` literals more it leaves, and
             // the steps after it are asked in turn. The positions are asked
             // in order, so each is searched once and after every position
-            // before it is in its chain.
+            // before it is in its chain. None past the match is asked: the
+            // search goes on at its end, and a position already in its chain
+            // finds itself there, a match at no distance.
             'ahead: loop {
-                for k in 1..=e.lazy as usize {
+                for k in 1..=(e.lazy as usize).min(len) {
                     if s + k > last_start {
                         break 'ahead;
                     }
@@ -868,6 +871,8 @@ unsafe fn decompress_in_with<const FLAT: u8>(
                 || unsafe { fast_loop::<true>(src, len, dst, &mut ip, &mut op, 0, olim, olim)? }
         } else if readable >= FAST_IN {
             let ilim = (readable - FAST_IN).min(len - 1);
+            // SAFETY: as above, with the reads bounded by `ilim`, `FAST_IN`
+            // short of the readable bytes, in place of the padding.
             unsafe { fast_loop::<false>(src, len, dst, &mut ip, &mut op, ilim, olim, olim)? }
         } else {
             false
@@ -1011,6 +1016,8 @@ unsafe fn decompress_more_with<const FLAT: u8>(
                     }
             } else if readable >= FAST_IN {
                 let ilim = (readable - FAST_IN).min(len - 1);
+                // SAFETY: as above, with the reads bounded by `ilim`, `FAST_IN`
+                // short of the readable bytes, in place of the padding.
                 unsafe { fast_loop::<false>(src, len, dst, &mut ip, &mut op, ilim, olim, ostop)? }
             } else {
                 false
@@ -1074,7 +1081,7 @@ unsafe fn fast_loop<const PADDED: bool>(
     // A long match's room: thirty-two bytes of moves past its end.
     let mlim = oend - 32;
     let (mut ip, mut op) = (*ipr, *opr);
-    // SAFETY, for the whole loop: the caller's room, and each move's source
+    // SAFETY: for the whole loop, the caller's room, and each move's source
     // in `dst` ends at or before its destination starts (`offset >= 8` for
     // a move of eight, `>= 16` for sixteen, `step >= 8` in `near_copy`).
     unsafe {
@@ -1335,7 +1342,7 @@ unsafe fn flat_loop(
     loop {
         let sp = src.as_ptr();
         let dp = dst.as_mut_ptr();
-        // SAFETY, for the turns: a turn starts at `op <= flim`, so its run's
+        // SAFETY: a turn starts at `op <= flim`, so its run's
         // move ends at `op + 64` and its match's at `op + lit + 64`, inside
         // `dst` with `lit <= 64`; it reads at most four bytes past its token
         // before the run is bounded, and its run's move ends sixty-four past
@@ -1719,6 +1726,34 @@ mod tests {
         }
     }
 
+    /// However far ahead the lazy parse is told to look, what it writes
+    /// decodes: a block of short matches is where the look passed the match
+    /// taken and the next search met its own position.
+    #[test]
+    fn a_lazy_parse_that_looks_past_its_match_writes_a_block_that_decodes() {
+        let mut r = Rng(0x1A2);
+        let mut enc = Encoder::new();
+        for lazy in (1..=8).chain([64, u32::MAX]) {
+            for round in 0..if cfg!(miri) { 2 } else { 50 } {
+                let c: Vec<u8> = (0..300).map(|_| r.below(4) as u8).collect();
+                let mut out = vec![0u8; max_output(c.len())];
+                let e = Effort {
+                    lazy,
+                    ..Effort::SHIPPED
+                };
+                let n = enc.compress_into(&c, &mut out, e).unwrap();
+                assert!(n < c.len(), "lazy {lazy}: the case has matches");
+                let mut back = vec![0u8; c.len()];
+                assert_eq!(
+                    decompress_into(&out[..n], &mut back),
+                    Ok(c.len()),
+                    "lazy {lazy}, round {round}"
+                );
+                assert!(back == c, "lazy {lazy}, round {round}");
+            }
+        }
+    }
+
     #[test]
     fn every_case_decodes_to_its_input_under_every_effort() {
         let mut enc = Encoder::new();
@@ -2048,15 +2083,8 @@ mod tests {
                     let mut ours = vec![0u8; room];
                     let mut theirs = vec![0u8; room];
                     let a = decompress_into(&d, &mut ours);
-                    // `lz4_flex`'s decode of a damaged block can offset its
-                    // output pointer two past the output's end when the
-                    // output is the whole allocation (`duplicate_overlapping`,
-                    // `while output_ptr.add(1) < dst_ptr_end`), which Miri
-                    // refuses though nothing is read or written there, so a
-                    // run under Miri holds this decoder to itself alone.
-                    let f =
-                        (!cfg!(miri)).then(|| lz4_flex::block::decompress_into(&d, &mut theirs));
-                    if let (Ok(n), Some(Ok(m))) = (a, f) {
+                    let f = lz4_flex::block::decompress_into(&d, &mut theirs);
+                    if let (Ok(n), Ok(m)) = (a, f) {
                         both += 1;
                         assert_eq!(n, m, "the decoded lengths");
                         assert!(ours[..n] == theirs[..m], "the decoded bytes");

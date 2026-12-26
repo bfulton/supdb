@@ -57,7 +57,7 @@ fn opts() -> Options {
         sync: SyncPolicy::Always,
         publish_in_background: false,
         direct_ingest: false,
-        ..Options::default()
+        ..common::defaults()
     }
 }
 

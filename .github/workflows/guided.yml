@@ -1,0 +1,79 @@
+name: guided
+
+# The coverage-guided fuzzers of the engine's readers over a build in which
+# every checksum matches (scripts/check.sh guided: scripts/guided.sh, which
+# names the targets and is asked for them here), a job a target. After every
+# merge to main (main.yml) and by hand. What a run finds is the job's
+# artifact: a crash's input, and the corpus the run grew. A failure turns main
+# red (main.yml).
+
+on:
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: 'Minutes a target'
+        required: false
+        default: '120'
+  workflow_call:
+    inputs:
+      minutes:
+        type: string
+        default: '120'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  targets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.targets.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The targets scripts/guided.sh names
+        id: targets
+        run: |
+          set -eo pipefail
+          targets=$(sh scripts/guided.sh targets | jq -R . | jq -sc .)
+          [ "$targets" != "[]" ]
+          echo "targets=$targets" >> "$GITHUB_OUTPUT"
+
+  guided:
+    needs: targets
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.targets.outputs.targets) }}
+    runs-on: ubuntu-24.04
+    # Two builds under the sanitizer, the red input's and the tree's, and the
+    # minutes of the run.
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The toolchain rust-toolchain.toml names, the one the local gate runs
+      # under; no workflow names a version or a channel of its own.
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      # The nightly the tsan job installs and cargo-fuzz, each named once, in
+      # its script.
+      - name: The nightly, and cargo-fuzz for it
+        run: sh scripts/deps.sh guided
+      - name: The fuzzer
+        env:
+          GUIDED_TARGET: ${{ matrix.target }}
+          GUIDED_MINUTES: ${{ inputs.minutes || '120' }}
+        run: sh scripts/check.sh guided
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: guided-${{ matrix.target }}
+          path: target/guided/out/
+          if-no-files-found: error

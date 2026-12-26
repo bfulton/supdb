@@ -292,6 +292,8 @@ pub fn read(
         };
         Ok(bytes as u64)
     };
+    // The appends of a duet's two sides end apart.
+    crate::duet::meet();
     let t = now();
     let reads = crate::run::stretch(t, reads, min, |_, more| {
         if clocked {

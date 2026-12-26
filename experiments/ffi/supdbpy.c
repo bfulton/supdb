@@ -6,8 +6,9 @@
  * as py-lmdb's buffers=True does, and with the same care asked of its
  * caller: the view holds no reference to the store and is valid only while
  * the borrow it wraps is (`supdb_capi_get_borrow`) -- only over a store
- * flushed and not committed to since, whose own thread otherwise frees
- * what a view names at any moment; and, for a key with more than one
+ * settled (`flush`) and not committed to since, whose own thread otherwise
+ * frees what a view names at any moment; until the next read, for a value
+ * decoded out of a compact form; and, for a key with more than one
  * value, whose first value the ABI copies into the handle, until the next
  * read on the handle. Built by run.sh. */
 #define PY_SSIZE_T_CLEAN
