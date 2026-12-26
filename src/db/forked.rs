@@ -33,7 +33,7 @@ struct Opened(*const Shared);
 unsafe impl Send for Opened {}
 
 /// `OPEN`'s guard across a `fork`, the door's lists of the stores it finds
-/// files for, and the list of the mapped blocks (`blocks::hold_live`): taken
+/// files for, and the lists of the mapped blocks (`blocks::hold_live`): taken
 /// before it and let go after it on both sides, so the child's copy of each
 /// list is a whole one, and none is held there by a thread it does not have.
 struct Across(std::cell::UnsafeCell<Option<Lists>>);

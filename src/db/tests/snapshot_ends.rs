@@ -3080,6 +3080,38 @@ fn forms_handed_over_are_no_pins_to_answer_for() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What waits for the thread that frees is bounded, however long that thread
+/// is at something else: past the bound a sweep frees what it finds itself.
+#[test]
+fn a_sweep_frees_its_own_past_what_waits_for_the_thread() {
+    let (dir, db) = fixture("aside-most", threaded());
+    let sh = db.shared.clone();
+    let waits = || {
+        let given = &sh.retired_forms.given_bytes;
+        given.load(AtomicOrdering::Relaxed)
+    };
+    form_swept(&sh, FREED_HERE);
+    assert!(sh.trim_thread.get().is_some(), "premise: started");
+    crate::bytes::wait_for("nothing waiting", || waits() == 0);
+    hold_frees(&sh, true);
+    FORMS_FREED.set(0);
+    for _ in 0..GIVEN_MOST / (4 << 20) {
+        form_swept(&sh, 4 << 20);
+    }
+    assert_eq!((waits(), FORMS_FREED.get()), (GIVEN_MOST, 0), "handed over");
+    for n in 1..4 {
+        form_swept(&sh, 4 << 20);
+        assert_eq!((waits(), FORMS_FREED.get()), (GIVEN_MOST, n));
+    }
+    hold_frees(&sh, false);
+    crate::bytes::wait_for("the frees", || waits() == 0);
+    form_swept(&sh, 4 << 20);
+    assert_eq!(FORMS_FREED.get(), 3, "the thread's again");
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A trim thread that a panic ended is handed nothing more: a sweep frees
 /// what it finds itself, and the close what the thread was handed.
 #[test]
