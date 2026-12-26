@@ -91,6 +91,9 @@ the open, and refuses a newer one by its version.
   by their deletes, with no `flush` asked for.
 - A partition of large values is cut by its bytes, near
   `Options::partition_bytes`.
+- A read beside a load in random order asks only the unmerged segments that reach
+  its key's partition. One such segment cut at bounds a merge had since moved made
+  every read ask, and every scan walk, all of the store's.
 - An `open` of a large store checks its segments on several cores.
 - A store under a cipher writes only as many merge outputs and form files at
   once as an eighth of its memory limit holds, and at least one. A form file's
