@@ -1414,7 +1414,10 @@ impl Db {
 
     /// The seal phase decomposed; see `SealWaits`.
     pub fn seal_waits(&self) -> SealWaits {
-        self.shared.seal_counts.waits()
+        SealWaits {
+            ords_owed: self.shared.ords.len() as u64,
+            ..self.shared.seal_counts.waits()
+        }
     }
 
     /// Tables a `sync` handed to a seal without a freeze, replaced by the
@@ -2035,6 +2038,16 @@ impl Db {
     #[doc(hidden)]
     pub fn hold_owed_slot(&self, on: bool) {
         self.set_seal_hold(SEAL_HOLD_OWED_SLOT, on);
+    }
+
+    /// A test's: while `on`, the ordered indexes the store writes behind
+    /// their landings (`Options::ords_behind`) wait in memory, the segment
+    /// work with them, so that what a crash finds without them can be
+    /// looked at. A settle, a checkpoint and the close wait for the release.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_ords_behind(&self, on: bool) {
+        self.set_seal_hold(SEAL_HOLD_ORDS, on);
     }
 
     /// A test's: how many slots drains left owed their fdatasync while

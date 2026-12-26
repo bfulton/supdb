@@ -2250,6 +2250,24 @@ pub struct Options {
     /// Linux: those publish behind their syncs. Off, every flush does.
     #[doc(hidden)]
     pub drain_lands_copied: bool,
+    /// A seal's ordered index, and that of a merge a flush waits for, is
+    /// written behind its landing: kept in memory, which the segment's
+    /// readers read, and written, synced and named by the segment work once
+    /// a flush has been answered and nothing lands or merges, or the store
+    /// has rested a moment, or a `settle`, a checkpoint or the close asks. One an open composes again is written so too. The
+    /// index's own sync was a round trip of the device in every load's last
+    /// flush, for a file the store can do without: a store that dies before
+    /// the write composes the index again at its next open, and a segment
+    /// merged away before it never has one written. A write, a sync or a
+    /// rename of one that fails is kept as a seal's is (`SyncPolicy`).
+    ///
+    /// Up to 16 MiB of them stand in memory; one past that is written at its
+    /// landing. So is every one under a cipher, in a store kept in one file,
+    /// off Linux, under `KeyCheck::Never`, whose open may compose none, and
+    /// where the segment work has no thread (`publish_in_background`). Off,
+    /// every one is.
+    #[doc(hidden)]
+    pub ords_behind: bool,
     /// A flush over writes no sync has covered pays the sync it owes on
     /// the writer's thread while the seal thread writes the segment --
     /// the frames of the log, the files and runs left loose before it and
@@ -4532,6 +4550,7 @@ impl Default for Options {
             drain_names_partition: true,
             drain_answers_readable: true,
             drain_lands_copied: true,
+            ords_behind: true,
             drain_syncs_beside: true,
             #[cfg(feature = "testing")]
             close_readable_inline: true,

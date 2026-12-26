@@ -2941,15 +2941,14 @@ mod store_format {
         db.commit().unwrap();
         db.hold_seal_durable(true);
         db.seal().unwrap();
-        // The seal's segment renamed into place, and its ordered index,
-        // which has its name once synced: until then a copy may find it
-        // under neither of its two names.
+        // The seal's segment renamed into place, its ordered index in
+        // memory until the seal has landed (`Options::ords_behind`).
         let renamed = |d: &Path| {
             let names: Vec<String> = std::fs::read_dir(d)
                 .unwrap()
                 .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
                 .collect();
-            names.iter().any(|n| n.ends_with(".sup")) && names.iter().any(|n| n.ends_with(".oidx"))
+            names.iter().any(|n| n.ends_with(".sup"))
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !renamed(&d) {

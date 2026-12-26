@@ -810,3 +810,5 @@ tests/data/hidden.txt	Options::drain_lands_copied	0	1	an early flush published f
 tests/data/couplings.txt	src/db.rs sealed log/manifest test	14	17	cipher_holes: a slot's place that no log has, or that its file ends short of, sealed under the store's key by hand
 tests/data/couplings.txt	src/db.rs vault::Place test	7	8	cipher_holes: a slot's place that no log has, or that its file ends short of, sealed under the store's key by hand
 tests/data/couplings.txt	src/db.rs sealed log/manifest code	16	17	a place a slot says is held to the sealed header's length before a walk of the log takes it
+tests/data/hidden.txt	Options::ords_behind	0	1	a segment's ordered index written behind its landing: off in the tests that hold a landing with its index, and the arm the suite is to price the shape by
+tests/data/couplings.txt	src/db.rs unlent/unlend code	44	45	an ordered index written behind its landing waits on the device holding nothing of the cache

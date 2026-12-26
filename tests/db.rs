@@ -3093,6 +3093,9 @@ fn a_runs_piece_carries_its_facts_wherever_it_is_finished() {
         Options {
             partition_on_flush: false,
             promote: false,
+            // At its landing, the merge held keeping one owed from its file
+            // (`tests/ords_behind.rs` has the crash before it).
+            ords_behind: false,
             ..opts.clone()
         },
     )
@@ -3327,6 +3330,8 @@ fn a_segment_whose_ordered_index_is_missing_or_damaged_rebuilds_it_at_open() {
     }
     db.commit().unwrap();
     db.flush().unwrap();
+    // The indexes are written behind the flush (`Options::ords_behind`).
+    db.settle().unwrap();
     let segs = seg_names(&d);
     let ords = ord_names(&d);
     assert_eq!(
@@ -3436,6 +3441,8 @@ fn a_blocks_first_segments_ordered_index_is_bound_to_the_row_it_wrote() {
     }
     db.commit().unwrap();
     db.flush().unwrap();
+    // The indexes are written behind the flushes (`Options::ords_behind`).
+    db.settle().unwrap();
     let (segs, ords) = (seg_names(&d), ord_names(&d));
     assert!(ords.len() >= 2, "premise: a piece beside the run: {segs:?}");
     assert!(
@@ -32541,7 +32548,11 @@ fn a_seal_handed_on_the_way_to_a_sleep_is_landed() {
     // state a look is owed for (`Maint::one_look`), so the loop is not at
     // rest where the hold lets it go and takes the seal at its next turn,
     // never past the flag.
-    let opts = common::files(common::options());
+    let opts = Options {
+        // An index owed keeps the loop from the sleep as a file's look does.
+        ords_behind: false,
+        ..common::files(common::options())
+    };
     // A sleep with no deadline is the controller's (`an_idle_store_sleeps_until_woken`):
     // elsewhere the loop keeps the memory look's clock, and a job read over
     // waits for the clock's next look, which the premise below would not

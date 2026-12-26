@@ -752,6 +752,7 @@ src/db.rs	Maint::front_failed	unlent/unlend	code	1	stays	the join of a seal that
 src/db.rs	Maint::join_merge	unlent/unlend	code	1	stays	the join of a merge, which reads its inputs into the cache as it runs, holds nothing of it
 src/db.rs	Maint::join_z_finishes_slow	unlent/unlend	code	1	stays	the wait for the form files' finishes and their rewarm holds nothing of the cache they rest at
 src/db.rs	Maint::one_look	unlent/unlend	code	1	stays	the data file's sync in a store kept in one waits on the device holding nothing of the cache
+src/db.rs	Maint::pay_ords	unlent/unlend	code	1	stays	an ordered index written behind its landing waits on the device holding nothing of the cache
 src/db.rs	Maint::publish_unsynced	unlent/unlend	code	1	stays	a slot's syncs wait on the device holding nothing of the cache
 src/db.rs	Maint::seal_placed_wait	unlent/unlend	code	1	stays	a drain's wait for a seal's segments holds nothing of the cache
 src/db.rs	Maint::z_join_asks	unlent/unlend	code	1	stays	the naps of a settle's wait for the form files it asked for hold nothing of the cache
