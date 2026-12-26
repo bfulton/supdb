@@ -29,19 +29,20 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   scans that never come. Done when updates a second and the p99 of a commit
   read level or ahead of `rocksdb-tuned` in both orders, with the reader no
   slower.
-- **The reader beside a writer under a bound.** At three million keys under 1
-  GiB the default trails its own arm without the block cache in updates, 0.87 of
-  `supdb-nocache`'s in both of two sittings, and its commits' tails are longer:
-  the p99 1.09 and 1.17 times, the p99.9 1.53 and 1.28. Why is not known. Its
-  reads are 1.02 and 0.75 of that arm's, unresolved (`bench ab --arms
-  supdb,supdb-nocache --size 3000000 --bound 1073741824 --passes load,lag,beside
-  --reps 3` at `aa413301c`). Beside `lmdb-nordahead` in the same shape it makes
-  36 and 29 times the updates, and its reads are 1.57 and 0.93, unresolved too.
-  Its own reads ran from 0.76 to 1.43 million a second over the four sittings,
-  where both other arms repeat within about two in a hundred. The README's table
-  still has the older rows' figure, which goes out with them. Done when what
-  separates the default's sittings is named, and its updates, tails and reads
-  are level with `supdb-nocache`'s in two sittings.
+- **The reader beside a writer under a bound.** (GAP: these figures are from
+  before the point reads' cure, and are read again on the settled head.) At
+  three million keys under 1 GiB the default trails its own arm without the
+  block cache in updates, 0.87 of `supdb-nocache`'s in both of two sittings, and
+  its commits' tails are longer: the p99 1.09 and 1.17 times, the p99.9 1.53 and
+  1.28. Why is not known. Its reads are 1.02 and 0.75 of that arm's, unresolved
+  (`bench ab --arms supdb,supdb-nocache --size 3000000 --bound 1073741824
+  --passes load,lag,beside --reps 3` at `aa413301c`). Beside `lmdb-nordahead` in
+  the same shape it makes 36 and 29 times the updates, and its reads are 1.57
+  and 0.93, unresolved too. Its own reads ran from 0.76 to 1.43 million a second
+  over the four sittings, where both other arms repeat within about two in a
+  hundred. The README's table still has the older rows' figure, which goes out
+  with them. Done when what separates the default's sittings is named, and its
+  updates, tails and reads are level with `supdb-nocache`'s in two sittings.
 - **An open that reads what it needs.** An open after a crash is slower than
   LMDB's at every size, by about a hundred times at three million keys after
   an ordered load and three hundred after a shuffled one, and slower than
