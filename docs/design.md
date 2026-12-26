@@ -59,8 +59,8 @@ It departs from a textbook LSM-tree in five ways, each known from elsewhere.
 | **The page cache is the buffer pool, and readers use epochs.** Files are read through `mmap` ([the objections](#reading-through-a-mapping)). A read pins an epoch and follows one pointer to an immutable version, with no lock and no reference count. | LMDB; [epoch-based reclamation](https://www.cl.cam.ac.uk/techreports/UCAM-CL-TR-579.html) (Fraser, 2004) |
 
 This engine adds the choice of its partitions' layout while it runs, from the
-faults it measures, keeping the original beside the second layout, and
-pricing the switch by [ski rental](https://arxiv.org/abs/2002.05808).
+faults it measures, keeping the original beside the second layout, and pricing
+the switch by [ski rental](https://arxiv.org/abs/2002.05808).
 
 The store pays in bytes on disk.
 [`bench/DESIGN.md`](../bench/DESIGN.md#acceptable-losses) gives every quantity
@@ -171,8 +171,8 @@ records or `Options::inline_bytes` is 0:
   holding the key and either its values or where they lie; every n-th key
   copied out, to start a search; a directory of the records' offsets; the hash
   table; and a row of checksums;
-- the **blocks**, which hold the values too large for a record. A block packs the runs of many keys
-  and is checksummed by the chunk;
+- the **blocks**, which hold the values too large for a record. A block packs
+  the runs of many keys and is checksummed by the chunk;
 - the **block table**, which says where each block lies.
 
 The hash table has 8-byte slots, each a tag and the offset of the key's
@@ -351,9 +351,8 @@ every 64th entry is in memory, the directory and the records.
 | above that, to about 9 GiB | 8.75% of *D* | the estimated file size over 4 × `Options::l0_trigger` |
 | past it | about 0.8 GiB | a table's records at a quarter of the index's limit, 1 GiB (`MemTable::recs_bound`), 32 bytes of each overhead |
 
-No committed row measures this model yet. Take new keys drawn
-uniformly, and merges that keep up: each takes four pieces beside a partition
-and writes both.
+No committed row measures this model yet. Take new keys drawn uniformly, and
+merges that keep up: each takes four pieces beside a partition and writes both.
 
 ```text
  bytes merged per new byte   = 1 + D / (4 M_t)      2.8 to 3.9 for D of 8 MiB to 9 GiB
@@ -419,9 +418,10 @@ wrongly.
 
 ### How a form is chosen
 
-A controller (`ZSelect` in `src/db/zselect.rs`; [measured](measurements.md#forms)) sets the gate under
-`ZPages::Auto`, the default. It weighs decoding against page faults, and
-is handed the time and its inputs, so a test feeds it a trace.
+A controller (`ZSelect` in `src/db/zselect.rs`;
+[measured](measurements.md#forms)) sets the gate under `ZPages::Auto`, the
+default. It weighs decoding against page faults, and is handed the time and its
+inputs, so a test feeds it a trace.
 
 | input | where it comes from |
 |---|---|
