@@ -544,6 +544,13 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   cached blocks an upkeep pass copies under a reader's pin, counted once it
   publishes. Done when the owner is named by count and fifty runs in a row
   end.
+- **A small stated memory is passed by the store's own count.** At 64 MiB and
+  under (`Options::memory_budget`), a cache that a handle grew and then left
+  idle is kept, two tables at the least size they are cut to take what is left
+  and more, and the store counts more than was stated. Two ways: a table whose
+  first blocks are smaller under a small statement, or a cache that grows only
+  into what two such tables leave. Done when a test over every size from 24 MiB
+  up counts nothing past the statement.
 - **Commits of whole seconds beside a long scan under a small stated
   memory.** What a caller's pin holds of the tables replaced is left out
   of the next tables' room (`Standing::replaced`), so beside a scan that
@@ -1250,6 +1257,12 @@ Work on what holds the engine, not on the engine itself.
 - **The tools in Rust.** Most of `scripts/` and `bench/scripts/` is shell and
   Python, the gates' verdicts included. Done when only what installs the
   toolchain is, with `scripts/layout.py` still linking nothing of the crate.
+- **A second value size in the duet.** Its passes store values of 100 bytes
+  alone. A key with more than `Options::inline_bytes` of them lies in a block,
+  and only `multi`, keys of eight values, reads any: by point reads. A scan over
+  blocks and a value too long for a record are timed by no check before a merge.
+  Done when both are judged beside the others, and one build reads level with
+  itself on each.
 - **What a duet cannot time.** `perf` runs both builds on one CPU ([The
   duet](bench/DESIGN.md#the-duet)), so nothing fails a merge that slows
   threads that contend, readers beside a writer, a cold read, a cold open or a
