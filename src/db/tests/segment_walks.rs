@@ -1259,3 +1259,82 @@ fn a_writers_snapshot_loses_the_table_that_landed_across_a_freeze() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// The walk of a block's deltas where every record is rewritten, sixteen of
+/// them and more, against the values the deltas were made of: keys of no
+/// value, of one, of two and of eight, in turn and at random, from any key
+/// and to any limit, a key of no value counted in none.
+#[test]
+fn a_walk_of_a_full_block_of_deltas_hands_out_every_value() {
+    // `empty` cuts partitions of fewer keys than a block.
+    let (db, d) = empty("full-deltas", Options::default());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    let mut db = Db::create(&d, Options::default()).unwrap();
+    (0..CACHE_BLOCK as u32).for_each(|k| db.put(&key(k), b"replaced"));
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut draw = |n: usize| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        (rng >> 32) as usize % n
+    };
+    let _op = db.op();
+    let seg = db.segs()[0].clone();
+    assert_eq!(seg.raw().keys(), CACHE_BLOCK, "premise: a whole block");
+    for round in 0..40 {
+        let n = [16, 17, 33, CACHE_BLOCK][round % 4];
+        let mut blk = SparseBlock::default();
+        let mut model: Vec<(Vec<u8>, Vec<Vec<u8>>)> = Vec::new();
+        for r in 0..n {
+            let count = [0, 1, 2, 8][if round < 8 { r % 4 } else { draw(4) }];
+            let values: Vec<Vec<u8>> = (0..count)
+                .map(|v| vec![(r * 8 + v) as u8; [0, 1, 4, 100, 300][draw(5)]])
+                .collect();
+            let k = seg.raw().key_at(r).unwrap().to_vec();
+            let (kat, vat) = (blk.keys.len() as u32, blk.vals.len() as u32);
+            blk.keys.extend_from_slice(&k);
+            for v in &values {
+                blk.vals.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                blk.vals.extend_from_slice(v);
+            }
+            blk.ents.push(DeltaEnt {
+                key: (kat, k.len() as u32),
+                cut: r as u32,
+                same: true,
+                run: (vat, blk.vals.len() as u32 - vat),
+            });
+            model.push((k, values));
+        }
+        for (from, limit) in [(0, usize::MAX), (0, 1 + draw(n)), (draw(n), 1 + draw(n))] {
+            let cursor = if from == 0 {
+                &[][..]
+            } else {
+                &model[from].0[..]
+            };
+            let want: Vec<_> = (model[from..].iter())
+                .filter(|(_, vs)| !vs.is_empty())
+                .take(limit)
+                .collect();
+            let want_out: Vec<(Vec<u8>, Vec<u8>)> = (want.iter())
+                .flat_map(|(k, vs)| vs.iter().map(|v| (k.clone(), v.clone())))
+                .collect();
+            let mut out = Vec::new();
+            let mut pr = PartReader::new(&db.r, &seg);
+            let seen = db
+                .build_ctx()
+                .walk_deltas(&mut pr, from..n, &blk, cursor, limit, |k, v| {
+                    out.push((k.to_vec(), v.to_vec()))
+                })
+                .unwrap();
+            assert_eq!(seen, want.len(), "round {round}, from {from} to {limit}");
+            assert!(out == want_out, "round {round}, from {from} to {limit}");
+        }
+    }
+    drop((_op, seg));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
