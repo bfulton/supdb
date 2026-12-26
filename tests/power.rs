@@ -13321,3 +13321,39 @@ fn a_cut_at_each_step_of_a_checkpoint_over_owed_indexes_loses_nothing() {
         }
     }
 }
+
+/// A checkpoint made while a merge runs that nobody waits for, which keeps
+/// the indexes owed from their write (`Maint::ords_look`), writes them
+/// first: its own open composes none.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_checkpoint_beside_a_merge_has_every_index_owed() {
+    let opts = Options {
+        partition_on_flush: false,
+        l0_trigger: 2,
+        ..Owes::Merge.opts(SyncPolicy::Always)
+    };
+    let d = scratch("ords-owed-merge");
+    let to = common::scratch_name("ords-owed-merge-to");
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.hold_merge_start(true);
+    // Each over the range of the one before it, so that they are merged.
+    for from in [0, RUN / 2] {
+        db.delete(b"o00000!");
+        ordered_commits(&mut db, from, from + RUN / 2).unwrap();
+        db.flush().unwrap();
+    }
+    common::wait_for("the merge begun", || db.in_flight().1);
+    let owed = db.seal_waits().ords_owed;
+    assert!(owed > 0, "premise: an index owed beside the merge");
+    db.checkpoint(&to).unwrap();
+    assert!(db.in_flight().1, "premise: the merge held through it");
+    db.hold_merge_start(false);
+    db.settle().unwrap();
+    drop(db);
+    let (held, rebuilt) = owed_and_reopened(&to, &opts, RUN, "the checkpoint");
+    assert_eq!((held, rebuilt), (RUN, 0));
+    for d in [&d, &to] {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
