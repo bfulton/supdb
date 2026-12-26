@@ -9737,57 +9737,6 @@ mod tests {
         assert!(coded > 0, "a record-coded group in the page");
     }
 
-    /// A page's directory may change after its check: a payload with the page
-    /// after it is what [`PageView::payload`] hands out, or none where the
-    /// directory names bytes past the page, whichever bit of an offset or a
-    /// length changed.
-    #[test]
-    fn a_payload_and_the_rest_of_a_changed_page_is_its_payload_or_none() {
-        let bytes: Vec<u8> = (0..800u32).map(|i| (i * 7) as u8).collect();
-        let keys: Vec<Vec<u8>> = (0..5u8).map(|j| vec![b'k', j]).collect();
-        // One block a group, the group verbatim, and the record coding.
-        for (kind, stored, coded) in [
-            ("block", false, false),
-            ("stored", true, false),
-            ("records", false, true),
-        ] {
-            let groups: Vec<PageGroup> = (keys.iter().enumerate())
-                .map(|(j, key)| PageGroup {
-                    count: 3,
-                    payload: &bytes[..800 - 40 * j],
-                    ulen: (800 - 40 * j) as u32,
-                    stored,
-                    coded,
-                    key,
-                })
-                .collect();
-            let mut page = [0u8; ZPAGE];
-            encode_page(&mut page, 9, &groups, 0x5eed).unwrap();
-            let (mut offsets, mut lengths) = (0, 0);
-            for g in 0..groups.len() {
-                for bit in 0..32 {
-                    let at = ZHDR + g * ZDIR_ENTRY + D_COFF + bit / 8;
-                    page[at] ^= 1 << (bit % 8);
-                    // A view refuses a first payload that is not where the
-                    // keys end.
-                    if let Ok(v) = view_trusted(&page) {
-                        for j in 0..v.groups() {
-                            let rest = v.payload_and_rest(j).map(|(r, n)| &r[..n]);
-                            assert_eq!(rest, v.payload(j), "{kind}: group {g}, bit {bit}, of {j}");
-                        }
-                        let e = v.group(g).unwrap();
-                        let (coff, clen) = (usize::from(e.coff), usize::from(e.clen));
-                        offsets += usize::from(coff > ZPAGE);
-                        lengths += usize::from(coff <= ZPAGE && clen > ZPAGE - coff);
-                    }
-                    page[at] ^= 1 << (bit % 8);
-                }
-            }
-            assert!(offsets > 0, "{kind}: premise: an offset past the page");
-            assert!(lengths > 0, "{kind}: premise: a length past the page");
-        }
-    }
-
     /// A stored group whose directory entry changed under a verified page, so
     /// that its two lengths differ: refused where it is copied out, wherever
     /// the page lies, and no reader takes the process down.

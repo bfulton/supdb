@@ -33,8 +33,7 @@ fn a_builds_verify_is_the_segments() {
         .find(|n| n.ends_with(".sup"))
         .expect("a segment");
     let store = std::sync::Arc::new(crate::flatindex::StoreChecks::default());
-    let open =
-        |k: KeyCheck| Seg::open(Home::at(&dir), &piece, false, false, true, k, &store).unwrap();
+    let open = |k: KeyCheck| Seg::open(&dir, &piece, false, false, true, k, &store).unwrap();
 
     let seg = open(KeyCheck::AtOpen);
     assert!(matches!(seg.build_verify(&store), zfile::KeyVerify::No));
@@ -213,7 +212,7 @@ fn a_phase_ended_before_the_list_is_held_advises_nothing() {
     let np = r.state().parts;
     assert!(np >= 1, "premise: a partition");
     let left = || {
-        r.scan_enters(0);
+        r.scan_enters(0, true);
         let listed = r.shared.near().len();
         assert_eq!(
             r.segs()[0].near.load(AtomicOrdering::Relaxed),
@@ -272,7 +271,7 @@ fn a_segment_put_back_is_let_go_outside_the_lists_lock() {
     db.settle().unwrap();
     let r = db.reader().unwrap();
     r.shared.advice.store(0, AtomicOrdering::Relaxed);
-    r.scan_enters(0);
+    r.scan_enters(0, true);
     // And one that has ended already.
     r.shared.near().insert(0, std::sync::Weak::new());
     r.shared.advice.store(ADVICE_FAR, AtomicOrdering::Relaxed);
@@ -305,16 +304,8 @@ fn a_quiet_stretchs_advice_goes_on_to_the_segment_that_replaces_one() {
     db.with_maint(|m| {
         let open = |m: &Maint, name: &str| {
             let checks = &m.shared.store_checks;
-            Seg::open(
-                Home::at(&m.dir),
-                name,
-                true,
-                true,
-                true,
-                KeyCheck::Never,
-                checks,
-            )
-            .map(std::sync::Arc::new)
+            Seg::open(&m.dir, name, true, true, true, KeyCheck::Never, checks)
+                .map(std::sync::Arc::new)
         };
         let old = open(m, &m.segs()[0].name)?;
         let new = open(m, &old.name)?;

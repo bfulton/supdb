@@ -135,9 +135,6 @@ pub(super) struct StoreBytes {
     /// The bytes of the forms the builder ahead has made and the writer has
     /// not taken (`FormsMade`).
     pub(super) forms_made: AtomicUsize,
-    /// The bytes of the ordered indexes in memory with no file behind them
-    /// yet (`OrdHeld`), and of the ones there was no room to write.
-    pub(super) ords: AtomicUsize,
     /// The handles' memos of decoded groups (`zfile::ZMemo`), the writer's
     /// and the store's own threads' among them, each at the most it may
     /// come to from its first group to its handle's drop (`grant_memo`);
@@ -175,37 +172,6 @@ impl FormsMade {
 impl Drop for FormsMade {
     fn drop(&mut self) {
         self.taken(self.bytes);
-    }
-}
-
-/// An ordered index in memory, in the store's count of them
-/// (`StoreBytes::ords`) until its file is put in its place or the last of
-/// its readers has gone.
-pub(super) struct OrdHeld {
-    own: std::sync::Arc<StoreBytes>,
-    bytes: AtomicUsize,
-}
-
-impl OrdHeld {
-    pub(super) fn new(own: &std::sync::Arc<StoreBytes>, bytes: usize) -> OrdHeld {
-        own.ords.fetch_add(bytes, AtomicOrdering::Relaxed);
-        OrdHeld {
-            own: own.clone(),
-            bytes: AtomicUsize::new(bytes),
-        }
-    }
-}
-
-impl crate::bytes::MapHeld for OrdHeld {
-    fn filed(&self) {
-        let held = self.bytes.swap(0, AtomicOrdering::Relaxed);
-        self.own.ords.fetch_sub(held, AtomicOrdering::Relaxed);
-    }
-}
-
-impl Drop for OrdHeld {
-    fn drop(&mut self) {
-        crate::bytes::MapHeld::filed(self);
     }
 }
 
@@ -311,7 +277,7 @@ impl StoreBytes {
     /// one of them took is in the forms' count and its cache's both, and of
     /// a memory stated a file its writer announced and reads back is in the
     /// plaintext and in what was announced: counted twice, to the safe side.
-    pub(super) fn by_owner(&self) -> [(&'static str, u64); 11] {
+    pub(super) fn by_owner(&self) -> [(&'static str, u64); 10] {
         let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed) as u64;
         let kept = |i: usize| self.pools[i].get().map_or(0, |p| p.counts().0) as u64;
         [
@@ -331,7 +297,6 @@ impl StoreBytes {
                 ld(&self.forms_kept) + ld(&self.forms_over),
             ),
             ("forms being made", ld(&self.forms_made)),
-            ("indexes owed", ld(&self.ords)),
         ]
     }
 
@@ -574,8 +539,7 @@ pub(super) struct Room {
     /// The reserve the last reading left out (`merge_reserve`).
     pub(super) reserve: AtomicU64,
     /// The seals' copies standing, in bytes and by count, and the most of
-    /// each that stood at once; the bytes with those of the copies an early
-    /// flush's segments are lent from (`LandingCopy`).
+    /// each that stood at once.
     pub(super) copies: AtomicUsize,
     pub(super) copies_n: AtomicUsize,
     pub(super) copies_peak: AtomicUsize,
@@ -604,16 +568,6 @@ pub(super) struct Room {
     /// the top last read or `SEAL_CAP_FLOOR` where that is more, at
     /// `vault::piece_standing_bytes` a piece; `usize::MAX` with no top.
     pub(super) piece_allow: AtomicUsize,
-    /// The pieces the last seal to land added: what the next is taken to
-    /// add, by the writer that pays the merges for as many (`PiecesOwed`)
-    /// and by the merge that gives them back (`Maint::cap_due`).
-    pub(super) seal_pieces: AtomicUsize,
-    /// The pieces the merges that landed gave back and the time they took
-    /// from their start to their landing, each merge's beside half of what
-    /// stood before it: twice what a merge gives back, about, and what a
-    /// piece takes (`Room::merged`).
-    pub(super) merged_pieces: AtomicU64,
-    pub(super) merged_ns: AtomicU64,
     /// The readings with the fewest pieces standing and the most, each
     /// with what the others and the kernel held at it: the store's own
     /// estimate of a piece's standing cost, for the census, beside the
@@ -657,51 +611,6 @@ pub(super) struct Room {
     pub(super) ordered_again: AtomicUsize,
 }
 
-/// What the writer waits for once more pieces stand than the room allows
-/// (`Db::pieces_over`), taken once, at the wait's start. The allowance moves
-/// with the live table's top: read again at each look, one that fell in the
-/// wait held the writer to several merges' landings where it had begun by
-/// waiting for one.
-pub(super) struct PiecesOwed {
-    /// The pieces allowed as the wait began: none is owed with these standing.
-    pub(super) allow: usize,
-    /// The pieces past which the time paid is not enough: the allowance and
-    /// what two merges give back.
-    pub(super) stop: usize,
-    /// When the merges will have taken the time a seal's pieces take them,
-    /// from the seal before.
-    pub(super) until: std::time::Instant,
-    /// The pieces one seal adds.
-    pub(super) seal: usize,
-    /// The pieces standing as the wait began, with those the tables then
-    /// frozen will add.
-    pub(super) from: usize,
-}
-
-impl PiecesOwed {
-    /// Whether the seal the writer is about to hand is paid for, `pieces`
-    /// standing now and `frozen` tables still to land: by the time, short of
-    /// the stop, and otherwise by the pieces the merges have taken, as many
-    /// as it adds. A table that lands in the wait is counted on both sides of
-    /// it, and neither ends the wait nor lengthens it.
-    pub(super) fn paid(&self, pieces: usize, frozen: usize) -> bool {
-        let standing = pieces + frozen * self.seal;
-        standing + self.seal <= self.from
-            || (standing <= self.stop && std::time::Instant::now() >= self.until)
-    }
-
-    /// How long a wait parks: `floor`, or until its time is up. Past it the
-    /// wait is for the pieces, which a landing takes.
-    pub(super) fn park(
-        owed: Option<&PiecesOwed>,
-        floor: std::time::Duration,
-    ) -> std::time::Duration {
-        owed.map(|o| o.until.saturating_duration_since(std::time::Instant::now()))
-            .filter(|left| !left.is_zero())
-            .map_or(floor, |left| floor.min(left))
-    }
-}
-
 /// The level-0 pieces among `segs`, the partitions first.
 pub(super) fn pieces_standing(segs: &[std::sync::Arc<Seg>]) -> usize {
     segs.len() - segs.partition_point(|s| s.level > 0)
@@ -725,9 +634,6 @@ impl Default for Room {
             landings: AtomicU64::new(0),
             fell: std::sync::atomic::AtomicBool::new(false),
             piece_allow: AtomicUsize::new(usize::MAX),
-            seal_pieces: AtomicUsize::new(0),
-            merged_pieces: AtomicU64::new(0),
-            merged_ns: AtomicU64::new(0),
             lo_pieces: AtomicUsize::new(usize::MAX),
             lo_held: AtomicU64::new(0),
             hi_pieces: AtomicUsize::new(0),
@@ -805,52 +711,6 @@ impl Room {
         }
         if top < SEAL_CAP_FLOOR {
             self.under_floor.fetch_add(1, AtomicOrdering::Relaxed);
-        }
-    }
-
-    /// A merge that landed `pieces` lighter after `ns`, taken into what a
-    /// piece takes. Half of what stood before is kept: one that gave back a
-    /// piece or two for the bytes of a whole partition says little of the
-    /// next, and priced by it alone a seal would wait for landings.
-    pub(super) fn merged(&self, pieces: u64, ns: u64) {
-        let at = AtomicOrdering::Relaxed;
-        self.merged_pieces
-            .store(self.merged_pieces.load(at) / 2 + pieces, at);
-        self.merged_ns.store(self.merged_ns.load(at) / 2 + ns, at);
-    }
-
-    /// What a piece takes the merges, nanoseconds: nothing before one has
-    /// landed, when they give back nothing either and the stop is the
-    /// allowance itself (`Room::owed`).
-    pub(super) fn piece_ns(&self) -> u64 {
-        let at = AtomicOrdering::Relaxed;
-        self.merged_ns.load(at) / self.merged_pieces.load(at).max(1)
-    }
-
-    /// The wait begun by a writer that finds `pieces` standing, `frozen`
-    /// tables still to land and `allow` allowed, which handed the seal before
-    /// at `handed`, a piece taking the merges `piece_ns`: more by as much as
-    /// the pieces are past what is allowed, so that they fall back to it.
-    pub(super) fn owed(
-        &self,
-        allow: usize,
-        pieces: usize,
-        frozen: usize,
-        piece_ns: u64,
-        handed: Option<std::time::Instant>,
-    ) -> PiecesOwed {
-        let at = AtomicOrdering::Relaxed;
-        let seal = self.seal_pieces.load(at).max(1);
-        let gives = usize::try_from(self.merged_pieces.load(at)).unwrap_or(usize::MAX);
-        let past = pieces as f64 / allow.max(1) as f64;
-        let handed = handed.unwrap_or_else(std::time::Instant::now);
-        let price = std::time::Duration::from_nanos((piece_ns as f64 * seal as f64 * past) as u64);
-        PiecesOwed {
-            allow,
-            stop: allow.saturating_add(gives),
-            until: handed.checked_add(price).unwrap_or(handed),
-            seal,
-            from: pieces + frozen * seal,
         }
     }
 
@@ -1041,47 +901,6 @@ impl Drop for CopyCharge {
             .copies
             .fetch_sub(self.bytes, AtomicOrdering::Relaxed);
         self.room.copies_n.fetch_sub(1, AtomicOrdering::Relaxed);
-    }
-}
-
-/// The copies in memory a drain's segments are lent from until their syncs
-/// have answered (`Maint::landing_copy`), charged to the drain's table and
-/// to the seals' copies standing until the last of them is given back. Not
-/// one of the count a reading takes the next seal's copy from, nor the
-/// largest it takes it to be: a seal makes none of these.
-pub(super) struct LandingCopy {
-    table: std::sync::Arc<blocks::Charge>,
-    room: Option<std::sync::Arc<Room>>,
-    bytes: usize,
-}
-
-impl LandingCopy {
-    pub(super) fn new(
-        table: &std::sync::Arc<blocks::Charge>,
-        room: Option<&std::sync::Arc<Room>>,
-        bytes: usize,
-    ) -> LandingCopy {
-        table.add_copy(bytes);
-        if let Some(room) = room {
-            let now = room.copies.fetch_add(bytes, AtomicOrdering::Relaxed) + bytes;
-            room.copies_peak.fetch_max(now, AtomicOrdering::Relaxed);
-        }
-        LandingCopy {
-            table: table.clone(),
-            room: room.cloned(),
-            bytes,
-        }
-    }
-}
-
-impl crate::bytes::MapHeld for LandingCopy {}
-
-impl Drop for LandingCopy {
-    fn drop(&mut self) {
-        self.table.sub_copy(self.bytes);
-        if let Some(room) = &self.room {
-            room.copies.fetch_sub(self.bytes, AtomicOrdering::Relaxed);
-        }
     }
 }
 
@@ -1462,40 +1281,14 @@ pub(super) struct MemTable {
     pub(super) recs_bound: AtomicUsize,
 }
 
-/// `Shared::read_asks`: a scan the cache did not serve asks for the
+/// `Reader::merge_asks`: a scan the cache did not serve asks for the
 /// store's partitioning (`Options::adaptive_shape`).
 pub(super) const MERGE_ASKS_SHAPE: u8 = 1;
-/// `Shared::read_asks`: such a scan asks the shared form's way out
+/// `Reader::merge_asks`: such a scan asks the shared form's way out
 /// (`Options::shares`, `Reader::leave_idle`).
 pub(super) const MERGE_ASKS_SHARE: u8 = 2;
 
-/// `Shared::read_asks`, in `COPY_BITS`: no segments to ask for, segments a read may
-/// ask for, and asked.
-pub(super) const COPY_BITS: u8 = 12;
-pub(super) const COPY_SHUT: u8 = 0;
-pub(super) const COPY_OPEN: u8 = 4;
-pub(super) const COPY_ASKED: u8 = 8;
-
-/// `COPY_BITS` of `Shared::read_asks` made `to`: by the segment work alone, beside
-/// the read that turns `COPY_OPEN` into `COPY_ASKED`, whose turn is over one
-/// way or the other: shut in the moment between, which asks for nothing. The
-/// options' bits stay.
-pub(super) fn set_copy_ask(asks: &std::sync::atomic::AtomicU8, to: u8) {
-    asks.fetch_and(!COPY_BITS, AtomicOrdering::AcqRel);
-    if to != COPY_SHUT {
-        asks.fetch_or(to, AtomicOrdering::Release);
-    }
-}
-
-/// The reads a handle makes over the table before it asks. A read of the table
-/// costs a microsecond more than one of the segment and a copy 0.3 ms a
-/// megabyte, so a copy of a load of ten thousand keys is paid for by some
-/// three hundred reads, and the syncs it stands in for take the time of
-/// thousands: few enough to lose none of that, and enough that a look or
-/// two behind a load asks for nothing.
-pub(super) const COPY_ASKS: u32 = 32;
-
-/// `Shared::read_asks` as the options resolve it at the open.
+/// `Reader::merge_asks` as the options resolve it at the open.
 pub(super) fn merge_asks_of(opts: &Options) -> u8 {
     (if opts.adaptive_shape {
         MERGE_ASKS_SHAPE
@@ -2568,12 +2361,6 @@ pub(super) struct PieceWords {
     pub(super) n: usize,
 }
 
-#[cfg(test)]
-thread_local! {
-    /// The pieces this thread's reads were handed to ask.
-    pub(super) static PIECES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
 impl PieceWords {
     /// No piece's word yet: what `ask` fills, in place. Made where the
     /// read keeps it and never moved: handed back by value from the
@@ -2593,8 +2380,6 @@ impl PieceWords {
     #[inline(always)]
     pub(super) fn ask(&mut self, l0: &[std::sync::Arc<Seg>], key: &[u8]) {
         debug_assert!(self.n == 0, "one read asks its pieces once");
-        #[cfg(test)]
-        PIECES_ASKED.with(|n| n.set(n.get() + l0.len()));
         let mut n = 0;
         for (seg, w) in l0.iter().rev().zip(self.w.iter_mut()) {
             let word = seg.word(key);

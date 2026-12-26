@@ -840,7 +840,7 @@ fn a_batch_dropped_under_the_upkeeps_pass_fails_no_check_of_it() {
         seal_max_pct: 0,
         ..Options::default()
     };
-    let mut db = Db::create(&dir, forms_room::room_to_build(opts)).unwrap();
+    let mut db = Db::create(&dir, opts).unwrap();
     for i in 0..20_000 {
         db.append(format!("z-{i:06}").as_bytes(), b"old");
     }

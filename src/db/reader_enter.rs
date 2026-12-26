@@ -2052,7 +2052,7 @@ impl Reader {
     #[inline(always)]
     pub(super) fn scan_enter(&self, pi: usize) {
         if self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FAR == 0 {
-            self.scan_enters(pi);
+            self.scan_enters(pi, false);
         }
     }
 
@@ -2065,19 +2065,25 @@ impl Reader {
     ///
     /// The phase is read under the list's lock, which a point read takes
     /// after it has set the phase: a segment is listed before that read's
-    /// last look at the list, or not advised at all.
+    /// last look at the list, or not advised at all. `first` where the scan
+    /// begins here: pieces not aligned to a partition are read whole by the
+    /// one scan, and asked of there alone.
     ///
     /// In a fill, which gives every segment the kernel's advice, they are
     /// listed and nothing is asked of the kernel: the fill may end under
     /// the scan, and leaves the listed ones their advice (`advise_fill`).
     #[cold]
     #[inline(never)]
-    pub(super) fn scan_enters(&self, pi: usize) {
+    pub(super) fn scan_enters(&self, pi: usize, first: bool) {
         if self.opts.read_advice != ReadAdvice::Adaptive {
             return;
         }
         let np = self.state().parts;
-        let pieces = self.pieces_over(np, pi);
+        let pieces = if first || self.state().l0_aligned {
+            self.pieces_over(np, pi)
+        } else {
+            &[]
+        };
         let part = self.segs()[..np].get(pi);
         // Left it already, by this scan's word or another's: no lock. One
         // being put back meanwhile is so for a phase that has ended, and the
@@ -2452,8 +2458,15 @@ impl Reader {
         lo + parts[lo..end].partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= from))
     }
 
-    /// The level-0 pieces a read of a key in partition `at` consults
-    /// (`State::pieces_over`).
+    /// The level-0 pieces a read of a key in partition `at` consults. When
+    /// every piece is aligned to a partition they are the run over `at`
+    /// alone: the pieces sort by lower fence and then by sequence, so one
+    /// range's pieces are consecutive and oldest first, and two binary
+    /// searches bound the run. Otherwise all of them, oldest first by
+    /// sequence and each answering from its own fence (`sort_segs`), as
+    /// every read did before: a walk over every piece in the store, two
+    /// fence compares each, that grew with the range count times the
+    /// pieces over a range.
     pub(super) fn pieces_over(&self, np: usize, at: usize) -> &[std::sync::Arc<Seg>] {
         self.state().pieces_over(np, at)
     }
@@ -2609,24 +2622,15 @@ impl State {
         self.segs.last().is_some_and(|s| s.is_piece())
     }
 
-    /// The level-0 pieces a read of a key in partition `at` consults,
-    /// oldest first: those whose range meets the partition's, and every
-    /// piece where no partition stands. When every piece is aligned to a
-    /// partition the pieces sort by lower fence and then by sequence, so one
-    /// range's are consecutive, and two binary searches bound them.
-    /// Otherwise the publish found them (`placed`), and one of them may
-    /// reach past the partition's range on either side.
+    /// The level-0 pieces a read of a key in partition `at` consults.
     #[inline]
     pub(super) fn pieces_over(&self, np: usize, at: usize) -> &[std::sync::Arc<Seg>] {
         let l0 = &self.segs[np..];
         // No piece at all is the store a drain left, and every read of
         // one paid the call and the two searches below to learn it: 49
         // instructions of a point read's 959, by callgrind.
-        if l0.is_empty() || at >= np {
+        if l0.is_empty() || !self.l0_aligned || at >= np {
             return l0;
-        }
-        if !self.l0_aligned {
-            return self.pieces_placed(at);
         }
         self.pieces_aligned_over(l0, at)
     }
@@ -2644,8 +2648,8 @@ impl State {
     pub(super) fn pieces_met_at(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
         let (parts, l0) = self.segs.split_at(self.parts);
         let run = match self.piece_runs.get(at) {
-            Some(&(from, to)) if self.l0_aligned => from as usize..to as usize,
-            _ => 0..l0.len(),
+            Some(&(from, to)) => from as usize..to as usize,
+            None => 0..l0.len(),
         };
         run.filter(move |&j| fences_met(parts, &l0[j].lo, &l0[j].hi).contains(&at))
     }
@@ -2677,36 +2681,18 @@ impl State {
         (from, from + l0[from..].partition_point(same))
     }
 
-    /// `parts`, `piece_runs`, `placed` and `fence_words` for sorted segments
-    /// and their `l0_aligned`.
+    /// `parts`, `piece_runs` and `fence_words` for sorted segments and
+    /// their `l0_aligned`.
     #[allow(clippy::type_complexity)]
     pub(super) fn placing(
         segs: &[std::sync::Arc<Seg>],
         l0_aligned: bool,
-    ) -> (
-        usize,
-        Vec<(u32, u32)>,
-        std::sync::Arc<[std::sync::Arc<Seg>]>,
-        std::sync::Arc<[(u128, u8)]>,
-    ) {
+    ) -> (usize, Vec<(u32, u32)>, std::sync::Arc<[(u128, u8)]>) {
         let np = segs.partition_point(|s| s.level > 0);
         let words = fence_words_of(segs[..np.saturating_sub(1)].iter().map(|p| p.hi.as_deref()));
         let l0 = &segs[np..];
-        if l0.is_empty() || np == 0 {
-            return (np, Vec::new(), Default::default(), words);
-        }
-        if !l0_aligned {
-            // In the pieces' own order, which is by age here (`sort_segs`).
-            let mut placed = Vec::with_capacity(l0.len());
-            let runs = pieces_met(&segs[..np], l0)
-                .iter()
-                .map(|met| {
-                    let from = placed.len() as u32;
-                    placed.extend(met.map(|j| l0[j].clone()));
-                    (from, placed.len() as u32)
-                })
-                .collect();
-            return (np, runs, placed.into(), words);
+        if l0.is_empty() || !l0_aligned {
+            return (np, Vec::new(), words);
         }
         let runs = segs[..np]
             .iter()
@@ -2715,7 +2701,7 @@ impl State {
                 (from as u32, to as u32)
             })
             .collect();
-        (np, runs, Default::default(), words)
+        (np, runs, words)
     }
 
     /// The partition whose range holds `key`: the first whose upper fence
@@ -2753,10 +2739,7 @@ impl State {
     pub(super) fn pieces_placed(&self, at: usize) -> &[std::sync::Arc<Seg>] {
         let l0 = &self.segs[self.parts..];
         match self.piece_runs.get(at) {
-            Some(&(from, to)) => {
-                let of = if self.l0_aligned { l0 } else { &self.placed };
-                &of[from as usize..to as usize]
-            }
+            Some(&(from, to)) => &l0[from as usize..to as usize],
             None => l0,
         }
     }

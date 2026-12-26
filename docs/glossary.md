@@ -246,8 +246,7 @@ The symbols of the [cost tables](design.md#amplification):
   *sealed* means encrypted and authenticated (`WAL_HEAD_SEALED`).
 - **landing.** Installing the output of a seal or a merge in the state. A
   seal lands twice: *readable*, when its segments are published, their syncs
-  returned or their bytes copied in memory (`Options::drain_lands_copied`),
-  and *durable*, when a manifest names them. Seals
+  returned, and *durable*, when a manifest names them. Seals
   land in the order they were handed (`Maint::step_front`,
   `Db::land_seal`).
 - **the segment work.** The background thread that changes the set of
@@ -280,8 +279,8 @@ The symbols of the [cost tables](design.md#amplification):
   durable is never written (`SlotChoice`). (2) A reader's place in the
   reader table (`Readers::pin`). (3) A place in a hash table.
 - **pending.** Of a name in a slot: a segment named before its sync, as an
-  option of 0.1.0 had it. No slot is written so now, and an open refuses a
-  store whose newest one is (`MANIFEST_PENDING`).
+  option of 0.1.0 had it. No slot is written so now, and an open passes over
+  one that is (`MANIFEST_PENDING`).
 - **fall back.** An open taking the older slot because the newer fails its
   check (`MANIFEST_SLOTS`, `Db::open`).
 - **store format version.** One number for the layout of a store's files,

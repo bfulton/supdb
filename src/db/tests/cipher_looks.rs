@@ -214,7 +214,6 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
         parts: cur.parts,
         part_totals: cur.part_totals,
         piece_runs: cur.piece_runs.clone(),
-        placed: cur.placed.clone(),
         fence_words: cur.fence_words.clone(),
         segs_tombs: cur.segs_tombs,
         segs_bare: false,
@@ -600,252 +599,6 @@ fn a_scan_is_sized_by_two_records_whatever_the_store_holds_deleted() {
     looks(&db, "a piece's", 2);
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// A whole scan over many standing pieces searches their indexes fewer times
-/// than it hands over keys, where every count of a stretch searches each of
-/// them: after a failed one it goes over to the walk that counts what it
-/// passes. That walk ends once a rest's bytes have passed, and a short scan
-/// is counted whatever stands.
-#[test]
-fn a_scan_over_many_pieces_searches_them_less_than_once_a_key() {
-    const KEYS: usize = 1_500;
-    const VALUE: usize = 8_000;
-    for pieces in [300, 100] {
-        let name = format!("pieces-{pieces}");
-        let opts = Options {
-            compact: false,
-            ..Options::default()
-        };
-        let mut db = store_of_keys_with(&name, 0, opts);
-        // Each piece's keys lie through the whole store's.
-        for p in 0..pieces {
-            for i in (p..KEYS).step_by(pieces) {
-                db.put(&rest_key(i as u32), &[b'v'; VALUE]);
-            }
-            db.commit().unwrap();
-            db.seal().unwrap();
-        }
-        db.settle().unwrap();
-        assert_eq!(db.levels(), (0, pieces), "the premise: pieces that stand");
-        let h = db.reader().unwrap();
-        crate::ordindex::SEARCHED.with(|n| n.set(0));
-        let mut n = 0;
-        h.scan(b"", usize::MAX, |k, _| {
-            assert_eq!(k, rest_key(n as u32));
-            n += 1;
-        })
-        .unwrap();
-        assert_eq!(n, KEYS);
-        let searched = crate::ordindex::SEARCHED.with(|n| n.get());
-        println!("{pieces} pieces: {searched} searches for {KEYS} keys");
-        assert!(
-            searched >= pieces && searched < KEYS,
-            "{pieces} pieces: {searched} searches for {KEYS} keys"
-        );
-        let _in = h.entered();
-        assert_eq!(h.rest_keys(b"", usize::MAX), None, "{pieces} pieces");
-        assert_eq!(h.rest_keys(b"", 1), Some(1), "{pieces} pieces");
-        let mut bytes = 0;
-        let (handed, next) = h
-            .scan_walk(b"", (KEYS, KEYS), KEYS, |k, v| bytes += k.len() + v.len())
-            .unwrap();
-        let most = SCAN_REST_BYTES as usize;
-        assert!(
-            (most / 2..most + VALUE + 100).contains(&bytes) && next.is_some(),
-            "{pieces} pieces: a walk of {handed} keys and {bytes} bytes"
-        );
-        drop(_in);
-        drop(h);
-        drop(db);
-        let dir = format!("supdb-next-keys-{name}-{}", std::process::id());
-        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(dir));
-    }
-}
-
-/// The walk that counts what it passes keeps its pieces in the order of
-/// their keys from `merge::ORDERED` of them on, and hands over what the walk
-/// that compares them all does, in every order of the pieces' ages: over
-/// partitions and pieces that overlap, keys several pieces hold, pieces that
-/// delete, a table and keys the partitions alone hold, from anywhere and to
-/// any limit.
-#[test]
-fn a_scan_over_many_pieces_in_order_hands_over_what_one_comparing_all_does() {
-    use crate::db::merge::{ORDERED, ORDERED_HERE};
-    const KEYS: u32 = 3_000;
-    let pieces = 2 * ORDERED;
-    for parted in [false, true] {
-        let name = format!("ordered-{parted}");
-        let opts = |compact| Options {
-            compact,
-            partition_bytes: Some(1 << 20),
-            ..Options::default()
-        };
-        let mut db = store_of_keys_with(&name, 0, opts(true));
-        let mut model = std::collections::BTreeMap::<Vec<u8>, Vec<Vec<u8>>>::new();
-        if parted {
-            for i in (0..KEYS).step_by(2) {
-                let v = [&b"part"[..], &[0; 1500]].concat();
-                db.put(&rest_key(i), &v);
-                model.insert(rest_key(i), vec![v]);
-            }
-            db.flush().unwrap();
-            db.settle().unwrap();
-        }
-        db.close().unwrap();
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-keys-{name}-{}", std::process::id()));
-        let mut db = Db::open(&dir, of_keys(opts(false))).unwrap();
-        let mut x = 0x9E37_79B9_7F4A_7C15u64;
-        // The last round is the table's.
-        for p in 0..=pieces {
-            for _ in 0..200 {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                // Half of them among a few keys, which many pieces hold.
-                let within = if x & 1 == 0 { KEYS } else { 40 };
-                let k = rest_key((x >> 8) as u32 % within);
-                if x >> 40 & 7 == 0 {
-                    db.delete(&k);
-                    model.remove(&k);
-                } else {
-                    let v = format!("{p}-{x}").into_bytes();
-                    db.append(&k, &v);
-                    model.entry(k).or_default().push(v);
-                }
-            }
-            db.commit().unwrap();
-            if p < pieces {
-                db.seal().unwrap();
-            }
-        }
-        db.settle().unwrap();
-        let (parts, stand) = db.levels();
-        // A seal cuts its piece where the partitions' ranges meet.
-        assert_eq!(parts > 1, parted, "the premise");
-        assert_eq!(stand, pieces * parts.max(1), "the premise");
-        let h = db.reader().unwrap();
-        for from in [ORDERED, usize::MAX, 1] {
-            ORDERED_HERE.set((from, 0));
-            for (at, limit) in [(0, usize::MAX), (0, 1), (17, 7), (1_501, 900), (2_990, 50)] {
-                let at = rest_key(at);
-                let mut got = Vec::<(Vec<u8>, Vec<u8>)>::new();
-                let _in = h.entered();
-                h.scan_body::<_, true>(&at, limit, limit, |k, v| {
-                    got.push((k.to_vec(), v.to_vec()));
-                })
-                .unwrap();
-                let want = model.range(at.clone()..).take(limit);
-                let want: Vec<_> = want
-                    .flat_map(|(k, vs)| vs.iter().map(|v| (k.clone(), v.clone())))
-                    .collect();
-                assert!(got == want, "{parted} {from} {at:?} {limit}");
-            }
-            let walks = ORDERED_HERE.get().1;
-            assert_eq!(walks > 0, from != usize::MAX, "{parted}: {walks} in order");
-        }
-        ORDERED_HERE.set((ORDERED, 0));
-        drop(h);
-        drop(db);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-/// A piece whose key does not read ends the walk that keeps its pieces in
-/// order with a failure, as it ends the one that compares them all, and
-/// never as a piece that has no key left: each byte tried of one piece's
-/// file is refused by both or by neither.
-#[test]
-fn a_scan_over_many_pieces_in_order_refuses_the_piece_that_does_not_read() {
-    use crate::db::merge::{ORDERED, ORDERED_HERE};
-    // Fewer than one rest's bytes in all, so that one walk is over them.
-    const EACH: usize = 700;
-    let opts = || Options {
-        compact: false,
-        key_check: KeyCheck::AtFirstRead,
-        one_file: false,
-        ..Options::default()
-    };
-    let name = "ordered-damaged";
-    let mut db = store_of_keys_with(name, 0, opts());
-    for p in 0..ORDERED {
-        for i in 0..EACH {
-            db.put(&rest_key((i * ORDERED + p) as u32), &[p as u8; 60]);
-        }
-        db.commit().unwrap();
-        db.seal().unwrap();
-    }
-    db.settle().unwrap();
-    assert_eq!(db.levels(), (0, ORDERED), "the premise");
-    // The pieces as a message names them.
-    let shown: Vec<String> = {
-        let _op = db.op();
-        let segs = &db.r.state().segs;
-        segs.iter().map(|s| s.shown().to_string()).collect()
-    };
-    let mut named = std::collections::BTreeSet::new();
-    db.close().unwrap();
-    let dir = std::env::temp_dir().join(format!("supdb-next-keys-{name}-{}", std::process::id()));
-    // One piece's file, whichever: it is named by a token of its own.
-    let path = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .find(|p| {
-            let name = p.file_name().unwrap().to_str().unwrap();
-            name.starts_with("x-") && !name.contains('.')
-        })
-        .expect("a piece's file");
-    let pristine = std::fs::read(&path).unwrap();
-    let mut refused = 0;
-    for at in (pristine.len() / 40..pristine.len()).step_by(pristine.len() / 20) {
-        let mut bytes = pristine.clone();
-        bytes[at] ^= 0x5a;
-        std::fs::write(&path, &bytes).unwrap();
-        let Ok(db) = Db::open(&dir, of_keys(opts())) else {
-            continue;
-        };
-        // From the first key, where the damage is met at a record whose key
-        // read, and from keys past it, where no key of the piece does.
-        for start in [0, EACH / 4, EACH / 2] {
-            let first = rest_key((start * ORDERED) as u32);
-            let said = [1, usize::MAX].map(|from| {
-                ORDERED_HERE.set((from, 0));
-                let h = db.reader().unwrap();
-                let entered = h.entered();
-                let mut n = 0;
-                let all = usize::MAX;
-                let r = h.scan_body::<_, true>(&first, all, all, |_, _| n += 1);
-                drop(entered);
-                assert_eq!(ORDERED_HERE.get().1 > 0, from == 1, "the premise");
-                r.map(|_| n).map_err(|e| e.to_string())
-            });
-            assert_eq!(said[0], said[1], "byte {at} from {start}");
-            match &said[0] {
-                Ok(n) => assert_eq!(*n, (EACH - start) * ORDERED),
-                Err(e) => {
-                    let of = e.strip_prefix("segment scan read, segment ");
-                    let of = of.unwrap_or_else(|| panic!("{e}: names no segment"));
-                    let of = of.split(':').next().unwrap().to_string();
-                    assert!(shown.contains(&of), "{e}: none of {shown:?}");
-                    named.insert(of);
-                    refused += 1;
-                }
-            }
-        }
-        db.crash();
-    }
-    ORDERED_HERE.set((ORDERED, 0));
-    assert!(refused > 0, "the premise: a byte only a scan refuses");
-    assert_eq!(named.len(), 1, "one piece is damaged: {named:?}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// `straddlers`' store with a key: every read of one with pieces over several
-/// partitions answers what was written.
-#[test]
-fn a_keyed_store_with_pieces_over_two_partitions_reads_what_was_written() {
-    straddlers::reads_what_was_written("keyed", of_keys(Options::default()));
 }
 
 /// A merge's walk rests at the step after its hold is asked to, between two
@@ -1939,18 +1692,17 @@ fn store_of_keys_sealed_at(name: &str, n: u32, seal_bytes: usize) -> Db {
     store_of_keys_with(name, n, opts)
 }
 
-/// `opts` under the cipher those stores are made with.
-fn of_keys(opts: Options) -> Options {
-    Options {
-        encryption: Encryption::Cipher(vault::tests::cipher(7)),
-        ..opts
-    }
-}
-
 fn store_of_keys_with(name: &str, n: u32, opts: Options) -> Db {
     let dir = std::env::temp_dir().join(format!("supdb-next-keys-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut db = Db::create(&dir, of_keys(opts)).unwrap();
+    let mut db = Db::create(
+        &dir,
+        Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(7)),
+            ..opts
+        },
+    )
+    .unwrap();
     for i in 0..n {
         db.put(&rest_key(i), &i.to_le_bytes());
     }
@@ -2486,14 +2238,14 @@ fn a_commit_fills_nothing_into_a_rooms_cache_that_is_full() {
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(
         &dir,
-        forms_room::room_to_build(Options {
+        Options {
             encryption: Encryption::Cipher(vault::tests::cipher(15)),
             memory_budget: Some(16 << 20),
             // No builder of a form file's, whose hold and waits are its own.
             zpages: ZPages::Off,
             upkeep: Upkeep::Inline,
             ..Options::default()
-        }),
+        },
     )
     .unwrap();
     const N: u32 = 200_000;
@@ -2540,20 +2292,14 @@ fn a_commit_fills_nothing_into_a_rooms_cache_that_is_full() {
     for i in (0..N).step_by(50) {
         db.put(&rest_key(i), &val(i, 1));
     }
-    let here = || (pager::put_here(), pager::reads_here());
-    let (was, (put, (read, (looks, _)))) = (counts(), here());
+    let (was, put) = (counts(), pager::put_here());
     db.commit().unwrap();
-    let (put_now, (read_now, (n, at))) = here();
     let now = counts();
     assert!(pager.pressed(), "premise: full through the commit");
     assert_eq!(
-        put_now,
+        pager::put_here(),
         put,
-        "bytes this thread put there for a form's sake, {} chunks read and \
-         the rest files written; looks that found the cache not full: {}, the \
-         last [budget, held, could be given back] {at:?}",
-        read_now - read,
-        n - looks
+        "bytes this thread read for a form's sake"
     );
     assert_eq!(now.breaths, was.breaths, "waits");
     assert_eq!(now.given_up, was.given_up + 1);

@@ -1414,7 +1414,6 @@ fn a_form_file_of_a_merge_in_flight_stays_on_record() {
 #[test]
 fn a_job_found_on_the_way_to_a_sleep_leaves_no_plan_owed() {
     let d = scratch("late-job");
-    SECOND.set(Some(std::time::Duration::from_millis(20)));
     let mut db = Db::create(
         &d,
         Options {
@@ -1558,7 +1557,6 @@ fn a_settle_waits_for_no_while_a_failed_merge_is_held_off() {
 /// due; where the deletes make nothing due the damage is no settle's.
 #[test]
 fn a_merge_an_open_began_over_damage_answers_the_settle_and_no_commit() {
-    SECOND.set(Some(std::time::Duration::from_millis(20)));
     // The ranges in one merge, and each in one of its own, the damaged
     // one's chained from the first's landing.
     for (share, due, cap) in [

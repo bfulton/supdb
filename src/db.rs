@@ -117,7 +117,6 @@ mod merge;
 mod modes;
 mod open;
 mod options;
-mod ords;
 mod reader_enter;
 mod reader_forms;
 mod reader_get;
@@ -146,7 +145,6 @@ pub use memtable::*;
 pub use merge::*;
 pub use modes::*;
 pub use options::*;
-use ords::*;
 use reader_enter::*;
 pub(crate) use segment::*;
 pub(crate) use segment_work::*;
@@ -638,9 +636,6 @@ mod streaming_writes;
 #[path = "db/tests/held_part.rs"]
 mod held_part;
 
-#[cfg(all(test, target_os = "linux"))]
-#[path = "db/tests/copied.rs"]
-mod copied;
 #[cfg(test)]
 #[path = "db/tests/seg_missing.rs"]
 mod seg_missing;
@@ -726,10 +721,6 @@ mod lockfree;
 mod owed_slot;
 
 #[cfg(test)]
-#[path = "db/tests/ords_room.rs"]
-mod ords_room;
-
-#[cfg(test)]
 #[path = "db/tests/merge_runs.rs"]
 mod merge_runs;
 
@@ -768,10 +759,6 @@ mod wal_frames;
 #[cfg(test)]
 #[path = "db/tests/segment_walks.rs"]
 mod segment_walks;
-
-#[cfg(test)]
-#[path = "db/tests/straddlers.rs"]
-mod straddlers;
 
 #[cfg(test)]
 #[path = "db/tests/dropped_forms.rs"]
@@ -860,7 +847,3 @@ mod race_held;
 #[cfg(all(test, target_os = "linux", feature = "cipher"))]
 #[path = "db/tests/cipher_holes.rs"]
 mod cipher_holes;
-
-#[cfg(all(test, target_os = "linux"))]
-#[path = "db/tests/slot_words.rs"]
-mod slot_words;

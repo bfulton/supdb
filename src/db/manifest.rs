@@ -590,8 +590,8 @@ pub(super) fn manifest_of_version_1(dir: &Path, buf: &[u8]) -> Result<()> {
 }
 /// A bit of the flag byte behind each name in a version-3 body: the segment
 /// was named before it was durable, as an option of 0.1.0's, off there, had
-/// it. No slot this release writes marks a name, and an open refuses where the
-/// newest one does (`Manifest::pending`).
+/// it. No slot this release writes marks a name, and an open passes over one
+/// that does (`Manifest::pending`).
 pub(super) const MANIFEST_PENDING: u8 = 1;
 /// The two slot files a publish writes in place. Which one a publish
 /// writes is chosen by durability, not by its sequence: never the slot
@@ -1492,9 +1492,6 @@ pub(super) fn manifest_names_v4_parse(
 /// has its envelope written and synced here, before the manifest that
 /// names it exists in any form, and the order a crash is survived by is
 /// the plain store's: a manifest names only what is durable.
-///
-/// Every slot covers to the end of every segment it names, which an open
-/// holds it to (`Db::ends_refusal`).
 pub(super) fn manifest_image(
     dir: &Path,
     seq: u64,
@@ -1503,15 +1500,6 @@ pub(super) fn manifest_image(
     says: u32,
     names: &[String],
 ) -> Result<Vec<u8>> {
-    // What a seal's or a run's landing raises the covered sequence to, a
-    // merge's output takes as its end, a promotion keeps, and an open names
-    // the run it takes by.
-    debug_assert!(
-        names
-            .iter()
-            .all(|n| Db::name_end_seq(n).is_none_or(|end| end <= covered_seq)),
-        "a slot that covers to {covered_seq} names a segment that ends past it: {names:?}"
-    );
     match vault::stored(dir) {
         vault::Stored::Files => Ok(manifest_encode(seq, covered_seq, needs_log, says, names)),
         #[cfg(feature = "cipher")]
@@ -1580,9 +1568,6 @@ pub(super) fn manifest_open(dir: &Path, buf: &[u8]) -> Result<Manifest> {
         manifest_of_version_1(dir, &plain)?;
         let mut m = manifest_parse(&plain)?;
         v.adopt_all(&Db::with_ords(&m.names), files)?;
-        if !place.is_none_or(|p| wal_place_may_be(p.id, p.own.is_some(), p.at)) {
-            return Err(err("manifest's place in the log is none a log has"));
-        }
         m.place = place;
         Ok(m)
     };
@@ -2953,14 +2938,15 @@ mod store_format {
         db.commit().unwrap();
         db.hold_seal_durable(true);
         db.seal().unwrap();
-        // The seal's segment renamed into place, its ordered index in
-        // memory until the seal has landed (`Options::ords_behind`).
+        // The seal's segment renamed into place, and its ordered index,
+        // which has its name once synced: until then a copy may find it
+        // under neither of its two names.
         let renamed = |d: &Path| {
             let names: Vec<String> = std::fs::read_dir(d)
                 .unwrap()
                 .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
                 .collect();
-            names.iter().any(|n| n.ends_with(".sup"))
+            names.iter().any(|n| n.ends_with(".sup")) && names.iter().any(|n| n.ends_with(".oidx"))
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !renamed(&d) {
@@ -2994,18 +2980,24 @@ mod store_format {
         let _ = std::fs::remove_dir_all(&c);
     }
 
-    /// Where the newest slot marks a name pending the open is refused in
-    /// words and leaves every file, whether the other marks none, marks one too or
-    /// is empty.
+    /// A slot that marks a name pending is no store: the open takes the one
+    /// before it, with the log that slot still needed, and writes over the
+    /// one it passed; and where the slot before it marks one too, or there
+    /// is none, the open is refused in words and leaves every file.
     #[test]
-    fn a_newest_slot_that_marks_a_name_pending_is_refused() {
+    fn a_slot_that_marks_a_name_pending_is_passed_over() {
         let (d, m) = a_store("format-pending");
         let mut db = Db::open(&d, Options::default()).unwrap();
         db.append(b"in the log", b"v");
         db.commit().unwrap();
         db.crash();
+        let m = manifest_read_all(&d)
+            .unwrap()
+            .0
+            .swap_remove(0)
+            .seq
+            .max(m.seq);
         let slots = manifest_read_all(&d).unwrap().0;
-        assert!(slots[0].seq >= m.seq, "premise: the newest");
         let taken = &slots[0];
         assert!(
             !taken.names.is_empty(),
@@ -3023,17 +3015,30 @@ mod store_format {
                 &names,
             ))
         };
-        let [this, other] = [taken.slot, 1 - taken.slot].map(|s| d.join(MANIFEST_SLOTS[s]));
-        std::fs::write(&other, image(taken.seq + 1)).unwrap();
-        for older in [None, Some(image(taken.seq)), Some(Vec::new())] {
-            if let Some(b) = older {
-                std::fs::write(&this, b).unwrap();
+        let other = d.join(MANIFEST_SLOTS[1 - taken.slot]);
+        std::fs::write(&other, image(m + 1)).unwrap();
+        let read = manifest_read_all(&d).unwrap().0;
+        assert!(
+            read[0].pending && read[0].seq == m + 1,
+            "premise: the newest marks one"
+        );
+        let db = Db::open(&d, Options::default()).unwrap();
+        assert_eq!(db.count(b"in the log").unwrap(), 1);
+        assert_eq!(db.count(b"k00999").unwrap(), 1);
+        db.crash();
+        let read = manifest_read_all(&d).unwrap().0;
+        assert!(
+            read.iter().all(|m| !m.pending),
+            "the slot passed over stands"
+        );
+        let newest = read[0].seq;
+        for (slot, seq) in [(0, newest + 1), (1, newest + 2)] {
+            std::fs::write(d.join(MANIFEST_SLOTS[slot]), image(seq)).unwrap();
+        }
+        for alone in [false, true] {
+            if alone {
+                std::fs::write(d.join(MANIFEST_SLOTS[0]), b"").unwrap();
             }
-            let read = manifest_read_all(&d).unwrap().0;
-            assert!(
-                read[0].pending && read[0].seq == taken.seq + 1,
-                "premise: the newest marks one"
-            );
             let before = the_directory(&d);
             let e = Db::open(&d, Options::default()).err().expect("refused");
             assert_eq!(e.kind(), crate::ErrorKind::Unsupported, "{e}");
@@ -3050,12 +3055,12 @@ mod store_format {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// An open that would write over a slot of an older version walks the
-    /// log first: a log it cannot take is refused with that slot and every
-    /// other file as found.
+    /// An open that would pass over a marked slot, and write over it, walks
+    /// the log first: a log it cannot take is refused with that slot and
+    /// every other file as found.
     #[test]
-    fn a_log_no_open_can_take_is_refused_with_an_older_versions_slot_left() {
-        let (d, _) = a_store("format-older-log");
+    fn a_log_no_open_can_take_is_refused_with_the_marked_slot_left() {
+        let (d, _) = a_store("format-pending-log");
         let mut db = Db::open(&d, Options::default()).unwrap();
         for i in 0..100u32 {
             db.append(format!("in the log {i}").as_bytes(), &[7; 200]);
@@ -3063,7 +3068,15 @@ mod store_format {
         }
         db.crash();
         let taken = manifest_read_all(&d).unwrap().0.swap_remove(0);
-        let slot = manifest_encode_as(taken.seq + 1, taken.covered, &taken.names, Some(2));
+        let mut names = taken.names.clone();
+        names.push("seg-00009999-0000000000009999.sup".to_string());
+        let slot = marked(manifest_encode(
+            taken.seq + 1,
+            taken.covered + 1,
+            taken.needs_log,
+            taken.says(),
+            &names,
+        ));
         std::fs::write(d.join(MANIFEST_SLOTS[1 - taken.slot]), slot).unwrap();
         // The first page of frames, whose commits the later pages' headers
         // name.
@@ -3435,99 +3448,6 @@ mod store_format {
         }
         Db::open(&d, Options::default()).unwrap();
         let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// The partitions a slot names tile the key space, each beginning where
-    /// the one below it ends, and a read goes by that to the one that holds
-    /// its key. A slot whose partitions leave a key to none, or to two, under
-    /// a checksum made for it, is refused with the directory as found; one
-    /// whose partitions tile, in whatever order it names them and with
-    /// pieces beside them, is not refused for that.
-    #[test]
-    fn a_slot_whose_partitions_do_not_tile_is_refused_and_left_as_found() {
-        type Range<'a> = (u8, &'a str, Option<&'a str>);
-        let par = |lo, hi| (NAME_PAR, lo, hi);
-        let pcs = |lo, hi| (NAME_PCS, lo, hi);
-        let open = |ranges: &[Range<'_>]| -> String {
-            let (d, m) = a_store("manifest-tiles");
-            let names: Vec<String> = (900u64..)
-                .zip(ranges)
-                .map(|(id, (kind, lo, hi))| {
-                    fenced_name(*kind, id, m.covered, lo.as_bytes(), hi.map(str::as_bytes))
-                })
-                .collect();
-            for n in &names {
-                std::fs::write(d.join(n), b"").unwrap();
-            }
-            let (format, says) = (Some(m.format), m.says());
-            let forged =
-                manifest_encode_with(m.seq + 2, m.covered, &names, format, m.needs_log, says);
-            for s in MANIFEST_SLOTS {
-                std::fs::write(d.join(s), &forged).unwrap();
-            }
-            let before = the_directory(&d);
-            let e = Db::open(&d, Options::default());
-            let e = e.err().expect("no file of them is a segment");
-            assert_eq!(e.kind(), crate::ErrorKind::Damaged, "{ranges:?}: {e}");
-            let e = e.to_string();
-            if e.contains("nothing was removed") {
-                assert_eq!(the_directory(&d), before, "{ranges:?}: left as found");
-            }
-            let _ = std::fs::remove_dir_all(&d);
-            e
-        };
-        let words = "partitions that leave a key to none or to two";
-        let bad: [&[Range<'_>]; 9] = [
-            // The low fence of the second lost: the two overlap.
-            &[par("", Some("k")), par("", None)],
-            &[par("", Some("m")), par("k", None)],
-            &[par("", Some("k")), par("m", None)],
-            &[par("k", None)],
-            &[par("", Some("k"))],
-            &[par("", None), par("", None)],
-            &[par("", None), par("k", None)],
-            // One of no width, and one that ends below where it begins.
-            &[
-                par("", Some("k")),
-                par("k", Some("k")),
-                par("k", Some("m")),
-                par("m", None),
-            ],
-            &[par("", Some("m")), par("m", Some("k")), par("k", None)],
-        ];
-        for ranges in bad {
-            let e = open(ranges);
-            assert!(
-                e.contains(words) && e.contains("nothing was removed"),
-                "{ranges:?}: {e}"
-            );
-        }
-        let good: [&[Range<'_>]; 5] = [
-            &[par("", None)],
-            &[par("", Some("k")), par("k", Some("k0")), par("k0", None)],
-            &[par("m", None), par("", Some("k")), par("k", Some("m"))],
-            &[par("", Some("k")), par("k", None), pcs("a", Some("z"))],
-            &[pcs("k", None)],
-        ];
-        for ranges in good {
-            let e = open(ranges);
-            assert!(!e.contains(words), "{ranges:?}: {e}");
-        }
-    }
-
-    /// What a slot covers is held to the end of each segment it names, to
-    /// the sequence: at the end is the seal's own slot, and one below it is
-    /// refused, wherever the name stands among the others.
-    #[test]
-    fn a_slot_covers_to_the_end_of_every_segment_it_names() {
-        let par = |id, end| fenced_name(NAME_PAR, id, end, b"", None);
-        let asked = |names: &[String]| Db::ends_refusal(Path::new("."), "manifest", 9, names);
-        asked(&[]).unwrap();
-        asked(&[par(1, 9), Db::seg_name(2, 8), par(3, 9)]).unwrap();
-        for past in [par(4, 10), Db::seg_name(4, 10)] {
-            let e = asked(&[par(1, 9), past, par(3, 9)]).unwrap_err();
-            assert!(e.to_string().contains("which ends past it"), "{e}");
-        }
     }
 
     /// A slot written before versions were recorded -- a body without the

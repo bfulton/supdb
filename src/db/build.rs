@@ -133,95 +133,6 @@ pub(super) fn advance_piece(
     })
 }
 
-/// The boundaries an upkeep pass's bounds walk places between two looks for
-/// the ask to give the forms up.
-pub(super) const BOUNDS_LOOK: u32 = 256;
-
-/// The look an upkeep pass makes inside a walk of a partition's bounds
-/// (`Reader::abandon_asked`), whose pin holds every table that lands behind
-/// it, and whose walk is as long as the partition. Given up, the walk goes to
-/// its end placing nothing (`over`), and its bounds are no one's (`done`). A
-/// walk of any other handle's looks at nothing.
-struct BoundsLook<'a> {
-    rd: &'a Reader,
-    walked: Cell<u32>,
-    left: Cell<bool>,
-}
-
-impl<'a> BoundsLook<'a> {
-    fn new(rd: &'a Reader) -> BoundsLook<'a> {
-        BoundsLook {
-            rd,
-            walked: Cell::new(0),
-            left: Cell::new(false),
-        }
-    }
-
-    /// `advance`'s answer up to `end`, or `end` once the walk is given up,
-    /// past which no boundary is read (`block_bounds_of`).
-    fn over(&self, end: usize, advance: impl FnOnce() -> usize) -> usize {
-        let n = self.walked.get() + 1;
-        self.walked.set(n);
-        if n.is_multiple_of(BOUNDS_LOOK) && self.rd.understudy && self.rd.abandon_asked() {
-            self.left.set(true);
-        }
-        if self.left.get() {
-            end
-        } else {
-            advance()
-        }
-    }
-
-    fn done(&self, at: Vec<u32>) -> Result<Vec<u32>> {
-        if self.left.get() {
-            return Err(std::io::ErrorKind::Interrupted.into());
-        }
-        Ok(at)
-    }
-}
-
-/// The bounds of the piece `p` against the partition `seg` as an upkeep pass
-/// walks them in a store in the clear, with its look (`BoundsLook`). Out of
-/// line, so that a read walks as it would with no look in the build.
-#[cold]
-#[inline(never)]
-fn piece_bounds_looked(rd: &Reader, seg: &Seg, p: &Seg) -> Result<Vec<u32>> {
-    let (lost, look) = (Cell::new(None), BoundsLook::new(rd));
-    let at = block_bounds_of(
-        seg,
-        seg.blocks(),
-        p.blob.keys(),
-        rd.bounds_by_heads(),
-        |k| p.ord.seek(p.cursor_from(k), |r| key_or_lost(p, r, &lost)),
-        |i, end, bound| {
-            look.over(end, || {
-                p.ord
-                    .advance_below_to(i, end, bound, |r| key_or_lost(p, r, &lost))
-            })
-        },
-        |r, out| rd.cache_key_at(seg, r, out),
-    )?;
-    bounds_read(p, &lost)?;
-    look.done(at)
-}
-
-/// `piece_bounds_looked` for the snapshot's keys (`BuildCtx::snap_bounds`).
-#[cold]
-#[inline(never)]
-fn snap_bounds_looked(rd: &Reader, seg: &Seg, unsealed: &Snapshot) -> Result<Vec<u32>> {
-    let look = BoundsLook::new(rd);
-    let at = block_bounds_of(
-        seg,
-        seg.blocks(),
-        unsealed.len(),
-        rd.bounds_by_heads(),
-        |k| unsealed.seek(k),
-        |i, end, bound| look.over(end, || unsealed.advance_below(i, end, bound)),
-        |r, out| rd.cache_key_at(seg, r, out),
-    )?;
-    look.done(at)
-}
-
 /// The bounds of the piece `p` against the partition `seg` in a store under
 /// a cipher: the walk a store in the clear makes, with a rest before each
 /// key it reads, `key_at` reading the partition's. Out of line, and asked
@@ -236,21 +147,21 @@ pub(super) fn piece_bounds_rested(
     rd: &Reader,
     key_at: &dyn Fn(usize, &mut Vec<u8>) -> bool,
 ) -> Result<Vec<u32>> {
-    let (lost, look) = (Cell::new(None), BoundsLook::new(rd));
+    let lost = Cell::new(None);
     let at = block_bounds_of(
         seg,
         seg.blocks(),
         p.blob.keys(),
         by_heads,
         |k| p.ord.seek(p.cursor_from(k), |r| key_or_lost(p, r, &lost)),
-        |i, end, bound| look.over(end, || advance_piece(p, i, end, bound, rd, &lost)),
+        |i, end, bound| advance_piece(p, i, end, bound, rd, &lost),
         |r, out| {
             rd.bounds_rest();
             key_at(r, out)
         },
     )?;
     bounds_read(p, &lost)?;
-    look.done(at)
+    Ok(at)
 }
 
 /// `piece_bounds_rested` for the snapshot's keys (`BuildCtx::snap_bounds`),
@@ -258,20 +169,18 @@ pub(super) fn piece_bounds_rested(
 #[cold]
 #[inline(never)]
 fn snap_bounds_rested(rd: &Reader, seg: &Seg, unsealed: &Snapshot) -> Result<Vec<u32>> {
-    let look = BoundsLook::new(rd);
-    let at = block_bounds_of(
+    block_bounds_of(
         seg,
         seg.blocks(),
         unsealed.len(),
         rd.bounds_by_heads(),
         |k| unsealed.seek(k),
-        |i, end, bound| look.over(end, || unsealed.advance_below(i, end, bound)),
+        |i, end, bound| unsealed.advance_below(i, end, bound),
         |r, out| {
             rd.bounds_rest();
             rd.cache_key_at(seg, r, out)
         },
-    )?;
-    look.done(at)
+    )
 }
 
 /// The bounds of every level-0 piece in `segs` against every partition
@@ -417,7 +326,6 @@ impl<'s> BuildCtx<'s> {
             rent_keys: 0,
             heavy,
             short: false,
-            counted_by: CountedBy::new(),
         })
     }
     /// Whether the runs the overlay's keys hold in the level-0 pieces are
@@ -473,8 +381,6 @@ impl<'s> BuildCtx<'s> {
                     let at = std::sync::Arc::new(if self.rd.shared.pager.is_some() {
                         let key_at = |r, out: &mut _| self.rd.cache_key_at(seg, r, out);
                         piece_bounds_rested(seg, p, by_heads, self.rd, &key_at)?
-                    } else if self.rd.understudy {
-                        piece_bounds_looked(self.rd, seg, p)?
                     } else {
                         let lost = Cell::new(None);
                         let at = block_bounds_of(
@@ -550,8 +456,6 @@ impl<'s> BuildCtx<'s> {
         }
         let at = if rd.shared.pager.is_some() {
             snap_bounds_rested(rd, seg, unsealed)?
-        } else if rd.understudy {
-            snap_bounds_looked(rd, seg, unsealed)?
         } else {
             block_bounds_of(
                 seg,
@@ -1740,7 +1644,6 @@ impl<'s> BuildCtx<'s> {
             ents: Vec::with_capacity(ov.over.len()),
             vals: Vec::with_capacity(ov.over.len() * 128),
             refused: None,
-            counted_by: CountedBy::new(),
         };
         let mut rank = ranks.start;
         let mut fits = true;
@@ -1888,7 +1791,7 @@ impl<'s> BuildCtx<'s> {
             let cut = (e.cut as usize).max(rank);
             if cut > rank && seen < limit {
                 let want = (cut - rank).min(limit - seen);
-                let got = pr.scan_run(rank, want, &mut f)?;
+                let got = pr.scan(rank, want, &mut f)?;
                 seen += got;
                 rank += got;
             }
@@ -1904,7 +1807,7 @@ impl<'s> BuildCtx<'s> {
         }
         if seen < limit && rank < hi {
             let want = (hi - rank).min(limit - seen);
-            seen += pr.scan_run(rank, want, &mut f)?;
+            seen += pr.scan(rank, want, &mut f)?;
         }
         Ok(seen)
     }
@@ -2207,7 +2110,7 @@ pub(super) fn cut_reads(seg: &Seg, cut: (usize, Ordering)) -> Result<(usize, Ord
 #[cold]
 #[inline(never)]
 pub(super) fn lost_at(seg: &Seg, rank: usize) -> Result<()> {
-    (seg.raw().ends_at(rank)).map_err(|e| seg.said("segment scan read", e))
+    (seg.raw().ends_at(rank)).map_err(|e| vault::context(e, "segment scan read"))
 }
 
 /// The bytes of the runs a record's extents name.
@@ -2358,9 +2261,9 @@ impl<'a> PartReader<'a> {
     /// cursor where it serves. A run that stops short of `n` is the raw
     /// form's own damage, named as the dispatch names it.
     ///
-    /// A partition with no form file in service goes to its records from
-    /// here, and the cursor's walk is out of line. A walk beside deltas
-    /// comes by `scan_run`.
+    /// A walk beside deltas comes here once for each run between two of them,
+    /// so a partition with no form file in service goes to its records from
+    /// here, and the cursor's walk is out of line.
     #[inline]
     pub(super) fn scan<F: FnMut(&[u8], &[u8])>(
         &mut self,
@@ -2371,23 +2274,6 @@ impl<'a> PartReader<'a> {
         if n == 0 {
             return Ok(0);
         }
-        if !self.on {
-            return self.rd.cache_scan(self.seg, rank, n, f);
-        }
-        self.scan_held(rank, n, f)
-    }
-
-    /// `scan` for a run between two deltas, which is not empty. Out of line,
-    /// with no frame of its own: a block whose every record is a delta has no
-    /// run, and its walk was slower with this dispatch inlined into it.
-    #[inline(never)]
-    pub(super) fn scan_run<F: FnMut(&[u8], &[u8])>(
-        &mut self,
-        rank: usize,
-        n: usize,
-        f: &mut F,
-    ) -> Result<usize> {
-        debug_assert!(n > 0, "an empty run between two deltas was walked");
         if !self.on {
             return self.rd.cache_scan(self.seg, rank, n, f);
         }

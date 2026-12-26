@@ -2174,12 +2174,6 @@ pub struct SegmentWriter {
     /// the superblock's flags at the finish (`format::SB_NO_BLOCK_SUMS`), so
     /// a reader of the file knows it whatever options it was opened with.
     pub(super) checksums: bool,
-    /// A sum of every block's bytes in turn and then of the block table
-    /// (`block::sum_in_quarters`), given to whoever asked before the first
-    /// byte (`PieceWriter::sum_blocks`): what a file without checksums of
-    /// its blocks is held to when it is read back ahead of its sync
-    /// (`Blob::blocks_hold`).
-    pub(super) blocks_sum: Option<(u32, std::sync::Arc<std::sync::OnceLock<u32>>)>,
     /// Per-chunk checksums for the blocks written verbatim, one row per
     /// block in the block table. Without them a run read fetches the whole
     /// block, which is what `blob::chunk_span` plans by.
@@ -2683,7 +2677,6 @@ impl SegmentWriter {
             compress: false,
             chunk: block::CHUNK,
             checksums: opts.checksums,
-            blocks_sum: None,
             chunk_rows: Vec::new(),
             head_reserve: 0,
             compact_records: opts.compact_records,
@@ -4479,9 +4472,6 @@ impl SegmentWriter {
             None
         };
         let crc = if self.checksums { crc32(&bytes) } else { 0 };
-        if let Some((sum, _)) = &mut self.blocks_sum {
-            *sum = block::sum_in_quarters(*sum, &bytes);
-        }
         self.blocks.push(BlockLoc {
             // The held records, which `pos` counts, lie behind it.
             off: self.pos - self.held_recs.len() as u64,
@@ -4909,9 +4899,6 @@ impl SegmentWriter {
         };
 
         let table = flatindex::encode_blocks(&self.blocks, &self.chunk_rows);
-        if let Some((sum, said)) = &self.blocks_sum {
-            let _ = said.set(block::sum_in_quarters(*sum, &table));
-        }
         // The table goes into the head reserve when there is one and it
         // fits with room for the fence copy; else at the end, as before.
         let table_in_reserve = self.reserve_off != 0 && table.len() + 8 <= self.head_reserve;
@@ -5873,12 +5860,6 @@ impl PieceWriter {
     /// for.
     pub(super) fn helperless(&mut self) {
         self.0.out.helper_done = true;
-    }
-
-    /// The writer told, before its first byte, to give `said` the checksum
-    /// of its blocks at its finish (`SegmentWriter::blocks_sum`).
-    pub(super) fn sum_blocks(&mut self, said: &std::sync::Arc<std::sync::OnceLock<u32>>) {
-        self.0.blocks_sum = Some((0, said.clone()));
     }
 
     /// `SegmentWriter::resume_run`: the piece's writer over the file a

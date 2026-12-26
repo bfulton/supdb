@@ -3,19 +3,6 @@
 
 use super::*;
 
-/// `opts` with the machine's refaults stated, and none: room to build the
-/// forms a commit files into (`Reader::settle_room`), for a test that says
-/// what a commit files, builds or publishes. Read from a machine short of
-/// page cache, a neighbour's refaults take the room and a commit files
-/// nothing. A seam a test gives is its own, with the rate it states.
-pub(super) fn room_to_build(mut opts: Options) -> Options {
-    let inject = opts.zpages_inject.get_or_insert_with(Default::default);
-    if inject.refault_rate().is_none() {
-        inject.set_refault_rate(0.0);
-    }
-    opts
-}
-
 fn store(name: &str) -> (PathBuf, Db) {
     let d = std::env::temp_dir().join(format!(
         "supdb-next-forms-room-{name}-{}",
@@ -24,11 +11,11 @@ fn store(name: &str) -> (PathBuf, Db) {
     let _ = std::fs::remove_dir_all(&d);
     let mut db = Db::create(
         &d,
-        room_to_build(Options {
+        Options {
             publish_in_background: false,
             forms_trim_bytes: 0,
             ..Options::default()
-        }),
+        },
     )
     .unwrap();
     for i in 0..5_000u32 {

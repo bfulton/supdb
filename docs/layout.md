@@ -293,7 +293,7 @@ A file that ends in its own CRC-32C, as an ordered index does, has `head_crc` eq
 1. Each slot is read whole. A missing or empty file is skipped. A newer release's slot refuses the store. A torn slot is set aside, and so is one whose `seq` or `covered` is 2⁶² or more, or that names anything but one plain file of the directory (an empty name, `.`, `..`, a name with a separator).
 2. The valid slots are ordered by `seq`, the greater first. On equal `seq`, `manifest` comes before `manifest.alt`.
 3. `format` must be 2, 3, 4 or 5 in every valid slot. Formats 3 and 5 are a store in one file and need a table.
-4. If the first slot has a pending name, the open is refused, whatever the next slot holds.
+4. If the first slot has a pending name, it is passed over for the next. The log that next slot needs is still there: the log of a segment marked pending was kept until a later slot named it without the mark. Where the next slot has a pending name too, or there is none, the open is refused.
 5. With no valid slot, the open fails with the torn slot's error. A store with no slot at all is refused.
 6. If `needs_log` is not 0 and `wal-{needs_log:08}` is missing, the open refuses. Where it is 0 in a slot of format 4 or 5, `wal-00000000` is needed once any later `wal-` file is in the directory. A checkpoint's slot is written before that file is made. The open refuses too where bit 1 of `checks` is set and the directory holds no `wal-` file.
 7. In a store of files, each named segment must be in the directory. In a store in one file, each segment row's `head_crc` must match the bytes at its place. Each named segment's keys must lie in the range its name gives (section 2). A piece may hold keys below its low fence, and where its high fence is empty all of them may be. Otherwise the open refuses. The slot holds a segment to its name's range and no closer: two segments whose keys fit each other's names, exchanged whole, are not told apart. It refuses too where a number in a named segment's name, or in the name of a `wal-`, `direct-` or `cov-` file of the directory, is 2⁶² or more.
@@ -303,7 +303,7 @@ A file that ends in its own CRC-32C, as an ordered index does, has `head_crc` eq
 
 The open also refuses for what it finds in the log (section 5.6) and in a run (sections 7.3 to 7.5).
 
-Every named segment has an ordered index (section 8). A missing ordered index, or one that fails a check of section 8, is not damage: the open builds it again from the segment, and reads over it in memory where there is no room to write it. A slot may name a segment whose index is not written yet. An index has its name only once its own sync has returned, so whatever a crash leaves under the name is whole, and a crash between the two leaves an `ord-….oidx.tmp`, which the open removes. A form file (section 9) is optional. A missing form file, or one that fails a check of section 9, is not damage: it is not used, and reads go to the segment.
+Every named segment has an ordered index (section 8). A missing ordered index, or one that fails a check of section 8, is not damage: the open builds it again from the segment, and reads over it in memory where there is no room to write it. A form file (section 9) is optional. A missing form file, or one that fails a check of section 9, is not damage: it is not used, and reads go to the segment.
 
 ### 3.6 What a slot makes live
 
@@ -799,7 +799,7 @@ A reader that addresses every region by its offset also reads these shapes. A st
 | Shape | Layout |
 |---|---|
 | Blocks first | Superblock page, blocks, zero pad to 8, block table, zero pad to 8, key section. The key section is then header, hash table, directory, fence, records, row. |
-| Head reserve | Bytes `[4096, key_off)` hold the block table at 4096 (then `blk_off` is 4096; extension words 10 and 11), then, each at the next multiple of 8, copies of the checksum row (word 15), the fence span (words 12 to 14) and the directory (words 16 and 17). Section 6.2 gives each word. A copy that does not fit is left out, and its words are 0. A reader that holds the section whole holds each copy to the section and does not read the copy's checksum; one that fetches by range holds a copy to its checksum, where it has one, and does not read what the copy stands for. |
+| Head reserve | Bytes `[4096, key_off)` hold the block table at 4096 (then `blk_off` is 4096; extension words 10 and 11), then, each at the next multiple of 8, copies of the checksum row (word 15), the fence span (words 12 to 14) and the directory (words 16 and 17). Section 6.2 gives each word. A copy that does not fit is left out, and its words are 0. |
 | Double directory | `dir_cap` ≠ 0: two directories of `dir_cap` words at `dir_off` and `dir_off + 4·dir_cap`. `dir_state`'s high 32 bits name the live one's offset, and its low 32 bits the live key count. |
 
 ### 6.14 Worked example
@@ -906,7 +906,7 @@ When a run closes, or an open resumes it, the file is cut at its last good marke
 
 The directory and the hash table name only records, so no reader lands on a marker. A scan walks the directory, never the record region. The checksum row covers the markers.
 
-The finished file is linked under a `seg-` name, or a `pcs-` one once the store has partitions, and gets its ordered index, which in a store of files may be written after a slot names the segment (section 3.5). In format 5 the link stays a directory file, under the `par-` name of a later promotion too. Where the filesystem refuses links, the file is copied under `seal-<id>.tmp`, synced and renamed instead, and in a store kept in one file the copy is in the data file, as a seal's output is.
+The finished file is linked under a `seg-` name, or a `pcs-` one once the store has partitions, and gets its ordered index. In format 5 the link stays a directory file, under the `par-` name of a later promotion too. Where the filesystem refuses links, the file is copied under `seal-<id>.tmp`, synced and renamed instead, and in a store kept in one file the copy is in the data file, as a seal's output is.
 
 ### 7.7 The range an open notes, `cov-<a>-<b>`
 

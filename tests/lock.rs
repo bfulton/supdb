@@ -203,12 +203,7 @@ fn a_forked_childs_copy_of_a_store_is_refused_and_takes_nothing_of_its_parents()
             Shape::Held,
             Shape::Inline,
             Shape::Lent,
-            Shape::Owed,
         ] {
-            // Under a cipher each index is written at its landing.
-            if cipher && shape == Shape::Owed {
-                continue;
-            }
             for first in 0..CALLS.len() {
                 beside_a_child_that_writes(cipher, shape, first);
             }
@@ -247,9 +242,6 @@ enum Shape {
     Inline,
     /// The writer's upkeep out with its thread, which holds it.
     Lent,
-    /// A segment's ordered index landed and not written, which the segment
-    /// work holds before its write (`Options::ords_behind`).
-    Owed,
 }
 
 /// One child, which makes the calls from the `first` on and then those
@@ -261,7 +253,6 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
     let d = common::scratch(&format!("fork-writes-{cipher}-{shape:?}-{first}"));
     let (runs, held) = (shape == Shape::Runs, shape == Shape::Held);
     let inline = shape == Shape::Inline;
-    let owed = shape == Shape::Owed;
     let opts = || supdb::Options {
         direct_ingest: runs,
         sync: if held {
@@ -307,14 +298,7 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
     db.settle().unwrap();
     db.hold_upkeep_pass(shape == Shape::Lent);
     batch(&mut db, 0, b"parent").unwrap();
-    if owed {
-        db.hold_ords_behind(true);
-        db.flush().unwrap();
-        common::wait_for("the segment work at its hold", || {
-            db.seals_at_landing_hold() == 1
-        });
-        assert_eq!(db.seal_waits().ords_owed, 1, "{tag}: premise");
-    } else if shape == Shape::Lent {
+    if shape == Shape::Lent {
         common::wait_for("the upkeep's thread to take it", || db.upkeep_holding());
     } else {
         db.settle().unwrap();
@@ -384,14 +368,6 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
     assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
     assert_eq!(status, DONE, "{tag}: the child's step, or its signal");
     assert!(logs() == before, "{tag}: the child wrote the log");
-    if owed {
-        let ords = common::ord_names(&d);
-        assert!(ords.is_empty(), "{tag}: the child wrote {ords:?}");
-        assert_eq!(db.seal_waits().ords_owed, 1, "{tag}: the parent's still");
-        db.hold_ords_behind(false);
-        db.settle().unwrap();
-        assert_eq!(common::ord_names(&d).len(), 1, "{tag}: the parent's own");
-    }
     db.hold_upkeep_pass(false);
     for i in 5..8 {
         batch(&mut db, i, b"parent").unwrap();

@@ -149,56 +149,20 @@ let opened = 0;
 let refused = 0;
 let alike = 0;
 
-// What every checksum is in the module's build.
-const SUM = 0x5afec0den;
-
-// Whether a head reserve's copy differs from the bytes of the section it
-// stands for, by the extension's words for where those lie, how many they are
-// and where the copy lies (docs/layout.md, 6.2); null without one.
-function copyDiffers(b, [place, len, copy]) {
-  const [from, n, at] = [place, len, copy].map((w) => extWord(b, w));
-  if (!at) return null;
-  const bytes = (a) => Buffer.from(b.subarray(Number(a), Number(a + n)));
-  return !bytes(from).equals(bytes(at));
-}
-const extWord = (b, w) => {
-  const at = 1024 + w * 8;
-  return at + 8 > b.length ? 0n : new DataView(b.buffer, b.byteOffset).getBigUint64(at, true);
-};
-const FENCE = [2, 3, 12];
-const DIRECTORY = [4, 5, 16];
-const ROW = [8, 9, 15];
-
-const FENCE_COPY = "supdb: the fence copy in the head reserve does not match its checksum";
-const DIRECTORY_COPY = "supdb: the directory copy in the head reserve does not match its checksum";
-const PIECE = /^supdb: key index checksum mismatch in piece \d+$/;
-
-// What docs/layout.md has one reader refuse where another goes on (6.6, 6.8,
-// 6.13), by the reader that refuses and in its words. Every other file is
-// refused by both or by neither, and so is every call.
-function mayDiffer(what, refuses, words, b) {
-  if (what === "open" && refuses === "sparse") {
-    if (words === FENCE_COPY) return copyDiffers(b, FENCE) !== null && (extWord(b, 14) & 0xffffffffn) !== SUM;
-    return words === "supdb: the key index names a fence outside its section";
-  }
-  if (what === "dict" && refuses === "sparse") {
-    return (
-      words === "supdb: the dictionary is out of key order" ||
-      words === "supdb: the fence names a key its rank does not hold"
-    );
-  }
-  if (what === "dict" && refuses === "memory") {
-    if (PIECE.test(words)) return copyDiffers(b, ROW) === true;
-    return (
-      words === "supdb: the superblock extension's copies are not the key index's own" &&
-      [FENCE, DIRECTORY, ROW].some((c) => copyDiffers(b, c) === true)
-    );
-  }
-  return false;
-}
+// What docs/layout.md has a reader by ranges refuse where one that holds the
+// section whole goes on (6.6, 6.8), and a head reserve's copy, which only the
+// reader that reads it holds to its part. Every other file is refused by both
+// or by neither, and so is every call.
+const mayDiffer = (error) =>
+  [
+    "the dictionary is out of key order",
+    "the key index names a fence outside its section",
+    "the fence names a key its rank does not hold",
+    "the superblock extension's copies are not the key index's own",
+  ].some((words) => `${error.message}`.includes(words));
 
 // One outcome of `x` under `what`, held to the memory reader's, `first`.
-function held(what, how, first, x, n, bytes) {
+function held(what, how, first, x, n) {
   if (first === undefined || x === undefined || first.trap || x.trap) return;
   alike++;
   if ("ok" in first && "ok" in x) {
@@ -206,9 +170,8 @@ function held(what, how, first, x, n, bytes) {
     return;
   }
   const error = first.error ?? x.error;
-  const refuses = "ok" in x ? "memory" : how;
-  if (("ok" in first || "ok" in x) && !mayDiffer(what, refuses, error.message, bytes)) {
-    fail(`${what}: ${refuses} alone says: ${error.message}`, n);
+  if (("ok" in first || "ok" in x) && !mayDiffer(error)) {
+    fail(`${what}: ${"ok" in x ? "memory" : how} alone says: ${error.message}`, n);
   }
 }
 
@@ -232,7 +195,7 @@ async function readAll(bytes, keys, n) {
     if (how === "memory") open0 = opens;
     // The sparse reader opens a file by a part of it, and says of the rest at
     // its reads (`dict`).
-    else if (how === "cached" || r.error) held("open", how, open0, opens, n, bytes);
+    else if (how === "cached" || r.error) held("open", how, open0, opens, n);
     if (!r.ok) {
       refused++;
       continue;
@@ -252,7 +215,7 @@ async function readAll(bytes, keys, n) {
         await rd.ensureDict(NONE, null);
         return rd.dictCounts(NONE, null);
       });
-      held("dict", how, open0.error ? open0 : walk0, walk, n, bytes);
+      held("dict", how, open0.error ? open0 : walk0, walk, n);
       await go("dict range", async () => {
         await rd.ensureDict(from, null);
         return rd.dictCounts(from, null);
@@ -268,7 +231,7 @@ async function readAll(bytes, keys, n) {
         const x = await go(what, f);
         const at = step++;
         if (how === "memory") first[at] = x;
-        else held(what, how, first[at], x, n, bytes);
+        else held(what, how, first[at], x, n);
         return x;
       };
       for (const k of some) {
@@ -352,47 +315,6 @@ for (const bytes of sound) {
     else if (r.ok && said([...r.ok.scanCounts(NONE, 1e6)]) !== want) fail(`${names[i]} reads otherwise`, -1);
   }
 }
-
-// A head reserve with one word changed that one reader alone reads: that one
-// refuses the file, in those words, and the others answer as of the sound one.
-let reserved = 0;
-for (const bytes of sound) {
-  if (copyDiffers(bytes, ROW) === null) continue;
-  const i = objects.indexOf(bytes);
-  const want = said([...(await openMemory(wasm, bytes)).scanCounts(NONE, 1e6)]);
-  const whole = (open, source) => async (b) => [...(await open(wasm, source(b))).scanCounts(NONE, 1e6)];
-  const ranged = (opts) => async (b) => {
-    const r = await openSparse(wasm, cacheOf(b, -1), opts);
-    await r.ensureDict(NONE, null);
-    return r.dictCounts(NONE, null);
-  };
-  const readers = {
-    memory: whole(openMemory, (b) => b),
-    cached: whole(openCached, (b) => cacheOf(b, -1)),
-    sparse: ranged({}),
-    directory: ranged({ directory: true }),
-  };
-  const row = Number(extWord(bytes, 8));
-  for (const [at, words, refusing] of [
-    [-1, null, []],
-    [1024 + 14 * 8, FENCE_COPY, ["sparse", "directory"]],
-    [1024 + 17 * 8, DIRECTORY_COPY, ["directory"]],
-    [row, PIECE, ["memory", "cached"]],
-  ]) {
-    const b = bytes.slice();
-    if (at >= 0) b[at] ^= 1;
-    for (const [how, read] of Object.entries(readers)) {
-      const what = `${names[i]} with byte ${at} changed, ${how}`;
-      const x = await attempt(what, -1, () => read(b));
-      const refused = x.error && (words === x.error.message || (words === PIECE && PIECE.test(x.error.message)));
-      if (refusing.includes(how) ? !refused : said(x.ok) !== want) {
-        fail(`${what}: ${x.error ? x.error.message : "answers otherwise"}`, -1);
-      }
-    }
-  }
-  reserved++;
-}
-if (!reserved) fail("no segment has a head reserve", -1);
 
 for (let n = Number(first); n < Number(first) + Number(count); n++) {
   state = BigInt(n) << 20n;

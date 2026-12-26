@@ -305,7 +305,7 @@ impl Reader {
         self.advise(!long);
         if long {
             let np = self.state().parts;
-            self.scan_enters(self.first_reaching(np, from));
+            self.scan_enters(self.first_reaching(np, from), true);
         }
     }
 
@@ -330,8 +330,8 @@ impl Reader {
             && self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FILL == 0
     }
 
-    /// Whether every piece is cut at a partition's fences, for a test to
-    /// know which store it reads: `false` whenever a piece spans ranges.
+    /// Whether reads route to the pieces over their range, for a test to
+    /// know which path it is on: `false` whenever a piece spans ranges.
     pub fn pieces_aligned(&self) -> bool {
         let _entered = self.entered();
         self.state().l0_aligned
@@ -3869,15 +3869,9 @@ impl Reader {
     /// The keys a scan or a cursor under a cipher may walk from `at`, at most
     /// `most`, before it rests: as many as no more than `SCAN_REST_BYTES` of
     /// records lie under, by the segments' own directories (`walked_bytes`),
-    /// one at the least. `None` where the walk is to be the one that counts
-    /// what it passes (`scan_merged`): where no count of keys says so, since
-    /// the store holds deleted keys a walk may pass any number of; and where
-    /// asking costs more than it saves. A count searches every piece the
-    /// walk is over, and takes the keys from each of them, so over many
-    /// pieces it says yes to few keys after many tries: fewer keys are tried
-    /// only while the pieces searched are no more than an eighth of them.
-    /// The first count is made whatever stands, since what fits is walked by
-    /// the forms, which hold a scan made again.
+    /// one at the least. `None` where no count of keys says so, since the
+    /// store holds deleted keys a walk may pass any number of: the walk is
+    /// then the one that counts what it passes (`scan_merged`).
     #[cfg(feature = "cipher")]
     #[inline(never)]
     pub(super) fn rest_keys(&self, at: &[u8], most: usize) -> Option<usize> {
@@ -3891,12 +3885,8 @@ impl Reader {
             .sum();
         let some = gone > 0 || s.segs[s.parts..].iter().any(|g| g.bare);
         let mut n = most.min(SCAN_REST);
-        // The pieces searched so far.
-        let mut searched = 0;
         loop {
-            if self.walks_narrow(at, n, gone)
-                || self.walked_bytes(at, n, gone, &mut searched).is_some()
-            {
+            if self.walks_narrow(at, n, gone) || self.walked_bytes(at, n, gone).is_some() {
                 return Some(n);
             }
             // Fewer keys to hand over make no fewer deleted ones to pass.
@@ -3907,9 +3897,6 @@ impl Reader {
                 return Some(1);
             }
             n /= 2;
-            if searched > n / 8 {
-                return None;
-            }
         }
     }
 
@@ -3959,10 +3946,9 @@ impl Reader {
     /// The bytes of the records a walk of `n` keys from `at` may read, no
     /// fewer than it does: in each segment it reaches, the records from the
     /// first at or after `at` on, as many as it may pass there, and their
-    /// values out of line. `None` past `SCAN_REST_BYTES`. The pieces it
-    /// searches for that are added to `searched`.
+    /// values out of line. `None` past `SCAN_REST_BYTES`.
     #[cfg(feature = "cipher")]
-    fn walked_bytes(&self, at: &[u8], n: usize, gone: usize, searched: &mut usize) -> Option<u64> {
+    fn walked_bytes(&self, at: &[u8], n: usize, gone: usize) -> Option<u64> {
         let s = self.state();
         let mut q = s.part_of(at);
         let (mut from, mut left, mut bytes) = (at, n, 0u64);
@@ -3981,8 +3967,6 @@ impl Reader {
                 let rank = g.ord.seek(g.cursor_from(from), |r| raw.key_at(r));
                 if i == 0 && part.is_some() {
                     have = raw.keys().saturating_sub(rank);
-                } else {
-                    *searched += 1;
                 }
                 bytes += self.records_bytes(raw, rank, records, left)?;
                 if bytes > SCAN_REST_BYTES {

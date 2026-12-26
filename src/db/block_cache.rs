@@ -2,34 +2,6 @@
 
 use super::*;
 
-/// Which retirement of a form its bytes are counted with, by the address of
-/// the slot's entry it retired (`CanonicalForm`), and `COUNT_GIVEN` in its low
-/// bit once that one was handed over to be freed; none is zero. Two states
-/// that publish one form retire it each, and it is one form's memory. A copy
-/// of a form is another form.
-pub(super) struct CountedBy(pub(super) AtomicUsize);
-
-/// `CountedBy`'s bit.
-pub(super) const COUNT_GIVEN: usize = 1;
-
-impl CountedBy {
-    pub(super) const fn new() -> CountedBy {
-        CountedBy(AtomicUsize::new(0))
-    }
-}
-
-impl Default for CountedBy {
-    fn default() -> CountedBy {
-        CountedBy::new()
-    }
-}
-
-impl Clone for CountedBy {
-    fn clone(&self) -> CountedBy {
-        CountedBy::new()
-    }
-}
-
 /// PROTOTYPE: records of one partition block a scan reads over unsealed
 /// keys. Both the block's own records and the unsealed keys that fall in
 /// its key range, each key once with its live values, in order, so a scan
@@ -91,7 +63,6 @@ pub(super) struct CachedBlock {
     /// and `values_i`, which answer for either shape, or has the block
     /// unpacked first.
     pub(super) fixed: Option<(u32, u32)>,
-    pub(super) counted_by: CountedBy,
 }
 
 /// A copy as its build fills it: every key once, then its values
@@ -148,7 +119,6 @@ impl CopyBuild {
                     Vec::with_capacity(ents)
                 },
                 identity: false,
-                counted_by: CountedBy::new(),
                 identity_of,
                 wide: false,
                 dead: 0,
@@ -958,7 +928,6 @@ pub(super) struct WideBlock {
     /// Wide, and `heavy`, because the handle had no room for a form
     /// (`Reader::short_of_room`): built once it has (`Reader::room_now`).
     pub(super) short: bool,
-    pub(super) counted_by: CountedBy,
 }
 
 /// PROTOTYPE: keys above the partition, as `overlay_count` counts them,
@@ -995,7 +964,6 @@ pub(super) struct SparseBlock {
     /// refused over the records the form's cuts name
     /// (`SparseBlock::refuse_copy`).
     pub(super) refused: Option<(u32, u32)>,
-    pub(super) counted_by: CountedBy,
 }
 
 /// Room for `need` more in a buffer that is full, for a form kept to fit
@@ -1081,7 +1049,6 @@ impl SparseBlock {
             ents: Vec::with_capacity(n),
             vals: Vec::with_capacity((n * (run_len + 8)).min(FORM_HEADROOM).max(run_len)),
             refused: None,
-            counted_by: CountedBy::new(),
         }
     }
     /// The deltas held and the bytes of their runs, a replaced run's not
@@ -1182,17 +1149,6 @@ impl Cached {
             }
             Cached::Block(b) => b.keys.capacity() + b.vals.capacity() + b.ents.capacity() * 16,
             Cached::Wide(w) => w.sorted.capacity() * 8,
-        }
-    }
-
-    /// Which retirement the form's bytes are counted with: none of its own
-    /// for `Clean`, which has no bytes.
-    pub(super) fn counted_by(&self) -> Option<&CountedBy> {
-        match self {
-            Cached::Clean => None,
-            Cached::Sparse(b) => Some(&b.counted_by),
-            Cached::Block(b) => Some(&b.counted_by),
-            Cached::Wide(w) => Some(&w.counted_by),
         }
     }
 
