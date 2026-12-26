@@ -87,7 +87,8 @@ impl std::fmt::Debug for CreateSeam {
 /// with every such file standing. That open takes as long as reading those
 /// segments does. A store in the clear written or opened with
 /// `SegmentOptions::checksums` off has nothing to hold a plain block's bytes
-/// to, and such a block is not read. Under `Never` nothing is
+/// to, and such a block is not read: damage inside a value of one is found by
+/// nothing, at that open either. Under `Never` nothing is
 /// held: an open after a crash removes what a merge replaced without having
 /// read what the merge wrote.
 ///

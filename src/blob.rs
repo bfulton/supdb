@@ -6155,7 +6155,8 @@ impl Blob<crate::bytes::MmapBytes> {
     /// to the block table (`runs_lie_in_blocks`) and then each value block, held
     /// to its checksums, where the reader was opened to verify them and the file
     /// has them, and to its decode. How many bytes of blocks were read: one whose
-    /// bytes nothing could find damaged is held to lie in the file and is not.
+    /// bytes nothing could find damaged is not, and its entry in the table is held
+    /// to the checksum it has (`entry_sum`) and to a place in the file.
     /// `rest` is called between the reads, where nothing lent is held.
     ///
     /// The file whole, and not the parts a reader asks for, since a reader
@@ -6195,6 +6196,9 @@ impl Blob<crate::bytes::MmapBytes> {
                 if end > self.src.len() {
                     return Err(short(loc.off, loc.stored as usize, self.src.len()));
                 }
+                if !self.entry_sum(block) {
+                    return Err(corrupt("a block's table entry is not as it was written"));
+                }
                 continue;
             }
             walk.ahead(loc.off, end);
@@ -6222,7 +6226,7 @@ impl Blob<crate::bytes::MmapBytes> {
     /// Not walked where the superblock, behind its own checksum, gives the
     /// table room for no block: the records were written with none to name.
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn runs_lie_in_blocks(&self) -> Result<()> {
+    fn runs_lie_in_blocks(&self) -> Result<()> {
         if self.blk.len() <= flatindex::block_table_len(0) {
             return Ok(());
         }
