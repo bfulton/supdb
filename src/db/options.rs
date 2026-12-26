@@ -2260,7 +2260,9 @@ pub struct Options {
     /// No flush waits for the index's bytes. A store that dies before they
     /// are written composes the index again at its next open, and a segment
     /// merged away before has none written. A failed write, sync or rename
-    /// is kept as a seal's is (`SyncPolicy`).
+    /// is kept as a seal's is (`SyncPolicy`); of a merge's index and one an
+    /// open composed a failed sync alone, any other leaving it in memory
+    /// for the segment's life and the next open to compose it.
     ///
     /// Up to 16 MiB of them stand in memory, less where the store is near
     /// its memory's limit; one past that is written at its landing. So is

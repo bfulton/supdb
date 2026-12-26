@@ -656,6 +656,45 @@ fn a_reader_reads_on_as_the_files_take_their_copies_places() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A flush answered from copies, with the store closed or checkpointed ahead
+/// of the segment's sync: the segment is lent from its file by the time the
+/// indexes owed are written, so its own is, and no open composes it.
+#[test]
+fn a_segment_lent_from_a_copy_has_its_index_at_the_close_and_a_checkpoint() {
+    for by in ["close", "checkpoint"] {
+        let (d, c) = (scratch("copy-ords"), common::scratch_name("copy-ords-to"));
+        let opts = common::files(Options::default());
+        let (s, mut db, go) = a_held_flush(&d, opts.clone(), false, || ());
+        common::wait_for("the copy", || db.seal_waits().landings_copied == 1);
+        assert_eq!(db.seal_waits().copies_back, 0, "premise: lent from it");
+        // Its index waits for the file too, however late it is.
+        let owed = std::time::Instant::now();
+        common::wait_for("an index late", || owed.elapsed().as_millis() > 1200);
+        let w = db.seal_waits();
+        assert_eq!((w.ords_owed, w.ords_behind), (1, 0), "{by}");
+        go.store(true, SeqCst);
+        let at = match by {
+            "close" => {
+                db.close().unwrap();
+                &d
+            }
+            _ => {
+                db.checkpoint(&c).unwrap();
+                drop(db);
+                &c
+            }
+        };
+        drop(s);
+        let db = Db::open(at, opts).unwrap();
+        assert_eq!(db.ord_rebuilt(), 0, "{by}");
+        assert!(wrong(&db.reader().unwrap(), KEYS).is_empty(), "{by}");
+        drop(db);
+        for d in [&d, &c] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
 /// The directory's sync of the segment's name comes behind the publish from
 /// memory, and its failure is kept as one of the segment's own is: readers
 /// go on over the copies, the next commit answers it, and the open after
