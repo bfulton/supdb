@@ -881,12 +881,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   tell it from its own plaintext. It needs a count of its own memory files,
   those being written included. Done when a neighbour that takes shared
   memory lowers the room of such a store by as much.
-- **A whole scan over many pieces that hold the same keys.** Under a cipher a
-  scan that merges sixteen pieces or more keeps them in the order of their next
-  keys (`scan_merged`). That is the faster walk where the pieces hold different
-  keys, and costs more a value than comparing them all where they hold the same
-  ones. Done when the order costs nothing there, read by the clock over both
-  shapes.
 
 ### Performance in memory
 
@@ -1033,6 +1027,18 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   in place, and every 4,096-byte value takes two pages, which a point read of a
   cold store pays for. Done when the cause is named, the cold read and a buffer
   the allocator maps on its own are timed, and the place is chosen by them.
+- **The order a scan keeps the pieces in.** A scan that merges level-0 pieces
+  compares the next key of every piece at each key it returns (`scan_merged`).
+  Under a cipher, from sixteen pieces on, it keeps them in the order of those
+  keys. The order is the faster walk where no two pieces share a key and there
+  are more than a few, and the slower where every piece holds every key. Done
+  when one rule serves a store in the clear and one under a cipher, and is no
+  slower at a scan of one key, of 100 and of 200,000, over pieces that share no
+  key and pieces that share all, with `cost` where it was for few pieces.
+- **The form slots of a replaced state.** Each state the store publishes has a
+  pointer for the form of every block, empty or not (`State::forms`), and a scan
+  whose callback is slow keeps every state replaced while it runs. Done when a
+  replaced state with no forms holds no slots for them.
 
 ### Performance past memory
 
@@ -1168,6 +1174,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   also where a compact form or a plain array answers it. Past memory those are
   read from the device for nothing. Done when the ask is for what the walk
   reads, held by a count of the pages.
+- **The bounds of a level-0 piece, counted.** They take four bytes for each
+  block of every partition the piece meets, however few keys the piece has
+  there, and no owner counts them: the pieces' allowance charges each piece one
+  fixed sum. A charge nearer to what they take keeps an encrypted load beside
+  scans to less memory and makes it longer. Done when the bounds cost what the
+  piece holds and not what the partition does, and are counted.
 
 ### Evidence
 
@@ -1292,6 +1304,13 @@ Work on what holds the engine, not on the engine itself.
   blocks and a value too long for a record are timed by no check before a merge.
   Done when both are judged beside the others, and one build reads level with
   itself on each.
+- **A mix timed over what the mixes before it left.** In `mixes-scrambled` the
+  short scans of a store without its block cache depend on how many level-0
+  pieces stand when their clock starts, several times over between none and
+  three, and that is how far the merges have come. So one build reads as several
+  shapes. Done when the merges end before each mix is timed, or runs are
+  compared within one count of pieces, and one build reads level with itself
+  there.
 - **What a duet cannot time.** `perf` runs both builds on one CPU ([The
   duet](bench/DESIGN.md#the-duet)), so nothing fails a merge that slows
   threads that contend, readers beside a writer, a cold read, a cold open or a
