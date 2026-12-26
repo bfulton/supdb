@@ -4672,6 +4672,21 @@ impl Vault {
         Ok((manifest.to_vec(), files, log))
     }
 
+    /// A test's: the sealed `slot` with what it seals changed by `f`, sealed
+    /// again.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn resealed(&self, slot: &[u8], f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let seq = u64::from_le_bytes(slot[9..17].try_into().unwrap());
+        let body = self.unseal_store(&slot_aad(seq), &slot[SLOT_HEAD..]);
+        let mut body = body.unwrap().expect("a slot of the store's");
+        f(&mut body.0);
+        let sealed = self.seal_store(&slot_aad(seq), &body.0).unwrap();
+        let mut out = slot[..SLOT_HEAD].to_vec();
+        out[SLOT_HEAD - 4..].copy_from_slice(&(sealed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&sealed);
+        out
+    }
+
     // -- the log -------------------------------------------------------
 
     /// The log's place at sequence `seq` noted (`Place`): every record

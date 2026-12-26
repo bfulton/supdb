@@ -810,3 +810,7 @@ tests/data/hidden.txt	Options::drain_lands_copied	0	1	an early flush published f
 tests/data/couplings.txt	src/db.rs sealed log/manifest test	14	17	cipher_holes: a slot's place that no log has, or that its file ends short of, sealed under the store's key by hand
 tests/data/couplings.txt	src/db.rs vault::Place test	7	8	cipher_holes: a slot's place that no log has, or that its file ends short of, sealed under the store's key by hand
 tests/data/couplings.txt	src/db.rs sealed log/manifest code	16	17	a place a slot says is held to the sealed header's length before a walk of the log takes it
+tests/data/couplings.txt	src/db.rs cipher test	164	166	slot_words: every word of a slot sealed again under the store's key by the vault's seam
+tests/data/couplings.txt	src/db.rs crypt test	101	104	slot_words: every word of a slot sealed again under the store's key by the vault's seam
+tests/data/couplings.txt	src/db.rs vault::tests test	59	60	slot_words: every word of a slot sealed again under the store's key by the vault's seam
+tests/data/couplings.txt	src/db.rs vault::shown code	5	6	the open's refusal of a slot that names a segment ending past what it covers names the segment by its label under a cipher

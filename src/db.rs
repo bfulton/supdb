@@ -850,3 +850,7 @@ mod race_held;
 #[cfg(all(test, target_os = "linux", feature = "cipher"))]
 #[path = "db/tests/cipher_holes.rs"]
 mod cipher_holes;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "db/tests/slot_words.rs"]
+mod slot_words;

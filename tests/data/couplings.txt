@@ -167,6 +167,7 @@ src/db.rs	Db::open	vault::real	code	1	S6	the log's pass-by-name surfaced in the 
 src/db.rs	Db::open	vault::refuse_marked	code	2	stays	the open names the mode; S5 takes one cipher token (cipher_controller call)
 src/db.rs	Db::open_refusals	cipher	code	2	stays	the open names the mode; split out of Db::open since 3b36b029
 src/db.rs	Db::open_refusals	vault::on_device	code	1	stays	the open names the mode; split out of Db::open since 3b36b029
+src/db.rs	Db::ends_refusal	vault::shown	code	1	stays	a refusal names a file of a store under a cipher by its label, since the engine's names carry fences
 src/db.rs	Db::open_refusals	vault::shown	code	1	stays	a refusal names a file of a store under a cipher by its label, since the engine's names carry fences
 src/db.rs	Db::open_refusals	vault::place_reads_whole	code	1	stays	an open past a damaged slot reads each envelope of a data file through its tags, beside the cache, before it changes anything
 src/db.rs	Db::restart_cipher_peak	cipher	code	1	stays	public counter of the cache, beside Db::cipher_counts
@@ -617,6 +618,10 @@ src/db.rs	a_store_whose_evictor_is_refused_is_refused	crypt	test	2	stays	an open
 src/db.rs	a_store_whose_evictor_is_refused_is_refused	pager	test	3	stays	an open under a cipher whose cache's evictor the system refuses a thread
 src/db.rs	a_store_whose_evictor_is_refused_is_refused	vault::tests	test	1	stays	an open under a cipher whose cache's evictor the system refuses a thread
 src/db.rs	opts	vault::tests	test	1	stays	the sealed log's open: a look past a hole in the live log, held to what it found before a later life appended (cipher_holes)
+src/db.rs	slot_opts	cipher	test	2	stays	slot_words: every word of a slot sealed again under the store's key by the vault's seam
+src/db.rs	slot_opts	crypt	test	3	stays	slot_words: every word of a slot sealed again under the store's key by the vault's seam
+src/db.rs	slot_opts	vault::tests	test	1	stays	slot_words: every word of a slot sealed again under the store's key by the vault's seam
+src/db.rs	every_word_changed	vault::under	test	1	stays	slot_words: every word of a slot sealed again under the store's key by the vault's seam
 src/db/pager.rs	resident	path out of the encryption modules	test	1	stays	the test of a locked cache counts its mapping's resident bytes by the blocks module's count (blocks::resident_of)
 src/db/vault.rs	LogCipher::by_nonce_whole_each	log record	test	2	stays	the look past a hole by one scan, and the scan before it kept as a test's seam (OLD_LOOK) for the store a writer from before it made
 src/db/vault.rs	Vault::log_begin_v2	log record	test	2	stays	a test's seam: a log file begun in the sealed form with no link
