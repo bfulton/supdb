@@ -671,8 +671,10 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **A file that says which store it is of.** No log, run or segment in the clear
   carries its store's identity, so a file of another store, or of a forked line
   of the same one, under a name the store uses is taken without an error where
-  its range and place fit. Done when a new version of the format has an identity
-  in each, and an open refuses a file of another store by its name.
+  its range and place fit. A slot that held the checksum of its log's first
+  frame would tell another store's log, but not a fork's that begins the same.
+  Done when a new version of the format has an identity in each, and an open
+  refuses a file of another store by its name.
 - **A log file a slot covers goes without the segments that cover it read
   whole.** A kill between a landing's slot and the retirement of its log file
   leaves the file, and the next life removes it at its first landing. Where a
