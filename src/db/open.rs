@@ -1429,14 +1429,13 @@ impl Db {
             return Err(Db::no_slot_refusal(dir, named, held.is_some())?.into());
         }
         let manifest: Manifest = slots.remove(0);
-        // The slot taken is the newest that checks: the other only where
-        // the newest did not check -- the write a power cut tore, which is
-        // the newer, since a publish writes the slot an open did not take
-        // and the open syncs both before it writes anything. So the
-        // sequence the walk of the log takes as covered, and the place it
-        // begins at, never fall behind what an earlier open took but by
-        // damage to a synced slot.
-        // A fall back past the other slot is counted (`Db::slot_fell_back`).
+        // The slot taken is the newest that checks: the other only where the
+        // newest did not check -- the write a power cut tore, which is the
+        // newer, since a publish writes the slot an open did not take and the
+        // open syncs both before it writes anything. So the sequence the walk
+        // of the log takes as covered, and the place it begins at, never fall
+        // behind what an earlier open took but by damage to a synced slot. A
+        // fall back past the other slot is counted (`Db::slot_fell_back`).
         debug_assert!(
             slots.first().is_none_or(|o| o.seq <= manifest.seq),
             "the slot taken is the newest that checks"
@@ -1473,9 +1472,8 @@ impl Db {
             // The slot taken, and the other whatever it read as -- torn or
             // older -- since a power cut would otherwise hand the next open
             // what the device holds of it, which may be a state this open
-            // passed over, naming what it sweeps.
-            // Each through the descriptor its read opened; a slot file that is
-            // not there is not made.
+            // passed over, naming what it sweeps. Each through the descriptor
+            // its read opened; a slot file that is not there is not made.
             for (s, fail, what) in [
                 (m.slot, opts.fail_open_slot_sync(), "its manifest slot"),
                 (
@@ -1814,12 +1812,13 @@ impl Db {
         // The last refusal ahead of what the open removes and writes: the
         // segments the slot names held to what they are, before a slot of an
         // older version is written over, a temp name, a retired log file or a
-        // segment goes, or a run is taken into a piece. So an open refused for
-        // one of them leaves the store as it found it: the inputs of a merge
-        // whose output is damaged are the one whole copy of its records, and
-        // the older slot may be all that names them. An upgrade writes over that
-        // slot, so it holds every key section, as the indexes it composes again
-        // would behind it. What is verified here is not verified again where it is opened.
+        // segment goes, or a run is taken into a piece. So an open refused
+        // for one of them leaves the store as it found it: the inputs of a
+        // merge whose output is damaged are the one whole copy of its
+        // records, and the older slot may be all that names them. An upgrade
+        // writes over that slot, so it holds every key section, as the
+        // indexes it composes again would behind it. What is verified here is
+        // not verified again where it is opened.
         //
         // A run whose records a segment holds is removed below, and where the
         // system refuses hard links that segment is a copy of it: it counts

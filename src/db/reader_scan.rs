@@ -2035,11 +2035,11 @@ impl Reader {
     /// The merge over every source, a partition's range after another's: one
     /// cursor walking the disjoint partitions in order, one cursor for each
     /// piece over the range the walk is in, and the unsealed snapshot with
-    /// each key's entries in hand. Every cursor's key
-    /// is resolved once per emitted key. Sources are ordered oldest to
-    /// newest -- the partition, level 0 oldest first, the frozen memtables
-    /// oldest first, the live one -- and a tombstone in the newest source
-    /// that holds the key cuts everything older, as in `read_all`.
+    /// each key's entries in hand. Every cursor's key is resolved once per
+    /// emitted key. Sources are ordered oldest to newest -- the partition,
+    /// level 0 oldest first, the frozen memtables oldest first, the live one
+    /// -- and a tombstone in the newest source that holds the key cuts
+    /// everything older, as in `read_all`.
     ///
     /// Under `STOPS`, which a walk of a store under a cipher asks for, it
     /// ends at a key as well once it has passed `SCAN_REST_BYTES` of
