@@ -114,8 +114,9 @@ PASSES = (
 # starts with a wait for its log to be written back, the same few megabytes on
 # either side: two that open at one moment share the device, the side it serves
 # second waits for both writes, and one build against itself reads as two
-# shapes, one below level and one above.
-TURNS = ("recover",)
+# shapes, one below level and one above. A load syncs: two at one moment wait
+# out each other's bytes, and the side that writes more is timed no slower.
+TURNS = ("recover", "load")
 # The suite's others (`Passes::NAMES`, src/run.rs), each with why not.
 # `threads-held` is no name of a pass: it is the threaded mixes a row runs for
 # FASTER's guarantee alone, whose arms no build of a duet has.
@@ -1056,7 +1057,7 @@ def self_test():
                     f"#!{sys.executable}\nimport json, os, sys\na = sys.argv\n"
                     "if '--print-plan' in a: print('arms lmdb,supdb\\nrungs 30000,10000'); sys.exit()\n"
                     f"if {code}: sys.exit('broke')\n"
-                    "meets = a[a.index('--passes') + 1] != 'recover'\n"
+                    f"meets = a[a.index('--passes') + 1] not in {TURNS!r}\n"
                     "assert ('BENCH_DUET' in os.environ) == meets and len(os.sched_getaffinity(0)) == 1\n"
                     f"m = [dict(arm='supdb', workload='{workload}', quantity='{quantity}', samples=[{rate}, {rate}])]\n"
                     f"if {cpu}: m += [dict(m[0], quantity='cpu_us_per_op', samples=[{cpu}, {cpu}])]\n"
@@ -1102,15 +1103,16 @@ def self_test():
         numbered = stand_in("numbered", "100 + int(os.environ['BENCH_DUET_RUN'])")
         assert run([numbered] * 2, "supdb:scan:10000", 0, 7) == {"scan entries_per_s": [0.0, 0.0]}
         assert math.isclose(run([a, numbered], "supdb:scan:10000", 0, 7)["scan entries_per_s"][0], math.log(1.07))
-        # An open's two sides run one after the other, base first and head
-        # first by turns, and those of every other pass at one moment.
+        # An open's two sides and a load's run one after the other, base first
+        # and head first by turns, and those of every other pass at one moment.
+        assert TURNS == ("recover", "load")
         seen, there = os.path.join(d, "seen"), os.path.join(d, "there")
         with open(os.path.join(d, "turned"), "w") as f:
             f.write(
                 f"#!{sys.executable}\nimport json, os, sys, time\na = sys.argv\n"
-                f"seen, there = {seen!r}, {there!r}\n"
+                f"seen, there, turns = {seen!r}, {there!r}, {TURNS!r}\n"
                 "os.makedirs(os.path.join(there, str(os.getpid())))\n"
-                "end = time.monotonic() + (0.1 if a[a.index('--passes') + 1] == 'recover' else 10)\n"
+                "end = time.monotonic() + (0.1 if a[a.index('--passes') + 1] in turns else 10)\n"
                 "while (most := len(os.listdir(there))) < 2 and time.monotonic() < end: time.sleep(0.002)\n"
                 "with open(seen, 'a') as f: f.write(f'{most}{os.environ[\"BENCH_DUET_RUN\"]} ')\n"
                 "while most > 1 and open(seen).read().count(' ') < 2: time.sleep(0.002)\n"
@@ -1124,9 +1126,9 @@ def self_test():
             open(seen, "w").close()
             ratio = run([f.name] * 2, f"supdb:{name}:10000", 0, i)["scan entries_per_s"][0]
             with open(seen) as was:
-                assert was.read() == f"{1 if name == 'recover' else 2}{i} " * 2, (name, i)
+                assert was.read() == f"{1 if name in TURNS else 2}{i} " * 2, (name, i)
             # The side that ended first read half of what the other did.
-            by = math.log(2) * (-1) ** i if name == "recover" else 0
+            by = math.log(2) * (-1) ** i if name in TURNS else 0
             assert math.isclose(ratio, by, abs_tol=1e-9), (name, i, ratio)
         # The same rate on more CPU is slower, and on less is not.
         lean, busy = stand_in("lean", 100, cpu=10.0), stand_in("busy", 100, cpu=11.0)

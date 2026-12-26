@@ -1540,10 +1540,7 @@ class Store:
             raise Bad("no valid slot: %s" % ("; ".join(torn) or "no slot at all"))
         valid.sort(key=lambda s: (-s["seq"], s["idx"]))
         if any(p for _, p in valid[0]["names"]):
-            self.notes.append("%s passed over: it has a pending name" % valid[0]["file"])
-            valid.pop(0)
-        if not valid or any(p for _, p in valid[0]["names"]):
-            raise Bad("no slot without a pending name")
+            raise Bad("%s: the newest slot has a pending name" % valid[0]["file"])
         return valid[0]
 
     def file_of(self, s, name):
@@ -2010,9 +2007,9 @@ def red_store(top):
         d = bytearray(c.slot["raw"])
         d[25 + 12] |= 0x80
         struct.pack_into("<I", d, 21, crc32c(bytes(d[9:17]) + bytes(d[25:c.slot["table_at"]])))
-        for n in ("manifest", "manifest.alt"):
-            with open(os.path.join(c.dir, n), "wb") as f:
-                f.write(d)
+        # The slot taken alone, the other left as it is.
+        with open(os.path.join(c.dir, c.slot["file"]), "wb") as f:
+            f.write(d)
 
     cases = [("files of names no store writes", strangers, None)]
     if any(st.read(n) for n in logs[-1:]):
@@ -2034,7 +2031,7 @@ def red_store(top):
         ]
     if st.format == 4:
         cases += [
-            ("slots that each have a pending name", marked, "no slot without a pending name"),
+            ("a newest slot that has a pending name", marked, "the newest slot has a pending name"),
             ("a segment of flags no release here knows", another(9, 0x80), "superblock flags 0x80"),
             ("a segment of another format", another(16, 0x5355504442000009), "a segment of format 9"),
         ]

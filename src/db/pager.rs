@@ -206,6 +206,21 @@ pub(crate) fn filled_here() -> u64 {
     FILLED.get()
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// This thread's looks at a cache that it found not full
+    /// (`Pager::pressed`), and of the last of them the budget, what was held
+    /// and what of it could be given back.
+    static NOT_FULL: Cell<(u64, [u64; 3])> = const { Cell::new((0, [0; 3])) };
+}
+
+/// The chunks this thread has read, and its looks at a cache not full with
+/// the last one's bytes (`NOT_FULL`), for the words of a test.
+#[cfg(all(test, target_os = "linux", feature = "cipher"))]
+pub(crate) fn reads_here() -> (u64, (u64, [u64; 3])) {
+    (FILLED.get(), NOT_FULL.get())
+}
+
 /// What this thread has put into the caches (`PUT`), for a test of whose
 /// the chunks read are.
 #[cfg(all(test, target_os = "linux", feature = "cipher"))]
@@ -1167,8 +1182,13 @@ impl Pager {
         let follows = self.follow.is_some();
         #[cfg(all(test, target_os = "linux", feature = "testing"))]
         let follows = follows || self.pressing.load(Ordering::Relaxed);
-        let budget = self.budget();
-        follows && self.could_give().saturating_add((budget / 16).max(FULL)) >= budget
+        let (budget, could) = (self.budget(), self.could_give());
+        let full = follows && could.saturating_add((budget / 16).max(FULL)) >= budget;
+        #[cfg(all(test, target_os = "linux"))]
+        if !full {
+            NOT_FULL.set((NOT_FULL.get().0 + 1, [budget, self.held(), could]));
+        }
+        full
     }
 
     /// A test's: the units a drop asked for and the evictor has not taken.

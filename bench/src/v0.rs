@@ -57,6 +57,9 @@ struct Lib {
     counts: unsafe extern "C" fn(Handle, *mut u64),
     close: unsafe extern "C" fn(Handle),
     sink_holds: unsafe extern "C" fn(*const u8, usize) -> i32,
+    sink_start: unsafe extern "C" fn(usize),
+    #[cfg(test)]
+    sink_at: unsafe extern "C" fn() -> usize,
 }
 
 /// Where `scripts/v0.sh` leaves the library: its own target directory
@@ -139,6 +142,13 @@ fn lib() -> Res<&'static Lib> {
                     *mut c_void,
                     unsafe extern "C" fn(*const u8, usize) -> i32,
                 >(sym("v0_sink_holds")?),
+                sink_start: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(usize)>(sym(
+                    "v0_sink_start",
+                )?),
+                #[cfg(test)]
+                sink_at: std::mem::transmute::<*mut c_void, unsafe extern "C" fn() -> usize>(sym(
+                    "v0_sink_at",
+                )?),
             })
         }
     })
@@ -162,6 +172,23 @@ pub fn sink_holds(v: &[u8]) -> Res<bool> {
     let lib = lib()?;
     // SAFETY: the bytes lent for the call.
     Ok(unsafe { (lib.sink_holds)(v.as_ptr(), v.len()) } != 0)
+}
+
+/// Has the library copy long values to the place in a page the suite's own
+/// buffer has (`sink::start`).
+pub(crate) fn place_sink() -> Res<()> {
+    let lib = lib()?;
+    // SAFETY: a number, handed over.
+    unsafe { (lib.sink_start)(crate::sink::start()) };
+    Ok(())
+}
+
+/// Where the last long value the library read on this thread was copied to.
+#[cfg(test)]
+pub(crate) fn sink_at() -> Res<usize> {
+    let lib = lib()?;
+    // SAFETY: an address answered, and not read through.
+    Ok(unsafe { (lib.sink_at)() })
 }
 
 /// A handle the library made, given up once.
@@ -249,6 +276,7 @@ impl V0 {
     /// A store at `dir`, checkpointed at every batch where `durable`.
     pub fn create(dir: &Path, name: &'static str, durable: bool) -> Res<V0> {
         let lib = lib()?;
+        place_sink()?;
         let d = dir.to_str().ok_or("a store path that is not UTF-8")?;
         // SAFETY: the path's bytes, lent for the call.
         let h = unsafe { (lib.create)(d.as_ptr(), d.len(), i32::from(durable)) };

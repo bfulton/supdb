@@ -2797,6 +2797,9 @@ pub struct Budget {
     /// The budget with its margin: what the limit and the machine leave,
     /// less the anonymous memory and `apart` (`cold_room`).
     pub cold: u64,
+    /// Whether the limit is a group's, under which the kernel kills, and
+    /// not the machine's memory or a caller's statement (`tables_limit`).
+    pub grouped: bool,
 }
 
 /// The least room a fill is begun for (`fill_begins`).
@@ -2880,6 +2883,21 @@ pub fn margin(limit: u64) -> u64 {
     (limit / 20).max((64 << 20).min(limit / 10))
 }
 
+/// The limit the tables' room is read from (`Options::room_top`) under a
+/// group's: an eighth of it left out, `TABLES_KEPT_OUT` at most, for what a
+/// store takes between two readings that no step has shown yet -- tables
+/// that landed behind a pin, a seal's copy, a merge's buffers and the freed
+/// pages the allocator keeps, which come at once where handles scan. Those
+/// are the store's and not the limit's in size: a part of a large limit
+/// would take the whole room of a store beside a program that fills most
+/// of it.
+pub fn tables_limit(limit: u64) -> u64 {
+    limit - (limit / 8).min(TABLES_KEPT_OUT)
+}
+
+/// The most `tables_limit` leaves out.
+pub const TABLES_KEPT_OUT: u64 = 64 << 20;
+
 /// What a store's own files hold of the memory where they are memory files,
 /// whose pages the kernel cannot take back: none for a store whose files are
 /// the page cache's.
@@ -2910,10 +2928,19 @@ pub fn outputs_most(limit: u64, part: u64) -> usize {
         .max(1)
 }
 
-/// The least of a stated memory a store's plaintext is given, and the block
-/// caches' share before they grow: an eighth.
+/// The least of a stated memory a store's plaintext is counted at, whatever
+/// its cache holds, and the block caches' share before they grow: an eighth.
 pub fn stated_least(memory: u64) -> u64 {
     memory.min(i64::MAX as u64) / 8
+}
+
+/// What a store's cache of plaintext keeps of a stated memory whatever the
+/// other owners hold: a quarter. Over the eighth it is counted at
+/// (`stated_least`), and the rest is past the statement where the others fill
+/// it: at an eighth, a load beside scans took longer and waited on its merges
+/// for longer.
+pub fn stated_kept(memory: u64) -> u64 {
+    memory.min(i64::MAX as u64) / 4
 }
 
 /// What the handles' memos of decoded groups have of a stated memory
@@ -2946,6 +2973,7 @@ impl Budget {
             gives: 0,
             apart: 0,
             cold: limit.saturating_sub(anon),
+            grouped: false,
         }
     }
 
@@ -4233,6 +4261,9 @@ mod tests {
         on_disk: bool,
         log: Vec<Rec>,
         checker: Checker,
+        /// What `model_raw` last said, and of what: a cell stands still for
+        /// hours of steps, and the model is a search.
+        raw_said: std::cell::Cell<Option<([u64; 3], f64)>>,
     }
 
     impl Sim {
@@ -4271,7 +4302,18 @@ mod tests {
                 on_disk: false,
                 log: Vec::new(),
                 checker: Checker::default(),
+                raw_said: Default::default(),
             }
+        }
+
+        fn model_raw(&self, budget: u64, hash: u64, records: u64) -> f64 {
+            let of = [budget, hash, records];
+            if let Some((_, said)) = self.raw_said.get().filter(|was| was.0 == of) {
+                return said;
+            }
+            let said = model_raw(budget, hash, records);
+            self.raw_said.set(Some((of, said)));
+            said
         }
 
         fn model(&self) -> Model {
@@ -4281,7 +4323,7 @@ mod tests {
             Model {
                 phi_raw: self
                     .phi_raw_override
-                    .unwrap_or_else(|| model_raw(b, c.hash, c.records)),
+                    .unwrap_or_else(|| self.model_raw(b, c.hash, c.records)),
                 phi_z,
                 phi_z_scan: phi_z.map(|z| z * c.scan_pages),
                 refault_rate: c.neighbours + self.own_refaults as f64 / S1_PERIOD.as_secs_f64(),

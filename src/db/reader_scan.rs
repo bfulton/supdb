@@ -1423,6 +1423,14 @@ impl Reader {
             if allow != usize::MAX {
                 put(&mut out, "room_piece_allow_n", allow as u64);
             }
+            // What two merges give back, about, and what a piece takes them
+            // (`Room::merged`).
+            put(
+                &mut out,
+                "room_piece_gives_n",
+                room.merged_pieces.load(AtomicOrdering::Relaxed),
+            );
+            put(&mut out, "room_piece_took_ns_n", room.piece_ns());
             put(&mut out, "room_piece_bytes_n", room.piece_estimate());
             put(&mut out, "room_piece_const_n", room.piece_bytes);
             put(&mut out, "room_pieces_n", pieces_standing(&st.segs) as u64);
@@ -2017,9 +2025,10 @@ impl Reader {
         Ok(answered)
     }
 
-    /// The merge over unrouted sources: one cursor walking the disjoint
-    /// partitions in order, one cursor per level-0 segment, and the
-    /// unsealed snapshot with each key's entries in hand. Every cursor's key
+    /// The merge over every source, a partition's range after another's: one
+    /// cursor walking the disjoint partitions in order, one cursor for each
+    /// piece over the range the walk is in, and the unsealed snapshot with
+    /// each key's entries in hand. Every cursor's key
     /// is resolved once per emitted key. Sources are ordered oldest to
     /// newest -- the partition, level 0 oldest first, the frozen memtables
     /// oldest first, the live one -- and a tombstone in the newest source
@@ -2029,6 +2038,9 @@ impl Reader {
     /// ends at a key as well once it has passed `SCAN_REST_BYTES` of
     /// records, a deleted key's among them, and leaves the least key above
     /// the last it passed where the walk goes on (`FormsState::stopped`).
+    /// From `merge::ORDERED` level-0 cursors on it keeps them in the order of
+    /// their keys, as a merge of as many does, and compares at a key the ones
+    /// that advanced and not all of them.
     pub(super) fn scan_merged<F: FnMut(&[u8], &[u8]), const STOPS: bool>(
         &self,
         from: &[u8],
@@ -2043,15 +2055,18 @@ impl Reader {
             seg: &'a Seg,
             rank: usize,
             key: Option<&'a [u8]>,
+            /// The first rank past the range the walk is in: a piece cut at
+            /// other fences goes on there with the next one.
+            end: usize,
             /// The number of the least key its key was found to be this turn
             /// (`least` below), or `u32::MAX`.
             at: u32,
         }
         impl Cur<'_> {
-            /// Whether the piece has no key left: one whose record does not
-            /// read is none that is spent.
+            /// Whether the piece has no key left in the range: one whose
+            /// record does not read is none that is spent.
             fn spent(&self) -> bool {
-                self.key.is_none() && self.rank >= self.seg.blob.keys()
+                self.key.is_none() && self.rank >= self.end
             }
 
             /// The failed read of the record it stands at, its segment named.
@@ -2063,31 +2078,46 @@ impl Reader {
                 self.seg.said("segment scan read", e)
             }
         }
-        // The level-0 cursors. With every piece aligned to a partition
-        // they are the pieces over the range the walk is in, seeked to
-        // its start there and re-seeked when it crosses into the next
-        // range; a range is left once its partition and its pieces are
-        // both exhausted, since a piece can hold keys above its
-        // partition's last. Otherwise, every piece that may reach the
-        // start, seeked once, and the walk of every key over every one:
-        // what every scan did, and paid a cursor per piece in the store
-        // at the seek and a compare per piece per key.
-        let routed = self.state().l0_aligned;
+        // The level-0 cursors: the pieces over the range the walk is in,
+        // seeked to its start there and re-seeked when it crosses into the
+        // next range; a range is left once its partition and its pieces
+        // are both exhausted, since a piece can hold keys above its
+        // partition's last. A piece that reaches past the range ends in it
+        // at the range's upper fence, sought once here, which is where the
+        // next range's seek finds it. With no partition, every piece.
+        let aligned = self.state().l0_aligned;
+        // Where the search stops at a record that does not read, the ones
+        // behind it may be below the fence too: no end then, so that the
+        // walk comes to that record in this range and refuses it.
+        let range_end = |s: &Seg, to: &[u8]| {
+            let key_at = |r| s.raw().key_at(r);
+            match s.ord.seek_exact(s.cursor_from(to), key_at) {
+                (rank, None) if key_at(rank).is_none() => s.blob.keys(),
+                (rank, _) => rank,
+            }
+        };
         let seek_l0 = |pi: usize, from: &[u8]| -> Vec<Cur> {
-            let pieces = if routed {
-                self.pieces_over(np, pi)
-            } else {
-                &self.segs()[np..]
-            };
-            pieces
+            let to = parts.get(pi).and_then(|p| p.hi.as_deref());
+            let to = to.filter(|_| !aligned);
+            self.pieces_over(np, pi)
                 .iter()
                 .filter(|s| s.may_reach(from))
                 .map(|s| {
-                    let rank = s.ord.seek(s.cursor_from(from), |r| s.raw().key_at(r));
+                    let seek = |at| s.ord.seek(s.cursor_from(at), |r| s.raw().key_at(r));
+                    let rank = seek(from);
+                    let end = match to {
+                        Some(to) if s.may_reach(to) => range_end(s, to),
+                        _ => s.blob.keys(),
+                    };
                     Cur {
                         seg: s,
                         rank,
-                        key: s.raw().key_at(rank),
+                        key: if rank < end {
+                            s.raw().key_at(rank)
+                        } else {
+                            None
+                        },
+                        end,
                         at: u32::MAX,
                     }
                 })
@@ -2102,20 +2132,20 @@ impl Reader {
         // use until that turn's end.
         let mut pi = self.first_reaching(np, from);
         let mut pw: Option<PWalk> = None;
-        while pi < np {
-            let s = &parts[pi];
+        if let Some(s) = parts.get(pi) {
             let w = self.pwalk_seek(s, s.cursor_from(from));
             w.stands()?;
-            let has = w.key().is_some();
             pw = Some(w);
-            if has || routed {
-                break;
-            }
-            self.pwalk_close(pw.take());
-            pi += 1;
-            self.scan_enter(pi);
         }
         let mut l0: Vec<Cur> = seek_l0(pi.min(np), from);
+        // The cursors by the key each stands at and then by age, the least
+        // last, and those the turn took from there, oldest first: every one
+        // of them at a seek. Both empty where the turn compares them all.
+        let (mut order, mut took): (Vec<usize>, Vec<usize>) = Default::default();
+        let mut ordered = STOPS && super::merge::walks_ordered(l0.len());
+        if ordered {
+            took = (0..l0.len()).collect();
+        }
         let tombs = self.cuts();
         let mut scratch: Vec<usize> = Vec::new();
         let mut seen = 0usize;
@@ -2130,27 +2160,25 @@ impl Reader {
                 if let Some(w) = pw.as_mut() {
                     w.advance()?;
                 }
-                while !routed && pw.as_ref().is_some_and(|w| w.key().is_none()) && pi + 1 < np {
-                    pi += 1;
-                    self.scan_enter(pi);
-                    self.pwalk_close(pw.take());
-                    let w = self.pwalk_at(&parts[pi], 0);
-                    w.stands()?;
-                    pw = Some(w);
-                }
             }
-            if routed {
-                while pw.as_ref().is_none_or(|w| w.key().is_none())
-                    && l0.iter().all(Cur::spent)
-                    && pi + 1 < np
-                {
-                    pi += 1;
-                    self.scan_enter(pi);
-                    self.pwalk_close(pw.take());
-                    let w = self.pwalk_at(&parts[pi], 0);
-                    w.stands()?;
-                    pw = Some(w);
-                    l0 = seek_l0(pi, parts[pi].lo.as_slice());
+            while pw.as_ref().is_none_or(|w| w.key().is_none())
+                && pi + 1 < np
+                && l0.iter().all(Cur::spent)
+            {
+                pi += 1;
+                self.scan_enter(pi);
+                self.pwalk_close(pw.take());
+                let w = self.pwalk_at(&parts[pi], 0);
+                w.stands()?;
+                pw = Some(w);
+                l0 = seek_l0(pi, parts[pi].lo.as_slice());
+                if STOPS {
+                    // Every cursor of the range left is spent.
+                    debug_assert!(order.is_empty());
+                    ordered = super::merge::walks_ordered(l0.len());
+                    if ordered {
+                        took = (0..l0.len()).collect();
+                    }
                 }
             }
             let nc = l0.len();
@@ -2160,7 +2188,42 @@ impl Reader {
             // number hold the turn's key. The partition's is number 0.
             let mut next: Option<&[u8]> = pkey;
             let mut least = 0u32;
-            for c in &mut l0 {
+            if ordered {
+                for i in took.drain(..) {
+                    l0[i].at = u32::MAX;
+                    let c = &l0[i];
+                    if c.key.is_some() {
+                        let before = |&j: &usize| l0[j].key.cmp(&c.key).then(j.cmp(&i)).is_gt();
+                        order.insert(order.partition_point(before), i);
+                    } else if !c.spent() {
+                        lost_at(c.seg, c.rank)?;
+                    }
+                }
+                let first = order.last().and_then(|&i| l0[i].key);
+                if let Some(k) = first.filter(|k| next.is_none_or(|n| *k <= n)) {
+                    least = u32::from(next != Some(k));
+                    next = first;
+                    while let Some(i) = order.pop_if(|i| l0[*i].key == first) {
+                        l0[i].at = least;
+                        took.push(i);
+                    }
+                }
+            }
+            // The cursors that may stand at the turn's key, `lo..hi`: from the
+            // oldest it took to the newest, or all of them, which a walk not
+            // under `STOPS` names without a bound to check.
+            let (lo, hi) = match (took.first(), took.last()) {
+                _ if !STOPS => (0, 0),
+                _ if !ordered => (0, nc),
+                (Some(&lo), Some(&hi)) => (lo, hi + 1),
+                _ => (0, 0),
+            };
+            let every = if STOPS && ordered {
+                &mut []
+            } else {
+                &mut l0[..]
+            };
+            for c in every {
                 let Some(k) = c.key else {
                     c.at = u32::MAX;
                     if !c.spent() {
@@ -2229,7 +2292,9 @@ impl Reader {
                     }
                 }
                 if start == 0 {
-                    for (j, c) in l0.iter().enumerate().rev() {
+                    let held = if STOPS { &l0[lo..hi] } else { &l0[..] };
+                    for (j, c) in held.iter().enumerate().rev() {
+                        let j = lo + j;
                         if c.seg.tombs && c.at == least {
                             if let Some((values, cuts)) = c.seg.raw().read_once(c.rank) {
                                 read = Some((j, values));
@@ -2270,7 +2335,9 @@ impl Reader {
                 }
                 padv = true;
             }
-            for (j, c) in l0.iter_mut().enumerate() {
+            let held = if STOPS { &mut l0[lo..hi] } else { &mut l0[..] };
+            for (j, c) in held.iter_mut().enumerate() {
+                let j = lo + j;
                 if c.at == least {
                     if STOPS {
                         over += 1;
@@ -2291,7 +2358,10 @@ impl Reader {
                         }
                     }
                     c.rank += 1;
-                    c.key = c.seg.raw().key_at(c.rank);
+                    c.key = match c.rank < c.end {
+                        true => c.seg.raw().key_at(c.rank),
+                        false => None,
+                    };
                 }
             }
             if let Some(sk) = snap.filter(|_| in_unsealed) {
@@ -2606,7 +2676,8 @@ impl Reader {
 
     /// A test's: the seals waiting now at a hold of `Db::hold_seal_landing`,
     /// each having written nothing, or of `Db::hold_seal_sync`, each with its
-    /// segments in place and unsynced. A handle's, and so the writer's: a test
+    /// segments in place and unsynced, and the segment work at one of
+    /// `Db::hold_ords_behind`. A handle's, and so the writer's: a test
     /// whose writer closes a run at the hold reads it from a thread beside
     /// it.
     #[cfg(feature = "testing")]
