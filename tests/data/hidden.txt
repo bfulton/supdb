@@ -21,7 +21,6 @@ Blob::raw_read_span	internal	called across the crate's modules and by the tests
 Blob::record_region_bytes	internal	called across the crate's modules and by the tests
 Blob::record_region_place	internal	called across the crate's modules and by the tests
 Blob::verify_key_pieces	internal	called across the crate's modules and by the tests
-Blob::z_records_len	internal	called across the crate's modules and by the tests
 Blob::z_source_facts	internal	called across the crate's modules and by the tests
 Db::crash	suite	the suite's recovery workloads end a store's process with it
 Db::piece_pool_counts	internal	called across the crate's modules and by the tests
@@ -35,6 +34,7 @@ Options::copy_prefetch_span	arm	supdb-copyspan, supdb-ingestcopyspan
 Options::direct_ingest	arm	supdb-advicerandom, supdb-cipher, supdb-cipher64
 Options::direct_puts	arm	supdb-putlog
 Options::drain_answers_readable	arm	supdb-drainstrict
+Options::drain_lands_copied	internal	called across the crate's modules and by the tests
 Options::drain_syncs_beside	arm	supdb-ingestsyncbeside
 Options::flush_schedules	arm	supdb-ingestleave
 Options::forms_convert_from	arm	supdb-convert16, supdb-densefrom, supdb-ingestconvert16
@@ -59,13 +59,11 @@ Options::idle_sleep	suite	set by the suite from SUPDB_IDLE_SLEEP=off: the count'
 Options::index_populated	arm	supdb-heldindexzeropage, supdb-indexzeropage
 Options::land_bounds_read	arm	supdb-boundsold, supdb-landboundsalways
 Options::malloc_mmap_threshold	arm	supdb-ingestmmapthr, supdb-mmapthr
-Options::manifest_pending	internal	set by the tests alone: its arms are gone from the suite, and it goes next
 Options::merge_ahead_shares	arm	supdb-cipherautoaheadflat
 Options::merge_parallel_quiet	arm	supdb-quiet0
 Options::merge_plan_idle	arm	supdb-ingestnoidleplan, supdb-noidleplan
 Options::merge_read_ahead_cipher	arm	supdb-cipherautomergeapart
 Options::one_file	arm	supdb-cipheronefile, supdb-ingestcipherautoonefile
-Options::ord_durable	internal	set by the tests alone: its arms are gone from the suite, and it goes next
 Options::out_of_core_installed	arm	supdb-oocz
 Options::point_via_ord	arm	supdb-nocacheordread
 Options::publish_in_background	arm	supdb-ingestinline, supdb-inlinemaint
@@ -95,7 +93,6 @@ Options::shared_writers	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsha
 Options::snapshot_carry	arm	supdb-snapcarry
 Options::upkeep_alert	arm	supdb-heldinline, supdb-heldnoalert, supdb-ingestnoalert
 Options::upkeep_pace_syncs_bp	arm	supdb-nopacesyncs, supdb-pacesyncs5
-Options::upkeep_yields	internal	set by the tests alone: its arm is gone from the suite, and it goes next
 Options::wal_ahead_bytes	arm	supdb-walprefill
 Options::zpages_ask_dropped	arm	supdb-zaskdropped, supdb-zloadend, supdb-znoaskdropped
 Options::zpages_build_eager	arm	supdb-nocacheautozpageseager

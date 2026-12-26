@@ -1032,7 +1032,7 @@ pub struct Supdb {
     /// for the seal's fsync.
     drainreadable: Option<bool>,
     /// A flush over writes no sync has covered pays the sync it owes
-    /// beside its seal and is answered at the seal's readable landing
+    /// beside its seal and is answered once the seal's files are written
     /// (`Options::drain_syncs_beside`), `None` for the engine's default:
     /// `supdb-ingestsyncbeside` pins it on.
     syncbeside: Option<bool>,
@@ -1610,7 +1610,7 @@ struct Policy {
     /// for the seal's fsync.
     drainreadable: Option<bool>,
     /// A flush over writes no sync has covered pays the sync it owes
-    /// beside its seal and is answered at the seal's readable landing
+    /// beside its seal and is answered once the seal's files are written
     /// (`Options::drain_syncs_beside`), `None` for the engine's default:
     /// `supdb-ingestsyncbeside` pins it on.
     syncbeside: Option<bool>,
@@ -2649,7 +2649,7 @@ impl Supdb {
         )
     }
 
-    /// DIAGNOSTIC: `supdb` with no trim thread (`Options::forms_trim_bytes`
+    /// DIAGNOSTIC: `supdb` with no trim (`Options::forms_trim_bytes`
     /// zero), so the forms the block cache sheds stay with the allocator and
     /// the builds after them fault no fresh page -- the bound on what the
     /// churn's faults cost, not a shape to ship, since what the allocator
@@ -3740,7 +3740,7 @@ impl Supdb {
     /// `supdb-ingest` with the drain's sync beside its seal pinned on
     /// (`Options::drain_syncs_beside`, the engine's default): the buffered
     /// drain, whose writes no sync has covered, pays its log's sync beside
-    /// its seal and is answered at the readable landing, where it waited
+    /// its seal and is answered once the seal's files are written, where it waited
     /// for its slot's fdatasync. `supdb-ingestsyncbeside`, the arm it was
     /// priced as; no arm turns the option off.
     pub fn create_ingest_syncbeside(path: &Path) -> Res<Supdb> {
@@ -5088,7 +5088,7 @@ impl Supdb {
 }
 
 /// The longest value `consume` copies into its fixed buffer; a longer one
-/// goes through the thread's vector.
+/// goes through the thread's `Sink`.
 const SINK_FIXED: usize = 256;
 const _: () = assert!(crate::run::VALUE_SIZE <= SINK_FIXED);
 
@@ -5100,7 +5100,7 @@ thread_local! {
         const { std::cell::UnsafeCell::new([0u8; SINK_FIXED]) };
     /// The same for a value longer than `SINK_FIXED`: reused across calls,
     /// so no call allocates once the first has grown it.
-    static SINK: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SINK: std::cell::RefCell<crate::sink::Sink> = const { std::cell::RefCell::new(crate::sink::Sink::new()) };
 }
 
 /// Consume a value as a caller does: every byte copied out, into this
@@ -5147,7 +5147,7 @@ fn consume(v: &[u8]) -> usize {
 }
 
 /// `consume` for a value that is not the suite's size: at its own length
-/// into the fixed buffer where it fits, and into the thread's vector past
+/// into the fixed buffer where it fits, and into the thread's `Sink` past
 /// that. Apart from the suite's case, so that one stays a branch and a few
 /// moves where it is inlined.
 #[inline(never)]
@@ -5165,9 +5165,8 @@ fn consume_any(v: &[u8]) {
     } else {
         SINK.with(|s| {
             let mut s = s.borrow_mut();
-            s.clear();
-            s.extend_from_slice(v);
-            std::hint::black_box(s.as_slice());
+            s.take(v);
+            std::hint::black_box(s.holds());
         });
     }
 }
@@ -5186,7 +5185,7 @@ fn sink_holds(v: &[u8]) -> bool {
         // of `consume` in flight.
         SINK_BUF.with(|s| unsafe { (&(*s.get()))[..v.len()] == *v })
     } else {
-        SINK.with(|s| s.borrow().as_slice() == v)
+        SINK.with(|s| s.borrow().holds() == v)
     }
 }
 
@@ -6614,7 +6613,7 @@ impl Engine for Supdb {
             // Seals the room's top made due under the threshold
             // (`Options::room_top`).
             ("seals_room", db.seal_waits().room_seals as f64),
-            // Flushes answered at their seal's readable landing
+            // Flushes answered once their seal's files are written
             // (`Options::drain_answers_readable`).
             ("drains_early", db.seal_waits().drains_early as f64),
             // Of them, the drains that paid the sync they owed beside their
@@ -6675,11 +6674,17 @@ impl Engine for Supdb {
             // the ones its own pin decided.
             ("upkeep_abandons", st.upkeep_abandons as f64),
             ("upkeep_abandons_pinned", st.upkeep_abandons_pinned as f64),
+            (
+                "upkeep_abandons_unscanned",
+                st.upkeep_abandons_unscanned as f64,
+            ),
             ("settle_apply_abandons", st.settle_apply_abandons as f64),
             // The times the cache's own budget bound
             // (`Options::scan_cache_auto`).
             ("cache_bindings", st.reader.cache_bindings as f64),
             ("cache_growths", st.reader.cache_growths as f64),
+            ("cache_cuts", st.reader.cache_cuts as f64),
+            ("cache_cuts_returned", st.reader.cache_cuts_returned as f64),
             ("cache_copies_grants", st.reader.cache_copies_grants as f64),
             (
                 "cache_copies_revokes",
@@ -6695,6 +6700,8 @@ impl Engine for Supdb {
             ("merge_ahead_asks", db.merge_ahead().0 as f64),
             ("merge_ahead_mb", db.merge_ahead().1 as f64 / 1048576.0),
             ("unsealed_keys", db.unsealed_keys() as f64),
+            // The states a publish replaced and a reader still holds.
+            ("retired_states", db.retired_states() as f64),
             // The writer's point reads by the path that answered them: the
             // partition and the live table alone, and the layered read of
             // every source (`Reader::point_lean_reads`); the rest took the
@@ -6750,7 +6757,7 @@ impl Engine for Supdb {
             ("copies_packed", db.copy_packs()[0] as f64),
             ("copies_unpacked", db.copy_packs()[1] as f64),
             // The sweeps answered from the remembered pin without a walk
-            // of the reader table (`Readers::oldest_for`).
+            // of the reader table (`Readers::pins_for`).
             ("sweep_shortcuts", db.sweep_shortcuts() as f64),
             // The groups the walks decoded into their cursors' own buffers
             // (a first touch the memo did not admit), over every form file.
@@ -6813,7 +6820,6 @@ impl Engine for Supdb {
             ("scan_ahead_us", ph[4] as f64 / 1e3),
             ("scan_install_us", ph[5] as f64 / 1e3),
             ("upkeep_wait_us", uk[3] as f64),
-            ("upkeep_partial", uk[8] as f64),
             ("upkeep_cpu_us", uk[9] as f64),
             ("maint_cpu_us", st.maint_cpu_us as f64),
             ("convert_build_us", db.convert_us().0 as f64),
@@ -7010,6 +7016,7 @@ impl Engine for Supdb {
             ("zpage_census_read_faults", z.census_read_faults as f64),
             ("zpage_census_scans", z.census_scans as f64),
             ("zpage_census_scan_faults", z.census_scan_faults as f64),
+            ("zpage_census_scan_keys", z.census_scan_keys as f64),
             ("zpage_census_t_f_ns", z.census_t_f_ns as f64),
             ("zpage_census_t_hit_ns", z.census_t_hit_ns as f64),
             ("zpage_census_t_hit_scan_ns", z.census_t_hit_scan_ns as f64),
@@ -7069,7 +7076,11 @@ impl Engine for Supdb {
             ("zpage_ask_join_ms", z.ask_join_ms as f64),
             ("zpage_rewarm_trims", z.rewarm_trims as f64),
             ("zpage_rewarm_trim_bytes", z.rewarm_trim_bytes as f64),
+            ("fills", z.fills as f64),
+            ("fill_ends", z.fill_ends as f64),
+            ("quiets", z.quiets as f64),
             ("zpage_raw_rewarms", z.raw_rewarms as f64),
+            ("zpage_refills", z.refills as f64),
             ("zpage_raw_rewarm_files", z.raw_rewarm_files as f64),
             ("zpage_raw_rewarm_bytes", z.raw_rewarm_bytes as f64),
             ("zpage_raw_rewarm_short", z.raw_rewarm_short as f64),
@@ -12260,6 +12271,23 @@ mod tests {
         ),
     ];
 
+    /// The two counts the probes wait for a landing by
+    /// (`examples/read_only.rs`, `examples/lag0_probe.rs`, which read a name
+    /// that is not there as none) are among the engine's counters.
+    #[test]
+    fn the_counts_the_probes_wait_by_are_the_engines() {
+        let d = std::env::temp_dir().join(format!("supdb-next-landed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let e = open("supdb", &d, 1).unwrap();
+        let counts = e.counters();
+        for name in ["unsealed_keys", "retired_states"] {
+            assert!(counts.iter().any(|c| c.0 == name), "no counter {name}");
+        }
+        drop(e);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     /// No two arms are one shape: an arm the suite prices is a policy no
     /// other arm has, so that a pairing of two arms is a pairing of two
     /// shapes and never of one with itself. Every supdb arm `open` names
@@ -12392,7 +12420,7 @@ mod tests {
 
     /// A consumed value is in the thread's buffer afterwards, every byte of
     /// it, at the suite's length, at the lengths either side of it and of
-    /// the fixed buffer's end, and past that through the vector; and a
+    /// the fixed buffer's end, and past that through the `Sink`; and a
     /// second value of the same length replaces the first, so the check is
     /// of this call's copy and not of what the last one left. A `consume`
     /// that copied nothing would post a rate like any other, which is what
@@ -12426,6 +12454,70 @@ mod tests {
         consume(&short);
         assert!(sink_holds(&short));
         assert!(!sink_holds(&long[..n / 2]));
+    }
+
+    /// A long value's buffer starts where the pass's place says, on every
+    /// thread, whatever the thread allocated before and however the buffer
+    /// grows, and moves with the place: in the suite's buffer and in the first
+    /// engine's library's own.
+    #[test]
+    fn a_long_value_is_copied_to_the_place_the_pass_has() {
+        // A process of its own: the place is the process's.
+        const CHILD: &str = "SUPDB_TEST_SINK_PLACE";
+        if std::env::var_os(CHILD).is_none() {
+            let name = "engines::tests::a_long_value_is_copied_to_the_place_the_pass_has";
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && said.contains("every place"),
+                "{said}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("supdb-bench-sink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mut v0 = crate::v0::V0::create(&root, "supdb-v0held", false).unwrap();
+        let lens = [SINK_FIXED + 1, 1024, 5000, 300, 200_000];
+        let value = |len: usize| vec![len as u8; len];
+        for len in lens {
+            v0.write_batch(&[(&len.to_be_bytes()[..], &value(len)[..])])
+                .unwrap();
+        }
+        v0.sync().unwrap();
+        let ours = move |place: usize| {
+            for len in lens {
+                consume(&value(len));
+                assert!(sink_holds(&value(len)));
+                let at = SINK.with(|s| s.borrow().holds().as_ptr() as usize);
+                assert_eq!(at % 4096, place, "{len} bytes");
+            }
+        };
+        for place in [0, 16, 1024, 3376, 4080] {
+            crate::sink::start_at(place);
+            ours(place);
+            for before in [16, 1000, 5008] {
+                std::thread::spawn(move || {
+                    let _first = std::hint::black_box(vec![0u8; before]);
+                    ours(place);
+                })
+                .join()
+                .unwrap();
+            }
+            crate::v0::place_sink().unwrap();
+            for len in lens {
+                assert_eq!(v0.get(&len.to_be_bytes()).unwrap(), len);
+                assert!(crate::v0::sink_holds(&value(len)).unwrap());
+                assert_eq!(crate::v0::sink_at().unwrap() % 4096, place, "{len} bytes");
+            }
+        }
+        drop(v0);
+        let _ = std::fs::remove_dir_all(&root);
+        println!("\nevery place");
     }
 
     /// `supdb-held` is `supdb-ingest` with its log held in the process
@@ -13286,6 +13378,8 @@ mod tests {
         let mut e = supdb_with(&root.join("held"), |_| {});
         write(&mut e, 0, 20_000);
         e.db.as_mut().unwrap().flush().unwrap();
+        // The flush is answered before its landing, which makes the partitions.
+        e.db.as_mut().unwrap().settle().unwrap();
         let held = |e: &Supdb| e.db.as_ref().unwrap().upkeep_counts()[5];
         for i in 1.. {
             assert!(i < 1_000, "a thousand holds took no microsecond");
@@ -16071,7 +16165,7 @@ mod tests {
                     assert!(z.db.as_ref().unwrap().options().one_file);
                 }
                 // The strict flush, differing from the default, which is
-                // answered at its seal's readable landing, by that alone.
+                // answered once its seal's files are written, by that alone.
                 {
                     let z = Supdb::create_drainstrict(&dir("drainstrict")).unwrap();
                     assert_eq!(z.name(), "supdb-drainstrict");

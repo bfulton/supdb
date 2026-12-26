@@ -116,6 +116,29 @@ pub fn kv(f: &mut dyn FnMut(&[u8], &[u8])) -> &mut dyn FnMut(&[u8], &[u8]) {
     f
 }
 
+/// Every read by range of `r` asked for no key, from before every key,
+/// from `mid` and from past them all, and one from inside a scan's
+/// callback: each answers that it read none and hands none over.
+#[allow(dead_code)]
+pub fn scans_of_no_key(r: &supdb::Reader, mid: &[u8], what: &str) {
+    let none = |k: &[u8], _: &[u8]| panic!("{what}: handed {k:?}");
+    for from in [b"".as_slice(), mid, &[0xff; 4]] {
+        assert_eq!(r.scan(from, 0, kv(&mut { none })).unwrap(), 0, "{what}");
+        let n = r.scan_range(from, &[0xff; 5], 0, kv(&mut { none }));
+        assert_eq!(n.unwrap(), 0, "{what}: a range");
+        let n = r.scan_prefix(from, 0, kv(&mut { none }));
+        assert_eq!(n.unwrap(), 0, "{what}: a prefix");
+        assert!(r.cursor(from, 0).next_value().unwrap().is_none(), "{what}");
+    }
+    let mut inside = 0;
+    let mut nested = |_: &[u8], _: &[u8]| {
+        inside += 1;
+        assert_eq!(r.scan(b"", 0, kv(&mut { none })).unwrap(), 0, "{what}");
+    };
+    assert_eq!(r.scan(b"", 1, kv(&mut nested)).unwrap(), 1, "{what}");
+    assert!(inside > 0, "{what}: premise: a scan inside a scan");
+}
+
 /// A point read's callback as a trait object, as `kv` is a scan's.
 pub fn vf(f: &mut dyn FnMut(&[u8])) -> &mut dyn FnMut(&[u8]) {
     f
@@ -179,7 +202,7 @@ pub fn options() -> supdb::Options {
         one_file: one_file_switch(),
         direct_puts: false,
         memory_budget: Some(ROOM),
-        ..supdb::Options::default()
+        ..defaults()
     };
     if !stride_switch() {
         return o;
@@ -189,6 +212,20 @@ pub fn options() -> supdb::Options {
         zpages_min_bytes: 0,
         ..o
     })
+}
+
+/// `o` with the machine's refaults stated, and none: room to build the forms
+/// a commit files into, for a test that says what a commit files, builds or
+/// converts. Read from a machine short of page cache, a neighbour's refaults
+/// take the room and a commit files nothing.
+#[allow(dead_code)]
+pub fn room_to_build(o: supdb::Options) -> supdb::Options {
+    let inject = supdb::ZInject::new();
+    inject.set_refault_rate(0.0);
+    supdb::Options {
+        zpages_inject: Some(std::sync::Arc::new(inject)),
+        ..o
+    }
 }
 
 /// `options`, with the memory read from the machine and not stated, as a
@@ -202,6 +239,13 @@ pub fn machine_options() -> supdb::Options {
     }
 }
 
+/// Whether an open can tell the pages of a file the kernel would not give
+/// back, which it can on Linux alone. Anywhere else it takes every file as
+/// held: it writes each again and syncs it before it trusts one, and walks
+/// its log ahead of the replay, as it does wherever it is to write.
+#[allow(dead_code)]
+pub const PAGES_COUNTED: bool = cfg!(target_os = "linux");
+
 /// Whether the tests' stores are kept in one file (`Options::one_file`):
 /// `SUPDB_TEST_ONEFILE=1`, read once. The option is off in the engine, so
 /// a run of the tests under the switch is the one run that takes every
@@ -214,12 +258,38 @@ pub fn one_file_switch() -> bool {
     *ON.get_or_init(|| std::env::var("SUPDB_TEST_ONEFILE").is_ok_and(|v| v == "1"))
 }
 
-/// `o` as a store of files, whatever the switch says: for a test of the
-/// directory's own files.
+/// Whether the tests' stores leave their segments' key sections to be
+/// checked as they are read (`KeyCheck::AtFirstRead`):
+/// `SUPDB_TEST_FIRST_READ=1`, read once. The engine's default checks them
+/// at the open, so a run of the tests under the switch is the one run that
+/// opens every store of theirs through the checks and has its segment work
+/// return the segments to the plain mapping while the test reads. A test
+/// that is about when the check is made names it.
+pub fn first_read_switch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("SUPDB_TEST_FIRST_READ").is_ok_and(|v| v == "1"))
+}
+
+/// The engine's defaults, and under the switch (`first_read_switch`) the
+/// key sections checked as they are read: what a test that builds its
+/// options on no other helper of this module builds on.
 #[allow(dead_code)]
+pub fn defaults() -> supdb::Options {
+    let d = supdb::Options::default();
+    supdb::Options {
+        key_check: if first_read_switch() {
+            supdb::KeyCheck::AtFirstRead
+        } else {
+            d.key_check
+        },
+        ..d
+    }
+}
+
 /// Whether `o` is a store under a cipher (`Encryption::Cipher`): never,
 /// in a build of the library without the `cipher` feature, which has no
 /// such variant.
+#[allow(dead_code)]
 pub fn is_cipher(o: &supdb::Options) -> bool {
     #[cfg(feature = "cipher")]
     return matches!(o.encryption, supdb::Encryption::Cipher(_));
@@ -230,6 +300,9 @@ pub fn is_cipher(o: &supdb::Options) -> bool {
     }
 }
 
+/// `o` as a store of files, whatever the switch says: for a test of the
+/// directory's own files.
+#[allow(dead_code)]
 pub fn files(o: supdb::Options) -> supdb::Options {
     supdb::Options {
         one_file: false,
@@ -249,8 +322,9 @@ pub enum MidLife {
     Recycles,
 }
 
-/// `lives` lives of a store under `SyncPolicy::Always`, each opened,
-/// committed to `each` times and left without a close: dropped, or killed
+/// `lives` lives of a store, each opened, committed to `each` times, every
+/// commit synced by its policy or by a `sync` after it, and left without a
+/// close: dropped, or killed
 /// (`kill`), its directory put back as it stood at the last commit. Then
 /// one bit is flipped in the middle of each commit's record in turn, the
 /// last commit's aside: each open is refused, since a page header names
@@ -263,7 +337,6 @@ pub fn lives_in_a_log(
     mid: MidLife,
 ) {
     use supdb::Db;
-    assert!(matches!(opts().sync, supdb::SyncPolicy::Always));
     assert!(kill || mid != MidLife::Rotates, "a drop lands the seal");
     let d = scratch(name);
     let copy = |d: &std::path::Path| -> Vec<(std::path::PathBuf, Vec<u8>)> {
@@ -295,8 +368,11 @@ pub fn lives_in_a_log(
             let (_, _, from) = db.wal_durable();
             db.put(format!("k{n:04}").as_bytes(), b"value");
             db.commit().unwrap();
+            if !matches!(opts().sync, supdb::SyncPolicy::Always) {
+                db.sync().unwrap();
+            }
             let (path, synced, to) = db.wal_durable();
-            assert_eq!(synced, to, "premise: synced at its commit");
+            assert_eq!(synced, to, "premise: every commit synced");
             at.push((path, (from + to) / 2));
             n += 1;
         };
@@ -675,8 +751,7 @@ pub fn dead_arena(bytes: usize) -> Vec<u8> {
         for _ in 0..bytes >> 20 {
             held.push(vec![1u8; 1 << 20]);
         }
-        let mut keeper = vec![0u8; 2 << 20];
-        keeper[0] = 1;
+        let keeper = vec![1u8; 2 << 20];
         std::hint::black_box(&held);
         keeper
     })
@@ -817,6 +892,33 @@ pub fn cache_held(path: impl AsRef<std::path::Path>) -> Option<[u64; 3]> {
     Some([st[0], st[1], st[2]])
 }
 
+/// Every page of the store's file at `path` read in, wherever it lies
+/// (`store_place`), so that none is on its way when this returns: a page an
+/// ask (`WILLNEED`) has begun to read is absent to `mincore` and is passed by
+/// by a drop, and comes in after both. A read of the page waits for it. By a
+/// descriptor of its own advised for reads far apart, so that nothing beside
+/// the file is read ahead, and a page at a time, so that the cache holds
+/// none it brings in as one with a neighbour's.
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub fn reads_landed(path: impl AsRef<std::path::Path>) {
+    use std::os::unix::fs::FileExt;
+    use std::os::unix::io::AsRawFd;
+    let (file, at, len) = store_place(path);
+    let f = std::fs::File::open(file).unwrap();
+    // SAFETY: a hint on an open descriptor.
+    let rc = unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
+    assert_eq!(rc, 0, "fadvise");
+    let (mut buf, mut at, end) = ([0u8; 4096], at, at + len);
+    while at < end {
+        let want = buf.len().min((end - at) as usize);
+        match f.read_at(&mut buf[..want], at).unwrap() {
+            0 => break,
+            n => at += n as u64,
+        }
+    }
+}
+
 /// The store's file at `path` written back and waited for, wherever it
 /// lies (`store_place`): `sync_file_range` with both waits through a
 /// descriptor of the caller's own, which waits out a writeback in flight,
@@ -853,6 +955,8 @@ pub enum Calls {
     All(libc::c_long),
     /// `mmap` of a file, shared: a store's own memory is mapped still.
     SharedMaps,
+    /// `madvise` with this advice.
+    Advice(libc::c_int),
 }
 
 /// From here on `calls` made by this thread, and by the threads it starts,
@@ -877,6 +981,14 @@ pub fn refuse(calls: Calls, code: i32) {
             op(EQ, u32::MAX, 3, 0),
             op(LOAD, 16 + 8 * 3, 0, 0),
             op(ANY_BIT, libc::MAP_SHARED as u32, 0, 1),
+            refused,
+            served,
+        ],
+        Calls::Advice(advice) => vec![
+            op(LOAD, 0, 0, 0),
+            op(EQ, libc::SYS_madvise as u32, 0, 3),
+            op(LOAD, 16 + 8 * 2, 0, 0),
+            op(EQ, advice as u32, 0, 1),
             refused,
             served,
         ],
@@ -1473,4 +1585,43 @@ impl supdb::Bytes for Copying {
         dst.copy_from_slice(&self.0[off as usize..end]);
         Ok(())
     }
+}
+
+/// `make`'s read made on a thread and once more by the drop of a local the
+/// thread made before its first read, when every local a read made after it
+/// is gone: both are to answer true. In a process of its own, the test
+/// `test` of this binary run again, since a panic in the drop of a thread's
+/// local ends the process.
+pub fn a_read_at_the_threads_end(test: &str, make: impl FnOnce() -> Box<dyn Fn() -> bool + Send>) {
+    const CHILD: &str = "SUPDB_READ_AT_EXIT";
+    struct Last(Box<dyn Fn() -> bool + Send>);
+    impl Drop for Last {
+        fn drop(&mut self) {
+            eprintln!("the read at the end: {}", (self.0)());
+        }
+    }
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<Last>> = const { std::cell::RefCell::new(None) };
+    }
+    if std::env::var_os(CHILD).is_some_and(|t| t == *test) {
+        let read = make();
+        let first = std::thread::spawn(move || {
+            LAST.with(|l| *l.borrow_mut() = Some(Last(read)));
+            LAST.with(|l| (l.borrow().as_ref().unwrap().0)())
+        })
+        .join()
+        .unwrap();
+        std::process::exit(if first { 0 } else { 3 });
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--test-threads", "1", "--nocapture"])
+        .env(CHILD, test)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && err.contains("the read at the end: true"),
+        "{test}: {:?}: {err}",
+        out.status
+    );
 }
