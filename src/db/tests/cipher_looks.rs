@@ -2238,14 +2238,14 @@ fn a_commit_fills_nothing_into_a_rooms_cache_that_is_full() {
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(
         &dir,
-        Options {
+        forms_room::room_to_build(Options {
             encryption: Encryption::Cipher(vault::tests::cipher(15)),
             memory_budget: Some(16 << 20),
             // No builder of a form file's, whose hold and waits are its own.
             zpages: ZPages::Off,
             upkeep: Upkeep::Inline,
             ..Options::default()
-        },
+        }),
     )
     .unwrap();
     const N: u32 = 200_000;

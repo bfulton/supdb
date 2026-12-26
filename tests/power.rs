@@ -6089,6 +6089,17 @@ fn a_log_sync(w: &str, p: &Path) -> bool {
     (w == "fdatasync" || w == "fsync") && named(p, "wal-")
 }
 
+/// The sync of a log file's copy, which a reopen makes under a temp name
+/// where the kernel keeps the file's pages (`Db::copy_held`), and not a
+/// slot's, made under the same name: known by its length, since a rule is
+/// asked under the layer's lock and can read no file.
+fn a_log_copys_sync(w: &str, p: &Path) -> bool {
+    let len = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
+    let copy = named(p, "seal-held.tmp") || named(p, "x-held.tmp");
+    let of = |n: &str| len(&p.with_file_name(n)) == len(p);
+    w == "fsync" && copy && of("wal-00000000") && !of("manifest") && !of("manifest.alt")
+}
+
 /// Every step of a history past a kill cut, dropped and torn: every open
 /// reads what was acknowledged, the reopen's replay among it.
 fn every_step_past_a_kill(name: &str, opts: Options, n: usize) -> Vec<String> {
@@ -6127,11 +6138,14 @@ fn every_step_past_a_kill(name: &str, opts: Options, n: usize) -> Vec<String> {
 
 /// A control's history past a kill (`SETTLED_KILL`), the syncs `rule` names
 /// in its window taken as not made, and what its one cut lost of what was
-/// promised, `None` where nothing.
+/// promised, `None` where nothing. With the log's pages `kept` the reopen
+/// copies the log and syncs the copy, whose sync `rule` names too; else the
+/// kernel may keep them, as it does a page it is moving.
 fn a_promise_past_a_kill_unsynced(
     name: &str,
     opts: &Options,
     n: usize,
+    kept: bool,
     rule: fn(&str, &Path) -> bool,
 ) -> Option<String> {
     let d = scratch(name);
@@ -6141,7 +6155,15 @@ fn a_promise_past_a_kill_unsynced(
     s.skip(Box::new(move |w, p| {
         flag.load(std::sync::atomic::Ordering::SeqCst) && rule(w, p)
     }));
+    if kept {
+        s.keep_pages();
+    }
     let (acked, done) = killed_history(&d, opts, &s, n, &window);
+    let copied = |l: &String| l.contains(" rename ") && l.contains("-held.tmp");
+    assert!(
+        !kept || s.trail().iter().any(copied),
+        "{name}: premise: the reopen copied what the kernel kept"
+    );
     assert!(
         s.skipped() > 0,
         "{name}: premise: the control's rule took a sync as not made"
@@ -8123,7 +8145,8 @@ fn a_reopen_past_a_kill_with_no_run_to_take_holds_what_its_policy_promised() {
 /// The controls, each at a place a sync is made: the reopen's own syncs of
 /// the log taken as not made, under every policy, and under one that syncs
 /// at a `sync` the log's syncs after the reopen, lose what was promised at
-/// a cut, in the clear and under a cipher.
+/// a cut, in the clear and under a cipher; and where the kernel keeps the
+/// log's pages, whose copy the reopen syncs, with that sync taken out too.
 #[test]
 fn a_reopen_past_a_kill_without_the_logs_sync_where_its_policy_puts_it_fails_the_cut() {
     let shapes = kill_shapes(
@@ -8145,15 +8168,17 @@ fn a_reopen_past_a_kill_without_the_logs_sync_where_its_policy_puts_it_fails_the
                 })
             });
             SETTLED_KILL.with(|k| k.set(true));
-            for after in [false, true] {
+            let rule = |w: &str, p: &Path| a_log_sync(w, p) || a_log_copys_sync(w, p);
+            for (after, kept) in [(false, false), (false, true), (true, false), (true, true)] {
                 if after && always {
                     continue;
                 }
                 SKIP_AFTER.with(|a| a.set(after));
-                let lost = a_promise_past_a_kill_unsynced(&name, &opts, 12, a_log_sync);
+                let lost = a_promise_past_a_kill_unsynced(&name, &opts, 12, kept, rule);
                 assert!(
                     lost.is_some(),
-                    "{name}: the log's syncs taken out lost nothing, after the reopen: {after}"
+                    "{name}: the log's syncs taken out lost nothing, after the reopen: {after}, \
+                     the pages kept: {kept}"
                 );
             }
             REOPEN_AS.with(|r| *r.borrow_mut() = None);

@@ -8568,8 +8568,10 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool, held: bool) {
     let opts = Options {
         close_readable_inline: !strict,
         drain_answers_readable: !strict,
+        drain_lands_copied: tag == "flushcopied",
         ..base()
     };
+    let copied = opts.drain_lands_copied && cfg!(target_os = "linux") && !opts.one_file;
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
     for k in 0..3000u32 {
@@ -8589,6 +8591,13 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool, held: bool) {
         db.flush()
             .unwrap_or_else(|e| panic!("{tag}: the flush waited for its segment's fsync: {e}"));
         assert_eq!(db.seal_waits().drains_early, 1, "{tag}");
+        if copied {
+            for k in 0..64 {
+                db.read_all(&ss_key(k + 100_000), common::vf(&mut |_: &[u8]| ()))
+                    .unwrap();
+            }
+            wait_for("the copy's publish", || db.levels() == (1, 0));
+        }
         db.hold_seal_sync(false);
         wait_for("the failed seal's end", || {
             db.seals_wedged() && !db.in_flight().0
@@ -8628,7 +8637,9 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool, held: bool) {
         db.seal().unwrap();
         wait_for("the failed seal's end", || !db.in_flight().0);
     }
-    assert_eq!(db.levels(), (0, 0), "{tag}: the run's segment published");
+    // From memory alone, ahead of the sync (`Options::drain_lands_copied`).
+    let published = (usize::from(copied), 0);
+    assert_eq!(db.levels(), published, "{tag}: the run's segment published");
     assert!(!db.seal_sync_fault_pending(), "{tag}: the case was reached");
     // The segment work's error, left for the writer where the work met
     // the failure on its own, answered by a commit first; then a write
@@ -8691,6 +8702,7 @@ fn a_runs_close_whose_fsync_failed_is_named_by_no_manifest() {
     ss_run_close_fails("flush", true, true, false);
     ss_run_close_fails("flushheld", true, true, true);
     ss_run_close_fails("flushearly", true, false, false);
+    ss_run_close_fails("flushcopied", true, false, false);
 }
 
 // ---------------------------------------------------------------------
@@ -21526,7 +21538,9 @@ fn a_table_made_again_is_kept_for_no_look() {
 /// Where what dropped batches left outweighs the table, one table is made
 /// again and no other while a read in progress keeps the one it replaced,
 /// and would keep the next. A snapshot, and a cursor that stands, keep what
-/// they were made over and none after.
+/// they were made over and none after: beside one a table is put off by a
+/// thread of the store's own alone, for as long as that thread's operation
+/// is, and is made while the snapshot or the cursor still stands.
 #[test]
 fn a_read_in_progress_keeps_one_table_made_again_at_the_most() {
     for (name, opts) in std::iter::once(("clear", base())).chain(cipher_arm()) {
@@ -21542,11 +21556,22 @@ fn keeps_one_table_made_again(name: &str, opts: Options) {
     db.commit().unwrap();
     let held = db.reader().unwrap();
     let want = whole(&held);
-    let tries = |db: &mut Db| {
+    let dropped = |db: &mut Db, i: u32| {
+        db.put(format!("z-{i}").as_bytes(), &[b'x'; 100]);
+        db.rollback().unwrap();
+    };
+    // `lasts`: whether what puts a table off is there to the end.
+    let tries = |db: &mut Db, lasts: bool| {
         let from = db.seal_waits();
         for i in 0..100u32 {
-            db.put(format!("z-{i}").as_bytes(), &[b'x'; 100]);
-            db.rollback().unwrap();
+            let was = db.seal_waits();
+            dropped(db, i);
+            if !lasts && db.seal_waits().remakes_put_off > was.remakes_put_off {
+                common::wait_for("a table put off to be made", || {
+                    dropped(db, i);
+                    db.seal_waits().tables_remade > was.tables_remade
+                });
+            }
         }
         assert_eq!(whole(db), want);
         let now = db.seal_waits();
@@ -21560,7 +21585,7 @@ fn keeps_one_table_made_again(name: &str, opts: Options) {
         b"",
         10,
         kv(&mut |_, _| {
-            inside.get_or_insert_with(|| tries(&mut db));
+            inside.get_or_insert_with(|| tries(&mut db, true));
         }),
     )
     .unwrap();
@@ -21568,9 +21593,8 @@ fn keeps_one_table_made_again(name: &str, opts: Options) {
     assert_eq!(made, 1, "{name}: inside a scan");
     assert!(put_off > 10, "each due after it put off: {put_off}");
     let mut cursor = held.cursor(b"", 10);
-    let (made, put_off) = tries(&mut db);
+    let (made, _) = tries(&mut db, false);
     assert!(made > 10, "{name}: while a cursor stands: {made}");
-    assert_eq!(put_off, 0, "while a cursor stands");
     let mut read = BTreeMap::new();
     while let Some((k, v)) = cursor.next_value().unwrap() {
         read.insert(k.to_vec(), vec![v.to_vec()]);
@@ -21579,9 +21603,8 @@ fn keeps_one_table_made_again(name: &str, opts: Options) {
     drop(cursor);
     held.snapshot();
     for when in ["while a snapshot is held", "once it is let go"] {
-        let (made, put_off) = tries(&mut db);
+        let (made, _) = tries(&mut db, false);
         assert!(made > 10, "{when}: {made}");
-        assert_eq!(put_off, 0, "{when}");
         assert_eq!(whole(&held), want, "{when}");
         held.release();
     }

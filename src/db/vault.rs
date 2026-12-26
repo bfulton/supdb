@@ -9274,6 +9274,29 @@ fn map_at(path: &Path) -> Result<MmapBytes> {
     }
 }
 
+/// `map`, the file's bytes lent from a copy of them in memory until it is
+/// said to be synced (`MmapBytes::open_store_copied`): a plain store's file
+/// alone, and `map` of any other. Out of line, for the one landing that
+/// publishes ahead of a sync.
+#[cold]
+#[inline(never)]
+pub(crate) fn map_copied(path: &Path) -> Result<MmapBytes> {
+    match behind(path) {
+        Behind::Fitted(p) => round(&p, map_copied),
+        Behind::Plain => {
+            door("maps a file");
+            named(MmapBytes::open_store_copied(path), "mapping", path)
+        }
+        _ => map(path),
+    }
+}
+
+/// Whether `map_copied` lends `path` from memory: a file of a directory's
+/// own, in the clear.
+pub(crate) fn lends_copied(path: &Path) -> bool {
+    matches!(behind(path), Behind::Plain | Behind::Fitted(_))
+}
+
 /// A file of the store in `dir` read once and in order under `hold`, beside
 /// the store's cache (`pager::Stream`): a merge's input. A file with no
 /// envelope yet is read through the cache, which holds it whole, and a

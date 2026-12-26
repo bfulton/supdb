@@ -783,7 +783,7 @@ impl Db {
                 shares: opts.shares(),
                 ended: std::sync::atomic::AtomicBool::new(false),
                 index_facts: opts.key_check == KeyCheck::AtFirstRead,
-                merge_asks: merge_asks_of(&opts),
+                read_asks: std::sync::atomic::AtomicU8::new(merge_asks_of(&opts)),
                 share_counts: Default::default(),
                 share_populated: AtomicU64::new(0),
                 shared_write_hold_us: AtomicU64::new(0),
@@ -948,14 +948,12 @@ impl Db {
                 .ok_or_else(|| internal("reader table: the engine's slots are taken"))?;
             shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
             let pin_slot = Some(writer_pin);
-            let merge_asks = shared.merge_asks;
             let undo_on = opts.put_in_place && !opts.held_frames;
             let line = SlotLine::of(&shared.readers, None, pin_slot);
             let zmemo = opts.handle_memo(&shared.table_pool.3);
             let r = Reader {
                 shared,
                 counted: false,
-                merge_asks,
                 understudy: false,
                 looks: LOOKS_NONE,
                 scan_ns: std::cell::Cell::new([0; 6]),
@@ -968,6 +966,7 @@ impl Db {
                 fall_asks: std::cell::Cell::new(0),
                 rmw_below: std::cell::Cell::new(0),
                 placed_live_probes: std::cell::Cell::new(0),
+                copy_reads: std::cell::Cell::new(0),
                 layer_reads: std::cell::Cell::new(0),
                 placed_reads: std::cell::Cell::new(0),
                 live_ended: std::cell::Cell::new(0),
@@ -3145,7 +3144,7 @@ impl Db {
             shares: opts.shares(),
             ended: std::sync::atomic::AtomicBool::new(false),
             index_facts: opts.key_check == KeyCheck::AtFirstRead,
-            merge_asks: merge_asks_of(&opts),
+            read_asks: std::sync::atomic::AtomicU8::new(merge_asks_of(&opts)),
             share_counts: Default::default(),
             share_populated: AtomicU64::new(0),
             shared_write_hold_us: AtomicU64::new(0),
@@ -3312,14 +3311,12 @@ impl Db {
             .ok_or_else(|| internal("reader table: the engine's slots are taken"))?;
         shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
         let pin_slot = Some(writer_pin);
-        let merge_asks = shared.merge_asks;
         let line = SlotLine::of(&shared.readers, None, pin_slot);
         let undo_on = opts.put_in_place && !opts.held_frames;
         let zmemo = opts.handle_memo(&shared.table_pool.3);
         let r = Reader {
             shared,
             counted: false,
-            merge_asks,
             understudy: false,
             looks: LOOKS_NONE,
             scan_ns: std::cell::Cell::new([0; 6]),
@@ -3332,6 +3329,7 @@ impl Db {
             fall_asks: std::cell::Cell::new(0),
             rmw_below: std::cell::Cell::new(0),
             placed_live_probes: std::cell::Cell::new(0),
+            copy_reads: std::cell::Cell::new(0),
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),

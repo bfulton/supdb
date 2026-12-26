@@ -1181,10 +1181,16 @@ pub(super) struct Shared {
     /// (`KeyCheck::AtFirstRead`), read by the seal's job from the state
     /// it already holds rather than captured beside it.
     pub(super) index_facts: bool,
-    /// What a scan the block cache did not serve asks of the store
-    /// (`merge_asks_of`), resolved at the open, so that a reader made at
-    /// every seal copies a byte rather than ask the options again (`cost`).
-    pub(super) merge_asks: u8,
+    /// What a read of a store with no partition, and a scan the block cache
+    /// did not serve, asks besides its count (`Reader::count_unshaped`), in
+    /// one byte, so that a store that asks nothing pays one test (`cost`):
+    /// `MERGE_ASKS_SHAPE` and `MERGE_ASKS_SHARE` as the options resolve them
+    /// at the open (`merge_asks_of`), and in `COPY_BITS` whether the reads
+    /// may ask for the segments of a flush answered ahead of their syncs from
+    /// memory (`Options::drain_lands_copied`): `COPY_OPEN` from the answer,
+    /// `COPY_ASKED` by the read that asks, which wakes the segment work, and
+    /// `COPY_SHUT` once it has looked or they are given.
+    pub(super) read_asks: std::sync::atomic::AtomicU8,
     /// The tables the writer has installed for the handles and the shared
     /// tables it has retired for its own (`Db::share`, `Db::unshare`), and
     /// the seals that chose the one writer's table for the next
@@ -3575,6 +3581,7 @@ pub(super) const REFUSE_AHEAD: u8 = 4;
 /// The segment work's own thread, made as the store is (`Db::go_away`):
 /// asked for ahead of the store by `REFUSE_AT_MAKING`.
 pub(super) const REFUSE_MAINT: u8 = 8;
+pub(super) const REFUSE_NAMES: u8 = 16;
 
 #[cfg(test)]
 thread_local! {
