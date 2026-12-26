@@ -96,6 +96,7 @@ impl Maint {
                 MaintJob::Ask(_, reply) => {
                     let _ = reply.send(Err(internal("the store is closing")));
                 }
+                MaintJob::Plan => {}
                 #[cfg(feature = "testing")]
                 MaintJob::Pause(..) | MaintJob::Panic => {}
             }
@@ -126,6 +127,7 @@ impl Maint {
                 Ok(MaintJob::Ask(_, reply)) => {
                     let _ = reply.send(Err(internal("the store's segment work has stopped")));
                 }
+                Ok(MaintJob::Plan) => {}
                 #[cfg(feature = "testing")]
                 Ok(MaintJob::Pause(..) | MaintJob::Panic) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
@@ -187,6 +189,10 @@ impl Maint {
                 if let Err(e) = self.sync_owed_slot(true) {
                     self.post(e);
                 }
+            }
+            MaintJob::Plan => {
+                self.plan_for_writer();
+                drop(op);
             }
             #[cfg(feature = "testing")]
             MaintJob::Pause(..) => unreachable!("taken by the loop, before a pin"),
@@ -2524,6 +2530,25 @@ impl Maint {
                 self.plan_answered(room);
             }
         }
+    }
+
+    /// The plan a writer that waits for the pieces asked for
+    /// (`Db::plan_asked`), and the writer woken to read what it started. A
+    /// seal between its phases is left to its landing, whose plan this is:
+    /// a promotion made here would name its segments in a manifest first.
+    #[cold]
+    #[inline(never)]
+    fn plan_for_writer(&mut self) {
+        if !self.seal_between_phases() {
+            SealCounts::add(&self.shared.seal_counts.plans, 1);
+            if let Err(e) = self.plan_and_join(self.opts.l0_trigger.max(1)) {
+                self.post(e);
+            }
+        }
+        if let Some(room) = &self.shared.table_pool.2 {
+            room.plan_asked.store(false, AtomicOrdering::Release);
+        }
+        self.shared.room_wakers.wake();
     }
 
     #[cold]

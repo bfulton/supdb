@@ -820,6 +820,8 @@ fn a_writer_past_its_pieces_goes_on_from_a_merge_that_failed() {
             Db::set_hold(&sh.merge_hold, MERGE_HOLD_START, false);
         })
     };
+    // The waits' one way out their wake, a plan's that starts nothing too.
+    sh.set_wait_floor(std::time::Duration::from_secs(600));
     // A failure is answered to the call that finds it.
     let (done, over) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -839,6 +841,55 @@ fn a_writer_past_its_pieces_goes_on_from_a_merge_that_failed() {
     );
     assert_eq!(room.merged_ns.load(at), 0, "a failed merge measured");
     drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Past the pieces allowed, a merge that is due and that no plan has started
+/// is asked for: a settle's landing plans none, and the seal the writer would
+/// hand is what the next plan would follow. It waits, asking again at each
+/// landing that leaves none in flight, until the merges have taken what its
+/// seal adds.
+#[test]
+fn a_writer_past_its_pieces_asks_for_a_merge_nobody_planned() {
+    let inject = std::sync::Arc::new(ZInject::new());
+    let more = Options {
+        partition_bytes: Some(64 << 10),
+        l0_trigger: 2,
+        // A range a merge.
+        merge_bytes_cap: 1,
+        ..Options::default()
+    };
+    let (dir, mut db) = past_its_pieces("pieces-asked", &inject, more);
+    let sh = db.r.shared.clone();
+    let room = sh.table_pool.2.as_ref().unwrap();
+    let at = AtomicOrdering::Relaxed;
+    seal_over_the_keys(&mut db, 0);
+    db.flush().unwrap();
+    (1..3).for_each(|round| seal_over_the_keys(&mut db, round));
+    db.settle().unwrap();
+    let (parts, before) = db.levels();
+    let held = (sh.in_merge.load(at), sh.in_seal.load(at));
+    assert_eq!((held, room.plan_owed.load(at)), ((0, 0), false));
+    assert!(before > parts, "the premise, {before} pieces over {parts}");
+    let waits = room.piece_waits.load(at);
+    assert_eq!(room.plan_asks.load(at), 0);
+
+    // The waits' one way out their wake.
+    sh.set_wait_floor(std::time::Duration::from_secs(600));
+    let (done, over) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        seal_over_the_keys(&mut db, 3);
+        let _ = done.send(db);
+    });
+    let mut db = over
+        .recv_timeout(std::time::Duration::from_secs(50))
+        .expect("the writer waits for a plan nobody makes");
+    assert_eq!(room.piece_waits.load(at), waits + 1, "no wait");
+    assert!(room.plan_asks.load(at) > 1, "asked at each landing");
+    db.settle().unwrap();
+    let stand = db.levels().1;
+    assert!(stand <= before, "{stand} stand, {before} before the seal");
+    db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
