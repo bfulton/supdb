@@ -520,6 +520,44 @@ fn a_slots_place_that_no_log_has_is_refused() {
     }
 }
 
+/// A log short of the place its slot says, and whole as far as it goes: one
+/// that ends where the slot's coverage does opens to what is covered, and
+/// one that holds a commit more is refused.
+#[test]
+fn a_log_short_of_its_slots_place_opens_where_all_it_holds_is_covered() {
+    for held in [4, 5] {
+        let (dir, log, _) = store(&format!("place-short-{held}"), 3, 4);
+        let mut db = Db::open(&dir, opts()).unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        let covered = db.next_seq();
+        let mut end = db.wal_durable().2;
+        if held == 5 {
+            // The least a commit takes: its one record's sequence, the first
+            // the slot does not cover, and its own frame's.
+            db.append(&key(4), &val(4));
+            db.commit().unwrap();
+            assert_eq!(db.next_seq(), covered + 2, "premise: the least");
+            end = db.wal_durable().2;
+        }
+        assert_eq!(db.wal_durable().0, log, "premise: the same log");
+        drop(db);
+        let refused = places_forged(&dir, |p| LogPlace { at: end + 1, ..p });
+        assert_eq!(refused, None, "premise: a slot");
+        let file = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
+        file.set_len(end).unwrap();
+        let opened = Db::open(&dir, opts());
+        if held == 4 {
+            holds(&opened.unwrap(), held).unwrap();
+        } else {
+            let e = opened.err().expect("a commit more").to_string();
+            assert!(e.contains("before the place the manifest slot"), "{e}");
+            assert_eq!(std::fs::metadata(&log).unwrap().len(), end);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// What the open makes of each log file by the slot's place: the files
 /// before the place's are covered, that one is read from the place, and the
 /// ones after it whole, each the next of the one before. The place's own
