@@ -6,7 +6,6 @@
 //! cargo run --release --example zsize -- [--keys N] [--shapes seq,rdec,rbytes,uuid]
 //!                                        [--comp 0.5,0,1] [--rounds R] [--dir PATH] [--no-time]
 //!                                        [--coding block|record] [--parse CHAINS]
-//! cargo run --release --example zsize --features lz4-safe -- ...      # the cross-check codec
 //! ```
 //!
 //! A cell is a key shape and a payload: N keys with the suite's hundred-byte
@@ -649,22 +648,17 @@ fn main() {
 
     // The codec, found by running it, beside what the build says it linked.
     let decoder = lz4_decoder();
-    let safe_feature = cfg!(feature = "lz4-safe");
     println!(
-        "codec: lz4_flex {} (bench/Cargo.lock); decoder run: {decoder:?}; bench feature lz4-safe: {}; the encoders emit the same bytes (compare the digests); coding: {}",
+        "codec: lz4_flex {} (bench/Cargo.lock); decoder run: {decoder:?}; coding: {}",
         lz4_version(),
-        if safe_feature { "on" } else { "off" },
-        if coding() == ZCODING_RECORD { "record" } else { "block" },
+        if coding() == ZCODING_RECORD {
+            "record"
+        } else {
+            "block"
+        },
     );
-    let want = if safe_feature {
-        Lz4Decoder::Safe
-    } else {
-        Lz4Decoder::Unsafe
-    };
-    if decoder != want {
-        eprintln!(
-            "the decoder that ran is not the one this build was asked to link: expected {want:?}"
-        );
+    if decoder != Lz4Decoder::Safe {
+        eprintln!("the engine's decoder in this build is not the one it ships");
         std::process::exit(3);
     }
     // The encoder this build links, by what it makes of the input the sizes
