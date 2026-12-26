@@ -10,7 +10,8 @@
 A test is ARM:PASS:SIZE. A run is one process of each build, both held to one
 CPU, meeting where each pass starts and ending it together (`src/duet.rs`):
 the kernel alternates them every few milliseconds, so what a neighbour of the
-host takes from one it takes from the other. A run's ratio is head's rate over
+host takes from one it takes from the other. The two processes of a pass of
+TURNS run one after the other instead. A run's ratio is head's rate over
 base's. BASE and HEAD are a binary each, or a directory of one build linked in
 many orders (`cc-layouts.sh`), of which each run takes the next.
 
@@ -62,6 +63,7 @@ import fnmatch
 import glob
 import importlib.util
 import io
+import itertools
 import json
 import math
 import os
@@ -108,6 +110,13 @@ SPREAD = 0.004
 PASSES = (
     "scan lag scan-threaded scan-mixed read read-absent mixes beside mixes-scrambled load load-put recover multi"
 ).split()
+# Those whose two sides run one after the other, and meet nowhere. An open
+# starts with a wait for its log to be written back, the same few megabytes on
+# either side: two that open at one moment share the device, the side it serves
+# second waits for both writes, and one build against itself reads as two
+# shapes, one below level and one above. A load syncs: two at one moment wait
+# out each other's bytes, and the side that writes more is timed no slower.
+TURNS = ("recover", "load")
 # The suite's others (`Passes::NAMES`, src/run.rs), each with why not.
 # `threads-held` is no name of a pass: it is the threaded mixes a row runs for
 # FASTER's guarantee alone, whose arms no build of a duet has.
@@ -132,7 +141,7 @@ LOADS_CPU = re.compile(r"^load(-shuffled|-put)? cpu_us_per_op$")
 # it between them.
 # So is the CPU of a burst, and of readers and writers an operation of both.
 UNPAIRED = re.compile(
-    r"^scan-lag updates_per_s|^(beside-rewrite|multi) reads_per_s(_1t)?$|^(lag-burst|beside-rewrite|multi) cpu_"
+    r"^scan-lag updates_per_s|^beside-rewrite reads_per_s(_1t)?$|^(lag-burst|beside-rewrite|multi) cpu_"
 )
 # Read off the store and the calls it made. One build's runs agree on each to
 # within the hundredth that `verdict` lets pass, but for one that follows time:
@@ -224,7 +233,8 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
     a `LeftOut` for one that a side says it has no value for.
 
     Run `i` says which starts first, which takes which place, and where the
-    blocks of both lie in memory (`duet::scatter`).
+    blocks of both lie in memory (`duet::scatter`). The one that starts first
+    of a pass of TURNS has ended before the other starts.
     """
     first, places = i % 2, (0, 1) if i // 2 % 2 else (1, 0)
     arm, passes, size = test.split(":")
@@ -245,18 +255,21 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
             args = [started, "run", "--scale", "quick", "--reps", str(reps)]
             args += ["--min-pass-ms", str(pass_ms), "--arms", arm, "--top", size]
             args += ["--bottom", size, "--passes", passes, "--out", d]
+            meets = {} if passes in TURNS else {"BENCH_DUET": f"{page}:{places[side]}"}
             with open(os.path.join(d, "err"), "wb") as err:
                 procs[side] = subprocess.Popen(
                     ["taskset", "-c", str(cpu)] + args,
                     env=dict(
                         env,
                         TMPDIR=os.path.join(d, "tmp"),
-                        BENCH_DUET=f"{page}:{places[side]}",
                         BENCH_DUET_RUN=str(i),
+                        **meets,
                     ),
                     stdout=subprocess.DEVNULL,
                     stderr=err,
                 )
+            if not meets:
+                procs[side].wait()
         ends = [p.wait() for p in procs]
         got, left = [], []
         for side, end in enumerate(ends):
@@ -1044,7 +1057,8 @@ def self_test():
                     f"#!{sys.executable}\nimport json, os, sys\na = sys.argv\n"
                     "if '--print-plan' in a: print('arms lmdb,supdb\\nrungs 30000,10000'); sys.exit()\n"
                     f"if {code}: sys.exit('broke')\n"
-                    "assert os.environ['BENCH_DUET'] and len(os.sched_getaffinity(0)) == 1\n"
+                    f"meets = a[a.index('--passes') + 1] not in {TURNS!r}\n"
+                    "assert ('BENCH_DUET' in os.environ) == meets and len(os.sched_getaffinity(0)) == 1\n"
                     f"m = [dict(arm='supdb', workload='{workload}', quantity='{quantity}', samples=[{rate}, {rate}])]\n"
                     f"if {cpu}: m += [dict(m[0], quantity='cpu_us_per_op', samples=[{cpu}, {cpu}])]\n"
                     f"if {cpu}: m += [dict(m[1], workload='load')]\n"
@@ -1089,6 +1103,33 @@ def self_test():
         numbered = stand_in("numbered", "100 + int(os.environ['BENCH_DUET_RUN'])")
         assert run([numbered] * 2, "supdb:scan:10000", 0, 7) == {"scan entries_per_s": [0.0, 0.0]}
         assert math.isclose(run([a, numbered], "supdb:scan:10000", 0, 7)["scan entries_per_s"][0], math.log(1.07))
+        # An open's two sides and a load's run one after the other, base first
+        # and head first by turns, and those of every other pass at one moment.
+        assert TURNS == ("recover", "load")
+        seen, there = os.path.join(d, "seen"), os.path.join(d, "there")
+        with open(os.path.join(d, "turned"), "w") as f:
+            f.write(
+                f"#!{sys.executable}\nimport json, os, sys, time\na = sys.argv\n"
+                f"seen, there, turns = {seen!r}, {there!r}, {TURNS!r}\n"
+                "os.makedirs(os.path.join(there, str(os.getpid())))\n"
+                "end = time.monotonic() + (0.1 if a[a.index('--passes') + 1] in turns else 10)\n"
+                "while (most := len(os.listdir(there))) < 2 and time.monotonic() < end: time.sleep(0.002)\n"
+                "with open(seen, 'a') as f: f.write(f'{most}{os.environ[\"BENCH_DUET_RUN\"]} ')\n"
+                "while most > 1 and open(seen).read().count(' ') < 2: time.sleep(0.002)\n"
+                "os.rmdir(os.path.join(there, str(os.getpid())))\n"
+                "m = [dict(arm='supdb', workload='scan', quantity='entries_per_s', samples=[os.path.getsize(seen)])]\n"
+                "json.dump({'measurements': m}, open(a[a.index('--out') + 1] + '/r.json', 'w'))\n"
+            )
+        os.chmod(f.name, 0o755)
+        for i, name in itertools.product(range(4), PASSES):
+            os.makedirs(there, exist_ok=True)
+            open(seen, "w").close()
+            ratio = run([f.name] * 2, f"supdb:{name}:10000", 0, i)["scan entries_per_s"][0]
+            with open(seen) as was:
+                assert was.read() == f"{1 if name in TURNS else 2}{i} " * 2, (name, i)
+            # The side that ended first read half of what the other did.
+            by = math.log(2) * (-1) ** i if name in TURNS else 0
+            assert math.isclose(ratio, by, abs_tol=1e-9), (name, i, ratio)
         # The same rate on more CPU is slower, and on less is not.
         lean, busy = stand_in("lean", 100, cpu=10.0), stand_in("busy", 100, cpu=11.0)
         code, said = go(lean, busy, "supdb:scan:10000", cpu=True)
