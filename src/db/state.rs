@@ -1421,8 +1421,8 @@ pub(super) struct Shared {
     /// process saw return covered -- the open's, and while `slot_watching`
     /// is set the segment work's (`SlotWrite::synced`).
     pub(super) slot_synced: [AtomicU64; 2],
-    /// Whether the open took one manifest slot of two, the other failing
-    /// its check (`Db::slot_fell_back`).
+    /// Whether the open took one manifest slot of two, the other passed
+    /// over or failing its check (`Db::slot_fell_back`).
     #[cfg(feature = "testing")]
     pub(super) slot_fell_back: bool,
     /// A test's: the next seal's directory fsync for its names

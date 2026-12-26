@@ -104,11 +104,6 @@ impl Drop for SealEnd {
     }
 }
 
-/// The longest a closing run's trailer waits for the writer's sync of the
-/// run's records (`Db::close_run`). A device that takes longer is not waited
-/// for: the trailer's own sync comes after the records' either way.
-pub(super) const TRAILER_WAITS: std::time::Duration = std::time::Duration::from_millis(1);
-
 /// `Shared::presync_seam`: the next presync fails (`Reader::fail_next_presync`).
 pub(super) const PRESYNC_FAIL: u8 = 1;
 /// `Shared::presync_seam`: the writer's presync waits (`Reader::hold_presync`).
@@ -116,9 +111,6 @@ pub(super) const PRESYNC_HOLD: u8 = 2;
 /// `Shared::presync_seam`: the writer's presync is waiting at the hold now
 /// (`Reader::presync_hold_state`); set and cleared by the held presync alone.
 pub(super) const PRESYNC_WAITING: u8 = 4;
-/// And: the writer panics where it would sync.
-#[cfg(test)]
-pub(super) const PRESYNC_PANIC: u8 = 8;
 
 /// The bits of `Shared::seal_hold`.
 pub(super) const SEAL_HOLD_LANDING: u16 = 1;

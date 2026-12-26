@@ -1120,7 +1120,6 @@ impl Db {
                 vault: held,
                 one,
                 hand_early: false,
-                trailer_waits: TRAILER_WAITS,
                 drain_early: false,
                 drain_first: false,
                 lock: lock.take().expect("the creation's lock, taken above"),
@@ -1380,14 +1379,15 @@ impl Db {
         // The manifest is the truth, and every store made by `create` has
         // one from birth; a store without one is refused
         // (`Db::no_slot_refusal`).
-        // The newest valid slot, refused where it marks a name pending
+        // The newest valid slot that marks no name pending
         // (`MANIFEST_PENDING`), as an option of 0.1.0's had a slot name a
-        // seal's segments before they were durable. The slot before it is
-        // not taken in its place. A store from before the flags, any slot
-        // of version 2 or 1, gets both slots rewritten in this version
-        // below, since a reader of those versions skips a slot it cannot
-        // parse for one it can, and would take the older state for the
-        // store.
+        // seal's segments before they were durable. One that does is passed
+        // over for the slot before it: the log of a segment so marked was
+        // kept until a later slot named it without the mark. A store from
+        // before the flags, any slot of version 2 or 1, gets both slots
+        // rewritten in this version below, since a reader of those versions
+        // skips a slot it cannot parse for one it can, and would take the
+        // older state for the store.
         //
         // The files whose pages the kernel keeps are read as they are, and
         // copied once the open has decided (`kept`, below).
@@ -1410,12 +1410,13 @@ impl Db {
         let upgrade = slots
             .iter()
             .any(|m| !matches!(m.format, STORE_FORMAT | STORE_FORMAT_ONE));
-        if slots.first().is_some_and(|m| m.pending) {
+        let marked = slots.first().is_some_and(|m| m.pending);
+        let passed_over = marked.then(|| slots.remove(0).seq);
+        if marked && slots.first().is_none_or(|m| m.pending) {
             return Err(unsupported(
-                "refused: the newest manifest slot that can be read names a segment not yet \
-                 durable, as a store of release 0.1.0 under its manifest_pending does, and \
-                 this release takes no such slot; open and close the store once with 0.1.0 \
-                 first, that option off; nothing was removed",
+                "refused: every manifest slot that can be read names a segment not yet \
+                 durable, as a store of release 0.1.0 under its manifest_pending does, \
+                 and this release takes no such slot; nothing was removed",
             )
             .into());
         }
@@ -1427,21 +1428,23 @@ impl Db {
         }
         let manifest: Manifest = slots.remove(0);
         // The slot taken is the newest that checks: the other only where
-        // the newest did not check -- the write a power cut tore, which is
-        // the newer, since a publish writes the slot an open did not take
-        // and the open syncs both before it writes anything. So the
-        // sequence the walk of the log takes as covered, and the place it
-        // begins at, never fall behind what an earlier open took but by
-        // damage to a synced slot.
+        // the newest was passed over for a name it marks pending, or did not
+        // check -- the write a power cut tore, which is the newer, since a
+        // publish writes the slot an open did not take and the open syncs
+        // both before it writes anything. So the sequence the walk of the
+        // log takes as covered, and the place it begins at, never fall
+        // behind what an earlier open took but by damage to a synced slot.
         // A fall back past the other slot is counted (`Db::slot_fell_back`).
         debug_assert!(
-            slots.first().is_none_or(|o| o.seq <= manifest.seq),
-            "the slot taken is the newest that checks"
+            passed_over.is_none_or(|s| s >= manifest.seq)
+                && slots.first().is_none_or(|o| o.seq <= manifest.seq),
+            "the slot taken is the newest that checks and is not passed over"
         );
-        let slot_fell_back = slots.is_empty()
-            && slot_files[1 - manifest.slot]
-                .as_ref()
-                .is_some_and(|f| f.len().is_ok_and(|n| n > 0));
+        let slot_fell_back = passed_over.is_some()
+            || (slots.is_empty()
+                && slot_files[1 - manifest.slot]
+                    .as_ref()
+                    .is_some_and(|f| f.len().is_ok_and(|n| n > 0)));
         let mut heard: Vec<(String, vault::File)> = Vec::new();
         Db::drop_pages(dir, &mut kept, &mut heard)?;
         // Both slots made durable as the page cache holds them before
@@ -1467,10 +1470,10 @@ impl Db {
         let take = std::mem::take::<bool>;
         {
             let m = &manifest;
-            // The slot taken, and the other whatever it read as -- torn or
-            // older -- since a power cut would otherwise hand the next open
-            // what the device holds of it, which may be a state this open
-            // passed over, naming what it sweeps.
+            // The slot taken, and the other whatever it read as -- torn,
+            // older, or newer and passed over -- since a power cut would
+            // otherwise hand the next open what the device holds of it, which
+            // may be a state this open passed over, naming what it sweeps.
             // Each through the descriptor its read opened; a slot file that is
             // not there is not made.
             for (s, fail, what) in [
@@ -1657,7 +1660,6 @@ impl Db {
             slot_fell_back,
         )?;
         Db::number_refusal(&live, &listed)?;
-        Db::fences_refusal(taken, &live)?;
         let said = (told, manifest.has_log);
         Db::log_refusal(dir, taken, said, needs_log, place, &listed)?;
         if !told && needs_log == 0 {
@@ -1703,7 +1705,8 @@ impl Db {
             Some((Named::Index | Named::Form, _)) => !claimed.contains(n),
             _ => false,
         };
-        let acts = upgrade
+        let acts = marked
+            || upgrade
             || !kept.is_empty()
             || MANIFEST_SLOTS
                 .iter()
@@ -1863,7 +1866,7 @@ impl Db {
                 }
             }
         };
-        if upgrade {
+        if marked || upgrade {
             spares_go();
         }
         // A name an earlier open linked to a run it finished and named in no
@@ -1905,27 +1908,30 @@ impl Db {
         {
             let _ = vault::remove_file(dir.join(onefile::NAME));
         }
-        if upgrade {
-            // The store in both slots of this version, so neither reads as
-            // the store to a reader of the version before -- the second
-            // written once the first is durable, and the first stays the
-            // newest.
+        if marked || upgrade {
+            // The store in a slot of this version, over the one passed over,
+            // whose file would read as the newest at the next open; and the
+            // other slot too where it was of a version before, so neither
+            // reads as the store to a reader of that version -- written
+            // once the first is durable, and the first stays the newest.
             mseq += 1;
             let to =
                 slot.write_shape(dir, mseq, sealed, (needs_log, says), &live, take(&mut tear))?;
             open_synced.push(MANIFEST_SLOTS[to].into());
             synced[to] = mseq;
-            let older = slot.next();
-            manifest_write_slot(
-                dir,
-                older,
-                mseq - 1,
-                sealed,
-                needs_log,
-                says,
-                &live,
-                take(&mut tear),
-            )?;
+            if upgrade {
+                let older = slot.next();
+                manifest_write_slot(
+                    dir,
+                    older,
+                    mseq - 1,
+                    sealed,
+                    needs_log,
+                    says,
+                    &live,
+                    take(&mut tear),
+                )?;
+            }
         }
         // Orphans: files a crash left behind from a merge or a seal whose
         // manifest never landed, or a merge's inputs whose unlink a crash
@@ -2036,7 +2042,7 @@ impl Db {
                 h.vault().sweep()?;
             }
         }
-        if !upgrade {
+        if !(marked || upgrade) {
             spares_go();
         }
         // The names alone, which the store's table would hold until it closes.
@@ -3485,7 +3491,6 @@ impl Db {
             vault: held,
             one,
             hand_early: false,
-            trailer_waits: TRAILER_WAITS,
             drain_early: false,
             drain_first: false,
             lock,

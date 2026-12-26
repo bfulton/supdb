@@ -1276,9 +1276,7 @@ pub struct Db {
     pub(super) mem_handed: Option<std::sync::Arc<MemTable>>,
     /// When the writer last came out of its look for room before a freeze:
     /// what the time a seal's pieces take the merges is counted from
-    /// (`PiecesOwed`). A handed tail's freeze (`take_fresh_mem`) leaves it, so
-    /// the seal after one is counted from the look before and owes less time;
-    /// the count of pieces it stops at is the same.
+    /// (`PiecesOwed`).
     pub(super) seal_handed: Option<std::time::Instant>,
     /// The reads the writer last counted, scans and point reads, and
     /// whether none came between that look and the one before: a stretch
@@ -1467,9 +1465,6 @@ pub struct Db {
     /// The seal `hand_seal` hands next is a drain's whose answer will be
     /// asked early (`SealJob::early_hint`), read and cleared by it.
     pub(super) hand_early: bool,
-    /// How long a closing run's trailer waits for the writer's sync of the
-    /// run's file (`TRAILER_WAITS`), which a test lengthens.
-    pub(super) trailer_waits: std::time::Duration,
     /// The drain under way may be answered with its segments' sync owed
     /// (`Options::drain_answers_readable`): read while `draining` alone.
     pub(super) drain_early: bool,

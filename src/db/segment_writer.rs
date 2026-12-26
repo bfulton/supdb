@@ -2199,10 +2199,6 @@ pub struct SegmentWriter {
     /// after it (`set_inline_max`, `set_head_reserve`, `set_marks`): the
     /// finish's refusal.
     pub(super) late: bool,
-    /// What the trailer's first write waits for, run by the finish once the
-    /// trailer is composed: another thread's sync of this file
-    /// (`Db::close_run`).
-    pub(super) behind: Option<Box<dyn FnOnce() + Send>>,
     /// The sequence number a run of ordered ingest starts at, which its
     /// superblock page says from its first byte on (`run_note`).
     pub(super) run_start: Option<(u64, bool)>,
@@ -2694,7 +2690,6 @@ impl SegmentWriter {
             payload: 0,
             reserve_off: 0,
             late: false,
-            behind: None,
             run_start: None,
             merge_end: None,
             tails: Vec::new(),
@@ -4875,9 +4870,6 @@ impl SegmentWriter {
                 t_marks[0] = t_finish.elapsed().as_micros();
                 if steps_on {
                     flt_trailer = thread_minflt() - flt0;
-                }
-                if let Some(wait) = self.behind.take() {
-                    wait();
                 }
                 self.out.write_all(&trailer)?;
                 self.pos += trailer.len() as u64;
