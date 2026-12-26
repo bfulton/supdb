@@ -929,6 +929,18 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   class, so on a machine whose every core is busy it builds next to nothing.
   Done when a store beside four busy threads has its forms within a stated
   bound, or the wait is an acceptable loss with what the class buys.
+- **A scan over a block whose every key was rewritten.** It is level with
+  `79a6f4b4d` at 10,000 and 30,000 keys, where another walk of the block's
+  deltas (`722b787cd`) was 3 to 11 in a hundred faster on twelve hosted machines
+  (the workflow `pair.yml` at that commit, with `base` `79a6f4b4d`, `duets` of
+  `supdb-cache256:lag:10000 supdb-cache256:lag:30000` and twelve `machines`).
+  That walk has no loop over a key's values, and calls out of line for each key
+  that holds several: 13 in a hundred more instructions at two values a key, 4
+  at eight (`019743dea`). To try: the same walk, handing what is left of a
+  block, once, to a walk with the loop at the first key of several values. The
+  clock decides, since instructions told little of what it read. Done when it is
+  faster than today's walk at one value a key and no slower at two and at eight,
+  which `lag` does not write and which need a pass of their own.
 - **The first scan after a burst.** It waits for the upkeep pass in flight and
   settles what the thread trailed by. Done when it costs what the scans behind
   it do, in memory and under both bounds, with no burst slower. Design:
