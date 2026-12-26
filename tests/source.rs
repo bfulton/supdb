@@ -185,6 +185,8 @@ const DOOR: &[&str] = &[
     "open_append",
     "open_slot",
     "map",
+    "map_copied",
+    "lends_copied",
     "rename",
     "put_aside",
     "hard_link",

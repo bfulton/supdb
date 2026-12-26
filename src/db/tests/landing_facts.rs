@@ -40,7 +40,7 @@ fn the_writers_facts_are_the_walks() {
     write_ord(&dir, &name, &ord).unwrap();
     std::fs::rename(&tmp, dir.join(&name)).unwrap();
     let walked = Seg::open(
-        &dir,
+        Home::at(&dir),
         &name,
         false,
         false,
@@ -49,7 +49,7 @@ fn the_writers_facts_are_the_walks() {
         &Default::default(),
     )
     .unwrap();
-    let handed = Seg::open_landed(&dir, &name, false, false, true, Some(facts)).unwrap();
+    let handed = Seg::open_landed(Home::at(&dir), &name, false, false, true, Some(facts)).unwrap();
     // The slot a read asks for by the table the open took is the one
     // the blob finds, for keys it holds and keys it does not: a hint
     // aimed anywhere else would pass every check of what reads answer.

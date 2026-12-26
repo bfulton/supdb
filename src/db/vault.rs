@@ -5408,13 +5408,20 @@ impl LogCipher {
     /// Whether the file's records, walked from its first at `head`, reach
     /// `at`: asked where the record that ends there is not the one a slot's
     /// place names, to tell a tear from a file whose records run on by
-    /// another history.
+    /// another history. And what they open to, behind `header`.
     #[cold]
     #[inline(never)]
-    pub(crate) fn reaches(&self, file: &LogStream<'_>, head: usize, at: usize) -> bool {
-        let mut plain = PlainBuf::with(&[], file.len());
+    pub(crate) fn reaches(
+        &self,
+        file: &LogStream<'_>,
+        head: usize,
+        at: usize,
+        header: &[u8],
+    ) -> (bool, PlainBuf) {
+        let mut plain = PlainBuf::with(header, header.len() + file.len());
         let after = self.link.unwrap_or(NO_LINK);
-        self.open_records(file, head, after, &mut plain).stop >= at
+        let stop = self.open_records(file, head, after, &mut plain).stop;
+        (stop >= at, plain)
     }
 
     /// Past the record `o` ended at, the first record of this file's
@@ -9272,6 +9279,29 @@ fn map_at(path: &Path) -> Result<MmapBytes> {
             None => MmapBytes::open_store(path),
         },
     }
+}
+
+/// `map`, the file's bytes lent from a copy of them in memory until it is
+/// said to be synced (`MmapBytes::open_store_copied`): a plain store's file
+/// alone, and `map` of any other. Out of line, for the one landing that
+/// publishes ahead of a sync.
+#[cold]
+#[inline(never)]
+pub(crate) fn map_copied(path: &Path) -> Result<MmapBytes> {
+    match behind(path) {
+        Behind::Fitted(p) => round(&p, map_copied),
+        Behind::Plain => {
+            door("maps a file");
+            named(MmapBytes::open_store_copied(path), "mapping", path)
+        }
+        _ => map(path),
+    }
+}
+
+/// Whether `map_copied` lends `path` from memory: a file of a directory's
+/// own, in the clear.
+pub(crate) fn lends_copied(path: &Path) -> bool {
+    matches!(behind(path), Behind::Plain | Behind::Fitted(_))
 }
 
 /// A file of the store in `dir` read once and in order under `hold`, beside

@@ -223,7 +223,7 @@ partition, of writes durable in the log, is answered once the files are
 written. Commits go on while seals run. At most three frozen tables stand
 (`FROZEN_CAP`). The writer waits when that list is full, when the tables' bytes
 pass `Options::frozen_bytes`, or, near the memory's limit, when merges have
-fallen too far behind.
+fallen far behind.
 
 The log is rotated by size, not by a seal. A log file is retired once a
 durable manifest covers every record in it, and is kept to be written over
@@ -492,7 +492,7 @@ model-checked with [loom](https://github.com/tokio-rs/loom)
 (`src/db/loom_models.rs`).
 
 Beside the caller's writer, a store has a thread for each seal and merge in
-flight, one that installs their output and syncs the manifest that names it, one
+flight, one that installs their output and syncs its manifest, one
 that keeps the block cache current, and others that build and sample forms and
 check segments at an open. Under a cipher one more evicts plaintext.
 
@@ -507,14 +507,16 @@ Crash safety is an order of steps: a crash between any two leaves a state the
 open understands.
 
 - **A commit** is a log append and one sync, or in a run of ordered ingest in
-  the clear an append and a sync of the run's file. The batch is durable whole,
-  or its frames fail their check and replay stops before it.
-- **A seal** writes its segment under a temporary name, renames it, syncs it and
-  its index, gives them to readers, and only then names it in a manifest: a
-  failed sync leaves the table answering. A crash before the manifest leaves a
-  file none names, and the open replays the log.
-- **A manifest** is written into whichever slot does not hold the newest
-  manifest known durable, and synced. A crash tears at most that slot, and the
+  the clear an append and a sync of the run's file. Replay takes the batch
+  whole or stops before it.
+- **A seal** writes its segment under a temporary name, renames it, syncs it,
+  gives it to readers, and then names it in a manifest: a
+  failed sync leaves the table answering, or copies in memory, which reads
+  after a flush are given ahead of the syncs. A crash before the manifest leaves a
+  file none names, and the open replays the log. Its index may follow: an open
+  remakes one.
+- **A manifest** is written into the slot that is not the newest known
+  durable, and synced. A crash tears at most that slot; the
   open takes the other.
 - **A merge** starts only over inputs that a manifest on the device names, and
   its inputs are retired once a manifest names its outputs.
@@ -529,14 +531,14 @@ log and a run's unsynced end from the device, since the page cache keeps what a
 failed writeback lost, and syncs what it replayed before it returns.
 
 A commit that returns `Err` has committed none of its batch, unless a sync
-failed: then what the device holds is not known. Linux reports a writeback error
-once, so a second sync would answer `Ok` over bytes the device never took. A
+failed: then what the device holds is unknown. Linux reports a writeback error
+once, so a second would answer `Ok` over bytes the device never took. A
 failed sync, a seal that fails, and a write that cannot be put back are kept
 (`Db::lost`), never retried: no manifest is written after them, and every later
-commit, `sync`, `flush` and `settle` answers the first failure until the store
-is reopened. Reads go on.
+commit, `sync`, `flush` and `settle` answers the first failure until a reopen.
+Reads go on.
 
-Two things are still synced after a failure, and neither relies on the sync that
+Two things are still synced after a failure, neither relying on the sync that
 failed: the directory, once a file whose name that sync may have lost has a
 second name (a [guard](glossary.md#tables-and-seals)); and a manifest slot
 written before the failure, which names only segments that were durable by then.
@@ -670,7 +672,7 @@ block cache keeps merged copies of what scans read.
 | `src/db/options.rs`, `src/db/bounds.rs`, `src/db/modes.rs`, `src/db/stats.rs` | what a store is opened with and counts |
 | `src/db/wal.rs`, `src/db/db_log.rs` | the log |
 | `src/db/memtable.rs`, `src/db/snapshot.rs` | the live table and its ordered snapshot |
-| `src/db/segment.rs`, `src/db/segment_writer.rs`, `src/db/segment_open.rs` | a segment held, written and opened |
+| `src/db/segment.rs`, `src/db/segment_writer.rs`, `src/db/segment_open.rs`, `src/db/ords.rs` | a segment held, written, opened |
 | `src/db/merge.rs` | a merge's plan and walk |
 | `src/db/manifest.rs`, `src/db/open.rs` | the manifest, and a store's open |
 | `src/db/state.rs`, `src/db/handle.rs`, `src/db/txn.rs`, `src/db/forked.rs` | the published state, the two handles, a transaction, a fork |

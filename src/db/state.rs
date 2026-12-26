@@ -324,6 +324,7 @@ pub(super) static NEWER_FORM: Cached = Cached::Wide(WideBlock {
     rent_keys: 0,
     heavy: false,
     short: false,
+    counted_by: CountedBy::new(),
 });
 
 /// A block form the writer keeps current at every commit,
@@ -422,6 +423,7 @@ impl State {
                         rent_keys: 0,
                         heavy: false,
                         short: false,
+                        counted_by: CountedBy::new(),
                     }))
                 } else {
                     form.clone()
@@ -1181,10 +1183,16 @@ pub(super) struct Shared {
     /// (`KeyCheck::AtFirstRead`), read by the seal's job from the state
     /// it already holds rather than captured beside it.
     pub(super) index_facts: bool,
-    /// What a scan the block cache did not serve asks of the store
-    /// (`merge_asks_of`), resolved at the open, so that a reader made at
-    /// every seal copies a byte rather than ask the options again (`cost`).
-    pub(super) merge_asks: u8,
+    /// What a read of a store with no partition, and a scan the block cache
+    /// did not serve, asks besides its count (`Reader::count_unshaped`), in
+    /// one byte, so that a store that asks nothing pays one test (`cost`):
+    /// `MERGE_ASKS_SHAPE` and `MERGE_ASKS_SHARE` as the options resolve them
+    /// at the open (`merge_asks_of`), and in `COPY_BITS` whether the reads
+    /// may ask for the segments of a flush answered ahead of their syncs from
+    /// memory (`Options::drain_lands_copied`): `COPY_OPEN` from the answer,
+    /// `COPY_ASKED` by the read that asks, which wakes the segment work, and
+    /// `COPY_SHUT` once it has looked or they are given.
+    pub(super) read_asks: std::sync::atomic::AtomicU8,
     /// The tables the writer has installed for the handles and the shared
     /// tables it has retired for its own (`Db::share`, `Db::unshare`), and
     /// the seals that chose the one writer's table for the next
@@ -1261,6 +1269,9 @@ pub(super) struct Shared {
     /// What the segment work did, wherever it runs: see `SealWaits`, and
     /// the nanoseconds of each landing and each merge's landing.
     pub(super) seal_counts: SealCounts,
+    /// The ordered indexes landed or composed by an open whose files are
+    /// not written yet (`Options::ords_behind`).
+    pub(super) ords: std::sync::Arc<OrdsOwed>,
     /// A flush's drain stamped step by step (`SUPDB_DRAIN_STEPS`).
     pub(super) drain_steps: DrainSteps,
     /// Seals handed to the segment work and not yet durable, and whether a
@@ -1410,8 +1421,8 @@ pub(super) struct Shared {
     /// process saw return covered -- the open's, and while `slot_watching`
     /// is set the segment work's (`SlotWrite::synced`).
     pub(super) slot_synced: [AtomicU64; 2],
-    /// Whether the open took one manifest slot of two, the other passed
-    /// over or failing its check (`Db::slot_fell_back`).
+    /// Whether the open took one manifest slot of two, the other failing
+    /// its check (`Db::slot_fell_back`).
     #[cfg(feature = "testing")]
     pub(super) slot_fell_back: bool,
     /// A test's: the next seal's directory fsync for its names
@@ -2734,6 +2745,12 @@ pub(super) struct RetireList<T> {
     /// (`RetireList::of_forms`), and what the items keep together: added
     /// at the push and taken off as each goes.
     pub(super) weight: fn(&T) -> usize,
+    /// The word of what an item keeps that says which item its bytes are
+    /// counted with, and the item's own name there (`CountedBy`): the one
+    /// retired last of those that keep one thing, which every pin that holds
+    /// another of them holds too. None for an item that keeps its bytes
+    /// alone.
+    pub(super) counted_by: fn(&T) -> Option<(&CountedBy, usize)>,
     pub(super) bytes: std::sync::Arc<AtomicUsize>,
     /// What no pin holds, handed over to be freed (`Freer`): out of `len`,
     /// and in `bytes` until it is.
@@ -2875,6 +2892,8 @@ impl RetireList<RetiredForm> {
         let mut l: RetireList<RetiredForm> = RetireList::new();
         // SAFETY: the list's own until it drops it.
         l.weight = |f| unsafe { &*f.0 }.bytes;
+        // SAFETY: as above.
+        l.counted_by = |f: &RetiredForm| Some((unsafe { &*f.0 }.form.counted_by()?, f.0 as usize));
         l.cost = |f| {
             // SAFETY: as above.
             let f = unsafe { &*f.0 };
@@ -2934,6 +2953,7 @@ impl<T> RetireList<T> {
         RetireList {
             alone: |_| {},
             weight: |_| 0,
+            counted_by: |_| None,
             bytes: Default::default(),
             given: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
             given_bytes: AtomicUsize::new(0),
@@ -3055,8 +3075,8 @@ impl<T> RetireList<T> {
             if found.is_none() && n.born == born && want(&n._item) {
                 // SAFETY: made by `push`, and in nobody else's hands.
                 let item = unsafe { Box::from_raw(p) }._item;
-                self.bytes
-                    .fetch_sub((self.weight)(&item), AtomicOrdering::Relaxed);
+                let bytes = self.count_off(&item);
+                self.bytes.fetch_sub(bytes, AtomicOrdering::Relaxed);
                 found = Some(item);
                 self.len.fetch_sub(1, AtomicOrdering::Relaxed);
             } else {
@@ -3068,12 +3088,72 @@ impl<T> RetireList<T> {
         found
     }
 
-    /// An item's bytes counted (`RetireList::weight`), ahead of its push.
+    /// An item's bytes counted (`RetireList::weight`), ahead of its push:
+    /// with it from here on where an item before it that keeps the same thing
+    /// has them counted already (`RetireList::counted_by`), and as waiting for a
+    /// pin again where that one was handed over.
     #[inline]
     fn weigh(&self, item: &T) {
         let bytes = (self.weight)(item);
-        if bytes > 0 {
+        if bytes == 0 {
+            return;
+        }
+        let was = match (self.counted_by)(item) {
+            Some((by, me)) => by.0.swap(me, AtomicOrdering::AcqRel),
+            None => 0,
+        };
+        if was == 0 {
             self.bytes.fetch_add(bytes, AtomicOrdering::Relaxed);
+        } else if was & COUNT_GIVEN != 0 {
+            self.given_bytes.fetch_sub(bytes, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// The bytes counted with an item that waits in the list: none where a
+    /// later one has them.
+    #[inline]
+    fn weighs(&self, item: &T) -> usize {
+        match (self.counted_by)(item) {
+            Some((by, me)) if by.0.load(AtomicOrdering::Relaxed) != me => 0,
+            _ => (self.weight)(item),
+        }
+    }
+
+    /// The bytes that go as an item is freed, or is taken out of the list:
+    /// none where a later one has them, and counted with nothing after.
+    #[inline]
+    fn count_off(&self, item: &T) -> usize {
+        let bytes = (self.weight)(item);
+        let Some((by, me)) = (self.counted_by)(item).filter(|_| bytes > 0) else {
+            return bytes;
+        };
+        // This item's word, whether it was handed over or not: whoever hands
+        // it over is done with it by now.
+        let at = by.0.load(AtomicOrdering::Relaxed);
+        let (all, one) = (AtomicOrdering::AcqRel, AtomicOrdering::Relaxed);
+        let ours = at & !COUNT_GIVEN == me;
+        match ours && by.0.compare_exchange(at, 0, all, one).is_ok() {
+            true => bytes,
+            false => 0,
+        }
+    }
+
+    /// An item's bytes counted as handed over (`RetireList::given_bytes`),
+    /// but where a later one has them: ahead of the word that says so, from
+    /// which on such a one takes them back.
+    fn count_given(&self, item: &T) {
+        let bytes = (self.weight)(item);
+        if bytes == 0 {
+            return;
+        }
+        self.given_bytes.fetch_add(bytes, AtomicOrdering::Relaxed);
+        let Some((by, me)) = (self.counted_by)(item) else {
+            return;
+        };
+        let (all, one) = (AtomicOrdering::AcqRel, AtomicOrdering::Relaxed);
+        let given = by.0.compare_exchange(me, me | COUNT_GIVEN, all, one);
+        if given.is_err() {
+            self.given_bytes.fetch_sub(bytes, AtomicOrdering::Relaxed);
         }
     }
 
@@ -3131,18 +3211,51 @@ impl<T> RetireList<T> {
 
     /// The chain from `first`, items no pin holds, freed: by this thread
     /// where it is little or that one is far behind (`GIVEN_MOST`), and
-    /// otherwise by the one that is there for it.
-    fn see_off(&self, first: *mut RetireNode<T>, pins: &impl PinTable) {
+    /// otherwise by the one that is there for it. Where it looks little, it
+    /// is asked again without the items that give nothing back
+    /// (`RetireList::free_earlier`): until those are gone, what they share
+    /// with a later one looks held by another.
+    fn see_off(&self, mut first: *mut RetireNode<T>, pins: &impl PinTable) {
         let freer = pins.freer();
         let freer = freer.filter(|f| f.open.load(AtomicOrdering::Acquire));
         if let Some(f) = freer {
             let waits = self.given_bytes.load(AtomicOrdering::Relaxed);
-            if waits < GIVEN_MOST && self.dear(first) && f.ready() {
+            let much = waits < GIVEN_MOST
+                && (self.dear(first) || self.free_earlier(&mut first) && self.dear(first));
+            if much && f.ready() {
                 self.hand(first, f);
                 return;
             }
         }
         self.free(first, freer, &AtomicUsize::new(0));
+    }
+
+    /// The items of the chain from `first` that a later one has the bytes of
+    /// (`RetireList::counted_by`) freed, which gives nothing back while that
+    /// one stands, and the rest left as the chain; whether there were any.
+    #[cold]
+    #[inline(never)]
+    fn free_earlier(&self, first: &mut *mut RetireNode<T>) -> bool {
+        let mut earlier = std::ptr::null_mut();
+        let mut at: *mut *mut RetireNode<T> = first;
+        // SAFETY: the caller's chain, off the list, whose nodes are its alone;
+        // `at` is where the chain names the node looked at.
+        unsafe {
+            while let Some(node) = (*at).as_mut() {
+                let by = (self.counted_by)(&node._item);
+                let by = by.map(|(by, me)| (by.0.load(AtomicOrdering::Relaxed), me));
+                if by.is_some_and(|(by, me)| by != 0 && by != me) {
+                    let p = *at;
+                    *at = node.next;
+                    node.next = earlier;
+                    earlier = p;
+                } else {
+                    at = &mut node.next;
+                }
+            }
+        }
+        self.free(earlier, None, &AtomicUsize::new(0));
+        !earlier.is_null()
     }
 
     /// Whether freeing the chain from `first` is more than a sweep does
@@ -3162,18 +3275,17 @@ impl<T> RetireList<T> {
     #[cold]
     #[inline(never)]
     pub(super) fn hand(&self, first: *mut RetireNode<T>, freer: &Freer) {
-        let (mut last, mut bytes, mut n) = (first, 0, 1);
+        let (mut last, mut n) = (first, 1);
+        // Counted before the thread can free it.
         // SAFETY: the caller's chain, off the list, until the splice.
         unsafe {
-            bytes += (self.weight)(&(*last)._item);
+            self.count_given(&(*last)._item);
             while let Some(next) = (*last).next.as_mut() {
                 last = next;
-                bytes += (self.weight)(&(*last)._item);
+                self.count_given(&(*last)._item);
                 n += 1;
             }
         }
-        // Before the thread can free it.
-        self.given_bytes.fetch_add(bytes, AtomicOrdering::Relaxed);
         self.given_len.fetch_add(n, AtomicOrdering::Relaxed);
         RetireList::splice_onto(&self.given, first, last);
         freer.given(|| self.free_given());
@@ -3206,7 +3318,7 @@ impl<T> RetireList<T> {
             // nobody else's hands.
             let mut node = unsafe { Box::from_raw(p) };
             p = node.next;
-            let bytes = (self.weight)(&node._item);
+            let bytes = self.count_off(&node._item);
             if let Some(f) = freer {
                 (self.part)(&mut node._item, f, &mut room);
             }
@@ -3429,7 +3541,7 @@ impl<T> RetireList<T> {
                         kept += 1;
                         held |= holds(&n._item);
                         if n.epoch <= begun {
-                            others += (self.weight)(&n._item);
+                            others += self.weighs(&n._item);
                         }
                         low = low.min(n.epoch);
                         top = top.max(n.born);
@@ -3575,11 +3687,23 @@ pub(super) const REFUSE_AHEAD: u8 = 4;
 /// The segment work's own thread, made as the store is (`Db::go_away`):
 /// asked for ahead of the store by `REFUSE_AT_MAKING`.
 pub(super) const REFUSE_MAINT: u8 = 8;
+pub(super) const REFUSE_NAMES: u8 = 16;
 
 #[cfg(test)]
 thread_local! {
     /// The threads refused to the stores this thread makes from here on.
     pub(super) static REFUSE_AT_MAKING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// A test's look at what is counted as a form is retired (`AT_RETIRED`).
+#[cfg(test)]
+pub(super) type AtRetired = Option<Box<dyn Fn(&Shared)>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called on this thread past each form it retires.
+    pub(super) static AT_RETIRED: std::cell::RefCell<AtRetired> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// A test's look at the trim owed (`AT_TRIM_OWED`, `AT_TRIM_LOOKED`).

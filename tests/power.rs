@@ -5619,18 +5619,23 @@ fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
     let (mut met, mut answered) = (0, 0);
+    // Of the writes refused, a partition's: the rest are its index's.
+    let parts = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     for k in 1.. {
         clear(&d);
         s.restore(Mode::Drop);
         let faults = s.faults();
         let mut db = Db::create(&d, opts.clone()).unwrap();
         let mut left = k;
+        let parts = parts.clone();
         s.fault(Box::new(move |w, p| {
-            let out = named(p, "par-") || named(p, "ord-");
-            if left == 0 || !out || !writes_to(w) || !on_a_merge() {
+            if left == 0 || !an_output(w, p) || !on_a_merge() {
                 return None;
             }
             left -= 1;
+            if left == 0 && a_merges_partition(p) {
+                parts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             (left == 0).then_some(libc::ENOSPC)
         }));
         let mut full = 0;
@@ -5690,8 +5695,13 @@ fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
             break;
         }
     }
-    eprintln!("{name}: {met} writes refused, {answered} answered by a call");
+    let parts = parts.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!("{name}: {met} writes refused, {parts} a partition's, {answered} answered by a call");
     assert!(met > 3, "premise: a merge's writes were refused: {met}");
+    assert!(
+        parts > 0 && parts < met,
+        "premise: a partition's and its index's: {parts} of {met}"
+    );
     // Off, whether the settle is what meets it is the background's timing.
     assert!(
         answered > 0 || !partition_on_flush,
@@ -5703,7 +5713,13 @@ fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
 
 /// A write of a merge's outputs, a partition's or its index's.
 fn an_output(w: &str, p: &std::path::Path) -> bool {
-    writes_to(w) && (named(p, "par-") || named(p, "ord-"))
+    writes_to(w) && (a_merges_partition(p) || named(p, "ord-"))
+}
+
+/// Whether a merge writes its partition at `p`: under the name it has until
+/// it lands (`compact-`), and never under the partition's own.
+fn a_merges_partition(p: &std::path::Path) -> bool {
+    named(p, "compact-")
 }
 
 /// A store that leaves its merges to the background, each of a merge's calls
@@ -5838,20 +5854,25 @@ fn a_merges_sync_that_finds_no_room_is_kept_and_not_put_off() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A merge's write that fails for anything but room is the next commit's to
-/// tell, and no merge put off.
+/// A merge's write that fails for anything but room, of its partition or of
+/// the index, is the next commit's to tell, and no merge put off.
 #[test]
 fn a_merges_failed_write_is_told_to_a_commit() {
-    let d = scratch("merge-eio");
-    let s = cutfs::watch(&[&d]);
-    let (db, told, _, _) = refused_for_long(&d, &s, libc::EIO, an_output, true);
-    let e = told.expect("a commit answers it");
-    assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
-    let stats = db.stats();
-    assert_eq!((stats.merges_put_off, stats.merge_put_off_for), (0, None));
-    drop(db);
-    drop(s);
-    let _ = std::fs::remove_dir_all(&d);
+    for partition in [true, false] {
+        let d = scratch(&format!("merge-eio-{partition}"));
+        let s = cutfs::watch(&[&d]);
+        let hits = move |w: &str, p: &std::path::Path| {
+            an_output(w, p) && a_merges_partition(p) == partition
+        };
+        let (db, told, _, _) = refused_for_long(&d, &s, libc::EIO, hits, true);
+        let e = told.expect("a commit answers it");
+        assert_eq!(e.raw_os_error(), Some(libc::EIO), "{partition}: {e}");
+        let stats = db.stats();
+        assert_eq!((stats.merges_put_off, stats.merge_put_off_for), (0, None));
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// A seal over more partitions than it holds files open for syncs the
@@ -6089,6 +6110,17 @@ fn a_log_sync(w: &str, p: &Path) -> bool {
     (w == "fdatasync" || w == "fsync") && named(p, "wal-")
 }
 
+/// The sync of a log file's copy, which a reopen makes under a temp name
+/// where the kernel keeps the file's pages (`Db::copy_held`), and not a
+/// slot's, made under the same name: known by its length, since a rule is
+/// asked under the layer's lock and can read no file.
+fn a_log_copys_sync(w: &str, p: &Path) -> bool {
+    let len = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
+    let copy = named(p, "seal-held.tmp") || named(p, "x-held.tmp");
+    let of = |n: &str| len(&p.with_file_name(n)) == len(p);
+    w == "fsync" && copy && of("wal-00000000") && !of("manifest") && !of("manifest.alt")
+}
+
 /// Every step of a history past a kill cut, dropped and torn: every open
 /// reads what was acknowledged, the reopen's replay among it.
 fn every_step_past_a_kill(name: &str, opts: Options, n: usize) -> Vec<String> {
@@ -6127,11 +6159,14 @@ fn every_step_past_a_kill(name: &str, opts: Options, n: usize) -> Vec<String> {
 
 /// A control's history past a kill (`SETTLED_KILL`), the syncs `rule` names
 /// in its window taken as not made, and what its one cut lost of what was
-/// promised, `None` where nothing.
+/// promised, `None` where nothing. With the log's pages `kept` the reopen
+/// copies the log and syncs the copy, whose sync `rule` names too; else the
+/// kernel may keep them, as it does a page it is moving.
 fn a_promise_past_a_kill_unsynced(
     name: &str,
     opts: &Options,
     n: usize,
+    kept: bool,
     rule: fn(&str, &Path) -> bool,
 ) -> Option<String> {
     let d = scratch(name);
@@ -6141,7 +6176,15 @@ fn a_promise_past_a_kill_unsynced(
     s.skip(Box::new(move |w, p| {
         flag.load(std::sync::atomic::Ordering::SeqCst) && rule(w, p)
     }));
+    if kept {
+        s.keep_pages();
+    }
     let (acked, done) = killed_history(&d, opts, &s, n, &window);
+    let copied = |l: &String| l.contains(" rename ") && l.contains("-held.tmp");
+    assert!(
+        !kept || s.trail().iter().any(copied),
+        "{name}: premise: the reopen copied what the kernel kept"
+    );
     assert!(
         s.skipped() > 0,
         "{name}: premise: the control's rule took a sync as not made"
@@ -8123,7 +8166,8 @@ fn a_reopen_past_a_kill_with_no_run_to_take_holds_what_its_policy_promised() {
 /// The controls, each at a place a sync is made: the reopen's own syncs of
 /// the log taken as not made, under every policy, and under one that syncs
 /// at a `sync` the log's syncs after the reopen, lose what was promised at
-/// a cut, in the clear and under a cipher.
+/// a cut, in the clear and under a cipher; and where the kernel keeps the
+/// log's pages, whose copy the reopen syncs, with that sync taken out too.
 #[test]
 fn a_reopen_past_a_kill_without_the_logs_sync_where_its_policy_puts_it_fails_the_cut() {
     let shapes = kill_shapes(
@@ -8145,15 +8189,17 @@ fn a_reopen_past_a_kill_without_the_logs_sync_where_its_policy_puts_it_fails_the
                 })
             });
             SETTLED_KILL.with(|k| k.set(true));
-            for after in [false, true] {
+            let rule = |w: &str, p: &Path| a_log_sync(w, p) || a_log_copys_sync(w, p);
+            for (after, kept) in [(false, false), (false, true), (true, false), (true, true)] {
                 if after && always {
                     continue;
                 }
                 SKIP_AFTER.with(|a| a.set(after));
-                let lost = a_promise_past_a_kill_unsynced(&name, &opts, 12, a_log_sync);
+                let lost = a_promise_past_a_kill_unsynced(&name, &opts, 12, kept, rule);
                 assert!(
                     lost.is_some(),
-                    "{name}: the log's syncs taken out lost nothing, after the reopen: {after}"
+                    "{name}: the log's syncs taken out lost nothing, after the reopen: {after}, \
+                     the pages kept: {kept}"
                 );
             }
             REOPEN_AS.with(|r| *r.borrow_mut() = None);
@@ -11606,7 +11652,7 @@ fn every_step_of_a_flush_answered_on_its_runs_own_sync_reopens_to_what_it_promis
 }
 
 /// Each sync a flush answered on its run's own sync leaves behind the
-/// answer, failed in its turn -- the segment's, its index's, the
+/// answer, failed by its file's name -- the segment's, its index's, the
 /// directory's, the slot's: the flush had answered `Ok`, the failure is
 /// kept and answered by the calls after it, the run's file stands under its
 /// temp name, and a reopen past a power cut holds every commit.
@@ -11615,64 +11661,55 @@ fn a_sync_that_fails_behind_a_flush_answered_on_its_runs_own_sync_loses_nothing(
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     use std::sync::Arc;
     let opts = common::files(every(1 << 20));
-    let mut turns = 0;
-    for turn in 0..50u64 {
+    for turn in ["direct-", "ord-", "directory", "manifest"] {
         let d = scratch("drain-own-fails");
         let s = cutfs::watch(&[&d]);
         let mut db = Db::create(&d, opts.clone()).unwrap();
         ordered_commits(&mut db, 0, RUN).unwrap();
         db.hold_seal_sync(true);
         let _end = db.release_seal_after(std::time::Duration::from_secs(20));
-        // The syncs of other threads than the writer's, from its presync on.
+        // The first sync of that file by another thread than the writer, from
+        // the writer's presync on.
         // SAFETY: gettid reads this thread's id.
         let writer = unsafe { libc::syscall(libc::SYS_gettid) };
-        let (at, hit) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
-        let (n, h) = (at.clone(), hit.clone());
-        s.fault(Box::new(move |w, _| {
+        let hit = Arc::new(AtomicU64::new(0));
+        let h = hit.clone();
+        s.fault(Box::new(move |w, p| {
             // SAFETY: as above.
             let other = unsafe { libc::syscall(libc::SYS_gettid) } != writer;
-            let one = other && w.ends_with("sync") && n.fetch_add(1, SeqCst) == turn;
-            one.then(|| {
-                h.fetch_add(1, SeqCst);
-                libc::EIO
-            })
+            let it = match turn {
+                "directory" => a_dir_sync(w, p),
+                name => w.ends_with("sync") && named(p, name),
+            };
+            (other && it && h.fetch_add(1, SeqCst) == 0).then_some(libc::EIO)
         }));
         let flushed = db.flush();
         let early = db.seal_waits().drains_early;
         db.hold_seal_sync(false);
-        assert!(flushed.is_ok(), "turn {turn}: {flushed:?}");
-        assert_eq!(early, 1, "turn {turn}: answered early");
+        assert!(flushed.is_ok(), "{turn}: {flushed:?}");
+        assert_eq!(early, 1, "{turn}: answered early");
         let settled = db.settle();
-        let failed = hit.load(SeqCst) != 0;
-        if failed {
-            turns += 1;
-            assert!(settled.is_err(), "turn {turn}: the settle after it");
-            assert!(db.flush().is_err(), "turn {turn}: the flush after it");
-            db.append(b"p", b"p");
-            assert!(db.commit().is_err(), "turn {turn}: the commit after it");
-            assert!(db.sync().is_err(), "turn {turn}: the sync after it");
-            assert!(
-                names(&d).iter().any(|n| n.starts_with("direct-")
-                    && std::fs::metadata(d.join(n)).is_ok_and(|m| m.len() > 0)),
-                "turn {turn}: the run's file is gone: {:?}",
-                names(&d)
-            );
-        } else {
-            settled.unwrap();
-        }
+        assert!(hit.load(SeqCst) > 0, "{turn}: premise: its sync failed");
+        assert!(settled.is_err(), "{turn}: the settle after it");
+        assert!(db.flush().is_err(), "{turn}: the flush after it");
+        db.append(b"p", b"p");
+        assert!(db.commit().is_err(), "{turn}: the commit after it");
+        assert!(db.sync().is_err(), "{turn}: the sync after it");
+        assert!(
+            names(&d).iter().any(|n| n.starts_with("direct-")
+                && std::fs::metadata(d.join(n)).is_ok_and(|m| m.len() > 0)),
+            "{turn}: the run's file is gone: {:?}",
+            names(&d)
+        );
         let trail = s.trail();
         s.cut_now();
         gone(db, &opts);
         s.restore(Mode::Drop);
         drop(s);
         let held = ordered_held(&d, &opts, RUN);
-        assert_eq!(held, Ok(RUN), "turn {turn}: {trail:#?}");
+        assert_eq!(held, Ok(RUN), "{turn}: {trail:#?}");
         let _ = std::fs::remove_dir_all(&d);
-        if !failed {
-            break;
-        }
     }
-    assert!(turns >= 4, "premise: {turns} syncs failed in their turn");
 }
 
 /// What such a flush answers on, failed: the records' sync, and the
@@ -12396,7 +12433,7 @@ fn an_open_under_a_cipher_frees_an_envelopes_temp_name_before_it_needs_room() {
 /// each file made is refused while it stands, and every open answers with
 /// every key: the copy of a log whose pages the kernel keeps, the copies the
 /// mark of a lost directory sync asks for, the slot written over one
-/// that marks a name pending, the second slot made, a run's finish, a log set
+/// of an older release, the second slot made, a run's finish, a log set
 /// aside, and an ordered index made again. The retired log file and the data file wait for
 /// the directory's own barrier, and so for the copies and the second slot.
 #[test]
@@ -12420,7 +12457,7 @@ fn an_open_has_the_room_of_every_file_of_nobodys_at_every_step() {
     let steps = [
         ("kept", "seal-held.tmp", Some("x-held.tmp")),
         ("dir-lost", "seal-held.tmp", Some("x-held.tmp")),
-        ("marked", "manifest", None),
+        ("older", "manifest", None),
         ("one-slot", "manifest.alt", Some("manifest.alt")),
         ("index", "ord-", None),
         ("run", "cov-", None),
@@ -12486,18 +12523,16 @@ fn an_open_has_the_room_of_every_file_of_nobodys_at_every_step() {
                 match step {
                     "dir-lost" => std::fs::write(d.join("dir-lost"), []).unwrap(),
                     "one-slot" => std::fs::remove_file(d.join("manifest.alt")).unwrap(),
-                    "marked" => {
+                    "older" => {
                         let slots = ["manifest", "manifest.alt"].map(|n| d.join(n));
-                        let read = |p| common::plain_slot(&std::fs::read(p).unwrap()).unwrap();
-                        let [a, b] = slots.each_ref().map(read);
-                        let (mut m, older) = match a.seq > b.seq {
+                        let [a, b] = slots.each_ref().map(|p| std::fs::read(p).unwrap());
+                        let seq = |b: &[u8]| common::plain_slot(b).unwrap().seq;
+                        let (newest, older) = match seq(&a) > seq(&b) {
                             true => (a, &slots[1]),
                             false => (b, &slots[0]),
                         };
-                        assert!(!m.names.is_empty(), "{tag}: premise: a name to mark");
-                        m.seq += 1;
-                        m.names[0].1 = true;
-                        std::fs::write(older, common::plain_slot_bytes(&m)).unwrap();
+                        let v3 = common::manifest_v3_of(&newest, seq(&newest) + 1);
+                        std::fs::write(older, v3).unwrap();
                     }
                     "index" => {
                         let index = |n: &&String| n.starts_with("ord-");

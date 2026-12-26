@@ -365,7 +365,8 @@ pub struct Options {
     /// each that lands for as long as a read holds it, or a thread of the
     /// store's past a tenth of a second, which the next freeze waits; an eighth for
     /// the writer's block cache and one for the handles' together, and
-    /// under a cipher an eighth for the plaintext. The block forms that only
+    /// under a cipher a quarter for the plaintext, an eighth of it past what
+    /// the others leave where they fill the memory. The block forms that only
     /// a snapshot's state still has, once the writer has replaced them: for
     /// each state a held snapshot keeps, as much as the writer's block cache
     /// held. And under a cipher the
@@ -2206,7 +2207,8 @@ pub struct Options {
     /// follows behind the answer: the segments' syncs, on the seal's
     /// thread, their opens and the directory's fsync of their names beside
     /// those in the segment work's loop, and then the landings. The
-    /// segments take over from the table once their syncs have returned,
+    /// segments take over from the table once their syncs have returned, or
+    /// from copies in memory where reads ask before that (`drain_lands_copied`),
     /// so a reader is given bytes from memory or from a file whose sync
     /// answered `Ok`; what reports the store's segments waits for that
     /// moment (`Shared::await_owed_landing`). The flush's durability never
@@ -2230,6 +2232,44 @@ pub struct Options {
     /// seal's fsync and slot, as before: `supdb-drainstrict`.
     #[doc(hidden)]
     pub drain_answers_readable: bool,
+    /// The segments of a flush answered early (`drain_answers_readable`)
+    /// take over from the table before their syncs have returned, where
+    /// reads ask for it: some tens of them by one handle over that table
+    /// have the segment work read the segments back into memory, their
+    /// ordered indexes with them, and readers are lent the copies, each held
+    /// to its file's checksums, or its blocks to their writer's where the
+    /// store keeps none, and once every sync has answered `Ok` the files are
+    /// put in the copies' places under them. Where a sync fails the copies
+    /// stay for as long as a reader has the segments, and the failure is
+    /// kept as any seal's is. Waited for instead, the reads after a load were the
+    /// table's for the tens of milliseconds a device takes over the segment;
+    /// made unasked, the copies were a tenth of a load nobody read after.
+    /// Not for segments past one `seal_bytes` together, nor where the room
+    /// the tables were last left does not hold the copies beside the live
+    /// table, nor in a store under a cipher or kept in one file, nor off
+    /// Linux: those publish behind their syncs. Off, every flush does.
+    #[doc(hidden)]
+    pub drain_lands_copied: bool,
+    /// The ordered index of a seal, and of a merge a flush waits for, is
+    /// written behind its landing: kept in memory, which the segment's
+    /// readers read, and written, synced and named by the segment work a
+    /// moment after a flush has been answered, a second after the landing
+    /// where none is, or where a `settle`, a checkpoint or the close asks.
+    /// One an open composes again is written so too.
+    ///
+    /// No flush waits for the index's bytes. A store that dies before they
+    /// are written composes the index again at its next open, and a segment
+    /// merged away before has none written. A failed write, sync or rename
+    /// is kept as a seal's is (`SyncPolicy`).
+    ///
+    /// Up to 16 MiB of them stand in memory, less where the store is near
+    /// its memory's limit; one past that is written at its landing. So is
+    /// every one under a cipher, in a store kept in one file, off Linux,
+    /// under `KeyCheck::Never`, whose open may compose none, and where the
+    /// segment work has no thread (`publish_in_background`). Off, every one
+    /// is.
+    #[doc(hidden)]
+    pub ords_behind: bool,
     /// A flush over writes no sync has covered pays the sync it owes on
     /// the writer's thread while the seal thread writes the segment --
     /// the frames of the log, the files and runs left loose before it and
@@ -3585,9 +3625,11 @@ impl Options {
     /// it -- 6 to 27 MB of the tables' blocks mapped and not resident at
     /// thirty million keys under 332 MiB (`SUPDB_BLOCKS_WATCH`, mapped
     /// against resident), inside what the step holds back. The page cache
-    /// is the kernel's to take back and is not subtracted. No limit read, no top; and a
-    /// table of ordered ingest, which is its run's file and no block of
-    /// the store's, takes none either.
+    /// is the kernel's to take back and is not subtracted. Of a group's
+    /// limit an eighth is left out, 64 MiB at most (`zselect::tables_limit`),
+    /// and of the machine's memory and a stated one nothing. No limit read,
+    /// no top; and a table of ordered ingest, which is its run's file and no
+    /// block of the store's, takes none either.
     ///
     /// Three things more are left out. The seals' copies of frozen tables
     /// standing (`CopyCharge`), which are the tables' bytes by their charge
@@ -3650,7 +3692,7 @@ impl Options {
                     .map_or(0, |i| i.room_piece())
                     .saturating_mul(pieces as u64);
                 (
-                    limit,
+                    zselect::tables_limit(limit),
                     others.saturating_add(tables).saturating_add(fed),
                     kernel,
                 )
@@ -3658,7 +3700,11 @@ impl Options {
             Some(None) => return unread(),
             None => match platform.room(self) {
                 Some(b) => (
-                    b.limit,
+                    if b.grouped {
+                        zselect::tables_limit(b.limit)
+                    } else {
+                        b.limit
+                    },
                     b.anon
                         .saturating_sub(b.gives)
                         .saturating_add(match self.memory_budget {
@@ -4505,6 +4551,8 @@ impl Default for Options {
             #[cfg(feature = "testing")]
             drain_names_partition: true,
             drain_answers_readable: true,
+            drain_lands_copied: true,
+            ords_behind: true,
             drain_syncs_beside: true,
             #[cfg(feature = "testing")]
             close_readable_inline: true,

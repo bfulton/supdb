@@ -8568,8 +8568,10 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool, held: bool) {
     let opts = Options {
         close_readable_inline: !strict,
         drain_answers_readable: !strict,
+        drain_lands_copied: tag == "flushcopied",
         ..base()
     };
+    let copied = opts.drain_lands_copied && cfg!(target_os = "linux") && !opts.one_file;
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
     for k in 0..3000u32 {
@@ -8589,6 +8591,13 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool, held: bool) {
         db.flush()
             .unwrap_or_else(|e| panic!("{tag}: the flush waited for its segment's fsync: {e}"));
         assert_eq!(db.seal_waits().drains_early, 1, "{tag}");
+        if copied {
+            for k in 0..64 {
+                db.read_all(&ss_key(k + 100_000), common::vf(&mut |_: &[u8]| ()))
+                    .unwrap();
+            }
+            wait_for("the copy's publish", || db.levels() == (1, 0));
+        }
         db.hold_seal_sync(false);
         wait_for("the failed seal's end", || {
             db.seals_wedged() && !db.in_flight().0
@@ -8628,7 +8637,9 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool, held: bool) {
         db.seal().unwrap();
         wait_for("the failed seal's end", || !db.in_flight().0);
     }
-    assert_eq!(db.levels(), (0, 0), "{tag}: the run's segment published");
+    // From memory alone, ahead of the sync (`Options::drain_lands_copied`).
+    let published = (usize::from(copied), 0);
+    assert_eq!(db.levels(), published, "{tag}: the run's segment published");
     assert!(!db.seal_sync_fault_pending(), "{tag}: the case was reached");
     // The segment work's error, left for the writer where the work met
     // the failure on its own, answered by a commit first; then a write
@@ -8691,6 +8702,7 @@ fn a_runs_close_whose_fsync_failed_is_named_by_no_manifest() {
     ss_run_close_fails("flush", true, true, false);
     ss_run_close_fails("flushheld", true, true, true);
     ss_run_close_fails("flushearly", true, false, false);
+    ss_run_close_fails("flushcopied", true, false, false);
 }
 
 // ---------------------------------------------------------------------
@@ -14618,14 +14630,6 @@ fn a_torn_publish_over_an_owed_slot(tag: &str, base: Options) {
     // A copy for the second sync's failure, below.
     let k2 = scratch(&format!("osl-torn-{tag}-fail"));
     copy_closed(&k, &k2);
-    // And one for the newest slot passed over for its pending names, below:
-    // plain only, since a sealed slot is not forged here.
-    let skipped_case = whole.starts_with(b"SUPDBMAN");
-    let k3 = scratch(&format!("osl-torn-{tag}-skipped"));
-    let at_kill = model.clone();
-    if skipped_case {
-        copy_closed(&k, &k3);
-    }
 
     // The reopen, the slot written torn passed over.
     let from = Db::trace_dir_io(&k, true).len();
@@ -14771,10 +14775,6 @@ fn a_torn_publish_over_an_owed_slot(tag: &str, base: Options) {
         "{tag}: the open removed nothing from the kill state; the case was not reached"
     );
     let _ = std::fs::remove_dir_all(&k2);
-    if skipped_case {
-        osl_skipped(tag, &k3, [a, b], &whole, [a_seq, owed], &at_kill, &opts);
-    }
-    let _ = std::fs::remove_dir_all(&k3);
 
     for (p, _, _) in &t.kills {
         let _ = std::fs::remove_dir_all(p);
@@ -14783,116 +14783,6 @@ fn a_torn_publish_over_an_owed_slot(tag: &str, base: Options) {
     let _ = std::fs::remove_dir_all(&cut);
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&t.root);
-}
-
-/// A plain slot of this version: `whole`'s manifest under the sequence
-/// `seq`, each of `pending` flagged pending, its checksum made again.
-fn osl_pending_of(whole: &[u8], seq: u64, pending: &[String]) -> Vec<u8> {
-    assert_eq!(&whole[..9], b"SUPDBMAN\x04", "a plain slot of this version");
-    let mut m = common::plain_slot(whole).expect("a whole slot");
-    m.seq = seq;
-    for (name, flag) in &mut m.names {
-        if pending.iter().any(|x| x == name) {
-            *flag = true;
-        }
-    }
-    common::plain_slot_bytes(&m)
-}
-
-/// The other slot passed over because it is the newest and marks names
-/// pending, as an option of 0.1.0's had them: the open writes over that slot itself, but
-/// only after its sweep. `k` is a kill state whose cache holds, in slot
-/// `b`, a publish after the owed one -- forged here, the owed publish's new
-/// segments marked pending under the next sequence -- and whose device may hold the owed publish whole there. The open's
-/// own slot write torn (`Options::tear_open_slot_write`) stops it before
-/// anything rewrites `b`, and before the sweep of what the slot it takes
-/// does not name; a power cut then hands the next open what the
-/// device holds of `b`, which must not be the owed publish.
-fn osl_skipped(
-    tag: &str,
-    k: &Path,
-    [a, b]: [usize; 2],
-    whole: &[u8],
-    [a_seq, owed]: [u64; 2],
-    model: &BTreeMap<Vec<u8>, Vec<u8>>,
-    opts: &Options,
-) {
-    let names_of =
-        |bytes: &[u8]| -> Vec<String> { oo_names(bytes).1.into_iter().map(|(n, _)| n).collect() };
-    let a_names = names_of(&std::fs::read(k.join(OS_SLOTS[a])).unwrap());
-    let new: Vec<String> = names_of(whole)
-        .into_iter()
-        .filter(|n| n.ends_with(".sup") && !a_names.contains(n))
-        .collect();
-    assert!(
-        !new.is_empty(),
-        "{tag}: premise: the owed publish names a segment {} does not",
-        OS_SLOTS[a]
-    );
-    std::fs::write(k.join(OS_SLOTS[b]), osl_pending_of(whole, owed + 1, &new)).unwrap();
-    // The premise, on a copy: the open passes the slot over for the other.
-    let w = scratch(&format!("osl-skip-{tag}-whole"));
-    copy_closed(k, &w);
-    let seq = Db::open(&w, opts.clone())
-        .expect("the store with a slot of pending names opens")
-        .manifest_seq();
-    assert!(
-        seq > a_seq && seq <= owed,
-        "{tag}: premise: the open passed the forged slot over for {} at {a_seq}: {seq}",
-        OS_SLOTS[a]
-    );
-    let _ = std::fs::remove_dir_all(&w);
-    // The open stopped at its own write over `b`.
-    let from = Db::trace_dir_io(k, true).len();
-    let refused = match Db::open(
-        k,
-        Options {
-            tear_open_slot_write: true,
-            ..opts.clone()
-        },
-    ) {
-        Ok(_) => panic!("{tag}: the open answered Ok over a torn slot write"),
-        Err(e) => e.to_string(),
-    };
-    assert!(
-        refused.contains("a test tore this manifest slot write"),
-        "{tag}: the open failed for another reason: {refused}"
-    );
-    let calls = osl_calls(k, from);
-    Db::trace_dir_io(k, false);
-    assert!(
-        new.iter().all(|n| k.join(n).exists()),
-        "{tag}: the open swept some of {new:?} before its slot write"
-    );
-    // The power cut: every file as the page cache holds it, and `b` the
-    // owed publish whole where no fdatasync of that file ran since the kill.
-    let cut = scratch(&format!("osl-skip-{tag}-cut"));
-    copy_closed(k, &cut);
-    let b_synced = calls
-        .iter()
-        .any(|(what, p)| *what == "sync_slot" && *p == k.join(OS_SLOTS[b]));
-    if !b_synced {
-        std::fs::write(cut.join(OS_SLOTS[b]), whole).unwrap();
-    }
-    let failures = os_check_all(
-        &[(
-            cut.clone(),
-            format!(
-                "a power cut after an open that passed over {} for its pending names, it \
-                 holding {}",
-                OS_SLOTS[b],
-                if b_synced {
-                    "the image the open synced and then tore"
-                } else {
-                    "the owed publish whole"
-                }
-            ),
-        )],
-        model,
-        opts,
-    );
-    assert!(failures.is_empty(), "{tag}: {failures:?}");
-    let _ = std::fs::remove_dir_all(&cut);
 }
 
 #[test]
@@ -21526,7 +21416,9 @@ fn a_table_made_again_is_kept_for_no_look() {
 /// Where what dropped batches left outweighs the table, one table is made
 /// again and no other while a read in progress keeps the one it replaced,
 /// and would keep the next. A snapshot, and a cursor that stands, keep what
-/// they were made over and none after.
+/// they were made over and none after: beside one a table is put off by a
+/// thread of the store's own alone, for as long as that thread's operation
+/// is, and is made while the snapshot or the cursor still stands.
 #[test]
 fn a_read_in_progress_keeps_one_table_made_again_at_the_most() {
     for (name, opts) in std::iter::once(("clear", base())).chain(cipher_arm()) {
@@ -21542,11 +21434,22 @@ fn keeps_one_table_made_again(name: &str, opts: Options) {
     db.commit().unwrap();
     let held = db.reader().unwrap();
     let want = whole(&held);
-    let tries = |db: &mut Db| {
+    let dropped = |db: &mut Db, i: u32| {
+        db.put(format!("z-{i}").as_bytes(), &[b'x'; 100]);
+        db.rollback().unwrap();
+    };
+    // `lasts`: whether what puts a table off is there to the end.
+    let tries = |db: &mut Db, lasts: bool| {
         let from = db.seal_waits();
         for i in 0..100u32 {
-            db.put(format!("z-{i}").as_bytes(), &[b'x'; 100]);
-            db.rollback().unwrap();
+            let was = db.seal_waits();
+            dropped(db, i);
+            if !lasts && db.seal_waits().remakes_put_off > was.remakes_put_off {
+                common::wait_for("a table put off to be made", || {
+                    dropped(db, i);
+                    db.seal_waits().tables_remade > was.tables_remade
+                });
+            }
         }
         assert_eq!(whole(db), want);
         let now = db.seal_waits();
@@ -21560,7 +21463,7 @@ fn keeps_one_table_made_again(name: &str, opts: Options) {
         b"",
         10,
         kv(&mut |_, _| {
-            inside.get_or_insert_with(|| tries(&mut db));
+            inside.get_or_insert_with(|| tries(&mut db, true));
         }),
     )
     .unwrap();
@@ -21568,9 +21471,8 @@ fn keeps_one_table_made_again(name: &str, opts: Options) {
     assert_eq!(made, 1, "{name}: inside a scan");
     assert!(put_off > 10, "each due after it put off: {put_off}");
     let mut cursor = held.cursor(b"", 10);
-    let (made, put_off) = tries(&mut db);
+    let (made, _) = tries(&mut db, false);
     assert!(made > 10, "{name}: while a cursor stands: {made}");
-    assert_eq!(put_off, 0, "while a cursor stands");
     let mut read = BTreeMap::new();
     while let Some((k, v)) = cursor.next_value().unwrap() {
         read.insert(k.to_vec(), vec![v.to_vec()]);
@@ -21579,9 +21481,8 @@ fn keeps_one_table_made_again(name: &str, opts: Options) {
     drop(cursor);
     held.snapshot();
     for when in ["while a snapshot is held", "once it is let go"] {
-        let (made, put_off) = tries(&mut db);
+        let (made, _) = tries(&mut db, false);
         assert!(made > 10, "{when}: {made}");
-        assert_eq!(put_off, 0, "{when}");
         assert_eq!(whole(&held), want, "{when}");
         held.release();
     }
@@ -24667,6 +24568,45 @@ fn last_rows_read_before_inputs_go(check: supdb::KeyCheck) {
         let _ = std::fs::remove_dir_all(&d);
     }
     assert!(met > 0, "premise: an output whose last chunk is rows");
+}
+
+/// An open that has nothing to hold a merge's output to reads none of it
+/// before the inputs go: under `KeyCheck::Never`, and of plain blocks opened
+/// with `SegmentOptions::checksums` off. The control reads it.
+#[test]
+fn an_open_reads_no_output_it_has_nothing_to_hold_to() {
+    use supdb::KeyCheck::{AtOpen, Never};
+    for (check, checksums, reads) in [
+        (AtOpen, true, true),
+        (Never, true, false),
+        (AtOpen, false, false),
+    ] {
+        let d = scratch("dur-inputs-unheld");
+        let value = 3000;
+        let (inputs, merged, _) = merged_store(&d, false, value, check);
+        let mut both = merged.clone();
+        both.extend(inputs.clone());
+        lay_files(&d, &both);
+        let mut opts = inputs_kept(false, check, 1000);
+        opts.segment.checksums = checksums;
+        let db = Db::open(&d, opts).unwrap();
+        let what = format!("{check:?}, checksums {checksums}");
+        let read = db.seal_waits().open_read_whole;
+        assert_eq!(read > 0, reads, "{what}: {read} bytes read");
+        for i in 0..inputs_keys(value) {
+            let mut n = 0;
+            db.read_all(key(i).as_bytes(), |v| n += usize::from(v == vec![7; value]))
+                .unwrap();
+            assert_eq!(n, 1, "{what}: key {i}");
+        }
+        drop(db);
+        let left = files_of(&d);
+        assert!(
+            inputs.keys().all(|n| !left.contains_key(n)),
+            "{what}: the inputs go"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// Under a cipher the read of a merge's output before its inputs go takes in

@@ -940,6 +940,13 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   have a small part of it and merge most blocks. Done when a handle's part
   follows who scans, and a suite cell with idle handles beside scanning ones
   reads no worse than each handle with a budget of its own.
+- **The names of an ordered run's segment.** A read that asks for a copy of a
+  segment behind an ordered run's early flush waits for the device: the run's
+  names are synced by the segment work, where a table's are synced on a thread
+  of their own (`Maint::names_begin`). The thread was taken back for a run
+  because its start showed in the ordered load at ten thousand keys. Done when
+  they are synced apart where the segment is large enough to pay for the start,
+  or on a thread that already stands, with `supdb:load:10000` level.
 - **The wakes of a segment's helper.** The thread behind a segment's writer is
   woken at every landing (`AlignedWriter::landed`), and in the suite's `multi`
   pass at 300,000 values 17 to 29 of about 600 wakes find work. With a wake

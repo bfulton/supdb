@@ -436,6 +436,12 @@ impl Maint {
     pub(super) fn sync_dir_and_spare(&mut self) -> Result<()> {
         let made = self.run_spare_make();
         self.dir_sync()?;
+        self.run_spare_synced(made);
+        Ok(())
+    }
+
+    /// The spare `made` ahead of a sync of the directory that has returned.
+    pub(super) fn run_spare_synced(&mut self, made: Option<u64>) {
         // A test's hold between the sync and the slot's step
         // (`Db::hold_spare_named`): the window a run may begin in, taking
         // the file as one it made itself.
@@ -443,7 +449,6 @@ impl Maint {
             std::thread::park_timeout(std::time::Duration::from_millis(1));
         }
         self.run_spare_named(made);
-        Ok(())
     }
 
     /// A store opened has no landing to make its first spare at: made
@@ -471,7 +476,7 @@ impl Maint {
         {
             // A test's failure of the directory's sync
             // (`Db::fail_next_spare_sync`), left as a real one leaves it.
-            self.dir_held.failed_here();
+            self.dir_held().failed_here();
             let e = vault::sync_failed(std::io::Error::other(
                 "the directory's sync failed (injected)",
             ));
@@ -708,7 +713,7 @@ impl Maint {
                 self.compacting.len()
             );
         }
-        let began = self.merge_trace.then(std::time::Instant::now);
+        let began = std::time::Instant::now();
         let live_keys: usize = self
             .segs()
             .iter()
@@ -803,6 +808,7 @@ impl Maint {
         let read_ahead = self.merge_window();
         let ahead_shares = self.opts.merge_ahead_shares;
         let zfinish = self.z_finish_plan_repicked();
+        let waited = self.flush_waits;
         let job_inputs = inputs.clone();
         let kept_fences = fences.clone();
         let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -843,6 +849,7 @@ impl Maint {
                 read_ahead,
                 ahead_shares,
                 zfinish,
+                waited,
             });
             // A test's hold before the landing (`Db::hold_merge_landing`),
             // the merge's outputs written and their directory fsynced.
@@ -966,6 +973,8 @@ impl Maint {
             // Of a merge that panicked as well, which may have held it.
             let taken = taken.lock().unwrap_or_else(|e| e.into_inner());
             remove_merge_leavings(&self.dir, &taken);
+            let unwritten = self.shared.ords.forget_ids(&taken);
+            SealCounts::add(&self.shared.seal_counts.ords_unwritten, unwritten);
         }
         if is_recs_refusal(&e) {
             inputs.sort_unstable();
@@ -1277,6 +1286,14 @@ impl Maint {
             "a join of {} partitions left as many",
             inputs.len()
         );
+        // Before the publish wakes a writer that waits: what it owes is
+        // taken from this merge too.
+        if let Some(room) = &self.shared.table_pool.2 {
+            let pieces = inputs.iter().filter(|n| !n.starts_with("par-")).count();
+            if pieces > 0 {
+                room.merged(pieces as u64, began.elapsed().as_nanos() as u64);
+            }
+        }
         self.publish_segs(merged);
         self.publish()?;
         self.shared
@@ -1302,7 +1319,7 @@ impl Maint {
         &mut self,
         ran: Result<MergeOut>,
         inputs: &[String],
-        began: Option<std::time::Instant>,
+        began: std::time::Instant,
         why: (usize, bool),
     ) -> Result<Vec<std::sync::Arc<Seg>>> {
         let MergeOut {
@@ -1317,7 +1334,7 @@ impl Maint {
             eprintln!(
                 "mergetrace land t={:.6} ran_ms {:.1} outputs {} mb {:.1} inflight {} trigger {} chain {}",
                 mono_secs(),
-                began.map_or(0.0, |b| b.elapsed().as_secs_f64() * 1e3),
+                began.elapsed().as_secs_f64() * 1e3,
                 outputs.len(),
                 bytes as f64 / (1u64 << 20) as f64,
                 self.compacting.len(),
@@ -1340,7 +1357,7 @@ impl Maint {
             let keeps_keys = kept_keys.next_if(|n| *n == name).is_some();
             let random = self.opens_random();
             let mut out = Seg::open(
-                &self.dir,
+                self.shared.home(&self.dir),
                 name,
                 random,
                 self.opts.read_advice != ReadAdvice::Normal,
