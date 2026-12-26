@@ -179,6 +179,10 @@ nothing staged after, and keeps what a rollback drops while it is under way.
   it gave whole before, with no error, a read may answer a wrong value or miss a
   key. Under a cipher what is read from a segment is checked each time it is
   decrypted.
+- In a store in the clear, no file says which store it belongs to. A whole,
+  undamaged file of another store, or of an older copy of the same one, put in
+  place of a file of the same name is taken without an error wherever its range
+  and its place fit, and reads then answer from it.
 
 [The design](design.md#crashes) says how.
 
@@ -436,6 +440,17 @@ fn back_up(db: &mut Db) -> supdb::Result<()> {
     Ok(())
 }
 ```
+
+To restore one, open the checkpoint where it is, or copy it into a new or
+emptied directory. Copied over a store that still has its files, it is not the
+backup: the store's newer files stand beside it and win, or the two histories
+mix, and the open may say nothing.
+
+Never write to a checkpoint's files, and never copy them over the store they
+came from. The two directories hold the same files under two names, so a tool
+that writes a file in place destroys the store and the backup together. A
+checkpoint on the store's own disk is also lost with that disk, so copy one that
+must outlive it to another.
 
 ## A write-once segment
 
