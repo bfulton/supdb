@@ -579,8 +579,9 @@ impl Reader {
                             0
                         } else if at_rank {
                             let i = (start - lo).min(blk.len());
-                            debug_assert!(
-                                cfg!(supdb_guided) || i == blk.lower_bound(cursor),
+                            debug_assert_eq!(
+                                i,
+                                blk.lower_bound(cursor),
                                 "a copy's identity start disagrees with its search"
                             );
                             i
@@ -714,13 +715,8 @@ impl Reader {
     pub fn debug_key(&self, key: &[u8]) -> String {
         self.await_landing();
         use std::fmt::Write as _;
-        let entered = self.entered_home();
-        // A read of the store's files as any: under a cipher a handle with a
-        // snapshot holds the cache for one from here.
-        self.zcensus_begin(false);
+        let _e = self.entered();
         let mut out = String::new();
-        let held = self.slot.is_some() && !self.shared.readers.page_is_idle_at(self.own());
-        let _ = write!(out, "cache held {held}; ");
         let mem = self.mem();
         let live = mem.slot_of(key, usize::MAX);
         let live_bound = mem.slot_of(key, self.len_bound.get());
@@ -871,8 +867,6 @@ impl Reader {
                 self.forms_bound()
             );
         }
-        // The sources are asked for of a store that failed, too.
-        let _ = entered.finish(Ok(()));
         out
     }
 
@@ -1075,7 +1069,7 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn build_kinds(&self) -> ([u64; 4], u64, u64) {
-        let _e = self.entered_home();
+        let _e = self.entered();
         let fs = self.fs();
         (fs.built_kinds.get(), fs.recopies.get(), fs.sheds.get())
     }
@@ -1093,14 +1087,14 @@ impl Reader {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forms_tables_complete(&self) -> bool {
-        let _e = self.entered_home();
+        let _e = self.entered();
         self.fs().tables_complete.get()
     }
 
     /// The bytes this handle's block cache holds in the blocks it has built,
     /// which its budget (`Options::scan_cache_bytes`) is of.
     pub fn block_cache_bytes(&self) -> usize {
-        let _e = self.entered_home();
+        let _e = self.entered();
         self.fs().cache_bytes.get()
     }
 
@@ -1179,7 +1173,7 @@ impl Reader {
     /// where the pass it precedes is a probe's.
     pub fn forms_by_partition(&self) -> Vec<String> {
         self.await_landing();
-        let _e = self.entered_home();
+        let _e = self.entered();
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);
         let fs = self.fs();
@@ -1231,7 +1225,7 @@ impl Reader {
         &self,
         handed: &[std::sync::Arc<MemTable>],
     ) -> Vec<(String, u64)> {
-        let _e = self.entered_home();
+        let _e = self.entered();
         let st = self.state();
         let fs = self.fs();
         let mut seen = CensusSeen::default();
@@ -2393,15 +2387,6 @@ impl Reader {
         self.shared.seal_wedged.load(AtomicOrdering::Acquire)
     }
 
-    /// A test's: whether a fault set by `Db::fail_next_seal_sync` or
-    /// `Db::fail_next_seal_dir_sync` is still waiting for the sync it fails.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn seal_sync_fault_pending(&self) -> bool {
-        self.shared.fail_seal_sync.load(AtomicOrdering::Acquire)
-            || self.shared.fail_seal_dir_sync.load(AtomicOrdering::Acquire)
-    }
-
     /// A test's: whether the presync's hold is armed (`hold_presync`),
     /// and whether the writer's presync is waiting at it now, so a test's
     /// thread knows the writer is held there and not merely late.
@@ -2469,8 +2454,7 @@ impl Reader {
     }
 
     /// A test's: the seals waiting now at a hold of `Db::hold_seal_landing`,
-    /// each having written nothing, or of `Db::hold_seal_sync`, each with its
-    /// segments in place and unsynced. A handle's, and so the writer's: a test
+    /// each having written nothing. A handle's, and so the writer's: a test
     /// whose writer closes a run at the hold reads it from a thread beside
     /// it.
     #[cfg(feature = "testing")]

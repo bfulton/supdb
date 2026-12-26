@@ -7,8 +7,8 @@ use super::*;
 /// is WRITTEN at the commit, to the WAL or, for a run of ordered ingest, to
 /// the run's own file, so a process's death takes nothing a commit
 /// returned for, and the policy decides only the barrier; `Explicit` is the
-/// one policy that writes nothing at a commit. `EveryN(n)` bounds loss at
-/// n - 1 batches: on a crash, replay stops at the first frame that is torn or
+/// one policy that writes nothing at a commit. `EveryN(n)` bounds loss at n
+/// batches: on a crash, replay stops at the first frame that is torn or
 /// missing and the sequence-gap check refuses anything past a hole, so an
 /// unsynced tail is lost whole and never served in part. A run's records
 /// stand in the same sequence as the frames, and the open takes a run only
@@ -70,8 +70,7 @@ use super::*;
 /// value that does not inline; any `put`; any `delete`), or by a seal
 /// (`Db::seal`, or the one a commit makes at the seal threshold) -- with
 /// commits no sync covered is synced by the next sync, before the log,
-/// whether or not its seal has landed, unless a manifest covers it by
-/// then. The run's file reaches the device
+/// whether or not its seal has landed. The run's file reaches the device
 /// by other ways as well: the thread behind the run's writer fdatasyncs
 /// it once the file is `SegmentOptions::sync_ahead` long and, where the
 /// policy leaves commits unsynced, waits for the writeback of what is written, a megabyte

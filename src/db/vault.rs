@@ -475,13 +475,11 @@ impl StoreCipher {
     /// Whether a merge reads its inputs beside the store's cache: each
     /// chunk decrypted into a buffer of the merge's own, which its rests
     /// write again, a chunk the cache holds copied from it, and nothing of
-    /// the inputs put into the cache or given back from it. A merge does so
-    /// whatever this says where the cache has the least its room leaves it
-    /// (`pager::Hold::beside`). As shipped, off elsewhere: priced against
-    /// the shape that reads them through the cache it read the pass after a
-    /// full rewrite better and the passes after the load worse, the cache
-    /// coming out of the load holding the merges' outputs where it had held
-    /// their inputs (`ROADMAP.md`).
+    /// the inputs put into the cache or given back from it. As shipped,
+    /// off: priced against the shape that reads them through the cache it
+    /// read the pass after a full rewrite better and the passes after the
+    /// load worse, the cache coming out of the load holding the merges'
+    /// outputs where it had held their inputs (`ROADMAP.md`).
     #[doc(hidden)]
     pub fn merges_beside_cache(mut self, on: bool) -> StoreCipher {
         self.beside = on;
@@ -918,13 +916,12 @@ fn caught<T>(write: impl FnOnce() -> Result<T>) -> Result<T> {
 /// `plain` sealed under `aead`: `nonce | ciphertext | tag`.
 #[cfg(feature = "cipher")]
 fn seal(aead: &DynAead, nonce: [u8; NONCE], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
-    // Zeroed where the cipher panics, which may leave the bytes as they were.
-    let mut out = crypt::Wiped(Vec::with_capacity(NONCE + plain.len() + TAG));
-    out.0.extend_from_slice(&nonce);
-    out.0.extend_from_slice(plain);
-    let tag = caught(|| Ok(aead.encrypt(&nonce, aad, &mut out.0[NONCE..])))?;
-    out.0.extend_from_slice(&tag);
-    Ok(std::mem::take(&mut out.0))
+    let mut out = Vec::with_capacity(NONCE + plain.len() + TAG);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(plain);
+    let tag = caught(|| Ok(aead.encrypt(&nonce, aad, &mut out[NONCE..])))?;
+    out.extend_from_slice(&tag);
+    Ok(out)
 }
 
 /// What `seal` sealed, or nothing where the tag does not hold: zeroed
@@ -1292,12 +1289,7 @@ fn marker_excl_now(dir: &Path) -> Result<Option<OsFile>> {
 /// The marker `bytes` written whole and durable: under a temporary name,
 /// synced, renamed into place, and the directory synced. By a creation,
 /// in a directory that holds no store yet, or under `marker_excl`.
-///
-/// The directory is opened before the rename: a rewrap runs beside the open
-/// store, whose own syncs of the directory may be told of the write that lost
-/// the new name, and an open made after that is told of nothing.
 fn write_marker(dir: &Path, bytes: &[u8]) -> Result<()> {
-    let d = OsFile::open(dir)?;
     let tmp = dir.join(format!("{MARKER}.tmp"));
     {
         let mut f = create_plain(&tmp)?;
@@ -1305,8 +1297,7 @@ fn write_marker(dir: &Path, bytes: &[u8]) -> Result<()> {
         f.sync_all().map_err(|e| wanted(e, SYNCS))?;
     }
     std::fs::rename(&tmp, dir.join(MARKER))?;
-    #[cfg(all(test, target_os = "linux"))]
-    tests::marker_named(dir);
+    let d = OsFile::open(dir)?;
     d.sync_all().map_err(|e| wanted(e, DIR_SYNCS))
 }
 
@@ -1314,8 +1305,6 @@ fn write_marker(dir: &Path, bytes: &[u8]) -> Result<()> {
 /// one has its name says that it does.
 fn replace_marker(dir: &Path, bytes: &[u8]) -> Result<()> {
     write_marker(dir, bytes).map_err(|e| {
-        // Its sync was the directory's, whatever names a killed store left.
-        mark_dir_lost(dir);
         if !read_plain(&dir.join(MARKER)).is_ok_and(|b| b == bytes) {
             return e;
         }
@@ -1327,6 +1316,8 @@ fn replace_marker(dir: &Path, bytes: &[u8]) -> Result<()> {
     })
 }
 
+/// A store opened with no cipher: refused where the directory is under
+/// one, since its files would read as damage, or as nothing.
 /// The words an open of a store under a cipher is refused with where it is
 /// given none: where the library has the cipher, the option to give; where
 /// it has not, the feature it was built without.
@@ -1338,8 +1329,6 @@ const MARKED_REFUSAL: &str =
     "the store is kept under a cipher, and this build of the library has no cipher: \
      build supdb with its `cipher` feature to open it";
 
-/// A store opened with no cipher: refused where the directory is under
-/// one, since its files would read as damage, or as nothing.
 pub(crate) fn refuse_marked(dir: &Path) -> Result<()> {
     if dir.join(MARKER).exists() {
         return Err(Error::new(ErrorKind::PermissionDenied, MARKED_REFUSAL));
@@ -1408,6 +1397,11 @@ impl Disk {
         format!("{}{ENVELOPE_TMP}", self.name())
     }
 
+    #[cfg(feature = "cipher")]
+    fn same(&self, other: &Disk) -> bool {
+        self.token == other.token && self.kind == other.kind
+    }
+
     /// What the envelope is bound to beside its own bytes
     /// (`crypt::encrypt_for`): which file of the store it is, its kind and
     /// its token. A segment, its ordered index and its form file are under
@@ -1442,17 +1436,6 @@ fn disk_name(token: &Token, kind: Kind) -> String {
 /// (`Vault::persist_form`), which a crash leaves for the sweep.
 #[cfg(feature = "cipher")]
 const ENVELOPE_TMP: &str = ".tmp";
-
-/// Whether `name` is one an envelope stands under while it is written
-/// (`persist_form`) or copied (`copy_held`): a crash's where an open finds
-/// it, and nobody's.
-#[cfg(feature = "cipher")]
-fn envelope_temp(name: &str) -> bool {
-    name == HELD_ENVELOPE
-        || name
-            .strip_suffix(ENVELOPE_TMP)
-            .is_some_and(|n| disk_parse(n).is_some())
-}
 
 /// The token and kind an envelope's name carries, or nothing for a name
 /// that is not one.
@@ -1494,133 +1477,6 @@ pub(crate) struct Entry {
     mem: Option<Arc<Descriptor>>,
     page: Option<Arc<Paged>>,
     disk: Option<Disk>,
-}
-
-#[cfg(feature = "cipher")]
-impl Entry {
-    /// Whether the file is still the memory file `mem`.
-    fn over_mem(&self, mem: &Arc<Descriptor>) -> bool {
-        self.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, mem))
-    }
-}
-
-/// The store's files by the engine's names for them, and those names again
-/// by the envelope each file is in: an open asks after the envelope of every
-/// segment it reads and of every file in the directory, and a walk of the
-/// table for each is the square of the store's segments. A walk (`iter`,
-/// `each`) is for what comes once a file written, and counts itself.
-#[cfg(feature = "cipher")]
-#[derive(Default)]
-struct Table {
-    names: HashMap<String, Entry>,
-    /// The names over each envelope, by its token and its kind's byte. Every
-    /// entry's `disk` is set through `insert` and `kept`, which keep this.
-    over: HashMap<(Token, u8), Vec<String>>,
-    /// The entries looked at past the one a name gives.
-    looked: std::cell::Cell<u64>,
-}
-
-#[cfg(feature = "cipher")]
-impl Table {
-    fn get(&self, name: &str) -> Option<&Entry> {
-        self.names.get(name)
-    }
-
-    fn contains_key(&self, name: &str) -> bool {
-        self.names.contains_key(name)
-    }
-
-    fn insert(&mut self, name: String, e: Entry) {
-        self.remove(&name);
-        if let Some(d) = &e.disk {
-            let over = self.over.entry((d.token, d.kind.byte())).or_default();
-            over.push(name.clone());
-        }
-        self.names.insert(name, e);
-    }
-
-    fn remove(&mut self, name: &str) -> Option<Entry> {
-        let e = self.names.remove(name)?;
-        if let Some(d) = &e.disk {
-            let at = (d.token, d.kind.byte());
-            if let Some(over) = self.over.get_mut(&at) {
-                over.retain(|n| n != name);
-                if over.is_empty() {
-                    self.over.remove(&at);
-                }
-            }
-        }
-        Some(e)
-    }
-
-    /// The file `name` names, still the memory file `mem`, in the envelope
-    /// `disk` from here on. Whether it is still that file.
-    fn kept(&mut self, name: &str, mem: &Arc<Descriptor>, disk: &Disk) -> bool {
-        let still = self.names.get(name).filter(|e| e.over_mem(mem));
-        let Some(mut e) = still.cloned() else {
-            return false;
-        };
-        e.disk = Some(disk.clone());
-        self.insert(name.to_string(), e);
-        true
-    }
-
-    /// The names over the envelope `disk` names.
-    fn over(&self, disk: &Disk) -> &[String] {
-        let names = self
-            .over
-            .get(&(disk.token, disk.kind.byte()))
-            .map_or(&[][..], Vec::as_slice);
-        self.looked.set(self.looked.get() + names.len() as u64);
-        names
-    }
-
-    /// The view one of those names has already.
-    fn view_over(&self, disk: &Disk) -> Option<Arc<Paged>> {
-        let mut names = self.over(disk).iter();
-        names.find_map(|n| self.names.get(n)?.page.clone())
-    }
-
-    /// `page` given to each of those names that has neither a view nor a
-    /// memory file.
-    fn view(&mut self, disk: &Disk, page: &Arc<Paged>) {
-        for n in self.over(disk).to_vec() {
-            let e = self.names.get_mut(&n);
-            if let Some(e) = e.filter(|e| e.mem.is_none() && e.page.is_none()) {
-                e.page = Some(page.clone());
-            }
-        }
-    }
-
-    /// The views those names have, taken from them.
-    fn views_let_go(&mut self, disk: &Disk) -> Vec<Arc<Paged>> {
-        let names = self.over(disk).to_vec();
-        let page = |n: String| self.names.get_mut(&n)?.page.take();
-        names.into_iter().filter_map(page).collect()
-    }
-
-    fn iter(&self) -> impl Iterator<Item = (&String, &Entry)> {
-        self.looked.set(self.looked.get() + self.names.len() as u64);
-        self.names.iter()
-    }
-
-    /// Whether `over` says what a walk of the entries does.
-    fn indexed(&self) -> bool {
-        let held = |(n, e): (&String, &Entry)| {
-            e.disk.as_ref().is_none_or(|d| {
-                let over = self.over.get(&(d.token, d.kind.byte()));
-                over.is_some_and(|o| o.iter().filter(|x| *x == n).count() == 1)
-            })
-        };
-        let kept = self.names.values().filter(|e| e.disk.is_some()).count();
-        self.names.iter().all(held) && self.over.values().map(Vec::len).sum::<usize>() == kept
-    }
-
-    /// `f` over every entry, whose `disk` it leaves alone.
-    fn each(&mut self, f: impl FnMut(&mut Entry)) {
-        self.looked.set(self.looked.get() + self.names.len() as u64);
-        self.names.values_mut().for_each(f);
-    }
 }
 
 /// The names of the envelopes kept beside the segment's under `token`,
@@ -1724,7 +1580,7 @@ pub(crate) struct Vault {
     /// (`seal_manifest`).
     places: Mutex<Places>,
     data: Arc<Maker>,
-    files: Mutex<Table>,
+    files: Mutex<HashMap<String, Entry>>,
     /// One persist at a time: two would write one file twice.
     persisting: Mutex<()>,
     /// The memory files their writer has mapped for itself (`Mapped`).
@@ -1758,6 +1614,11 @@ pub(crate) type VaultArc = Vault;
 fn same_vault(a: &VaultArc, b: &VaultArc) -> bool {
     Arc::ptr_eq(a, b)
 }
+#[cfg(feature = "cipher")]
+#[cfg(not(feature = "cipher"))]
+fn same_vault(a: &VaultArc, _: &VaultArc) -> bool {
+    match *a {}
+}
 
 /// No build without the cipher has a vault (`cipher`).
 #[cfg(not(feature = "cipher"))]
@@ -1788,6 +1649,14 @@ impl Vault {
     pub(crate) fn store_id(&self) -> [u8; 16] {
         match *self {}
     }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn adopt_all(
+        &self,
+        _segs: &[(String, Option<String>)],
+        _files: Vec<FileKey>,
+    ) -> Result<()> {
+        match *self {}
+    }
     pub(crate) fn adopt_ords(&self, _segs: &[(String, Option<String>)]) {
         match *self {}
     }
@@ -1798,6 +1667,10 @@ impl Vault {
         match *self {}
     }
     pub(crate) fn counts(&self) -> CipherCounts {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn expect(&self, _name: &str, _bytes: u64) {
         match *self {}
     }
     pub(crate) fn finish_open(&self) -> Result<()> {
@@ -1815,7 +1688,27 @@ impl Vault {
     pub(crate) fn keep_in(&self, _one: Arc<One>) {
         match *self {}
     }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn len(&self, _name: &str) -> Result<u64> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn link(&self, _from: &str, _to: &str) -> Result<()> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn make(&self, _name: &str) -> Result<OsFile> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn map_written(&self, _name: &str) -> Result<(OsFile, Arc<Descriptor>)> {
+        match *self {}
+    }
     pub(crate) fn names(&self) -> Result<Vec<String>> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn on_device(&self, _name: &str) -> bool {
         match *self {}
     }
     pub(crate) fn one(&self) -> Option<&Arc<One>> {
@@ -1832,6 +1725,7 @@ impl Vault {
         &self,
         _seg: &str,
         _form: &str,
+        _sync: bool,
         _cold: Option<&dyn Fn() -> bool>,
     ) -> Result<(bool, Dropped)> {
         match *self {}
@@ -1844,10 +1738,30 @@ impl Vault {
     ) -> Result<Vec<FileKey>> {
         match *self {}
     }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn places(&self, _seq: u64, _files: &[FileKey]) -> Result<Option<Vec<u8>>> {
+        match *self {}
+    }
     pub(crate) fn real_dir(&self) -> &Path {
         match *self {}
     }
     pub(crate) fn remove(&self, _name: &str) -> Result<()> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn rename(&self, _from: &str, _to: &str) -> Result<()> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn reopen_written(&self, _name: &str) -> Result<OsFile> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn rewrite(&self, _name: &str, _append: bool) -> Result<OsFile> {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn store_id(&self) -> [u8; 16] {
         match *self {}
     }
     pub(crate) fn sweep(&self) -> Result<usize> {
@@ -1866,6 +1780,10 @@ impl Vault {
         match *self {}
     }
     pub(crate) fn pager(&self) -> &pager::PagerRef {
+        match *self {}
+    }
+    #[cfg(feature = "cipher")]
+    pub(crate) fn follows(&self) -> bool {
         match *self {}
     }
     #[cfg(feature = "cipher")]
@@ -2145,13 +2063,12 @@ fn trace_room(slack: i64) {
     for v in door_lock(&REGISTRY, "the door's stores under a cipher").iter() {
         let c = v.pager().counts();
         line.push_str(&format!(
-            " | held {} unbacked {} budget {} passes {} stalls {} kept {} waited_ms {}",
+            " | held {} unbacked {} budget {} passes {} stalls {} waited_ms {}",
             mib(c.held),
             mib(v.pager().unbacked()),
             mib(c.budget),
             c.passes,
             c.stalls,
-            c.kept,
             c.waited_us / 1000
         ));
         // Each memory file once, by the name it was first met under.
@@ -2415,11 +2332,8 @@ pub(crate) fn crash(dir: &Path) {
         // reads on. Each is closed through its one description, so every
         // party holding it finds it closed; and outside the table's lock,
         // which a job reading through one may wait for.
-        let mut mems: Vec<Arc<Descriptor>> = v
-            .files()
-            .iter()
-            .filter_map(|(_, e)| e.mem.clone())
-            .collect();
+        let mut mems: Vec<Arc<Descriptor>> =
+            v.files().values().filter_map(|e| e.mem.clone()).collect();
         mems.extend(lock(v.mapped()).iter().map(|m| m.mem.clone()));
         for m in mems {
             m.close();
@@ -2468,12 +2382,10 @@ pub(crate) fn fitted(name: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// The bit of `VAULTS` that says a name past `NAME_FITS` has been made in
-/// this process, or read off a slot: set, and cleared only in a forked
-/// child, which holds none of its parent's stores
-/// (`Registered::left_to_parent`). With it the door's one load (`behind`)
-/// is nonzero for every path, and the slow side gives a file of a
-/// directory's own whose name is past what the directory takes its short
-/// form (`Behind::Fitted`). A process that has
+/// this process, or read off a slot: set, never cleared. With it the
+/// door's one load (`behind`) is nonzero for every path, and the slow side
+/// gives a file of a directory's own whose name is past what the
+/// directory takes its short form (`Behind::Fitted`). A process that has
 /// met no such name asks nothing of a path but that load, as before a
 /// name could be so long.
 const LONG_NAMES: usize = 1 << (usize::BITS - 1);
@@ -2634,21 +2546,6 @@ fn behind(path: &Path) -> Behind {
         return Behind::Plain;
     }
     behind_slow(path)
-}
-
-/// `behind` for a path a caller of the library names a file by, not the
-/// engine: a file of a directory's own goes by that name whatever its
-/// length, since the caller looks for it there, and one the system does not
-/// take is the system's to refuse.
-#[inline]
-fn behind_given(path: &Path) -> Behind {
-    if none_held() {
-        return Behind::Plain;
-    }
-    match behind_slow(path) {
-        Behind::Fitted(_) => Behind::Plain,
-        b => b,
-    }
 }
 
 #[cold]
@@ -2872,7 +2769,7 @@ impl Vault {
     /// The table of the store's files, taken by a thread of the normal
     /// scheduling class (`onefile::idle_class_refused`): every open, persist
     /// and read of the store's files waits on it.
-    fn files(&self) -> MutexGuard<'_, Table> {
+    fn files(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
         door_lock(&self.files, "a vault's table of files")
     }
 
@@ -2894,7 +2791,7 @@ impl Vault {
             bound: AtomicU64::new(u64::MAX),
             places: Mutex::new(Places::default()),
             data: cipher.data.clone(),
-            files: Mutex::new(Table::default()),
+            files: Mutex::new(HashMap::new()),
             persisting: Mutex::new(()),
             mapped: Mutex::new(Vec::new()),
             follows: cipher.cache.is_none() && cipher.room.is_none() && cipher.stated.is_none(),
@@ -2985,17 +2882,14 @@ impl Vault {
     }
 
     /// The envelope under `name` removed, if there is one.
-    fn env_remove(&self, name: &str) -> Result<()> {
-        if let Some(one) = self.one() {
-            one.remove(name);
-            return Ok(());
-        }
-        let path = self.real.join(name);
-        #[cfg(all(test, target_os = "linux"))]
-        tests::unlink_fails(&path)?;
-        match std::fs::remove_file(path) {
-            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
-            _ => Ok(()),
+    fn env_remove(&self, name: &str) {
+        match self.one() {
+            Some(one) => {
+                one.remove(name);
+            }
+            None => {
+                let _ = std::fs::remove_file(self.real.join(name));
+            }
         }
     }
 
@@ -3225,15 +3119,9 @@ impl Vault {
         Counts::add(&self.counts.looked_past, 1);
     }
 
-    /// The entries of the table looked at so far (`Table::looked`).
-    #[cfg(all(test, target_os = "linux"))]
-    pub(crate) fn looked(&self) -> u64 {
-        self.files().looked.get()
-    }
-
     /// What the store has done with its cipher, and what it holds.
     pub(crate) fn counts(&self) -> CipherCounts {
-        let files = self.files().iter().filter(|(_, e)| e.mem.is_some()).count();
+        let files = self.files().values().filter(|e| e.mem.is_some()).count();
         self.counts.read(files as u64, self.pager.counts())
     }
 
@@ -3357,7 +3245,6 @@ impl Vault {
             .ok_or_else(|| refused("a file's key does not unwrap under the store's"))?;
         Ok(self
             .env_back(disk, (self.data)(key.bytes())?)?
-            .remade(disk.kind == Kind::Form)
             .named(disk.name()))
     }
 
@@ -3412,36 +3299,22 @@ impl Vault {
             (None, None) => return Err(Error::from(ErrorKind::NotFound)),
         };
         let backed = page.backed();
-        match (&e.mem, &e.disk) {
-            (Some(mem), _) => files.each(|o| {
-                if o.over_mem(mem) && o.page.is_none() {
-                    o.page = Some(page.clone());
-                    if backed {
-                        // The memory file's descriptor: the view's mapping
-                        // keeps the file, and nothing else reads it.
-                        o.mem = None;
-                    }
+        for o in files.values_mut() {
+            let same = match (&e.mem, &e.disk) {
+                (Some(mem), _) => o.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, mem)),
+                (None, Some(d)) => o.mem.is_none() && o.disk.as_ref().is_some_and(|x| x.same(d)),
+                (None, None) => false,
+            };
+            if same && o.page.is_none() {
+                o.page = Some(page.clone());
+                if backed {
+                    // The memory file's descriptor: the view's mapping
+                    // keeps the file, and nothing else reads it.
+                    o.mem = None;
                 }
-            }),
-            (None, Some(d)) => files.view(d, &page),
-            (None, None) => {}
+            }
         }
         Ok(page)
-    }
-
-    /// The views of `name`'s envelope let go, under every name over it: another
-    /// file stands in its place, and the next view is of that one. A view
-    /// kept would read the file that was for as long as the store is open,
-    /// and what the new one holds would be found at the next open.
-    fn view_anew(&self, name: &str) {
-        let mut files = self.files();
-        let Some(d) = files.get(name).and_then(|e| e.disk.clone()) else {
-            return;
-        };
-        let gone = files.views_let_go(&d);
-        // Freed with the lock given back.
-        drop(files);
-        drop(gone);
     }
 
     fn len(&self, name: &str) -> Result<u64> {
@@ -3469,7 +3342,7 @@ impl Vault {
         let mut head = [0u8; crypt::Header::LEN];
         let env = self.env_open(&disk.name())?;
         env.read_exact_at(&mut head, 0)?;
-        let hdr = crypt::of_a_store(crypt::Header::parse(&head).map_err(Error::from))?;
+        let hdr = crypt::Header::parse(&head)?;
         if env.len()? != hdr.stored_len() {
             return Err(refused(&format!(
                 "{}: an envelope whose header describes another length than it has",
@@ -3487,37 +3360,35 @@ impl Vault {
         Ok(hdr.plain_len())
     }
 
-    /// The file under `name` removed. An envelope that cannot be unlinked
-    /// leaves the name as it was, for a caller to ask again
-    /// (`db::Maint::unlink_retired`): the name gone first, nothing of this
-    /// open knew of the envelope left.
     fn remove(&self, name: &str) -> Result<()> {
         let mut files = self.files();
-        let disk = files
-            .get(name)
-            .ok_or_else(|| Error::from(ErrorKind::NotFound))?
-            .disk
-            .clone();
-        if let Some(d) = disk {
-            let held = |x: &Disk| files.over(x).iter().any(|n| n != name);
+        let e = files
+            .remove(name)
+            .ok_or_else(|| Error::from(ErrorKind::NotFound))?;
+        if let Some(d) = e.disk {
             // The envelope goes with the last name over it.
-            if !held(&d) {
+            let shared = files
+                .values()
+                .any(|o| o.disk.as_ref().is_some_and(|x| x.same(&d)));
+            if !shared {
+                self.env_remove(&d.name());
                 if d.kind == Kind::Seg {
                     // The form file beside a segment goes with it where no
                     // name of the store's holds it: one written and never
                     // attached by this open of the store (`companion`).
                     let z = Disk {
                         kind: Kind::Form,
-                        ..d.clone()
+                        ..d
                     };
-                    if !held(&z) {
-                        self.env_remove(&z.name())?;
+                    let held = files
+                        .values()
+                        .any(|o| o.disk.as_ref().is_some_and(|x| x.same(&z)));
+                    if !held {
+                        self.env_remove(&z.name());
                     }
                 }
-                self.env_remove(&d.name())?;
             }
         }
-        files.remove(name);
         Ok(())
     }
 
@@ -3641,7 +3512,7 @@ impl Vault {
     /// The kept names, and the names in the directory the engine seals
     /// itself.
     fn names(&self) -> Result<Vec<String>> {
-        let mut out: Vec<String> = self.files().names.keys().cloned().collect();
+        let mut out: Vec<String> = self.files().keys().cloned().collect();
         for entry in std::fs::read_dir(&self.real)? {
             let name = entry?.file_name().to_string_lossy().into_owned();
             if passes(&name) {
@@ -3694,7 +3565,7 @@ impl Vault {
         let opts = EncryptOptions::default();
         let file = self.env_create(name)?;
         self.envelope_into(file, mem, len, name, disk, &*aead, &opts, sync)
-            .inspect_err(|_| drop(self.env_remove(name)))
+            .inspect_err(|_| self.env_remove(name))
     }
 
     /// The envelope of the `len` bytes of `mem` written into `file`, made
@@ -3765,8 +3636,8 @@ impl Vault {
     fn keeps(&self, mem: &Arc<Descriptor>) -> bool {
         let viewed = self
             .files()
-            .iter()
-            .any(|(_, e)| e.page.is_some() && e.over_mem(mem));
+            .values()
+            .any(|e| e.page.is_some() && e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, mem)));
         viewed || mem.metadata().is_ok_and(|m| self.pager.room_for(m.len()))
     }
 
@@ -3789,16 +3660,17 @@ impl Vault {
     /// seed in two hundred of the fuzz under a cache of sixteen kilobytes.
     fn settled(
         &self,
-        files: &mut Table,
+        files: &mut HashMap<String, Entry>,
         name: &str,
         mem: &Arc<Descriptor>,
         disk: &Disk,
         keep: bool,
     ) -> Result<()> {
+        let over = |e: &Entry| e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, mem));
         let viewed = files
-            .iter()
-            .filter(|(_, e)| e.over_mem(mem))
-            .find_map(|(_, e)| e.page.clone());
+            .values()
+            .filter(|e| over(e))
+            .find_map(|e| e.page.clone());
         // A file its writer still maps is not the cache's to give back
         // yet: its view, the one a reader made or the one made here,
         // waits for its envelope until the mapping has gone (`unmapped`).
@@ -3831,12 +3703,12 @@ impl Vault {
                 None
             }
         };
-        files.each(|e| {
-            if e.over_mem(mem) {
+        for e in files.values_mut() {
+            if over(e) {
                 e.page = page.clone();
                 e.mem = None;
             }
-        });
+        }
         Ok(())
     }
 
@@ -3859,8 +3731,7 @@ impl Vault {
     ///
     /// `dir_sync` is the directory's own fsync after an envelope was
     /// made: off for a merge's piece written as it is finished
-    /// (`persist_one`), whose merge syncs the directory once at its end
-    /// (`merge_dir_sync`).
+    /// (`persist_one`), whose merge syncs the directory once at its end.
     pub(crate) fn persist(
         &self,
         pairs: &[(String, Option<String>)],
@@ -3875,7 +3746,6 @@ impl Vault {
         named: bool,
         dir_sync: bool,
     ) -> Result<Vec<FileKey>> {
-        super::pager::holds_nothing("waits for another's envelope");
         let _one = lock(&self.persisting);
         // The directory held before the first envelope is made, for the
         // fsync that names them: one opened at the fsync answers `Ok` over
@@ -3943,7 +3813,7 @@ impl Vault {
                     mem.with(|f| self.write_envelope(f, &disk, &key, true))
                         .inspect_err(|_| {
                             if let Some((_, odisk, _)) = &ahead {
-                                let _ = self.env_remove(&odisk.tmp_name());
+                                self.env_remove(&odisk.tmp_name());
                             }
                         })?;
                     made = true;
@@ -3953,21 +3823,20 @@ impl Vault {
                     let mut files = self.files();
                     // Every name over the same memory file: a link made
                     // before the envelope was.
-                    let over: Vec<String> = files
-                        .iter()
-                        .filter(|(_, e)| e.disk.is_none() && e.over_mem(&mem))
-                        .map(|(n, _)| n.clone())
-                        .collect();
-                    for n in &over {
-                        files.kept(n, &mem, &disk);
+                    let mut held = false;
+                    for e in files.values_mut() {
+                        if e.disk.is_none() && e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, &mem))
+                        {
+                            e.disk = Some(disk.clone());
+                            held = true;
+                        }
                     }
-                    let held = !over.is_empty();
                     if held {
                         // Under the one lock with the naming above.
                         self.settled(&mut files, seg, &mem, &disk, keep)?;
                     } else {
                         // Removed while its envelope was written: nobody's.
-                        let _ = self.env_remove(&disk.name());
+                        self.env_remove(&disk.name());
                     }
                     drop(files);
                     if let (Some(ord), Some((omem, odisk, okeep))) = (ord, ahead) {
@@ -4079,20 +3948,24 @@ impl Vault {
     /// the envelope before this one or none.
     fn env_named(
         &self,
-        files: &mut Table,
+        files: &mut HashMap<String, Entry>,
         name: &str,
         mem: &Arc<Descriptor>,
         disk: &Disk,
     ) -> Result<bool> {
         let tmp = disk.tmp_name();
-        if files.get(name).is_some_and(|e| e.over_mem(mem)) {
-            self.env_rename(&tmp, &disk.name())
-                .inspect_err(|_| drop(self.env_remove(&tmp)))?;
-            Ok(files.kept(name, mem, disk))
-        } else {
-            // Removed while its envelope was written: nobody's.
-            let _ = self.env_remove(&tmp);
-            Ok(false)
+        match files.get_mut(name) {
+            Some(e) if e.mem.as_ref().is_some_and(|m| Arc::ptr_eq(m, mem)) => {
+                self.env_rename(&tmp, &disk.name())
+                    .inspect_err(|_| self.env_remove(&tmp))?;
+                e.disk = Some(disk.clone());
+                Ok(true)
+            }
+            _ => {
+                // Removed while its envelope was written: nobody's.
+                self.env_remove(&tmp);
+                Ok(false)
+            }
         }
     }
 
@@ -4112,8 +3985,8 @@ impl Vault {
     /// the first, whose file a write in place would cut to nothing under
     /// it. No manifest names a form file: it is a function of its
     /// segment, found beside it at the next open (`companion`) and built
-    /// again where it is missing or fails its checks, so the directory is
-    /// never synced for it; the file is, before it has its name. A second
+    /// again where it is missing or fails its checks, so it is synced only
+    /// where the caller says and the directory never is. A second
     /// envelope under one file's key meets no nonce of the first, each
     /// envelope's nonces being behind an id drawn for it (`crypt`).
     ///
@@ -4127,6 +4000,7 @@ impl Vault {
         &self,
         seg: &str,
         form: &str,
+        sync: bool,
         cold: Option<&dyn Fn() -> bool>,
     ) -> Result<(bool, Dropped)> {
         // Outside the lock a segment's persist takes: a form file is one
@@ -4157,7 +4031,7 @@ impl Vault {
         };
         let keep = cold.is_none() && self.keeps(&mem);
         let tmp = zdisk.tmp_name();
-        mem.with(|f| self.write_envelope_at(f, &tmp, &zdisk, &key, true))?;
+        mem.with(|f| self.write_envelope_at(f, &tmp, &zdisk, &key, sync))?;
         let mut dropped = Dropped::default();
         if let Some(skip) = cold {
             if let Ok(f) = self.env_open(&tmp) {
@@ -4167,7 +4041,7 @@ impl Vault {
                 // a writeback that fails is the envelope's, and fails the
                 // persist as its write would.
                 dropped = f.drop_held(0, 0, skip).inspect_err(|_| {
-                    let _ = self.env_remove(&tmp);
+                    self.env_remove(&tmp);
                 })?;
             }
         }
@@ -4176,11 +4050,6 @@ impl Vault {
         if held {
             // Under the one lock with the naming above, as a segment's is.
             self.settled(&mut files, form, &mem, &zdisk, keep)?;
-            // A build that read its file back made the view, whole.
-            let viewed = files.get(form).and_then(|e| e.page.clone());
-            if let (true, Some(p)) = (cold.is_some(), viewed) {
-                p.forget(0, usize::try_from(p.size()).unwrap_or(usize::MAX));
-            }
         }
         Ok((held, dropped))
     }
@@ -4199,7 +4068,7 @@ impl Vault {
     /// back.
     /// The vault counts each look that found the name gone
     /// (`Counts::forms_renamed`).
-    fn standing_disk(&self, files: &Table, name: &str) -> Option<Disk> {
+    fn standing_disk(&self, files: &HashMap<String, Entry>, name: &str) -> Option<Disk> {
         let disk = |e: &Entry| e.disk.clone().filter(|d| d.kind == Kind::Seg);
         if let Some(e) = files.get(name) {
             return disk(e);
@@ -4237,7 +4106,10 @@ impl Vault {
             return false;
         }
         // The view another name over the same envelope has already.
-        let page = files.view_over(&zdisk);
+        let page = files
+            .values()
+            .find(|e| e.page.is_some() && e.disk.as_ref().is_some_and(|x| x.same(&zdisk)))
+            .and_then(|e| e.page.clone());
         files.insert(
             form.to_string(),
             Entry {
@@ -4259,9 +4131,15 @@ impl Vault {
             wrapped,
             kind: Kind::Seg,
         };
+        // The view another name over the same envelope has already.
+        let page_of = |files: &HashMap<String, Entry>, d: &Disk| {
+            files
+                .values()
+                .find(|e| e.page.is_some() && e.disk.as_ref().is_some_and(|x| x.same(d)))
+                .and_then(|e| e.page.clone())
+        };
         if !files.contains_key(seg) {
-            // The view another name over the same envelope has already.
-            let page = files.view_over(&disk);
+            let page = page_of(&files, &disk);
             files.insert(
                 seg.to_string(),
                 Entry {
@@ -4277,7 +4155,7 @@ impl Vault {
                 ..disk
             };
             if !files.contains_key(ord) && self.env_exists(&odisk.name()) {
-                let page = files.view_over(&odisk);
+                let page = page_of(&files, &odisk);
                 files.insert(
                     ord.to_string(),
                     Entry {
@@ -4341,19 +4219,9 @@ impl Vault {
             .is_some_and(|d| match self.one() {
                 // Its place holding what the slot listed there
                 // (`One::on_device`).
-                Some(one) => matches!(one.on_device(&d.name()), Some(Ok(true))),
+                Some(one) => one.on_device(&d.name()).unwrap_or(false),
                 None => self.real.join(d.name()).exists(),
             })
-    }
-
-    /// `place_reads_whole` of `name`'s envelope.
-    fn place_reads_whole(&self, name: &str) -> Result<()> {
-        if self.one().is_none() {
-            return Ok(());
-        }
-        let disk = self.files().get(name).and_then(|e| e.disk.clone());
-        let disk = disk.ok_or_else(|| Error::from(ErrorKind::NotFound))?;
-        self.back_of(&disk)?.whole()
     }
 
     /// What the manifest of sequence `seq` that names `files` carries
@@ -4426,9 +4294,10 @@ impl Vault {
     /// leaves and which holds nothing a marker does not: here, where the
     /// open holds the store's lock and has checked its slots, and not in
     /// `open`, which runs before the lock, so that an open refused beside
-    /// a live store writes nothing in its directory. The name is a rewrap's
-    /// while it holds the marker's exclusion (`marker_excl`), and is left to
-    /// the next open then.
+    /// a live store writes nothing in its directory. A rewrap holds no lock
+    /// (`rewrap`), so one that runs in another process while a store opens
+    /// can have its temp name removed under it, and fails at its rename
+    /// with the marker as it was.
     pub(crate) fn sweep(&self) -> Result<usize> {
         self.sweep_as(false)
     }
@@ -4450,7 +4319,14 @@ impl Vault {
         };
         // The marker's temp name and a stray data file are counted only
         // as due: `swept` counts the envelopes.
-        let mut due = self.sweep_marker_temp(&gone)?;
+        // The temporary name is a writer's while the writer holds the
+        // marker's exclusion: a rewrap beside this open is between its
+        // write and its rename. Where another holds it the name is left to
+        // the next open.
+        let mut due = match marker_excl_now(&self.real)? {
+            Some(_excl) => usize::from(gone(&self.real.join(format!("{MARKER}.tmp")))),
+            None => 0,
+        };
         // A data file beside a store that is not kept in one is nobody's:
         // a creation's that never wrote its manifest. One that holds
         // anything beside no slot was refused before this
@@ -4459,11 +4335,14 @@ impl Vault {
             due += usize::from(gone(&self.real.join(onefile::NAME)));
         }
         let files = self.files();
-        debug_assert!(files.indexed(), "a file missing from the table's index");
         let mut swept = 0;
         for entry in std::fs::read_dir(&self.real)? {
             let name = entry?.file_name().to_string_lossy().into_owned();
-            if envelope_temp(&name) {
+            let temp = name.strip_suffix(ENVELOPE_TMP);
+            if name == HELD_ENVELOPE || temp.is_some_and(|n| disk_parse(n).is_some()) {
+                // An envelope a crash came while it was written under its
+                // temp name (`persist_form`), or copied under another
+                // (`copy_held`): nobody's.
                 if gone(&self.real.join(&name)) {
                     swept += 1;
                 }
@@ -4475,10 +4354,13 @@ impl Vault {
             // A form file is held by its segment as well as by its own
             // name: the store learns of it where it is first attached
             // (`companion`), which is after this.
-            let held = |kind: Kind| files.over.contains_key(&(token, kind.byte()));
-            if !(held(kind) || kind == Kind::Form && held(Kind::Seg))
-                && gone(&self.real.join(&name))
-            {
+            let held = files.values().any(|e| {
+                e.disk.as_ref().is_some_and(|d| {
+                    d.token == token
+                        && (d.kind == kind || (kind == Kind::Form && d.kind == Kind::Seg))
+                })
+            });
+            if !held && gone(&self.real.join(&name)) {
                 swept += 1;
             }
         }
@@ -4487,36 +4369,6 @@ impl Vault {
         }
         Counts::add(&self.counts.swept, swept as u64);
         Ok(swept)
-    }
-
-    /// The marker's temp name handed to `gone`: how many it answered for.
-    fn sweep_marker_temp(&self, gone: &dyn Fn(&Path) -> bool) -> Result<usize> {
-        // The temporary name is a writer's while the writer holds the
-        // marker's exclusion: a rewrap beside this open is between its
-        // write and its rename. Where another holds it the name is left to
-        // the next open.
-        Ok(match marker_excl_now(&self.real)? {
-            Some(_excl) => usize::from(gone(&self.real.join(format!("{MARKER}.tmp")))),
-            None => 0,
-        })
-    }
-
-    /// The part of `sweep` that rests on no slot's word: the temp names an
-    /// envelope is written under (`envelope_temp`) and the marker's, removed ahead
-    /// of what the open writes.
-    #[cold]
-    #[inline(never)]
-    fn sweep_temps(&self) -> Result<()> {
-        self.sweep_marker_temp(&|p| std::fs::remove_file(p).is_ok())?;
-        let mut swept = 0;
-        for entry in std::fs::read_dir(&self.real)? {
-            let name = entry?.file_name().to_string_lossy().into_owned();
-            if envelope_temp(&name) && std::fs::remove_file(self.real.join(&name)).is_ok() {
-                swept += 1;
-            }
-        }
-        Counts::add(&self.counts.swept, swept);
-        Ok(())
     }
 
     // -- the manifest ----------------------------------------------------
@@ -5755,7 +5607,7 @@ impl Plain<'_> {
     /// `File::sync_data`.
     #[inline]
     pub(crate) fn sync_data(&self) -> Result<()> {
-        door_sync(self.0);
+        door("syncs a file");
         self.0.sync_data().map_err(sync_failed)
     }
 
@@ -5768,7 +5620,7 @@ impl Plain<'_> {
     /// its writer has put in it.
     #[inline]
     pub(crate) fn sync_data_at(&self, path: &Path, covers: u64) -> Result<()> {
-        door_sync(self.0);
+        door("syncs a file");
         self.0.sync_data().map_err(sync_failed)?;
         if tracing() {
             note_synced(path, covers);
@@ -5924,10 +5776,7 @@ impl File {
     /// `File::sync_data`.
     #[inline]
     pub(crate) fn sync_data(&self) -> Result<()> {
-        match self.kept() {
-            Kept::Os(f) => door_sync(f),
-            Kept::Ext(_) => door_waits("syncs a file"),
-        }
+        door("syncs a file");
         match self.kept() {
             Kept::Os(f) => f.sync_data().map_err(sync_failed),
             Kept::Ext(x) => x.sync().map_err(sync_failed),
@@ -5951,10 +5800,7 @@ impl File {
     /// `File::sync_all`.
     #[inline]
     pub(crate) fn sync_all(&self) -> Result<()> {
-        match self.kept() {
-            Kept::Os(f) => door_sync(f),
-            Kept::Ext(_) => door_waits("syncs a file"),
-        }
+        door("syncs a file");
         match self.kept() {
             Kept::Os(f) => f.sync_all().map_err(sync_failed),
             Kept::Ext(x) => x.sync().map_err(sync_failed),
@@ -6178,12 +6024,8 @@ impl File {
     }
 
     /// `drop_held` for a range whose bytes no one is to read, clean pages of
-    /// it asked for first and the rest written back. The writeback's error
-    /// is of those bytes, and leaves their pages clean; or, where the
-    /// filesystem writes back no range and the whole file is synced, it may
-    /// be of a file whose writer opened the data file before it wrote, as
-    /// each does (`ExtFile::over`), and is told it by its own sync, since
-    /// this one was made through another description. The pages the
+    /// it asked for first and the rest written back: the writeback's error
+    /// is of bytes no file has, and leaves their pages clean. The pages the
     /// cache holds after, a byte a page as `pages_cached` has them, and none
     /// where the filesystem has no device behind its cache (`in_memory`);
     /// `None` where they could not be counted.
@@ -6207,14 +6049,11 @@ impl File {
     }
 
     /// The pages of `[at, at + len)` the page cache holds, a length of
-    /// nothing reaching the file's end: `mincore` over a shared mapping of
-    /// the range's pages that gives no access, which faults nothing in and is
-    /// unmapped before the count returns, so the kernel's answer and not the
-    /// store's record of what it asked. No access, since valgrind reads the
-    /// head of every file mapped to be read, looking for a program's tables,
-    /// and those pages would then be found held behind each drop of an open
-    /// it counts (scripts/cost-red.sh, D). `None` where the count cannot be
-    /// made, and off Linux.
+    /// nothing reaching the file's end: `mincore` over a read-only shared
+    /// mapping of the range's pages, which faults nothing in and is unmapped
+    /// before the count returns, so the kernel's answer and not the store's
+    /// record of what it asked. `None` where the count cannot be made, and
+    /// off Linux.
     #[inline(never)]
     pub(crate) fn cached_pages(&self, at: u64, len: u64) -> Option<u64> {
         let pages = self.pages_cached(at, len)?;
@@ -6242,14 +6081,14 @@ impl File {
             let first = at & !(page - 1);
             let span = usize::try_from((at + len).next_multiple_of(page) - first).ok()?;
             let off = libc::off_t::try_from(first).ok()?;
-            // SAFETY: a shared mapping of pages of an open file, which nothing
-            // can be read through, and unmapped below before the function
-            // returns.
+            // SAFETY: a read-only shared mapping of pages of an open file,
+            // nothing read through it, and unmapped below before the
+            // function returns.
             let base = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
                     span,
-                    libc::PROT_NONE,
+                    libc::PROT_READ,
                     libc::MAP_SHARED,
                     fd,
                     off,
@@ -6836,28 +6675,6 @@ pub(super) fn door(_what: &'static str) {
     door_asked(_what);
 }
 
-/// `door` at a wait on the device, for which the store's own thread holds
-/// nothing (`pager::holds_nothing`).
-#[inline(always)]
-pub(crate) fn door_waits(what: &'static str) {
-    door(what);
-    super::pager::holds_nothing(what);
-}
-
-/// `door` before `_f` is synced: a wait on the device where the file has a
-/// name. One that has none is a memory file, whose sync waits for nothing.
-#[inline(always)]
-fn door_sync(_f: &OsFile) {
-    door("syncs a file");
-    #[cfg(debug_assertions)]
-    if _f
-        .metadata()
-        .is_ok_and(|m| std::os::unix::fs::MetadataExt::nlink(&m) > 0)
-    {
-        super::pager::holds_nothing("syncs a file");
-    }
-}
-
 #[cfg(debug_assertions)]
 fn door_asked(what: &'static str) {
     if COUNTED.with(|c| c.get()).is_some() {
@@ -6930,34 +6747,23 @@ pub(crate) fn expect(path: impl AsRef<Path>, bytes: u64) {
 }
 
 /// `create`, readable as well: what a writer that reads its own bytes back
-/// opens. Under the name it is given, however long (`behind_given`): a
-/// segment writer's path is its caller's, and the engine's own are temp
-/// names.
+/// opens.
 pub(crate) fn create_rw(path: impl AsRef<Path>) -> Result<File> {
-    make_rw(path.as_ref(), false)
-}
-
-/// `create_rw` of a file that is not there: one that stands under the name
-/// is an error, and is left as it is.
-pub(crate) fn create_rw_new(path: impl AsRef<Path>) -> Result<File> {
-    make_rw(path.as_ref(), true)
-}
-
-fn make_rw(path: &Path, new: bool) -> Result<File> {
     door("creates a file");
+    let path = path.as_ref();
     let plain = |p: &Path| {
         store_open(
             OpenOptions::new()
                 .read(true)
                 .create(true)
-                .create_new(new)
                 .write(true)
                 .truncate(true),
             p,
         )
     };
-    let f = match behind_given(path) {
-        Behind::Fitted(_) | Behind::Plain => plain(path),
+    let f = match behind(path) {
+        Behind::Fitted(p) => return create_rw(p),
+        Behind::Plain => plain(path),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) if passes(&name) => plain(&v.real().join(name)),
         #[cfg(feature = "cipher")]
@@ -6970,20 +6776,9 @@ fn make_rw(path: &Path, new: bool) -> Result<File> {
 
 /// `File::open`: a file that exists, for reading.
 pub(crate) fn open(path: impl AsRef<Path>) -> Result<File> {
-    let path = path.as_ref();
-    open_behind(path, behind(path))
-}
-
-/// `open` of a file by the name a caller of the library gives it
-/// (`behind_given`).
-pub(crate) fn open_given(path: &Path) -> Result<File> {
-    open_behind(path, behind_given(path))
-}
-
-#[inline]
-fn open_behind(path: &Path, at: Behind) -> Result<File> {
     door("opens a file");
-    let f = match at {
+    let path = path.as_ref();
+    let f = match behind(path) {
         Behind::Fitted(p) => return open(p),
         Behind::Plain => open_plain(path),
         #[cfg(feature = "cipher")]
@@ -7091,45 +6886,19 @@ pub(crate) fn open_lock(path: impl AsRef<Path>) -> Result<File> {
     .map(File::os)
 }
 
-/// The store's directory `dir` open, and whether an exclusive `flock` on it
-/// is held; or none where its filesystem locks no directory. Not held where
-/// another program holds it shared, as no store does: the store's `LOCK`,
-/// which its taker holds, then excludes alone until the lock is had
-/// (`StoreLock::ask_dir`). One another holds exclusive is the refusal: a
-/// store's whose `LOCK` was removed, or a program's, which nothing here
-/// tells apart.
-pub(crate) fn lock_dir(dir: &Path) -> Result<Option<(File, bool)>> {
+/// An exclusive `flock` on the store's directory `dir`, or none where its
+/// filesystem locks no directory: the store's `LOCK` then excludes alone.
+/// Another's lock on it is the refusal.
+pub(crate) fn lock_dir(dir: &Path) -> std::result::Result<Option<File>, std::fs::TryLockError> {
     door("opens a directory");
     // A directory this process may write and not read is one it cannot open.
     let Ok(d) = OsFile::open(dir) else {
         return Ok(None);
     };
     match d.try_lock() {
-        Ok(()) => Ok(Some((File::os(d), true))),
+        Ok(()) => Ok(Some(File::os(d))),
+        Err(std::fs::TryLockError::WouldBlock) => Err(std::fs::TryLockError::WouldBlock),
         Err(std::fs::TryLockError::Error(_)) => Ok(None),
-        // Given up at once: a store that kept it shared would keep a second
-        // one from being told from a program.
-        Err(std::fs::TryLockError::WouldBlock) => match d.try_lock_shared() {
-            Err(std::fs::TryLockError::WouldBlock) => Err(Error::new(
-                ErrorKind::WouldBlock,
-                format!(
-                    "the directory of the store at {} is locked (flock): by another open of \
-                     the store, whose `LOCK` file was removed, or by another program",
-                    dir.display()
-                ),
-            )),
-            Err(std::fs::TryLockError::Error(_)) => Ok(None),
-            // Asked once more, for an exclusive one given up in between.
-            // Linux gives the shared one up where that is refused, and no
-            // other system says so.
-            Ok(()) => {
-                let held = d.try_lock().is_ok();
-                if !held {
-                    let _ = d.unlock();
-                }
-                Ok(Some((File::os(d), held)))
-            }
-        },
     }
 }
 
@@ -7255,56 +7024,33 @@ pub(crate) fn drop_pages_but(path: impl AsRef<Path>, head: u64, from: u64) -> Re
 /// where it lies, since ext4 leaves a block whose first write failed marked
 /// unwritten while its page counts as mapped, and the same bytes written
 /// there and fsynced with an `Ok` read as zeroes once the cache is dropped.
-/// The copy is synced whatever the policy: a file made anew is
-/// no file of the store's until its bytes are on the device. The file's guard,
-/// a name of the file it was, goes once its own is durable.
+/// Where `synced` the copy is synced whatever the policy: a file made anew is
+/// no file of the store's until its bytes are on the device. A file that can
+/// be made again from others, and is held to a checksum of its own at each
+/// open, needs none. The file's guard, a name of the file it was, goes once
+/// its own is durable.
 ///
-/// Whether another file stands at `path`: off Linux every page is written
-/// again where it lies, but of a file with another name (`made_again`).
+/// Off Linux every page is written again where it lies, for the store's next
+/// sync of the file to cover, and the answer says so: `true` where the file
+/// was written and not synced.
 #[cold]
 #[inline(never)]
-pub(crate) fn copy_held(path: impl AsRef<Path>) -> Result<bool> {
+pub(crate) fn copy_held(path: impl AsRef<Path>, synced: bool) -> Result<bool> {
     let path = path.as_ref();
     let Some((at, tmp)) = kept_as(path) else {
         return Ok(false);
     };
     let f = open(&at)?;
-    let tmp = at.with_file_name(tmp);
     if cfg!(not(target_os = "linux")) {
-        if !made_again(&f, &at, &tmp)? {
-            return Ok(false);
-        }
-    } else {
-        copied_anew(&f, &at, &tmp).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })?;
-    }
-    #[cfg(feature = "cipher")]
-    if let Behind::Vault(v, name) = behind(path) {
-        v.view_anew(&name);
-    }
-    unguard(path)?;
-    Ok(true)
-}
-
-/// `copy_held` where every page is held: `f`, the file at `at`, written again
-/// where it lies, or copied at `tmp` where the file has another name, which
-/// may be a checkpoint's, whose files nothing writes. Whether it was copied.
-fn made_again(f: &File, at: &Path, tmp: &Path) -> Result<bool> {
-    if unshared(at, tmp)? {
-        sync_dir(at.parent().unwrap_or(at))?;
+        copy_bytes(&f, &open_write(&at)?)?;
         return Ok(true);
     }
-    written_again(f, at).map(|()| false)
-}
-
-/// `f`, the file at `at`, written again where it lies, and synced through
-/// the handle that wrote it: the open's own sync of a slot came before, and
-/// it removes files on the slot's word.
-fn written_again(f: &File, at: &Path) -> Result<()> {
-    let to = open_write(at)?;
-    copy_bytes(f, &to)?;
-    to.sync_data_at(at)
+    let tmp = at.with_file_name(tmp);
+    copied_anew(&f, &at, &tmp, synced).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    unguard(path)?;
+    Ok(false)
 }
 
 /// The file the device holds for `path`, its envelope under a cipher, and the
@@ -7338,14 +7084,18 @@ const HELD_ENVELOPE: &str = "x-held.tmp";
 
 /// `f`, the file at `path`, made anew: its bytes copied to `tmp`, that file
 /// synced and renamed over `path`, and the directory synced, so that a crash
-/// at any step leaves `path` naming one of the two whole. By the system's own
+/// at any step leaves `path` naming one of the two whole. Not `synced`, it is
+/// renamed alone, and a crash may leave `path` torn. By the system's own
 /// calls: the copy is the directory's, as the file is, where a store kept in
 /// one file would take the temp name into its table.
 #[cold]
 #[inline(never)]
-fn copied_anew(f: &File, path: &Path, tmp: &Path) -> Result<()> {
+fn copied_anew(f: &File, path: &Path, tmp: &Path, synced: bool) -> Result<()> {
     let to = create_plain(tmp).map(File::os)?;
     copy_bytes(f, &to)?;
+    if !synced {
+        return std::fs::rename(tmp, path);
+    }
     to.sync_all().map_err(sync_failed)?;
     std::fs::rename(tmp, path)?;
     sync_dir(path.parent().unwrap_or(path))
@@ -7441,9 +7191,7 @@ fn trace_file_synced(path: &Path) {
 /// a description opened after the copy's writes would not be told of a
 /// writeback error recorded before it was opened, and would answer `Ok`
 /// over what the device lost. `to` is a new name: one that stands may be a
-/// link to another store's file, and is refused, but for a copy within a
-/// store kept in one file, whose table's names are no links: there it is
-/// replaced. The bytes copied.
+/// link to another store's file, and is refused. The bytes copied.
 pub(crate) fn copy_synced(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<u64> {
     door("copies a file");
     let (from, to) = (from.as_ref(), to.as_ref());
@@ -7522,21 +7270,11 @@ pub(crate) fn guard_path(path: &Path) -> PathBuf {
 pub(crate) const GUARD_SUFFIX: &str = ".guard";
 
 /// The empty file a store leaves where it kept a directory failure it could
-/// not guard (`Db::guard_names`), or where any other sync of the directory
-/// failed (`sync_dir`, `HeldDir::sync`): the next open makes an entry anew for
-/// every log file, run temp name and range's note it lists, for the slots and
-/// for each segment the slot says may not be durable yet, syncs the directory
-/// and removes it.
+/// not guard (`Db::guard_names`), or where an open's own sync of the directory
+/// failed (`Db::sync_names`): the next open makes an entry anew for every log
+/// file, run temp name and range's note it lists, syncs the directory and
+/// removes it.
 pub(crate) const DIR_LOST_MARK: &str = "dir-lost";
-
-/// The mark left in `dir` (`DIR_LOST_MARK`). It asks for no sync, since past a
-/// stop of the machine the directory reads as the device has it. Where the
-/// directory takes no new entry, nothing more is promised than without it.
-#[cold]
-#[inline(never)]
-pub(crate) fn mark_dir_lost(dir: &Path) {
-    let _ = create(dir.join(DIR_LOST_MARK));
-}
 
 /// A second directory entry made for the file at `path`, a hard link
 /// under its guard's name, after a directory fsync that was to make
@@ -7550,104 +7288,45 @@ pub(crate) fn mark_dir_lost(dir: &Path) {
 /// the inode under another name, and an open that finds a guard whose
 /// file is not there gives the file its name back from it. Nothing is made
 /// where links are refused for good.
-///
-/// The name is on the list, and the count up, before the link is made, and
-/// the list is held until it is: another thread's removal or rename of the
-/// file finds the name and waits for the link, or has gone by, and its look
-/// after its own change finds it (`unguard`'s callers). Listed after the
-/// link, a file retired between the two kept a guard, which the next open
-/// gave its name back from.
 pub(crate) fn guard(path: &Path) -> Result<Linked> {
     let g = guard_path(path);
-    let mut gs = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
-    let listed = list_guard(&mut gs, path);
-    let r = match hard_link(path, &g) {
-        Err(e) if e.kind() == ErrorKind::AlreadyExists => Ok(Linked::Made),
-        r => r,
-    };
-    #[cfg(all(test, target_os = "linux"))]
-    tests::guard_linked(path);
-    if listed && !matches!(r, Ok(Linked::Made)) {
-        gs.pop();
-        GUARDED.store(gs.len(), Ordering::SeqCst);
+    match hard_link(path, &g) {
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Ok(Linked::Made) => {}
+        r => return r,
     }
-    r
+    adopt_guard(path);
+    Ok(Linked::Made)
 }
 
-/// `path` put on the list of the names guarded, last: whether it was not
-/// there.
-fn list_guard(gs: &mut Vec<PathBuf>, path: &Path) -> bool {
-    let path = own(path);
-    let new = !gs.iter().any(|p| *p == *path);
-    if new {
-        gs.push(path.to_path_buf());
-        GUARDED.store(gs.len(), Ordering::SeqCst);
-    }
-    new
-}
-
-/// The entry of the file at `path` made anew: renamed to its guard's name
-/// and back, two operations on the directory that the caller's next fsync of
-/// it covers, as it covers a guard's link. The file has one of the two names
+/// The entry of the file at `path` made anew, where links are refused and
+/// it can have no guard beside it: renamed to its guard's name and back,
+/// two operations on the directory that the caller's next fsync of it
+/// covers, as it covers a guard's link. The file has one of the two names
 /// at every instant, and a crash between them leaves the guard's, which an
-/// open gives the file its own back from. Where a guard stands beside it the
-/// name between is the guard's with the suffix twice, and the guard stays
-/// until the caller's fsync has answered (`unguard`): a crash between the two
-/// leaves the guard, which gives the file its name back, and the name between
-/// for the guard. For an open alone, which nothing
+/// open gives the file its own back from. And of a guard itself
+/// (`guard_path`), which a link does not make anew where it stands: a crash
+/// between the two leaves it with the suffix twice, which an open reads as
+/// the guard it is. For an open alone, which nothing
 /// else of the store runs beside: in the store's life another thread
 /// removes or opens the file by its name.
 #[cold]
 #[inline(never)]
 pub(crate) fn renew_entry(path: &Path) -> Result<()> {
-    // Off the list for the two renames, the first of which would take the
-    // guard away with the name it leaves.
-    let guarded = {
-        let fitted = own(path);
-        let mut gs = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
-        let at = gs.iter().position(|p| *p == *fitted);
-        if let Some(i) = at {
-            gs.swap_remove(i);
-            GUARDED.store(gs.len(), Ordering::Relaxed);
-        }
-        at.is_some()
-    };
-    let mut between = guard_path(path);
-    if guarded {
-        between = guard_path(&between);
-    }
-    rename(path, &between)?;
-    rename(&between, path)?;
-    if guarded {
-        adopt_guard(path);
-    }
-    Ok(())
-}
-
-/// The file at `path` made anew under its name in one step, by a copy
-/// (`copied_anew`): `renew_entry` for a file an open asks for before it gives
-/// a guarded one its name back, a manifest's slot, or that has no name in the
-/// directory but its envelope's. A file of a store's one data file has none
-/// either way.
-#[cold]
-#[inline(never)]
-pub(crate) fn made_anew(path: &Path) -> Result<()> {
-    if matches!(behind(path), Behind::One(o, name) if o.holds(&name)) {
-        return Ok(());
-    }
-    let Some((at, tmp)) = kept_as(path) else {
-        return Ok(());
-    };
-    let f = open(&at)?;
-    let tmp = at.with_file_name(tmp);
-    copied_anew(&f, &at, &tmp).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    let g = guard_path(path);
+    rename(path, &g)?;
+    rename(&g, path)
 }
 
 /// A guard an open found beside its file, kept as `guard` keeps one.
 pub(crate) fn adopt_guard(path: &Path) {
-    list_guard(&mut GUARDS.lock().unwrap_or_else(|e| e.into_inner()), path);
+    let fitted = own(path);
+    let path: &Path = &fitted;
+    let mut gs = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+    if !gs.iter().any(|p| p == path) {
+        gs.push(path.to_path_buf());
+        GUARDED.store(gs.len(), Ordering::Relaxed);
+    }
 }
 
 /// The guards of the files in `dir` forgotten, unlinked nowhere: a store's
@@ -7655,7 +7334,7 @@ pub(crate) fn adopt_guard(path: &Path) {
 pub(crate) fn forget_guards(dir: &Path) {
     let mut gs = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
     gs.retain(|p| p.parent() != Some(dir));
-    GUARDED.store(gs.len(), Ordering::SeqCst);
+    GUARDED.store(gs.len(), Ordering::Relaxed);
 }
 
 /// Whether `path` stands guarded, for a test.
@@ -7676,22 +7355,16 @@ pub(crate) fn guarded(path: &Path) -> bool {
 /// guard whose file has gone, which an open would give the name back.
 #[cold]
 #[inline(never)]
-pub(crate) fn unguard(path: &Path) -> Result<()> {
+fn unguard(path: &Path) -> Result<()> {
     let fitted = own(path);
     let path: &Path = &fitted;
-    #[cfg(all(test, target_os = "linux"))]
-    tests::UNGUARDED.lock().unwrap().push(path.to_path_buf());
     let mut gs = GUARDS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(i) = gs.iter().position(|p| p == path) else {
         return Ok(());
     };
     let g = guard_path(path);
     let r = match locate(&g) {
-        None => {
-            #[cfg(all(test, target_os = "linux"))]
-            tests::unlink_fails(&g)?;
-            std::fs::remove_file(&g)
-        }
+        None => std::fs::remove_file(&g),
         Some((v, name)) if passes(&name) => std::fs::remove_file(v.real().join(name)),
         Some((v, name)) => v.remove(&name),
     };
@@ -7700,7 +7373,7 @@ pub(crate) fn unguard(path: &Path) -> Result<()> {
         _ => {}
     }
     gs.swap_remove(i);
-    GUARDED.store(gs.len(), Ordering::SeqCst);
+    GUARDED.store(gs.len(), Ordering::Relaxed);
     Ok(())
 }
 
@@ -7722,39 +7395,13 @@ pub(crate) fn remove_emptied(path: &Path) -> Result<()> {
     remove_file(path)
 }
 
-/// `std::fs::rename`. The file's guard goes before its old name does, and
-/// is looked for again once that has gone, as at a removal. An error is so
-/// not always of a file that stands where it did: where the guard found at
-/// the second look cannot be unlinked, the file is under `to` already. A
-/// caller that takes the error as "not renamed" leaves a file no manifest
-/// names, as a kill after the rename does, and the open sweeps it. Only a
-/// log file kept as the spare is renamed under a name that can have a
-/// guard: a seal, a merge and a form's build each rename a temp name of
-/// their own.
+/// `std::fs::rename`.
 pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
     door("renames a file");
     let (from, to) = (from.as_ref(), to.as_ref());
     if GUARDED.load(Ordering::Relaxed) != 0 {
         unguard(from)?;
     }
-    #[cfg(all(test, target_os = "linux"))]
-    tests::between_unlinks(from);
-    rename_only(from, to)?;
-    if GUARDED.load(Ordering::SeqCst) != 0 {
-        unguard(from)?;
-    }
-    Ok(())
-}
-
-/// `std::fs::rename` of a directory the caller names, a checkpoint's: by
-/// its own name, however long, which no store of this process's stands
-/// behind.
-pub(crate) fn rename_dir(from: &Path, to: &Path) -> Result<()> {
-    door("renames a directory");
-    std::fs::rename(from, to)
-}
-
-fn rename_only(from: &Path, to: &Path) -> Result<()> {
     match (behind(from), behind(to)) {
         // A file the table holds keeps its home under its new name, whole.
         (Behind::One(o, a), Behind::Fitted(_)) if o.holds(&a) && from.parent() == to.parent() => {
@@ -7763,8 +7410,8 @@ fn rename_only(from: &Path, to: &Path) -> Result<()> {
                 .map(|_| ())
                 .ok_or_else(|| Error::other("a rename of a file the table lost"))
         }
-        (Behind::Fitted(f), _) => rename_only(&f, to),
-        (_, Behind::Fitted(t)) => rename_only(from, &t),
+        (Behind::Fitted(f), _) => rename(f, to),
+        (_, Behind::Fitted(t)) => rename(from, t),
         (Behind::Plain, Behind::Plain) => std::fs::rename(from, to),
         #[cfg(feature = "cipher")]
         (Behind::Vault(v, a), Behind::Vault(w, b))
@@ -7946,11 +7593,7 @@ fn link(from: &Path, to: &Path) -> Result<()> {
     }
 }
 
-/// `std::fs::remove_file`. The file's guard goes first, and is looked for
-/// again once the file has gone: one made in between was made of a file
-/// that stood, and names it still. The kernel orders the link before the
-/// unlink, and the count goes up before the link (`guard`), so the second
-/// look sees it.
+/// `std::fs::remove_file`.
 pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
     door("removes a file");
     let path = path.as_ref();
@@ -7958,23 +7601,13 @@ pub(crate) fn remove_file(path: impl AsRef<Path>) -> Result<()> {
         unguard(path)?;
     }
     #[cfg(all(test, target_os = "linux"))]
-    if tests::between_unlinks(path) {
+    if tests::fails_after_unguard(path) {
         return Err(Error::other(
             "a test's failure between the guard's unlink and the file's",
         ));
     }
-    remove_only(path)?;
-    if GUARDED.load(Ordering::SeqCst) != 0 {
-        unguard(path)?;
-    }
-    Ok(())
-}
-
-fn remove_only(path: &Path) -> Result<()> {
-    #[cfg(all(test, target_os = "linux"))]
-    tests::unlink_fails(path)?;
     match behind(path) {
-        Behind::Fitted(p) => remove_only(&p),
+        Behind::Fitted(p) => remove_file(p),
         Behind::Plain => std::fs::remove_file(path),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) if passes(&name) => std::fs::remove_file(v.real().join(name)),
@@ -8043,22 +7676,7 @@ pub(crate) fn on_device(path: impl AsRef<Path>) -> bool {
         Behind::Vault(v, name) if passes(&name) => v.real().join(name).exists(),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => v.on_device(&name),
-        Behind::One(o, name) => o
-            .on_device(&name)
-            .map_or_else(|| path.exists(), |r| r.unwrap_or(false)),
-    }
-}
-
-/// The envelope a slot read named for `path`, where it is a place in the
-/// data file, read through the tag of every chunk, beside the cache: the
-/// error of the first that fails. Nothing is asked of an envelope that is a
-/// file of the directory, whose name nothing else is written under, nor of a
-/// file in the clear, which its own checksums answer for.
-pub(crate) fn place_reads_whole(path: impl AsRef<Path>) -> Result<()> {
-    match behind(path.as_ref()) {
-        #[cfg(feature = "cipher")]
-        Behind::Vault(v, name) => v.place_reads_whole(&name),
-        _ => Ok(()),
+        Behind::One(o, name) => o.on_device(&name).unwrap_or_else(|| path.exists()),
     }
 }
 
@@ -8137,41 +7755,6 @@ pub(crate) fn len(path: impl AsRef<Path>) -> Result<u64> {
     }
 }
 
-/// The file at `path` made this name's alone, for a caller about to write it:
-/// one with another name, here or in a directory this store cannot see (a
-/// checkpoint's link, `Db::checkpoint`), is copied at `by`, a temporary name an
-/// open sweeps, and the copy renamed over this one. A copy that fails leaves
-/// nothing at `by`. The file's guard is a name of the store's own (`guard`) and
-/// is no reason to copy; it stands, since it may be the one name the device
-/// has, and goes with the file. Nothing under a cipher, where a checkpoint is
-/// refused, nor in a store kept in one file, which answers for the files of
-/// its data file, whose checkpoint is a copy, and for a run's, a file of the
-/// directory's that a checkpoint may share.
-/// Whether it was copied: an open made before is then of the other file.
-pub(crate) fn unshared(path: &Path, by: &Path) -> Result<bool> {
-    match behind(path) {
-        Behind::Fitted(p) => return unshared(&p, by),
-        Behind::Plain => {}
-        _ => return Ok(false),
-    }
-    use std::os::unix::fs::MetadataExt;
-    let at = std::fs::symlink_metadata(path)?;
-    let guards = || {
-        let same = |g: std::fs::Metadata| (g.dev(), g.ino()) == (at.dev(), at.ino());
-        std::fs::symlink_metadata(guard_path(path)).is_ok_and(same)
-    };
-    if at.nlink() == 1 || at.nlink() == 2 && guards() {
-        return Ok(false);
-    }
-    let _ = remove_file(by);
-    copy_synced(path, by)
-        .and_then(|_| rename(by, path))
-        .inspect_err(|_| {
-            let _ = remove_file(by);
-        })?;
-    Ok(true)
-}
-
 /// The length of a file of the directory's own. What is no regular file --
 /// a link, a pipe -- has none, as it has no open (`store_open`): a pipe's
 /// reads as zero, which in a run's place said that it held nothing.
@@ -8181,21 +7764,6 @@ fn len_plain(path: &Path) -> Result<u64> {
         return Err(crate::bytes::not_of_a_store(path, "no regular file"));
     }
     Ok(m.len())
-}
-
-/// The temp names a crash left in a store's directory, removed: `temps`, of
-/// its listing, and those no listing of a store under a cipher has
-/// (`Vault::sweep_temps`). One that stays is left to the next
-/// open.
-pub(crate) fn remove_temps<'a>(dir: &Path, temps: impl Iterator<Item = &'a String>) -> Result<()> {
-    for name in temps {
-        let _ = remove_file(dir.join(name));
-    }
-    #[cfg(feature = "cipher")]
-    if let Some(v) = under(dir) {
-        return v.sweep_temps();
-    }
-    Ok(())
 }
 
 /// The names of the files in a store's directory, as `std::fs::read_dir`
@@ -8219,21 +7787,10 @@ pub(crate) fn names(dir: impl AsRef<Path>) -> Result<Vec<String>> {
     }
 }
 
-/// The entries of a store's directory made durable. A failure leaves the mark
-/// that says so (`DIR_LOST_MARK`): the names it was for read as there until the
-/// machine stops, a sync asked again answers `Ok` over them, and the next open
-/// makes each anew.
+/// The directory's entries made durable: an fsync of the directory,
+/// recorded once it has returned, where `trace_io` is on.
 pub(crate) fn sync_dir(dir: impl AsRef<Path>) -> Result<()> {
-    let dir = dir.as_ref();
-    sync_dir_alone(dir).inspect_err(|_| mark_dir_lost(dir))
-}
-
-/// `sync_dir` with no mark for a failure, for a directory no open is to come
-/// to as a store: `tests/source.rs` lists who asks for it and why
-/// (`UNMARKED_DIR_SYNCS`). An fsync, recorded once it has returned, where
-/// `trace_io` is on.
-pub(crate) fn sync_dir_alone(dir: impl AsRef<Path>) -> Result<()> {
-    door_waits("syncs a directory");
+    door("syncs a directory");
     let dir = dir.as_ref();
     match under(dir) {
         Some(v) => OsFile::open(v.real())?.sync_all(),
@@ -8253,7 +7810,7 @@ pub(crate) fn sync_dir_alone(dir: impl AsRef<Path>) -> Result<()> {
 #[cold]
 #[inline(never)]
 pub(crate) fn sync_made(made: &Path, refused: Error) -> Result<()> {
-    door_waits("syncs a filesystem");
+    door("syncs a filesystem");
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
@@ -8276,9 +7833,8 @@ pub(crate) fn sync_made(made: &Path, refused: Error) -> Result<()> {
 }
 
 /// A file's bytes made durable: an fsync of the file through `held`, a
-/// description its caller had of it, or opened for it. The open's, for a
-/// pending segment it adopts, before the slot that names it durable, and for
-/// a range's note, before the run it stands for is removed.
+/// description its caller had of it, or opened for it. The open's, for a pending segment it adopts and that segment's ordered
+/// index, before the slot that names them durable.
 pub(crate) fn sync_file(path: impl AsRef<Path>, held: Option<&File>) -> Result<()> {
     door("syncs a file");
     let path = path.as_ref();
@@ -8336,18 +7892,10 @@ pub(crate) fn hold_dir(dir: impl AsRef<Path>) -> Result<HeldDir> {
 
 impl HeldDir {
     /// The directory's entries made durable: `sync_dir`, through this
-    /// party's description, its mark for a failure as well.
+    /// party's description.
     #[inline]
     pub(crate) fn sync(&mut self) -> Result<()> {
-        self.sync_unmarked()
-            .inspect_err(|_| mark_dir_lost(&self.dir))
-    }
-
-    /// `sync` with no mark for a failure, which the caller answers with a
-    /// guard for each name it was for (`Db::dir_barrier`).
-    #[inline]
-    pub(crate) fn sync_unmarked(&mut self) -> Result<()> {
-        door_waits("syncs a directory");
+        door("syncs a directory");
         let seams = IO_SEAMS.load(Ordering::Relaxed);
         if seams != 0 {
             return self.sync_seamed(seams).map_err(sync_failed);
@@ -8355,18 +7903,11 @@ impl HeldDir {
         self.os.sync_all().map_err(dir_sync_failed)
     }
 
-    /// A test's: this party's `sync` of the directory failed in a real
-    /// one's place, with what a real one leaves.
+    /// A test's: this party's fsync of the directory failed in a real
+    /// one's place, marked as the kernel would have recorded it
+    /// (`MARKS`) and heard by this party, which reported it.
     #[cold]
     pub(crate) fn failed_here(&mut self) {
-        self.failed_unmarked();
-        mark_dir_lost(&self.dir);
-    }
-
-    /// `failed_here` of a `sync_unmarked`: marked as the kernel would have
-    /// recorded it (`MARKS`) and heard by this party, which reported it.
-    #[cold]
-    pub(crate) fn failed_unmarked(&mut self) {
         mark_key(self.key);
         self.heard = mark_at(self.key);
     }
@@ -8870,9 +8411,9 @@ pub(crate) fn persist(
 }
 
 /// `persist` for one segment a merge has just finished, by its name, with
-/// its ordered index beside it; the directory's sync is left to the merge,
-/// which makes it once at its end (`merge_dir_sync`): its own `persist` of
-/// all its outputs finds the envelopes made and syncs nothing.
+/// its ordered index beside it; the directory's sync is left to the
+/// merge's own `persist` of all its outputs at its end, which finds the
+/// envelopes made and syncs the directory once.
 pub(crate) fn persist_one(dir: impl AsRef<Path>, seg: &str) -> Result<()> {
     match under(dir.as_ref()) {
         Some(v) => {
@@ -8885,7 +8426,7 @@ pub(crate) fn persist_one(dir: impl AsRef<Path>, seg: &str) -> Result<()> {
 }
 
 /// `seg`'s compact form, written as `form`, given its envelope beside the
-/// segment's (`Vault::persist_form`), synced before it has its name: for a
+/// segment's (`Vault::persist_form`), synced where `sync` says: for a
 /// store under a cipher, where a form file is otherwise a memory file the
 /// store's cache can give nothing back of and the close loses. Nothing
 /// for a plain store, whose form file is in its directory as it is
@@ -8899,10 +8440,11 @@ pub(crate) fn persist_form(
     dir: impl AsRef<Path>,
     seg: &str,
     form: &str,
+    sync: bool,
     cold: Option<&dyn Fn() -> bool>,
 ) -> Result<Dropped> {
     match under(dir.as_ref()) {
-        Some(v) => v.persist_form(seg, form, cold).map(|(_, d)| d),
+        Some(v) => v.persist_form(seg, form, sync, cold).map(|(_, d)| d),
         None => Ok(Dropped::default()),
     }
 }
@@ -8934,6 +8476,16 @@ pub(crate) fn announces(dir: impl AsRef<Path>) -> bool {
     }
     let dir = dir.as_ref();
     one_under(dir).is_some() || under(dir).is_some()
+}
+
+/// The file at `path`, whose bytes are all written, asks for no sync of
+/// its own (`File::ride`): nothing for a file of a directory's own, and
+/// for a file of a store's data file the mark that the next sync of the
+/// store covers it. By its path, for a caller that has closed the file.
+pub(crate) fn ride(path: impl AsRef<Path>) {
+    if let Behind::One(o, name) = behind(path.as_ref()) {
+        o.ride(&name);
+    }
 }
 
 /// `Path::is_file` for a file of a store in the clear: its own file in its
@@ -9143,9 +8695,6 @@ pub(crate) mod tests {
     /// the one that fails.
     static FAIL_AFTER_UNGUARD: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
-    /// The files whose guard was looked for past the count (`unguard`).
-    pub(crate) static UNGUARDED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-
     /// A test's: the directories of the stores whose next segment envelope
     /// waits, just before it is written, until the test lets it go, each
     /// with whether one has got there. By directory, for the tests that
@@ -9264,200 +8813,13 @@ pub(crate) mod tests {
         through.join().unwrap();
     }
 
-    /// Directories to move aside, each once, as soon as a marker has its
-    /// name in them (`write_marker`): from, and to.
-    static MARKER_MOVES: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
-
-    pub(super) fn marker_named(dir: &Path) {
-        let mut m = MARKER_MOVES.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = m.iter().position(|(from, _)| from == dir) {
-            let (from, to) = m.swap_remove(i);
-            std::fs::rename(from, to).unwrap();
-        }
-    }
-
-    /// The sync of a marker's name goes through an open of the directory
-    /// made before the name was: with the directory moved aside between the
-    /// two, an open made after the rename finds none.
-    #[test]
-    #[cfg(feature = "cipher")]
-    fn a_markers_name_is_synced_through_an_open_from_before_it() {
-        let real = dir("marker-open");
-        drop(Vault::create(&real, &cipher(1)).unwrap());
-        let aside = real.with_extension("aside");
-        MARKER_MOVES
-            .lock()
-            .unwrap()
-            .push((real.clone(), aside.clone()));
-        rewrap(&real, &cipher(1), &cipher(2)).unwrap();
-        assert!(!real.exists(), "the directory was not moved");
-        std::fs::rename(&aside, &real).unwrap();
-        assert_eq!(key_id(&real).unwrap(), Some(2));
-        let _ = std::fs::remove_dir_all(&real);
-    }
-
-    /// Unlinks to fail: of the files in a directory whose names hold a
-    /// word, so many of them.
-    pub(crate) static UNLINK_FAILS: Mutex<Vec<(PathBuf, &str, usize)>> = Mutex::new(Vec::new());
-
-    /// A test's failure of the unlink of `path` (`UNLINK_FAILS`).
-    pub(crate) fn unlink_fails(path: &Path) -> Result<()> {
-        let mut f = UNLINK_FAILS.lock().unwrap_or_else(|e| e.into_inner());
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        for (d, word, left) in f.iter_mut() {
-            if *left > 0 && path.parent() == Some(d) && name.contains(*word) && path.exists() {
-                *left -= 1;
-                return Err(Error::other("a test's failure of an unlink"));
-            }
-        }
-        Ok(())
-    }
-
-    /// What a test does at a removal between the guard's unlink and the
-    /// file's, or once a guard's link is made.
-    pub(crate) type GuardHook = Box<dyn FnOnce() + Send>;
-    static AT_LINK: Mutex<Option<(PathBuf, GuardHook)>> = Mutex::new(None);
-    pub(crate) static BETWEEN_UNLINKS: Mutex<Option<(PathBuf, GuardHook)>> = Mutex::new(None);
-
-    fn take_hook(at: &Mutex<Option<(PathBuf, GuardHook)>>, path: &Path) -> Option<GuardHook> {
-        let mut h = at.lock().unwrap_or_else(|e| e.into_inner());
-        match &*h {
-            Some((p, _)) if p == path => h.take().map(|(_, f)| f),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn guard_linked(path: &Path) {
-        if let Some(f) = take_hook(&AT_LINK, path) {
-            f();
-        }
-    }
-
-    /// Whether the removal of `path` is to stop here.
-    pub(crate) fn between_unlinks(path: &Path) -> bool {
-        if let Some(f) = take_hook(&BETWEEN_UNLINKS, path) {
-            f();
-        }
+    pub(crate) fn fails_after_unguard(path: &Path) -> bool {
         let mut f = FAIL_AFTER_UNGUARD.lock().unwrap_or_else(|e| e.into_inner());
         if f.as_deref() == Some(path) {
             *f = None;
             return true;
         }
         false
-    }
-
-    /// A file removed, or renamed, by one thread as another guards it is
-    /// left no guard, wherever the two cross: the removal whole between the
-    /// guard's link and its end, and the guard whole between the removal's
-    /// look for one and its unlink. A guard left behind gave the file its
-    /// name back at the next open.
-    #[test]
-    fn a_file_removed_as_it_is_guarded_leaves_no_guard() {
-        let d = std::env::temp_dir().join(format!("supdb-vault-guard-race-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        for renamed in [false, true] {
-            let f = d.join(format!("a-run-{renamed}"));
-            let to = d.join(format!("renamed-{renamed}"));
-            let go = {
-                let (f, to) = (f.clone(), to.clone());
-                move || match renamed {
-                    true => rename(&f, &to),
-                    false => remove_file(&f),
-                }
-            };
-            // The removal beside the guard, from its link on.
-            std::fs::write(&f, b"run").unwrap();
-            let (tx, rx) = std::sync::mpsc::channel();
-            let beside = go.clone();
-            let at = f.clone();
-            *AT_LINK.lock().unwrap() = Some((
-                f.clone(),
-                Box::new(move || {
-                    assert!(GUARDS.try_lock().is_err(), "the list is held at the link");
-                    let h = std::thread::spawn(beside);
-                    crate::bytes::wait_for("the removal through, or at the guards", || {
-                        h.is_finished() || UNGUARDED.lock().unwrap().contains(&at)
-                    });
-                    tx.send(h).unwrap();
-                }),
-            ));
-            assert!(matches!(guard(&f), Ok(Linked::Made)), "renamed {renamed}");
-            rx.recv().unwrap().join().unwrap().unwrap();
-            assert!(!f.exists(), "premise: the file has gone");
-            assert!(
-                !guard_path(&f).exists() && !guarded(&f),
-                "renamed {renamed}: a guard whose file went at its link"
-            );
-            // The guard whole inside the removal.
-            std::fs::write(&f, b"run").unwrap();
-            let g = f.clone();
-            *BETWEEN_UNLINKS.lock().unwrap() = Some((
-                f.clone(),
-                Box::new(move || assert!(matches!(guard(&g), Ok(Linked::Made)))),
-            ));
-            go().unwrap();
-            assert!(
-                BETWEEN_UNLINKS.lock().unwrap().is_none() && !f.exists(),
-                "premise: guarded between, and gone"
-            );
-            assert!(
-                !guard_path(&f).exists() && !guarded(&f),
-                "renamed {renamed}: a guard made past the removal's look"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// A segment whose envelope, or the envelope of the form file beside it
-    /// that no name of the store's holds, cannot be unlinked keeps its name,
-    /// and the removal says so; asked again it takes both.
-    #[cfg(feature = "cipher")]
-    #[test]
-    fn a_removal_that_cannot_unlink_an_envelope_keeps_the_name() {
-        const HELD: &str = "par-1.sup";
-        const BESIDE: &str = "zpg-1.zpg";
-        for beside in [false, true] {
-            let real = dir(&format!("keepname-{beside}"));
-            let held = Vault::create(&real, &cipher(4)).unwrap();
-            let (d, v) = (held.dir(), held.vault());
-            put(&d.join(HELD), &b"a segment ".repeat(100));
-            v.persist(&pair(HELD, None), false).unwrap();
-            put(&d.join(BESIDE), &b"built over it ".repeat(100));
-            assert!(v.persist_form(HELD, BESIDE, None).unwrap().0);
-            let on_disk = |name: &str| v.files().get(name).unwrap().disk.clone().unwrap().name();
-            let (own, z) = (on_disk(HELD), on_disk(BESIDE));
-            // Held by no name, as one no open of the store attached is.
-            v.files().remove(BESIDE);
-            // Its own envelope's name is in the other's as well.
-            if !beside {
-                std::fs::remove_file(real.join(&z)).unwrap();
-            }
-            let word: &'static str = String::leak(if beside { z.clone() } else { own.clone() });
-            UNLINK_FAILS.lock().unwrap().push((real.clone(), word, 1));
-            assert!(remove_file(d.join(HELD)).is_err(), "beside {beside}");
-            assert!(
-                v.files().contains_key(HELD) && real.join(&own).exists(),
-                "beside {beside}: forgotten, or taken without the other"
-            );
-            remove_file(d.join(HELD)).unwrap();
-            assert!(!v.files().contains_key(HELD));
-            assert!(!real.join(&own).exists() && !real.join(&z).exists());
-            drop(held);
-            let _ = std::fs::remove_dir_all(&real);
-        }
-    }
-
-    /// A guard whose link fails is on no list.
-    #[test]
-    fn a_guard_that_is_not_made_is_not_kept() {
-        let d = std::env::temp_dir().join(format!("supdb-vault-no-guard-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let f = d.join("a-run");
-        assert_eq!(guard(&f).err().unwrap().kind(), ErrorKind::NotFound);
-        assert!(!guarded(&f));
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// A guarded file's removal unlinks the guard first: stopped between
@@ -9610,61 +8972,6 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&d).unwrap();
     }
 
-    /// A file written again where it lies, as an open does off Linux, is
-    /// synced behind that write.
-    #[cfg(feature = "testing")]
-    #[test]
-    fn a_file_written_again_where_it_lies_is_synced_behind_it() {
-        let d = dir("written-again");
-        let p = d.join("kept");
-        std::fs::write(&p, b"a slot").unwrap();
-        let _ = trace_io(&d, true);
-        written_again(&open(&p).unwrap(), &p).unwrap();
-        let did = trace_io(&d, false);
-        let syncs = did.iter().filter(|(w, q)| *w == "fdatasync" && *q == p);
-        assert_eq!(syncs.count(), 1, "{did:?}");
-        assert_eq!(std::fs::read(&p).unwrap(), b"a slot");
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
-    /// A file with a name the store did not give it is copied before it is
-    /// written, and the file under the other name is as it was; one alone, or
-    /// beside its guard, is written where it lies.
-    #[test]
-    fn a_file_with_another_name_is_copied_and_one_beside_its_guard_is_not() {
-        use std::os::unix::fs::MetadataExt;
-        let d = dir("unshared");
-        let (p, by) = (d.join("written"), d.join("copy"));
-        let ino = |p: &Path| std::fs::metadata(p).unwrap().ino();
-        for (guard, other) in [(false, false), (true, false), (false, true), (true, true)] {
-            std::fs::write(&p, b"a run").unwrap();
-            let was = ino(&p);
-            let kept = d.join("theirs");
-            if other {
-                std::fs::hard_link(&p, &kept).unwrap();
-            }
-            if guard {
-                std::fs::hard_link(&p, guard_path(&p)).unwrap();
-            }
-            let time = std::fs::File::options().write(true).open(&p).unwrap();
-            time.set_modified(std::time::UNIX_EPOCH).unwrap();
-            let copied = made_again(&open(&p).unwrap(), &p, &by).unwrap();
-            assert_eq!(copied, other, "{guard} {other}");
-            assert_eq!(ino(&p) != was, other, "{guard} {other}");
-            assert_eq!(std::fs::read(&p).unwrap(), b"a run");
-            assert_eq!(guard_path(&p).exists(), guard, "the guard stands");
-            assert!(!by.exists());
-            if other {
-                let m = std::fs::metadata(&kept).unwrap();
-                assert_eq!((m.ino(), m.mtime()), (was, 0), "theirs was written");
-            }
-            for n in names(&d).unwrap() {
-                std::fs::remove_file(d.join(n)).unwrap();
-            }
-        }
-        let _ = std::fs::remove_dir_all(&d);
-    }
-
     /// A file whose pages something maps is copied to a new one for an open
     /// to trust, its bytes the same and nothing left beside it; and one on a
     /// filesystem that is memory, whose every page is held, is left as it is.
@@ -9691,7 +8998,7 @@ pub(crate) mod tests {
             assert_eq!(drop_pages(&p).unwrap(), device, "{}", d.display());
             assert_eq!(std::fs::metadata(&p).unwrap().ino(), before);
             if device {
-                assert!(copy_held(&p).unwrap());
+                assert!(!copy_held(&p, true).unwrap());
             }
             let made = std::fs::metadata(&p).unwrap().ino() != before;
             assert_eq!(made, device, "{}", d.display());
@@ -10034,7 +9341,7 @@ pub(crate) mod tests {
             );
         }
         let renamed = |v: &Vault| v.counts.forms_renamed.load(Ordering::Relaxed);
-        assert!(v.persist_form(open, form, None).unwrap().0);
+        assert!(v.persist_form(open, form, false, None).unwrap().0);
         assert_eq!(renamed(v), 1);
         let e = v.files().get(form).cloned().unwrap();
         assert!(
@@ -10044,55 +9351,21 @@ pub(crate) mod tests {
         assert_eq!(v.counts().files, 0, "no memory file left");
         // The envelope is the segment's own form file: a reopen finds it
         // beside the segment under its new name.
-        let (env, of) = (e.disk.unwrap(), v.files().get(fenced).cloned().unwrap());
-        assert!(env.token == of.disk.unwrap().token && env.kind == Kind::Form);
+        assert!(e.disk.unwrap().same(&Disk {
+            kind: Kind::Form,
+            ..v.files().get(fenced).unwrap().disk.clone().unwrap()
+        }));
         // Retired, under no name: nobody's, and no envelope.
         let gone = "zpg-00000024-0000000000190000.zpg";
         put(&d.join(gone), &b"a form file ".repeat(2000));
         assert!(
-            !v.persist_form("par-00000024-0000000000190000-6b31-.sup", gone, None)
+            !v.persist_form("par-00000024-0000000000190000-6b31-.sup", gone, false, None)
                 .unwrap()
                 .0
         );
         assert_eq!(renamed(v), 2);
         assert!(v.files().get(gone).is_some_and(|e| e.disk.is_none()));
         let _ = std::fs::remove_dir_all(&real);
-    }
-
-    /// A form file built cold, read back whole by its build through the
-    /// cache's view of it, holds nothing of the cache once it has its
-    /// envelope: a build no reader waits for takes no room from what they
-    /// read. One not built cold stays as its build left it.
-    #[test]
-    #[cfg(feature = "cipher")]
-    fn a_cold_forms_view_holds_nothing_once_it_has_its_envelope() {
-        for cold in [true, false] {
-            let real = dir("coldview");
-            let held = Vault::create(&real, &cipher(4)).unwrap();
-            let (d, v) = (held.dir(), held.vault());
-            let seg = "par-00000023-0000000000185871-6b30-.sup";
-            let form = "zpg-00000023-0000000000185871.zpg";
-            put(&d.join(seg), &b"a segment ".repeat(100));
-            v.persist(&pair(seg, None), false).unwrap();
-            let bytes = b"a form file ".repeat(200_000);
-            put(&d.join(form), &bytes);
-            let view = v.page_of(form).unwrap();
-            let share = || view.resident(0, bytes.len());
-            assert_eq!(share(), 1.0, "premise: the build's view, whole");
-            let skip = || false;
-            let ask: Option<&dyn Fn() -> bool> = cold.then_some(&skip);
-            v.pager.hold_evictor(true);
-            assert!(v.persist_form(seg, form, ask).unwrap().0);
-            assert_eq!(v.pager.asked_back() > 0, cold);
-            v.pager.hold_evictor(false);
-            if cold {
-                crate::bytes::wait_for("the view given back", || view.present_chunks() == 0);
-            }
-            let hold = v.pager.hold();
-            assert!(view.ensure(0, 1), "read again from its envelope");
-            drop((hold, view));
-            let _ = std::fs::remove_dir_all(&real);
-        }
     }
 
     /// An envelope whose write fails, a segment's, its index's or a form
@@ -10114,7 +9387,7 @@ pub(crate) mod tests {
             }
             Ok(())
         }
-        let hooks: [(&str, EnvelopeHook); 5] = [
+        let hooks: [(&str, EnvelopeHook); 4] = [
             ("segment", |_, n| full(n, "")),
             ("index", |_, n| full(n, ".o.tmp")),
             ("form", |_, n| full(n, ".z.tmp")),
@@ -10122,11 +9395,6 @@ pub(crate) mod tests {
                 if n.ends_with(".o.tmp") {
                     v.files().remove("ord-1.oidx").expect("premise: the index");
                 }
-                Ok(())
-            }),
-            // The one file with no envelope yet: the form.
-            ("form gone", |v, _| {
-                v.files().names.retain(|_, e| e.disk.is_some());
                 Ok(())
             }),
         ];
@@ -10151,30 +9419,24 @@ pub(crate) mod tests {
                 put(&d.join("par-1.sup"), &b"a segment ".repeat(100));
                 put(&d.join("ord-1.oidx"), &b"an index ".repeat(100));
                 let pairs = pair("par-1.sup", Some("ord-1.oidx"));
-                let form = what.starts_with("form");
-                let gone = what.ends_with("gone");
+                let form = what == "form";
                 if form {
                     v.persist(&pairs, false).unwrap();
                     put(&d.join("zpg-1.zpg"), &b"a form file ".repeat(100));
                 }
                 let persist = || match form {
                     true => v
-                        .persist_form("par-1.sup", "zpg-1.zpg", None)
-                        .map(|(made, _)| assert_eq!(made, !gone, "{tag}")),
+                        .persist_form("par-1.sup", "zpg-1.zpg", false, None)
+                        .map(|(made, _)| assert!(made)),
                     false => v.persist(&pairs, false).map(drop),
                 };
                 let before = envelopes();
                 *ENVELOPE_HOOK.lock().unwrap() = Some((real.clone(), hook));
                 let r = persist();
                 *ENVELOPE_HOOK.lock().unwrap() = None;
-                if gone {
+                if what == "gone" {
                     r.unwrap();
-                    assert_eq!(
-                        envelopes().len(),
-                        1 + usize::from(form),
-                        "{tag}: {:?}",
-                        envelopes()
-                    );
+                    assert_eq!(envelopes().len(), 1, "{tag}: {:?}", envelopes());
                 } else {
                     let e = r.expect_err(&tag);
                     assert_eq!(e.raw_os_error(), Some(libc::ENOSPC), "{tag}: {e}");
@@ -10217,7 +9479,11 @@ pub(crate) mod tests {
         let first = b"the first coding of the form, ".repeat(2000);
         let second = b"another coding of it, and a longer file, ".repeat(3000);
         put(&d.join("zpg-1.zpg"), &first);
-        assert!(v.persist_form("par-1.sup", "zpg-1.zpg", None).unwrap().0);
+        assert!(
+            v.persist_form("par-1.sup", "zpg-1.zpg", false, None)
+                .unwrap()
+                .0
+        );
         let forms = |real: &Path| {
             on_disk(real)
                 .into_iter()
@@ -10229,7 +9495,11 @@ pub(crate) mod tests {
         let old = map(d.join("zpg-1.zpg")).unwrap();
         rename(d.join("zpg-1.zpg"), d.join("dead-1")).unwrap();
         put(&d.join("zpg-1.zpg"), &second);
-        assert!(v.persist_form("par-1.sup", "zpg-1.zpg", None).unwrap().0);
+        assert!(
+            v.persist_form("par-1.sup", "zpg-1.zpg", false, None)
+                .unwrap()
+                .0
+        );
         assert_eq!(forms(&real), 1, "one envelope a segment's form");
         {
             let _held = v.pager().hold();
@@ -10262,24 +9532,22 @@ pub(crate) mod tests {
     #[cfg(feature = "cipher")]
     fn an_index_composed_again_leaves_the_view_over_the_first_reading_the_first() {
         for in_one in [false, true] {
-            let real = dir(&format!("again-{in_one}"));
+            let real = dir(&format!("ordagain-{in_one}"));
             let held = Vault::create(&real, &cipher(4).cache_bytes(4096)).unwrap();
             if in_one {
                 held.vault().keep_in(One::create(&real).unwrap());
             }
             let (d, v) = (held.dir(), held.vault());
-            let (whole, index) = ("par-1.sup", "ord-1.oidx");
-            let made = d.join(format!("{index}.tmp"));
             let first = b"the index as it was, ".repeat(2000);
             let second = b"the index composed again, ".repeat(3000);
-            put(&d.join(whole), &b"a segment ".repeat(100));
-            put(&d.join(index), &first);
-            let pairs = pair(whole, Some(index));
+            put(&d.join("par-1.sup"), &b"a segment ".repeat(100));
+            put(&d.join("ord-1.oidx"), &first);
+            let pairs = pair("par-1.sup", Some("ord-1.oidx"));
             v.persist(&pairs, false).unwrap();
             // A view with nothing of it read yet.
-            let old = map(d.join(index)).unwrap();
-            put(&made, &second);
-            rename(made, d.join(index)).unwrap();
+            let old = map(d.join("ord-1.oidx")).unwrap();
+            put(&d.join("ord-1.oidx.tmp"), &second);
+            rename(d.join("ord-1.oidx.tmp"), d.join("ord-1.oidx")).unwrap();
             v.persist(&pairs, true).unwrap();
             {
                 let _held = v.pager().hold();
@@ -10288,7 +9556,7 @@ pub(crate) mod tests {
                 assert!(got == first, "in one file {in_one}: other bytes");
             }
             v.pager().check().unwrap();
-            assert!(read(d.join(index)).unwrap() == second);
+            assert!(read(d.join("ord-1.oidx")).unwrap() == second);
             drop(old);
             drop(held);
             let _ = std::fs::remove_dir_all(&real);
@@ -10666,22 +9934,6 @@ pub(crate) mod tests {
             // either way the file's bytes are not answered.
             assert!(read(held.dir().join("seg-1.sup")).is_err(), "byte {at}");
         }
-        // The version word's too, wherever a header is read: damage in a
-        // store's own file, and no later release's.
-        let mut bad = good.clone();
-        bad[8] ^= 1;
-        std::fs::write(&path, &bad).unwrap();
-        let held = Vault::open(&real, &cipher(1)).unwrap();
-        held.vault().adopt("seg-1.sup", token, wrapped, None);
-        let seg = held.dir().join("seg-1.sup");
-        for (what, r) in [
-            ("length", len(&seg).map(drop)),
-            ("map", map(&seg).map(drop)),
-        ] {
-            let e = r.expect_err(what);
-            assert_eq!(e.kind(), ErrorKind::InvalidData, "{what}: {e}");
-        }
-        drop(held);
         std::fs::write(&path, &good).unwrap();
         let held = Vault::open(&real, &cipher(1)).unwrap();
         held.vault().adopt("seg-1.sup", token, other, None);

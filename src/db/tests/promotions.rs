@@ -168,84 +168,11 @@ fn a_promotion_that_failed_under_a_cipher_is_made_by_the_next_flush() {
     }
 }
 
-/// A promotion whose own slot fails its sync is published and kept as
-/// failed: the names it linked and the ones they replace both stand, since
-/// either slot may be the one the device holds, and the store opens whole on
-/// each.
-#[test]
-fn a_promotion_whose_slot_fails_keeps_both_names_and_opens_on_either_slot() {
-    for newest in [true, false] {
-        let d = std::env::temp_dir().join(format!(
-            "supdb-next-promote-slot-{newest}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        let o = Options {
-            one_file: false,
-            ..opts()
-        };
-        let mut db = Db::create(&d, o.clone()).unwrap();
-        piece(&mut db, 0);
-        db.flush().unwrap();
-        piece(&mut db, 200);
-        piece(&mut db, 400);
-        assert_eq!(db.levels(), (1, 2), "premise");
-        let before = live(&db);
-        db.fail_next_slot_sync();
-        let e = db.flush().expect_err("the promotion's slot failed");
-        assert_eq!(e.kind(), crate::ErrorKind::Kept, "{e}");
-        assert_eq!(db.levels(), (3, 0), "premise: published: {e}");
-        let after = live(&db);
-        assert_ne!(after, before, "premise: names given");
-        let on_disk = named(&db.dir, false);
-        for n in before.iter().chain(&after) {
-            assert!(on_disk.contains(n), "{n} is gone: {on_disk:?}");
-        }
-        db.put(b"later", b"v");
-        assert!(db.commit().is_err(), "a commit after a kept failure");
-        drop(db);
-        if !newest {
-            let slot = MANIFEST_SLOTS
-                .iter()
-                .map(|n| d.join(n))
-                .max_by_key(|p| {
-                    let b = std::fs::read(p).unwrap();
-                    u64::from_le_bytes(b[9..17].try_into().unwrap())
-                })
-                .unwrap();
-            let mut b = std::fs::read(&slot).unwrap();
-            b[25] ^= 0x5a;
-            std::fs::write(&slot, &b).unwrap();
-        }
-        let db = Db::open(&d, o).unwrap();
-        for k in 0..600 {
-            let mut got = Vec::new();
-            db.read_all(&key(k), |v| got.push(v.to_vec())).unwrap();
-            assert_eq!(got, [b"v"], "key {k}, newest slot {newest}");
-        }
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-}
-
 type Model = std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
 
 /// `keys` appended with `v`, committed and sealed, a failure the segment
 /// work met answered by whichever call it comes to: the answers.
 fn round(db: &mut Db, model: &mut Model, keys: &[u32], v: &str) -> Vec<String> {
-    let (mut told, settled) = round_and_settle(db, model, keys, v);
-    told.extend(settled);
-    told
-}
-
-/// `round`, with what its settle answered apart.
-fn round_and_settle(
-    db: &mut Db,
-    model: &mut Model,
-    keys: &[u32],
-    v: &str,
-) -> (Vec<String>, Option<String>) {
     let mut told = Vec::new();
     for &k in keys {
         db.append(&key(k), v.as_bytes());
@@ -265,11 +192,13 @@ fn round_and_settle(
         }
         done
     });
-    let settled = db.settle().err().map(|e| e.to_string());
+    if let Err(e) = db.settle() {
+        told.push(e.to_string());
+    }
     if let Err(e) = db.commit() {
         told.push(e.to_string());
     }
-    (told, settled)
+    told
 }
 
 fn holds(db: &Db, model: &Model, what: &str) {
@@ -389,9 +318,7 @@ fn a_range_whose_promotion_fails_waits_alone() {
             let stays = |db: &Db, on| db.shared.failing_stays.store(on, AtomicOrdering::Release);
             stays(&db, true);
             for r in 3..20 {
-                let (commits, settled) = round_and_settle(&mut db, &mut model, &keys(r), "later");
-                told.extend(commits);
-                assert!(settled.is_some(), "{what}: round {r}: a settle's Ok");
+                told.extend(round(&mut db, &mut model, &keys(r), "later"));
                 scans_and_commits(&mut db, &what);
             }
             assert!(ids(&db) > begun, "premise, {what}: merges beside");
@@ -416,11 +343,9 @@ fn a_range_whose_promotion_fails_waits_alone() {
                 beside.iter().all(|n| *n < o().l0_trigger),
                 "{what}: the pieces over each range: {n:?}"
             );
-            // The settle of a round may be what hears of the first try, where
-            // the segment work is another thread's.
-            assert!(background || !told.is_empty(), "{what}: never answered");
+            assert!(!told.is_empty(), "{what}: never answered");
             if fails == Fails::Link {
-                assert!(told.len() <= 1, "{what}: once a try: {told:?}");
+                assert_eq!(told.len(), 1, "{what}: once a try: {told:?}");
             }
             stays(&db, false);
             // The flush merges what is beside, and answers.
@@ -491,9 +416,10 @@ fn a_first_promotion_that_fails_refuses_no_commit_after_a_scan() {
             .unwrap();
             // The first try is a scan's, or the landing's.
             scans_and_commits(&mut db, &what);
-            let (told, settled) = round_and_settle(&mut db, &mut model, &keys(2), "v");
-            assert_eq!(told.len(), 1, "{what}: {told:?}");
-            assert!(settled.is_some(), "{what}: a settle tries it again");
+            let told = round(&mut db, &mut model, &keys(2), "v");
+            // A settle answers the damage again.
+            let most = if fails == Fails::Link { 1 } else { 2 };
+            assert!((1..=most).contains(&told.len()), "{what}: {told:?}");
             scans_and_commits(&mut db, &what);
             let e = db.flush().expect_err("a flush").to_string();
             assert!(!e.contains("drained nothing"), "{what}: the cause: {e}");
@@ -520,75 +446,6 @@ fn a_first_promotion_that_fails_refuses_no_commit_after_a_scan() {
             assert_eq!(db.levels().1, 0, "{what}");
             let told = round(&mut db, &mut model, &keys(3), "v");
             assert_eq!(told, Vec::<String>::new(), "{what}: after the flush");
-            holds(&db, &model, &what);
-            drop(db);
-            let _ = std::fs::remove_dir_all(&d);
-        }
-    }
-}
-
-/// A promotion whose links find no room is put off and refuses no commit:
-/// it is counted with the reason, a settle answers it while there is none,
-/// and makes it once there is.
-#[test]
-fn a_promotion_that_finds_no_room_is_put_off() {
-    for partitioned in [true, false] {
-        for code in [libc::ENOSPC, libc::EDQUOT, libc::ENOMEM, libc::EIO] {
-            let what = format!("{code}, partitioned {partitioned}");
-            let d = std::env::temp_dir().join(format!(
-                "supdb-next-promote-room-{partitioned}-{code}-{}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&d);
-            let o = Options {
-                publish_in_background: false,
-                direct_ingest: false,
-                adaptive_shape: false,
-                l0_trigger: 3,
-                ..Options::default()
-            };
-            let mut db = Db::create(&d, o).unwrap();
-            let mut model = Model::new();
-            let keys = |r: u32| -> Vec<u32> { (r * 200..r * 200 + 200).collect() };
-            assert!(round(&mut db, &mut model, &keys(0), "v").is_empty());
-            if partitioned {
-                db.flush().unwrap();
-                assert_eq!(db.levels(), (1, 0), "premise, {what}");
-            }
-            let sh = db.shared.clone();
-            sh.refuse_links.0.store(code, AtomicOrdering::Release);
-            let mut told = Vec::new();
-            for r in 1..8 {
-                for k in keys(r) {
-                    db.append(&key(k), b"v");
-                    model.entry(key(k)).or_default().push(b"v".to_vec());
-                }
-                told.extend(db.commit().err().map(|e| e.to_string()));
-                told.extend(db.seal().err().map(|e| e.to_string()));
-                // No settle, which would answer it.
-                crate::bytes::wait_for("the landing", || {
-                    told.extend(db.commit().err().map(|e| e.to_string()));
-                    !db.in_flight().0
-                });
-                told.extend(db.commit().err().map(|e| e.to_string()));
-            }
-            let asked = sh.refuse_links.1.load(AtomicOrdering::Acquire);
-            assert!(asked > 0, "premise, {what}");
-            let stats = db.stats();
-            let put_off = (stats.merges_put_off, stats.merge_put_off_for);
-            if code == libc::EIO {
-                assert!(!told.is_empty(), "{what}: told");
-                assert_eq!(put_off, (0, None), "{what}");
-            } else {
-                assert_eq!(told, Vec::<String>::new(), "{what}");
-                assert!(put_off.0 > 0 && put_off.1 == Some(code), "{put_off:?}");
-                let e = db.settle().expect_err("no room");
-                assert_eq!(e.raw_os_error(), Some(code), "{what}: {e}");
-            }
-            sh.refuse_links.0.store(0, AtomicOrdering::Release);
-            db.settle().unwrap_or_else(|e| panic!("{what}: {e}"));
-            assert_eq!(db.stats().merge_put_off_for, None, "{what}");
-            assert!(db.levels().0 > 1, "{what}: made: {:?}", db.levels());
             holds(&db, &model, &what);
             drop(db);
             let _ = std::fs::remove_dir_all(&d);

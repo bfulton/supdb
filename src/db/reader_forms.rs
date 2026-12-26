@@ -3,16 +3,6 @@
 
 use super::*;
 
-#[cfg(test)]
-thread_local! {
-    /// A test's: this thread's next settle of a write or more given up at
-    /// its first look and failed past it.
-    pub(super) static SETTLE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// A test's: the cache full at its floor from this thread's next check of
-    /// a publish on, and the bounds of its snapshot's run the check's to walk.
-    pub(super) static CHECK_PRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 impl Reader {
     /// The memtables of `st` noted as the ones this handle's upkeep is
     /// now current over; see `FormsState::over`.
@@ -511,6 +501,19 @@ impl Reader {
         self.shared.trim_begun.load(AtomicOrdering::Acquire)
     }
 
+    /// Whether a step of the upkeep thread's pass is to stop and give
+    /// the forms up, checked where the steps
+    /// loop: an ask found now is noted in `FormsState::abandoned`, and one
+    /// noted before still holds. Two things ask. The writer, where a
+    /// publish kept fewer tables than the look is behind
+    /// (`Db::ask_abandon`), for an ask no scan has made stale -- a stale
+    /// one is cleared. And the pass's own pin, where the tables landed
+    /// since it pinned, each held by nobody but the pass, cost more than
+    /// `Options::upkeep_keep_bytes`: out of core a pass that resolves a
+    /// key a major fault runs for seconds, and the look stays current
+    /// while every table a landing retires waits behind its pin. Only on
+    /// the thread, since the writer's own look drops what was not kept
+    /// for it and its operations pin for one operation.
     /// Whether the writer wants its upkeep back while this pass holds it
     /// (`Options::upkeep_yields`): asked at a pass's steps, so that the
     /// writer waits for a step and not a pass. Off the thread, never.
@@ -567,20 +570,6 @@ impl Reader {
         false
     }
 
-    /// Whether a step of the upkeep thread's pass is to stop and give
-    /// the forms up, checked where the steps
-    /// loop: an ask found now is noted in `FormsState::abandoned`, and one
-    /// noted before still holds. Two things ask. The writer, where a
-    /// publish kept fewer tables than the look is behind
-    /// (`Db::ask_abandon`), for an ask no scan has made stale -- a stale
-    /// one is cleared. And the pass's own pin, where the tables landed
-    /// since it pinned, each held by nobody but the pass, cost more than
-    /// `Options::upkeep_keep_bytes`: out of core a pass that resolves a
-    /// key a major fault runs for seconds, and the look stays current
-    /// while every table a landing retires waits behind its pin. Only on
-    /// the thread, since the writer's own look drops what was not kept
-    /// for it and its operations pin for one operation.
-    ///
     ///
     /// In a store under a cipher every look is a rest as well
     /// (`abandon_slow`), and neither of the two tests a plain store's look
@@ -611,9 +600,10 @@ impl Reader {
     /// `abandon_asked` where the forms' word is not "not asked": an ask a
     /// step noted before, which still holds, or the word of a store under
     /// a cipher (`REST_HERE`), where the look is a rest (`build_rest`).
-    /// The writer's own fill, inside one of its operations, rests as
-    /// long as its commit may and then gives its forms up
-    /// (`writer_rest`). The thread's pass rests between the writer's ask
+    /// The writer's own fill, inside one of its operations, rests and
+    /// gives nothing up: a commit of a batch over every block, filed by
+    /// the commit, was otherwise the store read into the cache under the
+    /// commit's one pin. The thread's pass rests between the writer's ask
     /// and its own pin's, and a cache crowded past the rest and a wait is
     /// one something else holds: the pass gives its forms up as it does
     /// for the tables behind its pin. Every look is between two blocks or
@@ -626,7 +616,7 @@ impl Reader {
         }
         if !self.understudy {
             if self.depth_plain() >= WRITER_OP {
-                return self.writer_rest();
+                let _ = self.build_rest();
             } else if self.outermost() {
                 self.rest_ahead();
             }
@@ -641,47 +631,6 @@ impl Reader {
             return true;
         }
         self.abandon_by_pin(now)
-    }
-
-    /// A look's rest inside one of the writer's own operations, in a store
-    /// under a cipher: `build_rest`, while the writer has worked off what
-    /// its fills have rested (`WriterRests`). Past that, with the cache
-    /// crowded still, and wherever the cache is full at the least its room
-    /// leaves it (`pager::Pager::pressed`), the forms are given up as the
-    /// thread's pass gives its own (`abandon_forms`): the caller's commit
-    /// waits for them, and the reads can do without. Whether they are. The
-    /// first look of a fill comes ahead of the first block it reads.
-    ///
-    /// Without the rest a commit that files over every block reads the
-    /// store into the cache under its one pin; without the bound it waits
-    /// at each block for as long as the readers beside it keep the cache
-    /// full. What a fill given up has not filed reads as filed nowhere:
-    /// the writer's tables go, every form the state publishes as a block
-    /// becomes the mark that says to build it, and neither the forms'
-    /// position nor their completeness moves. A scan builds what it walks,
-    /// and the first commit a scan precedes fills again, or lends its batch
-    /// to the upkeep thread, whose waits no commit pays.
-    pub(super) fn writer_rest(&self) -> bool {
-        let Some(p) = self.shared.pager.as_ref() else {
-            return false;
-        };
-        let pressed = p.pressed();
-        if !pressed && !p.crowded() {
-            // The hold taken anew, and no wait should one come due here.
-            let _ = self.build_rest_unless(|| true);
-            return false;
-        }
-        let mut rests = self.fs().rests.get().look();
-        let give_up = pressed || rests.spent();
-        if give_up {
-            p.gave_up();
-            self.fs().abandoned.set(self.shared.scans_all());
-        } else {
-            let _ = self.build_rest_unless(|| false);
-            rests.rest();
-        }
-        self.fs().rests.set(rests);
-        give_up
     }
 
     /// A look's rest inside a read, in a store under a cipher: where the
@@ -718,16 +667,8 @@ impl Reader {
     /// writer's operation, a caller's read's for a handle's outermost, and
     /// none inside a read's callback, which is lent what that read is.
     pub(super) fn bounds_rest(&self) {
-        if self.understudy {
+        if self.understudy || self.depth_plain() >= WRITER_OP {
             let _ = self.build_rest();
-        } else if self.depth_plain() >= WRITER_OP {
-            // Given up already, the walk goes on to its end, holding
-            // nothing between two keys and waiting at none.
-            if self.abandon_pending() {
-                let _ = self.build_rest_unless(|| true);
-            } else {
-                let _ = self.writer_rest();
-            }
         } else if self.outermost() && self.slot.or(self.pin_slot).is_some() {
             self.read_rest();
         }
@@ -892,8 +833,6 @@ impl Reader {
         self.drop_blocks();
     }
 
-    /// Every cached block dropped, and the flag that says a write need not
-    /// look.
     pub(super) fn drop_blocks(&self) {
         self.shared.forms_events[0].fetch_add(1, AtomicOrdering::Relaxed);
         self.note_freed(self.fs().cache_bytes.get());
@@ -1048,7 +987,7 @@ impl Reader {
             drop(since);
             a.done.set(true);
             if let Some(h) = a.handle.take() {
-                self.join_builder(h);
+                join_builder(h);
             }
         }
         Ok(())
@@ -1067,6 +1006,8 @@ impl Reader {
             .collect()
     }
 
+    /// The canonical form of block `b` of partition `p`, for a
+    /// reader at the table's position; none where the slot is empty.
     /// The log position a canonical form must have been
     /// settled at for this handle to read it, or none where the handle
     /// may not read one at all. A handle with a slot holds the position
@@ -1083,8 +1024,6 @@ impl Reader {
             .load(AtomicOrdering::Acquire)
     }
 
-    /// The canonical form of block `b` of partition `p`, for a
-    /// reader at the table's position; none where the slot is empty.
     pub(super) fn canonical(&self, p: usize, b: usize) -> Option<&Cached> {
         let st = self.state();
         let e = st.forms.get(p)?.get(b)?.load(AtomicOrdering::Acquire);
@@ -1123,6 +1062,11 @@ impl Reader {
         }
     }
 
+    /// The writer installs `form` as block `b` of partition
+    /// `p`'s canonical form, retiring the one it replaces.
+    /// This state's published snapshot, cloned. Called under
+    /// a pin, which is what holds the pointee across the clone: a swap
+    /// beside it retires the old reference rather than dropping it.
     /// A snapshot of the live memtable up to `to`, over this
     /// state, got the cheapest way that is correct: carried forward from
     /// `have` when it is a run of the same state that stops short of
@@ -1238,11 +1182,6 @@ impl Reader {
         }
     }
 
-    /// This state's published snapshot, cloned. Called under
-    /// a pin, which is what holds the pointee across the clone: a swap
-    /// beside it retires the old reference rather than dropping it. None
-    /// with keys filed into it, whatever it says it covers: they may be of
-    /// no commit (`publish_snapshot`).
     pub(super) fn adopt_snapshot(&self) -> Option<std::sync::Arc<Snapshot>> {
         if !self.opts.share_snapshot {
             return None;
@@ -1253,11 +1192,10 @@ impl Reader {
         }
         // SAFETY: published into the state this handle has pinned, and a
         // swap frees what it replaces only past every reader pinned then.
-        let s = unsafe {
+        Some(unsafe {
             std::sync::Arc::increment_strong_count(p);
             std::sync::Arc::from_raw(p as *const Snapshot)
-        };
-        Some(s).filter(|s| s.filed == 0)
+        })
     }
 
     /// Offer a snapshot to the state for the handles that
@@ -1267,14 +1205,8 @@ impl Reader {
     /// its runs copied at a later log position, so the pointer only moves
     /// forward and two handles racing cannot leave the shorter one
     /// published.
-    ///
-    /// Never one with keys filed into it, which are its handle's alone: a
-    /// handle under `Isolation::Dirty`, and the writer, file staged keys,
-    /// and nothing in an ordered run says of its entry that it is staged but
-    /// the count a reader is held to, which `live_len` answers for the
-    /// built run and not for what is filed beside it.
     pub(super) fn publish_snapshot(&self, snap: &std::sync::Arc<Snapshot>) -> bool {
-        if !self.opts.share_snapshot || snap.filed > 0 {
+        if !self.opts.share_snapshot {
             return false;
         }
         let st = self.state();
@@ -1349,9 +1281,6 @@ impl Reader {
     // instructions of every read's end.
     #[inline(never)]
     pub(super) fn sweep_retired_states(&self) {
-        if self.shared.readers.blocks(&self.shared.retired) {
-            return;
-        }
         self.shared
             .retired
             .sweep(|low| self.shared.readers.oldest_for(low));
@@ -1364,8 +1293,7 @@ impl Reader {
     // instructions of every read's end.
     #[inline(never)]
     pub(super) fn sweep_retired_z(&self) {
-        let z = &self.shared.retired_z;
-        if z.len() == 0 || self.shared.readers.blocks(z) {
+        if self.shared.retired_z.len() == 0 {
             return;
         }
         self.shared
@@ -1483,6 +1411,10 @@ impl Reader {
         }
     }
 
+    /// A scan the block path did not serve, counted for the seals
+    /// (`Shared::scans_merged`): the writer's at every scan, a handle's
+    /// once per commit, by the mark the block path keeps for its own
+    /// count, since a scan takes one path or the other within a state.
     /// Whether this scan takes the merge path with no forms kept
     /// (`Options::scan_forms_off_unreused`), the window's share taken at
     /// its start: forms given up where recent scans' start blocks recur
@@ -1643,12 +1575,7 @@ impl Reader {
     /// the keys created since it into side runs the block path does not
     /// read, dropped with everything else, so the block path builds its
     /// own from the memtables as they stand.
-    ///
-    /// At a commit as at a scan, so with the upkeep home first, which the
-    /// commit before may have lent: its pass may be resting for the cache,
-    /// whose evictor waits for what this handle holds of it (`fs_back`).
     pub(super) fn forms_off_leave(&self) {
-        self.fs_back();
         self.forms_drop_all();
         self.fs().forms_off.set(false);
         self.forms_off_now.set(false);
@@ -1711,10 +1638,6 @@ impl Reader {
         }
     }
 
-    /// A scan the block path did not serve, counted for the seals
-    /// (`Shared::scans_merged`): the writer's at every scan, a handle's
-    /// once per commit, by the mark the block path keeps for its own
-    /// count, since a scan takes one path or the other within a state.
     pub(super) fn note_merged_scan(&self) {
         if self.slot.is_some() {
             let now = (self.state().gen, self.mem().committed_log());
@@ -1843,7 +1766,6 @@ impl Reader {
         if self.slot.is_some() || !self.cache_on() {
             return;
         }
-        self.fs_back();
         let st = self.state();
         let mem = self.mem();
         if mem.log_len() != mem.committed_log() {
@@ -1862,8 +1784,7 @@ impl Reader {
             return;
         }
         let moved = self.sync_log();
-        let failed = moved && self.settle_pending().is_err();
-        if self.abandon_forms() || failed {
+        if moved && self.settle_pending().is_err() {
             return;
         }
         // A snapshot the arena cannot be given a block for is none
@@ -1898,13 +1819,6 @@ impl Reader {
     /// records and no more (`check_empty_slots`).
     #[cfg(debug_assertions)]
     pub(super) fn check_published(&self, st: &State, at: usize) {
-        #[cfg(all(test, target_os = "linux", feature = "cipher", feature = "testing"))]
-        if CHECK_PRESSED.take() {
-            self.shared.pager.as_ref().expect("a cipher").press();
-            if let Some((_, snap)) = self.fs().scan_keys.borrow().as_ref() {
-                snap.bounds.forget();
-            }
-        }
         let tables = self.fs().tables.borrow();
         for (p, slots) in st.forms.iter().enumerate() {
             for (b, s) in slots.iter().enumerate() {
@@ -2024,7 +1938,7 @@ impl Reader {
     /// partition, which has the forms in hand.
     pub fn block_state(&self, key: &[u8]) -> Option<(usize, usize, bool, u32, &'static str)> {
         self.await_landing();
-        let _e = self.entered_home();
+        let _e = self.entered();
         // The records of the partition are read below, which a store under
         // a cipher is told at a read's start.
         if attn_paged(self.attn.get()) {
@@ -2508,16 +2422,8 @@ impl Reader {
         if self.settle_due(true) != Some(true) {
             return;
         }
-        // Ahead of the first key resolved, which reads the key index: the
-        // thread's pass has made this look before it came here.
-        if !self.understudy && self.abandon_asked() {
-            self.abandon_forms();
-            return;
-        }
         if let Err(e) = self.fill_forms() {
             self.form_not_made(&e);
-            // It may have been given up before it failed.
-            self.abandon_forms();
         }
     }
 
@@ -2907,14 +2813,7 @@ impl Reader {
             && !self.forms_position_held()
         {
             #[cfg(debug_assertions)]
-            {
-                self.check_published(st, at);
-                // The check walks bounds, whose rests may give up the forms
-                // of a store under a cipher (`writer_rest`).
-                if self.abandon_forms() {
-                    return Ok(());
-                }
-            }
+            self.check_published(st, at);
             st.forms_complete
                 .store(self.fs().tables_complete.get(), AtomicOrdering::Release);
             st.forms_at.store(at, AtomicOrdering::Release);
@@ -4059,11 +3958,6 @@ impl Reader {
     ) -> Result<()> {
         if pending.is_empty() {
             return Ok(());
-        }
-        #[cfg(test)]
-        if SETTLE_FAILS.take() {
-            self.fs().abandoned.set(self.shared.scans_all());
-            return Err(err("injected: a settle given up failed"));
         }
         let np = self.segs().partition_point(|s| s.level > 0);
         // Resolved first, applied in the partition's order. A write's
@@ -5337,6 +5231,17 @@ impl Reader {
         Ok(())
     }
 
+    /// PROTOTYPE: bookkeeping after a memtable write, when the block cache
+    /// is on: a rehash renumbers every slot the snapshot and the lists
+    /// hold, a created key joins the list of keys since the snapshot, and
+    /// while any partition has a table the key joins the writes the next
+    /// scan settles.
+    /// PROTOTYPE: a partition's table, made on its first touch: every
+    /// level-0 piece meeting its range walked once against its block
+    /// boundaries, the snapshot walked once, and the keys created since
+    /// the snapshot filed by block. Before this every block's build
+    /// seeked each of those sources from scratch: on one store of three
+    /// million keys, three microseconds of a seven microsecond build.
     /// The layout of the state's partition `seg` is, or its own blob id
     /// for a segment the state does not hold as a partition.
     pub(super) fn layout_of_seg(&self, seg: &Seg) -> u64 {
@@ -5349,12 +5254,6 @@ impl Reader {
             .unwrap_or_else(|| seg.blob.id())
     }
 
-    /// PROTOTYPE: a partition's table, made on its first touch: every
-    /// level-0 piece meeting its range walked once against its block
-    /// boundaries, the snapshot walked once, and the keys created since
-    /// the snapshot filed by block. Before this every block's build
-    /// seeked each of those sources from scratch: on one store of three
-    /// million keys, three microseconds of a seven microsecond build.
     pub(super) fn make_table(
         &self,
         seg: &Seg,

@@ -55,6 +55,19 @@ pub(super) fn remove_merge_leavings(dir: &Path, taken: &[u64]) {
     }
 }
 
+/// The partitioning merge, run on a background thread.
+///
+/// Every input's keys are walked cheaply, unioned and sorted, then split
+/// into `parts` contiguous ranges; each range is written as one segment
+/// whose fence is its own boundaries, so the result is disjoint and routes
+/// by two comparisons. Values for a key are appended input by input in age
+/// order, which is what keeps a multivalue key's append order intact across
+/// a merge.
+///
+/// The union key list is materialised rather than streamed, because `Blob`
+/// hands out keys through a callback and not an iterator. It is the one
+/// place this milestone spends memory proportional to the store; a
+/// streaming k-way merge is the fix if it ever matters.
 /// Everything a merge needs to know, gathered so the job takes one
 /// argument instead of eight.
 pub(super) struct MergePlan {
@@ -90,11 +103,6 @@ pub(super) struct MergePlan {
     pub(super) zfinish: Option<std::sync::Arc<ZFinish>>,
 }
 
-/// How many ranks of an input a merge's walk passes between two looks at
-/// its ask ahead (`MergeAhead::at`): a few kilobytes of records, against a
-/// window asked half a window ahead.
-pub(super) const AHEAD_EVERY: usize = 64;
-
 /// The merge's second pass asked ahead of itself (`Options::merge_read_ahead_cipher`):
 /// for each input the file offset its asks have reached, moved a window at a
 /// time as the walk's record offset comes within half a window of it
@@ -102,6 +110,11 @@ pub(super) const AHEAD_EVERY: usize = 64;
 /// resident (`Blob::willneed_at`), so that in core a pass costs one
 /// residency probe a window and no advice. The asks and their bytes go to
 /// the store's counters at the drop.
+/// How many ranks of an input a merge's walk passes between two looks at
+/// its ask ahead (`MergeAhead::at`): a few kilobytes of records, against a
+/// window asked half a window ahead.
+pub(super) const AHEAD_EVERY: usize = 64;
+
 pub(super) struct MergeAhead {
     /// Each input's two regions the walk reads in rank order, the records
     /// and the directory that places them, by their frontier of asked
@@ -280,14 +293,6 @@ impl Drop for MergeAhead {
     }
 }
 
-/// The partitioning merge, run on a background thread.
-///
-/// Every input's keys are walked cheaply, unioned and sorted, then split
-/// into contiguous ranges; each range is written as one segment whose
-/// fence is its own boundaries, so the result is disjoint and routes by
-/// two comparisons. Values for a key are appended input by input in age
-/// order, which is what keeps a multivalue key's append order intact
-/// across a merge.
 pub(super) fn compact_job(plan: MergePlan) -> Result<MergeOut> {
     // A merge reads its inputs on a thread of its own, with no slot of the
     // reader table: under a cipher it holds the store's cache for them
@@ -786,7 +791,7 @@ pub(super) fn merge_ranks<R: MergeRest>(
         blobs[i]
             .key_at(r)
             .map(Some)
-            .ok_or_else(|| UnreadInput::error(i, blobs[i].unread_record(r)))
+            .ok_or_else(|| err("segment key walk: a rank the index does not have"))
     };
     let mut cur: Vec<Option<&[u8]>> = Vec::with_capacity(blobs.len());
     for i in 0..blobs.len() {
@@ -953,7 +958,7 @@ pub(super) fn merge_keys<R: MergeRest>(
         if !by_heads {
             let k = blobs[i]
                 .key_at(r)
-                .ok_or_else(|| UnreadInput::error(i, blobs[i].unread_record(r)))?;
+                .ok_or_else(|| err("segment key walk: a rank the index does not have"))?;
             buf.clear();
             buf.extend_from_slice(k);
         }
@@ -1159,6 +1164,8 @@ pub(super) struct Emitter<'a, R: MergeRest> {
     pub(super) opts: &'a SegmentOptions,
     pub(super) sync_every: usize,
     pub(super) inline_max: usize,
+    /// A store kept in one file: each output's index is written ahead of
+    /// the output's sync (`leave`).
     pub(super) pieces: Vec<Piece>,
     pub(super) pi: usize,
     pub(super) r: usize,
@@ -1605,8 +1612,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
     merge_keys(&blobs, &ords, rest, |k, _| {
         slicer.push(k);
         Ok(())
-    })
-    .map_err(|e| UnreadInput::named(e, &dir, &inputs))?;
+    })?;
     let Some((slices, given, total)) = slicer.finish() else {
         return Ok(MergeOut::default());
     };
@@ -1683,57 +1689,37 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
     // The inputs that are partitions: a key none of them holds is one the
     // output's range did not have (`Emitter::fresh`).
     let from_partition: Vec<bool> = inputs.iter().map(|n| n.starts_with("par-")).collect();
-    let mut blocks = vec![crate::flatindex::RunsApart::default(); blobs.len()];
-    // The key's records, one an input that holds it: parsed once, for what
-    // they say of the key and for their values.
-    let mut records = Vec::with_capacity(blobs.len());
     merge_ranks(&blobs, rest, |k, tied| {
-        records.clear();
         let mut start = 0usize;
         let mut live = 0u64;
         for (j, &(i, rank)) in tied.iter().enumerate() {
             if let Some(a) = ahead.as_mut() {
                 a.at(&blobs, i, rank);
             }
-            let Some((_, exts, tail)) = blobs[i].exts_at_full(rank) else {
-                return Err(input_read_failed(
-                    &dir,
-                    &inputs[i],
-                    blobs[i].unread_record(rank),
-                ));
+            let Some((_, exts)) = blobs[i].exts_at(rank) else {
+                return Err(err("segment key walk: a rank the index does not have"));
             };
-            if !blocks[i].takes_all(&exts) {
-                let why = "supdb: two keys name the same bytes of a block";
-                let e = std::io::Error::new(std::io::ErrorKind::InvalidData, why);
-                return Err(input_read_failed(&dir, &inputs[i], e));
-            }
             if exts.iter().any(|e| e.is_tombstone()) {
                 start = j;
                 live = 0;
             }
             live += exts.iter().map(|e| u64::from(e.records())).sum::<u64>();
-            records.push((i, exts, tail));
         }
         if live == 0 {
-            records.clear();
             return em.skip();
         }
         if !tied.iter().any(|&(i, _)| from_partition[i]) {
             em.fresh();
         }
-        let put = em.key(k, |w| {
-            for (i, exts, tail) in &records[start..] {
-                blobs[*i]
-                    .values_of(exts, tail, |v| w.value(v))
-                    .map_err(|e| input_read_failed(&dir, &inputs[*i], e))?;
+        em.key(k, |w| {
+            for &(i, rank) in &tied[start..] {
+                blobs[i]
+                    .values_at(rank, |v| w.value(v))
+                    .map_err(|e| input_read_failed(&inputs[i], e.into()))?;
             }
             Ok(())
-        });
-        // None is held across a step, at which the walk may rest.
-        records.clear();
-        put
-    })
-    .map_err(|e| UnreadInput::named(e, &dir, &inputs))?;
+        })
+    })?;
     steps.step("values");
     if let Some(c) = &counts {
         c.merge_syncs.fetch_add(em.syncs, AtomicOrdering::Relaxed);
@@ -1749,9 +1735,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
     // given, a key short of its values or a rank short of its key, and
     // its outputs replace its inputs: refused here, before they are named.
     vault::check(&dir)?;
-    // Waited for holding nothing, as each output's is (`rest_output`): the
-    // write takes its turn behind any other envelope's.
-    rest.unheld(|| vault::persist(&dir, || Db::with_ords(&out.names)))?;
+    vault::persist(&dir, || Db::with_ords(&out.names))?;
     // The directory's fsync that names the outputs is the caller's, after
     // this returns (`compact_job`), outside the step timed here.
     steps.step("finish");
@@ -1766,10 +1750,9 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
 }
 
 /// A merge's input refused as damaged (`ErrorKind::InvalidData`), by the
-/// merge's open of it or by a read of its records or of their values: its
-/// name and the refusal's words, carried in the merge's error so that its
-/// landing keeps the damage for the store (`Maint::join_merge`) and no merge
-/// reads the input again.
+/// merge's open of it or by a read of its values: its name and the refusal's words, carried in the merge's
+/// error so that its landing keeps the damage for the store
+/// (`Maint::join_merge`) and no merge reads the input again.
 #[derive(Debug)]
 pub(super) struct InputDamage {
     pub(super) name: String,
@@ -1794,61 +1777,22 @@ impl InputDamage {
     }
 }
 
-/// An input's record that a merge's walk of the keys could not read: the
-/// input's place among the walk's, which knows no names, and the reason.
-#[derive(Debug)]
-struct UnreadInput(usize, std::io::Error);
-
-impl UnreadInput {
-    #[cold]
-    #[inline(never)]
-    fn error(i: usize, why: std::io::Error) -> std::io::Error {
-        std::io::Error::new(why.kind(), UnreadInput(i, why))
-    }
-
-    /// `e`, or where it is one of these the failed read of the input it
-    /// names (`input_read_failed`).
-    #[cold]
-    #[inline(never)]
-    fn named(e: std::io::Error, dir: &Path, inputs: &[String]) -> std::io::Error {
-        match e.downcast::<UnreadInput>() {
-            Ok(UnreadInput(i, why)) => input_read_failed(dir, &inputs[i], why),
-            Err(e) => e,
-        }
-    }
-}
-
-impl std::fmt::Display for UnreadInput {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.1.fmt(f)
-    }
-}
-
-impl std::error::Error for UnreadInput {}
-
 /// A merge's read of a value out of the input `name` that failed: the
 /// input's damage, kept as its open's refusal is, where a block did not
 /// read as it was written, and otherwise the error, the input with it.
 #[cold]
 #[inline(never)]
-pub(super) fn input_read_failed(dir: &Path, name: &str, e: std::io::Error) -> std::io::Error {
-    input_failed(dir, "compact", name, e)
+pub(super) fn input_read_failed(name: &str, e: std::io::Error) -> std::io::Error {
+    input_failed("compact", name, e)
 }
 
 /// `input_read_failed`, for the work `what` names: a merge's read, or a
-/// promotion's open of a segment under its new name. The words name it as the
-/// store's messages do (`vault::shown`), and the damage by its own name.
-pub(super) fn input_failed(
-    dir: &Path,
-    what: &str,
-    name: &str,
-    e: std::io::Error,
-) -> std::io::Error {
-    let input = format!("{what} input {}", vault::shown(dir, name));
+/// promotion's open of a segment under its new name.
+pub(super) fn input_failed(what: &str, name: &str, e: std::io::Error) -> std::io::Error {
     if e.kind() == std::io::ErrorKind::InvalidData && !vault::is_sync_failure(&e) {
-        InputDamage::error(name, format!("{input}: {e}"))
+        InputDamage::error(name, format!("{what} input {name}: {e}"))
     } else {
-        vault::context(e, &input)
+        vault::context(e, &format!("{what} input {name}"))
     }
 }
 
@@ -1891,7 +1835,18 @@ pub(super) fn merge_open_inputs<R: MergeRest>(
                 ..Default::default()
             },
         )
-        .map_err(|e| input_failed(dir, what, name, e.into()))?;
+        .map_err(|e| {
+            // Damage the input's own checks found is the input's
+            // (`InputDamage`); any other failure is worded keeping a
+            // failed sync's mark (`vault::context`).
+            let e = std::io::Error::from(e);
+            let input = format!("{what} input {}", vault::shown(dir, name));
+            if e.kind() == std::io::ErrorKind::InvalidData && !vault::is_sync_failure(&e) {
+                InputDamage::error(name, format!("{input}: {e}"))
+            } else {
+                vault::context(e, &input)
+            }
+        })?;
         if let Some(c) = counts {
             let (asks, bytes) = b.open_ahead();
             c.merge_ahead_asks.fetch_add(asks, AtomicOrdering::Relaxed);
@@ -1905,6 +1860,24 @@ pub(super) fn merge_open_inputs<R: MergeRest>(
 
 impl Db {}
 
+/// Where the commit thread's seal time goes. `phase_ns().1` is the sum of
+/// everything `join_seal` does; this says how much of it was waiting for a
+/// seal thread that had not finished when the next seal came due
+/// (`join_wait_ns`, over `blocked_joins` such joins), how much was the
+/// final drain a `flush` performs (`drain_wait_ns`), and how much was
+/// publishing the manifest with its two barriers (`publish_ns`). `joins`
+/// counts seals joined.
+/// `SealWaits` counted where the segment work runs, which may not be the
+/// writer's thread, and the time of each landing and each merge's.
+/// A flush's drain, stamped where its chain crosses a thread or waits
+/// on the device, and printed as one `drainsteps` line on stderr at the
+/// writer's return when `SUPDB_DRAIN_STEPS` is set: microseconds from
+/// the flush's entry to the seal handed over, the seal thread's start,
+/// its segments in place, its fsync done, the segment work's
+/// readable landing begun and done, the seal thread joined, the manifest
+/// published, the drain's decisions done, and the writer back. Off, a
+/// branch per step; what it priced was where a ten-thousand-key drain's
+/// time went between three threads.
 /// This thread's minor faults so far, from `/proc/thread-self/stat`; for
 /// the `finishsteps` line alone.
 // The door (tests/data/door.txt): a /proc read for a trace (G3: Memory).
@@ -2018,15 +1991,6 @@ pub(super) fn finish_steps_on() -> bool {
     switch!("SUPDB_DRAIN_STEPS")
 }
 
-/// A flush's drain, stamped where its chain crosses a thread or waits
-/// on the device, and printed as one `drainsteps` line on stderr at the
-/// writer's return when `SUPDB_DRAIN_STEPS` is set: microseconds from
-/// the flush's entry to the seal handed over, the seal thread's start,
-/// its segments in place, its fsync done, the segment work's
-/// readable landing begun and done, the seal thread joined, the manifest
-/// published, the drain's decisions done, and the writer back. Off, a
-/// branch per step; what it priced was where a ten-thousand-key drain's
-/// time went between three threads.
 pub(super) struct DrainSteps {
     pub(super) on: bool,
     pub(super) epoch: std::time::Instant,
@@ -2106,8 +2070,6 @@ impl DrainSteps {
     }
 }
 
-/// `SealWaits` counted where the segment work runs, which may not be the
-/// writer's thread, and the time of each landing and each merge's.
 #[derive(Default)]
 pub(super) struct SealCounts {
     /// Reads and scans over a store with pieces and no partition made
@@ -2130,10 +2092,6 @@ pub(super) struct SealCounts {
     pub(super) held_landings: AtomicU64,
     pub(super) readable_held: AtomicU64,
     pub(super) looks_held: AtomicU64,
-    /// Retired files whose unlink failed, and those of them owed another
-    /// try (`Maint::unlink_retired`).
-    pub(super) unlinks_failed: AtomicU64,
-    pub(super) unlinks_owed: AtomicU64,
     /// The seal thread's phases, summed over seals: the sort of the frozen
     /// table, the snapshot's build and publish, and the record loop.
     pub(super) seal_sort_ns: AtomicU64,
@@ -2402,19 +2360,12 @@ impl Shared {
     }
 }
 
-/// Where the commit thread's seal time goes. `phase_ns().1` is the sum of
-/// everything `join_seal` does; this says how much of it was waiting for a
-/// seal thread that had not finished when the next seal came due
-/// (`join_wait_ns`, over `blocked_joins` such joins), how much was the
-/// final drain a `flush` performs (`drain_wait_ns`), and how much was
-/// publishing the manifest with its two barriers (`publish_ns`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SealWaits {
     pub join_wait_ns: u64,
     pub drain_wait_ns: u64,
     pub publish_ns: u64,
     pub blocked_joins: u64,
-    /// Seal threads joined, those that had finished among them.
     pub joins: u64,
     /// Manifests written: every publish of the live set.
     pub publishes: u64,

@@ -651,9 +651,6 @@ pub(crate) struct One {
     /// fails it (`ExtFile::grow`).
     #[cfg(test)]
     fail_move: AtomicBool,
-    /// The next read of a file's first page (`head_of`) refused, once.
-    #[cfg(test)]
-    fail_head: AtomicBool,
     /// A test's: run inside a file's sync, after the sync has read how
     /// many writes the file has had and before it returns, which is where
     /// a write beside the sync falls. Taken out of its lock before it runs,
@@ -773,13 +770,8 @@ impl One {
         let path = dir.join(NAME);
         let file = store_open(OpenOptions::new().read(true).write(true), &path)?;
         let mut h = vec![0u8; 16];
-        file.read_exact_at(&mut h, 0).map_err(|e| match e.kind() {
-            ErrorKind::UnexpectedEof => bad(format!("{} is no supdb data file", path.display())),
-            _ => {
-                let words = format!("the head of {} could not be read: {e}", path.display());
-                super::vault::reworded(&e, words)
-            }
-        })?;
+        file.read_exact_at(&mut h, 0)
+            .map_err(|_| bad(format!("{} is no supdb data file", path.display())))?;
         if &h[..8] != MAGIC
             || crate::block::crc32(&h[..12]) != u32::from_le_bytes(h[12..16].try_into().unwrap())
         {
@@ -834,8 +826,6 @@ impl One {
             most: AtomicU64::new(u64::MAX),
             #[cfg(test)]
             fail_move: AtomicBool::new(false),
-            #[cfg(test)]
-            fail_head: AtomicBool::new(false),
             #[cfg(test)]
             mid_sync: Mutex::new(None),
         })
@@ -1395,7 +1385,6 @@ impl One {
     /// here is one of the store's files as any other: the kernel tells it
     /// to no description opened after.
     pub(crate) fn sync(&self) -> Result<()> {
-        super::vault::door_waits("syncs the data file");
         let b = self.sync_begun.fetch_add(1, Ordering::AcqRel) + 1;
         self.failed_sync(FAIL_TABLE)
             .and_then(|()| self.file.with(|f| f.sync_data()))
@@ -1470,6 +1459,14 @@ impl One {
             return Err(Error::from_raw_os_error(libc::ENOSPC));
         }
         Ok(())
+    }
+
+    /// `ExtFile::ride` for the file under `name`, by a caller that has
+    /// closed it.
+    pub(crate) fn ride(&self, name: &str) {
+        if let Some(e) = self.s().names.get(name) {
+            self.rides(e);
+        }
     }
 
     /// `b` made a name of the file `a` names, which loses that name: a
@@ -1556,21 +1553,17 @@ impl One {
     }
 
     /// Whether `name`'s bytes are what a manifest listed for it: its first
-    /// page under the checksum the manifest carried, and the error of a page
-    /// that could not be read. `None` where it is no file of the table.
-    pub(crate) fn on_device(&self, name: &str) -> Option<Result<bool>> {
+    /// page under the checksum the manifest carried. `None` where it is no
+    /// file of the table.
+    pub(crate) fn on_device(&self, name: &str) -> Option<bool> {
         let e = self.s().names.get(name)?.clone();
         let want = match *lock(&e.head) {
             Head::Sum(want) => Some(want),
             Head::Page(_) | Head::Unread => None,
         };
         Some(match want {
-            Some(want) => match self.head_of(&e) {
-                // The data file ends before the page does.
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(false),
-                got => got.map(|got| got == want),
-            },
-            None => Ok(true),
+            Some(want) => self.head_of(&e).is_ok_and(|got| got == want),
+            None => true,
         })
     }
 
@@ -1584,10 +1577,6 @@ impl One {
         let loc = e.loc();
         let n = e.len().min(GRAIN) as usize;
         let mut page = vec![0u8; n];
-        #[cfg(test)]
-        if self.fail_head.swap(false, Ordering::Relaxed) {
-            return Err(Error::from_raw_os_error(libc::EIO));
-        }
         self.file.with(|f| f.read_exact_at(&mut page, loc.base))?;
         Ok(One::head_sum(&page))
     }
@@ -1970,20 +1959,10 @@ impl One {
     /// synced: one file of a copy of the store. `None` where it is no file
     /// of the table.
     pub(crate) fn copy_out(self: &Arc<One>, name: &str, to: &Path) -> Option<Result<u64>> {
-        self.copy_into(name, || OsFile::create_new(to))
-    }
-
-    /// `copy_out` into the file `made` makes once the table has one under
-    /// `name`: a test's is one whose sync fails.
-    fn copy_into(
-        self: &Arc<One>,
-        name: &str,
-        made: impl FnOnce() -> Result<OsFile>,
-    ) -> Option<Result<u64>> {
         let u = self.using(name)?;
         Some((|| {
             let h = ExtFile::over(u, false)?;
-            let out = made()?;
+            let out = OsFile::create_new(to)?;
             let mut buf = vec![0u8; 1 << 20];
             let (mut at, len) = (0u64, h.len());
             while at < len {
@@ -1992,7 +1971,7 @@ impl One {
                 out.write_all_at(&buf[..n], at)?;
                 at += n as u64;
             }
-            out.sync_all().map_err(super::vault::sync_failed)?;
+            out.sync_all()?;
             Ok(len)
         })())
     }
@@ -2284,18 +2263,9 @@ impl ExtFile {
             };
             #[cfg(not(test))]
             let said = e.expect.load(Ordering::Acquire);
-            // A device with no room for what was said may have it for the
-            // write: the file grows from there as one past its room does.
-            let need = up(end, GRAIN);
-            let mut want = up(said.max(end), GRAIN);
+            let want = up(said.max(end), GRAIN);
             let before = s.end;
-            let at = match one.room(&mut s, want, align_for(want)) {
-                Err(e) if no_room_for(&e) && need < want => {
-                    want = need;
-                    one.room(&mut s, want, align_for(want))?
-                }
-                r => r?,
-            };
+            let at = one.room(&mut s, want, align_for(want))?;
             if at + want <= before {
                 one.reused.fetch_add(1, Ordering::Relaxed);
             }
@@ -3134,10 +3104,8 @@ mod tests {
             let end = one.counts().end;
             let f = one.make("seal-2.tmp").unwrap();
             one.expect("seal-2.tmp", 32 << 20);
-            // Of a write the free room cannot take, so that both the
-            // estimate and the write are asked of the device.
-            one.refused_asks.lock().unwrap().extend([code; 4]);
-            let e = f.write_all_at(&bytes(16 << 20, 2), 0).unwrap_err();
+            one.refused_asks.lock().unwrap().extend([code, code]);
+            let e = f.write_all_at(&bytes(4096, 2), 0).unwrap_err();
             assert_eq!(e.raw_os_error(), Some(code), "{e}");
             assert_eq!(
                 (one.counts().end, on_disk(&d)),
@@ -3153,34 +3121,6 @@ mod tests {
             assert_eq!((one.counts().end, on_disk(&d)), (end, end), "grown, {code}");
             one.refused_asks.lock().unwrap().clear();
             f.write_all_at(&bytes(64 << 20, 3), 4096).unwrap();
-            assert_eq!(read(&one, "seal-1.tmp"), bytes(1 << 20, 1));
-        }
-    }
-
-    /// A file's first room where the device has none for what its writer
-    /// said it would hold, and has it for the write: the write's, and more
-    /// as the file grows.
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn a_first_room_refused_at_the_estimate_is_the_writes() {
-        for code in [libc::ENOSPC, libc::EDQUOT, libc::EFBIG] {
-            let d = scratch("first-room");
-            let one = One::create(&d).unwrap();
-            put(&one, "seal-1.tmp", &bytes(1 << 20, 1));
-            let end = one.counts().end;
-            let f = one.make("seal-2.tmp").unwrap();
-            one.expect("seal-2.tmp", 32 << 20);
-            // The estimate with the step ahead, and the estimate alone:
-            // the write fits what the data file has free.
-            one.refused_asks.lock().unwrap().extend([code; 2]);
-            f.write_all_at(&bytes(4096, 2), 0).unwrap();
-            assert!(one.refused_asks.lock().unwrap().is_empty(), "all asked");
-            assert_eq!(f.u.ext.loc().cap, 4096, "the write's room, {code}");
-            assert_eq!(one.counts().end, end, "{:?}", one.counts());
-            f.write_all_at(&bytes(3 << 20, 3), 4096).unwrap();
-            drop(f);
-            let whole = [bytes(4096, 2), bytes(3 << 20, 3)].concat();
-            assert_eq!(read(&one, "seal-2.tmp"), whole);
             assert_eq!(read(&one, "seal-1.tmp"), bytes(1 << 20, 1));
         }
     }
@@ -3477,9 +3417,8 @@ mod tests {
         // A segment no sync has covered is refused.
         let e = one.image(1, &names, &with).unwrap_err();
         assert!(e.to_string().contains("no sync has covered"), "{e}");
-        // Its index rides the segment's sync; one written after it rides
-        // nothing yet, a form file's name standing for any file beside
-        // a segment.
+        // Its index rides the segment's sync; a form file written after
+        // it rides nothing yet.
         let ord = one.make("ord-1.oidx").unwrap();
         ord.write_all_at(&bytes(5000, 10), 0).unwrap();
         ord.ride();
@@ -3495,7 +3434,7 @@ mod tests {
         assert!(one.image(2, &names, &with).is_err());
         seg.sync().unwrap();
         let rows = One::parse(2, &one.image(2, &names, &with).unwrap()).unwrap();
-        assert_eq!(rows.len(), 3, "the third file rode the second sync");
+        assert_eq!(rows.len(), 3, "the form file rode the second sync");
         // A name that is no file of the table is the directory's: left out.
         let rows = One::parse(3, &one.image(3, &["pcs-7.sup".to_string()], &[]).unwrap()).unwrap();
         assert!(rows.is_empty());
@@ -3534,7 +3473,7 @@ mod tests {
             c.free + up(a.len() as u64, GRAIN) + up(b.len() as u64, GRAIN),
             c.end - HEAD
         );
-        assert!(matches!(one.on_device("par-1.sup"), Some(Ok(true))));
+        assert_eq!(one.on_device("par-1.sup"), Some(true));
         // Removing one name of two keeps the file.
         one.remove("par-1.sup").unwrap();
         assert_eq!(read(&one, "par-2.sup"), a);
@@ -3544,11 +3483,7 @@ mod tests {
         one.file
             .with(|f| f.write_all_at(&[0x55u8; 64], at))
             .unwrap();
-        assert!(matches!(one.on_device("par-2.sup"), Some(Ok(false))));
-        // A page that cannot be read says neither.
-        one.fail_head.store(true, Ordering::Relaxed);
-        let e = one.on_device("par-2.sup").unwrap().unwrap_err();
-        assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+        assert_eq!(one.on_device("par-2.sup"), Some(false));
         // Rows that overlap, or lie outside the file, are another file's.
         let mut bad_rows = rows.clone();
         bad_rows.push(("x".into(), rows[0].1 + 4096, 10, 0));
@@ -3773,20 +3708,6 @@ mod tests {
             let e = g.write_all_at(&data, 0).unwrap_err();
             assert!(no_room_for(&e), "{e}");
         }
-    }
-
-    /// A copy out of the data file whose own sync fails answers a failed sync,
-    /// of the failure's kind: `/dev/null` takes the writes and has no fsync.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_copy_out_whose_sync_fails_answers_a_failed_sync() {
-        let d = scratch("copy-out-sync");
-        let one = One::create(&d).unwrap();
-        put(&one, "seg-1.sup", &bytes(5000, 43));
-        let null = || OsFile::options().write(true).open("/dev/null");
-        let e = one.copy_into("seg-1.sup", null).unwrap().unwrap_err();
-        assert!(crate::db::vault::is_sync_failure(&e), "unmarked: {e}");
-        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
     }
 
     /// A move whose copy fails gives back the room it found.

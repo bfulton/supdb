@@ -829,32 +829,6 @@ impl<const N: usize> Wakers<N> {
     }
 }
 
-/// A sleep of `d` of the store's own, to a wake where one comes: `what`
-/// waits, holding nothing of a cipher's cache (`pager::holds_nothing`).
-#[inline(always)]
-pub(super) fn parked(what: &'static str, d: std::time::Duration) {
-    pager::holds_nothing(what);
-    std::thread::park_timeout(d);
-}
-
-/// `parked`, of a sleep nothing ends early.
-#[inline(always)]
-pub(super) fn slept(what: &'static str, d: std::time::Duration) {
-    pager::holds_nothing(what);
-    std::thread::sleep(d);
-}
-
-/// The join of a thread of the store's, the wait held to what `parked`
-/// holds its own to.
-#[inline(always)]
-pub(super) fn thread_joined<T>(
-    what: &'static str,
-    h: std::thread::JoinHandle<T>,
-) -> std::thread::Result<T> {
-    pager::holds_nothing(what);
-    h.join()
-}
-
 /// One thread's wait on a `Wakers`' condition, from `enter` to its drop.
 pub(super) struct Waiting<'a, const N: usize> {
     pub(super) of: &'a Wakers<N>,
@@ -889,7 +863,7 @@ impl<const N: usize> Waiting<'_, N> {
     #[inline(always)]
     pub(super) fn park(&self) {
         self.count_park();
-        parked("waits to be woken", self.of.floor());
+        std::thread::park_timeout(self.of.floor());
     }
 
     /// The floor this wait parks on (`Wakers::floor`).
@@ -1101,6 +1075,15 @@ pub(super) fn stands_in(have: u64, of: u64) -> bool {
     have.saturating_mul(2) >= of
 }
 
+/// The store's segment work: a seal's landing, a merge's and a piece
+/// merge's, a promotion, the manifest that names what is live, and the WAL
+/// files and temp names retired once the manifest covers what they held.
+/// Every change it makes to the live set is published by a
+/// compare-and-swap of the state pointer against whatever is current,
+/// made again over a state another thread published first -- the
+/// writer's publishes change the memtables and nothing this holds -- and
+/// its own handle pins what it reads, so the writer need not be the thread
+/// that runs it.
 /// The thread that makes a pending publish durable beside the seal's fsync
 /// (`Maint::land_readable`, `Options::manifest_pending`): one per segment
 /// work, parked between landings and woken by each. A thread spawned for
@@ -1141,9 +1124,8 @@ impl SyncHelper {
     ///
     /// A refused thread is no failure of the store's, which has every
     /// write it had before it: the syncs are then the caller's own.
-    pub(super) fn spawn(dir: vault::HeldDir, shared: &Shared) -> SyncHelper {
-        let builder = shared.store_thread("supdb-manifest", REFUSE_MANIFEST);
-        SyncHelper::spawn_by(dir, |body| builder.spawn(body))
+    pub(super) fn spawn(dir: vault::HeldDir) -> SyncHelper {
+        SyncHelper::spawn_by(dir, |body| thread_named("supdb-manifest").spawn(body))
     }
 
     /// `spawn`, the thread asked for by `ask`, which a test refuses.
@@ -1217,7 +1199,6 @@ impl SyncHelper {
 
     /// The outcome of the last `start`.
     pub(super) fn wait(&self) -> std::io::Result<()> {
-        pager::holds_nothing("waits for the manifest's syncs");
         self.done
             .recv()
             .map_err(|_| std::io::Error::other("the manifest's sync thread is gone"))?
@@ -1272,53 +1253,18 @@ pub(super) enum Promotion {
 /// a promotion's the partition and the pieces it renames, none planned
 /// again before `until`, and the span that was waited, doubled at each
 /// failure that meets one of them (`Maint::merge_failed`). A flush, which
-/// is asked for the merge, waits for none, nor does a settle.
+/// is asked for the merge, waits for none.
 pub(super) struct FailedMerge {
     pub(super) inputs: Vec<String>,
-    /// A join of small partitions, or a fold of empty ones: optional work,
-    /// which no settle makes again (`Maint::settle_failed`).
-    pub(super) join: bool,
     pub(super) until: std::time::Instant,
     pub(super) span: std::time::Duration,
 }
-
-/// How long a store has been open before the merges it was opened with are
-/// begun (`Maint::plan_at_open`). A store dropped with no `close` throws its
-/// merges in flight away, so one that is opened for a moment, again and
-/// again, wrote the same merges at each of its lives and landed none.
-pub(super) const OPEN_PLAN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// A retired file whose unlink failed (`Maint::unlink_retired`): when it is
-/// tried again, and the wait before that, doubled at each failure from the
-/// failed merges' first wait to their most.
-pub(super) struct UnlinkOwed {
-    pub(super) path: PathBuf,
-    pub(super) at: std::time::Instant,
-    pub(super) wait: std::time::Duration,
-}
-
-/// The unlinks owed that one turn of the segment work tries again.
-pub(super) const UNLINKS_A_TURN: usize = 4;
-
-/// The unlinks owed that are kept to be tried again. The names past it are
-/// counted (`Stats::unlinks_failed`) and left to the next open, which
-/// removes every file no manifest names.
-pub(super) const UNLINKS_OWED_MOST: usize = 1024;
 
 /// The wait before a merge that failed is planned again, at its first
 /// failure and at most.
 pub(super) const MERGE_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
 pub(super) const MERGE_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(64);
 
-/// The store's segment work: a seal's landing, a merge's and a piece
-/// merge's, a promotion, the manifest that names what is live, and the WAL
-/// files and temp names retired once the manifest covers what they held.
-/// Every change it makes to the live set is published by a
-/// compare-and-swap of the state pointer against whatever is current,
-/// made again over a state another thread published first -- the
-/// writer's publishes change the memtables and nothing this holds -- and
-/// its own handle pins what it reads, so the writer need not be the thread
-/// that runs it.
 pub(super) struct Maint {
     /// Its view of the store: a slot of the engine's own, pinned for each
     /// of its operations as the writer's is, and tables of its own it
@@ -1331,8 +1277,6 @@ pub(super) struct Maint {
     /// Files retired for the idle tick to unlink, off the path of whoever
     /// waits for the landing that retired them.
     pub(super) spares: Vec<PathBuf>,
-    /// Retired files whose unlink failed, in the order they were retired.
-    pub(super) unlinks_owed: Vec<UnlinkOwed>,
     /// A merge a flush that does not partition started in the background:
     /// collected at the first commit after it finishes, where a merge the
     /// seals start waits for the next seal, since a store that has stopped
@@ -1508,7 +1452,7 @@ pub(super) struct Maint {
     /// answers it, once. The first, where several failed since.
     pub(super) promotion_due: Option<std::io::Error>,
     /// The inputs a merge refused as damaged, at its open or as it read
-    /// their records or values, or a promotion at its open, with the
+    /// their values, or a promotion at its open, with the
     /// refusal's words (`InputDamage`): the failure is kept, the store's
     /// damage (`StoreChecks::keep`), and a merge planned over one of them
     /// answers it without reading the input again (`start_compact`).
@@ -1593,9 +1537,6 @@ pub(super) struct Maint {
     /// When the store's shortness of memory was last looked at
     /// (`Maint::short_look`).
     pub(super) short_last: Option<std::time::Instant>,
-    /// When the merges the store was opened with are begun, until they are
-    /// (`Maint::plan_at_open`).
-    pub(super) open_plan: Option<std::time::Instant>,
     /// How many of the loop's looks at itself in a row have found nothing
     /// in flight and nothing owed (`Maint::second_look`).
     pub(super) quiet_looks: u32,

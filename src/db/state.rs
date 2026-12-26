@@ -140,6 +140,10 @@ pub(super) struct State {
     /// segments there measured 5% of an in-core scan. Refreshed by
     /// `sort_segs`, which every mutation of `segs` already ends with.
     pub(super) mean_key_bytes: usize,
+    /// The partitions' bytes on disk, refreshed with the segment set: what
+    /// a merge rewrites, and what the seal was sized against before
+    /// `data_bytes`.
+    pub(super) store_bytes: u64,
     /// The partitions' key and value bytes (`Seg::data`), refreshed with
     /// the segment set: what the seal is sized against, so the cadence
     /// does not move when the record format changes the file's density.
@@ -410,6 +414,8 @@ impl Drop for State {
     }
 }
 
+/// What every handle on one store shares: the state, the reader table
+/// the writer frees against, and the mappings' advice mode.
 /// The store-level word that says which form a read takes (`zselect`):
 /// `GATE_RAW`, `GATE_CENSUS` or `GATE_Z`, pinned at the raw form by
 /// `ZPages::Off` and at the compact form by `ZPages::Always`, and moved by
@@ -557,8 +563,6 @@ pub(super) fn z_auto_inert(opts: &Options) -> bool {
     opts.zpages == ZPages::Auto && (!opts.publish_in_background || !cfg!(target_os = "linux"))
 }
 
-/// What every handle on one store shares: the state, the reader table
-/// the writer frees against, and the mappings' advice mode.
 pub(super) struct Shared {
     pub(super) state: crate::sync::AtomicPtr<State>,
     /// The cache a store under a cipher reads its files through
@@ -1270,8 +1274,8 @@ pub(super) struct Shared {
     /// has retired (`Maint::retire_covered`), each noted before the file
     /// is unlinked or renamed, since a durable manifest covers it: the
     /// writer reads the absence of one it tracks as no name owed
-    /// (`Db::guard_names`), and any other absence as a name lost. Taken
-    /// by the writer as it forgets those files (`Db::forget_retired`). A lock
+    /// (`Db::guard_names`), and any other absence as a name lost. Pruned
+    /// by the writer to the names it tracks (`Db::prune_retired`). A lock
     /// the two take for a push or a look and nothing else, as `spare_run`.
     pub(super) retired_names: std::sync::Mutex<Vec<std::ffi::OsString>>,
     /// A test's: the segment work's next sync of the directory for a run's
@@ -1985,12 +1989,6 @@ pub(super) struct RetireList<T> {
     /// and take weakened fail it (`scripts/loom.sh`'s red input
     /// `later-sweep`).
     pub(super) asks: crate::sync::AtomicU64,
-    /// The lowest tag the last sweep kept, zero before any and where another
-    /// sweep was counted beside it: what an
-    /// operation's end asks before it sweeps (`Readers::blocks`). No part of
-    /// the protocol, and so none of the model's atomics: on its word a sweep
-    /// is left out, and nothing is freed.
-    pub(super) kept: std::sync::atomic::AtomicU64,
     /// A test's hold (`Reader::hold_sweep_taken`): a sweep on the upkeep
     /// thread waits with the list taken, past its read of the pins and
     /// before it frees or puts anything back, while `TAKEN_HOLD` is set;
@@ -2026,7 +2024,6 @@ impl<T> RetireList<T> {
             found_taken: crate::sync::AtomicU64::new(0),
             len: crate::sync::AtomicUsize::new(0),
             asks: crate::sync::AtomicU64::new(0),
-            kept: std::sync::atomic::AtomicU64::new(0),
             #[cfg(feature = "testing")]
             taken_hold: std::sync::atomic::AtomicU8::new(0),
         }
@@ -2172,7 +2169,7 @@ impl<T> RetireList<T> {
             #[cfg(feature = "testing")]
             self.taken_held();
             let (mut first, mut last) = (std::ptr::null_mut(), std::ptr::null_mut());
-            let (mut freed, mut kept) = (0, u64::MAX);
+            let mut freed = 0;
             while !p.is_null() {
                 // SAFETY: taken off the list by the swap, so this sweep's
                 // alone.
@@ -2181,8 +2178,6 @@ impl<T> RetireList<T> {
                     drop(unsafe { Box::from_raw(p) });
                     freed += 1;
                 } else {
-                    // SAFETY: as above.
-                    kept = kept.min(unsafe { (*p).epoch });
                     unsafe { (*p).next = first };
                     if first.is_null() {
                         last = p;
@@ -2195,12 +2190,6 @@ impl<T> RetireList<T> {
             if first.is_null() {
                 return;
             }
-            // The lowest tag of what this sweep took, which is the list's
-            // only where no other sweep has a part of it: else none is said,
-            // and the next operation's end sweeps.
-            let alone = self.asks.load(AtomicOrdering::Relaxed) == said;
-            self.kept
-                .store(if alone { kept } else { 0 }, AtomicOrdering::Relaxed);
             self.splice(first, last);
             // Another sweep counted since this one's count found the list
             // in these hands, or came after the put back and has it now:
@@ -2280,7 +2269,6 @@ pub(super) const REFUSE_AHEAD: u8 = 4;
 /// The segment work's own thread, made as the store is (`Db::go_away`):
 /// asked for ahead of the store by `REFUSE_AT_MAKING`.
 pub(super) const REFUSE_MAINT: u8 = 8;
-pub(super) const REFUSE_MANIFEST: u8 = 16;
 
 #[cfg(test)]
 thread_local! {

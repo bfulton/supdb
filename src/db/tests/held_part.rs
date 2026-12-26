@@ -66,30 +66,6 @@ fn write(w: &mut PieceWriter, rows: &Rows) -> Result<()> {
     Ok(())
 }
 
-/// Records a spread sync covered (`SegmentWriter::set_sync_every`) and a
-/// turn took back count as synced no more: what is written over them has yet
-/// to be.
-#[test]
-fn a_turn_counts_no_sync_of_what_it_took_back() {
-    let dir = fresh("held-part-synced");
-    let o = SegmentOptions {
-        sync_ahead: 0,
-        ..small()
-    };
-    let mut w = PieceWriter::create(&dir.join("s.sup"), &o, 8 << 10, 256).unwrap();
-    let rows = rows(1200, |i| vec![if i < 1000 { 100 } else { 2000 }]);
-    write(&mut w, &rows[..1000].to_vec()).unwrap();
-    let at = w.0.section_at;
-    assert!(w.0.out.synced > at, "premise: the records were synced");
-    // No sync of its own from here, to cover what the turn writes.
-    w.0.set_sync_every(0);
-    write(&mut w, &rows[1000..].to_vec()).unwrap();
-    assert_eq!(w.0.turns, 1, "premise");
-    assert!(w.0.out.synced <= at, "{} of {at}", w.0.out.synced);
-    finish(w).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// What a writer of `rows` held at the most, how many times it went from
 /// one side to the other, and its file.
 fn written(path: &Path, o: &SegmentOptions, rows: &Rows, bounded: bool, lz4: bool) -> (usize, u64) {

@@ -748,12 +748,8 @@ pub(super) struct FormsState {
     /// step stops where it is, every caller up to the pass returns, and
     /// the forms are given up where nothing is borrowed
     /// (`Reader::abandon_forms`), the pass's end at the latest, so that
-    /// tables a step left half-settled never go back to the writer. The
-    /// writer's own word where its fill gives up (`Reader::writer_rest`).
+    /// tables a step left half-settled never go back to the writer.
     pub(super) abandoned: std::cell::Cell<u64>,
-    /// What the writer's own looks have rested and worked at one end of its
-    /// log (`Reader::writer_rest`).
-    pub(super) rests: std::cell::Cell<WriterRests>,
     /// `Options::scan_forms_off_unreused`: the start blocks of recent
     /// scans, direct-mapped; the window's scans and the ones whose start
     /// a recent scan's was; and whether this handle keeps no forms.
@@ -945,12 +941,12 @@ pub(super) struct FormsState {
     pub(super) over: std::cell::RefCell<Option<SyncedOver>>,
 }
 
+/// The live and the frozen memtables a handle's upkeep was last current
+/// over; see `FormsState::over`.
 /// Writes awaiting their settle, per table they were read from; see
 /// `FormsState::pending_frozen`.
 pub(super) type PendingFrozen = Vec<(std::sync::Arc<MemTable>, Vec<(u32, u32, bool, u32)>)>;
 
-/// The live and the frozen memtables a handle's upkeep was last current
-/// over; see `FormsState::over`.
 pub(super) struct SyncedOver {
     pub(super) mem: std::sync::Weak<MemTable>,
     pub(super) frozen: Vec<std::sync::Weak<MemTable>>,
@@ -994,7 +990,6 @@ impl FormsState {
             dirty_any: std::cell::Cell::new(false),
             tables_complete: std::cell::Cell::new(false),
             abandoned: std::cell::Cell::new(u64::MAX),
-            rests: std::cell::Cell::new(WriterRests::NONE),
             reuse_ghost: std::cell::RefCell::new(Vec::new()),
             reuse: std::cell::Cell::new((0, 0)),
             forms_off: std::cell::Cell::new(false),
@@ -1113,10 +1108,9 @@ pub struct Db {
     pub(super) wal: Wal,
     pub(super) wal_id: u64,
     /// WAL files a size rotation closed (`Options::seal_rotates_wal` off),
-    /// each synced whole before the next was started or listed in
-    /// `loose_wals` as well, and handed to the next seal's job: every
-    /// record in them is below that seal's end, so its durable landing's
-    /// manifest covers them.
+    /// each synced whole before the next was started, and handed to the
+    /// next seal's job: every record in them is below that seal's end, so
+    /// its durable landing's manifest covers them.
     pub(super) closed_wals: Vec<PathBuf>,
     /// The files size rotations closed with frames the policy had not
     /// synced (`rotate_wal`), which is all that ever puts one here: an open
@@ -1224,6 +1218,8 @@ pub struct Db {
     /// handles (`share`), which is made whole before it is published
     /// (`fresh_table`).
     pub(super) share_flip: std::cell::Cell<bool>,
+    /// Scratch for the run a value would encode as, measured at `append`
+    /// against the inline limit.
     /// An error from leaving order mid-batch, which `append` and `delete`
     /// cannot return: the next `commit` does. Also a rotation's, which
     /// comes after its commit's batch is written and must not be read as
@@ -1233,10 +1229,6 @@ pub struct Db {
     /// which goes with the batch it was part of where that batch is
     /// dropped (`rollback`); any other error kept there is answered.
     pub(super) pending_refusal: bool,
-    /// The shared table, by its number (`SharedTable::uid`), whose refused
-    /// block a batch of the writer's has been refused for
-    /// (`Db::write_shared_own`); zero is no table's.
-    pub(super) refusal_told: u64,
     /// The log is still to say that a run of ordered ingest closed
     /// unsynced before its next frame (`Db::say_loose_run`): the step was
     /// refused, its failure or one before it is in `pending_err`, and the
@@ -1433,9 +1425,6 @@ pub(super) struct StoreLock {
     /// name `LOCK` was removed under the first and made again. Given up
     /// before `LOCK`, so whoever holds `LOCK` finds it free.
     pub(super) dir: Option<vault::File>,
-    /// Whether that `flock` is still to be had, another program holding the
-    /// directory locked shared when it was asked for (`ask_dir`).
-    pub(super) dir_owed: bool,
     /// The process that took the lock.
     pub(super) pid: u32,
 }
@@ -1465,7 +1454,6 @@ impl StoreLock {
                 Ok(()) => {
                     return Ok(StoreLock {
                         dir: None,
-                        dir_owed: false,
                         file: f,
                         pid: std::process::id(),
                     })
@@ -1479,26 +1467,8 @@ impl StoreLock {
     /// clear. Not under a cipher, where a `flock` on the directory is what
     /// the writers of its marker take turns by (`vault::marker_excl`).
     pub(super) fn hold_dir(&mut self, dir: &Path) -> Result<()> {
-        if let Some((f, held)) = vault::lock_dir(dir)? {
-            self.dir_owed = !held;
-            self.dir = Some(f);
-        }
+        self.dir = vault::lock_dir(dir).map_err(|e| StoreLock::refusal(dir, e))?;
         Ok(())
-    }
-
-    /// The directory's lock asked for again where another program had it
-    /// shared: at each log file and each run closed, and each flush.
-    #[inline]
-    pub(super) fn ask_dir(&mut self) {
-        if self.dir_owed {
-            self.ask_owed_dir();
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn ask_owed_dir(&mut self) {
-        self.dir_owed = self.dir.as_ref().is_some_and(|d| d.try_lock().is_err());
     }
 
     pub(super) fn refusal(dir: &Path, e: std::fs::TryLockError) -> std::io::Error {
@@ -1525,7 +1495,6 @@ impl StoreLock {
         Ok(StoreLock {
             file: self.file.try_clone()?,
             dir: None,
-            dir_owed: false,
             pid: 0,
         })
     }
@@ -1673,57 +1642,6 @@ mod store_lock_tests {
         let e = put_back(&dir, made, None, std::io::Error::other("the refusal"));
         assert_eq!(e.to_string(), "the refusal");
         assert!(!dir.exists(), "an empty directory the creation made");
-    }
-
-    /// A refused creation's put back takes what a creation makes and no
-    /// more: a file another program put there after the creation read the
-    /// directory as empty stands with its bytes, and the directory with it.
-    #[test]
-    fn a_put_back_leaves_a_file_another_program_made_meanwhile() {
-        use crate::db::{put_back, Found};
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-lock-beside-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let made = Found {
-            dir: false,
-            lock: false,
-        };
-        let lock = StoreLock::take(&dir).unwrap();
-        for n in ["manifest", "manifest.alt", "wal-00000000", "dir-lost"] {
-            std::fs::write(dir.join(n), b"").unwrap();
-        }
-        std::fs::write(dir.join("notes.txt"), b"mine").unwrap();
-        let e = put_back(&dir, made, Some(lock), std::io::Error::other("the refusal"));
-        assert_eq!(e.to_string(), "the refusal");
-        assert_eq!(super::vault::names(&dir).unwrap(), ["notes.txt"]);
-        assert_eq!(std::fs::read(dir.join("notes.txt")).unwrap(), b"mine");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A put back that fails with a slot still under its name leaves the mark
-    /// of a lost sync of the directory beside it: what stands may be opened as
-    /// a store, over names the refused creation's syncs may have failed for.
-    #[test]
-    fn a_put_back_that_leaves_a_slot_marks_the_directory() {
-        use crate::db::{put_back, Found};
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-lock-marked-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let made = Found {
-            dir: false,
-            lock: false,
-        };
-        let lock = StoreLock::take(&dir).unwrap();
-        std::fs::write(dir.join("manifest"), b"").unwrap();
-        // No file, so its removal is refused.
-        std::fs::create_dir(dir.join("manifest.alt")).unwrap();
-        let e = put_back(&dir, made, Some(lock), std::io::Error::other("the refusal"));
-        assert!(e.to_string().contains("not all put back"), "{e}");
-        assert!(dir.join("manifest").exists(), "premise: a slot stands");
-        assert!(dir.join("dir-lost").exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A forked child that drops its copy of the lock leaves it its
@@ -2202,92 +2120,6 @@ impl<'a> Entered<'a> {
 /// and as far under the marks (`MARKS`) as thirty-one of them nested, a
 /// carry into a mark being read as one: a commit that seals is two deep.
 pub(super) const WRITER_OP: u32 = 1 << 24;
-
-/// What the writer's own fills have rested for the cache of a store under a
-/// cipher and not yet worked off (`Reader::writer_rest`): over all its
-/// commits, since a bound of each commit's own left a load of small ones to
-/// rest as often as it committed.
-#[derive(Clone, Copy)]
-pub(super) struct WriterRests {
-    /// The end of the last rest, or the last look.
-    last: Option<std::time::Instant>,
-    pub(super) owed: std::time::Duration,
-}
-
-/// A test's word for how long this thread's looks have worked and rested, in
-/// place of the clock's, and the rests they made.
-#[cfg(test)]
-#[derive(Clone, Copy)]
-pub(super) struct SaidRests {
-    /// The work ahead of the second look, and ahead of each after it.
-    pub(super) work: [std::time::Duration; 2],
-    pub(super) rest: std::time::Duration,
-    pub(super) made: u32,
-}
-
-#[cfg(test)]
-thread_local! {
-    pub(super) static SAID_RESTS: std::cell::Cell<Option<SaidRests>> =
-        const { std::cell::Cell::new(None) };
-}
-
-impl WriterRests {
-    pub(super) const NONE: WriterRests = WriterRests {
-        last: None,
-        owed: std::time::Duration::ZERO,
-    };
-
-    /// The most that may be owed: one of the waits a look makes, whole
-    /// (`pager::Pager::breathe_unless`), so that a cache that comes back at
-    /// once, again and again, ends no fill.
-    pub(super) const MOST: std::time::Duration = std::time::Duration::from_millis(20);
-
-    /// The time that works off a rest, in rests: over any stretch the
-    /// writer rests one wait and a fifth of the stretch at the most.
-    pub(super) const SHARE: u32 = 4;
-
-    /// A look: a share of the time since the last rest taken off.
-    pub(super) fn look(self) -> WriterRests {
-        let (last, worked) = self.stretch(false);
-        WriterRests {
-            last,
-            owed: self.owed.saturating_sub(worked / Self::SHARE),
-        }
-    }
-
-    /// The rest just made, owed.
-    pub(super) fn rest(&mut self) {
-        let (last, rested) = self.stretch(true);
-        self.last = last;
-        self.owed += rested;
-    }
-
-    /// Now, and the time since the last look or rest ended, which was a
-    /// `rest` or work.
-    #[cfg_attr(not(test), allow(unused_variables))] // read by a test's word
-    fn stretch(&self, rest: bool) -> (Option<std::time::Instant>, std::time::Duration) {
-        let now = std::time::Instant::now();
-        #[cfg(test)]
-        if let Some(mut said) = SAID_RESTS.get() {
-            let long = match rest {
-                true => said.rest,
-                false => said.work[usize::from(said.made > 1)],
-            };
-            said.made += u32::from(rest);
-            SAID_RESTS.set(Some(said));
-            return (Some(now), long);
-        }
-        (
-            Some(now),
-            self.last.map_or_else(Default::default, |t| now - t),
-        )
-    }
-
-    /// Whether no rest is left to take.
-    pub(super) fn spent(&self) -> bool {
-        self.owed >= Self::MOST
-    }
-}
 
 /// The depth past which a handle is given no further cursor: cursors take
 /// no stack, and one forgotten takes nothing at all, so their number has no
@@ -3184,42 +3016,6 @@ impl Reader {
         }
     }
 
-    /// The upkeep home, where an operation of the writer's that is not
-    /// inside another has read nothing yet or keeps nothing it read: its
-    /// wait for the pass in flight holds nothing of the store's files
-    /// (`Reader::unlent`), which the pass may be resting for. Inside
-    /// another -- a handle made in a read's callback -- what that one was
-    /// lent is held, and the pass goes on at its breath's end.
-    #[inline]
-    pub(super) fn fs_back(&self) {
-        if !self.fs_home() {
-            self.fs_back_waited();
-        }
-    }
-
-    /// `entered` for a look at the upkeep itself, which is home behind it.
-    /// The operation first: a look made in a read's callback is then inside
-    /// that read, whose bytes the wait keeps (`fs_back`).
-    pub(super) fn entered_home(&self) -> Entered<'_> {
-        let e = self.entered();
-        self.fs_back();
-        e
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn fs_back_waited(&self) {
-        let _waits = self.inside_none().then(|| self.unlend());
-        self.take_back_fs();
-    }
-
-    /// Whether at most one operation is in progress, the writer's or a
-    /// call's, whatever cursors stand.
-    fn inside_none(&self) -> bool {
-        let calls = self.depth_plain() - self.cursors.get();
-        calls <= 1 || calls == 1 + WRITER_OP
-    }
-
     #[cold]
     pub(super) fn take_back_fs(&self) -> &FormsState {
         if let Some(p) = self.bring_fs_home() {
@@ -3236,9 +3032,6 @@ impl Reader {
     /// This handle's upkeep taken back from the upkeep thread, which has
     /// it, and the panic of a pass that unwound.
     pub(super) fn bring_fs_home(&self) -> Option<ThreadPanic> {
-        if self.inside_none() {
-            pager::holds_nothing("waits for the upkeep in flight");
-        }
         let (fs, unwound) = self.shared.upkeep.take_back();
         if unwound.is_some() {
             self.upkeep_unwound(fs);

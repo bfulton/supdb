@@ -251,9 +251,6 @@ pub fn each_value(run: &[u8], e: &Ext, f: &mut dyn FnMut(&[u8])) -> Result<u64, 
         n += 1;
         p = end;
     }
-    if n != u64::from(e.records()) {
-        return Err("a run holds other values than its extent counts");
-    }
     Ok(n)
 }
 

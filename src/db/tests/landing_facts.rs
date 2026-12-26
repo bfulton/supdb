@@ -54,7 +54,7 @@ fn the_writers_facts_are_the_walks() {
     // the blob finds, for keys it holds and keys it does not: a hint
     // aimed anywhere else would pass every check of what reads answer.
     for k in ["key-00000001", "key-00004999", "nope", "key-99999999"] {
-        let w = walked.key_hash.hash(k.as_bytes()).bits();
+        let w = walked.key_hash.hash(k.as_bytes());
         assert!(
             walked.slot_ask[0] != 0,
             "a segment's index has a slot table"
@@ -68,7 +68,7 @@ fn the_writers_facts_are_the_walks() {
     // word starts a walk that meets a vacant slot first at most keys.
     for i in 0..5000u32 {
         let key = format!("key-{i:08}");
-        let w = walked.key_hash.hash(key.as_bytes()).bits();
+        let w = walked.key_hash.hash(key.as_bytes());
         let tag = ((w >> 56) | 1) & 0xff;
         let [base, mask] = walked.slot_ask;
         let mut s = walked.slot_addr(w).expect("a slot table") - base;
@@ -148,7 +148,7 @@ fn the_hash_halves_agree() {
             let k = k.as_bytes();
             assert_eq!(
                 BlockedBloom::hash(&kh, k),
-                BlockedBloom::finalize(kh.hash(k).bits()),
+                BlockedBloom::finalize(kh.hash(k)),
                 "{}",
                 String::from_utf8_lossy(k)
             );
@@ -158,7 +158,7 @@ fn the_hash_halves_agree() {
         for k in &keys {
             by_key.insert(&kh, k.as_bytes());
         }
-        let hashes: Vec<u64> = keys.iter().map(|k| kh.hash(k.as_bytes()).bits()).collect();
+        let hashes: Vec<u64> = keys.iter().map(|k| kh.hash(k.as_bytes())).collect();
         let by_hash = BlockedBloom::from_key_words(&hashes);
         assert_eq!(by_key.blocks, by_hash.blocks, "inserted by key and by word");
         for n in [0usize, 1, 15, 16, 17, 40, 5000] {
