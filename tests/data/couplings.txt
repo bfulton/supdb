@@ -797,6 +797,10 @@ src/db.rs	the_two_walks_by_the_clock	vault (field or module word)	test	1	stays	t
 src/db.rs	segments	vault::persist	test	1	stays	the inputs of a test's walk get their envelopes where their store is under a cipher
 src/db.rs	a_walk_goes_on_past_what_its_hold_let_go_of	vault::tests	test	1	stays	a merge's walk under a cipher asks again for the keys it holds across what lets go of its hold
 src/db.rs	the_two_walks_by_the_clock	vault::tests	test	1	stays	the measurement of a merge's two walks, in the clear and under a cipher
+src/db.rs	a_ciphers_cache_keeps_a_quarter_of_a_stated_memory_the_others_fill	cipher	test	3	stays	what a cipher's cache keeps of a stated memory, held to what a store under one is given
+src/db.rs	a_ciphers_cache_keeps_a_quarter_of_a_stated_memory_the_others_fill	crypt	test	2	stays	what a cipher's cache keeps of a stated memory, held to what a store under one is given
+src/db.rs	a_ciphers_cache_keeps_a_quarter_of_a_stated_memory_the_others_fill	pager	test	1	stays	what a cipher's cache keeps of a stated memory, held to what a store under one is given
+src/db.rs	a_ciphers_cache_keeps_a_quarter_of_a_stated_memory_the_others_fill	vault::tests	test	1	stays	what a cipher's cache keeps of a stated memory, held to what a store under one is given
 src/db/vault.rs	said	passes(	code	1	stays	an error of a file call shows the file where it lies: a name that passes is its own under a cipher too
 src/db/vault.rs	a_merges_input_with_no_view_yet_is_counted_at_its_length	file name prefix/suffix	test	10	stays	a merge's input the cache has no view of is counted at its length: the test names one segment of a store it opens
 src/db/vault.rs	a_merges_input_with_no_view_yet_is_counted_at_its_length	seg/ord/form ident	test	5	stays	a merge's input the cache has no view of is counted at its length: the test names one segment of a store it opens

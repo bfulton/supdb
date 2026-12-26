@@ -520,6 +520,34 @@ fn a_cache_with_nothing_to_be_granted_asks_for_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A cipher's cache keeps a quarter of a memory stated where the store's
+/// other owners hold all of it, and is counted against them at an eighth.
+#[test]
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+fn a_ciphers_cache_keeps_a_quarter_of_a_stated_memory_the_others_fill() {
+    const MEMORY: u64 = 64 << 20;
+    let dir = fresh("kept-quarter");
+    let opts = Options {
+        memory_budget: Some(MEMORY),
+        encryption: Encryption::Cipher(vault::tests::cipher(7)),
+        ..Options::default()
+    };
+    let db = Db::create(&dir, opts).unwrap();
+    let sh = db.r.shared.clone();
+    let at = AtomicOrdering::Relaxed;
+    let budget = || sh.pager.as_ref().unwrap().counts().budget;
+    let before = budget();
+    assert!(before > MEMORY / 4, "the premise, a cache alone: {before}");
+    sh.own().handles.fetch_add(MEMORY as usize, at);
+    crate::bytes::wait_for("the cache's look at the others", || budget() <= MEMORY / 4);
+    assert_eq!(budget(), MEMORY / 4);
+    assert_eq!(sh.own().plaintext_room(MEMORY, 0), MEMORY / 8);
+    assert_eq!(sh.own().plaintext.load(at), MEMORY / 8, "counted at");
+    sh.own().handles.fetch_sub(MEMORY as usize, at);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The pieces a stated memory allows to stand are of the statement, and
 /// never of what the caches leave the tables: with the tables' top at nothing
 /// and a merge in flight that does not land, the writer goes on past pieces
