@@ -219,201 +219,6 @@ def judged(q):
     return (lower(q) or bool(RATE.search(q))) and not UNPAIRED.search(q)
 
 
-# Measurement only: what each side of the last run read for itself.
-SAID = {}
-
-
-def disk():
-    """Megabytes dirty and under writeback."""
-    with open("/proc/meminfo") as f:
-        kb = {line.split(":")[0]: int(line.split()[1]) for line in f}
-    return f"dirty {kb['Dirty'] / 1024:.0f} writeback {kb['Writeback'] / 1024:.0f} MB"
-
-
-class Trace:
-    """The disk's order of both sides' writes and flushes, and their syncs, by
-    the kernel's own events in an instance of tracefs, counted a run at a
-    time (`commits`, `big_writes`). `why` says why it cannot be had."""
-
-    ROOT = "/sys/kernel/tracing"
-    AT = ROOT + "/instances/supdb-duet"
-    LINE = re.compile(r"^.{16,}?-(\d+)\s+\(\s*([\d-]+)\) \[\d+\]\s+\S+\s+([\d.]+): (\w+)(: |\(| -> )(.*)$")
-    BLOCK = re.compile(r"^\d+,\d+ (\S+) .*?(\d+) \+ (\d+)[ ,]")
-
-    def __init__(self):
-        self.why = self.root(
-            f"mountpoint -q {self.ROOT} || mount -t tracefs nodev {self.ROOT}; mkdir -p {self.AT} && cd {self.AT} && "
-            "echo 0 > tracing_on && echo mono > trace_clock && echo 8192 > buffer_size_kb && echo 1 > options/record-tgid && "
-            "echo 1 > events/block/block_rq_issue/enable && echo 1 > events/block/block_rq_complete/enable && "
-            "for e in fdatasync fsync sync_file_range; do for s in enter exit; do "
-            "echo 1 > events/syscalls/sys_${s}_$e/enable; done; done"
-        )[1]
-        print("host: the disk's order is " + (f"not had: {self.why}" if self.why else "traced"), flush=True)
-
-    @staticmethod
-    def root(script):
-        """What `script` printed as root, and why it failed."""
-        cmd = ["sh", "-c", script] if os.geteuid() == 0 else ["sudo", "-n", "sh", "-c", script]
-        try:
-            p = subprocess.run(cmd, capture_output=True, text=True)
-        except OSError as e:
-            return "", str(e)
-        return p.stdout, None if p.returncode == 0 else (p.stderr.strip()[-200:] or f"exit {p.returncode}")
-
-    def start(self):
-        if not self.why:
-            self.why = self.root(f"cd {self.AT} && echo > trace && echo 1 > tracing_on")[1]
-
-    def stop(self, i, test, said):
-        """Of the run just made: what its line says, and its events kept."""
-        if self.why:
-            return "not traced"
-        text, why = self.root(
-            f"cd {self.AT} && echo 0 > tracing_on && cat trace && grep -hE '^(overrun|dropped)' per_cpu/cpu*/stats"
-        )
-        if why:
-            return f"not traced: {why}"
-        lost = sum(int(n) for n in re.findall(r"^(?:overrun|dropped events): (\d+)", text, re.M))
-        kept = []
-        for line in text.splitlines():
-            m = self.LINE.match(line)
-            if not m:
-                continue
-            side = said["pids"].index(int(m[2])) if m[2].isdigit() and int(m[2]) in said["pids"] else 2
-            if m[4].startswith("block_rq"):
-                b = self.BLOCK.match(m[6])
-                if b and ("W" in b[1] or "F" in b[1]):
-                    kept.append((m[3], "I" if m[4].endswith("issue") else "C", side, m[1], b[1], b[2], b[3]))
-            elif side < 2:
-                kept.append((m[3], ("exit " if ">" in m[5] else "enter ") + m[4][4:], side, m[1]))
-        lost = f"{lost} events lost, " if lost else ""
-        try:
-            return "traced, " + lost + (big_writes(kept) if ":recover:" in test else commits(kept, said["pids"]))
-        except (ValueError, IndexError) as e:
-            return f"traced and not counted: {e!r}"
-
-
-def writes_and_syncs(kept):
-    """[(asked, done, side, thread, kind, sector, sectors)] of the disk, and
-    [(began, ended, side, thread, call)], each in the order they began."""
-    asked, begun, writes, syncs = {}, {}, [], []
-    for e in kept:
-        at = float(e[0])
-        if e[1] == "I":
-            asked[e[5]] = at, e[2], e[3], e[4], int(e[5]), int(e[6])
-        elif e[1] == "C":
-            if e[5] in asked:
-                w = asked.pop(e[5])
-                writes.append((w[0], at, *w[1:]))
-        elif e[1].startswith("enter"):
-            begun[e[3]] = at, e[2], e[3], e[1][6:]
-        elif e[3] in begun:
-            s = begun.pop(e[3])
-            syncs.append((s[0], at, *s[1:]))
-    return sorted(writes), sorted(syncs)
-
-
-def commits(kept, pids, n=300, sectors=200):
-    """Of a load's first store, the ordered one: its commits and its closing
-    flush, a side at a time. A commit is an fdatasync of the process's first
-    thread, from the first that hands over a write of `sectors` or more on."""
-    writes, syncs = writes_and_syncs(kept)
-    # What stood at the disk when each write was handed over.
-    until, stood = ([], [], []), []
-    for w in writes:
-        for u in until:
-            u[:] = [x for x in u if x > w[0]]
-        s = w[2]
-        stood.append((len(until[s]), len(until[1 - s]) if s < 2 else 0, len(until[2]) if s < 2 else 0))
-        until[s].append(w[1])
-    said, logs = [], []
-
-    def told(of):
-        ms = [1e3 * (w[1] - w[0]) for w, _ in of] or [0]
-        return (
-            f"{len(of)} asks, {sum(o[0] > 0 for _, o in of)} beside own (most {max([o[0] + 1 for _, o in of], default=0)}), "
-            f"{sum(o[1] > 0 for _, o in of)} behind the other's, {sum(o[2] > 0 for _, o in of)} behind a third's, "
-            f"{sum('F' in w[4][:1] for w, _ in of)} flushes, at the disk mean {statistics.fmean(ms):.3f} most {max(ms):.1f} ms"
-        )
-
-    for side in (0, 1):
-        own = [(w, o) for w, o in zip(writes, stood) if w[2] == side]
-        calls = [s for s in syncs if s[2] == side and s[3] == str(pids[side]) and s[4] == "fdatasync"]
-        made, at = [], 0
-        for s in calls:
-            while at < len(own) and own[at][0][0] < s[0]:
-                at += 1
-            to = at
-            while to < len(own) and own[to][0][0] <= s[1]:
-                to += 1
-            # From the first big one on, each is one: the kernel splits some.
-            if made or any(w[6] >= sectors and w[3] == str(pids[side]) for w, _ in own[at:to]):
-                made.append((s, own[at:to]))
-        made = made[:n]
-        if len(made) < 2:
-            raise ValueError(f"{len(made)} commits of side {side}")
-        start, end = made[0][0][0], made[-1][0][1]
-        close = min((s[0] for s in calls if s[0] > end), default=end + 0.05)
-        waits = [1e3 * (s[1] - s[0]) for s, _ in made]
-        logs.append([max((w for w, _ in of), key=lambda w: w[6]) for _, of in made if of])
-        said.append(
-            f"{('base', 'head')[side]}: {len(made)} commits in {1e3 * (end - start):.0f} ms, wait mean {statistics.fmean(waits):.3f} "
-            f"most {max(waits):.1f}, between them {(1e3 * (end - start) - sum(waits)) / len(made):.3f} ms, "
-            f"{told([o for _, of in made for o in of])}; closing {1e3 * (close - end):.0f} ms, "
-            f"{told([o for o in own if end < o[0][0] < close])}"
-        )
-    # Where a commit's write of one side and one of the other stood together.
-    met, asked, served, j = 0, 0, 0, 0
-    for h in logs[1]:
-        while j < len(logs[0]) and logs[0][j][1] <= h[0]:
-            j += 1
-        if j < len(logs[0]) and logs[0][j][0] < h[1]:
-            met += 1
-            asked += logs[0][j][0] < h[0]
-            served += logs[0][j][1] < h[1]
-    return "; ".join(said) + f"; commits' writes met {met} times, the base's asked first in {asked} and done first in {served}"
-
-
-def big_writes(kept, sectors=3000):
-    """A reopening's writes of `sectors` or more, their ask and their end in
-    ms from the first. Pieces of one write are one."""
-    whole = []
-    for w in writes_and_syncs(kept)[0]:
-        if w[2] == 2:
-            continue
-        for v in whole[-8:]:
-            if v[2] == w[2] and v[5] + v[6] == w[5] and w[0] - v[1] < 0.02:
-                v[1], v[6] = max(v[1], w[1]), v[6] + w[6]
-                break
-        else:
-            whole.append(list(w))
-    big = [w for w in whole if w[6] >= sectors]
-    if not big:
-        raise ValueError("no big write")
-    return "big writes: " + " ".join(
-        f"{('base', 'head')[w[2]]} {1e3 * (w[0] - big[0][0]):.2f}-{1e3 * (w[1] - big[0][0]):.2f}" for w in big
-    )
-
-
-def syncs_of_the_host(times=((4096, 64), (4 << 20, 16))):
-    """The mean fdatasync of 4 KB and of 4 MB appended, ms, where the stores will lie."""
-    means = []
-    for size, n in times:
-        fd, path = tempfile.mkstemp(prefix="supdb-duet-sync-")
-        try:
-            block, spent = os.urandom(size), 0
-            for _ in range(n):
-                os.write(fd, block)
-                at = time.perf_counter()
-                os.fdatasync(fd)
-                spent += time.perf_counter() - at
-            means.append(1e3 * spent / n)
-        finally:
-            os.close(fd)
-            os.unlink(path)
-    return means
-
-
 def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
     """One process of each of `bins` (base, head): {quantity: [log ratio]}, or
     a `LeftOut` for one that a side says it has no value for.
@@ -453,7 +258,6 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
                     stderr=err,
                 )
         ends = [p.wait() for p in procs]
-        pids = [p.pid for p in procs]
         got, left = [], []
         for side, end in enumerate(ends):
             d = os.path.join(root, str(places[side]))
@@ -469,8 +273,6 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
             # The CPU of a load that only makes the test's store is another test's.
             timed = {q.split()[0] for q in of if RATE.search(q)}
             got.append({q: v for q, v in of.items() if not CPU.search(q) or q.split()[0] in timed})
-        SAID.clear()
-        SAID.update(pids=pids, first=first, place1=places.index(1), got=[dict(g) for g in got])
         # What one side's suite does not record is judged on neither, and
         # `perf` says so; what one side has no value for is no ratio.
         out = {}
@@ -837,9 +639,6 @@ def perf(a, sample=run, pause=time.sleep):
     if not a.tests:
         lately = failed_lately()
         tests = in_order(tests, lately, seed())
-    trace = Trace() if sample is run else None
-    if sample is run:
-        print("host: before the first run " + disk(), flush=True)
     began = time.time()
 
     def left():
@@ -861,24 +660,8 @@ def perf(a, sample=run, pause=time.sleep):
         # Against a base slower by what the change declares. `ran` is given
         # each rate's runs in their order.
         def pairs(i):
-            at, before = time.time(), disk()
-            SAID.clear()
-            if trace:
-                trace.start()
+            at = time.time()
             got = sample([build(a.base, i), build(a.head, i)], test, a.cpu, i)
-            if SAID:
-                side = ("base", "head")
-                cells = "; ".join(
-                    f"{q} base {statistics.fmean(SAID['got'][0][q]):.6g} head {statistics.fmean(SAID['got'][1][q]):.6g}"
-                    for q in sorted(SAID["got"][0].keys() & SAID["got"][1].keys())
-                    if re.search(r" (ops_per_s|open_ms|commit_p99_us)$", q)
-                )
-                order = trace.stop(i, test, SAID)
-                print(
-                    f"run {i} of {test} at {at - began:.1f} s for {time.time() - at:.1f}: "
-                    f"first {side[SAID['first']]}, place 1 {side[SAID['place1']]}; {before}; {cells}; {order}",
-                    flush=True,
-                )
             lengths.ran(test, time.time() - at)
             for q, xs in got.items():
                 if isinstance(xs, LeftOut):
@@ -970,9 +753,6 @@ def perf(a, sample=run, pause=time.sleep):
     # Past the clock only while no test has failed: the verdict is in then.
     while owed and not (slower and over()):
         sit_again()
-    if sample is run:
-        # After the last test: before the first it would empty the disk's queue.
-        print("host: mean fdatasync %.3f ms of 4 KB, %.3f ms of 4 MB" % tuple(syncs_of_the_host()), flush=True)
     print(f"\nperf: {len(done)} of {len(tests)} tests in {(time.time() - began) / 60:.1f} min, {len(slower)} rates slower")
     if bare:
         print(
