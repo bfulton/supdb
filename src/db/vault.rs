@@ -4219,7 +4219,7 @@ impl Vault {
             .is_some_and(|d| match self.one() {
                 // Its place holding what the slot listed there
                 // (`One::on_device`).
-                Some(one) => one.on_device(&d.name()).unwrap_or(false),
+                Some(one) => matches!(one.on_device(&d.name()), Some(Ok(true))),
                 None => self.real.join(d.name()).exists(),
             })
     }
@@ -6024,8 +6024,12 @@ impl File {
     }
 
     /// `drop_held` for a range whose bytes no one is to read, clean pages of
-    /// it asked for first and the rest written back: the writeback's error
-    /// is of bytes no file has, and leaves their pages clean. The pages the
+    /// it asked for first and the rest written back. The writeback's error
+    /// is of those bytes, and leaves their pages clean; or, where the
+    /// filesystem writes back no range and the whole file is synced, it may
+    /// be of a file whose writer opened the data file before it wrote, as
+    /// each does (`ExtFile::over`), and is told it by its own sync, since
+    /// this one was made through another description. The pages the
     /// cache holds after, a byte a page as `pages_cached` has them, and none
     /// where the filesystem has no device behind its cache (`in_memory`);
     /// `None` where they could not be counted.
@@ -7676,7 +7680,9 @@ pub(crate) fn on_device(path: impl AsRef<Path>) -> bool {
         Behind::Vault(v, name) if passes(&name) => v.real().join(name).exists(),
         #[cfg(feature = "cipher")]
         Behind::Vault(v, name) => v.on_device(&name),
-        Behind::One(o, name) => o.on_device(&name).unwrap_or_else(|| path.exists()),
+        Behind::One(o, name) => o
+            .on_device(&name)
+            .map_or_else(|| path.exists(), |r| r.unwrap_or(false)),
     }
 }
 
@@ -9532,22 +9538,24 @@ pub(crate) mod tests {
     #[cfg(feature = "cipher")]
     fn an_index_composed_again_leaves_the_view_over_the_first_reading_the_first() {
         for in_one in [false, true] {
-            let real = dir(&format!("ordagain-{in_one}"));
+            let real = dir(&format!("again-{in_one}"));
             let held = Vault::create(&real, &cipher(4).cache_bytes(4096)).unwrap();
             if in_one {
                 held.vault().keep_in(One::create(&real).unwrap());
             }
             let (d, v) = (held.dir(), held.vault());
+            let (whole, index) = ("par-1.sup", "ord-1.oidx");
+            let made = d.join(format!("{index}.tmp"));
             let first = b"the index as it was, ".repeat(2000);
             let second = b"the index composed again, ".repeat(3000);
-            put(&d.join("par-1.sup"), &b"a segment ".repeat(100));
-            put(&d.join("ord-1.oidx"), &first);
-            let pairs = pair("par-1.sup", Some("ord-1.oidx"));
+            put(&d.join(whole), &b"a segment ".repeat(100));
+            put(&d.join(index), &first);
+            let pairs = pair(whole, Some(index));
             v.persist(&pairs, false).unwrap();
             // A view with nothing of it read yet.
-            let old = map(d.join("ord-1.oidx")).unwrap();
-            put(&d.join("ord-1.oidx.tmp"), &second);
-            rename(d.join("ord-1.oidx.tmp"), d.join("ord-1.oidx")).unwrap();
+            let old = map(d.join(index)).unwrap();
+            put(&made, &second);
+            rename(made, d.join(index)).unwrap();
             v.persist(&pairs, true).unwrap();
             {
                 let _held = v.pager().hold();
@@ -9556,7 +9564,7 @@ pub(crate) mod tests {
                 assert!(got == first, "in one file {in_one}: other bytes");
             }
             v.pager().check().unwrap();
-            assert!(read(d.join("ord-1.oidx")).unwrap() == second);
+            assert!(read(d.join(index)).unwrap() == second);
             drop(old);
             drop(held);
             let _ = std::fs::remove_dir_all(&real);

@@ -700,9 +700,9 @@ pub extern "C" fn supdb_guided_scan(h: u32, rank: u32) -> u32 {
 
 /// The same scan, counting in O(extents) for a fixed-width posting list.
 ///
-/// The one a breakdown panel wants: `supdb_scan_counts` costs a walk over
-/// every posting in the range, and this is bounded by the dictionary instead.
-/// A key whose values are not all `width` bytes is framed with a count of
+/// It costs what `supdb_scan_counts` does, both being linear in the extents
+/// with no block touched, and says of each key whether its values are of one
+/// width. A key whose values are not all `width` bytes is framed with a count of
 /// `u32::MAX` in both halves, so the caller can retry that key with
 /// `supdb_count` rather than abandon the scan. Same framing otherwise.
 ///

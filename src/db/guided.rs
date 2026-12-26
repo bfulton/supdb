@@ -327,7 +327,7 @@ pub fn ordindex(d: &[u8], path: &std::path::Path) {
     }
     let mut b = Vec::new();
     for r in (0..n + 2).step_by(1 + n / 40) {
-        let _ = ix.top_key_at(r, &mut b);
+        let _ = ix.whole_key_at(r, &mut b);
         let _ = ix.whole_key_at(r, &mut b);
         let (mut lo, mut hi) = (Vec::new(), Vec::new());
         let _ = ix.head_bracket(r, &mut lo, &mut hi);
