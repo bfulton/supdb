@@ -844,6 +844,32 @@ fn a_writer_past_its_pieces_goes_on_from_a_merge_that_failed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A store past its pieces' allowance as a settle leaves it: more over its
+/// ranges than their trigger, no merge in flight and no plan owed. A merge
+/// there takes a range.
+fn past_its_pieces_unplanned(name: &str) -> (PathBuf, Db) {
+    let inject = std::sync::Arc::new(ZInject::new());
+    let more = Options {
+        partition_bytes: Some(64 << 10),
+        l0_trigger: 2,
+        merge_bytes_cap: 1,
+        ..Options::default()
+    };
+    let (dir, mut db) = past_its_pieces(name, &inject, more);
+    seal_over_the_keys(&mut db, 0);
+    db.flush().unwrap();
+    (1..3).for_each(|round| seal_over_the_keys(&mut db, round));
+    db.settle().unwrap();
+    let (parts, pieces) = db.levels();
+    assert!(pieces > parts, "the premise, {pieces} pieces over {parts}");
+    let (sh, at) = (&db.r.shared, AtomicOrdering::Relaxed);
+    let room = sh.table_pool.2.as_ref().unwrap();
+    let held = (sh.in_merge.load(at), sh.in_seal.load(at));
+    assert_eq!((held, room.plan_owed.load(at)), ((0, 0), false));
+    assert_eq!(room.plan_asks.load(at), 0);
+    (dir, db)
+}
+
 /// Past the pieces allowed, a merge that is due and that no plan has started
 /// is asked for: a settle's landing plans none, and the seal the writer would
 /// hand is what the next plan would follow. It waits, asking again at each
@@ -851,28 +877,12 @@ fn a_writer_past_its_pieces_goes_on_from_a_merge_that_failed() {
 /// seal adds.
 #[test]
 fn a_writer_past_its_pieces_asks_for_a_merge_nobody_planned() {
-    let inject = std::sync::Arc::new(ZInject::new());
-    let more = Options {
-        partition_bytes: Some(64 << 10),
-        l0_trigger: 2,
-        // A range a merge.
-        merge_bytes_cap: 1,
-        ..Options::default()
-    };
-    let (dir, mut db) = past_its_pieces("pieces-asked", &inject, more);
+    let (dir, mut db) = past_its_pieces_unplanned("pieces-asked");
     let sh = db.r.shared.clone();
     let room = sh.table_pool.2.as_ref().unwrap();
     let at = AtomicOrdering::Relaxed;
-    seal_over_the_keys(&mut db, 0);
-    db.flush().unwrap();
-    (1..3).for_each(|round| seal_over_the_keys(&mut db, round));
-    db.settle().unwrap();
-    let (parts, before) = db.levels();
-    let held = (sh.in_merge.load(at), sh.in_seal.load(at));
-    assert_eq!((held, room.plan_owed.load(at)), ((0, 0), false));
-    assert!(before > parts, "the premise, {before} pieces over {parts}");
+    let before = db.levels().1;
     let waits = room.piece_waits.load(at);
-    assert_eq!(room.plan_asks.load(at), 0);
 
     // The waits' one way out their wake.
     sh.set_wait_floor(std::time::Duration::from_secs(600));
@@ -890,6 +900,40 @@ fn a_writer_past_its_pieces_asks_for_a_merge_nobody_planned() {
     let stand = db.levels().1;
     assert!(stand <= before, "{stand} stand, {before} before the seal");
     db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// And a plan nobody will make is waited for by nobody: the segment work ends
+/// at a panic with the ask still in its queue, and the seal that waits for the
+/// answer is told so.
+#[test]
+fn a_writer_that_asked_for_a_plan_is_answered_by_the_works_panic() {
+    let (dir, mut db) = past_its_pieces_unplanned("pieces-asked-panic");
+    let sh = db.r.shared.clone();
+    let room = sh.table_pool.2.as_ref().unwrap();
+    // The panic queued ahead of the ask, and neither taken until the writer
+    // waits; its one way out its wake.
+    let paused = db.pause_segment_work().expect("a thread of its own");
+    assert!(db.panic_segment_work());
+    sh.set_wait_floor(std::time::Duration::from_secs(600));
+    let parks = sh.room_wakers.counts().0;
+    let (done, over) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let sealed = sealed_over_the_keys(&mut db, 3);
+        let _ = done.send((db, sealed));
+    });
+    crate::bytes::wait_for("the writer's wait for its plan", || {
+        room.plan_asks.load(AtomicOrdering::Acquire) == 1 && sh.room_wakers.counts().0 > parks
+    });
+    drop(paused);
+    let (mut db, sealed) = over
+        .recv_timeout(std::time::Duration::from_secs(50))
+        .expect("the writer waits for a plan of a thread that ended");
+    let kept = sealed.expect_err("a seal behind a panic of the segment work");
+    assert_eq!(kept.kind(), crate::ErrorKind::Kept, "{kept}");
+    db.put(b"k", b"v");
+    assert!(db.commit().is_err(), "and kept");
+    drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
