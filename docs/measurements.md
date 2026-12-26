@@ -945,6 +945,27 @@ not resolve.
 `bench ab --arms supdb,supdb-fitshort --size 10000000 --bound 1342177280 --passes
 load,mixes --ops-div 1 --reps 2`, at `6658da4`.
 
+### A store loaded beside scans in a container
+
+Three million keys of 100-byte values, some 350 MB of records, in a memory group
+of the size named, with nothing stated (`Options::memory_budget`) and no swap. In
+the first row the keys are written three times over at full speed, a commit a
+thousand, beside two handles that scan without a rest. In the second they are
+loaded once and settled, and then keys drawn at random are written at full speed
+for 50 seconds, a commit two hundred, beside two handles that rest a millisecond
+between scans. So the rows are not to be compared with each other. Medians, with
+the range over the runs; the peak is of the process's own memory, anonymous and
+shared. `bench/examples/beside_scans.rs` at `4b7543413`, the two rows by turns:
+
+| Group | Options | Runs | Killed | Peak, MiB | Commits/s | Scans/s | Longest commit, s |
+|---|---|---|---|---|---|---|---|
+| 1,024 MiB | `passes 3000000 3 0 DIR 1000 2 0 0` | 24 | 0 | 804 (688-968) | 594 (479-698) | 8,899 (4,318-23,954) | 0.074 (0.052-0.378) |
+| 276 MiB | `writes 3000000 50 0 DIR` | 24 | 0 | 246 (219-271) | 834 (551-1,019) | 275 (240-433) | 0.387 (0.264-0.448) |
+
+None killed in 24 runs still allows a rate of up to about one in eight. In the
+second row the process's own memory stood 5 MiB under the limit at its highest
+peak, the kernel's memory for it not counted.
+
 ### The block cache's budget grows into the room
 
 The block cache, which holds merged results of scans, takes an eighth of the

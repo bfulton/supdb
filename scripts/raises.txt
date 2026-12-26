@@ -79,7 +79,6 @@ tests/data/couplings.txt	src/db/zfile.rs vault::expect code	0	2	a form file's bu
 tests/data/cost-entries.txt	Blob::read_all_fixed_hashed	0	1	upstream dbc2a2a: the engine's reader of a segment: reached through Reader::read_all and Reader::scan, whose probes count what the engine inlines of it
 tests/data/cost-entries.txt	Blob::slot_table	0	1	upstream dbc2a2a: the key index's slot table for a point read that asks for its slots' lines ahead, reached through Reader::read_all, whose probes count what the engine inlines of it
 tests/data/cost-entries.txt	Db::block_pool_counts	0	1	upstream dbc2a2a: a test seam that reads the memtables' block pool's counts, read by tests, at no key, entry, block or step of an operation
-tests/data/cost-entries.txt	Db::block_pool_misses	0	1	upstream dbc2a2a: a test seam that reads the block pool's misses, read by tests, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Db::block_pool_on	0	1	upstream dbc2a2a: a test seam that reads whether the block pool is on, read by tests, at no key, entry, block or step of an operation
 tests/data/cost-entries.txt	Db::put_batch	0	1	upstream dbc2a2a: a batch of puts pinned once for all of them (upstream dbc2a2a): each is Db::put's path less its pin, which work and land count through Db::put; no probe writes a batch of puts
 tests/data/cost-entries.txt	Db::puts_in_place	0	1	upstream dbc2a2a: a test seam that counts the puts that overwrote in place, read by tests, at no key, entry, block or step of an operation
@@ -576,7 +575,7 @@ tests/data/couplings.txt	src/db.rs crypt test	57	59	the tests of a last key's re
 tests/data/couplings.txt	src/db.rs vault::tests test	39	40	the tests of a last key's read failed once under a cipher: the test names the store's cipher in its options
 tests/data/couplings.txt	src/db.rs cipher code	33	34	what others hold of a store's room leaves shared memory out where its plaintext may be in it, which the platform's reading does not tell apart (Db::room_of)
 tests/data/couplings.txt	src/db.rs crypt code	16	18	what others hold of a store's room leaves shared memory out where its plaintext may be in it, which the platform's reading does not tell apart (Db::room_of)
-tests/data/couplings.txt	src/db.rs unlent/unlend code	27	29	a settle waits for the joins it asked ahead, and the segment work for the builds at its merges' finishes and the crossing's rewarm, which read through the cache: each wait holds no pin
+tests/data/couplings.txt	src/db.rs unlent/unlend code	27	45	every wait of a store's own threads says that it holds nothing of the cache, so that the cache of a store under a cipher gives back beside it: the settle's waits for the builds and the joins it is owed, the writer's fill in a crowded cache and its wait for a landing, the syncs of a rotation, of a slot, of the directory and of an ordered index written behind its landing, and the joins of the builder, of a warm, of a merge and of the thread that frees what replaced states leave
 tests/data/couplings.txt	src/db.rs vault::create_rw_new code	0	1	the file of a caller's held blocks, made only where none stands under its name (HeldBlocks::file_made)
 tests/data/door.txt	cfgout src/lib.rs <file>	0	2	the compile errors of a big-endian target and of one not of 64 bits, which the door's own target builds neither of
 tests/data/couplings.txt	src/bytes.rs vault::unmapped code	0	1	the refusal of a mapping is worded where every refusal is (vault::wanted), in the arm of the mapping's own error alone, which only the call that makes it can tell from the open's before it: worded by the caller, a file that may not be opened was told as a mapping refused
@@ -610,11 +609,9 @@ tests/data/couplings.txt	src/db.rs cipher test	128	137	cipher_looks: the writer'
 tests/data/couplings.txt	src/db.rs crypt test	76	80	cipher_looks: the writer's rests and a commit's wait beside a crowded cache, by the cache's own counts
 tests/data/couplings.txt	src/db.rs pager code	63	64	a commit goes ahead of the readers of a crowded cache: the writer's fill gives itself up there (Reader::writer_rest), a commit that waits for a landing asks the cache to put the merges first (Db::land_seal), and a settle's two waits for the builds it is owed hold nothing of it (Reader::unlent)
 tests/data/couplings.txt	src/db.rs pager test	52	69	cipher_looks: the writer's rests and a commit's wait beside a crowded cache, by the cache's own counts
-tests/data/couplings.txt	src/db.rs unlent/unlend code	27	29	a commit goes ahead of the readers of a crowded cache: the writer's fill gives itself up there (Reader::writer_rest), a commit that waits for a landing asks the cache to put the merges first (Db::land_seal), and a settle's two waits for the builds it is owed hold nothing of it (Reader::unlent)
 tests/data/couplings.txt	src/db.rs vault/pager method code	30	31	a commit goes ahead of the readers of a crowded cache: the writer's fill gives itself up there (Reader::writer_rest), a commit that waits for a landing asks the cache to put the merges first (Db::land_seal), and a settle's two waits for the builds it is owed hold nothing of it (Reader::unlent)
 tests/data/couplings.txt	src/db.rs vault/pager method test	2	4	cipher_looks: the writer's rests and a commit's wait beside a crowded cache, by the cache's own counts
 tests/data/couplings.txt	src/db.rs vault::tests test	50	52	cipher_looks: the writer's rests and a commit's wait beside a crowded cache, by the cache's own counts
-tests/data/couplings.txt	src/db.rs unlent/unlend code	29	30	Db::rotation_barrier waits on the device under the writer's pin as Db::sync_wal does, and says as it does that it holds nothing, so that the cache of a store under a cipher gives back beside it (a_rotations_barrier_holds_nothing_of_the_cache)
 tests/data/couplings.txt	src/db.rs vault::unshared code	0	1	a run's file with a checkpoint's name beside its own is copied before an open finishes it (Db::finish_run)
 tests/data/couplings.txt	src/db/vault.rs seg/ord/form ident test	73	75	a form file gone before its envelope has its name is one more case of the envelopes that fail (an_envelope_that_fails_leaves_no_file)
 tests/data/door.txt	allow src/db.rs SegmentWriter::walk_run_in	0	1	the allow SegmentWriter::walk_run held, moved with its body into the function that takes the file open, for a path of the caller's
@@ -627,7 +624,6 @@ tests/data/couplings.txt	src/db.rs cipher test	137	140	three tests of cipher_loo
 tests/data/couplings.txt	src/db.rs crypt test	80	87	the same tests, which give their stores a cipher; a failed input named by no key under a cipher
 tests/data/couplings.txt	src/db.rs pager code	51	63	every wait of the store's own threads asks the cache's checked count whether it holds anything (pager::holds_nothing); a snapshot's pin counted out of the thread that took it, and in again as it is let go
 tests/data/couplings.txt	src/db.rs pager test	69	79	a bounds walk's rest that gives its fill up, beside an evictor a test holds, and the chunks that walk's own thread decrypts; the cache pressed to its floor by a test, and a litmus's pin given up by another thread than took it; the test of that count, and a seam that presses the cache
-tests/data/couplings.txt	src/db.rs unlent/unlend code	30	46	the waits of the store's own threads that did not say that they hold nothing of the cache say so; the joins of the builder and of a warm, and a rotation's zeroes, say that they hold nothing of the cache
 tests/data/couplings.txt	src/db.rs vault (field or module word) test	0	3	an open's looks at the vault's table, by its count; a merge's walk under a cipher asks again for the keys it holds across what lets go of its hold; the measurement of a merge's two walks, in the clear and under a cipher
 tests/data/couplings.txt	src/db.rs vault/pager method test	4	7	an open's looks at the vault's table, by its count; a cache asked whether it is crowded, for a bounds walk's rest beside an evictor a test holds
 tests/data/couplings.txt	src/db.rs unlent/unlend test	0	1	a test that waits for the evictor to stand gives up what it was lent first
@@ -782,12 +778,10 @@ tests/data/couplings.txt	src/db.rs cipher test	118	120	the tests of what a pin k
 tests/data/couplings.txt	src/db.rs crypt test	70	72	the tests of what a pin keeps run in the clear and under a cipher: their one helper names the store's cipher in its options
 tests/data/couplings.txt	src/db.rs vault::tests test	45	46	the tests of what a pin keeps run in the clear and under a cipher: their one helper names the store's cipher in its options
 tests/data/sleeps.txt	src/db.rs a_paced_commits_wait_has_an_end_until_the_backlog_has_none	0	2	the wait's most is a wall-clock bound (PACE_WAIT_MOST): one sleep holds the thread past it, for a commit that must wait on, and the other ends a wait that has no end, which only a wrong build has
-tests/data/couplings.txt	src/db.rs unlent/unlend code	29	30	the close joins the thread that frees what replaced states leave with the writer's operation pinned: the join holds no pin, as the segment work's a few lines on
 tests/data/couplings.txt	src/db.rs cipher test	114	118	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache
 tests/data/couplings.txt	src/db.rs crypt test	66	70	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache
 tests/data/couplings.txt	src/db.rs pager test	79	99	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache; cipher_looks: a commit beside a full cache of a room, held to the bytes its thread put there; a test's rest of a merge's walk, which has the cache give back all it can as the hold is let go; a merge's walk under a cipher asks again for the keys it holds across what lets go of its hold; the measurement of a merge's two walks, in the clear and under a cipher; what a cipher's cache keeps of a stated memory, held to what a store under one is given
 tests/data/couplings.txt	src/db.rs vault::tests test	43	45	a store under a cipher ends on its closer's thread and never on its cache's evictor: two tests name the store's cipher in their options, and one waits on the store's cache
-tests/data/door.txt	thread src/db.rs *	99	100	a freeze under a stated memory waits, a tenth of a second at most, for a landed table to be freed, asleep between its looks (Db::landed_let_go), and its test holds one from a thread of its own
 tests/data/couplings.txt	src/db/vault.rs passes( code	28	29	an error of a file call says the file's place in the directory (vault::said)
 tests/data/door.txt	allow src/db.rs Db::create_in	0	1	the body of Db::create, whose allowance this was, under a generic path's name
 tests/data/door.txt	allow src/db.rs Db::checkpoint_to	0	1	the body of Db::checkpoint, whose allowance this was, under a generic path's name
@@ -816,4 +810,67 @@ tests/data/couplings.txt	src/db.rs crypt test	104	107	slot_words: every word of 
 tests/data/couplings.txt	src/db.rs vault::tests test	60	61	slot_words: every word of a slot sealed again under the store's key by the vault's seam
 tests/data/couplings.txt	src/db.rs vault::shown code	5	6	the open's refusal of a slot that names a segment ending past what it covers names the segment by its label under a cipher
 tests/data/hidden.txt	Options::ords_behind	0	1	a segment's ordered index written behind its landing: off in the tests that hold a landing with its index, and the arm the suite is to price the shape by
-tests/data/couplings.txt	src/db.rs unlent/unlend code	44	45	an ordered index written behind its landing waits on the device holding nothing of the cache
+tests/data/couplings.txt	src/db.rs vault::rows_stand code	0	1	in one file an upgrade asks for the older slot's segments at the places that slot lists
+tests/data/hidden.txt	Db::block_pool_counts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::blocks_built	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::build_kinds	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::canonical_tries	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::convert_us	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::copy_packs	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::copy_patches	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::copy_starts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::dir_prefetches	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::form_takes	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::forms_by_partition	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::forms_cloned	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::forms_events	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::forms_off_counts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::forms_off_stale_exits	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::forms_walks	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::frozen_sorts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::heads_owned_counts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::in_flight	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::lazy_cuts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::mapped_by_length	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::mapped_by_site	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::mapped_bytes	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::memory_census	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::patch_asks	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::puts_in_place	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::reader_scans	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::retired_states	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::scan_phases	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::seal_waits	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::seeks_planned	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::settle_ahead_asks	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::settle_built	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::settle_density	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::settle_refusals	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::settle_shed	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::share_counts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::share_populated	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::shares	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::snapshot_builds	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::snapshot_extends	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::snapshot_refreshes	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::snapshots_stood	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::sweep_shortcuts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::upkeep_counts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::wal_ahead_counts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::wal_held	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Db::wide_walks	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::block_cache_bytes	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::canonical_forms	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::dir_prefetches	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::forms_by_partition	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::memory_census	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::merge_ahead	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::merge_key_sources	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::ord_point_reads	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::pieces_aligned	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::point_lean_reads	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::point_live_ended_reads	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::point_placed_reads	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::seal_threshold	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::zpage_counts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	Reader::zpage_heat	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable

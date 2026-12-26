@@ -725,7 +725,8 @@ mod lockfree;
 #[path = "db/tests/owed_slot.rs"]
 mod owed_slot;
 
-#[cfg(test)]
+// Elsewhere none is owed (`OrdsOwed::new`).
+#[cfg(all(test, target_os = "linux"))]
 #[path = "db/tests/ords_room.rs"]
 mod ords_room;
 

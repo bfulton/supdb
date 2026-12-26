@@ -1,26 +1,21 @@
-//! What a segment's head reserve needs, computed rather than guessed.
+//! What a segment's head reserve needs, computed before its first key is
+//! written.
 //!
 //! `SegmentWriter::set_head_reserve` leaves room after the superblock page for
 //! the block table, the key section's checksum row, and copies of the fence
 //! and the directory, so a reader whose first probe covers the reserve opens
-//! and plans without a second round trip. The size has to be chosen before the
-//! first key is written, which is why it used to be a guess with a floor under
-//! it -- and a floor is wrong in both directions. Too small and the pieces
-//! that do not fit go after the data, which costs the sparse reader a round
-//! trip; too large and every segment carries zeroes it will never use. Neither
-//! is an error, and that is the point: a wrong reserve is visible as size or
-//! as latency, never as a fault, which is the shape of defect this repository
-//! keeps a list of.
+//! and plans without a second round trip. A reserve too small sends the
+//! pieces that do not fit behind the data, which costs a sparse reader a
+//! round trip; one too large leaves zeroes in the file. Neither is an error.
 //!
-//! So the size is computed. [`Planner`] accumulates the answer one key at a
-//! time, holding aggregates rather than the input, for a caller that streams
-//! its records and will not hold them. [`for_lengths`] is that planner over a
-//! slice, for a caller that has one. [`from_totals`] answers with an upper
-//! bound for a caller that knows only totals. All three return the
-//! [`Reserve`] broken into its four pieces, because the last of them is a
-//! decision: the directory copy costs four bytes a key and buys a lookup that
-//! plans with no second wave, and only the caller knows whether its readers
-//! are paying for round trips or for bytes.
+//! [`Planner`] accumulates the size one key at a time, holding aggregates
+//! rather than the input, for a caller that streams its records.
+//! [`for_lengths`] is that planner over a slice, for a caller that has one.
+//! [`from_totals`] answers with an upper bound for a caller that knows only
+//! totals. All three return the [`Reserve`] broken into its four pieces,
+//! because the last of them is a decision: the directory copy costs four
+//! bytes a key and buys a lookup that plans with no second wave, and only the
+//! caller knows whether its readers pay for round trips or for bytes.
 //!
 //! **None of the layout arithmetic lives here.** Where the key section's
 //! regions land comes from [`crate::flatindex::section_layout`], which

@@ -627,6 +627,11 @@ pub(super) struct Room {
     /// made due is about to be started, or found not to be
     /// (`Db::pieces_past`).
     pub(super) plan_owed: std::sync::atomic::AtomicBool,
+    /// The writer has asked for a plan and has no answer yet
+    /// (`Db::plan_asked`), apart from the mark above, which any plan clears,
+    /// one begun before the writer asked among them. And how often it has.
+    pub(super) plan_asked: std::sync::atomic::AtomicBool,
+    pub(super) plan_asks: AtomicU64,
     /// The readings that left a top under `SEAL_CAP_FLOOR`: a bound that
     /// does not fit a table beside the store's standing owners, which is
     /// counted and not squeezed for; a table is sealed no smaller than the
@@ -676,6 +681,9 @@ pub(super) struct PiecesOwed {
     /// The pieces standing as the wait began, with those the tables then
     /// frozen will add.
     pub(super) from: usize,
+    /// The merges landed when this wait last asked for a plan: asked for once
+    /// a landing, so that a merge due and refused is not waited for.
+    pub(super) asked: Option<u64>,
 }
 
 impl PiecesOwed {
@@ -733,6 +741,8 @@ impl Default for Room {
             hi_pieces: AtomicUsize::new(0),
             hi_held: AtomicU64::new(0),
             plan_owed: std::sync::atomic::AtomicBool::new(false),
+            plan_asked: std::sync::atomic::AtomicBool::new(false),
+            plan_asks: AtomicU64::new(0),
             // Set where the store is made, which knows its mode
             // (`Options::room`).
             piece_bytes: 0,
@@ -851,6 +861,7 @@ impl Room {
             until: handed.checked_add(price).unwrap_or(handed),
             seal,
             from: pieces + frozen * seal,
+            asked: None,
         }
     }
 
@@ -1369,15 +1380,14 @@ pub(super) struct MemTable {
     /// word points at with `SLIM_FAT`.
     pub(super) slim_entries: bool,
     pub(super) slim: Slab<u64>,
-    /// With `refs`, the second staging arena: a value stays a copy until
-    /// the writer's buffer has carried its record to the file, which is a
-    /// piece of a megabyte at a time, so the chunks of several commits
-    /// wait in an arena together. The writer fills one arena to about a
-    /// piece and turns to the other; an arena is reset -- its pages
-    /// reused -- once no head names a chunk in it and every reader pinned
-    /// before its last chunk was converted has gone, as an index is
-    /// retired (`upkeep_staging`). A head says which arena with
-    /// `REF_ARENA2`.
+    /// With `refs`, the second staging arena: a value stays a copy until the
+    /// writer's buffer has carried its record to the file, which is a piece
+    /// of a megabyte at a time, so the chunks of several commits wait in an
+    /// arena together. The writer fills one arena to about a piece and turns
+    /// to the other; an arena is reset -- its pages reused -- once no head
+    /// names a chunk in it and every reader pinned before its last chunk was
+    /// converted has gone, as an index is retired. A head says which arena
+    /// with `REF_ARENA2`.
     pub(super) vals2: ByteArena,
     pub(super) keys: ByteArena,
     pub(super) vals: ByteArena,
@@ -4657,7 +4667,7 @@ pub(super) struct Slot {
     /// the raw form as the fence says.
     pub(super) znopage: AtomicU64,
     /// The memo's hits and misses on this handle's thread, taken at each
-    /// dispatch (`zfile::memo_take`).
+    /// dispatch.
     pub(super) zmemohits: AtomicU64,
     pub(super) zmemomisses: AtomicU64,
     /// The point reads' counts from the memo (`zfile::PointCounts`):
@@ -5349,7 +5359,7 @@ impl Readers {
         s.page.store(to, AtomicOrdering::SeqCst);
     }
 
-    /// Whether `slot` says it holds nothing of any file (`page_idle`).
+    /// Whether `slot` says it holds nothing of any file (`page_idle_at`).
     pub(super) fn page_is_idle_at(&self, s: &Slot) -> bool {
         s.page.load(AtomicOrdering::Relaxed) == u64::MAX
     }
@@ -5370,7 +5380,7 @@ impl Readers {
         self.page_set_at(s, u64::MAX);
     }
 
-    /// The end of `page_idle`: what the reader is lent from here it holds.
+    /// The end of `page_idle_at`: what the reader is lent from here it holds.
     pub(super) fn page_back(&self, slot: usize) {
         self.page_back_at(&self.slots[slot]);
     }

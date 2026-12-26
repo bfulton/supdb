@@ -97,6 +97,7 @@ impl Maint {
                 MaintJob::Ask(_, reply) => {
                     let _ = reply.send(Err(internal("the store is closing")));
                 }
+                MaintJob::Plan => {}
                 #[cfg(feature = "testing")]
                 MaintJob::Pause(..) | MaintJob::Panic => {}
             }
@@ -140,6 +141,7 @@ impl Maint {
                 Ok(MaintJob::Ask(_, reply)) => {
                     let _ = reply.send(Err(internal("the store's segment work has stopped")));
                 }
+                Ok(MaintJob::Plan) => {}
                 #[cfg(feature = "testing")]
                 Ok(MaintJob::Pause(..) | MaintJob::Panic) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
@@ -205,6 +207,10 @@ impl Maint {
                 if drained {
                     self.flush_answered = Some(std::time::Instant::now());
                 }
+            }
+            MaintJob::Plan => {
+                self.plan_for_writer();
+                drop(op);
             }
             #[cfg(feature = "testing")]
             MaintJob::Pause(..) => unreachable!("taken by the loop, before a pin"),
@@ -974,16 +980,16 @@ impl Maint {
         done.map_err(|e| self.front_failed(e))
     }
 
-    /// Everything of the front seal's readable landing that shows nothing
-    /// to a reader, made once its segments are in place and beside their
-    /// syncs: the segments opened, over pages the kernel still holds, and
-    /// their names in the directory synced. Where a table's flush is answered
-    /// ahead of that the names' sync goes to a thread (`names_begin`), so that
-    /// a read which asks for the segments from memory (`Reader::ask_copy`) does not
-    /// wait for the device: they are then opened again, copied
-    /// (`landing_copy`), and published ahead of it.
-    /// Dropped where a sync of the segments fails before they are
-    /// published, and the table answers for good.
+    /// Everything of the front seal's readable landing that shows nothing to
+    /// a reader, made once its segments are in place and beside their syncs:
+    /// the segments opened, over pages the kernel still holds, and their
+    /// names in the directory synced. Where a table's flush is answered ahead
+    /// of that the names' sync goes to a thread (`names_begin`), so that a
+    /// read which asks for the segments from memory (`Reader::ask_copy`) does
+    /// not wait for the device: they are then opened again, copied
+    /// (`landing_copy`), and published ahead of it. Dropped where a sync of
+    /// the segments fails before they are published, and the table answers
+    /// for good.
     fn open_front(&mut self) -> Result<()> {
         let Some(front) = self.sealing.front() else {
             return Ok(());
@@ -2560,6 +2566,25 @@ impl Maint {
                 self.plan_answered(room);
             }
         }
+    }
+
+    /// The plan a writer that waits for the pieces asked for
+    /// (`Db::plan_asked`), and the writer woken to read what it started. A
+    /// seal between its phases is left to its landing, whose plan this is:
+    /// a promotion made here would name its segments in a manifest first.
+    #[cold]
+    #[inline(never)]
+    fn plan_for_writer(&mut self) {
+        if !self.seal_between_phases() {
+            SealCounts::add(&self.shared.seal_counts.plans, 1);
+            if let Err(e) = self.plan_and_join(self.opts.l0_trigger.max(1)) {
+                self.post(e);
+            }
+        }
+        if let Some(room) = &self.shared.table_pool.2 {
+            room.plan_asked.store(false, AtomicOrdering::Release);
+        }
+        self.shared.room_wakers.wake();
     }
 
     #[cold]

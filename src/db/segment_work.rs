@@ -18,6 +18,19 @@ pub(super) struct MaintAway {
     pub(super) handle: Option<std::thread::JoinHandle<()>>,
 }
 
+impl MaintAway {
+    /// `job` handed to the thread, and the thread woken for it after, as its
+    /// look before a sleep with no deadline takes for granted
+    /// (`Maint::second_look`). Whether there was one to hand it to.
+    pub(super) fn hand(&self, job: MaintJob) -> bool {
+        let sent = self.tx.as_ref().is_some_and(|tx| tx.send(job).is_ok());
+        if let Some(t) = &self.thread {
+            t.unpark();
+        }
+        sent
+    }
+}
+
 /// What a seal's thread says of its segments as it goes: their names once
 /// every one is written whole and in place, which the segment work opens
 /// and shows nobody, then that every sync of them has returned `Ok`, which
@@ -576,6 +589,9 @@ pub(super) enum MaintJob {
     Seal(SealJob),
     /// Something the writer waits for, answered down the sender.
     Ask(MaintAsk, std::sync::mpsc::Sender<Result<()>>),
+    /// A plan of the merges, for a writer that waits for the pieces with one
+    /// due and none in flight (`Db::plan_asked`), answered in the room.
+    Plan,
     /// A test's (`Db::pause_segment_work`): the thread says it is here and
     /// waits, holding nothing, until the second channel's sender drops.
     #[cfg(feature = "testing")]
@@ -1428,10 +1444,9 @@ pub(super) struct Maint {
     /// it; the open reads it from the manifest it took and hands it here
     /// with the manifests it wrote itself counted.
     pub(super) manifest_seq: u64,
-    /// The store's table of the files it keeps in its data file, where it
-    /// is kept in one (`Options::one_file`): told each manifest the device
-    /// holds (`slot_durable`), which is what frees the room no manifest
-    /// from it on lists.
+    /// The store's table of the files it keeps in its data file, where it is
+    /// kept in one (`Options::one_file`): told each manifest the device
+    /// holds, which is what frees the room no manifest from it on lists.
     pub(super) one: Option<std::sync::Arc<onefile::One>>,
     /// What the last look that found nothing left to do had read
     /// (`one_look`): the table's count of what could give it a file to

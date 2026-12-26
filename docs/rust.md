@@ -161,10 +161,11 @@ nothing staged after, and keeps what a rollback drops while it is under way.
   `open`, with the directory as found, and so is a log cut short of a commit that
   a page it kept names. Damage among the commits of the last sync reads as the
   log's end, as a torn write does.
-- Damage that takes a commit together with everything written after it, such as a
-  file cut short or its end zeroed, reads as the end as well: the open answers
-  `Ok` without those commits, acknowledged ones among them, since nothing left on
-  the disk says they were there.
+- Damage that takes a commit together with everything written after it, such as
+  a file cut short, its end zeroed, or one sector lost that the last two commits
+  share, reads as the end as well: the open answers `Ok` without those commits,
+  acknowledged ones among them, since nothing left on the disk that can be
+  checked says they were there.
 - Both hold for the log and for the file an ordered load writes.
 - The manifest's second slot is there for a slot torn by a crash, and is no
   second copy against damage. Where the newer slot is damaged later, the open
@@ -192,23 +193,31 @@ so v0.1.0 then refuses the store: keep a copy if you may go back. A store of any
 other version, older or newer, is refused at the open with an error that names
 its version and the versions this release reads, before anything in its
 directory is swept, replayed or written.
+
+That open checks every key index before it writes. Where a kill had left the
+older slot a second way to the records of a segment, by the log or by a merge's
+inputs, it reads that segment whole as well, except under `KeyCheck::Never`. A
+segment that fails either check refuses the open, with every file as it was.
+
 Each file also carries a magic that moves whenever an older reader would
 misread it, so a reader refuses the file rather than serving wrong bytes.
 
 ### One open at a time
 
-A store is open in one place at a time. A second open, from another process
-or from the same one, fails at once while the first holds the store's
-`LOCK` and the lock on its directory. The second keeps a second open out where
-`LOCK` was removed by hand. A program that holds the directory locked exclusive
-(`flock`) keeps the store from opening, and one that holds it shared does not:
-the store then asks for that lock again at each log file or run it closes and at
-each flush, and has `LOCK` alone until it gets it. A filesystem that locks no
-directory, and a store under a cipher, have the first alone. A close gives both
-up at once, whether or not a child the process forked still holds a copy of its
-descriptors. A process that dies without a close gives them up as it ends, unless
-a child it forked is still running: they are then held until that child ends or
-calls `exec`.
+A store is open in one place at a time. A second open, from another process or
+from the same one, fails at once while the first holds the store's `LOCK` and
+the lock on its directory. The lock on the directory keeps a second open out
+where `LOCK` was removed by hand. An open waits up to three seconds for another
+holder of the directory's lock, since a program that sweeps old files, as
+`systemd-tmpfiles` does in `/tmp`, holds it for a moment, and is refused where
+that one holds on. A program that holds the directory locked shared (`flock`)
+does not keep the store from opening: the store then asks for that lock again at
+each log file or run it closes and at each flush, and has `LOCK` alone until it
+gets it. A filesystem that locks no directory, and a store under a cipher, have
+the first alone. A close gives both up at once, whether or not a child the
+process forked still holds a copy of its descriptors. A process that dies
+without a close gives them up as it ends, unless a child it forked is still
+running: they are then held until that child ends or calls `exec`.
 
 A store does not cross a `fork`. In the child, every call of an inherited
 `Db` that promises durability (`commit`, `sync`, `flush`, `seal`, `settle`,
@@ -230,6 +239,9 @@ umask leaves, as any program does: under the usual one, 022, every user of
 the machine can read them, a store under the kernel's key among them while
 the kernel holds the key. Where others use the machine, make the directory
 first with mode 0700 and create the store in it, or set the umask to 077.
+Whoever can read the directory or its `LOCK` can also [keep the store from
+opening](#one-open-at-a-time), by an exclusive `flock` on either, or on `LOCK`
+alone where the store is under a cipher; the same mode prevents it.
 
 ### A store's files
 
@@ -253,8 +265,11 @@ default. At rest each takes two of the process's memory mappings, four under a
 cipher, and one more while it has a second layout. A flush whose keys fall in
 every partition holds about eight a partition at its peak, or twelve under a
 cipher. So by arithmetic Linux's default of 65,530 a process
-(`vm.max_map_count`) stops such a flush near 500 GiB, or 340 GiB under a cipher,
-and a store at rest between one and two TiB. Past it a `flush` or a `close`
+(`vm.max_map_count`) stops such a flush near 500 GiB, or 340 GiB under a cipher.
+A store at rest reaches it near 2 TiB where its partitions are full, and from 0.9
+TiB where they are half full, past which small ones are joined; under a cipher at
+half of those or less, and in the clear with second layouts at two thirds or
+less. Past it a `flush` or a `close`
 answers an error, and nothing committed is lost. Raise the setting, or the
 partitions' size, before that.
 
@@ -297,7 +312,8 @@ refused until the store is reopened.
   the store](design.md#amplification) past that, and up to three more being
   sealed. A cache of merged scan results, the writer's, and as much again for
   the handles that scan, or twice that while some sit idle
-  (`Options::scan_cache_bytes`). The tables being sealed and the cache each
+  (`Options::scan_cache_bytes`). Up to 16 MiB of ordered indexes on their way to
+  their files. The tables being sealed and the cache each
   start from an eighth of the memory, and the cache grows into what the store's
   files leave free. The memory is the limit of the process's control group, or
   the machine's where it has none. State `Options::memory_budget` where the

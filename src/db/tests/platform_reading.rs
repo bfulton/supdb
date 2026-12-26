@@ -1,7 +1,7 @@
 use super::*;
 
 fn fresh(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let dir = crate::scratch::path(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -83,6 +83,17 @@ fn a_landing_beside_the_open_reads_no_platform() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store whose memory limit is moved by this thread alone: the segment
+/// work's thread reads the platform once a second and sizes the store by it
+/// (`Maint::limit_note`), over whatever limit a test had set.
+fn nobody_else_looks() -> Options {
+    Options {
+        publish_in_background: false,
+        upkeep: Upkeep::Inline,
+        ..Options::default()
+    }
+}
+
 /// Every quantity a store takes from the memory limit is taken again from
 /// one that has moved (`Db::limit_moved`): the kept tables' bytes, the
 /// frozen tables', the block cache's own budget, the two pools' caps, what a
@@ -90,7 +101,7 @@ fn a_landing_beside_the_open_reads_no_platform() {
 #[test]
 fn a_moved_limit_moves_all_that_was_sized_by_it() {
     let d = fresh("limit-moved-all");
-    let opts = Options::default();
+    let opts = nobody_else_looks();
     let db = Db::create(&d, opts.clone()).unwrap();
     let s = &db.shared;
     let sized = || {
@@ -139,7 +150,7 @@ fn a_moved_limit_moves_all_that_was_sized_by_it() {
 fn the_others_step_goes_with_the_memory_they_give_back() {
     const MB: u64 = 1 << 20;
     let d = fresh("step-back");
-    let opts = Options::default();
+    let opts = nobody_else_looks();
     let db = Db::create(&d, opts.clone()).unwrap();
     let step = &db.shared.table_pool.2.as_ref().unwrap().step;
     Db::limit_moved(&opts, &db.shared, 1000 * MB);
@@ -824,6 +835,8 @@ fn a_writer_past_its_pieces_goes_on_from_a_merge_that_failed() {
             Db::set_hold(&sh.merge_hold, MERGE_HOLD_START, false);
         })
     };
+    // The waits' one way out their wake, a plan's that starts nothing too.
+    sh.set_wait_floor(std::time::Duration::from_secs(600));
     // A failure is answered to the call that finds it.
     let (done, over) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -842,6 +855,100 @@ fn a_writer_past_its_pieces_goes_on_from_a_merge_that_failed() {
         "the premise, none landed"
     );
     assert_eq!(room.merged_ns.load(at), 0, "a failed merge measured");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A store past its pieces' allowance as a settle leaves it: more over its
+/// ranges than their trigger, no merge in flight and no plan owed. A merge
+/// there takes a range.
+fn past_its_pieces_unplanned(name: &str) -> (PathBuf, Db) {
+    let inject = std::sync::Arc::new(ZInject::new());
+    let more = Options {
+        partition_bytes: Some(64 << 10),
+        l0_trigger: 2,
+        merge_bytes_cap: 1,
+        ..Options::default()
+    };
+    let (dir, mut db) = past_its_pieces(name, &inject, more);
+    seal_over_the_keys(&mut db, 0);
+    db.flush().unwrap();
+    (1..3).for_each(|round| seal_over_the_keys(&mut db, round));
+    db.settle().unwrap();
+    let (parts, pieces) = db.levels();
+    assert!(pieces > parts, "the premise, {pieces} pieces over {parts}");
+    let (sh, at) = (&db.r.shared, AtomicOrdering::Relaxed);
+    let room = sh.table_pool.2.as_ref().unwrap();
+    assert_eq!((sh.in_merge.load(at), sh.in_seal.load(at)), (0, 0));
+    // The settle answers before its turn ends, which clears the mark.
+    crate::bytes::wait_for("no plan owed", || !room.plan_owed.load(at));
+    assert_eq!(room.plan_asks.load(at), 0);
+    (dir, db)
+}
+
+/// Past the pieces allowed, a merge that is due and that no plan has started
+/// is asked for: a settle's landing plans none, and the seal the writer would
+/// hand is what the next plan would follow. It waits, asking again at each
+/// landing that leaves none in flight, until the merges have taken what its
+/// seal adds.
+#[test]
+fn a_writer_past_its_pieces_asks_for_a_merge_nobody_planned() {
+    let (dir, mut db) = past_its_pieces_unplanned("pieces-asked");
+    let sh = db.r.shared.clone();
+    let room = sh.table_pool.2.as_ref().unwrap();
+    let at = AtomicOrdering::Relaxed;
+    let before = db.levels().1;
+    let waits = room.piece_waits.load(at);
+
+    // The waits' one way out their wake.
+    sh.set_wait_floor(std::time::Duration::from_secs(600));
+    let (done, over) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        seal_over_the_keys(&mut db, 3);
+        let _ = done.send(db);
+    });
+    let mut db = over
+        .recv_timeout(std::time::Duration::from_secs(50))
+        .expect("the writer waits for a plan nobody makes");
+    assert_eq!(room.piece_waits.load(at), waits + 1, "no wait");
+    assert!(room.plan_asks.load(at) > 1, "asked at each landing");
+    db.settle().unwrap();
+    let stand = db.levels().1;
+    assert!(stand <= before, "{stand} stand, {before} before the seal");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// And a plan nobody will make is waited for by nobody: the segment work ends
+/// at a panic with the ask still in its queue, and the seal that waits for the
+/// answer is told so.
+#[test]
+fn a_writer_that_asked_for_a_plan_is_answered_by_the_works_panic() {
+    let (dir, mut db) = past_its_pieces_unplanned("pieces-asked-panic");
+    let sh = db.r.shared.clone();
+    let room = sh.table_pool.2.as_ref().unwrap();
+    // The panic queued ahead of the ask, and neither taken until the writer
+    // waits; its one way out its wake.
+    let paused = db.pause_segment_work().expect("a thread of its own");
+    assert!(db.panic_segment_work());
+    sh.set_wait_floor(std::time::Duration::from_secs(600));
+    let parks = sh.room_wakers.counts().0;
+    let (done, over) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let sealed = sealed_over_the_keys(&mut db, 3);
+        let _ = done.send((db, sealed));
+    });
+    crate::bytes::wait_for("the writer's wait for its plan", || {
+        room.plan_asks.load(AtomicOrdering::Acquire) == 1 && sh.room_wakers.counts().0 > parks
+    });
+    drop(paused);
+    let (mut db, sealed) = over
+        .recv_timeout(std::time::Duration::from_secs(50))
+        .expect("the writer waits for a plan of a thread that ended");
+    let kept = sealed.expect_err("a seal behind a panic of the segment work");
+    assert_eq!(kept.kind(), crate::ErrorKind::Kept, "{kept}");
+    db.put(b"k", b"v");
+    assert!(db.commit().is_err(), "and kept");
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -972,10 +1079,7 @@ fn a_store_of_memory_files_reads_its_budget_without_them() {
     const STATED: u64 = 4 << 30;
     const FILE: u64 = 300 << 20;
     for paged in [false, true] {
-        let d = std::env::temp_dir().join(format!(
-            "supdb-next-mem-files-{paged}-{}",
-            std::process::id()
-        ));
+        let d = crate::scratch::path(&format!("mem-files-{paged}"));
         let _ = std::fs::remove_dir_all(&d);
         let opts = Options {
             memory_budget: Some(STATED),
@@ -1021,7 +1125,7 @@ fn a_store_of_memory_files_reads_its_budget_without_them() {
 /// its making and at an open, and not of the limit.
 #[test]
 fn a_made_and_an_opened_store_size_the_cache_by_what_is_left() {
-    let d = std::env::temp_dir().join(format!("supdb-next-left-{}", std::process::id()));
+    let d = crate::scratch::path("left");
     let _ = std::fs::remove_dir_all(&d);
     let inject = std::sync::Arc::new(ZInject::new());
     inject.set_room(3 << 30, 2 << 30, 0);
@@ -1046,7 +1150,7 @@ fn a_made_and_an_opened_store_size_the_cache_by_what_is_left() {
 fn a_grant_not_filled_is_out_of_no_tables_room_and_no_step() {
     const MIB: u64 = 1 << 20;
     const LIMIT: u64 = 3 << 30;
-    let d = std::env::temp_dir().join(format!("supdb-next-granted-{}", std::process::id()));
+    let d = crate::scratch::path("granted");
     let _ = std::fs::remove_dir_all(&d);
     let inject = std::sync::Arc::new(ZInject::new());
     inject.set_room(LIMIT, 900 * MIB, 0);
@@ -1087,7 +1191,7 @@ fn a_grant_not_filled_is_out_of_no_tables_room_and_no_step() {
 #[test]
 fn a_table_a_pin_holds_is_out_of_the_tables_room() {
     const LIMIT: u64 = 3 << 30;
-    let d = std::env::temp_dir().join(format!("supdb-next-pinned-{}", std::process::id()));
+    let d = crate::scratch::path("pinned");
     let _ = std::fs::remove_dir_all(&d);
     let inject = std::sync::Arc::new(ZInject::new());
     inject.set_room(LIMIT, 100 << 20, 0);
@@ -1315,7 +1419,7 @@ fn a_replaced_tables_copy_is_left_out_once() {
 /// where no look of the upkeep's keeps it too.
 #[test]
 fn a_frozen_table_is_no_pins() {
-    let d = std::env::temp_dir().join(format!("supdb-next-frozen-{}", std::process::id()));
+    let d = crate::scratch::path("frozen");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         freeze_settles: true,

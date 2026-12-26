@@ -85,12 +85,25 @@ impl std::fmt::Debug for CreateSeam {
 /// records name, its value blocks to their checksums and under a cipher the
 /// whole file to its tags, and where one does not read the store is refused
 /// with every such file standing. That open takes as long as reading those
-/// segments does. A store in the clear written or opened with
-/// `SegmentOptions::checksums` off has nothing to hold a plain block's bytes
-/// to, and such a block is not read: damage inside a value of one is found by
-/// nothing, at that open either. Under `Never` nothing is
+/// segments does. Under `AtFirstRead` an open that removes such a file holds
+/// every segment's key section to its row too. A store in the clear written
+/// or opened with `SegmentOptions::checksums` off has nothing to hold a plain
+/// block's bytes to, and such a block is not read: damage inside a value of
+/// one is found by nothing, at that open either. Under `Never` nothing is
 /// held: an open after a crash removes what a merge replaced without having
 /// read what the merge wrote.
+///
+/// The one open that takes a store an older release wrote (0.1.0's among
+/// them) writes its manifest anew, and first, under each of the three, holds
+/// every segment's key section in the clear to its row: one that fails
+/// refuses the open, with the store as it was. Under `AtOpen` and
+/// `AtFirstRead` it also reads whole, as above, each segment that the older
+/// of the manifest's two slots does not name, where that slot still leads to
+/// the store another way, as a crash may leave it: by the log, or by a
+/// merge's inputs, in one file their bytes still at the places it lists. Of a
+/// store closed in order it leads nowhere, and no segment is read whole: a
+/// damaged value block is answered at its reads. Under `Never` none is read
+/// whole.
 ///
 /// A merge verifies its inputs' sections
 /// whatever this says: damage a read passed over is refused where a merge
@@ -108,25 +121,28 @@ impl std::fmt::Debug for CreateSeam {
 /// store's damage, answered as a read's meeting it is (`Db::settle`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KeyCheck {
-    /// Every piece at the open, which so reads every segment whole: the
-    /// open's time and its reads follow the store's size.
+    /// Every piece at the open, which so reads every segment's key section
+    /// whole: the open's time and its reads follow those sections' size.
     #[default]
     AtOpen,
     /// Each piece at the first read that touches it, through the segment's
-    /// reader (`blob::Blob::check_as_read`), and the pieces the open
-    /// itself reads at the open: a segment's header, its first key and its
-    /// last. A segment whose first or last key lies in a piece that fails
-    /// its word refuses the open. A read that meets a piece that fails its
-    /// word is answered with the damage, and so is every read of the store
-    /// after it until the store is opened again, since a piece that failed
-    /// stays failed; the read does not answer from the damaged bytes, nor
-    /// take them for an absent key. A level-0 piece's Bloom is taken from its ordered index, where
-    /// a store that checks so writes it; one whose index carries none that
-    /// checks out is opened verified, as `AtOpen` opens it. The ordered
-    /// indexes are checked at the open under every setting.
+    /// reader (`blob::Blob::check_as_read`), and the pieces the open itself
+    /// reads at the open: a segment's header, its first key and its last. A
+    /// segment whose first or last key lies in a piece that fails its word
+    /// refuses the open. A read that meets a piece that fails its word is
+    /// answered with the damage, and so is every read of the store after it
+    /// until the store is opened again, since a piece that failed stays
+    /// failed; the read does not answer from the damaged bytes, nor take them
+    /// for an absent key. A level-0 piece's Bloom is taken from its ordered
+    /// index, where a store that checks so writes it; one whose index carries
+    /// none that checks out is opened verified, as `AtOpen` opens it. So is
+    /// every segment by the one open that takes a store of an older version
+    /// and writes its manifest anew. The ordered indexes are checked at the
+    /// open under every setting.
     AtFirstRead,
     /// Never, but by an open that has to compose a segment's ordered index
-    /// again, which verifies the section it takes the keys from: what it
+    /// again, which verifies the section it takes the keys from, as the one
+    /// that takes a store of an older version does of every segment: what it
     /// holds is read unchecked by any other open and by
     /// every read after it -- its keys, each record's extents and every
     /// value held inline in a record -- so damage there is answered as the
@@ -205,6 +221,12 @@ pub(super) const ZPAGES_MIN_BYTES: usize = zfile::ZMIN_RECS;
 /// What a store is made or opened with. `Options::default()` is what the
 /// documents describe, and `Db::create` and `Db::open` refuse a value out of
 /// its bounds by its name.
+/// What a store is opened with. `Options::default()` is the shape every
+/// figure of the README's is of, and a program sets what it needs beside it:
+/// `sync`, when a commit is durable, and `memory_budget`, what the store may
+/// hold in memory, are the two most programs look at. A value out of its
+/// bounds, or a combination no store can be opened in, is refused where the
+/// store opens (`ErrorKind::Unsupported`).
 #[derive(Clone, Debug)]
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
@@ -469,7 +491,9 @@ pub struct Options {
     /// (`SegmentOptions::write_piece`), so a value below one syncs at each. Zero,
     /// the default, leaves them to the writer's helper thread
     /// (`SegmentOptions::sync_ahead`) and the end. A run of ordered ingest
-    /// takes none: its commits' syncs are its spread.
+    /// takes none: its commits' syncs are its spread. Under a cipher it
+    /// changes nothing: the writer's file is one in memory, and the envelope
+    /// written after it is synced once, at its end.
     pub seal_sync_every: usize,
     /// Promote pieces instead of merging them when nothing needs merging:
     /// a range's pieces whose keys all lie above its partition's last key,
@@ -803,7 +827,7 @@ pub struct Options {
     /// page where the store as loaded stepped: a ninth of the cursor's own
     /// time in a profile of the threaded scans after the mixes at ten
     /// million random ids under 1.25 GiB. The steps are counted
-    /// (`ZPageCounts::cursor_steps`). Off; `supdb-zcursorsteps` is the arm.
+    /// (`ZCounts::cursor_steps`). Off; `supdb-zcursorsteps` is the arm.
     #[doc(hidden)]
     pub zpages_cursor_steps: bool,
     /// A walk of a sparse stride form steps its key by writing
@@ -1733,7 +1757,7 @@ pub struct Options {
     /// thread files.
     pub upkeep: Upkeep,
     /// The upkeep thread stays alert after work: for `UPKEEP_ALERT` after
-    /// its last pass or hand-over it parks for at most `UPKEEP_ALERT_POLL`
+    /// its last pass or hand-over it parks for at most `UPKEEP_ALERT_POLL_US`
     /// at a time, and climbs its back-off to `UPKEEP_POLL_MAX` only once
     /// that has passed, so a batch lent without a wake -- one too small to
     /// wake it for, a hundred writes of a mix -- is filed within a poll
@@ -1945,8 +1969,7 @@ pub struct Options {
     /// rather than dropped, by the cases `carry_snapshot` knows: whole
     /// across a merge, and its live entries made frozen ones across a
     /// freeze, which keeps the bounds every partition was walked
-    /// against. The landing's filter, which drops entries and the bounds
-    /// with them, is the keeper's alone.
+    /// against.
     ///
     /// Dropped, the next commit due sorts every unsealed key again:
     /// fifteen builds over the hundred-thousand lag burst at about 2 ms
@@ -2026,30 +2049,30 @@ pub struct Options {
     /// log with no frames.
     #[doc(hidden)]
     pub index_populated: bool,
-    /// PROTOTYPE: under the held log (`SyncPolicy::Explicit`), which
-    /// promises nothing of isolation, a put to a key whose live-table chain
-    /// is one value over the tombstone a put lays down, and whose new value
-    /// has that value's length, overwrites the value's bytes where they lie
-    /// instead of laying down a tombstone and a value after them, as
-    /// FASTER updates a record in its mutable region. The write is still
-    /// logged, so whatever keeps a copy of the key's values reads its chain
-    /// again, and it is charged to the seal's count as the log's entry, the
-    /// one thing it grows: once a few of the log's files have closed behind
-    /// the table it is sealed, whatever it counts. The writer's own reads are the only ones that
-    /// may see the bytes while it writes them. So a put overwrites only
-    /// while no handle the caller made is live (`Db::put_pinned`), and
-    /// appends beside one; a handle is claimed only with nothing staged
-    /// (`Db::reader`), so what it reads was committed and stays as it read
-    /// it; and the shape refuses the engine's threads that read a live
-    /// table's values beside the writer: the block cache and its upkeep
-    /// thread (`scan_block_cache`, `Upkeep::Inline` alone), the run keeper
-    /// and the kept merge snapshot. A batch with such a put holds no copy
-    /// of the value it overwrote, so a commit of it that fails, and a
-    /// `Db::rollback` of it, makes the live table again from the log, as
-    /// an open's replay makes it (`Db::remake_live`). With no frames
-    /// (`held_frames` off) there is no log to make it from, and each
-    /// overwrite keeps the bytes it wrote over for the drop to put back
-    /// (`Undo`). Off: `supdb-held`'s shape, a put appending.
+    /// Under the held log (`SyncPolicy::Explicit`), which promises nothing of
+    /// isolation, a put to a key whose live-table chain is one value over the
+    /// tombstone a put lays down, and whose new value has that value's
+    /// length, overwrites the value's bytes where they lie instead of laying
+    /// down a tombstone and a value after them, as FASTER updates a record in
+    /// its mutable region. The write is still logged, so whatever keeps a
+    /// copy of the key's values reads its chain again, and it is charged to
+    /// the seal's count as the log's entry, the one thing it grows: once a
+    /// few of the log's files have closed behind the table it is sealed,
+    /// whatever it counts. The writer's own reads are the only ones that may
+    /// see the bytes while it writes them. So a put overwrites only while no
+    /// handle the caller made is live (`Db::put_pinned`), and appends beside
+    /// one; a handle is claimed only with nothing staged (`Db::reader`), so
+    /// what it reads was committed and stays as it read it; and the shape
+    /// refuses the engine's threads that read a live table's values beside
+    /// the writer: the block cache and its upkeep thread (`scan_block_cache`,
+    /// `Upkeep::Inline` alone), the run keeper and the kept merge snapshot. A
+    /// batch with such a put holds no copy of the value it overwrote, so a
+    /// commit of it that fails, and a `Db::rollback` of it, makes the live
+    /// table again from the log, as an open's replay makes it
+    /// (`Db::remake_live`). With no frames (`held_frames` off) there is no
+    /// log to make it from, and each overwrite keeps the bytes it wrote over
+    /// for the drop to put back (`Undo`). Off: `supdb-held`'s shape, a put
+    /// appending.
     #[doc(hidden)]
     pub put_in_place: bool,
     /// The live table takes writes from handles on any thread

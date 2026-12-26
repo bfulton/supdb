@@ -128,7 +128,7 @@ fn a_sweep_under_a_snapshot_frees_the_rest_and_walks_no_more() {
 }
 
 fn fixture(name: &str, opts: Options) -> (std::path::PathBuf, Db) {
-    let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let dir = crate::scratch::path(name);
     let _ = std::fs::remove_dir_all(&dir);
     crate::db::vault::leave_unsynced(&dir);
     let db = Db::create(&dir, forms_room::room_to_build(opts)).unwrap();
@@ -3347,11 +3347,12 @@ fn a_close_frees_what_waits_for_the_device_with_nothing_lent() {
         };
         hold_frees(&sh, true);
         round(&mut db, 1);
-        assert!(sh.trim_thread.get().is_some(), "premise: the thread");
-        // A pin of the engine's may have kept the state that names it past
-        // the last sweep.
+        // A pin of the engine's may have kept the states that name it past
+        // the last sweep, and one sweep that finds two of them hands it over
+        // with both (`State::hand_parts`).
         swept(&sh, &sh.retired);
-        assert_eq!(first.strong_count(), 1, "premise: handed, not freed");
+        assert!(sh.trim_thread.get().is_some(), "premise: the thread");
+        assert!(first.strong_count() > 0, "premise: handed, not freed");
         // As a failed sync of the data file leaves it.
         let one = db.one_table().expect("premise: one file");
         let file = one.reopen(&one.names().remove(0), false);
