@@ -31,7 +31,7 @@ fn a_segment_not_in_the_directory_is_damage_with_the_missing_file_under_it() {
         .and_then(|s| s.downcast_ref::<std::io::Error>())
         .expect("the missing file under the damage");
     assert_eq!(under.kind(), std::io::ErrorKind::NotFound, "{under}");
-    assert_eq!(crate::error::raw_code(under), Some(libc::ENOENT));
+    assert_eq!(under.raw_os_error(), Some(libc::ENOENT));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

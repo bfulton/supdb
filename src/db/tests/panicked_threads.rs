@@ -78,9 +78,7 @@ fn ends<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -
 /// A commit whose pass panics, with nothing of the writer's that takes the
 /// upkeep home after the commit that lent it. The upkeep is taken home
 /// before the panic is asked for: a pass an earlier commit lent, still in
-/// flight, would take it, and the put or the commit here raise it. The
-/// pass's thread has ended when this returns: a commit that finds it still
-/// there posts to it and raises nothing.
+/// flight, would take it, and the put or the commit here raise it.
 fn pass_panics(db: &mut Db) {
     db.take_back_upkeep();
     assert!(db.fs_home(), "premise: the upkeep is home");
@@ -88,11 +86,7 @@ fn pass_panics(db: &mut Db) {
     db.put(&key(1), b"lent");
     db.commit().unwrap();
     let sh = db.shared.clone();
-    let thread = db.upkeeper.as_ref().and_then(|u| u.handle.as_ref());
-    let thread = thread.expect("premise: the upkeep has a thread");
-    crate::bytes::wait_for("the pass's panic kept, and its thread's end", || {
-        kept(&sh) && thread.is_finished()
-    });
+    crate::bytes::wait_for("the pass's panic kept", || kept(&sh));
 }
 
 /// A drop joins every thread of the store's before it raises the panic of

@@ -20,9 +20,8 @@ pub enum Isolation {
     /// Each read sees the writer's staged batch too: what the store's own
     /// reads see, the read-your-writes contract `Db::read_all` set. Each
     /// read and each scan sees the batch as far as it had come when the
-    /// read began, however long it is and whatever is staged meanwhile: of
-    /// a transaction being staged (`Db::begin`), some writes and not others.
-    /// One that began before a rollback keeps the batch that it dropped. A
+    /// read began, however long it is and whatever is staged meanwhile; one
+    /// that began before a rollback keeps the batch that it dropped. A
     /// read made inside another's callback is of what that one is of, as
     /// under any isolation.
     Dirty,
@@ -1095,8 +1094,6 @@ pub(super) struct LooseWal {
     pub(super) file: vault::File,
 }
 
-/// A store, open for writing: the one writer, which also reads
-/// (`Db::reader` makes a handle for another thread).
 pub struct Db {
     pub(super) r: Reader,
     /// The store's writer as a value, lent to every write of its tables'
@@ -1515,8 +1512,7 @@ impl StoreLock {
                 ),
             ),
             std::fs::TryLockError::Error(e) => {
-                let e = vault::wanted(e, "a lock on its `LOCK` file (flock)");
-                vault::said(e, "locking", &dir.join(StoreLock::NAME))
+                vault::wanted(e, "a lock on its `LOCK` file (flock)")
             }
         }
     }
@@ -2439,10 +2435,6 @@ impl Reader {
     /// documented options open: it takes `SyncPolicy::Explicit` over a log
     /// that holds no frames (`Options::held_frames` off), where a table is
     /// shared with the handle that writes, or `Options::shared_writers`.
-    ///
-    /// Made from inside a read's callback, it moves the handle's own reads:
-    /// those begun after it, until the outermost read ends, are of the store
-    /// as it stood at the write.
     ///
     /// `value` put to `key` from this handle's thread, beside the writer and
     /// every other handle that writes, with no lock between them. Every read

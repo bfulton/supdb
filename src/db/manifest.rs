@@ -889,23 +889,11 @@ pub(super) fn create_refused(dir: &Path, names: &[String], verdict: &DirVerdict)
         std::io::ErrorKind::AlreadyExists,
         format!(
             "refused: {} holds {what} ({}): a store is created only in an empty directory \
-             or over a creation that never finished; nothing was removed{}",
+             or over a creation that never finished; nothing was removed",
             dir.display(),
-            dir_found(names),
-            match verdict {
-                DirVerdict::Store => "; Db::open opens it",
-                _ => "",
-            }
+            dir_found(names)
         ),
     )
-}
-
-/// An open's answer where no directory is at `dir`, the system's, `e`,
-/// under it.
-#[cold]
-pub(super) fn no_directory(dir: &Path, e: std::io::Error) -> std::io::Error {
-    let what = format!("no store at {}: there is no directory there", dir.display());
-    crate::error::marked(crate::ErrorKind::NoStore, vault::context(e, &what))
 }
 
 /// An open's answer where there is no store: nothing was made.

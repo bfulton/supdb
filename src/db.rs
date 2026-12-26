@@ -263,8 +263,6 @@ fn write_ord_tmp(
     Ok((f, tmp, name))
 }
 
-#[cold]
-#[inline(never)]
 fn err(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
 }
@@ -282,25 +280,12 @@ fn page_of_no_values() -> std::io::Error {
 
 /// A call refused as asked (`ErrorKind::Refused`): the caller's to change,
 /// with nothing wrong with the store's bytes.
-#[cold]
-#[inline(never)]
 fn misuse(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, msg)
 }
 
-/// The library's own failure (`ErrorKind::Internal`): one of its threads
-/// gone, or a state it should not reach, with nothing wrong with the
-/// store's bytes and nothing the caller asked wrongly.
-#[cold]
-#[inline(never)]
-fn internal(msg: &str) -> std::io::Error {
-    std::io::Error::other(msg)
-}
-
 /// Options this release does not make a store under
 /// (`ErrorKind::Unsupported`).
-#[cold]
-#[inline(never)]
 fn unsupported(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Unsupported, msg)
 }
@@ -450,15 +435,9 @@ mod value_bound {
 #[inline(never)]
 fn write_refused(key: usize, value: usize) -> std::io::Error {
     let what = if key > MAX_KEY_LEN {
-        format!(
-            "a key of {key} bytes is longer than the {MAX_KEY_LEN} a store holds: nothing \
-             staged with it was committed"
-        )
+        format!("a key of {key} bytes is longer than the {MAX_KEY_LEN} a store holds")
     } else {
-        format!(
-            "a value of {value} bytes is longer than the {MAX_VALUE_LEN} a store holds: \
-             nothing staged with it was committed"
-        )
+        format!("a value of {value} bytes is longer than the {MAX_VALUE_LEN} a store holds")
     };
     std::io::Error::new(std::io::ErrorKind::InvalidInput, what)
 }
@@ -517,7 +496,7 @@ fn checkpoint_claim(tmp: &Path, dest: &Path) -> Result<Option<StoreLock>> {
                 );
                 vault::reworded(&e, what)
             })?;
-            std::fs::remove_dir_all(tmp).map_err(|e| vault::said(e, "removing", tmp))?;
+            std::fs::remove_dir_all(tmp)?;
             drop(left);
         }
         Ok(_) => {
@@ -530,9 +509,9 @@ fn checkpoint_claim(tmp: &Path, dest: &Path) -> Result<Option<StoreLock>> {
             ))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(vault::said(e, "reading", tmp)),
+        Err(e) => return Err(e),
     }
-    std::fs::create_dir(tmp).map_err(|e| elsewhere(vault::said(e, "making the directory", tmp)))?;
+    std::fs::create_dir(tmp).map_err(elsewhere)?;
     match StoreLock::take(tmp) {
         Ok(held) => Ok(Some(held)),
         Err(e) if vault::not_here(&e) => Ok(None),

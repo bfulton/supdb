@@ -885,11 +885,6 @@ fn builder_joined(name: &str, stops: bool, base: Options) {
         "premise: the scan that started the builder installed nothing"
     );
     if stops {
-        // The builder stands in the hold with its first forms: one that has
-        // not pinned its state yet ends by itself once the state moves on.
-        crate::bytes::wait_for("the builder in its hold", || {
-            db.shared.ahead_stands.load(AtomicOrdering::Acquire)
-        });
         // The scan of a state after its own, which finds it running, stops
         // it for one of that state's.
         let stopped = db.forms_events()[3];

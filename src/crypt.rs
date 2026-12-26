@@ -158,8 +158,8 @@ fn refused(msg: &str) -> Error {
     Error::new(ErrorKind::InvalidData, format!("supdb: {msg}"))
 }
 
-/// A caller's argument no envelope is made with (`ErrorKind::Refused`).
-fn misuse(msg: &str) -> Error {
+/// The refusal of a caller's argument, which says nothing of any bytes.
+fn misused(msg: &str) -> Error {
     Error::new(ErrorKind::InvalidInput, format!("supdb: {msg}"))
 }
 
@@ -273,32 +273,32 @@ impl Header {
     pub const LEN: usize = 48;
 
     /// A header for `plain_len` bytes of plaintext in stored chunks of
-    /// `1 << chunk_shift`. A shift outside `MIN_CHUNK_SHIFT..=MAX_CHUNK_SHIFT`
-    /// and a length whose chunks a thirty-two-bit index cannot count are
-    /// answered [`crate::ErrorKind::Refused`].
+    /// `1 << chunk_shift`. Refuses a shift outside the bounds and a length
+    /// whose chunks a thirty-two-bit index cannot count, each as the
+    /// argument it is (`crate::ErrorKind::Refused`).
     pub fn new(
         plain_len: u64,
         chunk_shift: u32,
         id: [u8; 16],
         key_id: u64,
     ) -> crate::Result<Header> {
-        Header::made(plain_len, chunk_shift, id, key_id, misuse).map_err(crate::Error::from)
+        Header::held(plain_len, chunk_shift, id, key_id, misused)
     }
 
-    /// `new`, its refusals made by `no`: a caller's argument, or the bytes
-    /// of a header read.
-    fn made(
+    /// `new`, what is out of its bounds answered by `refuse`: an argument
+    /// where a writer gives it, damage where a stored header says it.
+    fn held(
         plain_len: u64,
         chunk_shift: u32,
         id: [u8; 16],
         key_id: u64,
-        no: impl Fn(&str) -> Error,
-    ) -> Result<Header> {
+        refuse: fn(&str) -> Error,
+    ) -> crate::Result<Header> {
         if !(MIN_CHUNK_SHIFT..=MAX_CHUNK_SHIFT).contains(&chunk_shift) {
-            return Err(no(&format!(
+            return Err(crate::Error::from(refuse(&format!(
                 "an encrypted object's chunk shift is {chunk_shift}, outside \
                  {MIN_CHUNK_SHIFT}..={MAX_CHUNK_SHIFT}"
-            )));
+            ))));
         }
         let mut prefix = [0u8; 8];
         prefix.copy_from_slice(&sha256(&id)[..8]);
@@ -312,13 +312,13 @@ impl Header {
         // The index is the nonce's last four bytes, and the stored length
         // has to be a number.
         let too_long = || {
-            no(&format!(
+            refuse(&format!(
                 "{plain_len} bytes is more than an encrypted object of chunk shift \
                  {chunk_shift} can hold"
             ))
         };
         if h.chunks() > 1 << 32 {
-            return Err(too_long());
+            return Err(crate::Error::from(too_long()));
         }
         DATA_START
             .checked_add(plain_len)
@@ -349,19 +349,18 @@ impl Header {
             return Err(crate::Error::from(Error::new(
                 ErrorKind::Unsupported,
                 format!(
-                    "supdb: an encrypted object of version {version}; this reader reads \
-                     version {VERSION}"
+                    "supdb: an encrypted object of version {version}; this reader reads version \
+                     {VERSION}"
                 ),
             )));
         }
-        Header::made(
+        Header::held(
             u64_at(16),
             u32_at(12),
             b[24..40].try_into().unwrap(),
             u64_at(40),
             refused,
         )
-        .map_err(crate::Error::from)
     }
 
     /// The header of the object `src` holds, read without a key: what a

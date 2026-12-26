@@ -1321,7 +1321,6 @@ impl Drop for BlockPool {
 // SAFETY: the held blocks are addresses, owned by the pool and handed to
 // one owner at a time under its lock.
 unsafe impl Send for BlockPool {}
-// SAFETY: as `Send`'s.
 unsafe impl Sync for BlockPool {}
 
 /// A block from `alloc(old, _, mapped)` made `new` bytes long, its first

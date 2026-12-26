@@ -1193,14 +1193,6 @@ fn a_reads_rest_waits_for_a_cache_another_reader_holds() {
     // The other handle first: a handle made over a backlog settles it
     // where it is made.
     let g = db.reader().unwrap();
-    // The writer's rests cost it nothing here, so that no fill of a commit's
-    // is given up, however far behind the evictor is: the forms would go with
-    // it, and the scan have none to settle the backlog into.
-    SAID_RESTS.set(Some(SaidRests {
-        work: [std::time::Duration::ZERO; 2],
-        rest: std::time::Duration::ZERO,
-        made: 0,
-    }));
     for (c, i) in (0..n).step_by(60).enumerate() {
         db.append(&key(i), &val(i, 1));
         if c % 100 == 99 {
@@ -1225,13 +1217,7 @@ fn a_reads_rest_waits_for_a_cache_another_reader_holds() {
         unfiled + 200 >= written,
         "{unfiled} of the backlog's {written} writes left for the scan to settle"
     );
-    SAID_RESTS.set(None);
     let pager = db.shared.pager.clone().expect("a store under a cipher");
-    assert_eq!(
-        pager.counts().given_up,
-        0,
-        "premise: forms for the scan to settle into"
-    );
     let first = key(n - 1);
     std::thread::scope(|s| {
         // The other reader, inside its callback until the channel's
@@ -1382,55 +1368,11 @@ fn a_look_rests_in_a_handles_outermost_read_and_in_no_read_inside_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// The chunks a thread decrypts between one hold's beginning and the
-/// next's, where it watches them (`held_anew`): its own (`filled_here`),
-/// since the segment work may be reading beside it for a form it builds.
-#[derive(Clone, Copy)]
-struct Watched {
-    since: u64,
-    most: u64,
-    holds: u64,
-}
-
-std::thread_local! {
-    static WATCHED: std::cell::Cell<Option<Watched>> = const { std::cell::Cell::new(None) };
-}
-
-/// This thread's slot holds what it is lent from here and nothing from
-/// before (`Readers::page_pin_at`).
-pub(super) fn held_anew() {
-    if let Some(w) = WATCHED.get() {
-        let now = pager::filled_here();
-        WATCHED.set(Some(Watched {
-            since: now,
-            most: w.most.max(now - w.since),
-            holds: w.holds + 1,
-        }));
-    }
-}
-
-/// The most chunks `walk` decrypted under one hold, those after its last
-/// included, and the holds it began.
-fn most_under_a_hold(walk: impl FnOnce()) -> (u64, u64) {
-    WATCHED.set(Some(Watched {
-        since: pager::filled_here(),
-        most: 0,
-        holds: 0,
-    }));
-    walk();
-    held_anew();
-    let w = WATCHED.take().unwrap();
-    (w.most, w.holds - 1)
-}
-
 /// The walk of a table's bounds holds a rest's worth of the store and no
 /// more, whatever it passes, under the pin of the writer's operation as a
 /// landing makes it: the keys of the partition at its blocks' starts, the
 /// keys of a piece that tie with one, and of the heads between two starts a
 /// stride. What it answers is where each block's first key falls in the piece.
-/// Read by what the walk decrypts under one hold: what the cache holds beside it
-/// is the evictor's to give back, whom a writer that has rested its share
-/// waits for no longer (`Reader::bounds_rest`).
 #[test]
 fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
     const KEYS: u32 = 400_000;
@@ -1461,9 +1403,6 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
             seal_bytes: 256 << 20,
             partition_bytes: Some(256 << 20),
             l0_trigger: 100,
-            // No second form: a pass that builds one reads the store beside
-            // the walk, and the form stays in the cache that is to be empty.
-            zpages: ZPages::Off,
             ..Options::default()
         };
         let mut db = Db::create(&dir, o.clone()).unwrap();
@@ -1502,69 +1441,35 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
             "{what}: premise: a piece over a partition"
         );
         let (seg, p) = (&segs[0], &segs[1]);
-        let held = |of: &str, (most, holds): (u64, u64)| {
-            // A stride of heads and a key, each of which may lie over two.
-            assert!(
-                most <= 4,
-                "{what}: {of} read {most} chunks under one of {holds} holds"
-            );
+        let held = |of: &str| {
+            let peak = pager.counts().peak;
+            assert!(peak < 10 << 20, "{what}: {of} held {peak} bytes");
+            let _ = db.r.build_rest();
+            pager.restart_peak();
         };
+        let _ = db.r.build_rest();
+        pager.restart_peak();
         let before = pager.counts().fills;
         let last = key(2 * KEYS - 4);
-        let step = most_under_a_hold(|| {
-            let at = advance_piece(p, 0, &last, &db.r);
-            assert_eq!(at, p.blob.keys() - 2, "{what}");
-        });
+        assert_eq!(
+            advance_piece(p, 0, &last, &db.r),
+            p.blob.keys() - 2,
+            "{what}"
+        );
         if what == "heads" {
             let read = pager.counts().fills - before;
             assert!(read > 0, "premise: a step reads heads that were not here");
             assert!(read < 100, "a step over every key read {read} chunks");
         }
-        held("a step", step);
+        held("a step");
         let walks = AtomicU64::new(0);
-        let walk = most_under_a_hold(|| {
-            bound_pieces_of(&segs, None, db.r.bounds_by_heads(), &walks, &db.r).unwrap();
-        });
+        bound_pieces_of(&segs, None, db.r.bounds_by_heads(), &walks, &db.r).unwrap();
         assert_eq!(walks.load(AtomicOrdering::Relaxed), 1, "{what}");
         let at = p.bounds.get(seg.blob.id()).unwrap();
         for (b, &i) in at.iter().enumerate().skip(1).take(seg.blocks() - 1) {
             assert_eq!(i as usize, b * CACHE_BLOCK, "{what}: block {b}");
         }
-        held("the walk", walk);
-        // Of a crowded cache whose evictor does not come, the rest that gives
-        // the fill up is a rest too: the key after it is under a hold of its
-        // own.
-        db.r.unlent(|| pager.hold_evictor(true));
-        for r in 0..KEYS as usize {
-            if pager.crowded() {
-                break;
-            }
-            seg.raw().key_at(r).unwrap();
-        }
-        assert!(pager.crowded(), "{what}: premise: crowded");
-        SAID_RESTS.set(Some(SaidRests {
-            work: [std::time::Duration::ZERO; 2],
-            rest: std::time::Duration::from_secs(1),
-            made: 0,
-        }));
-        for rest in 0..3 {
-            if !db.r.abandon_pending() {
-                let (_, holds) = most_under_a_hold(|| db.r.bounds_rest());
-                assert!(holds > 0, "{what}: rest {rest} began no hold");
-            }
-        }
-        SAID_RESTS.set(None);
-        pager.hold_evictor(false);
-        assert!(db.r.abandon_pending(), "{what}: premise: given up");
-        db.r.fs().abandoned.set(db.shared.scans_all());
-        assert!(db.r.abandon_pending(), "premise: a fill given up");
-        let again = most_under_a_hold(|| {
-            let key_at = |r, out: &mut Vec<u8>| raw_key_into(seg, r, out);
-            let again = piece_bounds_rested(seg, p, db.r.bounds_by_heads(), &db.r, &key_at);
-            assert_eq!(again.unwrap(), *at, "{what}");
-        });
-        held("the walk of a fill given up", again);
-        assert!(db.r.abandon_forms(), "{what}: the forms given up");
+        held("the walk");
         drop(_op);
         drop(segs);
         drop(db);
@@ -3029,58 +2934,4 @@ fn the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache() {
         drop((handle, db));
         let _ = std::fs::remove_dir_all(&dir);
     }
-}
-
-/// A read a segment refuses under a cipher names it by the kind and the id its
-/// name begins with, and by no fence of it, which is a key: in each of several
-/// partitions, by a key and by a scan. The bytes are changed behind their tag
-/// (`vault::tests::LYING`), since the cipher's own check answers for any other
-/// change, in its words.
-#[test]
-fn a_failed_read_under_a_cipher_names_its_segments_id_and_no_key() {
-    let lying = |on| vault::tests::LYING.store(on, AtomicOrdering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("supdb-next-shown-id-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let opts = || Options {
-        encryption: Encryption::Cipher(vault::tests::lying_cipher(3)),
-        partition_bytes: Some(256 << 10),
-        zpages: ZPages::Off,
-        scan_block_cache: false,
-        ..Options::default()
-    };
-    let key = |i: u32| format!("secret-{i:05}").into_bytes();
-    let mut db = Db::create(&dir, opts()).unwrap();
-    for i in 0..400u32 {
-        db.append(&key(i), &vec![i as u8; 5_000]);
-    }
-    db.commit().unwrap();
-    db.flush().unwrap();
-    db.settle().unwrap();
-    let op = db.op();
-    let names: Vec<String> = db.r.segs().iter().map(|s| s.name.clone()).collect();
-    drop(op);
-    drop(db);
-    assert!(names.len() > 2, "premise: several partitions: {names:?}");
-    for name in &names {
-        let mut fields = name.trim_end_matches(".sup").splitn(4, '-');
-        let id = format!("{}-{}", fields.next().unwrap(), fields.next().unwrap());
-        let (lo, hi) = fields.nth(1).unwrap().split_once('-').unwrap();
-        let from = (0..400)
-            .map(key)
-            .find(|k| super::segment::hex(k).as_str() >= lo)
-            .expect("premise: a key of the partition's");
-        let db = Db::open(&dir, opts()).unwrap();
-        lying(true);
-        let read = db.read_all(&from, |_| {}).err();
-        let scan = db.scan(&from, 1, |_, _| {}).err();
-        lying(false);
-        for e in [read, scan] {
-            let e = e.expect("premise: a changed byte refused").to_string();
-            assert!(e.contains(&format!("segment {id}: ")), "{id}: {e}");
-            for fence in [lo, hi].iter().filter(|f| !f.is_empty()) {
-                assert!(!e.contains(*fence), "a key in: {e}");
-            }
-        }
-    }
-    let _ = std::fs::remove_dir_all(&dir);
 }

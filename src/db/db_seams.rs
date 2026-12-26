@@ -58,7 +58,7 @@ impl Reader {
             self.shared
                 .readers
                 .claim_engine()
-                .ok_or_else(|| internal("reader table: the engine's slots are taken"))?,
+                .ok_or_else(|| err("reader table: the engine's slots are taken"))?,
         );
         Ok(Reader {
             shared: self.shared.clone(),
@@ -222,9 +222,11 @@ impl Reader {
     /// claims a slot like any other but is not one of the caller's, so it
     /// cannot be what turns the maintenance regime on for itself.
     pub(super) fn new_reader(&self, counted: bool) -> Result<Reader> {
-        let slot = self.shared.readers.claim().ok_or_else(|| {
-            misuse("every slot of the reader table is taken: drop a Reader and ask again")
-        })?;
+        let slot = self
+            .shared
+            .readers
+            .claim()
+            .ok_or_else(|| err("reader table: every slot is taken"))?;
         // The slot's count of shared writes, in a chunk of its own past the
         // first array where the slot is.
         self.shared.write_counts.reach(slot);
@@ -715,12 +717,9 @@ impl Reader {
     #[cfg(feature = "testing")]
     pub(super) fn ahead_held(&self, stop: &std::sync::atomic::AtomicU8) {
         hold_wait(|| {
-            let held = self.shared.ahead_hold.load(AtomicOrdering::Acquire);
-            #[cfg(test)]
-            self.shared
-                .ahead_stands
-                .store(held, AtomicOrdering::Release);
-            held && stop.load(AtomicOrdering::Relaxed) != AHEAD_STOP && !self.shared.life.dead()
+            self.shared.ahead_hold.load(AtomicOrdering::Acquire)
+                && stop.load(AtomicOrdering::Relaxed) != AHEAD_STOP
+                && !self.shared.life.dead()
         });
     }
 
@@ -737,14 +736,11 @@ impl Reader {
     /// The builder `a` told to stop and joined, its forms dropped, and its
     /// panic answered.
     pub(super) fn end_builder(&self, mut a: Ahead) -> Option<ThreadPanic> {
-        let h = a.handle.take();
-        // Before the word, which the thread may hear and end by at once.
-        let ran = h.as_ref().is_some_and(|h| !h.is_finished());
+        // Asked before the stop, on which a builder may end at once.
+        let ran = a.handle.as_ref().is_some_and(|h| !h.is_finished());
         a.stop
             .store(AHEAD_STOP, std::sync::atomic::Ordering::Relaxed);
-        let h = h?;
-        #[cfg(feature = "testing")]
-        hold_wait(|| self.shared.ahead_hold.load(AtomicOrdering::Acquire) && !h.is_finished());
+        let h = a.handle.take()?;
         if ran {
             self.shared.forms_events[2].fetch_add(1, AtomicOrdering::Relaxed);
         }
@@ -1245,7 +1241,7 @@ impl Db {
                 pager::holds_nothing("waits for the segment work's answer");
                 rx.recv()
             })
-            .unwrap_or_else(|_| Err(internal("the store's segment work has stopped")));
+            .unwrap_or_else(|_| Err(err("the store's segment work has stopped")));
         self.rehold();
         if let Some(e) = self.shared.take_maint_err() {
             answered.map_err(|e| self.heard(e))?;
@@ -2294,8 +2290,7 @@ impl Db {
     /// A test's: while `on`, a builder ahead waits with the first forms it
     /// has built in hand and none sent, so that the scan that started it
     /// returns with none of them installed, whichever thread runs first. A
-    /// builder that is stopped or whose store is crashed waits no longer; and
-    /// whoever stops it goes on once it has ended.
+    /// builder that is stopped or whose store is crashed waits no longer.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_ahead(&self, on: bool) {
@@ -2861,6 +2856,9 @@ impl Db {
             // test that crashes thousands of stores runs its process out of
             // mappings.
             // SAFETY: as above.
+            // And its handle, ended as it is: a thread nobody detaches or
+            // joins keeps its stack mapped, and a test binary that leaves a
+            // store so at every cut of a history runs out of mappings.
             MaintHome::Away(a) => unsafe {
                 drop(std::ptr::read(&a.tx));
                 drop(std::ptr::read(&a.handle));
@@ -2883,13 +2881,15 @@ impl Db {
             }
             drop(std::ptr::read(&me.loose_runs));
             drop(std::ptr::read(&me.drain_run));
+            if let Some(u) = &me.upkeeper {
+                drop(std::ptr::read(&u.handle));
+            }
         }
         me.lock.release();
         // The lock's own descriptions last, `LOCK`'s and the directory's, as
         // the kernel closes a dead process's: given up above by its unlock.
         // SAFETY: as above.
         drop(unsafe { std::ptr::read(&me.lock.dir) });
-        // SAFETY: as above.
         drop(unsafe { std::ptr::read(&me.lock.file) });
     }
 
@@ -3513,23 +3513,6 @@ impl Db {
     #[doc(hidden)]
     pub fn hold_zpage_rename(&self, on: bool) {
         Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_RENAME, on);
-    }
-
-    /// A test's: while `on`, a build that has ended, or failed, waits
-    /// before the segment work takes it in (`ZHOLD_END`). Lifted before
-    /// any settle of the form or the close, which wait for the build.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn hold_zpage_end(&self, on: bool) {
-        Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_END, on);
-    }
-
-    /// Whether a build that has ended is parked there.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn zpage_end_held(&self) -> bool {
-        let h = self.shared.zbuild_hold.load(AtomicOrdering::Acquire);
-        (h >> ZHOLD_WAITING) & h & ZHOLD_END != 0
     }
 
     /// Whether the builder's thread is parked at one of the holds. A test

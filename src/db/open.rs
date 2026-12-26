@@ -20,7 +20,7 @@ impl Db {
     pub(super) fn next_wal_file(&mut self, id: u64, kind: u8) -> Result<Wal> {
         let path = Db::wal_path(&self.dir, id);
         if path == self.wal.path {
-            return Err(internal("a rotation named the live WAL"));
+            return Err(err("a rotation named the live WAL"));
         }
         if self.opts.recycle_wal() {
             let ahead = wal_ahead(&self.opts);
@@ -183,13 +183,13 @@ impl Db {
         let (Some(lo), Some(hi), None) = (f.next(), f.next(), f.next()) else {
             return true;
         };
-        let Some(low) = cmp_hex(key, lo) else {
+        let Some(lo) = unhex(lo) else {
             return true;
         };
-        if !piece && low.is_lt() {
+        if !piece && key < lo.as_slice() {
             return false;
         }
-        hi.is_empty() || cmp_hex(key, hi).is_none_or(|h| h.is_lt())
+        hi.is_empty() || unhex(hi).is_none_or(|h| key < h.as_slice())
     }
 
     /// Whether a segment whose first and last keys are these may be the one
@@ -199,16 +199,16 @@ impl Db {
     pub(super) fn name_fits(name: &str, first: &[u8], last: &[u8]) -> bool {
         Db::name_takes(name, first)
             && Db::name_takes(name, last)
-            && (name.ends_with("-.sup") || Db::name_reached(name, last))
+            && (name.ends_with("-.sup")
+                || Db::name_low(name).is_none_or(|lo| last >= lo.as_slice()))
     }
 
-    /// Whether `last` reaches the low fence a partition's or a piece's name
-    /// gives: one with none is reached by every key.
-    pub(super) fn name_reached(name: &str, last: &[u8]) -> bool {
-        name.strip_prefix("par-")
-            .or_else(|| name.strip_prefix("pcs-"))
-            .and_then(|rest| cmp_hex(last, rest.split('-').nth(2)?))
-            .is_none_or(|o| o.is_ge())
+    /// The low fence a partition's or a piece's name gives.
+    pub(super) fn name_low(name: &str) -> Option<Vec<u8>> {
+        let rest = name
+            .strip_prefix("par-")
+            .or_else(|| name.strip_prefix("pcs-"))?;
+        unhex(rest.split('-').nth(2)?)
     }
 
     pub(super) fn name_end_seq(name: &str) -> Option<u64> {
@@ -242,16 +242,13 @@ impl Db {
     /// a relative one is resolved here, against the process's working
     /// directory at the call, which may change after. The empty path is
     /// refused.
-    pub fn create(dir: impl AsRef<Path>, opts: Options) -> crate::Result<Db> {
-        Db::create_in(dir.as_ref(), opts)
-    }
-
-    /// `create`, never inlined: once a store, and inlined into a caller that also
+    ///
+    /// Never inlined: once a store, and inlined into a caller that also
     /// runs a loop an operation, the store's making -- the door, the lock,
     /// the log, the reader table and the run's spare -- took registers from
     /// that caller's loop, two moves an operation of the merge probe's.
     #[inline(never)]
-    fn create_in(dir: &Path, mut opts: Options) -> crate::Result<Db> {
+    pub fn create(dir: &Path, mut opts: Options) -> crate::Result<Db> {
         check_options(&mut opts)?;
         let dir = &std::path::absolute(dir)?;
         hold_seal_under_recs(&mut opts);
@@ -276,20 +273,10 @@ impl Db {
         let made_dir = std::cell::Cell::new(false);
         let make_dir = || -> Result<()> {
             made_dir.set(!there(dir)?);
-            if !made_dir.get() && !vault::is_dir(dir) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    format!(
-                        "refused: {} is not a directory: a store is created only in an empty \
-                         directory; nothing was removed",
-                        dir.display()
-                    ),
-                ));
-            }
             // The door (tests/data/door.txt): the store's real directory, which holds the marker
             // before any vault exists.
             #[allow(clippy::disallowed_methods)]
-            std::fs::create_dir_all(dir).map_err(|e| vault::said(e, "making the directory", dir))
+            std::fs::create_dir_all(dir)
         };
         make_dir()?;
         // A step up to the store's lock, taken again from the directory's
@@ -793,8 +780,6 @@ impl Db {
                 forms_position_hold: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "testing")]
                 ahead_hold: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(test)]
-                ahead_stands: std::sync::atomic::AtomicBool::new(false),
                 seal_wedged: crate::sync::AtomicBool::new(false),
                 landing_owed: std::sync::atomic::AtomicBool::new(false),
                 owed_wakers: Wakers::new(),
@@ -894,7 +879,7 @@ impl Db {
             let writer_pin = shared
                 .readers
                 .claim_engine()
-                .ok_or_else(|| internal("reader table: the engine's slots are taken"))?;
+                .ok_or_else(|| err("reader table: the engine's slots are taken"))?;
             shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
             let pin_slot = Some(writer_pin);
             let merge_asks = shared.merge_asks;
@@ -1206,26 +1191,21 @@ impl Db {
     ///
     /// Options are refused as `Db::create` refuses them, before the
     /// directory is read.
-    pub fn open(dir: impl AsRef<Path>, opts: Options) -> crate::Result<Db> {
-        Db::open_in(dir.as_ref(), opts)
-    }
-
-    fn open_in(dir: &Path, mut opts: Options) -> crate::Result<Db> {
+    pub fn open(dir: &Path, mut opts: Options) -> crate::Result<Db> {
         check_options(&mut opts)?;
         let dir = &std::path::absolute(dir)?;
         // No directory: no store, said as an open says it of an empty one,
         // the system's answer under it, before anything asks the directory
         // anything else.
         if let Err(e) = vault::dir_exists(dir) {
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-            ) {
-                return Err(no_directory(dir, e).into());
+            if e.kind() == std::io::ErrorKind::NotFound {
+                let what = format!("no store at {}: there is no directory there", dir.display());
+                return Err(crate::error::marked(
+                    crate::ErrorKind::NoStore,
+                    vault::context(e, &what),
+                )
+                .into());
             }
-        } else if !vault::is_dir(dir) {
-            let e = std::io::Error::from(std::io::ErrorKind::NotADirectory);
-            return Err(no_directory(dir, e).into());
         }
         hold_seal_under_recs(&mut opts);
         // An open opens a store and never makes one: a directory with no
@@ -1478,14 +1458,9 @@ impl Db {
                          {what}; nothing was removed"
                     )
                 };
-                // Of its own kind: what the system answered of the data file
-                // is no damage, but for a file that is not there.
-                let refused = |e: std::io::Error| match e.kind() {
-                    std::io::ErrorKind::NotFound => err(&words(&format!("and {e}"))),
-                    _ => vault::reworded(&e, words(&format!("and {e}"))),
-                };
+                let refused = |e: std::io::Error| vault::reworded(&e, words(&format!("and {e}")));
                 if opts.manifest_pending {
-                    return Err(crate::Error::from(unsupported(&words(
+                    return Err(crate::Error::from(err(&words(
                         "which opens under no manifest_pending",
                     ))));
                 }
@@ -1928,10 +1903,9 @@ impl Db {
         // A run whose records a segment holds is removed below, and where the
         // system refuses hard links that segment is a copy of it: it counts
         // among what goes. One the open takes does not: its file stays until
-        // its piece is durable, so the key sections this open does not verify
-        // stay so here, left to their first read under `KeyCheck::AtFirstRead`
-        // and to none under `Never`, and a refusal that an ordered index's
-        // making comes to stands behind the run's taking under both.
+        // its piece is durable, so under `KeyCheck::AtFirstRead` the key
+        // sections are left to their first read, and a refusal that an
+        // ordered index's making comes to stands behind the run's taking.
         let mut run_files = Vec::new();
         for name in &listed {
             let Some(id) = Db::run_id(name) else {
@@ -2057,15 +2031,15 @@ impl Db {
         // the file the segment work makes for it is not one of them.
         let mut empty_tmps: Vec<(u64, PathBuf)> = Vec::new();
         let mut noteless: Vec<PathBuf> = Vec::new();
-        // The log's bytes this open walks (`Stats::open_replayed_log_bytes`):
-        // the WAL's valid frames, and each run's to its last good marker,
-        // behind which a finish the crash cut short may have written.
-        let mut replay_log_bytes: u64 = run_walks.values().map(|run| run.end).sum();
+        // The log's bytes this open walks, the runs' files and the WAL's
+        // valid frames (`Stats::open_replayed_log_bytes`).
+        let mut replay_log_bytes = 0u64;
         for (id, tmp, len, note) in run_files {
             if len == 0 {
                 empty_tmps.push((id, tmp));
                 continue;
             }
+            replay_log_bytes += len;
             let named = run_named(id);
             // A run whose note does not read is placed by the piece name its
             // close linked to it where one stands and its walk, held to its
@@ -3108,8 +3082,6 @@ impl Db {
             forms_position_hold: std::sync::atomic::AtomicBool::new(false),
             #[cfg(feature = "testing")]
             ahead_hold: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
-            ahead_stands: std::sync::atomic::AtomicBool::new(false),
             seal_wedged: crate::sync::AtomicBool::new(false),
             landing_owed: std::sync::atomic::AtomicBool::new(false),
             owed_wakers: Wakers::new(),
@@ -3209,7 +3181,7 @@ impl Db {
         let writer_pin = shared
             .readers
             .claim_engine()
-            .ok_or_else(|| internal("reader table: the engine's slots are taken"))?;
+            .ok_or_else(|| err("reader table: the engine's slots are taken"))?;
         shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
         let pin_slot = Some(writer_pin);
         let merge_asks = shared.merge_asks;

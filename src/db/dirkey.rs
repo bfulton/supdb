@@ -622,8 +622,7 @@ mod sys {
     }
 
     pub fn state(dir: &Path) -> crate::Result<DirState> {
-        let d =
-            std::fs::File::open(dir).map_err(|e| super::super::vault::said(e, "opening", dir))?;
+        let d = std::fs::File::open(dir)?;
         Ok(match policy(&d, dir)? {
             None => DirState::Plain,
             // A policy of the first version names its key another way and
@@ -636,8 +635,7 @@ mod sys {
     }
 
     pub fn protect(dir: &Path, key: &DirKey) -> crate::Result<()> {
-        let d =
-            std::fs::File::open(dir).map_err(|e| super::super::vault::said(e, "opening", dir))?;
+        let d = std::fs::File::open(dir)?;
         let want = ours(super::identifier(key));
         let has = policy(&d, dir)?;
         // Told before the key is handed over: one that is not the
@@ -664,8 +662,7 @@ mod sys {
     /// the refusal: a key that is not the directory's is never handed over,
     /// nor given up.
     fn under(dir: &Path, key: &DirKey) -> crate::Result<std::fs::File> {
-        let d =
-            std::fs::File::open(dir).map_err(|e| super::super::vault::said(e, "opening", dir))?;
+        let d = std::fs::File::open(dir)?;
         let Some(has) = policy(&d, dir)? else {
             return Err(crate::Error::from(super::wrong_key(
                 dir,
@@ -754,8 +751,7 @@ mod sys {
 }
 
 /// What the kernel says of the directory at `dir`.
-pub fn state(dir: impl AsRef<Path>) -> crate::Result<DirState> {
-    let dir = dir.as_ref();
+pub fn state(dir: &Path) -> crate::Result<DirState> {
     sys::state(dir)
 }
 
@@ -780,8 +776,7 @@ pub fn state(dir: impl AsRef<Path>) -> crate::Result<DirState> {
 /// keeps no count of who asked, so the key would go from under every other
 /// store of the user's that is open under it. The caller knows when the
 /// last has closed.
-pub fn lock(dir: impl AsRef<Path>, key: &DirKey) -> crate::Result<bool> {
-    let dir = dir.as_ref();
+pub fn lock(dir: &Path, key: &DirKey) -> crate::Result<bool> {
     sys::lock(dir, key)
 }
 

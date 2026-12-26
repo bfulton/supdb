@@ -717,20 +717,16 @@ impl Reader {
     /// lent across it. A builder's rest for the upkeep thread's pass and the
     /// writer's operation, a caller's read's for a handle's outermost, and
     /// none inside a read's callback, which is lent what that read is.
-    ///
-    /// A walk of the writer's whose fill is given up waits for the evictor no
-    /// longer, so what the cache holds past its budget meanwhile is bounded by
-    /// how long the evictor is held up and not in bytes: by a reader's hold,
-    /// by a fill begun before the unit was marked, whose chunk may come from
-    /// the device, or by the last mapping of a removed file, dropped there.
     pub(super) fn bounds_rest(&self) {
         if self.understudy {
             let _ = self.build_rest();
         } else if self.depth_plain() >= WRITER_OP {
             // Given up already, the walk goes on to its end, holding
             // nothing between two keys and waiting at none.
-            if self.abandon_pending() || self.writer_rest() {
+            if self.abandon_pending() {
                 let _ = self.build_rest_unless(|| true);
+            } else {
+                let _ = self.writer_rest();
             }
         } else if self.outermost() && self.slot.or(self.pin_slot).is_some() {
             self.read_rest();

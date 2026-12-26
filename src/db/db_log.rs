@@ -843,7 +843,7 @@ impl Db {
     pub(super) fn answer_kept(&self) -> std::io::Error {
         self.lost
             .as_ref()
-            .map_or_else(|| internal("no failure is kept"), kept_copy)
+            .map_or_else(|| err("no failure is kept"), kept_copy)
     }
 
     /// `answer` kept (`Db::lost`) where nothing is, and the kept answer

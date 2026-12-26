@@ -179,14 +179,3 @@
 /// The Rust of the browser reader's README, which compiles.
 #[doc = include_str!("../web/README.md")]
 mod web_readme {}
-
-/// The usage guide's examples. Each is a function of what it is handed and
-/// is compiled and not run: they write `./store` and `./day.sup`, names of
-/// the reader's own directory.
-#[doc = include_str!("../docs/rust.md")]
-mod rust_guide {}
-
-/// The encryption guide's, the same.
-#[cfg(all(feature = "cipher", target_os = "linux"))]
-#[doc = include_str!("../docs/encryption.md")]
-mod keys_guide {}

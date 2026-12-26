@@ -1164,35 +1164,6 @@ impl Seg {
         Ok(found)
     }
 
-    /// `e`, met by `step` in this segment, with the two named: the segment
-    /// by its file's name, and under a cipher by the kind and the id that
-    /// begin it, since the rest carries keys.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn said(&self, step: &str, e: impl Into<std::io::Error>) -> std::io::Error {
-        vault::context(e.into(), &format!("{step}, segment {}", self.shown()))
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn shown(&self) -> &str {
-        if !crate::bytes::Bytes::piecewise(self.blob.0.source()) {
-            return &self.name;
-        }
-        let id_ends = self.name.match_indices('-').nth(1);
-        &self.name[..id_ends.map_or(0, |(at, _)| at)]
-    }
-
-    /// A walk of the segment that gave fewer keys than it holds.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn stopped_short(&self) -> std::io::Error {
-        err(&format!(
-            "segment scan, segment {}: the walk stopped short of its key count",
-            self.shown()
-        ))
-    }
-
     /// What a walk of the key section answers where a rank is not there:
     /// the store's damage where a piece the walk reached failed its check,
     /// as a read meeting it answers (`PieceChecks::failed_damage`), and

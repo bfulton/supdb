@@ -1183,10 +1183,6 @@ pub(super) struct Shared {
     /// builder waits with the forms it has built in hand.
     #[cfg(feature = "testing")]
     pub(super) ahead_hold: std::sync::atomic::AtomicBool,
-    /// A builder ahead has come to `ahead_hold` and stands in it, past every
-    /// place it ends at by itself.
-    #[cfg(test)]
-    pub(super) ahead_stands: std::sync::atomic::AtomicBool,
     /// The segment work's failure is kept (`Shared::wedge`): a seal
     /// failed -- its landing, or the step that makes its segments durable,
     /// which comes before it, or the presync of a
@@ -1831,7 +1827,6 @@ pub(super) struct HeadsBuf {
 // SAFETY: plain bytes, written once before the address is published and
 // only read after.
 unsafe impl Send for HeadsBuf {}
-// SAFETY: as `Send`'s.
 unsafe impl Sync for HeadsBuf {}
 
 impl Drop for HeadsBuf {
@@ -2182,16 +2177,12 @@ impl<T> RetireList<T> {
                 // SAFETY: taken off the list by the swap, so this sweep's
                 // alone.
                 let next = unsafe { (*p).next };
-                // SAFETY: as above.
                 if unsafe { (*p).epoch } <= oldest {
-                    // SAFETY: made by `Box::into_raw` at its push, and off the
-                    // list, so freed here once.
                     drop(unsafe { Box::from_raw(p) });
                     freed += 1;
                 } else {
                     // SAFETY: as above.
                     kept = kept.min(unsafe { (*p).epoch });
-                    // SAFETY: as above.
                     unsafe { (*p).next = first };
                     if first.is_null() {
                         last = p;
@@ -2241,7 +2232,6 @@ impl<T> Drop for RetireList<T> {
 // operations above hand from thread to thread whole; an item is touched
 // only to drop it, by the one sweep that took it.
 unsafe impl<T: Send> Send for RetireList<T> {}
-// SAFETY: as `Send`'s: no `&T` is handed out.
 unsafe impl<T: Send> Sync for RetireList<T> {}
 
 impl Drop for RetiredForm {

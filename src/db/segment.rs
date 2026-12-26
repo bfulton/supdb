@@ -86,40 +86,13 @@ pub(super) fn fence_hex(b: &[u8]) -> String {
     hex(b)
 }
 
-/// The byte a pair of hex digits spells, in either case.
-fn hex_byte(&[h, l]: &[u8; 2]) -> Option<u8> {
-    let digit = |b: u8| char::from(b).to_digit(16);
-    Some((digit(h)? << 4 | digit(l)?) as u8)
-}
-
-/// The bytes `s` spells in hex, `None` where it is not pairs of digits.
 pub(super) fn unhex(s: &str) -> Option<Vec<u8>> {
-    let (pairs, []) = s.as_bytes().as_chunks::<2>() else {
+    if !s.len().is_multiple_of(2) {
         return None;
-    };
-    pairs.iter().map(hex_byte).collect()
-}
-
-/// `key` against the bytes `s` spells in hex, compared where they stand, and
-/// `None` where `unhex` gives none, whatever stands ahead of what is wrong:
-/// a landing asks it of every segment it opens.
-pub(super) fn cmp_hex(key: &[u8], s: &str) -> Option<std::cmp::Ordering> {
-    use std::cmp::Ordering;
-    let (pairs, []) = s.as_bytes().as_chunks::<2>() else {
-        return None;
-    };
-    let mut rest = key.iter();
-    let mut ord = Ordering::Equal;
-    for pair in pairs {
-        let b = hex_byte(pair)?;
-        if ord.is_eq() {
-            ord = rest.next().map_or(Ordering::Less, |k| k.cmp(&b));
-        }
     }
-    if ord.is_eq() && rest.next().is_some() {
-        ord = Ordering::Greater;
-    }
-    Some(ord)
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok())
+        .collect()
 }
 
 /// The signature of `BlockedBloom`'s layout: what a stored filter is

@@ -1480,8 +1480,6 @@ impl FrozenSnaps {
 // after the bytes it names were written, and a shared table's writers meet
 // only at atomics and under its locks; see the type's doc.
 unsafe impl Sync for MemTable {}
-// SAFETY: as `Sync`'s; the blocks are freed by whichever thread drops the
-// table, which is by then its one holder.
 unsafe impl Send for MemTable {}
 
 pub(crate) use writer_seal::{WriterKey, WriterOnly, Writing};
@@ -1908,7 +1906,6 @@ pub(super) struct Slots {
 // SAFETY: the words are atomics, read and written through shared
 // references, and the block is owned here and freed once, by the drop.
 unsafe impl Send for Slots {}
-// SAFETY: as `Send`'s.
 unsafe impl Sync for Slots {}
 
 impl Slots {
@@ -4096,7 +4093,6 @@ impl<T> Drop for Grown<T> {
 // SAFETY: the chunks are owned as the array is, and shared only by `&`;
 // the elements' own `Sync` is what a shared table relies on.
 unsafe impl<T: Send> Send for Grown<T> {}
-// SAFETY: as `Send`'s.
 unsafe impl<T: Sync> Sync for Grown<T> {}
 
 pub(super) use slot_line::SlotLine;
@@ -4254,8 +4250,6 @@ impl Readers {
             let e = self.epoch.load(AtomicOrdering::SeqCst);
             s.page.store(e, AtomicOrdering::SeqCst);
             if self.epoch.load(AtomicOrdering::SeqCst) == e {
-                #[cfg(all(test, target_os = "linux", feature = "cipher"))]
-                super::cipher_looks::held_anew();
                 return;
             }
         }
@@ -4662,7 +4656,6 @@ impl MemTable {
         let ix = if ix.is_null() {
             0
         } else {
-            // SAFETY: as above, and not null.
             let index: &Index = unsafe { &*ix };
             index.slots.len() as u64 * 8
         };
@@ -7538,7 +7531,6 @@ impl MemTable {
                     // header, which is written before its slot names it.
                     let p = unsafe { b.add(w) } as *const u8;
                     self.ask_record(p, key.len());
-                    // SAFETY: as above, two bytes of the header.
                     let klen = unsafe { std::ptr::read_unaligned(p.add(REC_KLEN) as *const u16) };
                     if usize::from(klen) == key.len() {
                         // SAFETY: the record's own key, of the length its

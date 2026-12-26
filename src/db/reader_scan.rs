@@ -1709,7 +1709,9 @@ impl Reader {
                         // not resolve. The seek above would have widened
                         // past it; the walk cannot, and saying nothing
                         // would drop every key after it.
-                        return Err(seg.stopped_short());
+                        return Err(err(
+                            "segment scan: a partition's walk stopped short of its key count",
+                        ));
                     }
                     seen += got;
                     rank += got;
@@ -1949,16 +1951,6 @@ impl Reader {
             rank: usize,
             key: Option<&'a [u8]>,
         }
-        impl Cur<'_> {
-            /// The failed read of the record it stands at, its segment named.
-            /// By the cursor, which the walk keeps, and not by the segment,
-            /// which a scan would have to keep beside it for a failure alone.
-            #[cold]
-            #[inline(never)]
-            fn failed(&self, e: crate::Error) -> std::io::Error {
-                self.seg.said("segment scan read", e)
-            }
-        }
         // The level-0 cursors. With every piece aligned to a partition
         // they are the pieces over the range the walk is in, seeked to
         // its start there and re-seeked when it crosses into the next
@@ -2130,9 +2122,9 @@ impl Reader {
                         over += 1;
                     }
                     if j + 1 >= start {
-                        if let Err(e) = c.seg.raw().values_at(c.rank, &mut emit) {
-                            return Err(c.failed(e));
-                        }
+                        c.seg.raw().values_at(c.rank, &mut emit).map_err(|e| {
+                            vault::context(std::io::Error::from(e), "segment scan read")
+                        })?;
                     }
                     c.rank += 1;
                     c.key = c.seg.raw().key_at(c.rank);

@@ -92,7 +92,7 @@ impl Maint {
                     let _ = job.handle.join();
                 }
                 MaintJob::Ask(_, reply) => {
-                    let _ = reply.send(Err(internal("the store is closing")));
+                    let _ = reply.send(Err(err("the store is closing")));
                 }
                 #[cfg(feature = "testing")]
                 MaintJob::Pause(..) | MaintJob::Panic => {}
@@ -122,7 +122,7 @@ impl Maint {
             match rx.try_recv() {
                 Ok(MaintJob::Seal(job)) => self.sealing.push_back(job),
                 Ok(MaintJob::Ask(_, reply)) => {
-                    let _ = reply.send(Err(internal("the store's segment work has stopped")));
+                    let _ = reply.send(Err(err("the store's segment work has stopped")));
                 }
                 #[cfg(feature = "testing")]
                 Ok(MaintJob::Pause(..) | MaintJob::Panic) => {}
@@ -1890,7 +1890,7 @@ impl Maint {
         // sequence they cover took in the older table's commits, which the
         // next open then skipped.
         if !self.lands_next(table) {
-            return Err(internal(
+            return Err(err(
                 "a seal landed out of its order: a table frozen before its own has no seal",
             ));
         }
@@ -1933,7 +1933,7 @@ impl Maint {
                 let dir = self
                     .helper_dir
                     .take()
-                    .ok_or_else(|| internal("the manifest's sync thread has no directory"))?;
+                    .ok_or_else(|| err("the manifest's sync thread has no directory"))?;
                 self.sync_helper = Some(SyncHelper::spawn(dir, &self.shared));
             }
             let helper = self.sync_helper.as_ref().expect("spawned above");
@@ -2745,7 +2745,7 @@ impl Maint {
                 {
                     return Ok(());
                 }
-                return Err(internal(&format!(
+                return Err(err(&format!(
                     "flush: a merge round drained nothing: {now} pieces and partitions were due \
                      after it and {left} before"
                 )));

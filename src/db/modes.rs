@@ -16,8 +16,9 @@ use super::*;
 /// files it was in; and a sync, the policy's or `Db::sync`, covers every
 /// file written before it.
 ///
-/// `EveryN` spends fewer syncs a record, for a device whose syncs bound a
-/// writer.
+/// It exists because the device was measured serving ~2,700 barriers a
+/// second however they are issued -- sharding cannot scale past 1.6x --
+/// so on a barrier-bound device the lever is fewer barriers per record.
 ///
 /// What an open replays is durable once the open returns, under every
 /// policy: a process's death leaves the newest frames in the page cache
@@ -66,8 +67,7 @@ use super::*;
 /// whatever the policy. A run in the clear closed under `EveryN` -- by
 /// any write the run cannot take (an `append` of a key at or below its
 /// greatest, of an empty key or one longer than `u16::MAX` bytes, or of a
-/// value that does not inline; a `put` of a key at or below its greatest;
-/// any `delete`), or by a seal
+/// value that does not inline; any `put`; any `delete`), or by a seal
 /// (`Db::seal`, or the one a commit makes at the seal threshold) -- with
 /// commits no sync covered is synced by the next sync, before the log,
 /// whether or not its seal has landed, unless a manifest covers it by
@@ -292,8 +292,6 @@ pub(super) fn low_background(low: bool, class: &AtomicU64, level: &AtomicU64) {
 // The door (tests/data/door.txt): not a file: a thread's I/O class.
 #[allow(clippy::disallowed_methods)]
 pub(super) fn io_priority_class() -> (u64, u64) {
-    // SAFETY: a call with two integers, which reads and writes no memory of
-    // ours.
     #[cfg(target_os = "linux")]
     unsafe {
         let v = libc::syscall(libc::SYS_ioprio_get, 1 as libc::c_int, 0 as libc::c_int);
@@ -326,10 +324,11 @@ pub enum Upkeep {
     /// commits do not take it back, so the thread works beside the next
     /// batch. The level is how eagerly it files:
     ///
-    /// - 1: what a commit would have filed, by the same rules: the default.
-    ///   With no scan near no commit waits for it. Beside scans a commit
-    ///   that syncs waits until the thread is close behind it, and one that
-    ///   does not may file its batch itself (`Options::upkeep`).
+    /// - 1: what a commit would have filed, by the same rules, and no
+    ///   commit waits for it: the default, so a write never waits on work
+    ///   done for the reads -- except that a commit with no fsync to work
+    ///   beside files a burst's batch itself when reads are around
+    ///   (`Options::upkeep_inline_bursts`).
     /// - 2: what `Inline` does, except that while reads are around -- a
     ///   scan over the store within the last two stores' worth of writes
     ///   -- a commit whose own rules would leave its batch to the next

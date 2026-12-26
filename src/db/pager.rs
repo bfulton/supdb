@@ -192,20 +192,6 @@ thread_local! {
     static PUT: Cell<u64> = const { Cell::new(0) };
 }
 
-#[cfg(all(test, feature = "cipher"))]
-thread_local! {
-    /// The chunks this thread has decrypted into the caches of the process:
-    /// its own part of `Counts::fills`.
-    static FILLED: Cell<u64> = const { Cell::new(0) };
-}
-
-/// The chunks this thread has decrypted (`FILLED`), for a test of what one
-/// walk reads while the segment work reads beside it.
-#[cfg(all(test, target_os = "linux", feature = "cipher"))]
-pub(crate) fn filled_here() -> u64 {
-    FILLED.get()
-}
-
 /// What this thread has put into the caches (`PUT`), for a test of whose
 /// the chunks read are.
 #[cfg(all(test, target_os = "linux", feature = "cipher"))]
@@ -1666,9 +1652,7 @@ impl Pager {
     }
 
     /// A test's: the evictor held between two passes, or let go. Returns
-    /// once it is held: from there nothing is given back. Asked for by a
-    /// thread that holds nothing it was lent (`Reader::unlent`), which the
-    /// pass it waits out may be waiting for.
+    /// once it is held: from there nothing is given back.
     #[cfg(all(feature = "cipher", feature = "testing"))]
     pub(crate) fn hold_evictor(&self, hold: bool) {
         self.hold_evictor[1].store(false, Ordering::SeqCst);
@@ -2003,12 +1987,10 @@ impl Back {
         // The door's question of a store's thread (`vault::door`): this
         // open reaches the kernel past the vault's own.
         super::vault::door("opens an envelope");
-        let file = crate::bytes::store_open(std::fs::OpenOptions::new().read(true), path)
-            .map_err(|e| crate::error::said_at(e, "opening", path))?;
+        let file = crate::bytes::store_open(std::fs::OpenOptions::new().read(true), path)?;
         // SAFETY: the contract `MmapBytes::open` takes: an envelope is
         // written once, before the store names it, and not again.
-        let map = super::vault::mapped(unsafe { memmap2::Mmap::map(&file) })
-            .map_err(|e| crate::error::said_at(e, "mapping", path))?;
+        let map = super::vault::mapped(unsafe { memmap2::Mmap::map(&file) })?;
         Back::over(map, path, 0, None, aead, context)
     }
 
@@ -2219,7 +2201,6 @@ static VIEWED: Mutex<std::collections::BTreeSet<u64>> =
 // that could hold a borrow (the module's docs).
 #[cfg(feature = "cipher")]
 unsafe impl Send for Paged {}
-// SAFETY: as `Send`'s.
 #[cfg(feature = "cipher")]
 unsafe impl Sync for Paged {}
 
@@ -2583,6 +2564,9 @@ impl Paged {
                 ),
             )
         })?;
+        // SAFETY: the chunk is `BUSY` by this thread's hand, so nobody
+        // else writes it and nobody reads it; its bytes are inside the
+        // mapping.
         if guard_on() {
             let ps = page_size();
             let a = (c * CHUNK) / ps * ps;
@@ -2596,9 +2580,6 @@ impl Paged {
                 )
             };
         }
-        // SAFETY: the chunk's bytes are inside the mapping, writable since
-        // the call above or from the start, and the chunk is `BUSY` by this
-        // thread's hand, so nobody else writes it and nobody reads it.
         let dst = unsafe { std::slice::from_raw_parts_mut(self.base.add(c * CHUNK), n) };
         back.open_chunk(c, stored, dst, &self.label)
     }
@@ -2735,8 +2716,6 @@ impl Paged {
                             let held = self.page_in(c);
                             claim.filled();
                             Counts::bump(&self.pager.counts.fills);
-                            #[cfg(test)]
-                            FILLED.set(FILLED.get() + 1);
                             PUT.set(PUT.get() + held);
                             self.pager.add(held);
                             return true;

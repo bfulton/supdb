@@ -995,8 +995,6 @@ fn full_exts(n: usize, rest: &[u8]) -> Option<(&[Ext], usize)> {
     if !(bytes.as_ptr() as usize).is_multiple_of(std::mem::align_of::<Ext>()) {
         return None;
     }
-    // SAFETY: `bytes` holds `n` extents' bytes, aligned as checked, and an
-    // `Ext` is plain integers, any bytes of which are a value.
     let exts = unsafe { std::slice::from_raw_parts(bytes.as_ptr() as *const Ext, n) };
     let (mut tail_len, mut inline) = (0usize, 0usize);
     let mut blocks = RunsApart::default();
@@ -2673,8 +2671,6 @@ pub fn encode_inline(
         // outlives the scope; every access below is an atomic on one slot.
         unsafe impl Sync for Slots {}
         let slots = Slots(
-            // SAFETY: `hash_off` is the slots' place inside `out`, sized above
-            // to hold `hash_cap` of them behind it.
             unsafe { out.as_mut_ptr().add(hash_off) as *mut AtomicU64 },
             p.hash_cap,
         );

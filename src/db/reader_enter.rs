@@ -998,17 +998,11 @@ impl Reader {
     /// whose reads are the writer's own and see all it wrote, this does
     /// nothing: take a handle (`Db::reader`).
     ///
-    /// `Isolation::Snapshot` takes the snapshot at this call, not at the next
-    /// read, as `snapshot` does. Set to the isolation the handle already
-    /// reads under, it changes nothing, but for `Snapshot`, which lets the
-    /// one held go and takes a new one.
-    ///
-    /// Changed from inside an operation of this handle's -- a read's
-    /// callback, or while a cursor stands -- it is the isolation of every
-    /// read begun after the call. Those inside the operation read the store
-    /// as a read begun at the call would have. The operation in progress
-    /// goes on as it began, and so do the reads inside it where the call
-    /// changed nothing.
+    /// Set from inside an operation of this handle's -- a read's callback,
+    /// or while a cursor stands -- it is the isolation of every read begun
+    /// after the call, inside the operation and after it, each reading the
+    /// store as a read begun at the call would have. The operation in
+    /// progress goes on as it began.
     pub fn set_isolation(&self, isolation: Isolation) {
         if self.slot.is_none() {
             // The writer's own handle reads its own writes, always.
@@ -1397,9 +1391,7 @@ impl Reader {
     /// held keeps what the writer replaces after it in memory and holds
     /// nothing else: the writer never waits for it. Called on a `Db`,
     /// whose reads are the writer's own and see all it wrote, this holds
-    /// nothing: take a handle (`Db::reader`). A handle that holds a
-    /// snapshot already keeps that one: `release` it first, or set
-    /// `Isolation::Snapshot` (`set_isolation`), for a new one.
+    /// nothing: take a handle (`Db::reader`).
     ///
     /// Taken inside an operation of this handle's (a read's callback, a
     /// write's, or while a cursor stands), the snapshot reads as of its
@@ -2185,20 +2177,6 @@ impl State {
         part_by(Some(&*self.fence_words), np, key, || {
             self.segs[..np].partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= key))
         })
-    }
-
-    /// `e`, met by a point read of `key` in the partition that holds it, with
-    /// the segment named (`Seg::said`). By the key and not by the segment,
-    /// whose address a read would have to keep through the read of it: an
-    /// instruction a read, by `cost`, for a failure alone.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn part_read_failed(
-        &self,
-        key: &[u8],
-        e: impl Into<std::io::Error>,
-    ) -> std::io::Error {
-        self.segs[self.part_of(key)].said("segment read", e)
     }
 
     /// `pieces_over(self.parts, at)` by the runs the publish took
