@@ -1,8 +1,8 @@
 //! Commits beside two handles that scan, under a small memory: how long the
 //! longest takes, and whether a process in a bounded group lives.
 //!
-//!   beside_scans load   KEYS PASSES STATED DIR
-//!   beside_scans writes KEYS SECS   STATED DIR
+//!   beside_scans load   KEYS PASSES STATED DIR [WORD...]
+//!   beside_scans writes KEYS SECS   STATED DIR [WORD...]
 //!
 //! `load` puts KEYS keys in shuffled order PASSES times over, a commit a
 //! thousand, beside scans of 200,000 keys from the store's start. `writes`
@@ -12,7 +12,13 @@
 //! 0 for none. The bound is the caller's: a control group with a limit that
 //! the process is started in. DIR is made, and removed at the end; a killed
 //! run leaves it.
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+//!
+//! A WORD changes one thing: `cipher` keeps the store under AES-256-GCM, in
+//! a build with `--features cipher`; `short` makes the scans of `load` those
+//! of `writes`; `alone` starts no scan. The peak printed is of the process's
+//! anonymous and shared memory over the timed part, read every 10 ms, and 0
+//! where the platform does not say.
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use supdb::{Db, Options};
 
@@ -45,12 +51,70 @@ fn commit(db: &mut Db, took: &mut Vec<Duration>) {
     took.push(t.elapsed());
 }
 
+/// The process's anonymous and shared bytes: what the page cache cannot
+/// give back.
+fn held() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kib = |name: &str| -> Option<u64> {
+        let line = status.lines().find(|l| l.starts_with(name))?;
+        line.split_whitespace().nth(1)?.parse().ok()
+    };
+    Some((kib("RssAnon:")? + kib("RssShmem:")?) << 10)
+}
+
+/// The caller's cipher: `ring`'s AES-256-GCM.
+#[cfg(feature = "cipher")]
+struct Gcm(ring::aead::LessSafeKey);
+
+#[cfg(feature = "cipher")]
+impl Gcm {
+    fn of(key: &[u8; 32]) -> Gcm {
+        let key = ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, key).unwrap();
+        Gcm(ring::aead::LessSafeKey::new(key))
+    }
+}
+
+#[cfg(feature = "cipher")]
+impl supdb::crypt::Aead for Gcm {
+    fn encrypt(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
+        let nonce = ring::aead::Nonce::assume_unique_for_key(*nonce);
+        let aad = ring::aead::Aad::from(aad);
+        let tag = self.0.seal_in_place_separate_tag(nonce, aad, buf).unwrap();
+        tag.as_ref().try_into().unwrap()
+    }
+    fn decrypt(&self, nonce: &[u8; 12], aad: &[u8], buf: &mut [u8], tag: &[u8; 16]) -> bool {
+        let nonce = ring::aead::Nonce::assume_unique_for_key(*nonce);
+        let aad = ring::aead::Aad::from(aad);
+        let opened = self
+            .0
+            .open_in_place_separate_tag(nonce, aad, (*tag).into(), buf, 0..);
+        opened.is_ok()
+    }
+}
+
+#[cfg(feature = "cipher")]
+fn ciphered() -> supdb::Encryption {
+    supdb::Encryption::Cipher(supdb::StoreCipher::new(Gcm::of(&[0x5a; 32]), Gcm::of))
+}
+
+#[cfg(not(feature = "cipher"))]
+fn ciphered() -> supdb::Encryption {
+    panic!("cipher wants a build with --features cipher")
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let [_, what, keys, times, stated, dir] = &a[..] else {
-        eprintln!("beside_scans load|writes KEYS PASSES|SECS STATED DIR");
+    let [_, what, keys, times, stated, dir, words @ ..] = &a[..] else {
+        eprintln!("beside_scans load|writes KEYS PASSES|SECS STATED DIR [cipher] [short] [alone]");
         std::process::exit(2);
     };
+    if let Some(w) = words
+        .iter()
+        .find(|w| !["cipher", "short", "alone"].contains(&w.as_str()))
+    {
+        panic!("cipher, short or alone, and not {w}");
+    }
+    let said = |w: &str| words.iter().any(|x| x == w);
     let n = |s: &String| s.parse::<u64>().expect("a count");
     let (keys, times, stated) = (n(keys), n(times), n(stated));
     let writes = match what.as_str() {
@@ -60,6 +124,11 @@ fn main() {
     };
     let opts = Options {
         memory_budget: (stated > 0).then_some(stated << 20),
+        encryption: if said("cipher") {
+            ciphered()
+        } else {
+            supdb::Encryption::None
+        },
         ..Options::default()
     };
     let mut db = Db::create(std::path::Path::new(dir), opts).unwrap();
@@ -70,15 +139,24 @@ fn main() {
         db.settle().unwrap();
         took.clear();
     }
-    let readers: Vec<_> = (0..2).map(|_| db.reader().unwrap()).collect();
+    let handles = if said("alone") { 0 } else { 2 };
+    let readers: Vec<_> = (0..handles).map(|_| db.reader().unwrap()).collect();
+    let short = writes || said("short");
+    let peak = AtomicU64::new(0);
     let (stop, t) = (AtomicBool::new(false), Instant::now());
     std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(Relaxed) {
+                peak.fetch_max(held().unwrap_or(0), Relaxed);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
         for (j, r) in readers.into_iter().enumerate() {
             let stop = &stop;
             s.spawn(move || {
                 let mut x = j as u64 + 1;
                 while !stop.load(Relaxed) {
-                    if writes {
+                    if short {
                         r.scan(&key(draw(&mut x, keys)), 500, |_, _| ()).unwrap();
                         std::thread::sleep(Duration::from_millis(1));
                     } else {
@@ -102,12 +180,13 @@ fn main() {
     });
     let past = |s: u64| took.iter().filter(|d| d.as_secs() >= s).count();
     println!(
-        "{} commits in {:.1} s, longest {:.3} s, past 1 s {}, past 3 s {}",
+        "{} commits in {:.1} s, longest {:.3} s, past 1 s {}, past 3 s {}, peak {} MiB",
         took.len(),
         t.elapsed().as_secs_f64(),
         took.iter().max().map_or(0.0, |d| d.as_secs_f64()),
         past(1),
-        past(3)
+        past(3),
+        peak.load(Relaxed) >> 20
     );
     drop(db);
     std::fs::remove_dir_all(dir).unwrap();
