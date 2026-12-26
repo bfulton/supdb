@@ -8,7 +8,7 @@ use super::*;
 /// piece (`Seg::build_verify`).
 #[test]
 fn a_builds_verify_is_the_segments() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-build-verify-{}", std::process::id()));
+    let dir = crate::scratch::path("build-verify");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         zpages: ZPages::Off,
@@ -102,7 +102,7 @@ fn an_index_is_not_composed_of_more_than_its_records() {
 /// none is a count that fires.
 #[test]
 fn a_walk_under_random_advice_is_counted() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-walk-count-{}", std::process::id()));
+    let dir = crate::scratch::path("walk-count");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let opts = Options::default();
@@ -141,8 +141,7 @@ fn a_walk_under_random_advice_is_counted() {
 fn a_scan_asks_one_segment_whether_a_piece_stands() {
     let mut parts = Vec::new();
     for n in [2_000u32, 40_000] {
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-pieces-{n}-{}", std::process::id()));
+        let dir = crate::scratch::path(&format!("pieces-{n}"));
         let _ = std::fs::remove_dir_all(&dir);
         let opts = Options {
             zpages: ZPages::Off,
@@ -202,7 +201,7 @@ fn a_scan_asks_one_segment_whether_a_piece_stands() {
 /// the fill has.
 #[test]
 fn a_phase_ended_before_the_list_is_held_advises_nothing() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-phase-late-{}", std::process::id()));
+    let dir = crate::scratch::path("phase-late");
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(&dir, Options::default()).unwrap();
     db.append(b"key", b"v");
@@ -263,7 +262,7 @@ fn a_phase_ended_before_the_list_is_held_advises_nothing() {
 /// and closed, which no other reader waits out.
 #[test]
 fn a_segment_put_back_is_let_go_outside_the_lists_lock() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-far-one-{}", std::process::id()));
+    let dir = crate::scratch::path("far-one");
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(&dir, Options::default()).unwrap();
     db.append(b"key", b"v");
@@ -291,7 +290,7 @@ fn a_segment_put_back_is_let_go_outside_the_lists_lock() {
 /// is put back, where the segment it replaced has gone.
 #[test]
 fn a_quiet_stretchs_advice_goes_on_to_the_segment_that_replaces_one() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-quiet-heir-{}", std::process::id()));
+    let dir = crate::scratch::path("quiet-heir");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         publish_in_background: false,
@@ -341,7 +340,7 @@ fn a_quiet_stretchs_advice_goes_on_to_the_segment_that_replaces_one() {
 #[cfg(feature = "cipher")]
 #[test]
 fn a_rested_scan_ends_at_a_page_that_hands_nothing() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-rested-bare-{}", std::process::id()));
+    let dir = crate::scratch::path("rested-bare");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         zpages: ZPages::Off,
@@ -398,7 +397,7 @@ fn a_rested_scan_ends_at_a_page_that_hands_nothing() {
 /// back (`Maint::quiet`): the steps after it put that back.
 #[test]
 fn advice_a_stretch_is_owed_keeps_the_segment_work_awake() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-owed-{}", std::process::id()));
+    let dir = crate::scratch::path("owed");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         zpages: ZPages::Off,

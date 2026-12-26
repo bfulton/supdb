@@ -942,10 +942,7 @@ mod build_verify_tests {
     use std::sync::Arc;
 
     fn segment(name: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "supdb-next-verify-through-{name}-{}",
-            std::process::id()
-        ));
+        let d = crate::scratch::path(&format!("verify-through-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let path = d.join("seg");
@@ -4567,7 +4564,7 @@ mod tests {
     /// record form, whose extents a reader borrows where they lie, and
     /// every key's values.
     fn segment(name: &str) -> (Vec<u8>, Want) {
-        let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+        let dir = crate::scratch::path(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         let path = dir.join("segment.supdb");
@@ -4610,7 +4607,7 @@ mod tests {
         let row = at + h.crc_off;
         let sums = flatindex::checksum_row(&twice[at..row], flatindex::PIECE_SHIFT, at as u64);
         twice[row..row + sums.len()].copy_from_slice(&sums);
-        let dir = std::env::temp_dir().join(format!("supdb-next-twice-{}", std::process::id()));
+        let dir = crate::scratch::path("twice");
         std::fs::create_dir_all(&dir).expect("scratch");
         let path = dir.join("segment.sup");
         for (bytes, whole) in [(&good, true), (&twice, false)] {
@@ -4805,7 +4802,7 @@ mod tests {
     /// by ranks in their order, one past the last and one again.
     #[test]
     fn the_one_run_of_a_record_is_read_as_any_record_is() {
-        let dir = std::env::temp_dir().join(format!("supdb-next-one-rec-{}", std::process::id()));
+        let dir = crate::scratch::path("one-rec");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         let path = dir.join("segment.supdb");
@@ -4920,7 +4917,7 @@ mod tests {
     /// release v0.1.0 and of version 4, does.
     #[test]
     fn a_segment_reads_whole_only_where_its_table_holds_every_run() {
-        let dir = std::env::temp_dir().join(format!("supdb-next-table-{}", std::process::id()));
+        let dir = crate::scratch::path("table");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         let path = dir.join("read.supdb");
@@ -5061,7 +5058,7 @@ mod tests {
     /// values are laid.
     #[test]
     fn a_run_of_one_value_is_the_value_every_run_is_read_for() {
-        let dir = std::env::temp_dir().join(format!("supdb-next-one-run-{}", std::process::id()));
+        let dir = crate::scratch::path("one-run");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         let path = dir.join("segment.supdb");

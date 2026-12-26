@@ -706,8 +706,7 @@ mod merge_join_tests {
     /// with and without rests, and wherever the ordered walk takes them over.
     #[test]
     fn a_walk_that_joins_inputs_at_their_first_key_is_the_walk_over_every_input() {
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-merge-joins-{}", std::process::id()));
+        let dir = crate::scratch::path("merge-joins");
         let _ = std::fs::remove_dir_all(&dir);
         crate::db::vault::leave_unsynced(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -833,8 +832,7 @@ mod merge_join_tests {
         // One key in 97 is in every input.
         let all = |k: usize| k.is_multiple_of(97);
         for most in [32u64 << 20, 1 << 20] {
-            let name = format!("supdb-next-merge-let-{most}-{}", std::process::id());
-            let dir = std::env::temp_dir().join(name);
+            let dir = crate::scratch::path(&format!("merge-let-{most}"));
             let _ = std::fs::remove_dir_all(&dir);
             let room = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(most));
             let said = room.clone();
@@ -902,8 +900,7 @@ mod merge_join_tests {
         const KEYS: usize = 1_500_000;
         for (enc, thin) in [(false, false), (false, true), (true, false), (true, true)] {
             for n in [2usize, 4, 6, 8, 12, 16, 64] {
-                let dir =
-                    std::env::temp_dir().join(format!("supdb-next-walks-{}", std::process::id()));
+                let dir = crate::scratch::path("walks");
                 let _ = std::fs::remove_dir_all(&dir);
                 let mut opts = Options {
                     upkeep: Upkeep::Inline,
@@ -1233,8 +1230,7 @@ mod pace_runs_tests {
     /// unfiled, which are more than the eighty.
     #[test]
     fn a_stores_long_runs_hold_no_commit_for_the_whole_backlog() {
-        let d =
-            std::env::temp_dir().join(format!("supdb-next-pace-long-runs-{}", std::process::id()));
+        let d = crate::scratch::path("pace-long-runs");
         let _ = std::fs::remove_dir_all(&d);
         let mut db = Db::create(
             &d,
@@ -3526,8 +3522,7 @@ mod unscanned_tests {
     /// said first, and with nothing owed the time and the reads begin anew.
     #[test]
     fn a_look_asks_once_and_begins_anew_with_nothing_owed() {
-        let d =
-            std::env::temp_dir().join(format!("supdb-next-unscanned-look-{}", std::process::id()));
+        let d = crate::scratch::path("unscanned-look");
         let _ = std::fs::remove_dir_all(&d);
         let mut db = Db::create(
             &d,
@@ -3702,7 +3697,7 @@ mod unscanned_tests {
     /// A store of `keys` keys in partitions, scanned whole, whose upkeep is
     /// level 1's.
     fn scanned(name: &str, keys: u32, sync: SyncPolicy) -> (PathBuf, Db) {
-        let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+        let d = crate::scratch::path(name);
         let _ = std::fs::remove_dir_all(&d);
         let mut db = Db::create(
             &d,

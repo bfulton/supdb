@@ -5,7 +5,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 /// threads: the call that wanted it answers and never panics, and what it
 /// leaves is a store that still says what it holds.
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-refused-{name}-{}", std::process::id()));
+    let d = crate::scratch::path(&format!("refused-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     d
 }

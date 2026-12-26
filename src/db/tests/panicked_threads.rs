@@ -5,7 +5,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 /// nothing else of the store runs, and what it left half done is read by
 /// nobody.
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-panicked-{name}-{}", std::process::id()));
+    let d = crate::scratch::path(&format!("panicked-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     d
 }

@@ -3,7 +3,7 @@ use super::*;
 use crate::index::tests::VALUES;
 
 fn store(name: &str, opts: Options) -> (std::path::PathBuf, Db) {
-    let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let d = crate::scratch::path(name);
     let _ = std::fs::remove_dir_all(&d);
     let db = Db::create(&d, opts).unwrap();
     (d, db)

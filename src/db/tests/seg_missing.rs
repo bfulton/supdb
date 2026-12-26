@@ -8,7 +8,7 @@ use super::*;
 /// so the map is asked for a name the directory does not hold here.
 #[test]
 fn a_segment_not_in_the_directory_is_damage_with_the_missing_file_under_it() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-seg-missing-{}", std::process::id()));
+    let dir = crate::scratch::path("seg-missing");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let name = "seg-00000000-0000000000000001.sup";
@@ -66,7 +66,7 @@ fn an_open_of_an_older_version_verifies_each_segment_once() {
     use crate::KeyCheck::{AtFirstRead, AtOpen, Never};
     let from = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let from = from.join("tests/data/v0.1.0/merging/clear");
-    let dir = std::env::temp_dir().join(format!("supdb-next-old-once-{}", std::process::id()));
+    let dir = crate::scratch::path("old-once");
     // The count is this thread's (`KEY_ROWS_READ`), and an open takes a
     // thread for each processor it may run on (`open_threads`): one here.
     // SAFETY: the set is written by the calls that take it, and is of the
@@ -119,7 +119,7 @@ fn an_open_of_an_older_version_verifies_each_segment_once() {
 /// composes it again, and by none where this process has verified it.
 #[test]
 fn an_index_composed_again_verifies_its_segment_once() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-ord-once-{}", std::process::id()));
+    let dir = crate::scratch::path("ord-once");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut db = Db::create(&dir, Options::default()).unwrap();
@@ -171,7 +171,7 @@ fn an_index_composed_again_verifies_its_segment_once() {
 #[cfg(all(feature = "cipher", target_os = "linux"))]
 #[test]
 fn a_failed_input_is_named_by_no_key_under_a_cipher() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-in-name-{}", std::process::id()));
+    let dir = crate::scratch::path("in-name");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let o = Options {

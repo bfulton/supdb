@@ -29,7 +29,7 @@ pub(super) fn count_of_partition() {
 #[test]
 fn a_dirty_count_a_put_lands_inside_counts_one_version() {
     for (appends, deleted) in [(0u64, false), (2, false), (0, true), (2, true)] {
-        let d = std::env::temp_dir().join(format!("supdb-next-count-one-{}", std::process::id()));
+        let d = crate::scratch::path("count-one");
         let _ = std::fs::remove_dir_all(&d);
         let mut db = Db::create(&d, Options::default()).unwrap();
         db.append(b"k", b"p1");
@@ -83,7 +83,7 @@ pub(super) fn emit_of_older() {
 /// value after it.
 #[test]
 fn a_dirty_scan_a_put_lands_inside_hands_over_one_version() {
-    let d = std::env::temp_dir().join(format!("supdb-next-scan-one-{}", std::process::id()));
+    let d = crate::scratch::path("scan-one");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
@@ -141,7 +141,7 @@ fn a_dirty_scan_a_put_lands_inside_hands_over_one_version() {
 fn a_paced_commit_waits_for_no_fill_of_the_stores_forms() {
     const KEYS: u32 = 20_000;
     const FILLING: u8 = 32;
-    let d = std::env::temp_dir().join(format!("supdb-next-pace-fill-{}", std::process::id()));
+    let d = crate::scratch::path("pace-fill");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Background(1),
@@ -268,7 +268,7 @@ fn a_paced_commit_waits_for_no_fill_of_the_stores_forms() {
 /// A paced store of `KEYS` keys, a scan behind every commit so that a commit
 /// waits for all of its writes, and its handle; `every` as the option is.
 fn paced(name: &str, keys: u32, level: u8, every: bool) -> (std::path::PathBuf, Db, Reader) {
-    let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let d = crate::scratch::path(name);
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Background(level),
@@ -743,7 +743,7 @@ fn a_landing_moves_the_bases_bounds_it_keeps_to_the_front() {
 #[test]
 fn bounds_by_heads_walk_a_group_of_one_head_once() {
     const GROUP: usize = 16_000;
-    let d = std::env::temp_dir().join(format!("supdb-next-heads-of-one-{}", std::process::id()));
+    let d = crate::scratch::path("heads-of-one");
     let _ = std::fs::remove_dir_all(&d);
     let mut db = Db::create(&d, Options::default()).unwrap();
     let key = |g: &str, i: usize| format!("{g}/orders/{i:012}").into_bytes();
@@ -814,7 +814,7 @@ fn bounds_by_heads_walk_a_group_of_one_head_once() {
 #[test]
 fn a_walks_room_is_its_builds_and_comes_one_turn_in_so_many() {
     const BUDGET: usize = 1 << 20;
-    let d = std::env::temp_dir().join(format!("supdb-next-turns-{}", std::process::id()));
+    let d = crate::scratch::path("turns");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
@@ -865,7 +865,7 @@ fn a_walks_room_is_its_builds_and_comes_one_turn_in_so_many() {
 #[test]
 fn a_refused_build_and_its_walk_are_one_turn() {
     const BUDGET: usize = 1 << 20;
-    let d = std::env::temp_dir().join(format!("supdb-next-one-turn-{}", std::process::id()));
+    let d = crate::scratch::path("one-turn");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
@@ -908,7 +908,7 @@ fn a_refused_build_and_its_walk_are_one_turn() {
 #[test]
 fn builds_in_progress_share_half_of_the_budget() {
     const BUDGET: usize = 4 << 20;
-    let d = std::env::temp_dir().join(format!("supdb-next-building-{}", std::process::id()));
+    let d = crate::scratch::path("building");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
@@ -989,7 +989,7 @@ fn builds_in_progress_share_half_of_the_budget() {
 #[test]
 fn a_prefetching_scan_asks_for_what_it_walks() {
     const VALUE: u64 = 1024;
-    let d = std::env::temp_dir().join(format!("supdb-next-prefetch-{}", std::process::id()));
+    let d = crate::scratch::path("prefetch");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         read_advice: ReadAdvice::Prefetch,
@@ -1150,7 +1150,7 @@ fn a_prefetching_scan_asks_for_what_it_walks() {
 /// the first key not below its bound or at it.
 #[test]
 fn a_walk_of_a_snapshot_stops_where_it_is_told_to() {
-    let d = std::env::temp_dir().join(format!("supdb-next-snap-stop-{}", std::process::id()));
+    let d = crate::scratch::path("snap-stop");
     let _ = std::fs::remove_dir_all(&d);
     let mut db = Db::create(&d, Options::default()).unwrap();
     let key = |i: usize| format!("{i:08}").into_bytes();
@@ -1185,7 +1185,7 @@ fn a_walk_of_a_snapshot_stops_where_it_is_told_to() {
 /// A store of one partition with its tables made and called complete, and a
 /// handle to publish for.
 fn whole_tables(name: &str) -> (std::path::PathBuf, Db, Reader) {
-    let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let d = crate::scratch::path(name);
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
@@ -1356,7 +1356,7 @@ fn a_copys_dead_bytes_are_checked_once_in_its_entries() {
 /// before; and with the handle. One handle's end leaves another's standing.
 #[test]
 fn a_handles_grant_of_the_records_place_is_given_back() {
-    let d = std::env::temp_dir().join(format!("supdb-next-grant-{}", std::process::id()));
+    let d = crate::scratch::path("grant");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
@@ -1427,7 +1427,7 @@ fn a_handles_grant_of_the_records_place_is_given_back() {
 /// leaves the handle the share it had.
 #[test]
 fn a_grant_held_or_given_back_is_of_the_whole_budget() {
-    let d = std::env::temp_dir().join(format!("supdb-next-whole-{}", std::process::id()));
+    let d = crate::scratch::path("whole");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
@@ -1487,7 +1487,7 @@ fn a_grant_held_or_given_back_is_of_the_whole_budget() {
 /// room, once: filled it is the reading's, and given back it is nobody's.
 #[test]
 fn a_cache_grows_by_steps_and_leaves_out_what_another_was_granted() {
-    let d = std::env::temp_dir().join(format!("supdb-next-steps-{}", std::process::id()));
+    let d = crate::scratch::path("steps");
     let _ = std::fs::remove_dir_all(&d);
     const PAGE: u64 = 64 << 20;
     let inject = std::sync::Arc::new(ZInject::new());
@@ -1564,7 +1564,7 @@ fn a_cache_grows_by_steps_and_leaves_out_what_another_was_granted() {
 #[test]
 fn a_grown_budget_gives_way_to_what_the_others_come_to_hold() {
     const MIB: usize = 1 << 20;
-    let d = std::env::temp_dir().join(format!("supdb-next-gives-{}", std::process::id()));
+    let d = crate::scratch::path("gives");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
@@ -1662,7 +1662,7 @@ fn a_grown_budget_gives_way_to_what_the_others_come_to_hold() {
 #[test]
 fn a_budget_grown_beside_forms_made_is_promised_whole() {
     const MIB: usize = 1 << 20;
-    let d = std::env::temp_dir().join(format!("supdb-next-promised-{}", std::process::id()));
+    let d = crate::scratch::path("promised");
     let _ = std::fs::remove_dir_all(&d);
     let inject = std::sync::Arc::new(ZInject::new());
     inject.set_budget(800 * MIB as u64);
@@ -1734,7 +1734,7 @@ fn a_budget_grown_beside_forms_made_is_promised_whole() {
 #[test]
 fn a_commit_looks_at_what_the_others_hold_of_a_stated_memory() {
     const MIB: usize = 1 << 20;
-    let d = std::env::temp_dir().join(format!("supdb-next-looks-stated-{}", std::process::id()));
+    let d = crate::scratch::path("looks-stated");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
@@ -1776,7 +1776,7 @@ fn a_commit_looks_at_what_the_others_hold_of_a_stated_memory() {
 /// the cache gives up the quarter pins are allowed and keeps the rest.
 #[test]
 fn a_shed_that_frees_nothing_yet_asks_for_no_other() {
-    let d = std::env::temp_dir().join(format!("supdb-next-shed-once-{}", std::process::id()));
+    let d = crate::scratch::path("shed-once");
     let _ = std::fs::remove_dir_all(&d);
     let opts = |budget| Options {
         partition_bytes: Some(64 << 10),
@@ -1890,7 +1890,7 @@ fn a_shed_that_frees_nothing_yet_asks_for_no_other() {
 /// beside it for as long as the pin holds them: it is filled again after.
 #[test]
 fn a_cache_bound_by_what_stood_beside_it_is_free_when_that_goes() {
-    let d = std::env::temp_dir().join(format!("supdb-next-bound-beside-{}", std::process::id()));
+    let d = crate::scratch::path("bound-beside");
     let _ = std::fs::remove_dir_all(&d);
     // Room for the fills' forms, whatever the machine reads back from its
     // device as the test runs: with none a commit builds nothing, and a
@@ -1996,7 +1996,7 @@ fn a_cache_bound_by_what_stood_beside_it_is_free_when_that_goes() {
 /// and no sooner: the writer's and a caller's handle's alike.
 #[test]
 fn a_cache_bound_by_the_memory_is_free_when_there_is_room_again() {
-    let d = std::env::temp_dir().join(format!("supdb-next-bound-room-{}", std::process::id()));
+    let d = crate::scratch::path("bound-room");
     let _ = std::fs::remove_dir_all(&d);
     let inject = std::sync::Arc::new(ZInject::new());
     inject.set_refault_rate(0.0);
@@ -2087,7 +2087,7 @@ fn a_cache_bound_by_the_memory_is_free_when_there_is_room_again() {
 /// is what there must be room for.
 #[test]
 fn a_cache_bound_empty_waits_for_room_for_its_part() {
-    let d = std::env::temp_dir().join(format!("supdb-next-bound-empty-{}", std::process::id()));
+    let d = crate::scratch::path("bound-empty");
     let _ = std::fs::remove_dir_all(&d);
     let inject = std::sync::Arc::new(ZInject::new());
     let opts = Options {
@@ -2124,7 +2124,7 @@ fn a_cache_bound_empty_waits_for_room_for_its_part() {
 /// each keep their own period: a commit that makes the one makes the other.
 #[test]
 fn a_bound_budgets_look_puts_the_grown_ones_off_by_nothing() {
-    let d = std::env::temp_dir().join(format!("supdb-next-bound-looks-{}", std::process::id()));
+    let d = crate::scratch::path("bound-looks");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
@@ -2162,7 +2162,7 @@ fn a_bound_budgets_look_puts_the_grown_ones_off_by_nothing() {
 #[test]
 fn a_pins_forms_leave_a_stated_grant_most_of_itself() {
     const MIB: usize = 1 << 20;
-    let d = std::env::temp_dir().join(format!("supdb-next-grant-left-{}", std::process::id()));
+    let d = crate::scratch::path("grant-left");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
@@ -2196,7 +2196,7 @@ fn a_pins_forms_leave_a_stated_grant_most_of_itself() {
 #[test]
 fn a_grant_given_back_beside_forms_made_says_the_budget_that_stands() {
     const MIB: usize = 1 << 20;
-    let d = std::env::temp_dir().join(format!("supdb-next-budget-returned-{}", std::process::id()));
+    let d = crate::scratch::path("budget-returned");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
@@ -2239,7 +2239,7 @@ fn a_grant_given_back_beside_forms_made_says_the_budget_that_stands() {
 #[test]
 fn a_stated_grant_is_of_the_cache_and_the_forms_beside_it() {
     const MIB: usize = 1 << 20;
-    let d = std::env::temp_dir().join(format!("supdb-next-grant-beside-{}", std::process::id()));
+    let d = crate::scratch::path("grant-beside");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
@@ -2305,7 +2305,7 @@ fn a_stated_grant_is_of_the_cache_and_the_forms_beside_it() {
 #[test]
 fn a_grant_asked_for_past_a_freeze_sets_the_live_tables_top() {
     const MIB: usize = 1 << 20;
-    let d = std::env::temp_dir().join(format!("supdb-next-regrant-{}", std::process::id()));
+    let d = crate::scratch::path("regrant");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
@@ -2366,7 +2366,7 @@ fn a_grant_asked_for_past_a_freeze_sets_the_live_tables_top() {
 /// it all behind a pin that stands.
 #[test]
 fn forms_an_operation_replaced_are_held_by_others_alone() {
-    let d = std::env::temp_dir().join(format!("supdb-next-own-op-{}", std::process::id()));
+    let d = crate::scratch::path("own-op");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
@@ -2466,7 +2466,7 @@ fn forms_an_operation_replaced_are_held_by_others_alone() {
 /// the writer's one budget.
 #[test]
 fn a_builders_forms_are_counted_until_they_are_taken() {
-    let d = std::env::temp_dir().join(format!("supdb-next-made-{}", std::process::id()));
+    let d = crate::scratch::path("made");
     let _ = std::fs::remove_dir_all(&d);
     // Every partition's pages in memory, whatever the machine holds as the
     // test runs: a builder leaves out a partition whose pages are not.
@@ -2648,7 +2648,7 @@ fn a_builders_forms_are_counted_until_they_are_taken() {
 /// called itself whole over them would have a reader take each for clean.
 #[test]
 fn a_freeze_with_forms_unpublished_carries_no_claim() {
-    let d = std::env::temp_dir().join(format!("supdb-next-unclaimed-{}", std::process::id()));
+    let d = crate::scratch::path("unclaimed");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
@@ -2713,10 +2713,7 @@ fn a_partition_the_check_cannot_read_is_counted() {
 #[test]
 fn a_claim_carried_is_checked_where_it_is_carried() {
     for freeze in [true, false] {
-        let d = std::env::temp_dir().join(format!(
-            "supdb-next-carried-{freeze}-{}",
-            std::process::id()
-        ));
+        let d = crate::scratch::path(&format!("carried-{freeze}"));
         let _ = std::fs::remove_dir_all(&d);
         let opts = Options {
             upkeep: Upkeep::Inline,
@@ -2803,7 +2800,7 @@ pub(super) fn copied_from_deltas(fit: bool, blk: &CachedBlock) {
 /// where the store's bound or a shortage of memory made the forms fit.
 #[test]
 fn a_copy_from_deltas_where_forms_fit_holds_no_room() {
-    let d = std::env::temp_dir().join(format!("supdb-next-race-held-fit-{}", std::process::id()));
+    let d = crate::scratch::path("race-held-fit");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         seal_bytes: 1 << 20,
@@ -3275,10 +3272,7 @@ fn a_join_of_the_builder_holds_nothing_of_the_cache() {
 }
 
 fn builder_joined(name: &str, stops: bool, base: Options) {
-    let d = std::env::temp_dir().join(format!(
-        "supdb-next-race-held-{name}-{}",
-        std::process::id()
-    ));
+    let d = crate::scratch::path(&format!("race-held-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         seal_bytes: 1 << 20,
@@ -3415,8 +3409,7 @@ fn builder_joined(name: &str, stops: bool, base: Options) {
 fn a_counted_store_looks_at_its_memory_at_every_ask() {
     const MIB: usize = 1 << 20;
     for counted in [false, true] {
-        let d =
-            std::env::temp_dir().join(format!("supdb-next-looks-counted-{}", std::process::id()));
+        let d = crate::scratch::path("looks-counted");
         let _ = std::fs::remove_dir_all(&d);
         let opts = Options {
             upkeep: Upkeep::Inline,

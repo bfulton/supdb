@@ -726,7 +726,7 @@ mod range_walk {
 
     #[test]
     fn a_scan_stops_in_the_page_its_end_is_in() {
-        let d = std::env::temp_dir().join(format!("supdb-next-rangewalk-{}", std::process::id()));
+        let d = crate::scratch::path("rangewalk");
         let _ = std::fs::remove_dir_all(&d);
         let mut db = Db::create(&d, Options::default()).unwrap();
         let key = |i: u32| format!("k{i:06}").into_bytes();

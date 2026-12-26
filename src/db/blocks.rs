@@ -2823,7 +2823,7 @@ mod tests {
     fn memory_with_no_file_keeps_its_bytes_under_an_advice_to_drop_them() {
         use crate::bytes::{Bytes, MmapBytes};
         let bytes = vec![7u8; 4 * crate::bytes::os_page_size()];
-        let path = std::env::temp_dir().join(format!("supdb-next-fileless-{}", std::process::id()));
+        let path = crate::scratch::path("fileless");
         std::fs::write(&path, &bytes).unwrap();
         for whole in [false, true] {
             let drop_in = |m: &MmapBytes| {

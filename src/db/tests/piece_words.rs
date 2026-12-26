@@ -55,7 +55,7 @@ fn piece(dir: &Path, id: u64, keys: &[u32], lo: &[u8], hi: Option<&[u8]>) -> std
 /// under debug assertions the piece refuses it (`Seg::bits`).
 #[test]
 fn a_read_hands_each_piece_its_own_word() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-piece-words-{}", std::process::id()));
+    let dir = crate::scratch::path("piece-words");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     const PIECES: u32 = PLACED_ASKS as u32 + 4;
@@ -204,10 +204,7 @@ fn a_read_hands_each_piece_its_own_word() {
 /// (`Fell`).
 #[test]
 fn each_read_over_pieces_answers_as_the_model() {
-    let dir = std::env::temp_dir().join(format!(
-        "supdb-next-piece-words-reads-{}",
-        std::process::id()
-    ));
+    let dir = crate::scratch::path("piece-words-reads");
     let _ = std::fs::remove_dir_all(&dir);
     // `shared_fall_always`, so that a read may take its partition's
     // word ahead of the live table (`Reader::fall_ask`) whatever the
@@ -425,10 +422,7 @@ fn each_read_over_pieces_answers_as_the_model() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_piece_refuses_anothers_word() {
-    let dir = std::env::temp_dir().join(format!(
-        "supdb-next-piece-words-refuse-{}",
-        std::process::id()
-    ));
+    let dir = crate::scratch::path("piece-words-refuse");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let keys: Vec<u32> = (0..200).collect();

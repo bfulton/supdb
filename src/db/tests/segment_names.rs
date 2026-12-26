@@ -206,7 +206,7 @@ fn a_segment_may_hold_what_an_older_one_over_its_keys_held() {
 /// less than its records name, or places a block where it is not.
 #[test]
 fn a_segment_without_block_checksums_is_held_to_its_table() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-no-sums-{}", std::process::id()));
+    let dir = crate::scratch::path("no-sums");
     let _ = std::fs::remove_dir_all(&dir);
     let mut opts = Options {
         one_file: false,

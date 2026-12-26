@@ -6,7 +6,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-unlinks-{name}-{}", std::process::id()));
+    let d = crate::scratch::path(&format!("unlinks-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d

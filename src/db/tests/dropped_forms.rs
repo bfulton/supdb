@@ -8,7 +8,7 @@ fn key(k: u32) -> Vec<u8> {
 /// the upkeep thread's pass is between two of the keys whose blocks it
 /// finds: the pass gives its forms up there, and files none of the rest.
 fn dropped_mid_settle(name: &str, call: impl FnOnce(Db) -> Option<Db>) {
-    let d = std::env::temp_dir().join(format!("supdb-next-drop-{name}-{}", std::process::id()));
+    let d = crate::scratch::path(&format!("drop-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Background(1),
@@ -123,7 +123,7 @@ fn a_close_does_not_wait_out_a_settle() {
 /// marked the store given up until a scan (`Db::unscanned_look`).
 #[test]
 fn a_drop_puts_back_the_ask_it_stood_over() {
-    let d = std::env::temp_dir().join(format!("supdb-next-drop-over-{}", std::process::id()));
+    let d = crate::scratch::path("drop-over");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Background(1),
@@ -165,7 +165,7 @@ fn a_drop_puts_back_the_ask_it_stood_over() {
 /// drop them all: its own goes stale at the next scan, and that one's not.
 #[test]
 fn a_publish_leaves_the_ask_to_drop_standing() {
-    let d = std::env::temp_dir().join(format!("supdb-next-drop-ask-{}", std::process::id()));
+    let d = crate::scratch::path("drop-ask");
     let _ = std::fs::remove_dir_all(&d);
     let mut db = Db::create(&d, Options::default()).unwrap();
     db.put(b"k", b"v");
@@ -198,7 +198,7 @@ fn a_publish_leaves_the_ask_to_drop_standing() {
 /// walks to the bounds a seek of every block's first key finds; and a walk of
 /// another handle's is walked whole beside the ask.
 fn a_pass_asked_leaves_its_walks(name: &str, opts: Options) {
-    let d = std::env::temp_dir().join(format!("supdb-next-left-{name}-{}", std::process::id()));
+    let d = crate::scratch::path(&format!("left-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,

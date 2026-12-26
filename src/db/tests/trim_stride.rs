@@ -297,7 +297,7 @@ fn a_stores_own_bytes_are_the_most_since_its_last_trim() {
     if !Db::trim_supported() {
         return;
     }
-    let dir = std::env::temp_dir().join(format!("supdb-next-own-bytes-{}", std::process::id()));
+    let dir = crate::scratch::path("own-bytes");
     let _ = std::fs::remove_dir_all(&dir);
     let db = Db::create(
         &dir,

@@ -19,10 +19,7 @@ fn an_owed_slot_is_synced_after_another_seals_failure_is_kept() {
     };
     for slot_fails in [false, true] {
         let what = format!("the slot's own sync failing: {slot_fails}");
-        let d = std::env::temp_dir().join(format!(
-            "supdb-next-owed-kept-{slot_fails}-{}",
-            std::process::id()
-        ));
+        let d = crate::scratch::path(&format!("owed-kept-{slot_fails}"));
         let _ = std::fs::remove_dir_all(&d);
         let opts = Options {
             sync: SyncPolicy::Always,
@@ -114,10 +111,9 @@ fn an_owed_slot_is_synced_after_another_seals_failure_is_kept() {
 fn a_flush_ended_by_an_earlier_seals_decision_leaves_no_seal_behind() {
     for sync in [SyncPolicy::Explicit, SyncPolicy::EveryN(1 << 20)] {
         let what = format!("{sync:?}");
-        let d = std::env::temp_dir().join(format!(
-            "supdb-next-flush-decision-{}-{}",
-            matches!(sync, SyncPolicy::Explicit),
-            std::process::id()
+        let d = crate::scratch::path(&format!(
+            "flush-decision-{}",
+            matches!(sync, SyncPolicy::Explicit)
         ));
         let _ = std::fs::remove_dir_all(&d);
         let opts = Options {
@@ -217,10 +213,7 @@ fn a_flush_ended_by_an_earlier_seals_decision_leaves_no_seal_behind() {
 fn a_joins_answer_is_the_first_decisions_failure() {
     for sync in [false, true] {
         let what = format!("a failed sync: {sync}");
-        let d = std::env::temp_dir().join(format!(
-            "supdb-next-join-decision-{sync}-{}",
-            std::process::id()
-        ));
+        let d = crate::scratch::path(&format!("join-decision-{sync}"));
         let _ = std::fs::remove_dir_all(&d);
         let opts = Options {
             publish_in_background: false,

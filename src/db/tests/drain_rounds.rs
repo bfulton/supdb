@@ -8,7 +8,7 @@ use super::*;
 /// drain's own round, over the same store, drains it.
 #[test]
 fn a_drain_whose_round_drains_nothing_answers_at_once() {
-    let d = std::env::temp_dir().join(format!("supdb-next-drain-liar-{}", std::process::id()));
+    let d = crate::scratch::path("drain-liar");
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     let opts = Options {
@@ -64,7 +64,7 @@ fn a_drain_whose_round_drains_nothing_answers_at_once() {
 /// answered an error at the sixty-fifth.
 #[test]
 fn a_drain_whose_rounds_each_drain_a_little_takes_as_many_as_it_needs() {
-    let d = std::env::temp_dir().join(format!("supdb-next-drain-slow-{}", std::process::id()));
+    let d = crate::scratch::path("drain-slow");
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     let opts = Options {
@@ -123,8 +123,7 @@ fn a_drain_whose_rounds_each_drain_a_little_takes_as_many_as_it_needs() {
 #[test]
 fn the_first_wide_pieces_ranges_are_due_and_every_ones_to_a_drain() {
     let made = |name: &str, partition: usize| {
-        let name = format!("supdb-next-drain-{name}-{}", std::process::id());
-        let d = std::env::temp_dir().join(name);
+        let d = crate::scratch::path(&format!("drain-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         let opts = Options {
             publish_in_background: false,

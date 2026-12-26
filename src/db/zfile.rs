@@ -13148,8 +13148,7 @@ mod tests {
     }
 
     fn dir(name: &str) -> PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("supdb-next-zfile-{name}-{}", std::process::id()));
+        let d = crate::scratch::path(&format!("zfile-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -20094,8 +20093,7 @@ mod tests {
     /// record's bytes under the wrong key. The last ends where it says.
     #[test]
     fn a_record_that_runs_on_into_the_next_is_no_image() {
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-zfile-images-{}", std::process::id()));
+        let dir = crate::scratch::path("zfile-images");
         std::fs::create_dir_all(&dir).unwrap();
         let mut recs = Vec::new();
         for (i, run) in [8usize, 12, 8].into_iter().enumerate() {

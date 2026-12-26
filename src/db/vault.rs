@@ -9442,7 +9442,7 @@ pub(crate) mod tests {
     #[test]
     fn a_file_that_may_not_be_opened_is_not_told_as_a_mapping_refused() {
         use std::os::unix::fs::PermissionsExt;
-        let p = std::env::temp_dir().join(format!("supdb-next-unread-{}", std::process::id()));
+        let p = crate::scratch::path("unread");
         std::fs::write(&p, b"bytes").unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
         // On a thread of its own, which the call is of: root reads any file
@@ -9467,7 +9467,7 @@ pub(crate) mod tests {
     /// something else names too: a copy of the store made by links.
     #[test]
     fn a_file_removed_emptied_keeps_the_bytes_another_name_holds() {
-        let p = std::env::temp_dir().join(format!("supdb-next-emptied-{}", std::process::id()));
+        let p = crate::scratch::path("emptied");
         let kept = p.with_extension("kept");
         std::fs::write(&p, b"bytes").unwrap();
         let held = std::fs::File::open(&p).unwrap();
@@ -9992,7 +9992,7 @@ pub(crate) mod tests {
     }
 
     fn dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("supdb-next-vault-{tag}-{}", std::process::id()));
+        let d = crate::scratch::path(&format!("vault-{tag}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -10105,10 +10105,7 @@ pub(crate) mod tests {
     #[test]
     fn a_held_file_is_made_anew_where_a_device_is_under_it_and_nowhere_else() {
         use std::os::unix::fs::MetadataExt;
-        let shm = PathBuf::from(format!(
-            "/dev/shm/supdb-next-vault-held-{}",
-            std::process::id()
-        ));
+        let shm = crate::scratch::path_in(std::path::Path::new("/dev/shm"), "vault-held");
         std::fs::create_dir_all(&shm).unwrap();
         for (d, device) in [(dir("held"), true), (shm, false)] {
             let p = d.join("held");
@@ -12315,7 +12312,7 @@ pub(crate) mod tests {
     #[test]
     #[cfg(debug_assertions)]
     fn a_stores_thread_at_the_door_with_no_count_is_refused_by_name() {
-        let dir = std::env::temp_dir().join(format!("supdb-next-door-{}", std::process::id()));
+        let dir = crate::scratch::path("door");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("a-file");

@@ -361,8 +361,7 @@ mod tests {
             ..Options::default()
         };
         assert_eq!(o.partition_limit() as u64, PARTITION_LEAST);
-        let name = format!("supdb-next-bounds-piece-{}", std::process::id());
-        let path = std::env::temp_dir().join(name);
+        let path = crate::scratch::path("bounds-piece");
         let of = SegmentOptions {
             write_piece: usize::MAX,
             ..SegmentOptions::default()

@@ -38,7 +38,7 @@ fn merge_parked(
     tag: &str,
     before: impl FnOnce(&mut Db),
 ) -> (Db, PathBuf, Options, Parked, BTreeMap<Vec<u8>, Vec<u8>>) {
-    let d = std::env::temp_dir().join(format!("supdb-next-one-marks-{tag}-{}", std::process::id()));
+    let d = crate::scratch::path(&format!("one-marks-{tag}"));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     let opts = Options {

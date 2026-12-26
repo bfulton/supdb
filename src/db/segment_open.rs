@@ -1853,8 +1853,7 @@ mod taken_over_tests {
     use std::sync::Arc;
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("supdb-next-taken-{name}-{}", std::process::id()));
+        let d = crate::scratch::path(&format!("taken-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

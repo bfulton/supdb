@@ -4,10 +4,7 @@ use std::collections::BTreeMap;
 type Model = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
 
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "supdb-next-failed-merge-{name}-{}",
-        std::process::id()
-    ));
+    let d = crate::scratch::path(&format!("failed-merge-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d

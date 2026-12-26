@@ -62,7 +62,7 @@ const SEAM: &[&str] = &["src/bytes.rs", "src/db/onefile.rs"];
 /// `io::Error`: the error every public function answers with, its kinds,
 /// its `Result`, and the module that holds them, whose constructors the
 /// encryption side calls to mark a kind (`error::marked`); and what the
-/// litmus tests of both sides share (`litmus`). A path to one of these items
+/// tests of both sides share (`litmus`, `scratch`). A path to one of these items
 /// counts on neither side. A list of the items, not a pattern: any other
 /// path from either side is judged as it was.
 const NEUTRAL: &[&str] = &[
@@ -71,11 +71,12 @@ const NEUTRAL: &[&str] = &[
     "crate::Result",
     "crate::error",
     "crate::litmus",
+    "crate::scratch",
 ];
 
 /// The files of those items, held the other way: they name nothing of
 /// either side, so that neither reaches the other through them.
-const NEUTRAL_FILES: &[&str] = &["src/error.rs", "src/litmus.rs"];
+const NEUTRAL_FILES: &[&str] = &["src/error.rs", "src/litmus.rs", "src/scratch.rs"];
 
 /// `NEUTRAL` as module paths, for the walk of a path (`paths_out`).
 fn neutral_paths() -> Vec<Vec<String>> {
@@ -11020,6 +11021,36 @@ fn scratch_copies(src: &BTreeMap<String, String>) -> Vec<String> {
 fn the_tests_make_scratch_places_through_the_one_helper() {
     let copies = scratch_copies(&test_sources(&root()));
     assert!(copies.is_empty(), "{}", copies.join("\n"));
+}
+
+/// The lines of `src` that spell a store's scratch name outside the unit
+/// tests' one helper.
+fn unit_scratch_copies(src: &BTreeMap<String, String>) -> Vec<String> {
+    let home = "src/scratch.rs";
+    let prefix = ["supdb", "next-"].join("-");
+    let mut out = Vec::new();
+    for (f, text) in src.iter().filter(|(f, _)| *f != home) {
+        for (i, _) in text.lines().enumerate().filter(|l| l.1.contains(&prefix)) {
+            out.push(format!(
+                "{f}:{}: a scratch name spelled by hand: make it with crate::scratch::path",
+                i + 1
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn the_unit_tests_make_scratch_places_through_the_one_helper() {
+    let mut src = sources(&root());
+    let copies = unit_scratch_copies(&src);
+    assert!(copies.is_empty(), "{}", copies.join("\n"));
+    let prefix = ["supdb", "next-"].join("-");
+    let home = &src["src/scratch.rs"];
+    assert!(home.contains(&prefix), "premise: the helper is read");
+    let text = src.get_mut("src/blob.rs").expect("a source file");
+    text.push_str(&format!("\nfn d() -> &'static str {{ \"{prefix}x\" }}\n"));
+    assert_eq!(unit_scratch_copies(&src).len(), 1);
 }
 
 #[test]

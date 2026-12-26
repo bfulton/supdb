@@ -40,10 +40,7 @@ fn a_handles_settle_reads_no_more_records_than_its_bound() {
     const { assert!(BLOCKS > HANDLE_EXACT_MOST + 100) };
     for gate in [CENSUS, RAW] {
         let what = format!("gate {gate}");
-        let d = std::env::temp_dir().join(format!(
-            "supdb-next-handle-settles-{gate}-{}",
-            std::process::id()
-        ));
+        let d = crate::scratch::path(&format!("handle-settles-{gate}"));
         let _ = std::fs::remove_dir_all(&d);
         let o = Options {
             partition_bytes: Some(256 << 10),
@@ -158,10 +155,7 @@ fn a_handles_settle_reads_no_more_records_than_its_bound() {
 /// A store of `keys` keys in partitions of a few thousand, all in the
 /// partitions, whose gate is the test's to set.
 fn store(name: &str, keys: u32) -> (PathBuf, Db, BTreeMap<Vec<u8>, Vec<u8>>) {
-    let d = std::env::temp_dir().join(format!(
-        "supdb-next-handle-settles-{name}-{}",
-        std::process::id()
-    ));
+    let d = crate::scratch::path(&format!("handle-settles-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     let o = Options {
         partition_bytes: Some(256 << 10),

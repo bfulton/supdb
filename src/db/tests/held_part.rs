@@ -10,7 +10,7 @@ const BLOCK: usize = 1024;
 const LEAST: usize = BLOCK * HELD_BLOCKS;
 
 fn fresh(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let dir = crate::scratch::path(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

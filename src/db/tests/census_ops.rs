@@ -12,10 +12,7 @@ const PAGED: &[bool] = if cfg!(all(target_os = "linux", feature = "cipher")) {
 
 /// A store of 4,000 keys, `Auto`, its gate moved to the census's.
 fn counted(name: &str, paged: bool) -> (PathBuf, Db) {
-    let d = std::env::temp_dir().join(format!(
-        "supdb-next-census-ops-{name}-{paged}-{}",
-        std::process::id()
-    ));
+    let d = crate::scratch::path(&format!("census-ops-{name}-{paged}"));
     let _ = std::fs::remove_dir_all(&d);
     let inject = std::sync::Arc::new(ZInject::new());
     let mut db = Db::create(

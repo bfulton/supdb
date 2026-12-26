@@ -1,7 +1,7 @@
 use super::*;
 
 fn fresh(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let dir = crate::scratch::path(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -1068,10 +1068,7 @@ fn a_store_of_memory_files_reads_its_budget_without_them() {
     const STATED: u64 = 4 << 30;
     const FILE: u64 = 300 << 20;
     for paged in [false, true] {
-        let d = std::env::temp_dir().join(format!(
-            "supdb-next-mem-files-{paged}-{}",
-            std::process::id()
-        ));
+        let d = crate::scratch::path(&format!("mem-files-{paged}"));
         let _ = std::fs::remove_dir_all(&d);
         let opts = Options {
             memory_budget: Some(STATED),
@@ -1117,7 +1114,7 @@ fn a_store_of_memory_files_reads_its_budget_without_them() {
 /// its making and at an open, and not of the limit.
 #[test]
 fn a_made_and_an_opened_store_size_the_cache_by_what_is_left() {
-    let d = std::env::temp_dir().join(format!("supdb-next-left-{}", std::process::id()));
+    let d = crate::scratch::path("left");
     let _ = std::fs::remove_dir_all(&d);
     let inject = std::sync::Arc::new(ZInject::new());
     inject.set_room(3 << 30, 2 << 30, 0);
@@ -1142,7 +1139,7 @@ fn a_made_and_an_opened_store_size_the_cache_by_what_is_left() {
 fn a_grant_not_filled_is_out_of_no_tables_room_and_no_step() {
     const MIB: u64 = 1 << 20;
     const LIMIT: u64 = 3 << 30;
-    let d = std::env::temp_dir().join(format!("supdb-next-granted-{}", std::process::id()));
+    let d = crate::scratch::path("granted");
     let _ = std::fs::remove_dir_all(&d);
     let inject = std::sync::Arc::new(ZInject::new());
     inject.set_room(LIMIT, 900 * MIB, 0);
@@ -1183,7 +1180,7 @@ fn a_grant_not_filled_is_out_of_no_tables_room_and_no_step() {
 #[test]
 fn a_table_a_pin_holds_is_out_of_the_tables_room() {
     const LIMIT: u64 = 3 << 30;
-    let d = std::env::temp_dir().join(format!("supdb-next-pinned-{}", std::process::id()));
+    let d = crate::scratch::path("pinned");
     let _ = std::fs::remove_dir_all(&d);
     let inject = std::sync::Arc::new(ZInject::new());
     inject.set_room(LIMIT, 100 << 20, 0);
@@ -1411,7 +1408,7 @@ fn a_replaced_tables_copy_is_left_out_once() {
 /// where no look of the upkeep's keeps it too.
 #[test]
 fn a_frozen_table_is_no_pins() {
-    let d = std::env::temp_dir().join(format!("supdb-next-frozen-{}", std::process::id()));
+    let d = crate::scratch::path("frozen");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         freeze_settles: true,

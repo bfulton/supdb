@@ -52,10 +52,7 @@ fn live(db: &Db) -> Vec<String> {
 fn a_failed_promotion_is_made_again(tag: &str, opts: Options, parts: u32, pieces: u32) {
     for fails in [Fails::Link, Fails::Open] {
         let what = format!("{tag}, {parts} and {pieces}, {fails:?}");
-        let d = std::env::temp_dir().join(format!(
-            "supdb-next-promote-{tag}-{parts}-{pieces}-{fails:?}-{}",
-            std::process::id()
-        ));
+        let d = crate::scratch::path(&format!("promote-{tag}-{parts}-{pieces}-{fails:?}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -175,10 +172,7 @@ fn a_promotion_that_failed_under_a_cipher_is_made_by_the_next_flush() {
 #[test]
 fn a_promotion_whose_slot_fails_keeps_both_names_and_opens_on_either_slot() {
     for newest in [true, false] {
-        let d = std::env::temp_dir().join(format!(
-            "supdb-next-promote-slot-{newest}-{}",
-            std::process::id()
-        ));
+        let d = crate::scratch::path(&format!("promote-slot-{newest}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let o = Options {
@@ -346,10 +340,7 @@ fn a_range_whose_promotion_fails_waits_alone() {
     for background in [false, true] {
         for fails in [Fails::Link, Fails::Open] {
             let what = format!("{fails:?}, background {background}");
-            let d = std::env::temp_dir().join(format!(
-                "supdb-next-promote-alone-{fails:?}-{background}-{}",
-                std::process::id()
-            ));
+            let d = crate::scratch::path(&format!("promote-alone-{fails:?}-{background}"));
             let _ = std::fs::remove_dir_all(&d);
             let o = || Options {
                 publish_in_background: background,
@@ -459,10 +450,7 @@ fn a_first_promotion_that_fails_refuses_no_commit_after_a_scan() {
     for partitions in [false, true] {
         for fails in [Fails::Link, Fails::Open] {
             let what = format!("{fails:?}, a flush that partitions {partitions}");
-            let d = std::env::temp_dir().join(format!(
-                "supdb-next-promote-first-{fails:?}-{partitions}-{}",
-                std::process::id()
-            ));
+            let d = crate::scratch::path(&format!("promote-first-{fails:?}-{partitions}"));
             let _ = std::fs::remove_dir_all(&d);
             let o = || Options {
                 publish_in_background: false,
@@ -538,10 +526,7 @@ fn a_promotion_that_finds_no_room_is_put_off() {
     for partitioned in [true, false] {
         for code in [libc::ENOSPC, libc::EDQUOT, libc::ENOMEM, libc::EIO] {
             let what = format!("{code}, partitioned {partitioned}");
-            let d = std::env::temp_dir().join(format!(
-                "supdb-next-promote-room-{partitioned}-{code}-{}",
-                std::process::id()
-            ));
+            let d = crate::scratch::path(&format!("promote-room-{partitioned}-{code}"));
             let _ = std::fs::remove_dir_all(&d);
             let o = Options {
                 publish_in_background: false,
@@ -625,7 +610,7 @@ fn a_link_refused_for_good_is_told_from_one_that_failed() {
 /// name that stands, as a link takes none, and leaves nothing beside it.
 #[test]
 fn a_runs_copy_takes_no_name_that_stands() {
-    let d = std::env::temp_dir().join(format!("supdb-next-copy-name-{}", std::process::id()));
+    let d = crate::scratch::path("copy-name");
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     let run = d.join("direct-00000007.tmp");
@@ -647,10 +632,7 @@ fn a_runs_copy_takes_no_name_that_stands() {
 fn a_store_whose_links_are_refused_merges_what_it_would_promote() {
     for background in [false, true] {
         let what = format!("background {background}");
-        let d = std::env::temp_dir().join(format!(
-            "supdb-next-promote-nolinks-{background}-{}",
-            std::process::id()
-        ));
+        let d = crate::scratch::path(&format!("promote-nolinks-{background}"));
         let _ = std::fs::remove_dir_all(&d);
         let o = Options {
             publish_in_background: background,
@@ -758,7 +740,7 @@ fn a_store_whose_links_are_refused_merges_what_it_would_promote() {
 /// with room for more it leaves out those a merge holds (`plan_once`).
 #[test]
 fn a_piece_over_a_partition_a_merge_is_rewriting_is_not_promoted() {
-    let d = std::env::temp_dir().join(format!("supdb-next-promote-flying-{}", std::process::id()));
+    let d = crate::scratch::path("promote-flying");
     let _ = std::fs::remove_dir_all(&d);
     let o = Options {
         direct_ingest: false,
@@ -865,8 +847,7 @@ mod a_last_key_that_does_not_read {
     /// A store closed over one segment of `KEYS` keys, a partition or a
     /// piece, and with a piece of one key, `over`.
     fn store_over(tag: &str, level: usize, over: &[u8]) -> (PathBuf, Options) {
-        let d =
-            std::env::temp_dir().join(format!("supdb-next-promote-{tag}-{}", std::process::id()));
+        let d = crate::scratch::path(&format!("promote-{tag}"));
         let _ = std::fs::remove_dir_all(&d);
         let o = Options {
             encryption: Encryption::Cipher(vault::tests::cipher(12)),
@@ -1135,7 +1116,7 @@ mod a_last_key_that_does_not_read {
 /// all the same, and with a live segment's name at it nothing is removed.
 #[test]
 fn a_partition_takes_a_former_name_that_still_stands() {
-    let d = std::env::temp_dir().join(format!("supdb-next-promote-former-{}", std::process::id()));
+    let d = crate::scratch::path("promote-former");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         publish_in_background: false,
@@ -1196,11 +1177,7 @@ fn a_partition_takes_a_former_name_that_still_stands() {
 #[test]
 fn the_last_partition_takes_and_gives_no_range_beside_a_load() {
     for emptied in [200..400, 400..600] {
-        let d = std::env::temp_dir().join(format!(
-            "supdb-next-promote-last-{}-{}",
-            emptied.start,
-            std::process::id()
-        ));
+        let d = crate::scratch::path(&format!("promote-last-{}", emptied.start));
         let _ = std::fs::remove_dir_all(&d);
         let opts = Options {
             publish_in_background: false,
@@ -1260,10 +1237,7 @@ fn empty_partitions_are_made_one_whatever_their_links_answer() {
         .flat_map(|c| [(c, true), (c, false)])
     {
         let what = format!("links answer {code}, all emptied {all}");
-        let d = std::env::temp_dir().join(format!(
-            "supdb-next-promote-empties-{code}-{all}-{}",
-            std::process::id()
-        ));
+        let d = crate::scratch::path(&format!("promote-empties-{code}-{all}"));
         let _ = std::fs::remove_dir_all(&d);
         let mut db = Db::create(
             &d,

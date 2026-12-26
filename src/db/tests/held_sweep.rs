@@ -7,7 +7,7 @@ use super::*;
 const LANDINGS: usize = 40;
 
 fn store(name: &str) -> (PathBuf, Db) {
-    let d = std::env::temp_dir().join(format!("supdb-next-held-{name}-{}", std::process::id()));
+    let d = crate::scratch::path(&format!("held-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     // The segment work inline: no other thread sweeps.
@@ -105,7 +105,7 @@ fn a_write_after_the_read_that_held_them_frees_what_waited() {
 /// and frees them once it has gone.
 #[test]
 fn a_form_file_a_snapshot_holds_is_swept_once_the_snapshot_goes() {
-    let d = std::env::temp_dir().join(format!("supdb-next-held-form-{}", std::process::id()));
+    let d = crate::scratch::path("held-form");
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     let opts = Options {
