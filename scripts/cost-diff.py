@@ -254,7 +254,7 @@ def by_canon(rows, own=()):
 
 # A path, or a library function's monomorphs over the engine's types as `key`
 # names them: `<path> (over the engine)`; then instructions an operation.
-PRICED = r"(\S+(?: as \S+)?(?: \(over the engine\))?) +([\d.]+)$"
+PRICED = r"(\S+(?: \(over the engine\))?) +([\d.]+)$"
 
 
 def raises(path, whole=False):

@@ -61,8 +61,7 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use crate::bytes::{store_open, MmapBytes};
-use crate::error::said_at;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File as OsFile, OpenOptions};
 use std::io::{Error, ErrorKind, Result};
 use std::os::unix::fs::FileExt;
@@ -93,10 +92,6 @@ const BIG: u64 = 1 << 20;
 /// one run of them, and the test binary that ran next died of a full
 /// disk.
 const STEP: u64 = 16 * GRAIN;
-/// The bytes of free room an open looks at in the page cache at a time
-/// (`One::still_held`).
-#[cfg(target_os = "linux")]
-const LOOK: usize = 256 << 20;
 /// The most the data file is made longer by beyond what is asked for: a
 /// gibibyte, the eighth of a store of eight (`One::room`).
 const AHEAD_MOST: u64 = 1024 * BIG;
@@ -165,6 +160,11 @@ fn bad(msg: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidData, msg.into())
 }
 
+/// Whether `e` is the device's word that it has no room.
+fn no_space(e: &Error) -> bool {
+    e.raw_os_error() == Some(libc::ENOSPC)
+}
+
 fn up(n: u64, to: u64) -> u64 {
     n.div_ceil(to) * to
 }
@@ -180,78 +180,28 @@ fn align_for(bytes: u64) -> u64 {
 // ------------------------------------------------------------ the space --
 
 /// The free ranges of the data file past its head, by offset, none
-/// touching another, and by length for a search of them.
+/// touching another.
 #[derive(Default)]
 struct Space {
     free: BTreeMap<u64, u64>,
-    /// The offsets of the ranges of each length.
-    by_len: BTreeMap<u64, BTreeSet<u64>>,
-    /// A test's: the ranges `take` has looked at.
-    #[cfg(test)]
-    looked: u64,
 }
 
 impl Space {
-    fn insert(&mut self, off: u64, len: u64) {
-        self.free.insert(off, len);
-        self.by_len.entry(len).or_default().insert(off);
-    }
-
-    fn remove(&mut self, off: u64, len: u64) {
-        self.free.remove(&off);
-        if let std::collections::btree_map::Entry::Occupied(mut e) = self.by_len.entry(len) {
-            e.get_mut().remove(&off);
-            if e.get().is_empty() {
-                e.remove();
-            }
-        }
-    }
-
-    /// `[at, at + len)` out of the free range `[off, off + n)`.
-    fn cut(&mut self, (off, n): (u64, u64), at: u64, len: u64) {
-        self.remove(off, n);
-        if at > off {
-            self.insert(off, at - off);
-        }
-        if at + len < off + n {
-            self.insert(at + len, off + n - (at + len));
-        }
-    }
-
     /// `len` bytes at a multiple of `align`, from the lowest free range
     /// that holds them: low offsets first, so a store that has reached its
     /// size keeps to the blocks it has written.
-    ///
-    /// The lowest of each length is looked at and not each range, since a
-    /// store of small pieces has some free ranges a partition and few
-    /// lengths among them, no more than the root of what is free. Of a
-    /// length that holds the bytes only where a range lies well for `align`,
-    /// the ranges are walked for a file of `BIG` and up, which has nowhere
-    /// else to go; a smaller one looks at the lowest of them, its alignment
-    /// a preference (`One::room`).
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
-        let mut best: Option<(u64, u64, u64)> = None;
-        for (&n, offs) in self.by_len.range(len..) {
-            for &off in offs {
-                #[cfg(test)]
-                {
-                    self.looked += 1;
-                }
-                if best.is_some_and(|(b, ..)| b < off) {
-                    break;
-                }
-                let at = up(off, align);
-                if at + len <= off + n {
-                    best = Some((off, at, n));
-                    break;
-                }
-                if len < BIG {
-                    break;
-                }
-            }
+        let (off, at, n) = self.free.iter().find_map(|(&off, &n)| {
+            let at = up(off, align);
+            (at + len <= off + n).then_some((off, at, n))
+        })?;
+        self.free.remove(&off);
+        if at > off {
+            self.free.insert(off, at - off);
         }
-        let (off, at, n) = best?;
-        self.cut((off, n), at, len);
+        if at + len < off + n {
+            self.free.insert(at + len, off + n - (at + len));
+        }
         Some(at)
     }
 
@@ -264,7 +214,13 @@ impl Space {
         if at + len > off + n {
             return false;
         }
-        self.cut((off, n), at, len);
+        self.free.remove(&off);
+        if at > off {
+            self.free.insert(off, at - off);
+        }
+        if at + len < off + n {
+            self.free.insert(at + len, off + n - (at + len));
+        }
         true
     }
 
@@ -284,88 +240,25 @@ impl Space {
         if let Some((&off, &n)) = self.free.range(..at).next_back() {
             debug_assert!(off + n <= at, "space given back twice");
             if off + n == at {
-                self.remove(off, n);
+                self.free.remove(&off);
                 at = off;
                 len += n;
             }
         }
         if let Some(&n) = self.free.get(&(at + len)) {
-            self.remove(at + len, n);
+            self.free.remove(&(at + len));
             len += n;
         }
         debug_assert!(
             self.free.range(at..at + len).next().is_none(),
             "space given back twice"
         );
-        self.insert(at, len);
+        self.free.insert(at, len);
     }
 
     fn bytes(&self) -> u64 {
         self.free.values().sum()
     }
-}
-
-/// Whether a file of `len` bytes placed at `base` by a manifest lies in a
-/// data file of `end` bytes, past its head and from a grain's start.
-/// Asked of the length first: rounded up, one near the largest number
-/// wraps to no room at all.
-fn within(base: u64, len: u64, end: u64) -> bool {
-    base >= HEAD
-        && base.is_multiple_of(GRAIN)
-        && len <= end
-        && base.checked_add(up(len, GRAIN)).is_some_and(|e| e <= end)
-}
-
-/// The free ranges of `space` less the ranges `named`, which may lie
-/// anywhere.
-fn unnamed(space: &Space, mut named: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    named.sort_unstable();
-    let (mut out, mut past) = (Vec::new(), 0);
-    for (&off, &n) in &space.free {
-        let (mut at, end) = (off, off + n);
-        while named.get(past).is_some_and(|&(b, len)| b + len <= at) {
-            past += 1;
-        }
-        for &(b, len) in named[past..].iter().take_while(|r| r.0 < end) {
-            if b > at {
-                out.push((at, b - at));
-            }
-            at = at.max((b + len).min(end));
-        }
-        if at < end {
-            out.push((at, end - at));
-        }
-    }
-    out
-}
-
-/// The parts of the `len` bytes at `at` whose pages the page cache still
-/// has by `pages`, its count of them (`mincore`'s, a byte a page from the
-/// page `at` is in): every byte of them where it could not be counted.
-#[cfg(target_os = "linux")]
-fn unlet(pages: Option<&[u8]>, at: u64, len: u64) -> Vec<(u64, u64)> {
-    let Some(pages) = pages else {
-        return vec![(at, len)];
-    };
-    let page = crate::bytes::os_page_size() as u64;
-    let first = at / page * page;
-    let has = pages.iter().enumerate().filter(|(_, b)| *b & 1 != 0);
-    has.map(|(i, _)| {
-        let from = first + i as u64 * page;
-        let to = (from + page).min(at + len);
-        (from.max(at), to - from.max(at))
-    })
-    .collect()
-}
-
-/// Whether `e` refuses the data file a length for want of room: the
-/// device's, a quota's, or the longest file the filesystem or the process's
-/// limits allow. Less may be had where so much is not.
-fn no_room_for(e: &Error) -> bool {
-    matches!(
-        crate::error::raw_code(e),
-        Some(libc::ENOSPC | libc::EDQUOT | libc::EFBIG)
-    )
 }
 
 // ------------------------------------------------------------- one file --
@@ -406,10 +299,7 @@ pub(crate) struct Ext {
     loc: RwLock<Loc>,
     /// Its bytes: the furthest a write has reached, or `set_len`'s answer.
     len: AtomicU64,
-    /// The furthest a write was asked to reach in this life, one that
-    /// failed and one a cut left behind the end included; zero for none.
-    tried: AtomicU64,
-    /// The writes made to it, counted, those that failed too.
+    /// The writes made to it, counted.
     wrote: AtomicU64,
     /// One more than the count of writes a sync has covered: zero for
     /// none, so a file never written and never synced is not durable.
@@ -438,7 +328,6 @@ impl Ext {
         Ext {
             loc: RwLock::new(Loc { base: 0, cap: 0 }),
             len: AtomicU64::new(0),
-            tried: AtomicU64::new(0),
             wrote: AtomicU64::new(0),
             covered: AtomicU64::new(0),
             rode: Mutex::new((0, 0)),
@@ -545,37 +434,18 @@ struct Inner {
     /// The data file's length as reserved.
     end: u64,
     /// Ranges given back that a manifest on the device may still name:
-    /// free once one after the newest that listed it is durable.
-    waiting: Vec<Gone>,
+    /// `(the newest sequence that listed it, offset, length)`.
+    waiting: Vec<(u64, u64, u64)>,
     /// The newest manifest sequence known durable.
     durable: u64,
     /// Ranges a file has let go that are neither free nor waiting yet:
     /// their pages are dropped from the page cache first, outside the
     /// table's lock, by whoever let them go (`One::release`,
-    /// `One::dropped`).
-    dropping: Vec<Gone>,
-    /// Ranges no slot names whose pages an open could not give back
-    /// (`One::still_held`), which no file is given: zeroed once the open
-    /// has taken the store (`One::zero_held`), or out of use for this life.
-    /// And those of a file let go in this life that could be neither given
-    /// back nor zeroed (`One::looked`).
-    held: Vec<(u64, u64)>,
+    /// `One::dropped`), each with the sequence that listed it.
+    dropping: Vec<(u64, u64, u64)>,
     /// What an earlier open of the store may still be read of, where one
     /// was found standing at this one.
     behind: Option<Behind>,
-}
-
-/// Room a file has let go.
-#[derive(Clone, Copy)]
-struct Gone {
-    /// The newest manifest sequence that listed the file; zero for none.
-    named: u64,
-    at: u64,
-    len: u64,
-    /// Bytes were written there that no sync is known to have covered
-    /// (`One::unsure`): its pages are looked at before it is free
-    /// (`One::looked`).
-    unsure: bool,
 }
 
 /// The data file as an open found it beside a handle of an earlier open of
@@ -587,9 +457,6 @@ struct Behind {
     end: u64,
     /// The ranges below `end` that are free but for that.
     kept: Space,
-    /// The places the slot not taken names, which no look is made at
-    /// (`One::adopt`).
-    named: Vec<(u64, u64)>,
 }
 
 impl Inner {
@@ -602,18 +469,6 @@ impl Inner {
             b.kept.give(at, from - at);
         }
         self.space.give(from, at + len - from);
-    }
-
-    /// `g` given back, no slot naming it: free, or put on `look` where its
-    /// pages are to be looked at first (`One::looked`). What a handle of an
-    /// earlier open may read is looked at once that has gone (`One::room`).
-    fn freed(&mut self, g: Gone, look: &mut Vec<(u64, u64)>) {
-        let kept = self.behind.as_ref().is_some_and(|b| g.at < b.end);
-        if g.unsure && !kept {
-            look.push((g.at, g.len));
-        } else {
-            self.give(g.at, g.len);
-        }
     }
 }
 
@@ -680,11 +535,6 @@ pub(crate) struct One {
     /// Bytes of room given back whose pages were dropped (`forget`).
     forgotten: AtomicU64,
     head_reads: AtomicU64,
-    /// A sync of the data file has failed in this life: what another
-    /// description's sync covers is not known from here (`unsure`). Set by
-    /// whoever the failure was told to, once its call has returned: a file
-    /// opened, written and synced between the two is taken at its word.
-    refused: AtomicBool,
     /// The store this table was of is gone, as a process's death takes it
     /// (`kill`): nothing more is written through it.
     dead: AtomicBool,
@@ -715,11 +565,6 @@ pub(crate) struct One {
     /// outgrows its room at its second.
     #[cfg(test)]
     tight: AtomicBool,
-    /// A test's: what the next asks for the data file's room answer, the
-    /// first ask the first, each once the room it asked for is the file's,
-    /// as ext4 leaves a file it refuses.
-    #[cfg(all(test, target_os = "linux"))]
-    refused_asks: Mutex<std::collections::VecDeque<libc::c_int>>,
     /// A test's: the device has no room for the step ahead of what is
     /// asked for (`room`), as a nearly full one has not.
     #[cfg(test)]
@@ -732,9 +577,10 @@ pub(crate) struct One {
     /// fails it (`ExtFile::grow`).
     #[cfg(test)]
     fail_move: AtomicBool,
-    /// The next read of a file's first page (`head_of`) refused, once.
-    #[cfg(test)]
-    fail_head: AtomicBool,
+    /// A test's: the next reservation is cut short by a signal, as `tmpfs`
+    /// answers one (`reserve`).
+    #[cfg(all(test, target_os = "linux"))]
+    interrupt: AtomicBool,
     /// A test's: run inside a file's sync, after the sync has read how
     /// many writes the file has had and before it returns, which is where
     /// a write beside the sync falls. Taken out of its lock before it runs,
@@ -837,14 +683,11 @@ impl One {
                 .create(true)
                 .truncate(true),
             &path,
-        )
-        .map_err(|e| said_at(e, "making", &path))?;
-        file.write_all_at(&One::head_page(), 0)
-            .and_then(|()| file.set_len(HEAD))
-            .map_err(|e| said_at(e, "writing", &path))?;
+        )?;
+        file.write_all_at(&One::head_page(), 0)?;
+        file.set_len(HEAD)?;
         file.sync_all()
-            .map_err(|e| super::vault::wanted(e, super::vault::SYNCS))
-            .map_err(|e| said_at(e, "syncing", &path))?;
+            .map_err(|e| super::vault::wanted(e, super::vault::SYNCS))?;
         let one = One::over(dir, path, file, HEAD);
         one.alone();
         one.range(HEAD)?;
@@ -855,14 +698,10 @@ impl One {
     /// manifest's is taken (`adopt`).
     pub(crate) fn open(dir: &Path) -> Result<Arc<One>> {
         let path = dir.join(NAME);
-        let file = store_open(OpenOptions::new().read(true).write(true), &path)
-            .map_err(|e| said_at(e, "opening", &path))?;
+        let file = store_open(OpenOptions::new().read(true).write(true), &path)?;
         let mut h = vec![0u8; 16];
-        file.read_exact_at(&mut h, 0).map_err(|e| match e.kind() {
-            // Shorter than a head is.
-            ErrorKind::UnexpectedEof => bad(format!("{} is no supdb data file", path.display())),
-            _ => said_at(e, "reading", &path),
-        })?;
+        file.read_exact_at(&mut h, 0)
+            .map_err(|_| bad(format!("{} is no supdb data file", path.display())))?;
         if &h[..8] != MAGIC
             || crate::block::crc32(&h[..12]) != u32::from_le_bytes(h[12..16].try_into().unwrap())
         {
@@ -889,7 +728,6 @@ impl One {
                 waiting: Vec::new(),
                 durable: 0,
                 dropping: Vec::new(),
-                held: Vec::new(),
                 behind: None,
             }),
             sync_begun: AtomicU64::new(0),
@@ -901,7 +739,6 @@ impl One {
             news: AtomicU64::new(0),
             forgotten: AtomicU64::new(0),
             head_reads: AtomicU64::new(0),
-            refused: AtomicBool::new(false),
             dead: AtomicBool::new(false),
             fail_sync: std::sync::atomic::AtomicU8::new(0),
             marks: AtomicU64::new(0),
@@ -910,16 +747,14 @@ impl One {
             no_room: std::sync::atomic::AtomicU8::new(0),
             #[cfg(test)]
             tight: AtomicBool::new(false),
-            #[cfg(all(test, target_os = "linux"))]
-            refused_asks: Default::default(),
             #[cfg(test)]
             no_room_ahead: AtomicBool::new(false),
             #[cfg(test)]
             most: AtomicU64::new(u64::MAX),
             #[cfg(test)]
             fail_move: AtomicBool::new(false),
-            #[cfg(test)]
-            fail_head: AtomicBool::new(false),
+            #[cfg(all(test, target_os = "linux"))]
+            interrupt: AtomicBool::new(false),
             #[cfg(test)]
             mid_sync: Mutex::new(None),
         })
@@ -1005,7 +840,7 @@ impl One {
         OneCounts {
             end: s.end,
             free: s.space.bytes(),
-            waiting: s.waiting.iter().map(|w| w.len).sum::<u64>()
+            waiting: s.waiting.iter().map(|w| w.2).sum::<u64>()
                 + s.behind.as_ref().map_or(0, |b| b.kept.bytes()),
             files: seen.len() as u64,
             held,
@@ -1057,11 +892,8 @@ impl One {
             return Ok(at);
         }
         if s.behind.is_some() && self.alone() {
-            // Not looked at while a handle might read it (`adopt`).
-            if let Some(b) = s.behind.take() {
-                let look = unnamed(&b.kept, b.named);
-                self.free_but_held(s, b.kept, &look);
-                self.zero(s);
+            for (at, n) in s.behind.take().into_iter().flat_map(|b| b.kept.free) {
+                s.space.give(at, n);
             }
             if let Some(at) = s.space.take(len, align) {
                 return Ok(at);
@@ -1081,9 +913,17 @@ impl One {
             None => ahead(s.end),
         };
         let mut end = up(at + len + more, if more < BIG { STEP } else { BIG });
-        if let Err(e) = self.reserve(s.end, end) {
+        #[cfg(test)]
+        let ahead = if self.no_room_ahead.load(Ordering::Relaxed) {
+            Err(Error::from_raw_os_error(libc::ENOSPC))
+        } else {
+            self.reserve(s.end, end)
+        };
+        #[cfg(not(test))]
+        let ahead = self.reserve(s.end, end);
+        if let Err(e) = ahead {
             // No room for the step ahead is not no room for the file.
-            if !no_room_for(&e) {
+            if !no_space(&e) {
                 return Err(e);
             }
             end = up(at + len, GRAIN);
@@ -1135,16 +975,11 @@ impl One {
 
     /// The data file's blocks from `from` to `to` reserved and its length
     /// `to`: `fallocate` on Linux, which reserves and writes nothing, so a
-    /// device with no room refuses here and not at a page's writeback, the
-    /// file then as long as it was; the
+    /// device with no room refuses here and not at a page's writeback; the
     /// length alone elsewhere, and where the call is refused for any reason
     /// but room or a device's failure: a filesystem or a filter of the
     /// process's that has no such call says so in one of many ways, and a
     /// store that took its writes is not refused for it.
-    ///
-    /// Room new in this life needs no look at its pages (`still_held`): no
-    /// file has been written there. What one leaves is looked at as the
-    /// file is let go, where no sync covered it (`looked`).
     fn reserve(&self, from: u64, to: u64) -> Result<()> {
         self.range(to)?;
         if self.no_room.load(Ordering::Acquire) != 0 {
@@ -1157,14 +992,13 @@ impl One {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
+            // SAFETY: a reservation over a descriptor this owns, which
+            // stands while it runs; no memory of ours is read or written.
             let ask = |f: &OsFile| {
                 #[cfg(test)]
-                if let Some(code) = self.refused_asks.lock().unwrap().pop_front() {
-                    f.set_len(to)?;
-                    return Err(Error::from_raw_os_error(code));
+                if self.interrupt.swap(false, Ordering::Relaxed) {
+                    return Err(Error::from_raw_os_error(libc::EINTR));
                 }
-                // SAFETY: a reservation over a descriptor this owns, which
-                // stands while it runs; no memory of ours is read or written.
                 let rc = unsafe {
                     libc::fallocate(
                         f.as_raw_fd(),
@@ -1192,11 +1026,10 @@ impl One {
             let Err(e) = done else {
                 return Ok(());
             };
-            if no_room_for(&e) || crate::error::raw_code(&e) == Some(libc::EIO) {
-                // ext4 keeps what it took before it refused, which is every
-                // free block of the device; nothing lives past `from`. The
-                // refusal is the answer whether or not the cut is made.
-                let _ = self.file.with(|f| f.set_len(from));
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ENOSPC | libc::EDQUOT | libc::EFBIG | libc::EIO | libc::EINTR)
+            ) {
                 return Err(e);
             }
         }
@@ -1206,18 +1039,11 @@ impl One {
 
     /// A range a file held given back. Free at once where no manifest
     /// listed it; else waiting for a later manifest to be durable.
-    fn release(&self, s: &mut Inner, gone: Gone) {
-        if gone.len != 0 {
-            s.dropping.push(gone);
+    fn release(&self, s: &mut Inner, named: u64, at: u64, len: u64) {
+        if len == 0 {
+            return;
         }
-    }
-
-    /// Whether what `e` wrote may not be on the device: no sync has covered
-    /// its last write, or a sync of the data file failed in this life. A
-    /// kernel tells a failure once to each description open then, so one
-    /// opened after it answers `Ok` over pages that were lost.
-    fn unsure(&self, e: &Ext) -> bool {
-        self.refused.load(Ordering::Acquire) || !self.is_durable(e)
+        s.dropping.push((named, at, len));
     }
 
     /// The room `gone` lists (`Inner::dropping`, taken out under the
@@ -1240,60 +1066,24 @@ impl One {
     /// would take the new file's pages.
     ///
     /// A page still dirty is started on its way to the device and stays
-    /// (`POSIX_FADV_DONTNEED`), which are only those of a file nothing
-    /// synced: its room is free once the look at it is done (`looked`).
-    fn dropped(&self, gone: Vec<Gone>) {
+    /// (`POSIX_FADV_DONTNEED`), which a retired file's are only where
+    /// nothing synced it: a file that rode and was retired before the
+    /// sync it rode for.
+    fn dropped(&self, gone: Vec<(u64, u64, u64)>) {
         if gone.is_empty() {
             return;
         }
-        for g in &gone {
-            self.forget(g.at, g.len);
+        for &(_, at, len) in &gone {
+            self.forget(at, len);
         }
-        let mut look = Vec::new();
         let mut s = self.s();
-        for g in gone {
-            if g.named != 0 && g.named >= s.durable {
-                s.waiting.push(g);
+        for (named, at, len) in gone {
+            if named != 0 && named >= s.durable {
+                s.waiting.push((named, at, len));
             } else {
-                s.freed(g, &mut look);
+                s.give(at, len);
             }
         }
-        drop(s);
-        self.looked(look);
-    }
-
-    /// The room `look`, let go by files no sync is known to have covered,
-    /// made free once the page cache holds nothing of it (`still_held`,
-    /// which says what a page left there does to the next file). What is
-    /// dirty is written back and waited for, by whoever let the file go and
-    /// with the table's lock not held; what stays is zeroed where it lies,
-    /// and where the filesystem will not, held for this life.
-    fn looked(&self, look: Vec<(u64, u64)>) {
-        // A killed table gives no room, and the bytes may be another's.
-        if look.is_empty() || self.dead.load(Ordering::Acquire) {
-            return;
-        }
-        let mut space = Space::default();
-        for &(at, len) in &look {
-            space.give(at, len);
-        }
-        let mut held = self.still_held(&look);
-        for &(at, len) in &held {
-            let was = space.take_at(at, len);
-            debug_assert!(was, "a range held was let go");
-        }
-        held.retain(|&(at, len)| {
-            let zeroed = self.zeroed(at, len);
-            if zeroed {
-                space.give(at, len);
-            }
-            !zeroed
-        });
-        let mut s = self.s();
-        for (at, len) in space.free {
-            s.give(at, len);
-        }
-        s.held.append(&mut held);
     }
 
     /// The data file's pages over `[at, at + len)` dropped from the page
@@ -1325,7 +1115,6 @@ impl One {
     /// one before it is replaced: the ranges that only those listed are
     /// free.
     pub(crate) fn durable(&self, seq: u64) {
-        let mut look = Vec::new();
         let mut s = self.s();
         if seq <= s.durable {
             return;
@@ -1333,15 +1122,13 @@ impl One {
         s.durable = seq;
         let mut i = 0;
         while i < s.waiting.len() {
-            if s.waiting[i].named < seq {
-                let g = s.waiting.swap_remove(i);
-                s.freed(g, &mut look);
+            if s.waiting[i].0 < seq {
+                let (_, at, len) = s.waiting.swap_remove(i);
+                s.give(at, len);
             } else {
                 i += 1;
             }
         }
-        drop(s);
-        self.looked(look);
     }
 
     /// The store this table was of taken away as a process's death takes
@@ -1435,13 +1222,7 @@ impl One {
         let (at, len) = (loc.base, loc.cap);
         loc.cap = 0;
         drop(loc);
-        let gone = Gone {
-            named: e.named.load(Ordering::Acquire),
-            at,
-            len,
-            unsure: self.unsure(e),
-        };
-        self.release(s, gone);
+        self.release(s, e.named.load(Ordering::Acquire), at, len);
     }
 
     /// A new file under `name`, of no bytes and no room yet, open to be
@@ -1524,17 +1305,14 @@ impl One {
 
     /// The data file synced through the table's own description, for the
     /// files that rode and that no sync of a file's own has come to cover
-    /// (`ExtFile::ride`). A segment is covered by its own handle's sync
-    /// alone (`ExtFile::sync`), which answers its writes' errors. A failure
-    /// here is one of the store's files as any other: the kernel tells it
-    /// to no description opened after.
+    /// (`ExtFile::ride`): files the store regenerates and checks where it
+    /// opens them, so that an error this description does not report is a
+    /// file made again. A segment is covered by its own handle's sync
+    /// alone (`ExtFile::sync`), which answers its writes' errors.
     pub(crate) fn sync(&self) -> Result<()> {
-        super::vault::door_waits("syncs the data file");
         let b = self.sync_begun.fetch_add(1, Ordering::AcqRel) + 1;
-        self.failed_sync(FAIL_TABLE)
-            .and_then(|()| self.file.with(|f| f.sync_data()))
-            .inspect_err(|_| self.refused.store(true, Ordering::Release))
-            .map_err(|e| super::vault::said(super::vault::sync_failed(e), "syncing", &self.path))?;
+        self.failed_sync(FAIL_TABLE)?;
+        self.file.with(|f| f.sync_data())?;
         self.sync_done.fetch_max(b, Ordering::AcqRel);
         self.news.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -1605,6 +1383,14 @@ impl One {
             return Err(Error::from_raw_os_error(libc::ENOSPC));
         }
         Ok(())
+    }
+
+    /// `ExtFile::ride` for the file under `name`, by a caller that has
+    /// closed it.
+    pub(crate) fn ride(&self, name: &str) {
+        if let Some(e) = self.s().names.get(name) {
+            self.rides(e);
+        }
     }
 
     /// `b` made a name of the file `a` names, which loses that name: a
@@ -1691,21 +1477,17 @@ impl One {
     }
 
     /// Whether `name`'s bytes are what a manifest listed for it: its first
-    /// page under the checksum the manifest carried, and the error of a page
-    /// that could not be read. `None` where it is no file of the table.
-    pub(crate) fn on_device(&self, name: &str) -> Option<Result<bool>> {
+    /// page under the checksum the manifest carried. `None` where it is no
+    /// file of the table.
+    pub(crate) fn on_device(&self, name: &str) -> Option<bool> {
         let e = self.s().names.get(name)?.clone();
         let want = match *lock(&e.head) {
             Head::Sum(want) => Some(want),
             Head::Page(_) | Head::Unread => None,
         };
         Some(match want {
-            Some(want) => match self.head_of(&e) {
-                // The data file ends before the page does.
-                Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(false),
-                got => got.map(|got| got == want),
-            },
-            None => Ok(true),
+            Some(want) => self.head_of(&e).is_ok_and(|got| got == want),
+            None => true,
         })
     }
 
@@ -1719,10 +1501,6 @@ impl One {
         let loc = e.loc();
         let n = e.len().min(GRAIN) as usize;
         let mut page = vec![0u8; n];
-        #[cfg(test)]
-        if self.fail_head.swap(false, Ordering::Relaxed) {
-            return Err(Error::from_raw_os_error(libc::EIO));
-        }
         self.file.with(|f| f.read_exact_at(&mut page, loc.base))?;
         Ok(One::head_sum(&page))
     }
@@ -1915,12 +1693,7 @@ impl One {
     /// row holds free, or kept where a handle of an earlier open may read
     /// it (`Behind`). Refused where two rows overlap or one lies outside
     /// the data file, which is a manifest that is not this file's.
-    ///
-    /// `other` is what the slot not taken lists. Of the free room, what
-    /// neither slot names is taken from the page cache first, and what stays
-    /// there is given to no file (`still_held`). What the other names was
-    /// written and synced before a slot named it, and is left as it is.
-    pub(crate) fn adopt(&self, seq: u64, rows: &[Row], other: &[Row]) -> Result<()> {
+    pub(crate) fn adopt(&self, seq: u64, rows: &[Row]) -> Result<()> {
         let mut s = self.s();
         let end = s.end;
         let mut space = Space::default();
@@ -1950,10 +1723,9 @@ impl One {
                 names.insert(name.clone(), e.clone());
                 continue;
             }
-            if !within(*base, *len, end) || (cap != 0 && !space.take_at(*base, cap)) {
-                return Err(bad(format!(
-                    "the manifest's place for {name} is outside the data file or another file's"
-                )));
+            let fits = *base >= HEAD && base % GRAIN == 0;
+            if !fits || (cap != 0 && !space.take_at(*base, cap)) {
+                return Err(outside());
             }
             let e = Arc::new(Ext::new());
             *e.loc.write().unwrap_or_else(|e| e.into_inner()) = Loc { base: *base, cap };
@@ -1967,171 +1739,32 @@ impl One {
             }
             names.insert(name.clone(), e);
         }
-        // The other slot's places held to the data file as the taken one's
-        // are. One that is not in it says that no place of that slot is to
-        // be believed, and so which free room it names is not known: none
-        // of the room is given out or written in this life.
-        if !other.iter().all(|r| within(r.1, r.2, end)) {
-            space = Space::default();
-        }
         s.names = names;
         s.behind = None;
-        s.space = Space::default();
-        s.held.clear();
-        let named = other.iter().filter(|r| within(r.1, r.2, end));
-        let named: Vec<_> = named.map(|r| (r.1, up(r.2, GRAIN))).collect();
-        // What a handle of an earlier open may read is not looked at, nor
-        // zeroed, before the handle has gone (`room`): its pages are that
-        // handle's to have in the cache.
+        s.space = space;
         if !self.alone() {
             let to = self.ranged(end);
             let mut kept = Space::default();
-            for (at, n) in std::mem::take(&mut space).free {
+            for (at, n) in std::mem::take(&mut s.space).free {
                 let below = to.saturating_sub(at).min(n);
                 kept.give(at, below);
-                space.give(at + below, n - below);
+                s.space.give(at + below, n - below);
             }
-            s.behind = Some(Behind {
-                end: to,
-                kept,
-                named: named.clone(),
-            });
+            s.behind = Some(Behind { end: to, kept });
         }
-        let look = unnamed(&space, named);
-        self.free_but_held(&mut s, space, &look);
         s.waiting.clear();
         s.durable = seq;
         Ok(())
-    }
-
-    /// The room of `space` made free, but for what the page cache still
-    /// holds of the ranges `look` in it, which is held.
-    fn free_but_held(&self, s: &mut Inner, mut space: Space, look: &[(u64, u64)]) {
-        for (at, len) in self.still_held(look) {
-            let free = space.take_at(at, len);
-            debug_assert!(free, "a range held was free");
-            s.held.push((at, len));
-        }
-        for (at, n) in space.free {
-            s.space.give(at, n);
-        }
-    }
-
-    /// What the page cache holds of `free`, ranges no slot names, once it
-    /// has been asked for them back.
-    ///
-    /// A life whose device refused a write left the pages of it there,
-    /// clean. ext4 keeps a block whose first write failed marked unwritten
-    /// while its page counts as mapped: a file written over that page and
-    /// synced with an `Ok` read as zeroes once the page went. So the pages
-    /// are dropped before any file is given their room, and a drop, which
-    /// skips a page another process has mapped and says nothing, is believed
-    /// only by the kernel's count after it (`mincore`). Pages a killed
-    /// process left dirty are written back and the drop asked again.
-    ///
-    /// Where the count cannot be made the range is taken as held. A
-    /// filesystem that is memory holds every page and has no write to fail.
-    /// Nothing off Linux, which has neither the advice nor the count.
-    #[cfg(target_os = "linux")]
-    fn still_held(&self, free: &[(u64, u64)]) -> Vec<(u64, u64)> {
-        let mut held: Vec<(u64, u64)> = Vec::new();
-        let Ok(file) = super::vault::data_file(&self.path) else {
-            return free.to_vec();
-        };
-        // Where the bytes are in memory every page stays, and says nothing
-        // of a failed write.
-        if self.path.parent().is_some_and(|d| file.over_memory(d)) {
-            return held;
-        }
-        let parts = free
-            .iter()
-            .flat_map(|&(at, n)| (at..at + n).step_by(LOOK).map(move |a| (a, at + n - a)));
-        for (at, left) in parts {
-            let len = left.min(LOOK as u64);
-            let (pages, failed) = file.let_go(at, len);
-            if failed {
-                // Told to this look alone, of what may be another file's
-                // that rides.
-                self.refused.store(true, Ordering::Release);
-            }
-            for (from, n) in unlet(pages.as_deref(), at, len) {
-                match held.last_mut() {
-                    Some((h, m)) if *h + *m == from => *m += n,
-                    _ => held.push((from, n)),
-                }
-            }
-        }
-        held
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn still_held(&self, _: &[(u64, u64)]) -> Vec<(u64, u64)> {
-        Vec::new()
-    }
-
-    /// The ranges `still_held` found zeroed where they lie, and free from
-    /// here: the filesystem takes their pages itself, a mapped one too, and
-    /// marks their blocks as none written, so that a file written there is
-    /// written as on new room. Called once the open has replayed the log and
-    /// opened every segment: one that refuses for either has changed no byte
-    /// of the data file. A range the
-    /// filesystem will not zero is given to no file in this life.
-    pub(crate) fn zero_held(&self) {
-        self.zero(&mut self.s());
-    }
-
-    fn zero(&self, s: &mut Inner) {
-        for (at, len) in std::mem::take(&mut s.held) {
-            match self.zeroed(at, len) {
-                true => s.space.give(at, len),
-                false => s.held.push((at, len)),
-            }
-        }
-    }
-
-    /// `[at, at + len)` of the data file zeroed by the filesystem, whether
-    /// it did: its pages taken and its blocks marked as none written.
-    #[cfg(target_os = "linux")]
-    fn zeroed(&self, at: u64, len: u64) -> bool {
-        use std::os::fd::AsRawFd;
-        let zeroed = self.file.with(|f| {
-            // SAFETY: a call over a descriptor this owns, which stands
-            // while it runs; no memory of ours is read or written.
-            Ok(unsafe {
-                libc::fallocate(
-                    f.as_raw_fd(),
-                    libc::FALLOC_FL_ZERO_RANGE | libc::FALLOC_FL_KEEP_SIZE,
-                    at as libc::off_t,
-                    len as libc::off_t,
-                )
-            } == 0)
-        });
-        matches!(zeroed, Ok(true))
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn zeroed(&self, _: u64, _: u64) -> bool {
-        false
     }
 
     /// The file under `name` copied to `to`, a file of its own, and
     /// synced: one file of a copy of the store. `None` where it is no file
     /// of the table.
     pub(crate) fn copy_out(self: &Arc<One>, name: &str, to: &Path) -> Option<Result<u64>> {
-        self.copy_into(name, || OsFile::create_new(to))
-    }
-
-    /// `copy_out` into the file `made` makes once the table has one under
-    /// `name`: a test's is one whose sync fails.
-    fn copy_into(
-        self: &Arc<One>,
-        name: &str,
-        made: impl FnOnce() -> Result<OsFile>,
-    ) -> Option<Result<u64>> {
         let u = self.using(name)?;
         Some((|| {
             let h = ExtFile::over(u, false)?;
-            let out = made()?;
+            let out = OsFile::create_new(to)?;
             let mut buf = vec![0u8; 1 << 20];
             let (mut at, len) = (0u64, h.len());
             while at < len {
@@ -2140,7 +1773,7 @@ impl One {
                 out.write_all_at(&buf[..n], at)?;
                 at += n as u64;
             }
-            out.sync_all().map_err(super::vault::sync_failed)?;
+            out.sync_all()?;
             Ok(len)
         })())
     }
@@ -2190,8 +1823,7 @@ impl Using {
         // through the table's one open, every mapping of the store shared
         // both, a merge's and a build's misses counted against the scans
         // of every other file, where a store of files has them a segment.
-        let own = store_open(OpenOptions::new().read(true), &hold.one.path)
-            .map_err(|e| said_at(e, "opening", &hold.one.path))?;
+        let own = store_open(OpenOptions::new().read(true), &hold.one.path)?;
         // SAFETY: the contract `MmapBytes::open` takes: the bytes mapped
         // are not cut under the mapping. The extent is held by `hold` for
         // the mapping's life, and nothing is written over a file once it
@@ -2249,7 +1881,6 @@ impl Drop for ExtFile {
         }
         let (one, e) = (&self.u.one, &self.u.ext);
         let mut s = one.s();
-        let mut gone = Vec::new();
         if e.writers.fetch_sub(1, Ordering::AcqRel) == 1 {
             // The last writer: what it did not use goes back.
             let mut loc = e.loc.write().unwrap_or_else(|e| e.into_inner());
@@ -2258,26 +1889,16 @@ impl Drop for ExtFile {
                 let (at, n) = (loc.base + keep, loc.cap - keep);
                 loc.cap = keep;
                 drop(loc);
-                // Written, where a write failed or the file was cut.
-                let unsure = e.tried.load(Ordering::Acquire) > keep && one.unsure(e);
-                let tail = Gone {
-                    named: 0,
-                    at,
-                    len: n,
-                    unsure,
-                };
-                s.freed(tail, &mut gone);
+                s.give(at, n);
             }
         }
-        drop(s);
-        one.looked(gone);
     }
 }
 
 /// `errno` set for a caller that reads it after a call answered -1
 /// (`vault::File::pwritev`).
 fn set_errno(e: &Error) {
-    let n = crate::error::raw_code(e).unwrap_or(libc::EIO);
+    let n = e.raw_os_error().unwrap_or(libc::EIO);
     // SAFETY: the thread's own errno.
     unsafe {
         #[cfg(target_os = "linux")]
@@ -2295,8 +1916,7 @@ impl ExtFile {
     /// A handle over a use of a file: a description of the data file
     /// opened for it.
     fn over(u: Using, write: bool) -> Result<ExtFile> {
-        let os = store_open(OpenOptions::new().read(true).write(write), &u.one.path)
-            .map_err(|e| said_at(e, "opening", &u.one.path))?;
+        let os = store_open(OpenOptions::new().read(true).write(write), &u.one.path)?;
         if write {
             u.ext.writers.fetch_add(1, Ordering::AcqRel);
         }
@@ -2397,7 +2017,6 @@ impl ExtFile {
     pub(crate) fn mark_failed(&self) {
         let m = self.u.one.marks.fetch_add(1, Ordering::AcqRel) + 1;
         self.heard.fetch_max(m, Ordering::AcqRel);
-        self.u.one.refused.store(true, Ordering::Release);
     }
 
     /// The marks made since this description last heard, told once:
@@ -2446,18 +2065,9 @@ impl ExtFile {
             };
             #[cfg(not(test))]
             let said = e.expect.load(Ordering::Acquire);
-            // A device with no room for what was said may have it for the
-            // write: the file grows from there as one past its room does.
-            let need = up(end, GRAIN);
-            let mut want = up(said.max(end), GRAIN);
+            let want = up(said.max(end), GRAIN);
             let before = s.end;
-            let at = match one.room(&mut s, want, align_for(want)) {
-                Err(e) if no_room_for(&e) && need < want => {
-                    want = need;
-                    one.room(&mut s, want, align_for(want))?
-                }
-                r => r?,
-            };
+            let at = one.room(&mut s, want, align_for(want))?;
             if at + want <= before {
                 one.reused.fetch_add(1, Ordering::Relaxed);
             }
@@ -2475,7 +2085,7 @@ impl ExtFile {
         let mut want = up(end.max(loc.cap + (loc.cap / 2).max(STEP)), GRAIN);
         let mut full = None;
         match one.widen(&mut s, *loc, want, true) {
-            Err(e) if no_room_for(&e) => {
+            Err(e) if no_space(&e) => {
                 full = Some(e);
                 want = need;
             }
@@ -2488,7 +2098,7 @@ impl ExtFile {
         }
         if full.is_some() {
             match one.widen(&mut s, *loc, want, false) {
-                Err(e) if no_room_for(&e) => {}
+                Err(e) if no_space(&e) => {}
                 r => {
                     if r? {
                         loc.cap = want;
@@ -2503,7 +2113,7 @@ impl ExtFile {
             }));
         }
         let at = match one.room(&mut s, want, align_for(want)) {
-            Err(e) if no_room_for(&e) && need < want => {
+            Err(e) if no_space(&e) && need < want => {
                 want = need;
                 one.room(&mut s, want, align_for(want))?
             }
@@ -2524,30 +2134,16 @@ impl ExtFile {
             });
             if let Err(e) = copied {
                 // The file stands where it stood, and the room found for it
-                // is nobody's: no manifest listed it, and part of the copy
-                // may be in it.
-                let gone = Gone {
-                    named: 0,
-                    at,
-                    len: want,
-                    unsure: true,
-                };
-                drop(loc);
-                drop(s);
-                one.dropped(vec![gone]);
+                // is nobody's: free at once, since no manifest listed it.
+                s.space.give(at, want);
                 return Err(e);
             }
             done += n as u64;
         }
         // The old room goes back as any file's does: free at once for a
         // file no manifest has listed, which a file being written is.
-        let gone = Gone {
-            named: e.named.load(Ordering::Acquire),
-            at: loc.base,
-            len: loc.cap,
-            unsure: one.unsure(e),
-        };
-        one.release(&mut s, gone);
+        let named = e.named.load(Ordering::Acquire);
+        one.release(&mut s, named, loc.base, loc.cap);
         *loc = Loc {
             base: at,
             cap: want,
@@ -2580,7 +2176,6 @@ impl ExtFile {
     /// Before a write of `[at, end)`: the room, and the gap before it.
     #[inline]
     fn before_write(&self, at: u64, end: u64) -> Result<()> {
-        self.u.ext.tried.fetch_max(end, Ordering::AcqRel);
         if end > self.u.ext.loc().cap {
             self.grow(end)?;
         }
@@ -2606,13 +2201,6 @@ impl ExtFile {
         Ok(loc)
     }
 
-    /// A write counted that failed, part of it in the file it may be: no
-    /// sync before it covers the file.
-    #[cold]
-    fn failed_write(&self) {
-        self.u.ext.wrote.fetch_add(1, Ordering::AcqRel);
-    }
-
     #[inline]
     fn wrote(&self, end: u64) {
         self.u.ext.len.fetch_max(end, Ordering::AcqRel);
@@ -2628,7 +2216,7 @@ impl ExtFile {
             let n = n.as_ref().ok().copied();
             self.u.ext.head_wrote(at, n, std::iter::once(buf));
         }
-        let n = n.inspect_err(|_| self.failed_write())?;
+        let n = n?;
         self.hinted(loc.base + at, n as u64);
         drop(loc);
         self.wrote(at + n as u64);
@@ -2644,7 +2232,7 @@ impl ExtFile {
             let n = done.is_ok().then_some(buf.len());
             self.u.ext.head_wrote(at, n, std::iter::once(buf));
         }
-        done.inspect_err(|_| self.failed_write())?;
+        done?;
         self.hinted(loc.base + at, buf.len() as u64);
         drop(loc);
         self.wrote(at + buf.len() as u64);
@@ -2688,8 +2276,6 @@ impl ExtFile {
         drop(loc);
         if n > 0 {
             self.wrote(at + n as u64);
-        } else if n < 0 {
-            self.failed_write();
         }
         n
     }
@@ -2789,14 +2375,8 @@ impl ExtFile {
     /// sync of the data file through this handle's own description, which
     /// answers the errors of this file's writes, and after which a
     /// manifest may name the file. Every file of the store that rode
-    /// (`ride`) before it began is durable with it, while no sync of the
-    /// data file has failed.
+    /// (`ride`) before it began is durable with it.
     pub(crate) fn sync(&self) -> Result<()> {
-        self.synced()
-            .inspect_err(|_| self.u.one.refused.store(true, Ordering::Release))
-    }
-
-    fn synced(&self) -> Result<()> {
         let w = self.u.ext.wrote.load(Ordering::Acquire);
         let b = self.u.one.sync_begun.fetch_add(1, Ordering::AcqRel) + 1;
         #[cfg(test)]
@@ -2818,12 +2398,7 @@ impl ExtFile {
         if marks != 0 {
             self.hear(marks)?;
         }
-        // Not once a sync has failed: this description may be one the
-        // failure was not told to, and the files that rode wait for the
-        // table's sync, which is.
-        if !self.u.one.refused.load(Ordering::Acquire) {
-            self.u.one.sync_done.fetch_max(b, Ordering::AcqRel);
-        }
+        self.u.one.sync_done.fetch_max(b, Ordering::AcqRel);
         self.u.ext.covered.fetch_max(w + 1, Ordering::AcqRel);
         self.u.one.news.fetch_add(1, Ordering::AcqRel);
         Ok(())
@@ -2879,87 +2454,6 @@ mod tests {
         let mut out = vec![0u8; f.len() as usize];
         f.read_exact_at(&mut out, 0).unwrap();
         out
-    }
-
-    /// Files placed and given back in any order: every ask for a page's
-    /// alignment, and every one of `BIG`, takes the place a walk of the free
-    /// ranges from the lowest finds, a smaller file asking for more takes
-    /// one that is aligned, and the ranges by length are the ranges by
-    /// offset.
-    #[test]
-    fn a_place_searched_for_is_the_one_a_walk_finds() {
-        let mut x = 0x9E37_79B9_7F4A_7C15u64;
-        let mut next = move |n: u64| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x % n
-        };
-        let mut s = Space::default();
-        s.give(HEAD, 64 * BIG);
-        let mut held: Vec<(u64, u64)> = Vec::new();
-        let (mut none, mut aligned) = (0, 0);
-        for _ in 0..20_000 {
-            let len = match next(20) {
-                0 => BIG + next(3) * GRAIN,
-                _ => GRAIN * (1 + next(12)),
-            };
-            let align = [GRAIN, align_for(len)][next(2) as usize];
-            let walked = s.free.iter().find_map(|(&off, &n)| {
-                let at = up(off, align);
-                (at + len <= off + n).then_some(at)
-            });
-            let got = s.take(len, align);
-            if align == GRAIN || len >= BIG {
-                assert_eq!(got, walked, "{len} at {align}");
-            }
-            if let Some(at) = got {
-                assert!(at.is_multiple_of(align));
-                aligned += u64::from(align > GRAIN);
-                held.push((at, len));
-            }
-            none += u64::from(got.is_none());
-            while held.len() > 1500 || (!held.is_empty() && next(3) == 0) {
-                let (at, len) = held.swap_remove(next(held.len() as u64) as usize);
-                s.give(at, len);
-            }
-            let of_len = |&n: &u64| s.by_len.get(&n).map_or(0, BTreeSet::len);
-            let lens: BTreeSet<u64> = s.free.values().copied().collect();
-            assert!(lens.iter().eq(s.by_len.keys()));
-            assert_eq!(lens.iter().map(of_len).sum::<usize>(), s.free.len());
-            assert!(s.free.iter().all(|(o, n)| s.by_len[n].contains(o)));
-        }
-        assert!(none > 0 && aligned > 0, "the premise: {none} {aligned}");
-    }
-
-    /// What finding a place costs does not grow with the free ranges too
-    /// small for it.
-    #[test]
-    fn a_place_is_found_without_a_look_at_every_hole() {
-        let looks = |holes: u64| {
-            let mut s = Space::default();
-            for i in 0..holes {
-                s.give(HEAD + i * 16 * GRAIN, GRAIN * (1 + i % 4));
-            }
-            s.give(HEAD + holes * 16 * GRAIN, 1000 * 8 * GRAIN);
-            for _ in 0..1000 {
-                assert!(s.take(8 * GRAIN, GRAIN).is_some());
-            }
-            s.looked
-        };
-        assert_eq!(looks(1_000), 1000);
-        assert_eq!(looks(2_000), 1000);
-
-        // Ranges of one length, the last alone lying well: a file of `BIG`
-        // goes there, and a smaller one looks at the lowest and no further.
-        let mut s = Space::default();
-        for i in 0..8 {
-            s.give(HEAD + (2 * i + 1) * 2 * BIG + GRAIN * u64::from(i < 7), BIG);
-        }
-        assert_eq!(s.take(BIG, BIG), Some(HEAD + 30 * BIG));
-        assert_eq!(std::mem::take(&mut s.looked), 8);
-        assert_eq!(s.take(BIG - GRAIN, BIG), None);
-        assert_eq!(s.looked, 1);
     }
 
     #[test]
@@ -3087,421 +2581,6 @@ mod tests {
         );
     }
 
-    /// Room a file leaves in this life is another's once the page cache
-    /// holds nothing of it, where what was written there was not synced: a
-    /// page something maps, which no drop takes, is zeroed where it lies.
-    /// Each way a file leaves room: its name taken off after its sync
-    /// failed, or before any was asked, a cut's tail, a move and a move that
-    /// failed. A synced file's room is given back as it is, its bytes with
-    /// it, until a sync of the data file has failed.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn room_no_sync_covered_is_free_once_its_pages_are_gone() {
-        let len = 1u64 << 20;
-        #[derive(Clone, Copy, Debug, PartialEq)]
-        enum How {
-            Synced,
-            SyncedThenAnotherFailed,
-            SyncFailed,
-            Unsynced,
-            Cut,
-            Moved,
-            MoveFailed,
-        }
-        use How::*;
-        let all = [
-            Synced,
-            SyncedThenAnotherFailed,
-            SyncFailed,
-            Unsynced,
-            Cut,
-            Moved,
-            MoveFailed,
-        ];
-        for (mapped, how) in all.iter().flat_map(|h| [(true, *h), (false, *h)]) {
-            let tag = format!("{how:?} mapped {mapped}");
-            let d = scratch("no-sync");
-            let one = One::create(&d).unwrap();
-            one.tight.store(true, Ordering::Relaxed);
-            let f = one.make("seal-1.tmp").unwrap();
-            f.write_all_at(&bytes(len as usize, 1), 0).unwrap();
-            let (at, _) = one.place("seal-1.tmp").unwrap();
-            // Behind it, so that it cannot grow where it stands.
-            put(&one, "seal-2.tmp", &bytes(len as usize, 2));
-            let whole = one.counts().end;
-            let file = OsFile::open(d.join(NAME)).unwrap();
-            // SAFETY: a file of the test's own, not cut while it is mapped.
-            let m = mapped.then(|| unsafe { memmap2::Mmap::map(&file) }.unwrap());
-            if let Some(m) = &m {
-                let read = m.chunks(4096).map(|p| u64::from(p[0])).sum::<u64>();
-                assert!(read > 0, "premise: every page is mapped");
-            }
-            // The room left, and what was in it.
-            let mut left = (at, len);
-            match how {
-                Synced => {
-                    f.sync().unwrap();
-                    drop(f);
-                    one.remove("seal-1.tmp").unwrap();
-                }
-                SyncedThenAnotherFailed => {
-                    f.sync().unwrap();
-                    drop(f);
-                    let g = one.make("zpg-1.zpg").unwrap();
-                    g.write_all_at(&[1; 100], 0).unwrap();
-                    one.fail_sync.store(FAIL_OWN, Ordering::Release);
-                    g.sync().unwrap_err();
-                    one.remove("seal-1.tmp").unwrap();
-                }
-                SyncFailed => {
-                    one.fail_sync.store(FAIL_OWN, Ordering::Release);
-                    f.sync().unwrap_err();
-                    drop(f);
-                    one.remove("seal-1.tmp").unwrap();
-                }
-                Unsynced => {
-                    drop(f);
-                    one.remove("seal-1.tmp").unwrap();
-                }
-                Cut => {
-                    f.set_len(len / 2).unwrap();
-                    drop(f);
-                    left = (at + len / 2, len / 2);
-                }
-                Moved => {
-                    f.write_all_at(&[1; 100], len).unwrap();
-                    assert_eq!(one.counts().moves, 1, "{tag}: premise");
-                }
-                MoveFailed => {
-                    // The room the move found is past the second file.
-                    left = (at + 2 * len, len);
-                    let g = OsFile::options().write(true).open(d.join(NAME)).unwrap();
-                    g.write_all_at(&bytes(len as usize, 3), left.0).unwrap();
-                    one.fail_move.store(true, Ordering::Relaxed);
-                    f.write_all_at(&[1; 100], len).unwrap_err();
-                }
-            }
-            let (from, n) = left;
-            assert!(from + n <= whole, "{tag}: premise: it was in the file");
-            assert_eq!(one.s().held, [], "{tag}");
-            let pages = resident(&one, from, n);
-            let mut now = vec![0u8; n as usize];
-            file.read_exact_at(&mut now, from).unwrap();
-            let zeroes = now.iter().all(|&b| b == 0);
-            if how == Synced {
-                assert_eq!(pages > 0, mapped, "{tag}: asked for and no more");
-                assert!(!zeroes, "{tag}: its bytes were changed");
-            } else {
-                assert_eq!(pages, 0, "{tag}: pages stayed");
-                // Unmapped, a page may be of a folio that reaches past the
-                // room, which no drop of the room takes either.
-                assert!(zeroes || !mapped, "{tag}: no drop takes a mapped page");
-            }
-            assert!(one.s().space.take_at(from, n), "{tag}: the room is free");
-        }
-    }
-
-    /// Room no sync covered that a manifest on the device may still name is
-    /// left as it is, and looked at once a later one is durable. A table that
-    /// was killed looks at nothing: the bytes are the next open's.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn room_a_manifest_names_is_looked_at_once_it_no_longer_does() {
-        let d = scratch("no-sync-named");
-        let len = 1u64 << 20;
-        for killed in [false, true] {
-            let one = One::create(&d).unwrap();
-            let data = bytes(len as usize, 1);
-            put(&one, "seg-1.sup", &data);
-            let (at, _) = one.place("seg-1.sup").unwrap();
-            one.image(1, &["seg-1.sup".to_string()], &[]).unwrap();
-            one.durable(1);
-            // Written again behind the listing: the last write is no sync's.
-            let f = one.reopen("seg-1.sup", true).unwrap().unwrap();
-            f.write_all_at(&data[..100], 0).unwrap();
-            let file = OsFile::open(d.join(NAME)).unwrap();
-            // SAFETY: a file of the test's own, not cut while it is mapped.
-            let m = unsafe { memmap2::Mmap::map(&file) }.unwrap();
-            let is = || {
-                let mut b = vec![0u8; len as usize];
-                file.read_exact_at(&mut b, at).unwrap();
-                b
-            };
-            assert_eq!(m[at as usize..][..len as usize], data, "premise: mapped");
-            if killed {
-                one.kill();
-            }
-            drop(f);
-            one.remove("seg-1.sup").unwrap();
-            assert_eq!(one.counts().waiting, len, "named by the slot");
-            assert_eq!(is(), data, "a slot names these bytes");
-            assert!(!one.s().space.take_at(at, GRAIN));
-            one.durable(2);
-            assert_eq!(one.counts().waiting, 0);
-            assert_eq!(is() == data, killed, "killed {killed}");
-            assert_eq!(one.s().space.take_at(at, len), !killed);
-            assert_eq!(one.s().held, [], "killed {killed}: not asked after");
-        }
-    }
-
-    /// A write that fails after a file's sync may have reached it in part:
-    /// the sync covers the file no longer, whichever call failed.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_write_that_fails_is_covered_by_no_sync_before_it() {
-        let d = scratch("write-fails");
-        let one = One::create(&d).unwrap();
-        // Bytes the kernel cannot read: the write answers EFAULT.
-        // SAFETY: a mapping of the test's own that gives no access.
-        let none = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                4096,
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        assert_ne!(none, libc::MAP_FAILED);
-        // SAFETY: mapped for the test's life, and handed to the kernel alone.
-        let bad = unsafe { std::slice::from_raw_parts(none.cast::<u8>(), 4096) };
-        let f = one.make("seal-1.tmp").unwrap();
-        f.write_all_at(&bytes(9000, 1), 0).unwrap();
-        let writes: [&dyn Fn() -> bool; 3] = [
-            &|| f.write_at(bad, 4096).is_err(),
-            &|| f.write_all_at(bad, 4096).is_err(),
-            &|| f.pwritev(&[std::io::IoSlice::new(bad)], 4096) < 0,
-        ];
-        for (i, fails) in writes.iter().enumerate() {
-            f.sync().unwrap();
-            assert!(!one.unsure(&f.u.ext), "{i}: premise: synced");
-            assert!(fails(), "{i}: premise: the write fails");
-            assert!(one.unsure(&f.u.ext), "{i}");
-        }
-        // SAFETY: the mapping made above, which nothing reads after.
-        unsafe { libc::munmap(none, 4096) };
-    }
-
-    /// Room a handle of an earlier open may still read is not looked at as a
-    /// file of this life lets it go: it is kept with the rest, which is
-    /// looked at once the handle has gone (`One::room`).
-    #[test]
-    fn room_an_earlier_handle_may_read_is_kept_as_it_is() {
-        let d = scratch("no-sync-behind");
-        let one = One::create(&d).unwrap();
-        let data = bytes(1 << 20, 1);
-        let f = one.make("seg-1.sup").unwrap();
-        f.write_all_at(&data, 0).unwrap();
-        drop(f);
-        let (at, len) = one.place("seg-1.sup").unwrap();
-        let file = OsFile::open(d.join(NAME)).unwrap();
-        // SAFETY: a file of the test's own, not cut while it is mapped.
-        let m = unsafe { memmap2::Mmap::map(&file) }.unwrap();
-        assert_eq!(m[at as usize..][..len as usize], data, "premise: mapped");
-        one.s().behind = Some(Behind {
-            end: at + len,
-            kept: Space::default(),
-            named: Vec::new(),
-        });
-        one.remove("seg-1.sup").unwrap();
-        assert_eq!(m[at as usize..][..len as usize], data, "its bytes stand");
-        let s = one.s();
-        assert_eq!(s.behind.as_ref().unwrap().kept.bytes(), len);
-        assert_eq!(s.space.run_at(at), 0, "and the room is no file's");
-    }
-
-    /// Once a sync of the data file has failed, a sync through another
-    /// description covers its own file and none that rode: it may have been
-    /// opened after the failure, and is then not told of it. The table's is.
-    #[test]
-    fn a_file_that_rode_beside_a_failed_sync_waits_for_the_tables() {
-        for (fails, seam) in [(false, false), (true, false), (true, true)] {
-            let d = scratch("rode-failed");
-            let one = One::create(&d).unwrap();
-            let ord = one.make("ord-1.oidx").unwrap();
-            ord.write_all_at(&bytes(5000, 1), 0).unwrap();
-            ord.ride();
-            if fails {
-                let z = one.make("zpg-1.zpg").unwrap();
-                z.write_all_at(&bytes(5000, 2), 0).unwrap();
-                if seam {
-                    // A test's failure in a real one's place says the same.
-                    z.mark_failed();
-                } else {
-                    one.fail_sync.store(FAIL_OWN, Ordering::Release);
-                    z.sync().unwrap_err();
-                }
-            }
-            put(&one, "seg-1.sup", &bytes(5000, 3));
-            let (segs, with) = (["seg-1.sup".to_string()], ["ord-1.oidx".to_string()]);
-            let listed = |seq| One::parse(seq, &one.image(seq, &segs, &with).unwrap());
-            assert_eq!(one.owed(&with), (!fails, fails));
-            assert_eq!(listed(1).unwrap().len(), if fails { 1 } else { 2 });
-            one.sync().unwrap();
-            assert_eq!(listed(2).unwrap().len(), 2, "the table's covers it");
-            // And one of the table's that fails says as much, alone.
-            ord.write_all_at(&[1], 0).unwrap();
-            ord.ride();
-            one.fail_sync.store(FAIL_TABLE, Ordering::Release);
-            one.sync().unwrap_err();
-            put(&one, "seg-2.sup", &bytes(5000, 4));
-            assert_eq!(listed(3).unwrap().len(), 1);
-        }
-    }
-
-    /// Free room whose pages another process holds mapped is given to no
-    /// file until it has been zeroed: at the table's making nothing of the
-    /// data file changes, what the slot not taken names is no part of it,
-    /// and after the zeroing the room is free and reads as never written.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn free_room_something_maps_is_given_to_no_file_until_it_is_zeroed() {
-        let d = scratch("still-held");
-        let len = 1u64 << 20;
-        let names = ["seg-1.sup", "seg-2.sup", "seg-3.sup"];
-        let one = One::create(&d).unwrap();
-        for (i, n) in names.iter().enumerate() {
-            put(&one, n, &bytes(len as usize, i as u64 + 1));
-        }
-        one.sync().unwrap();
-        let at = names.map(|n| one.place(n).unwrap().0);
-        drop(one);
-        let row = |i: usize| {
-            let head = One::head_sum(&bytes(len as usize, i as u64 + 1)[..GRAIN as usize]);
-            (names[i].to_string(), at[i], len, head)
-        };
-        let path = d.join(NAME);
-        let whole = || std::fs::read(&path).unwrap();
-        let was = whole();
-        let f = OsFile::open(&path).unwrap();
-        // SAFETY: a file of the test's own, not cut while it is mapped.
-        let m = unsafe { memmap2::Mmap::map(&f) }.unwrap();
-        assert_eq!(m[..], was[..], "premise: every page is mapped");
-        let one = One::open(&d).unwrap();
-        // The slot taken names the first file, the other the second, and
-        // neither the third.
-        one.adopt(3, &[row(0)], &[row(1)]).unwrap();
-        let within = |held: &[(u64, u64)], i: usize| {
-            let (a, b) = (at[i], at[i] + len);
-            held.iter()
-                .map(|&(h, n)| (h + n).min(b).saturating_sub(h.max(a)))
-                .sum::<u64>()
-        };
-        let held = one.s().held.clone();
-        assert_eq!([0, 1, 2].map(|i| within(&held, i)), [0, 0, len], "{held:?}");
-        assert_eq!(whole(), was, "the table made changes no byte");
-        assert!(
-            !one.s().space.take_at(at[2], GRAIN),
-            "the room is no file's"
-        );
-        one.zero_held();
-        let mut want = was;
-        for (h, n) in held {
-            want[h as usize..(h + n) as usize].fill(0);
-        }
-        assert_eq!(whole(), want, "the room held alone is zeroed");
-        assert!(one.s().held.is_empty());
-        assert!(one.s().space.take_at(at[2], len), "and is free");
-    }
-
-    /// A place of the slot not taken that is not in the data file, one near
-    /// the largest number among them: which free room that slot names is
-    /// not known, so none of it is given out, held to be zeroed, or changed.
-    #[test]
-    fn a_place_the_other_slot_has_outside_the_file_leaves_the_free_room_alone() {
-        let d = scratch("other-outside");
-        let one = One::create(&d).unwrap();
-        for (i, n) in ["seg-1.sup", "seg-2.sup"].iter().enumerate() {
-            put(&one, n, &bytes(1 << 20, i as u64 + 1));
-        }
-        one.sync().unwrap();
-        let (at, len) = one.place("seg-2.sup").unwrap();
-        let end = one.counts().end;
-        drop(one);
-        let path = d.join(NAME);
-        let was = std::fs::read(&path).unwrap();
-        let top = u64::MAX / GRAIN * GRAIN;
-        let outside = [
-            (top, GRAIN),
-            (top, u64::MAX),
-            (end, GRAIN),
-            (end - GRAIN, 2 * GRAIN),
-            (at, u64::MAX),
-            (at + 1, GRAIN),
-            (0, GRAIN),
-        ];
-        for (base, n) in outside {
-            let one = One::open(&d).unwrap();
-            let rows = [("a".into(), at, len, 0), ("b".into(), base, n, 0)];
-            one.adopt(3, &[], &rows).unwrap();
-            assert_eq!(one.counts().free, 0, "{base} {n}: room is given out");
-            assert_eq!(one.s().held, [], "{base} {n}");
-            one.zero_held();
-            put(&one, "seg-3.sup", &bytes(70_000, 9));
-            let (new, _) = one.place("seg-3.sup").unwrap();
-            assert!(new >= end, "{base} {n}: placed at {new} of {end}");
-            drop(one);
-            let now = std::fs::read(&path).unwrap();
-            assert!(now[..was.len()] == was, "{base} {n}: a byte changed");
-            // As long as it was, for the next.
-            let f = OsFile::options().write(true).open(&path).unwrap();
-            f.set_len(end).unwrap();
-        }
-    }
-
-    /// Room whose pages the kernel would not count is held whole, and of
-    /// room it counted the pages still there alone, cut to the room.
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn room_whose_pages_are_not_counted_is_held() {
-        let p = crate::bytes::os_page_size() as u64;
-        assert_eq!(unlet(None, 3 * p, 4 * p), [(3 * p, 4 * p)]);
-        assert_eq!(unlet(Some(&[0; 4]), 3 * p, 4 * p), []);
-        // The other bits of a count's byte say nothing of the page.
-        assert_eq!(
-            unlet(Some(&[1, 2, 3, 0]), 3 * p, 4 * p),
-            [(3 * p, p), (5 * p, p)]
-        );
-        // Room that begins and ends within a page.
-        assert_eq!(
-            unlet(Some(&[1, 0, 1]), 3 * p + 8, 2 * p),
-            [(3 * p + 8, p - 8), (5 * p, 8)]
-        );
-    }
-
-    /// Pages a process killed before their sync left dirty are given back
-    /// with the clean ones, and none is taken for held.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn free_room_a_killed_process_left_dirty_is_given_back() {
-        let d = scratch("held-dirty");
-        let one = One::create(&d).unwrap();
-        let f = one.make("seg-1.sup").unwrap();
-        f.write_all_at(&bytes(4 << 20, 5), 0).unwrap();
-        drop(f);
-        let (at, len) = one.place("seg-1.sup").unwrap();
-        assert!(resident(&one, at, len) > 512, "premise: its pages stand");
-        drop(one);
-        let one = One::open(&d).unwrap();
-        one.adopt(3, &[], &[]).unwrap();
-        assert_eq!(one.s().held, []);
-        assert_eq!(resident(&one, at, len), 0);
-    }
-
-    /// What neither slot names of the free room: less every range the other
-    /// names, whichever way the two lie over each other.
-    #[test]
-    fn the_room_neither_slot_names_is_the_free_room_less_the_others() {
-        let mut space = Space::default();
-        for (at, len) in [(10, 10), (30, 10), (50, 10), (70, 10)] {
-            space.give(at, len);
-        }
-        let named = vec![(72, 3), (5, 7), (16, 20), (30, 2), (55, 20)];
-        assert_eq!(unnamed(&space, named), [(12, 4), (36, 4), (50, 5), (75, 5)]);
-        assert_eq!(unnamed(&space, vec![]).len(), 4);
-    }
-
     #[test]
     fn a_writer_grows_where_it_stands_and_is_moved_where_it_cannot() {
         let d = scratch("grow");
@@ -3624,125 +2703,28 @@ mod tests {
         assert_eq!(one.counts().growths, c.growths);
     }
 
-    /// The data file's length on the filesystem.
-    #[cfg(target_os = "linux")]
-    fn on_disk(d: &Path) -> u64 {
-        std::fs::metadata(d.join(NAME)).unwrap().len()
-    }
-
     #[test]
-    #[cfg(target_os = "linux")]
     fn a_device_with_no_room_for_the_step_ahead_gives_what_is_asked_for() {
-        for code in [libc::ENOSPC, libc::EDQUOT, libc::EFBIG] {
-            let d = scratch("ahead-none");
-            let one = One::create(&d).unwrap();
-            put(&one, "seal-1.tmp", &bytes(4 << 20, 1));
-            let before = one.counts();
-            one.refused_asks.lock().unwrap().push_back(code);
-            let a = bytes(2 << 20, 2);
-            let f = one.make("seal-2.tmp").unwrap();
-            one.expect("seal-2.tmp", a.len() as u64);
-            f.write_all_at(&a, 0).unwrap();
-            f.sync().unwrap();
-            drop(f);
-            assert!(
-                one.refused_asks.lock().unwrap().is_empty(),
-                "the ask was made"
-            );
-            let c = one.counts();
-            assert_eq!(c.growths, before.growths + 1, "{c:?}");
-            assert_eq!(
-                c.end,
-                up(before.end, BIG) + a.len() as u64,
-                "longer by the file and nothing ahead of it: {c:?}"
-            );
-            assert_eq!(on_disk(&d), c.end, "nothing the refused ask took is kept");
-            assert_eq!(read(&one, "seal-2.tmp"), a);
-            assert_eq!(read(&one, "seal-1.tmp"), bytes(4 << 20, 1));
-        }
-    }
-
-    /// Room refused outright, to a file being placed and to one that grows:
-    /// what the filesystem took before it refused is given back, and the
-    /// room asked for again once there is some is had.
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn a_refused_ask_for_room_leaves_the_data_file_as_long_as_it_was() {
-        for code in [libc::ENOSPC, libc::EDQUOT, libc::EFBIG, libc::EIO] {
-            let d = scratch("ahead-refused");
-            let one = One::create(&d).unwrap();
-            put(&one, "seal-1.tmp", &bytes(1 << 20, 1));
-            let end = one.counts().end;
-            let f = one.make("seal-2.tmp").unwrap();
-            one.expect("seal-2.tmp", 32 << 20);
-            // Of a write the free room cannot take, so that both the
-            // estimate and the write are asked of the device.
-            one.refused_asks.lock().unwrap().extend([code; 4]);
-            let e = f.write_all_at(&bytes(16 << 20, 2), 0).unwrap_err();
-            assert_eq!(e.raw_os_error(), Some(code), "{e}");
-            assert_eq!(
-                (one.counts().end, on_disk(&d)),
-                (end, end),
-                "placed, {code}"
-            );
-            one.refused_asks.lock().unwrap().clear();
-            f.write_all_at(&bytes(4096, 2), 0).unwrap();
-            let end = one.counts().end;
-            one.refused_asks.lock().unwrap().extend([code; 4]);
-            let e = f.write_all_at(&bytes(64 << 20, 3), 4096).unwrap_err();
-            assert_eq!(e.raw_os_error(), Some(code), "{e}");
-            assert_eq!((one.counts().end, on_disk(&d)), (end, end), "grown, {code}");
-            one.refused_asks.lock().unwrap().clear();
-            f.write_all_at(&bytes(64 << 20, 3), 4096).unwrap();
-            assert_eq!(read(&one, "seal-1.tmp"), bytes(1 << 20, 1));
-        }
-    }
-
-    /// A file's first room where the device has none for what its writer
-    /// said it would hold, and has it for the write: the write's, and more
-    /// as the file grows.
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn a_first_room_refused_at_the_estimate_is_the_writes() {
-        for code in [libc::ENOSPC, libc::EDQUOT, libc::EFBIG] {
-            let d = scratch("first-room");
-            let one = One::create(&d).unwrap();
-            put(&one, "seal-1.tmp", &bytes(1 << 20, 1));
-            let end = one.counts().end;
-            let f = one.make("seal-2.tmp").unwrap();
-            one.expect("seal-2.tmp", 32 << 20);
-            // The estimate with the step ahead, and the estimate alone:
-            // the write fits what the data file has free.
-            one.refused_asks.lock().unwrap().extend([code; 2]);
-            f.write_all_at(&bytes(4096, 2), 0).unwrap();
-            assert!(one.refused_asks.lock().unwrap().is_empty(), "all asked");
-            assert_eq!(f.u.ext.loc().cap, 4096, "the write's room, {code}");
-            assert_eq!(one.counts().end, end, "{:?}", one.counts());
-            f.write_all_at(&bytes(3 << 20, 3), 4096).unwrap();
-            drop(f);
-            let whole = [bytes(4096, 2), bytes(3 << 20, 3)].concat();
-            assert_eq!(read(&one, "seal-2.tmp"), whole);
-            assert_eq!(read(&one, "seal-1.tmp"), bytes(1 << 20, 1));
-        }
-    }
-
-    /// An ask for room a signal interrupts is asked again.
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn an_interrupted_ask_for_room_is_asked_again() {
-        let d = scratch("ahead-interrupted");
+        let d = scratch("ahead-none");
         let one = One::create(&d).unwrap();
-        one.refused_asks
-            .lock()
-            .unwrap()
-            .extend([libc::EINTR, libc::EINTR]);
-        put(&one, "seal-1.tmp", &bytes(1 << 20, 1));
-        assert!(
-            one.refused_asks.lock().unwrap().is_empty(),
-            "both interrupted"
+        put(&one, "seal-1.tmp", &bytes(4 << 20, 1));
+        let before = one.counts();
+        one.no_room_ahead.store(true, Ordering::Relaxed);
+        let a = bytes(2 << 20, 2);
+        let f = one.make("seal-2.tmp").unwrap();
+        one.expect("seal-2.tmp", a.len() as u64);
+        f.write_all_at(&a, 0).unwrap();
+        f.sync().unwrap();
+        drop(f);
+        let c = one.counts();
+        assert_eq!(c.growths, before.growths + 1, "{c:?}");
+        assert_eq!(
+            c.end,
+            up(before.end, BIG) + a.len() as u64,
+            "longer by the file and nothing ahead of it: {c:?}"
         );
-        assert_eq!(on_disk(&d), one.counts().end);
-        assert_eq!(read(&one, "seal-1.tmp"), bytes(1 << 20, 1));
+        assert_eq!(read(&one, "seal-2.tmp"), a);
+        assert_eq!(read(&one, "seal-1.tmp"), bytes(4 << 20, 1));
     }
 
     #[test]
@@ -4018,9 +3000,8 @@ mod tests {
         // A segment no sync has covered is refused.
         let e = one.image(1, &names, &with).unwrap_err();
         assert!(e.to_string().contains("no sync has covered"), "{e}");
-        // Its index rides the segment's sync; one written after it rides
-        // nothing yet, a form file's name standing for any file beside
-        // a segment.
+        // Its index rides the segment's sync; a form file written after
+        // it rides nothing yet.
         let ord = one.make("ord-1.oidx").unwrap();
         ord.write_all_at(&bytes(5000, 10), 0).unwrap();
         ord.ride();
@@ -4036,7 +3017,7 @@ mod tests {
         assert!(one.image(2, &names, &with).is_err());
         seg.sync().unwrap();
         let rows = One::parse(2, &one.image(2, &names, &with).unwrap()).unwrap();
-        assert_eq!(rows.len(), 3, "the third file rode the second sync");
+        assert_eq!(rows.len(), 3, "the form file rode the second sync");
         // A name that is no file of the table is the directory's: left out.
         let rows = One::parse(3, &one.image(3, &["pcs-7.sup".to_string()], &[]).unwrap()).unwrap();
         assert!(rows.is_empty());
@@ -4061,7 +3042,7 @@ mod tests {
         };
         let one = One::open(&d).unwrap();
         let rows = One::parse(7, &image).unwrap();
-        one.adopt(7, &rows, &[]).unwrap();
+        one.adopt(7, &rows).unwrap();
         assert_eq!(read(&one, "par-1.sup"), a);
         assert_eq!(read(&one, "par-2.sup"), a);
         assert_eq!(read(&one, "ord-1.oidx"), b);
@@ -4075,7 +3056,7 @@ mod tests {
             c.free + up(a.len() as u64, GRAIN) + up(b.len() as u64, GRAIN),
             c.end - HEAD
         );
-        assert!(matches!(one.on_device("par-1.sup"), Some(Ok(true))));
+        assert_eq!(one.on_device("par-1.sup"), Some(true));
         // Removing one name of two keeps the file.
         one.remove("par-1.sup").unwrap();
         assert_eq!(read(&one, "par-2.sup"), a);
@@ -4085,17 +3066,13 @@ mod tests {
         one.file
             .with(|f| f.write_all_at(&[0x55u8; 64], at))
             .unwrap();
-        assert!(matches!(one.on_device("par-2.sup"), Some(Ok(false))));
-        // A page that cannot be read says neither.
-        one.fail_head.store(true, Ordering::Relaxed);
-        let e = one.on_device("par-2.sup").unwrap().unwrap_err();
-        assert_eq!(e.raw_os_error(), Some(libc::EIO), "{e}");
+        assert_eq!(one.on_device("par-2.sup"), Some(false));
         // Rows that overlap, or lie outside the file, are another file's.
         let mut bad_rows = rows.clone();
         bad_rows.push(("x".into(), rows[0].1 + 4096, 10, 0));
-        assert!(One::open(&d).unwrap().adopt(7, &bad_rows, &[]).is_err());
+        assert!(One::open(&d).unwrap().adopt(7, &bad_rows).is_err());
         let far = vec![("x".to_string(), 1u64 << 40, 10u64, 0u32)];
-        assert!(One::open(&d).unwrap().adopt(7, &far, &[]).is_err());
+        assert!(One::open(&d).unwrap().adopt(7, &far).is_err());
         // A section cut or changed is torn.
         assert!(One::parse(7, &image[..image.len() - 1]).is_err());
         let mut flipped = image.clone();
@@ -4113,7 +3090,7 @@ mod tests {
         put(&One::create(&d).unwrap(), "seal-1.tmp", &bytes(100_000, 1));
         for len in [u64::MAX, u64::MAX - GRAIN, 1 << 40] {
             let rows = [("cov-1-9".to_string(), HEAD, len, 0u32)];
-            let e = One::open(&d).unwrap().adopt(7, &rows, &[]).unwrap_err();
+            let e = One::open(&d).unwrap().adopt(7, &rows).unwrap_err();
             assert!(e.to_string().contains("outside the data file"), "{e}");
         }
     }
@@ -4138,7 +3115,7 @@ mod tests {
         drop(one);
 
         let next = One::open(&d).unwrap();
-        next.adopt(7, &rows, &[]).unwrap();
+        next.adopt(7, &rows).unwrap();
         let c = next.counts();
         assert_eq!(c.free, 0, "{c:?}");
         assert_eq!(c.waiting + up(200_000, GRAIN), c.end - HEAD, "{c:?}");
@@ -4176,61 +3153,6 @@ mod tests {
         }
     }
 
-    /// Room an earlier open's handle may read is not zeroed under it, though
-    /// its pages stay in the cache: the handle gone, what something still
-    /// maps of it is zeroed before a file is given it, but for what the slot
-    /// not taken names, which stands until a file is written there.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn room_an_earlier_opens_handle_reads_is_zeroed_once_it_has_gone() {
-        let d = scratch("behind-held");
-        let gone = bytes(1 << 20, 21);
-        let one = One::create(&d).unwrap();
-        put(&one, "pcs-gone.sup", &gone);
-        let (at, len) = one.place("pcs-gone.sup").unwrap();
-        let other = bytes(1 << 20, 22);
-        put(&one, "pcs-other.sup", &other);
-        let (from, long) = one.place("pcs-other.sup").unwrap();
-        assert!(at < from, "premise: a file is given the first's room first");
-        let read = one.map("pcs-gone.sup").unwrap().unwrap();
-        drop(one);
-        let f = OsFile::open(d.join(NAME)).unwrap();
-        // SAFETY: a file of the test's own, not cut while it is mapped.
-        let m = unsafe { memmap2::Mmap::map(&f) }.unwrap();
-        let was = m.to_vec();
-        let next = One::open(&d).unwrap();
-        let row = ("pcs-other.sup".to_string(), from, long, 0);
-        next.adopt(7, &[], &[row]).unwrap();
-        assert_eq!(next.s().held, [], "looked at beside the handle");
-        next.zero_held();
-        put(&next, "seal-1.tmp", &bytes(100_000, 1));
-        assert_eq!(read.slice_at(0, 1 << 20).unwrap(), &gone[..]);
-        assert_eq!(m[..], was[..], "a byte changed under the handle");
-        drop(read);
-        // The mapping of the test's own is no handle of the store's, and
-        // holds the pages.
-        assert!(resident(&next, at, len) != 0, "premise: held");
-        let mut n = 0;
-        while next.counts().waiting != 0 {
-            put(&next, &format!("ord-{n}.oidx"), &bytes(100_000, 3));
-            n += 1;
-            assert!(n < 100, "the room never came back");
-        }
-        assert_eq!(next.s().held, []);
-        let (new, _) = next.place(&format!("ord-{}.oidx", n - 1)).unwrap();
-        let used = up(100_000, GRAIN);
-        assert!(new >= at && new + used < at + len, "given {new}");
-        let rest = (new + used - at) as usize..len as usize;
-        let now = &m[at as usize..][..len as usize];
-        assert!(now[rest].iter().all(|b| *b == 0), "given unzeroed");
-        assert!(resident(&next, from, long) != 0, "premise: held as well");
-        assert_eq!(
-            m[from as usize..][..long as usize],
-            other[..],
-            "the other's"
-        );
-    }
-
     /// The table's lock ends with the table, whoever holds a copy of its
     /// descriptor, as a child forked while the store was open does; and a
     /// child's copy of the table, dropped, leaves the lock its parent's.
@@ -4264,8 +3186,7 @@ mod tests {
         drop(one);
         assert!(!One::open(&d).unwrap().alone(), "given up by the child");
         drop(parents);
-        // A child another test forks holds a copy of it too, until its end.
-        crate::bytes::wait_for("the parent's lock to go", || One::open(&d).unwrap().alone());
+        assert!(One::open(&d).unwrap().alone());
         // Found alone or not, a table is found by the open after it, and by
         // the one after that.
         let first = One::open(&d).unwrap();
@@ -4313,22 +3234,8 @@ mod tests {
             // And with room for nothing, the refusal is the device's.
             let g = one.make("seal-2.tmp").unwrap();
             let e = g.write_all_at(&data, 0).unwrap_err();
-            assert!(no_room_for(&e), "{e}");
+            assert!(no_space(&e), "{e}");
         }
-    }
-
-    /// A copy out of the data file whose own sync fails answers a failed sync,
-    /// of the failure's kind: `/dev/null` takes the writes and has no fsync.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_copy_out_whose_sync_fails_answers_a_failed_sync() {
-        let d = scratch("copy-out-sync");
-        let one = One::create(&d).unwrap();
-        put(&one, "seg-1.sup", &bytes(5000, 43));
-        let null = || OsFile::options().write(true).open("/dev/null");
-        let e = one.copy_into("seg-1.sup", null).unwrap().unwrap_err();
-        assert!(crate::db::vault::is_sync_failure(&e), "unmarked: {e}");
-        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
     }
 
     /// A move whose copy fails gives back the room it found.
@@ -4356,6 +3263,17 @@ mod tests {
         assert_eq!(read(&one, "ord-1.oidx"), bytes(8192, 42));
     }
 
+    /// A reservation a signal cuts short is asked again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reservation_a_signal_cuts_short_is_asked_again() {
+        let d = scratch("signal");
+        let one = One::create(&d).unwrap();
+        one.interrupt.store(true, Ordering::Relaxed);
+        put(&one, "seal-1.tmp", &bytes(100_000, 1));
+        assert!(!one.interrupt.load(Ordering::Relaxed), "the premise");
+    }
+
     #[test]
     fn a_forged_table_names_no_file_outside_the_store_and_no_place_outside_the_data() {
         let d = scratch("forged-table");
@@ -4381,7 +3299,7 @@ mod tests {
         for good in ["seg-1.sup", &long] {
             let rows = One::parse(3, &section(good)).unwrap();
             assert_eq!(rows[0].0, good);
-            one.adopt(3, &rows, &[]).unwrap();
+            one.adopt(3, &rows).unwrap();
         }
         for bad in ["../seg-1.sup", "a/b.sup", "/abs.sup", "..", ".", ""] {
             assert!(One::parse(3, &section(bad)).is_err(), "{bad:?}");
@@ -4394,7 +3312,7 @@ mod tests {
             (HEAD + 1, 0),
             (0, 8),
         ] {
-            let e = one.adopt(3, &[row("seg-1.sup", base, len)], &[]);
+            let e = one.adopt(3, &[row("seg-1.sup", base, len)]);
             assert!(e.is_err(), "a place at {base} of {len}");
         }
         let _ = std::fs::remove_dir_all(&d);

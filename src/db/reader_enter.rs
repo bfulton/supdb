@@ -3,19 +3,6 @@
 
 use super::*;
 
-/// One of the cursors whose handle's pin has an end counted out, `left`
-/// still standing (`Reader::cursor_gone`): whether the pin has no end from
-/// here, so that what a publish replaces in place in the state it holds may
-/// be followed under it. The last one's going takes the end out of the slot
-/// first; one before it leaves the end to those that stand.
-pub(super) fn cursor_end_gone(rd: &Readers, s: &Slot, left: u32) -> bool {
-    if left > 0 {
-        return false;
-    }
-    rd.reopen_at(s);
-    true
-}
-
 impl Reader {
     /// Whether this handle still ends its reads through the checks of the
     /// pieces its store's open left to its reads (`ATTN_LAZY`); false once
@@ -24,49 +11,6 @@ impl Reader {
     #[doc(hidden)]
     pub fn reads_end_through_checks(&self) -> bool {
         self.attn.get() & ATTN_LAZY != 0
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// A test's turn right after this thread publishes a state, before
-    /// anything else its publisher does (`Db::swap_state`).
-    pub(super) static AFTER_PUBLISH: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
-        const { std::cell::RefCell::new(None) };
-    /// A test's turn, once, right before a snapshot this thread takes
-    /// loads its state (`Reader::snapshot`).
-    pub(super) static BEFORE_LOAD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(super) fn after_publish() {
-    // Taken out for the call, whose own publishes find nothing.
-    let f = AFTER_PUBLISH.with(|b| b.borrow_mut().take());
-    if let Some(mut f) = f {
-        f();
-        AFTER_PUBLISH.with(|b| *b.borrow_mut() = Some(f));
-    }
-}
-
-#[cfg(test)]
-pub(super) fn before_snapshots_load() {
-    let f = BEFORE_LOAD.with(|b| b.borrow_mut().take());
-    if let Some(f) = f {
-        f();
-    }
-}
-
-/// A look of a snapshot's handle at a word a publish replaces in place,
-/// under a pin of its own (`Reader::reach`), given up at the drop.
-pub(super) struct Reach<'a>(Option<&'a Reader>);
-
-impl Drop for Reach<'_> {
-    #[inline(always)]
-    fn drop(&mut self) {
-        if let Some(r) = self.0 {
-            r.reach_end();
-        }
     }
 }
 
@@ -131,30 +75,6 @@ impl Reader {
         self.enter_by(1, true)
     }
 
-    /// This handle's slot pinned at the epoch as it stands.
-    #[inline(always)]
-    fn pin_own(&self) {
-        self.lent_by_pin(true);
-        self.shared.readers.pin_at(self.own());
-    }
-
-    /// `pin_own`'s pin given up.
-    #[inline(always)]
-    fn unpin_own(&self) {
-        self.lent_by_pin(false);
-        self.shared.readers.unpin_at(self.own());
-    }
-
-    /// A pin of the store's own, in a store under a cipher, counted for the
-    /// checked build's question of its waits (`pager::holds_nothing`).
-    #[inline(always)]
-    fn lent_by_pin(&self, _taken: bool) {
-        #[cfg(debug_assertions)]
-        if self.pin_slot.is_some() && self.shared.pager.is_some() {
-            pager::debug_lent(_taken);
-        }
-    }
-
     /// `entered` for one of the writer's own operations (`Db::op`):
     /// deeper by `WRITER_OP`, which is how the handle knows it is in one,
     /// at the cost of the constant it adds and nothing counted beside it.
@@ -192,7 +112,7 @@ impl Reader {
         if self.pin_slot.is_some() {
             // The writer's own: pinned and held, and read as its latest,
             // with no watermark and no log bound.
-            self.pin_own();
+            self.shared.readers.pin_at(self.own());
             let p = self.shared.state.load(AtomicOrdering::Acquire);
             self.held.store(p, AtomicOrdering::Relaxed);
         }
@@ -205,7 +125,7 @@ impl Reader {
                 // and its end, out of line (`paged_begin`, `end_slow`).
                 Isolation::Snapshot => {}
                 Isolation::Latest => {
-                    self.pin_own();
+                    self.shared.readers.pin_at(self.own());
                     let p = self.shared.state.load(AtomicOrdering::Acquire);
                     self.held.store(p, AtomicOrdering::Relaxed);
                     // SAFETY: pinned above, so not freed under this handle.
@@ -254,20 +174,7 @@ impl Reader {
     /// The one mark that can stand then is a forgotten cursor's
     /// (`enter_writer`), which nobody steps: the slot goes on holding from
     /// this operation's start, until the next moves it on.
-    ///
-    /// No ask to give the forms up stands past it (`Reader::abandon_forms`):
-    /// a settle that met one stops short and answers `Ok`, for the pass it
-    /// is in to drop what it left unfiled, and in a scan of the writer's
-    /// nobody does. Asked where the upkeep is home: one that is lent is the
-    /// pass's that has it.
     pub(super) fn leave_writer(&self) {
-        debug_assert!(
-            self.depth_plain() != 1 + WRITER_OP
-                || !self.fs_home()
-                || !self.abandon_pending()
-                || std::thread::panicking(),
-            "forms given up in an operation of the writer's, and not dropped at its end"
-        );
         self.leave_by(1 + WRITER_OP, true, false);
     }
 
@@ -299,7 +206,7 @@ impl Reader {
         if self.pin_slot.is_some() {
             self.held
                 .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
-            self.unpin_own();
+            self.shared.readers.unpin_at(self.own());
             // The states this operation replaced waited for its own pin;
             // swept now rather than at the next publish, which a writer
             // gone quiet may never make, and which left the frozen
@@ -333,36 +240,22 @@ impl Reader {
                 self.sweep_at_leave();
             }
         }
-        // Asked in each arm of the handle's test and not before it: the
-        // compare is a handle's, whose operation holds its state here, and
-        // the writer's has given it up above. The slot's number is read
-        // where it is used: kept across the call here, it took a register
-        // saved and restored at every operation's end, five instructions.
-        if self.slot.is_some() {
-            if census
-                && self.attn.get() != 0
-                && self.attn_open.get() & (ATTN_ENDS | ATTN_LISTS) != 0
-                && !self.lists_stand()
-            {
-                self.leave_slow();
-            }
+        if census
+            && self.attn.get() != 0
+            && self.attn_open.get() & (ATTN_COUNTING | ATTN_PAGED) != 0
+        {
+            self.leave_slow();
+        }
+        if let Some(slot) = self.slot {
             if self.isolation.get() != Isolation::Snapshot {
                 self.held
                     .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
-                self.unpin_own();
+                self.shared.readers.unpin_at(self.own());
             } else if self.snap_owed.get() {
                 // A snapshot taken inside this operation: from here its
                 // pin is the snapshot's alone.
-                if let Some(slot) = self.slot {
-                    self.snapshot_settle(slot);
-                }
+                self.snapshot_settle(slot);
             }
-        } else if census && self.attn_open.get() & ATTN_ENDS != 0 {
-            // `attn` is not asked: neither bit is open with it zero, and
-            // asked in both arms it was loaded before either, an
-            // instruction a read.
-            debug_assert!(self.attn.get() != 0, "a bit open that is not looked for");
-            self.leave_slow();
         }
     }
 
@@ -379,23 +272,12 @@ impl Reader {
     /// alone and left to replace the answer itself, the read's end cost a
     /// plain store's read three instructions for a branch it never takes.
     #[inline(never)]
-    pub(super) fn end_slow<T: Answer>(&self, r: Result<T>) -> Result<T> {
-        // By the depth, cursors and all, and not by `outermost`: beside a
-        // cursor the count open and the lists are the cursor's, which its
-        // own end looks to, and the slot's word is `RESTED`'s to put back.
+    pub(super) fn end_slow<T>(&self, r: Result<T>) -> Result<T> {
         if self.depth_plain() == 1
-            && (self.page_snap.get() || self.attn_open.get() & (ATTN_COUNTING | ATTN_LISTS) != 0)
+            && (self.page_snap.get() || self.attn_open.get() & ATTN_COUNTING != 0)
         {
-            self.zcensus_walked(r.as_ref().map_or(0, Answer::keys));
             self.leave_slow();
         }
-        self.stands(r)
-    }
-
-    /// `r`, or the failure of the store's that no answer stands beside: a
-    /// piece of its key sections', or a file's under its cache.
-    #[inline(always)]
-    pub(super) fn stands<T>(&self, r: Result<T>) -> Result<T> {
         // A handle of a store whose open left pieces of its key sections to
         // its reads: the answer is the damage where a piece of this store's
         // failed, and the bit goes once none is left (`lazy_end`).
@@ -418,13 +300,6 @@ impl Reader {
     /// (`paged_begin`), which the slot's own word says.
     #[inline(never)]
     pub(super) fn leave_slow(&self) {
-        // A cursor that stands may walk by the lists still.
-        if self.attn_open.get() & ATTN_LISTS != 0
-            && self.cursors.get() == 0
-            && self.fs().log_gen.get() != self.state().gen
-        {
-            self.lists_end();
-        }
         if self.attn.get() & ATTN_CENSUS != 0 && self.attn_open.get() & ATTN_COUNTING != 0 {
             self.zcensus_end();
         }
@@ -433,63 +308,6 @@ impl Reader {
             && !self.shared.readers.page_is_idle_at(self.own())
         {
             self.shared.readers.page_idle_at(self.own());
-        }
-        self.lists_looked();
-    }
-
-    /// This handle keeps an order of the unsealed keys from here
-    /// (`ATTN_LISTS`).
-    pub(super) fn keeps_list(&self) {
-        if self.slot.is_some() {
-            self.attn.set(self.attn.get() | ATTN_LISTS);
-            self.attn_open.set(self.attn_open.get() | ATTN_LISTS);
-            self.lists_looked();
-        }
-    }
-
-    /// What the next end is to compare with (`Reader::lists_at`), once this
-    /// one's look is made: the state in hand, where the lists are all there
-    /// is to look at and no cursor held it off them (`Reader::leave_slow`).
-    fn lists_looked(&self) {
-        let open = self.attn_open.get() & (ATTN_ENDS | ATTN_LISTS);
-        self.lists_at
-            .set(if open == ATTN_LISTS && self.cursors.get() == 0 {
-                self.state().gen
-            } else {
-                LISTS_LOOK
-            });
-    }
-
-    /// Whether the outermost operation of a handle, at its end, read the
-    /// state the handle's lists were last looked over at, and has nothing
-    /// else to look at (`Reader::lists_at`).
-    #[inline(always)]
-    fn lists_stand(&self) -> bool {
-        let held = self.held.load(AtomicOrdering::Relaxed);
-        debug_assert!(!held.is_null(), "an operation of a handle holds its state");
-        // SAFETY: the operation in progress holds the state pinned.
-        let stand = unsafe { &*held }.gen == self.lists_at.get();
-        debug_assert!(
-            !stand || self.attn_open.get() & ATTN_ENDS == 0,
-            "an end with more than the lists to look at"
-        );
-        stand
-    }
-
-    /// The end of the outermost operation over a state published since the
-    /// orders of the unsealed keys this handle keeps were made: the
-    /// handle's note moves to it as its next scan's log read would move it
-    /// (`log_moved`), which keeps of them what stands there and drops the
-    /// rest, the copies of the tables that have landed with it. Left to
-    /// the next scan, a handle that made none held whole tables' copies
-    /// for its life.
-    #[cold]
-    #[inline(never)]
-    fn lists_end(&self) {
-        self.log_moved(self.state());
-        if self.fs().scan_keys.borrow().is_none() && self.fs().nested_keys.borrow().is_none() {
-            self.attn.set(self.attn.get() & !ATTN_LISTS);
-            self.attn_open.set(self.attn_open.get() & !ATTN_LISTS);
         }
     }
 
@@ -608,15 +426,9 @@ impl Reader {
         // yes in a build without the cipher, so that a scan there holds no
         // arm for it, whose call alone cost a scan nine instructions of
         // moves about its registers.
-        self.looks_at_start() && self.begin_slow::<CURSOR>(scan) && cfg!(feature = "cipher")
-    }
-
-    /// Whether an operation has anything to look at as it starts
-    /// (`begin_slow`): a kept list is its end's alone (`ATTN_LISTS`).
-    #[inline(always)]
-    pub(super) fn looks_at_start(&self) -> bool {
-        self.attn.get() & !ATTN_LISTS != 0
-            && (self.attn_open.get() & !ATTN_LISTS != 0 || self.shared.zgate.word() != ZGATE_RAW)
+        let slow = self.attn.get() != 0
+            && (self.attn_open.get() != 0 || self.shared.zgate.word() != ZGATE_RAW);
+        slow && self.begin_slow::<CURSOR>(scan) && cfg!(feature = "cipher")
     }
 
     /// The slow half of an operation's start: the cipher's, whose answer
@@ -684,13 +496,11 @@ impl Reader {
         // outermost's stamp was taken again at its start, so that the
         // outermost's end read the span since the last operation inside
         // it and the window divided that by all of them.
-        // It wakes the segment work first, as any read does: a job of reads
-        // beside one standing cursor is all the controller may hear of.
-        if self.shared.idle_asleep.0.load(AtomicOrdering::Relaxed) {
-            self.wake_idle_work();
-        }
         if !self.zcensus_outermost() {
             return;
+        }
+        if self.shared.idle_asleep.0.load(AtomicOrdering::Relaxed) {
+            self.wake_idle_work();
         }
         let gate = self.shared.zgate.load();
         // The writer's reads are counted while the controller decides, under
@@ -761,7 +571,6 @@ impl Reader {
         }
         if w.counting {
             self.attn_open.set(self.attn_open.get() | ATTN_COUNTING);
-            self.lists_at.set(LISTS_LOOK);
         } else {
             self.attn_open.set(self.attn_open.get() & !ATTN_COUNTING);
         }
@@ -772,11 +581,10 @@ impl Reader {
     /// start: a caller's, one deep, or one the writer's own operation
     /// makes, a conditional write's read, which stands deeper than any
     /// read in a callback does and under which no caller's callback runs
-    /// (`WRITER_OP`). By the depth less its marks, which stand above
-    /// `WRITER_OP`: a rest or a moved view makes no read the outermost.
+    /// (`WRITER_OP`).
     #[inline]
     pub(super) fn zcensus_outermost(&self) -> bool {
-        let depth = self.depth_plain();
+        let depth = self.depth.get();
         depth == 1 || depth > WRITER_OP
     }
 
@@ -835,62 +643,13 @@ impl Reader {
         // window has a stamped operation whose faults nobody knows.
         match f1 {
             Some(f1) if w.f0 != u64::MAX => {
-                let flt = f1.saturating_sub(w.f0);
-                w.opflt[h][c] = w.opflt[h][c].saturating_add(flt);
-                if flt > 0 && !w.scan {
-                    let wall = wall.as_nanos().min(u64::MAX as u128) as u64;
-                    let waited = match self.opts.inject().and_then(|i| i.fault_cost()) {
-                        Some(cost) => flt.saturating_mul(cost.as_nanos() as u64),
-                        None => wall.saturating_sub(cpu),
-                    };
-                    w.rwait[h] = w.rwait[h].saturating_add(waited);
-                }
+                w.opflt[h][c] = w.opflt[h][c].saturating_add(f1.saturating_sub(w.f0));
             }
             _ => w.lost = true,
         }
         w.counting = false;
         self.attn_open.set(self.attn_open.get() & !ATTN_COUNTING);
         self.zwin.set(w);
-    }
-
-    /// The operation just begun, a cursor's, stands idle in its caller's
-    /// hands from here: its stamps are read up to now, and it is stamped
-    /// again for each page it walks (`zcensus_again`), so that what the
-    /// caller does between two values is no wait on a fault. Whether the
-    /// census stamps it at all: not one made inside another operation,
-    /// whose stamps stand.
-    #[inline]
-    pub(super) fn zcensus_lapse(&self) -> bool {
-        let stamped = self.attn_open.get() & ATTN_COUNTING != 0 && self.zcensus_outermost();
-        if stamped {
-            self.zcensus_end();
-        }
-        stamped
-    }
-
-    /// A lapsed operation's work goes on (`zcensus_lapse`): its thread's
-    /// faults and the two clocks read afresh, for the next end to add.
-    #[inline(never)]
-    pub(super) fn zcensus_again(&self) {
-        let mut w = self.zwin.get();
-        w.f0 = self.zcensus_faults().unwrap_or(u64::MAX);
-        w.counting = true;
-        self.attn_open.set(self.attn_open.get() | ATTN_COUNTING);
-        (w.c0, w.t0) = zstamp();
-        self.zwin.set(w);
-    }
-
-    /// The keys the census's operation in progress walked, as it ends, or
-    /// as a cursor's page does (`Cursor::fill`): a stamped scan's, onto its window's sums (`ZWindow::skeys`), and no
-    /// other's, so that they are of the operations their faults are.
-    #[inline(never)]
-    pub(super) fn zcensus_walked(&self, keys: u64) {
-        if keys > 0 && self.attn_open.get() & ATTN_COUNTING != 0 {
-            let mut w = self.zwin.get();
-            let h = usize::from(w.tail);
-            w.skeys[h] = w.skeys[h].saturating_add(keys);
-            self.zwin.set(w);
-        }
     }
 
     /// The slot the census's words go to: a handle's own, or the writer's
@@ -934,30 +693,23 @@ impl Reader {
         w.tick = self.shared.z.ticks.load(AtomicOrdering::Relaxed);
         w.commit = (self.state().gen, self.mem().committed_log());
         w.lost = false;
-        w.skeys = [0; 2];
+        w.skeys = 0;
         w.opened = now;
         w.busy = [0; 2];
         w.opcpu = [[0; 2]; 2];
         w.opflt = [[0; 2]; 2];
-        w.rwait = [0; 2];
         w.t0 = now;
     }
 
     /// The footprint kept or dropped as the form starts or stops serving
     /// this handle: a switch of the memo's bitmap, and the slot's word
-    /// cleared with it, since the tick sums the words. Begun again where
-    /// the form stopped and started while the handle read nothing.
+    /// cleared with it, since the tick sums the words.
     #[inline]
     pub(super) fn zfootprint_track(&self, on: bool) {
-        let stretch = self.shared.zgate.stretch();
-        if self.zmemo.tracking() == on && (!on || self.zmemo.stretch() == stretch) {
+        if self.zmemo.tracking() == on {
             return;
         }
-        self.zmemo.track(false);
-        if on {
-            self.zmemo.set_stretch(stretch);
-            self.zmemo.track(true);
-        }
+        self.zmemo.track(on);
         if !on && self.zcensus_slot().is_some() {
             self.own().zcpages.store(0, AtomicOrdering::Relaxed);
         }
@@ -1033,9 +785,6 @@ impl Reader {
         };
         let (rops, rflt) = by_class(0);
         let (sops, sflt) = by_class(1);
-        // The keys the counted scans walked, as their faults.
-        let drawn_scans = u64::from(w.sampled[1]);
-        let skeys = w.skeys[0].saturating_add(scale(w.skeys[1], tops[1], drawn_scans));
         let partial = (w.reads > 0 && rops == 0) || (w.scans > 0 && sops == 0);
         // The handle's scans ask ahead from here on where this window's
         // scans, as it counted them, took a fault in `ZSCAN_AHEAD_PER` or
@@ -1078,23 +827,12 @@ impl Reader {
         bump(&s.zcrflt, rflt);
         bump(&s.zcscans, sops);
         bump(&s.zcsflt, sflt);
-        bump(&s.zcskeys, skeys);
+        bump(&s.zcskeys, w.skeys);
         bump(&s.zcwindows, 1);
         bump(&s.zcstamped, stamped);
         if gate == zselect::GATE_Z {
-            // The files a merge or a conversion has replaced since the last
-            // look are no part of what the handle reads now.
-            self.zmemo.footprint_of(self.state().gen, || {
-                self.segs()
-                    .iter()
-                    .filter_map(|s| s.z.get())
-                    .map(|z| z.id())
-                    .collect()
-            });
-            s.zcpages.store(
-                footprint_word(self.zmemo.stretch(), self.zmemo.footprint_pages()),
-                AtomicOrdering::Relaxed,
-            );
+            s.zcpages
+                .store(self.zmemo.footprint_pages(), AtomicOrdering::Relaxed);
         }
         if (self.state().gen, self.mem().committed_log()) != w.commit {
             bump(&s.zccommit, 1);
@@ -1102,12 +840,6 @@ impl Reader {
             bump(&s.zcfwall, busy);
             bump(&s.zcfcpu, cpu);
             bump(&s.zcfflt, flt);
-        }
-        // No price of a fault is read off reads a commit ran beside, but
-        // what those that faulted waited is what they waited.
-        let waited = w.rwait[0].saturating_add(scale(w.rwait[1], tops[0], u64::from(w.sampled[0])));
-        if waited > 0 {
-            zfile::ZEvents::add(&self.shared.z.read_waits, waited);
         }
         // The least CPU an operation took, by class: the class's stamps'
         // CPU over their count, which is the window's CPU over its
@@ -1269,17 +1001,7 @@ impl Reader {
     #[inline(never)]
     pub(super) fn move_to(&self, isolation: Isolation) {
         debug_assert!(self.slot.is_some() && self.depth.get() > 0);
-        // A state published since the snapshot the operation may have begun
-        // under, which the snapshot's end is short of: taken away until the
-        // operation's end, where the move is made the handle's.
-        let rd = &self.shared.readers;
-        if self.moved.get().is_none() && self.upto.get() != u64::MAX {
-            rd.reopen_at(self.own());
-        }
-        let pin = rd.pin_ahead();
         let p = self.shared.state.load(AtomicOrdering::Acquire);
-        self.moved_pin
-            .set((isolation == Isolation::Snapshot).then(|| rd.pin_past(pin)));
         // SAFETY: inside an operation of this handle's its slot is pinned
         // from the operation's start, or from the snapshot it began under,
         // before this state was published: not freed under this handle.
@@ -1310,14 +1032,9 @@ impl Reader {
     /// before the table that has them is live (`MemTable::leaving`), so a
     /// position taken in it may be short of them: the state is read again
     /// until that table is, which is the writer's own few steps to its
-    /// publish, none of which can fail or wait for a reader
-    /// (`unless_leaving`, `cut_leaving`).
-    ///
-    /// Beside a batch being taken out of its table where it lies the
-    /// position is the last commit's: the batch as it stood is no longer
-    /// there to be read whole (`takes_staged`, `drop_unread`). Forms of the
-    /// handle's that hold some of it name a later position than that one,
-    /// and are dropped at the read's look at the log (`log_behind`).
+    /// publish, none of which can fail or wait for a reader. The length is
+    /// loaded first, and the writer sets the word before the cut, so a
+    /// length that is short is met with the word set.
     #[cold]
     #[inline(never)]
     fn dirty_at(&self) -> (*mut State, (usize, usize, u64)) {
@@ -1326,17 +1043,8 @@ impl Reader {
             // SAFETY: the handle's slot is pinned, from before this load,
             // so the state is not freed under it.
             let mem = &unsafe { &*p }.mem;
-            let rd = &self.shared.readers;
-            let now = rd.epoch.load(AtomicOrdering::SeqCst);
-            // The store's own threads read under this isolation too, a table
-            // that is frozen or what they correct by its log.
-            let handle = self.slot.is_some_and(|s| s >= ENGINE_SLOTS);
-            if handle && !takes_staged(&rd.staged, now, &mem.dropping) {
-                return (p, mem.committed_at());
-            }
-            if let Some(at) = unless_leaving(&mem.leaving, || mem.written_at()) {
-                #[cfg(test)]
-                super::dirty::look(super::dirty::At::Positioned);
+            let at = mem.written_at();
+            if !mem.leaving.load(AtomicOrdering::Acquire) {
                 return (p, at);
             }
             #[cfg(test)]
@@ -1352,7 +1060,7 @@ impl Reader {
     #[cold]
     #[inline(never)]
     fn enter_dirty(&self) -> Entered<'_> {
-        self.pin_own();
+        self.shared.readers.pin_at(self.own());
         let (p, (log, len, wm)) = self.dirty_at();
         self.held.store(p, AtomicOrdering::Relaxed);
         self.log_bound.set(log);
@@ -1486,11 +1194,6 @@ impl Reader {
                 self.asked.set(Isolation::Snapshot);
                 self.snap_owed.set(was != Isolation::Snapshot);
                 self.leave_by(by, census, true);
-                if was == Isolation::Snapshot {
-                    // From the pin and the end of the snapshot the
-                    // operation began under to those of the one it is now.
-                    self.snapshot_ends();
-                }
             }
             (Isolation::Snapshot, _) => {
                 self.leave_by(by, census, true);
@@ -1521,42 +1224,6 @@ impl Reader {
             self.cursor_made_marked();
         }
         self.cursors.set(self.cursors.get() + 1);
-    }
-
-    /// A cursor that is its handle's one operation in progress stands for as
-    /// long as its caller likes, over the state it was made at, as a
-    /// snapshot does: the handle's pin is given an end as a snapshot's is
-    /// (`snapshot_ends`), so that it holds nothing published after. Every
-    /// operation begun while it stands reads what the cursor reads, or
-    /// moves the handle, which takes the end away (`move_to`). Not where the
-    /// handle holds a snapshot, whose end stands, nor for a cursor made
-    /// while anything else is in progress: a second cursor reads under the
-    /// first's end, or beside a move under none. Nor under
-    /// `Isolation::Dirty`, where a pin with no end is what says that the
-    /// writer's batch may be read (`Readers::reads_staged`).
-    pub(super) fn cursor_ends(&self) {
-        // Less the marks: under a cipher the cursor's own start has set one
-        // (`RESTED`).
-        if self.slot.is_some()
-            && self.depth_plain() == 1
-            && self.upto.get() == u64::MAX
-            && self.isolation_now() != Isolation::Dirty
-        {
-            self.snapshot_ends();
-            self.cursor_upto.set(true);
-        }
-    }
-
-    /// A cursor counted out, before its read ends (`cursors`). The last of
-    /// those that stand takes away the end the first gave the handle's pin,
-    /// before the unpin, so that the slot's next pin is found with none.
-    pub(super) fn cursor_gone(&self) {
-        let left = self.cursors.get() - 1;
-        self.cursors.set(left);
-        if self.cursor_upto.get() && cursor_end_gone(&self.shared.readers, self.own(), left) {
-            self.cursor_upto.set(false);
-            self.upto.set(u64::MAX);
-        }
     }
 
     #[cold]
@@ -1601,9 +1268,8 @@ impl Reader {
 
     /// Hold the store as it is now -- the segments, the memtables and
     /// the last commit -- for every read until `release`. A snapshot
-    /// held keeps what it reads, the writer's replacements of it beside
-    /// it, and nothing that was made after it and replaced since; and the
-    /// writer never waits for it. Called on a `Db`,
+    /// held keeps what the writer replaces after it in memory and holds
+    /// nothing else: the writer never waits for it. Called on a `Db`,
     /// whose reads are the writer's own and see all it wrote, this holds
     /// nothing: take a handle (`Db::reader`). A handle that holds a
     /// snapshot already keeps that one: `release` it first, or set
@@ -1613,9 +1279,11 @@ impl Reader {
     /// write's, or while a cursor stands), the snapshot reads as of its
     /// taking, as one taken outside does: the store and the last commit at
     /// the call, for every read begun after it. The operation it was taken
-    /// inside goes on as it began, and until it ends the handle keeps what
-    /// the operation walks and what was made since beside the snapshot;
-    /// from there the snapshot alone.
+    /// inside goes on as it began. Its pin is the operation's, which is
+    /// older, so it keeps in memory, for as long as it is held, every
+    /// state the writer replaced between the operation's start and the
+    /// snapshot as well: the price of a snapshot that never leaves what
+    /// the operation walks unpinned.
     pub fn snapshot(&self) {
         let Some(slot) = self.slot else { return };
         if self.isolation_now() == Isolation::Snapshot {
@@ -1623,18 +1291,15 @@ impl Reader {
         }
         // Inside an operation of this handle's the slot is pinned from the
         // operation's start, which holds the state it took and every state
-        // published since: the snapshot stands on that pin until the
-        // operation's end, which makes it the handle's and moves the pin up
-        // to it (`move_to`, `snapshot_ends`).
+        // published since: the snapshot's pin is that one, and the
+        // snapshot is the handle's at the operation's end (`move_to`).
         // Pinned again here, at the epoch of a publish since, the slot
         // held nothing of the operation's own state, which the next sweep
         // freed under it.
         if self.depth.get() > 0 {
             return self.move_to(Isolation::Snapshot);
         }
-        self.pin_own();
-        #[cfg(test)]
-        before_snapshots_load();
+        self.shared.readers.pin_at(self.own());
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         self.held.store(p, AtomicOrdering::Relaxed);
         // SAFETY: pinned above, so not freed under this handle.
@@ -1648,98 +1313,6 @@ impl Reader {
         self.snapshot_settle(slot);
     }
 
-    /// The snapshot this handle holds is given its end (`Slot::upto`): the
-    /// state it holds is loaded, no operation of the handle's is in
-    /// progress, and what is published from here on is not the
-    /// snapshot's.
-    ///
-    /// What the handle follows after this, and why each is held:
-    ///
-    /// - the state (`held`), its segments, its tables and its forms' slots:
-    ///   published before the end;
-    /// - what a word of that state holds, which a publish replaces in place
-    ///   while the state is the current one -- a published form
-    ///   (`State::forms`), the scan snapshot (`State::snap`): published at
-    ///   any time, so looked at only under a pin of its own, an ordinary
-    ///   read's (`reach`), for as long as it takes to clone the `Arc` the
-    ///   word leads to;
-    /// - what a word of one of its segments or tables holds, replaced in
-    ///   place too -- a form file (`Seg::z`), a copy of the heads, a table's
-    ///   index, its run's mapping, a recycled block or range: read with
-    ///   nothing said, and retired as published when its segment or table
-    ///   was (`Seg::born`, `MemTable::born`), which is before the end where
-    ///   the snapshot reaches it;
-    /// - the current state, where a call inside an operation moves the
-    ///   handle to it: loaded with the end taken away (`move_to`), which
-    ///   stands until the operation ends.
-    pub(super) fn snapshot_ends(&self) {
-        let (rd, s) = (&self.shared.readers, self.own());
-        self.upto.set(match self.moved_pin.take() {
-            // Taken inside the operation that has just ended, whose pin the
-            // slot stands at with no end: what waits past the snapshot has
-            // nobody else to sweep it in a store at rest.
-            Some((epoch, upto)) => {
-                move_and_sweep(rd, s, (epoch, upto), &self.shared.quiet_lists());
-                upto
-            }
-            None => rd.close_at(s),
-        });
-    }
-
-    /// Before a look at a word a publish replaces in place in the state this
-    /// handle holds: where the handle holds a snapshot that has an end, a
-    /// pin at the epoch as it stands, in a slot of its own, for as long as
-    /// the guard stands. An ordinary read's pin, which ends as one does:
-    /// what was replaced under it is the quiet sweep's
-    /// (`sweep_quiet_lists`). Nothing for any other handle, whose own pin
-    /// has no end. No callback runs under it, so that a snapshot's scan
-    /// holds what is replaced beside it for no longer than a load.
-    #[inline(always)]
-    pub(super) fn reach(&self) -> Reach<'_> {
-        if self.upto.get() == u64::MAX {
-            return Reach(None);
-        }
-        self.reach_begin();
-        Reach(Some(self))
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn reach_begin(&self) {
-        debug_assert!(!self.reaching.get(), "one look at a time");
-        let rd = &self.shared.readers;
-        let i = self.look_slot.get().unwrap_or_else(|| {
-            // Kept for the handle's life. None only past more slots than
-            // memory holds (`GROWN_CHUNKS`).
-            let i = rd.claim().expect("a reader's slot for a look");
-            self.shared.write_counts.reach(i);
-            // It is lent nothing of the store's files.
-            rd.page_set_at(&rd.slots[i], u64::MAX);
-            self.look_slot.set(Some(i));
-            i
-        });
-        rd.pin_at(&rd.slots[i]);
-        self.reaching.set(true);
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn reach_end(&self) {
-        self.reaching.set(false);
-        if let Some(i) = self.look_slot.get() {
-            let rd = &self.shared.readers;
-            rd.unpin_at(&rd.slots[i]);
-        }
-    }
-
-    /// Whether the handle may follow a word a publish replaces in place in
-    /// the state it holds. The loads of the scan snapshot, of a canonical
-    /// form and of a marker assert it; every other stands under a `reach`
-    /// of its own.
-    pub(super) fn reaches(&self) -> bool {
-        self.upto.get() == u64::MAX || self.reaching.get()
-    }
-
     /// What a snapshot held outside any operation of its handle's says of
     /// itself: to the quiet sweep's look (`sweep_quiet_lists`), a pin of no
     /// read in flight (`WriteCount`); to the store's cache of plaintext (`Slot::page`),
@@ -1750,22 +1323,17 @@ impl Reader {
     #[inline(never)]
     pub(super) fn snapshot_settle(&self, slot: usize) {
         self.snap_owed.set(false);
-        self.snapshot_ends();
         self.shared.write_counts[slot]
             .snapshot
             .store(true, AtomicOrdering::SeqCst);
         if attn_paged(self.attn.get()) {
             self.page_snap.set(true);
             self.shared.readers.page_idle_at(self.own());
-        } else {
-            // The handle's from here and no thread's: a handle may be let
-            // go on another thread than the one that pinned it.
-            pager::debug_pinned(false);
         }
     }
 
-    /// PROTOTYPE: hold a state under the mark `gen` (`State::forms_gen`) at
-    /// the commit `at` names -- its watermark, log length and entry count -- named by the
+    /// PROTOTYPE: hold the state of generation `gen` at the commit `at`
+    /// names -- its watermark, log length and entry count -- named by the
     /// writer for its builder ahead, as `snapshot` holds the latest; false,
     /// and nothing held, when the state has moved on already.
     pub(super) fn pin_at(&self, at: &AtCommit) -> bool {
@@ -1774,11 +1342,11 @@ impl Reader {
         if self.isolation.get() == Isolation::Snapshot {
             self.release();
         }
-        self.pin_own();
+        self.shared.readers.pin_at(self.own());
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         // SAFETY: pinned above, so not freed under this handle.
-        if unsafe { &*p }.forms_gen != gen {
-            self.unpin_own();
+        if unsafe { &*p }.gen != gen {
+            self.shared.readers.unpin_at(self.own());
             return false;
         }
         self.held.store(p, AtomicOrdering::Relaxed);
@@ -1810,36 +1378,16 @@ impl Reader {
         if self.depth.get() > 0 {
             return self.move_to(Isolation::Latest);
         }
-        let held = self
-            .held
-            .swap(std::ptr::null_mut(), AtomicOrdering::Relaxed);
-        // The forms of a state that is no longer the current one, which go
-        // with it: as many bytes as this release may free of the
-        // allocator's at once, its tables' blocks being the store's own.
-        let forms = if held.is_null() || held == self.shared.state.load(AtomicOrdering::Relaxed) {
-            0
-        } else {
-            // SAFETY: the pin stands, and the snapshot's state under it.
-            unsafe { &*held }.forms_bytes.load(AtomicOrdering::Relaxed)
-        };
+        self.held
+            .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
         self.isolation.set(Isolation::Latest);
         self.asked.set(Isolation::Latest);
         self.snap_owed.set(false);
         let snap = attn_paged(self.attn.get()) && self.page_snap.replace(false);
         if snap && self.shared.readers.page_is_idle_at(self.own()) {
             // The count the idle took back, for the unpin to take.
-            self.shared.readers.held(self.own(), true);
-        }
-        #[cfg(debug_assertions)]
-        if !attn_paged(self.attn.get())
-            && self.shared.write_counts[slot]
-                .snapshot
-                .load(AtomicOrdering::Relaxed)
-        {
             pager::debug_pinned(true);
         }
-        // The slot's own goes with the unpin (`Readers::unpin_snapshot`).
-        self.upto.set(u64::MAX);
         // Before the unpin: from here the slot's pin is an operation's.
         self.shared.write_counts[slot]
             .snapshot
@@ -1849,17 +1397,6 @@ impl Reader {
         // work, gone quiet with only snapshots' pins holding what waits,
         // sleeps on this (`sweep_quiet_lists`).
         release_and_sweep(&self.shared.readers, self.own(), &self.shared.quiet_lists());
-        // Forms given up under the snapshot are free now, and nobody else
-        // may look: the store's threads sleep on this release.
-        self.shared.trim_swept();
-        if forms > 0 {
-            if forms >= self.opts.forms_trim_bytes {
-                start_trimmer(&self.shared, &self.opts);
-            }
-            if self.fs_home() {
-                self.freed(forms);
-            }
-        }
         // After the unpin: the slot's pin says it all again.
         if snap {
             self.shared.readers.page_set_at(self.own(), 0);
@@ -2017,7 +1554,7 @@ impl Reader {
             mem.shared_whole(),
             "a settled shared table's length short of its claimed entries"
         );
-        if mem.mark_settled() {
+        if !mem.settled.swap(true, AtomicOrdering::AcqRel) {
             self.shared.share_idle[1].fetch_add(1, AtomicOrdering::Relaxed);
         }
     }
@@ -2038,186 +1575,10 @@ impl Reader {
         &self.state().frozen
     }
 
-    /// The form files' mappings advised for reads far apart, or left the
-    /// kernel's advice while the page cache has room for what is read
-    /// around them (`ADVICE_FILL`): by the segment work alone.
-    pub(super) fn advise_forms(&self, random: bool) {
-        for z in self.segs().iter().filter_map(|s| s.z.get()) {
-            z.advise(random);
-        }
-    }
-
-    /// Partition `pi` entered by a scan that has left the one before it:
-    /// one test of the store's word, which says a phase of long scans.
-    #[inline(always)]
-    pub(super) fn scan_enter(&self, pi: usize) {
-        if self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FAR == 0 {
-            self.scan_enters(pi, false);
-        }
-    }
-
-    /// The segments a long scan reads as it enters partition `pi`, left the
-    /// kernel's advice: the partition, and the pieces over it. Each is
-    /// opened advised for reads far apart, so a scan advises what it walks
-    /// and lists it (`Shared::near`), and the point read that ends the phase
-    /// puts the listed ones back (`far_again`): a change of phase asks the
-    /// kernel of what the scans walked, whatever the store holds.
-    ///
-    /// The phase is read under the list's lock, which a point read takes
-    /// after it has set the phase: a segment is listed before that read's
-    /// last look at the list, or not advised at all. `first` where the scan
-    /// begins here: pieces not aligned to a partition are read whole by the
-    /// one scan, and asked of there alone.
-    ///
-    /// In a fill, which gives every segment the kernel's advice, they are
-    /// listed and nothing is asked of the kernel: the fill may end under
-    /// the scan, and leaves the listed ones their advice (`advise_fill`).
-    #[cold]
-    #[inline(never)]
-    pub(super) fn scan_enters(&self, pi: usize, first: bool) {
-        if self.opts.read_advice != ReadAdvice::Adaptive {
-            return;
-        }
-        let np = self.state().parts;
-        let pieces = if first || self.state().l0_aligned {
-            self.pieces_over(np, pi)
-        } else {
-            &[]
-        };
-        let part = self.segs()[..np].get(pi);
-        // Left it already, by this scan's word or another's: no lock. One
-        // being put back meanwhile is so for a phase that has ended, and the
-        // next long scan leaves it the advice again.
-        let left = |s: &std::sync::Arc<Seg>| s.near.load(AtomicOrdering::Relaxed);
-        if part.is_none_or(left) && pieces.iter().all(left) {
-            return;
-        }
-        let mut near = self.shared.near();
-        let word = self.shared.advice.load(AtomicOrdering::Relaxed);
-        if word & ADVICE_FAR != 0 {
-            return;
-        }
-        for s in part.into_iter().chain(pieces) {
-            // Of a state the segment has been returned since: its mapping
-            // is the one it was returned as's to list.
-            let heir = s.lazy.as_deref().and_then(|l| l.heir.get());
-            let heir = heir.and_then(|h| h.upgrade());
-            let s = heir.as_ref().unwrap_or(s);
-            if s.near.swap(true, AtomicOrdering::Relaxed) {
-                continue;
-            }
-            if word & ADVICE_FILL == 0 {
-                s.blob.advise_normal();
-                zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
-            }
-            list_seg(&mut near, s);
-        }
-    }
-
-    /// Every segment a long scan left the kernel's advice (`scan_enters`)
-    /// advised for reads far apart again, while the word says so: a scan
-    /// that begins meanwhile keeps what is left of the list, and a fill has
-    /// no use for either. One segment a hold of the lock, so that no other
-    /// thread waits out more than one call of the kernel; and a segment
-    /// whose last state went meanwhile, which ends here, ends with the lock
-    /// given up.
-    pub(super) fn far_again(&self) {
-        while self.far_one().is_some() {}
-    }
-
-    /// One turn of `far_again`, `None` where nothing is left to do: the
-    /// segment put back, for its caller to let go, or none where it had
-    /// ended.
-    pub(super) fn far_one(&self) -> Option<Option<std::sync::Arc<Seg>>> {
-        let mut near = self.shared.near();
-        if !advice_maps_random(self.shared.advice.load(AtomicOrdering::Relaxed)) {
-            return None;
-        }
-        let s = near.pop()?.upgrade();
-        if let Some(s) = &s {
-            s.near.store(false, AtomicOrdering::Relaxed);
-            s.blob.advise_random();
-            zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
-        }
-        Some(s)
-    }
-
-    /// Segment `s` and its form file left the kernel's advice for a stretch
-    /// of commits with no read between (`Maint::quiet_look`): whether they
-    /// were, and `quiet_ends` is owed. Not one a scan walked or a fill
-    /// covers, which has it already.
-    pub(super) fn quiet_begins(&self, s: &Seg) -> bool {
-        let _near = self.shared.near();
-        if !advice_maps_random(self.shared.advice.load(AtomicOrdering::Relaxed))
-            || s.near.swap(true, AtomicOrdering::Relaxed)
-        {
-            return false;
-        }
-        s.blob.advise_normal();
-        if let Some(z) = s.z.get() {
-            z.advise(false);
-        }
-        zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
-        zfile::ZEvents::add(&self.shared.z.quiets, 1);
-        true
-    }
-
-    /// The stretch over for `s`: advised for reads far apart again, its
-    /// form file too; or, where a phase of scans began meanwhile, listed as
-    /// one a scan walked; or left to the fill that has.
-    pub(super) fn quiet_ends(&self, s: &std::sync::Arc<Seg>) {
-        let mut near = self.shared.near();
-        let word = self.shared.advice.load(AtomicOrdering::Relaxed);
-        let filling = word & ADVICE_FILL != 0;
-        if let Some(z) = s.z.get().filter(|_| !filling) {
-            z.advise(true);
-        }
-        if word & ADVICE_FAR == 0 {
-            list_seg(&mut near, s);
-            return;
-        }
-        s.near.store(false, AtomicOrdering::Relaxed);
-        if filling {
-            return;
-        }
-        s.blob.advise_random();
-        zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
-    }
-
-    /// A fill begun or ended (`ADVICE_FILL`): the form files, and every
-    /// segment of the state, left the kernel's advice or advised for reads
-    /// far apart again. By the segment work alone, which also opens every
-    /// segment published while the store runs, and asks the same of those it
-    /// has opened and not published (`Maint::fill_asked`), so none is
-    /// published under another word than it was asked by. The segments a phase of long scans
-    /// has listed stay theirs at its end; at its beginning they are asked
-    /// for with the rest, since a scan that lists one from here on leaves
-    /// the asking to this.
-    pub(super) fn advise_fill(&self, on: bool) {
-        let word = &self.shared.advice;
-        {
-            let _near = self.shared.near();
-            if on {
-                word.fetch_or(ADVICE_FILL, AtomicOrdering::AcqRel);
-            } else {
-                word.fetch_and(!ADVICE_FILL, AtomicOrdering::AcqRel);
-            }
-        }
-        self.advise_forms(!on);
-        for s in self.segs() {
-            let _near = self.shared.near();
-            if !on && s.near.load(AtomicOrdering::Relaxed) {
-                continue;
-            }
-            if on {
-                s.blob.advise_normal();
-            } else {
-                s.blob.advise_random();
-            }
-            zfile::ZEvents::add(&self.shared.z.seg_advices, 1);
-        }
-        // The point reads that came in the fill put nothing back.
-        self.far_again();
+    pub(super) fn set_advice_random(&self, random: bool) {
+        self.shared
+            .advice_random
+            .store(random, AtomicOrdering::Relaxed);
     }
 }
 
@@ -2254,10 +1615,10 @@ impl Reader {
 
     /// Whether any source can end a key's older values. False for a store
     /// nothing was ever deleted from, which lets every read skip the
-    /// newest-first pass tombstones require. True over a shared table of
-    /// records (`MemTable::tombs`).
+    /// newest-first pass tombstones require. True over a shared table,
+    /// where a handle's put may lay one while the scan that asks runs.
     pub(super) fn has_tombstones(&self) -> bool {
-        self.state().has_tombstones()
+        self.state().has_tombstones() || self.mem().records
     }
 
     /// Whether a read asks its sources for a tombstone, newest first, before
@@ -2294,9 +1655,8 @@ impl Reader {
     /// taking them all at once under a load merged twice as often and
     /// wrote a tenth more before the flush (the suite's shuffled load at
     /// ten million keys). Otherwise a range is selected when it holds at
-    /// least `threshold` pieces, or pieces whose deletes are a share of its
-    /// partition's keys (`dead_due`). `maybe_compact` uses the trigger as
-    /// the threshold; a flush uses one.
+    /// least `threshold` pieces. `maybe_compact` uses the trigger as the
+    /// threshold; a flush uses one.
     ///
     /// `every` names the ranges of every piece aligned to no live range,
     /// and without it of the first such piece alone. One function under
@@ -2323,19 +1683,15 @@ impl Reader {
     ) -> Vec<Fence> {
         let segs = self.segs();
         let l0 = &segs[segs.partition_point(|s| s.level > 0)..];
-        // The pieces aligned to each partition and the deletes they hold,
-        // and the partitions under the pieces aligned to none. Where
-        // `parts` are all of them, which tile the keys, such a piece is
-        // over one at least; of fewer, a piece aligned to one left out is
-        // over none.
-        let mut held = vec![(0usize, 0usize); parts.len()];
+        // The pieces aligned to each partition, and the partitions under
+        // the pieces aligned to none. Where `parts` are all of them, which
+        // tile the keys, such a piece is over one at least; of fewer, a
+        // piece aligned to one left out is over none.
+        let mut held = vec![0usize; parts.len()];
         let mut wide: Vec<std::ops::Range<usize>> = Vec::new();
         for s in l0 {
             match part_at(parts, &s.lo, &s.hi) {
-                Some(i) => {
-                    held[i].0 += 1;
-                    held[i].1 += s.dels;
-                }
+                Some(i) => held[i] += 1,
                 None => {
                     let under = fences_met(parts, &s.lo, &s.hi);
                     if under.is_empty() {
@@ -2353,9 +1709,7 @@ impl Reader {
         // such a key out, and the scans walk the store by merging until no
         // partition holds one.
         let mut due: Vec<bool> = if wide.is_empty() {
-            let trigger = |(p, &(n, dels)): (&std::sync::Arc<Seg>, &(usize, usize))| {
-                p.bare || n >= threshold || (dels > 0 && dead_due(dels, p.blob.keys()))
-            };
+            let trigger = |(p, n): (&std::sync::Arc<Seg>, &usize)| p.bare || *n >= threshold;
             parts.iter().zip(&held).map(trigger).collect()
         } else {
             vec![false; parts.len()]
@@ -2369,70 +1723,6 @@ impl Reader {
             .filter(|(_, due)| *due)
             .map(|(p, _)| (p.lo.clone(), p.hi.clone()))
             .collect()
-    }
-
-    /// Whether a range is so far behind its merges that a landing plans the
-    /// next whatever the store is doing: one that holds `deep` pieces, one
-    /// due by its deletes, or one under a piece that holds deletes and is
-    /// cut at no live range's fences, which any plan takes (`merge_due_in`).
-    /// A store of no partition is one range (`whole_dead`). Out of line of
-    /// the landings, which ask it only where nothing else has them plan.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn range_behind(&self, deep: usize) -> bool {
-        if self.whole_dead() {
-            return true;
-        }
-        let mut behind = false;
-        let loose = self.each_range(|p, pieces, dels| {
-            behind |= pieces >= deep || dead_due(dels, p.blob.keys());
-        });
-        behind || loose
-    }
-
-    /// Whether a store of no partition is due a merge by its deletes, as a
-    /// partition is by those over it (`dead_due`): their count against the
-    /// keys the pieces hold a value of. One piece alone holds none that is
-    /// of a value beside it.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn whole_dead(&self) -> bool {
-        let segs = self.segs();
-        if segs.len() < 2 || segs.iter().any(|s| s.level > 0) {
-            return false;
-        }
-        let dels = segs.iter().map(|s| s.dels).sum();
-        let keys: usize = segs.iter().map(|s| s.blob.keys()).sum();
-        dead_due(dels, keys.saturating_sub(dels))
-    }
-
-    /// `f` of each partition, with the count of the pieces cut at its
-    /// fences and of the deletes they hold: one walk of the segments, each
-    /// piece found among the partitions by its lower fence. Whether a piece
-    /// that holds deletes is cut at the fences of none, where there is any.
-    fn each_range(&self, mut f: impl FnMut(&Seg, usize, usize)) -> bool {
-        let mut parts: Vec<(&Seg, usize, usize)> = self
-            .segs()
-            .iter()
-            .filter(|s| s.level > 0)
-            .map(|s| (&**s, 0, 0))
-            .collect();
-        debug_assert!(parts.windows(2).all(|w| w[0].0.lo < w[1].0.lo));
-        let mut loose = false;
-        for s in self.segs().iter().filter(|s| s.level == 0) {
-            let at = parts.binary_search_by(|p| p.0.lo.cmp(&s.lo));
-            match at.ok().filter(|&i| parts[i].0.hi == s.hi) {
-                Some(i) => {
-                    parts[i].1 += 1;
-                    parts[i].2 += s.dels;
-                }
-                None => loose |= s.dels > 0 && !parts.is_empty(),
-            }
-        }
-        for (p, pieces, dels) in parts {
-            f(p, pieces, dels);
-        }
-        loose
     }
 
     /// The first of the partitions `segs[..np]` that may hold a key at or
@@ -2505,11 +1795,6 @@ impl State {
 
     pub(super) fn has_tombstones(&self) -> bool {
         self.segs_tombs || self.mem.tombs() > 0 || self.frozen.iter().any(|f| f.tombs() > 0)
-    }
-
-    /// `has_tombstones` of the sources below the live table.
-    pub(super) fn older_tombstones(&self) -> bool {
-        self.segs_tombs || self.frozen.iter().any(|f| f.tombs() > 0)
     }
 
     /// `replaced` for the state that replaces this one, with `old`, the
@@ -2615,13 +1900,6 @@ impl State {
         self.replaced().len()
     }
 
-    /// Whether a level-0 piece stands: the last segment is one, or none is,
-    /// the partitions sorting first (`sort_segs`).
-    #[inline]
-    pub(super) fn pieces_stand(&self) -> bool {
-        self.segs.last().is_some_and(|s| s.is_piece())
-    }
-
     /// The level-0 pieces a read of a key in partition `at` consults.
     #[inline]
     pub(super) fn pieces_over(&self, np: usize, at: usize) -> &[std::sync::Arc<Seg>] {
@@ -2633,25 +1911,6 @@ impl State {
             return l0;
         }
         self.pieces_aligned_over(l0, at)
-    }
-
-    /// The place of the partition `seg` is, if this state holds it as one.
-    pub(super) fn place_of(&self, seg: &Seg) -> Option<usize> {
-        let parts = &self.segs[..self.parts];
-        part_at(parts, &seg.lo, &seg.hi).filter(|&p| std::ptr::eq(parts[p].as_ref(), seg))
-    }
-
-    /// The pieces that meet partition `at`, by their places among the
-    /// pieces and in their order: its run where every piece is aligned to
-    /// a partition, and else a walk of them. For one partition; whoever
-    /// asks it of every one takes `pieces_met`.
-    pub(super) fn pieces_met_at(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
-        let (parts, l0) = self.segs.split_at(self.parts);
-        let run = match self.piece_runs.get(at) {
-            Some(&(from, to)) => from as usize..to as usize,
-            None => 0..l0.len(),
-        };
-        run.filter(move |&j| fences_met(parts, &l0[j].lo, &l0[j].hi).contains(&at))
     }
 
     /// `pieces_over` for a store whose pieces are aligned to its
@@ -2719,20 +1978,6 @@ impl State {
         })
     }
 
-    /// `e`, met by a point read of `key` in the partition that holds it, with
-    /// the segment named (`Seg::said`). By the key and not by the segment,
-    /// whose address a read would have to keep through the read of it: an
-    /// instruction a read, by `cost`, for a failure alone.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn part_read_failed(
-        &self,
-        key: &[u8],
-        e: impl Into<std::io::Error>,
-    ) -> std::io::Error {
-        self.segs[self.part_of(key)].said("segment read", e)
-    }
-
     /// `pieces_over(self.parts, at)` by the runs the publish took
     /// (`piece_runs`): a load where that is two searches of the pieces.
     #[inline(always)]
@@ -2766,51 +2011,36 @@ pub(super) const SEAL_CAP_FLOOR: usize = 1 << 20;
 /// piece that meets two partitions is counted in each, and keys two
 /// inputs share are counted twice: the most, never less. Read with the
 /// room, once a table (`Options::room_top`).
-///
-/// And what the merges' writers hold of their outputs, `merges` of them at
-/// once (`Options::merges_most`): the smaller of an output's blocks and its records
-/// (`SegmentWriter::hold_records`), so of a range's the smaller of what its
-/// inputs have, and half an output, `limit` bytes, at the most.
-///
-/// It leaves out inputs with no block whose runs join into runs a block
-/// takes: the output's records are held then, with every run still inline
-/// among them. Where all join that is a key and an extent each, about three
-/// megabytes of a full partition of eight hundred bytes a key; where some
-/// join and the others stay inline, half an output at the most. Nothing
-/// known before the merge tells such inputs from those of any shuffled
-/// load, whose merges hold nothing. What a writer holds is counted from
-/// then on all the same: a reading of the platform taken while it stands
-/// has it among the others' anonymous bytes (`Options::room_top`), and
-/// what it grew by between two readings in the step (`Room::stepped`).
 #[cold]
 #[inline(never)]
-pub(super) fn merge_reserve(segs: &[std::sync::Arc<Seg>], limit: usize, merges: usize) -> u64 {
+pub(super) fn merge_reserve(segs: &[std::sync::Arc<Seg>]) -> u64 {
     let np = segs.partition_point(|s| s.level > 0);
     let (parts, pieces) = segs.split_at(np);
-    let of = |q: &std::sync::Arc<Seg>| {
-        let blocks = q.blob.block_region_most();
-        let recs = if blocks > 0 { q.blob.index_bytes() } else { 0 };
-        (q.blob.keys() as u64, blocks, recs as u64)
-    };
-    let sum = |a: (u64, u64, u64), b: (u64, u64, u64)| (a.0 + b.0, a.1 + b.1, a.2 + b.2);
-    let held = |(_, blocks, recs): (u64, u64, u64)| blocks.min(recs).min(limit as u64 / 2);
-    let (keys, held) = if parts.is_empty() {
-        let all = pieces.iter().map(of).fold((0, 0, 0), sum);
-        (all.0, held(all))
+    let keys = if parts.is_empty() {
+        pieces.iter().map(|q| q.blob.keys() as u64).sum()
     } else {
-        let mut all: Vec<_> = parts.iter().map(of).collect();
-        for q in pieces {
-            let more = of(q);
-            for a in &mut all[fences_met(parts, &q.lo, &q.hi)] {
-                *a = sum(*a, more);
-            }
-        }
-        all.into_iter()
-            .map(|a| (a.0, held(a)))
-            .fold((0, 0), |a, b| (a.0.max(b.0), a.1.max(b.1)))
+        parts
+            .iter()
+            .map(|p| {
+                let met: u64 = pieces
+                    .iter()
+                    .filter(|q| {
+                        !(!p.lo.is_empty()
+                            && q.hi
+                                .as_ref()
+                                .is_some_and(|h| h.as_slice() <= p.lo.as_slice()))
+                            && !p.hi.as_ref().is_some_and(|h| {
+                                !q.lo.is_empty() && q.lo.as_slice() >= h.as_slice()
+                            })
+                    })
+                    .map(|q| q.blob.keys() as u64)
+                    .sum();
+                p.blob.keys() as u64 + met
+            })
+            .max()
+            .unwrap_or(0)
     };
     keys.saturating_mul((FENCE_MAX + std::mem::size_of::<usize>()) as u64)
-        .saturating_add(held * merges as u64)
 }
 
 /// The writer's tables that stand whatever the bounds on them
@@ -2834,8 +2064,3 @@ pub(super) const TABLES_AT_THE_FLOORS: u64 = 3;
 /// different quantity, and three halves taken from it moved the full
 /// records' seal by a tenth at three hundred thousand keys.
 pub(super) const DATA_PER_FILE: (u64, u64) = (5, 7);
-
-/// The most a segment is taken to hold by the word its file gives for it
-/// (`Seg::data`): past any file's, and far enough under a `u64` that a sum
-/// over a store's segments does not pass one.
-pub(super) const DATA_MOST: u64 = 1 << 48;

@@ -31,7 +31,7 @@ fn cipher(n: u8) -> StoreCipher {
 fn base() -> Options {
     Options {
         one_file: common::one_file_switch(),
-        ..common::defaults()
+        ..Options::default()
     }
 }
 
@@ -237,18 +237,16 @@ fn a_store_larger_than_its_cache_reads_as_itself_within_it() {
             "the store holds descriptors for its files: {fds:?}"
         );
     }
-    // Reopened: what the open decrypts is what an open reads of each
-    // segment, once, whatever its length -- the two chunks of its header,
-    // the block table's first words and the index's, the first key's record
-    // and the last's, which may lie across two, and the first chunk of its
-    // ordered index -- and not the store. The partitions here are a quarter
-    // megabyte, sixty chunks, so the bound is by the segment and not by the
-    // byte. A segment has two files, itself and its index.
+    // Reopened: what the open decrypts is what an open reads of each file
+    // -- a header, the first key and the last, the block table's and the
+    // index's first words, a handful of chunks whatever the file's length
+    // -- and not the store. The partitions here are a quarter megabyte,
+    // sixty chunks, so the bound is by the file and not by the byte.
     let db = Db::open(&dir, opts()).unwrap();
     let c = db.cipher_counts().unwrap().cache;
     let files = names(&dir).iter().filter(|n| n.starts_with("x-")).count() as u64;
     assert!(
-        2 * c.fills <= 7 * files,
+        c.fills <= 6 * files,
         "the open decrypted {} chunks of {files} files: {c:?}",
         c.fills
     );

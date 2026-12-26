@@ -140,7 +140,7 @@ LOADS_CPU = re.compile(r"^load(-shuffled|-put)? cpu_us_per_op$")
 # it between them.
 # So is the CPU of a burst, and of readers and writers an operation of both.
 UNPAIRED = re.compile(
-    r"^scan-lag updates_per_s|^beside-rewrite reads_per_s(_1t)?$|^(lag-burst|beside-rewrite|multi) cpu_"
+    r"^scan-lag updates_per_s|^(beside-rewrite|multi) reads_per_s(_1t)?$|^(lag-burst|beside-rewrite|multi) cpu_"
 )
 # Read off the store and the calls it made. One build's runs agree on each to
 # within the hundredth that `verdict` lets pass, but for one that follows time:

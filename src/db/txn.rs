@@ -196,12 +196,13 @@ impl Txn<'_> {
     /// Whether `key`'s newest value as this transaction sees it is
     /// `expect`.
     pub(super) fn holds_newest(&self, key: &[u8], expect: Option<&[u8]>) -> Result<bool> {
-        let staged = self.staged.get_or_init(|| Staged::build(&self.ops));
-        match staged.keys.get(key) {
-            Some(e) if e.last != STAGED_END => Ok(self.ops[e.last as usize].1.as_deref() == expect),
-            Some(e) if e.deleted => Ok(expect.is_none()),
-            _ => self.db.holds_newest(key, expect),
-        }
+        let mut newest: Option<Vec<u8>> = None;
+        self.read_all(key, |v| {
+            let n = newest.get_or_insert_with(Vec::new);
+            n.clear();
+            n.extend_from_slice(v);
+        })?;
+        Ok(newest.as_deref() == expect)
     }
 
     /// Staged operations so far, a [`Txn::put`] counted as two: the end of

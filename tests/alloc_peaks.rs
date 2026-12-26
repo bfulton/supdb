@@ -107,7 +107,7 @@ fn the_peaks_by_phase_and_thread() {
     }
     let off = || Options {
         zpages: ZPages::Off,
-        ..common::defaults()
+        ..Options::default()
     };
     let mut db = Db::create(&dir, off()).unwrap();
     phase("ordered load, commits", n, || {
@@ -157,7 +157,7 @@ fn the_peaks_by_phase_and_thread() {
             zpages_stride: stride,
             zpages_stride_room: false,
             zpages_memo_slab: memo_slab,
-            ..common::defaults()
+            ..Options::default()
         };
         // The form files of the run before, gone: each run builds its own.
         for e in std::fs::read_dir(&dir).unwrap() {
