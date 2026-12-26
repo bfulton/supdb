@@ -3,6 +3,17 @@
 
 use super::*;
 
+/// A caller's handle's slot and its count in `Shared::live_handles`, given
+/// back where a panic ends the claim before there is a `Reader` to.
+struct ClaimedSlot<'a>(&'a Shared, usize);
+
+impl Drop for ClaimedSlot<'_> {
+    fn drop(&mut self) {
+        self.0.live_handles.fetch_sub(1, AtomicOrdering::Release);
+        self.0.readers.release(self.1);
+    }
+}
+
 impl Reader {
     /// This handle's seeks that hinted their stride window's directory
     /// (`Reader::scan_seek`); the writer's own count is
@@ -58,7 +69,7 @@ impl Reader {
             self.shared
                 .readers
                 .claim_engine()
-                .ok_or_else(|| err("reader table: the engine's slots are taken"))?,
+                .ok_or_else(|| internal("reader table: the engine's slots are taken"))?,
         );
         Ok(Reader {
             shared: self.shared.clone(),
@@ -80,9 +91,10 @@ impl Reader {
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
             ord_declined: std::cell::Cell::new(0),
-            zmemo: self.opts.handle_memo(),
+            zmemo: self.opts.handle_memo(&self.shared.table_pool.3),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
+            lists_at: std::cell::Cell::new(LISTS_LOOK),
             attn: std::cell::Cell::new(0),
             slot: None,
             pin_slot,
@@ -92,14 +104,21 @@ impl Reader {
             asked: std::cell::Cell::new(Isolation::Dirty),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
+            upto: std::cell::Cell::new(u64::MAX),
+            reaching: std::cell::Cell::new(false),
+            look_slot: std::cell::Cell::new(None),
+            moved_pin: std::cell::Cell::new(None),
             moved: std::cell::Cell::new(None),
             moved_under: std::cell::RefCell::new(Vec::new()),
             cursors: std::cell::Cell::new(0),
+            cursor_upto: std::cell::Cell::new(false),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts: self.opts.clone(),
             fs: FormsCell::new(),
             signalled: std::cell::Cell::new((0, usize::MAX)),
+            scanned: std::cell::Cell::new(false),
+            walked: std::cell::Cell::new(0),
             mode_note: ModeNote::default(),
             log_bound: std::cell::Cell::new(usize::MAX),
             len_bound: std::cell::Cell::new(usize::MAX),
@@ -145,9 +164,10 @@ impl Reader {
                 placed_reads: std::cell::Cell::new(0),
                 live_ended: std::cell::Cell::new(0),
                 ord_declined: std::cell::Cell::new(0),
-                zmemo: self.opts.handle_memo(),
+                zmemo: self.opts.handle_memo(&self.shared.table_pool.3),
                 zwin: std::cell::Cell::new(ZWindow::closed()),
                 attn_open: std::cell::Cell::new(bits),
+                lists_at: std::cell::Cell::new(LISTS_LOOK),
                 attn: std::cell::Cell::new(bits),
                 slot: Some(slot),
                 pin_slot: None,
@@ -157,14 +177,21 @@ impl Reader {
                 asked: std::cell::Cell::new(Isolation::Dirty),
                 page_snap: std::cell::Cell::new(false),
                 snap_owed: std::cell::Cell::new(false),
+                upto: std::cell::Cell::new(u64::MAX),
+                reaching: std::cell::Cell::new(false),
+                look_slot: std::cell::Cell::new(None),
+                moved_pin: std::cell::Cell::new(None),
                 moved: std::cell::Cell::new(None),
                 moved_under: std::cell::RefCell::new(Vec::new()),
                 cursors: std::cell::Cell::new(0),
+                cursor_upto: std::cell::Cell::new(false),
                 held: AtomicPtr::new(std::ptr::null_mut()),
                 wm: std::cell::Cell::new(SEE_ALL),
                 opts: self.opts.clone(),
                 fs: FormsCell::new(),
                 signalled: std::cell::Cell::new((0, usize::MAX)),
+                scanned: std::cell::Cell::new(false),
+                walked: std::cell::Cell::new(0),
                 mode_note: ModeNote::default(),
                 log_bound: std::cell::Cell::new(usize::MAX),
                 len_bound: std::cell::Cell::new(usize::MAX),
@@ -183,7 +210,7 @@ impl Reader {
     /// Whether a caller's handle claimed now keeps no block tables, and
     /// so no forms, for its life, its scans taking the merge path
     /// (`forms_off_scan`): where the tables it would make over the
-    /// partitions, beside every table standing (`Shared::tables_bytes`),
+    /// partitions, beside every table standing (`StoreBytes::block_tables`),
     /// pass the block cache's budget. Each handle makes its own, a
     /// partition at a time as its scans reach it, and their vectors stand
     /// beside every block whatever the forms hold: at thirty million keys
@@ -199,14 +226,14 @@ impl Reader {
         let budget = if self.opts.scan_cache_bytes > 0 {
             self.opts.scan_cache_bytes as u64
         } else {
-            self.shared.auto_cache_bytes as u64
+            self.shared.auto_cache_bytes.load(AtomicOrdering::Relaxed) as u64
         };
         if budget == 0 {
             return false;
         }
         let np = self.segs().partition_point(|s| s.level > 0);
         let blocks: u64 = self.segs()[..np].iter().map(|s| s.blocks() as u64).sum();
-        let standing = self.shared.tables_bytes.load(AtomicOrdering::Relaxed);
+        let standing = self.shared.own().block_tables.load(AtomicOrdering::Relaxed);
         let refused = standing.saturating_add(blocks * TABLE_BYTES_A_BLOCK) > budget;
         if refused {
             self.shared
@@ -220,22 +247,20 @@ impl Reader {
     /// claims a slot like any other but is not one of the caller's, so it
     /// cannot be what turns the maintenance regime on for itself.
     pub(super) fn new_reader(&self, counted: bool) -> Result<Reader> {
-        let slot = self
-            .shared
-            .readers
-            .claim()
-            .ok_or_else(|| err("reader table: every slot is taken"))?;
+        let slot = self.shared.readers.claim().ok_or_else(|| {
+            misuse("every slot of the reader table is taken: drop a Reader and ask again")
+        })?;
         // The slot's count of shared writes, in a chunk of its own past the
         // first array where the slot is.
         self.shared.write_counts.reach(slot);
         if counted {
             self.shared
-                .slots_claimed
-                .fetch_max(slot + 1, AtomicOrdering::Relaxed);
-            self.shared
                 .live_handles
                 .fetch_add(1, AtomicOrdering::Relaxed);
+            // Until the handle is made, whose own drop gives them back.
+            let claimed = ClaimedSlot(&self.shared, slot);
             self.publish_for_handle();
+            std::mem::forget(claimed);
         }
         // A handle made here looks as the writer's does in a store under a
         // cipher, for the rest a look is ahead of a read's walk
@@ -284,9 +309,10 @@ impl Reader {
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
             ord_declined: std::cell::Cell::new(0),
-            zmemo: self.opts.handle_memo(),
+            zmemo: self.opts.handle_memo(&self.shared.table_pool.3),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
+            lists_at: std::cell::Cell::new(LISTS_LOOK),
             attn: std::cell::Cell::new(u8::from(
                 counted && self.opts.zpages == ZPages::Auto && !z_auto_inert(&self.opts),
             )),
@@ -298,14 +324,21 @@ impl Reader {
             asked: std::cell::Cell::new(Isolation::Latest),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
+            upto: std::cell::Cell::new(u64::MAX),
+            reaching: std::cell::Cell::new(false),
+            look_slot: std::cell::Cell::new(None),
+            moved_pin: std::cell::Cell::new(None),
             moved: std::cell::Cell::new(None),
             moved_under: std::cell::RefCell::new(Vec::new()),
             cursors: std::cell::Cell::new(0),
+            cursor_upto: std::cell::Cell::new(false),
             held: AtomicPtr::new(std::ptr::null_mut()),
             wm: std::cell::Cell::new(SEE_ALL),
             opts: self.opts.clone(),
             fs: FormsCell::new(),
             signalled: std::cell::Cell::new((0, usize::MAX)),
+            scanned: std::cell::Cell::new(false),
+            walked: std::cell::Cell::new(0),
             mode_note: ModeNote::default(),
             log_bound: std::cell::Cell::new(usize::MAX),
             len_bound: std::cell::Cell::new(usize::MAX),
@@ -327,13 +360,10 @@ impl Reader {
 }
 
 impl Db {
-    /// Whether every level-0 piece's fence is some partition's, over a
-    /// segment list `sort_segs` has ordered. Nothing to align to is not
-    /// aligned: before the first partitioning every piece spans the whole
-    /// key space.
     /// The layout of `segs` (`State::layout`) as a publish over `cur`
     /// makes it: a partition keeps its predecessor's -- the one at the
-    /// same fences -- when it is that partition, or one a merge rewrote
+    /// same fences -- when it is that partition, or that one returned to the
+    /// plain mapping, which keeps its reader's identity, or one a merge rewrote
     /// over the same blocks; any other takes its own.
     pub(super) fn layout_of(
         cur: &State,
@@ -346,7 +376,7 @@ impl Db {
         segs.iter()
             .take_while(|s| s.level > 0)
             .map(|seg| match part_at(parts, &seg.lo, &seg.hi) {
-                Some(q) if std::sync::Arc::ptr_eq(&parts[q], seg) => cur.layout[q],
+                Some(q) if parts[q].blob.id() == seg.blob.id() => cur.layout[q],
                 Some(q) if Db::same_blocks(&parts[q], seg, asked, rd) => cur.layout[q],
                 _ => seg.blob.id(),
             })
@@ -370,7 +400,7 @@ impl Db {
     /// open writes, renames and removes nothing for it. The count widened.
     #[cold]
     #[inline(never)]
-    pub(super) fn widen_below_fence(segs: &mut [Seg]) -> usize {
+    pub(super) fn widen_below_fence(segs: &mut [Seg]) -> Result<usize> {
         let parts: Vec<Fence> = segs
             .iter()
             .filter(|s| s.level > 0)
@@ -378,35 +408,34 @@ impl Db {
             .collect();
         let mut widened = 0;
         for s in segs.iter_mut().filter(|s| s.below_fence) {
-            let Some(first) = s.blob.0.key_at(0) else {
+            let Some(first) = s.first_key()? else {
                 continue;
             };
-            (s.lo, s.hi) = widened_fences(&parts, (&s.lo, &s.hi), first);
+            let widened_to = widened_fences(&parts, (&s.lo, &s.hi), first);
+            (s.lo, s.hi) = widened_to;
             widened += 1;
         }
-        widened
+        Ok(widened)
     }
 
+    /// Whether every level-0 piece's fence is some partition's, over a
+    /// segment list `sort_segs` has ordered. Nothing to align to is not
+    /// aligned: before the first partitioning every piece spans the whole
+    /// key space.
     pub(super) fn l0_aligned_of(segs: &[std::sync::Arc<Seg>]) -> bool {
         let np = segs.partition_point(|s| s.level > 0);
         let (parts, l0) = segs.split_at(np);
         !parts.is_empty() && l0.iter().all(|s| part_at(parts, &s.lo, &s.hi).is_some())
     }
 
-    /// The partitions' bytes on disk. A free function over the segments,
-    /// like `mean_key_bytes_of`, because `open` needs it before there is a
-    /// `Db` to ask.
-    /// Whether `b` cuts into the same blocks as `a`: the same fences and
-    /// key count, and the same key at every block's first rank and at the
-    /// last, so each block covers the same range of keys in both. What a
-    /// merge that folds updates into a partition leaves, and what lets a
-    /// block's copy outlive the partition it was built over.
     /// Whether `b`, a partition published over `a`'s fences, cuts the same
     /// blocks: the same key count and the same key at every block's first
     /// rank and at the last. Read from the two ordered indexes where both
     /// hold whole keys in their heads (`OrdIndex::whole_key_at`), the
     /// block's first ranks being the top level's, in memory, and from the
-    /// records otherwise.
+    /// records otherwise. A merge that folds updates into a partition
+    /// leaves the blocks so, and a block's copy may then outlive the
+    /// partition it was built over.
     ///
     /// A key a block of both partitions is, read from the records, for
     /// records of a hundred bytes a read of most of the pages of both, and
@@ -454,14 +483,29 @@ impl Db {
         })
     }
 
-    pub(super) fn store_bytes_of(dir: &Path, segs: &[std::sync::Arc<Seg>]) -> u64 {
-        segs.iter()
-            .filter(|s| s.level > 0)
-            .filter_map(|s| vault::len(dir.join(&s.name)).ok())
-            .sum()
+    /// Whether `b` holds the segments of `a`, each by its reader's identity
+    /// (`Blob::id`) and in its place: what is made of the one's records is
+    /// what is made of the other's.
+    pub(super) fn same_blobs(a: &[std::sync::Arc<Seg>], b: &[std::sync::Arc<Seg>]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.blob.id() == b.blob.id())
     }
 
-    /// `store_bytes_of` in key and value bytes rather than file bytes.
+    /// The partitions' file bytes, asked of the filesystem, and their key and
+    /// value bytes, which `seal_threshold` takes the store by.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn sized_bytes(&self) -> (u64, u64) {
+        let _e = self.entered();
+        let st = self.state();
+        let file = (st.segs.iter().filter(|s| s.level > 0))
+            .filter_map(|s| vault::len(self.dir.join(&s.name)).ok())
+            .sum();
+        (file, st.data_bytes)
+    }
+
+    /// The partitions' key and value bytes, rather than their files' bytes.
+    /// A free function over the segments, like `mean_key_bytes_of`, because
+    /// `open` needs it before there is a `Db` to ask.
     pub(super) fn data_bytes_of(segs: &[std::sync::Arc<Seg>]) -> u64 {
         segs.iter().filter(|s| s.level > 0).map(|s| s.data).sum()
     }
@@ -477,6 +521,7 @@ impl Db {
     /// blocks beside its index. That is inside the tolerance: what it feeds
     /// is a comparison against a crossing that is flat for a factor of three
     /// either side.
+    ///
     /// Free function over the segments, because `open` needs the number
     /// before there is a `Db` to ask. It sorts its segments itself rather
     /// than through `sort_segs`, so an opened store had a zero here and took
@@ -506,12 +551,7 @@ impl Reader {
         if div == 0 || !self.shared.zgate.is_raw() {
             return true;
         }
-        let blocks: u64 = self
-            .segs()
-            .iter()
-            .take_while(|s| s.level > 0)
-            .map(|s| s.blocks() as u64)
-            .sum();
+        let blocks = self.state().part_totals.blocks as u64;
         self.state()
             .scans
             .load(AtomicOrdering::Relaxed)
@@ -554,16 +594,11 @@ impl Reader {
         // A store too small for a builder: its run beside the scans costs
         // them more than the builds it saves; the option's doc has the
         // measurement.
-        let blocks: usize = self
-            .segs()
-            .iter()
-            .take_while(|s| s.level > 0)
-            .map(|s| s.blocks())
-            .sum();
+        let blocks: usize = self.state().part_totals.blocks;
         if blocks < self.opts.scan_cache_ahead_min_blocks() {
             return;
         }
-        let gen = self.state().gen;
+        let gen = self.state().forms_gen;
         // Nothing to build: with no piece and no unsealed key every block
         // is clean, and the job would spawn a thread to find so -- 60 us
         // of the first scan over a store just flushed, a third of that
@@ -606,7 +641,11 @@ impl Reader {
         // scans see -- are filed now; the log is read on from where it
         // was, so nothing is filed twice.
         let mut since = Since::default();
-        if self.fs().log_gen.get() == gen {
+        // Read as of no state, a cut pass's mark (`Reader::upkeep_pass`),
+        // what this handle has read would be left out: the scan that asks
+        // for the builder has read the log since.
+        debug_assert_ne!(self.fs().log_gen.get(), u64::MAX, "a mark nobody read");
+        if self.fs().log_gen.get() == self.state().gen {
             for i in from..self.fs().log_seen.get() {
                 let (id, _) = mem.log_at(i);
                 since.file(mem, id as u32);
@@ -653,7 +692,9 @@ impl Reader {
                 log: from,
                 len: live_len,
             };
-            let _ = r.build_ahead_job(at, &flag, &tx, &post, &held);
+            if let Err(e) = r.build_ahead_job(at, &flag, &tx, &post, &held) {
+                r.form_not_made(&e);
+            }
             drop(tx);
             post.store(true, std::sync::atomic::Ordering::Release);
         });
@@ -683,7 +724,7 @@ impl Reader {
     pub(super) fn spend_ahead(&self) {
         let (_tx, rx) = std::sync::mpsc::channel();
         *self.fs().ahead.borrow_mut() = Some(Ahead {
-            gen: self.state().gen,
+            gen: self.state().forms_gen,
             handle: None,
             rx,
             stop: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(AHEAD_STOP)),
@@ -711,9 +752,12 @@ impl Reader {
     #[cfg(feature = "testing")]
     pub(super) fn ahead_held(&self, stop: &std::sync::atomic::AtomicU8) {
         hold_wait(|| {
-            self.shared.ahead_hold.load(AtomicOrdering::Acquire)
-                && stop.load(AtomicOrdering::Relaxed) != AHEAD_STOP
-                && !self.shared.life.dead()
+            let held = self.shared.ahead_hold.load(AtomicOrdering::Acquire);
+            #[cfg(test)]
+            self.shared
+                .ahead_stands
+                .store(held, AtomicOrdering::Release);
+            held && stop.load(AtomicOrdering::Relaxed) != AHEAD_STOP && !self.shared.life.dead()
         });
     }
 
@@ -730,13 +774,18 @@ impl Reader {
     /// The builder `a` told to stop and joined, its forms dropped, and its
     /// panic answered.
     pub(super) fn end_builder(&self, mut a: Ahead) -> Option<ThreadPanic> {
+        let h = a.handle.take();
+        // Before the word, which the thread may hear and end by at once.
+        let ran = h.as_ref().is_some_and(|h| !h.is_finished());
         a.stop
             .store(AHEAD_STOP, std::sync::atomic::Ordering::Relaxed);
-        let h = a.handle.take()?;
-        if !h.is_finished() {
+        let h = h?;
+        #[cfg(feature = "testing")]
+        hold_wait(|| self.shared.ahead_hold.load(AtomicOrdering::Acquire) && !h.is_finished());
+        if ran {
             self.shared.forms_events[2].fetch_add(1, AtomicOrdering::Relaxed);
         }
-        h.join().err()
+        self.builder_joined(h).err()
     }
 
     /// PROTOTYPE: the builder waited for, its forms kept for the next
@@ -745,21 +794,33 @@ impl Reader {
     pub(super) fn join_ahead(&self) {
         if let Some(a) = self.fs().ahead.borrow_mut().as_mut() {
             if let Some(h) = a.handle.take() {
-                join_builder(h);
+                self.join_builder(h);
             }
         }
     }
-}
 
-/// The builder ahead's thread joined, and a panic of its raised on the
-/// thread that joins it, as the upkeep thread's is (`Lend::take_back`):
-/// joined and dropped, a builder that panicked -- a debug assertion in the
-/// checked profile, an overflow -- left a test green beside it with no
-/// forms installed. Not while that thread is already unwinding, where a
-/// second panic aborts.
-pub(super) fn join_builder(h: std::thread::JoinHandle<()>) {
-    if let Err(p) = h.join() {
-        raise_builders(p);
+    /// The builder ahead's thread joined, and a panic of its raised on the
+    /// thread that joins it, as the upkeep thread's is (`Lend::take_back`):
+    /// joined and dropped, a builder that panicked -- a debug assertion in the
+    /// checked profile, an overflow -- left a test green beside it with no
+    /// forms installed. Not while that thread is already unwinding, where a
+    /// second panic aborts.
+    pub(super) fn join_builder(&self, h: std::thread::JoinHandle<()>) {
+        if let Err(p) = self.builder_joined(h) {
+            raise_builders(p);
+        }
+    }
+
+    /// The builder's thread waited for, holding nothing of the store's files
+    /// (`unlent`), which it may be resting for: a join is made with nothing
+    /// borrowed, by the upkeep thread's pass, the writer's operation or a
+    /// handle's outermost read (`bounds_rest`). Inside a read's callback what
+    /// that read is lent is held, and the builder's rest is a breath's.
+    fn builder_joined(&self, h: std::thread::JoinHandle<()>) -> std::thread::Result<()> {
+        if self.understudy || self.depth_plain() >= WRITER_OP || self.outermost() {
+            return self.unlent(|| thread_joined("joins a builder", h));
+        }
+        h.join()
     }
 }
 
@@ -902,6 +963,9 @@ impl Db {
         let mut waited = false;
         let mut by_bytes = false;
         let mut by_pieces = false;
+        // Under a cipher, from the first park to the return: the merges
+        // waited for go ahead of the reads (`pager::Pager::hurry`).
+        let mut hurry = None;
         // Woken at each publish of the segment work's and at a stop of
         // its queue (`Shared::room_wakers`). Entered before the first
         // look and not after it, as the other waits are: the look at the
@@ -920,26 +984,27 @@ impl Db {
             // before it is counted out (`Maint::stop_seals`). So a full list
             // with the queue going on is waited for, and nothing else.
             self.rehold();
-            let (ahead, room) = self.frozen_room();
-            if room {
+            let (ahead, short) = self.frozen_room();
+            let Some(short) = short else {
                 SealCounts::add(&self.shared.seal_counts.frozen_ahead[ahead], 1);
                 break;
-            }
-            by_pieces |= self.pieces_over(self.state());
-            by_bytes |= ahead < FROZEN_CAP;
+            };
+            by_pieces |= short == Short::Pieces;
+            by_bytes |= short == Short::Bytes;
             if let Some(e) = self.shared.take_maint_err() {
                 return Err(self.heard(e));
             }
             if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
                 return Err(self.keep_wedged());
             }
+            hurry.get_or_insert_with(|| self.shared.pager.as_ref().map(|p| p.hurry()));
             waited = true;
             waiting.count_park();
             let floor = waiting.floor();
             // Parked holding no state (`Reader::unpinned`): the landings
             // waited for retire states, and a pin held here kept each.
             // The live table is kept by `live`, the writer's own.
-            self.r.unpinned(|| std::thread::park_timeout(floor));
+            self.r.unpinned(|| parked("waits for a landing", floor));
         }
         drop(waiting);
         drop(live);
@@ -970,32 +1035,86 @@ impl Db {
         Ok(())
     }
 
-    /// The tables frozen in the state the writer holds, and whether the
-    /// list has room for the live one: fewer than `FROZEN_CAP` frozen,
+    /// Before a freeze under a `memory` stated that does not hold a seal's
+    /// copy and a fresh table, each taken at what the live one shows: a table
+    /// a landing has replaced, waited for until it is gone. It is in no
+    /// reading of the room (`Shared::standing`), and a freeze before then
+    /// stands a third table beside it, past the statement. It goes once the
+    /// store's own threads are past it, which nothing here holds up; for
+    /// `LET_GO_MOST` and no longer, so that no commit hangs on one of them.
+    /// Not one a caller may hold: it is in the reading, and stands as long as
+    /// the caller likes.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn landed_let_go(&mut self, memory: u64) {
+        let t = std::time::Instant::now();
+        let c = self.shared.clone();
+        let c = &c.seal_counts;
+        let mut waited = false;
+        loop {
+            self.rehold();
+            let (own, st) = (self.shared.own(), self.state());
+            let next = (st.mem.charge.bytes() + 2 * self.mem_bytes) as u64;
+            if own.total().saturating_add(next) <= memory
+                || own.tables.load(AtomicOrdering::Relaxed) <= Shared::named(st).0
+                || self.shared.readers.a_caller_holds()
+                || t.elapsed() >= LET_GO_MOST
+            {
+                break;
+            }
+            if !waited {
+                waited = true;
+                SealCounts::add(&c.blocked_joins, 1);
+                SealCounts::add(&c.frozen_byte_waits, 1);
+            }
+            // No publish says that a table has gone: looked for again.
+            self.r
+                .unpinned(|| parked("waits for a landed table to go", LET_GO_LOOK));
+        }
+        if waited {
+            let ns = t.elapsed().as_nanos() as u64;
+            SealCounts::add(&c.join_wait_ns, ns);
+            SealCounts::add(&c.frozen_byte_wait_ns, ns);
+        }
+    }
+
+    /// The tables frozen in the state the writer holds, and what the list is
+    /// short of for the live one, none where it has room: fewer than
+    /// `FROZEN_CAP` frozen, no more pieces than may stand (`pieces_over`),
     /// and either none, or their bytes with the live table's within
     /// `Options::frozen_bytes` and within the live table's top
     /// (`Options::room_top`), each table at what keeping it costs
     /// (`MemTable::kept_bytes`). The one definition of room for the
     /// writer's waits and its deferral; the publish that freezes holds
     /// the count alone, since the list only shrinks between this and it.
-    pub(super) fn frozen_room(&self) -> (usize, bool) {
+    pub(super) fn frozen_room(&self) -> (usize, Option<Short>) {
         let st = self.state();
         let ahead = st.frozen.len();
-        if ahead >= FROZEN_CAP || self.pieces_over(st) {
-            return (ahead, false);
+        if ahead >= FROZEN_CAP {
+            return (ahead, Some(Short::Count));
+        }
+        if self.pieces_over(st) {
+            return (ahead, Some(Short::Pieces));
         }
         if ahead == 0 {
-            return (ahead, true);
+            return (ahead, None);
         }
-        // The open's figure, or the live table's top where the room gave
+        // The limit's figure, or the live table's top where the room gave
         // it one and that is less: the figure was taken when the others
         // were small, and beside a room in reach a second frozen table,
         // with its copy, is a fourth the room never counted. The writer
         // then waits for the front's landing, as it does by the bytes
         // (`land_seal`), and a landing that fails wakes it as any does
         // (`Shared::room_wakers`).
-        let allowed = self.shared.frozen_bytes.min(st.mem.charge.top() as u64);
-        (ahead, Db::frozen_held(st) <= allowed)
+        let allowed = self
+            .shared
+            .frozen_bytes
+            .load(AtomicOrdering::Relaxed)
+            .min(st.mem.charge.top() as u64);
+        (
+            ahead,
+            (Db::frozen_held(st) > allowed).then_some(Short::Bytes),
+        )
     }
 
     /// Whether the level-0 pieces standing unmerged are more than the room
@@ -1132,6 +1251,7 @@ impl Db {
         let readable = std::sync::Arc::new(SealReadable {
             names: std::sync::OnceLock::new(),
             facts: std::sync::OnceLock::new(),
+            synced: std::sync::atomic::AtomicBool::new(false),
             wake,
             ended: std::sync::atomic::AtomicBool::new(false),
         });
@@ -1153,15 +1273,15 @@ impl Db {
         let job = SealJob {
             handle,
             readable,
+            opened: None,
             landed: false,
-            table,
+            table: Some(table),
             wal,
             tmp,
             draining,
             awaits_writer,
             early: false,
             early_hint: std::mem::take(&mut self.hand_early),
-            dir_owed: false,
             wal_unsynced: self.log_unsynced() || !self.loose_wals.is_empty(),
         };
         // Counted before it is sent, so the count never reads zero with a
@@ -1212,8 +1332,11 @@ impl Db {
         };
         let answered = self
             .r
-            .unlent(|| rx.recv())
-            .unwrap_or_else(|_| Err(err("the store's segment work has stopped")));
+            .unlent(|| {
+                pager::holds_nothing("waits for the segment work's answer");
+                rx.recv()
+            })
+            .unwrap_or_else(|_| Err(internal("the store's segment work has stopped")));
         self.rehold();
         if let Some(e) = self.shared.take_maint_err() {
             answered.map_err(|e| self.heard(e))?;
@@ -1228,16 +1351,22 @@ impl Db {
     ///
     /// A failed sync or barrier `f` met is kept there, before the writer
     /// drives the work again (`Maint::post`, on its own thread).
+    ///
+    /// The writer's own operation holds nothing of the cache meanwhile, as
+    /// it holds nothing while it waits for the work on its thread: what `f`
+    /// reads it reads under the work's slot, and each of its waits says
+    /// that that one holds nothing, not this one.
     pub(super) fn with_maint<T>(&mut self, f: impl FnOnce(&mut Maint) -> Result<T>) -> Result<T> {
         let MaintHome::Here(m) = &mut self.maint else {
             unreachable!("the segment work is inline where the writer drives it")
         };
+        let waits = self.r.unlend();
         let op = m.op();
         let out = f(m);
         if let Err(e) = &out {
             m.keep_sync_failure(e);
         }
-        drop(op);
+        drop((op, waits));
         if !self.r.held.load(AtomicOrdering::Relaxed).is_null() {
             let p = self.shared.state.load(AtomicOrdering::Acquire);
             self.r.held.store(p, AtomicOrdering::Relaxed);
@@ -1295,19 +1424,22 @@ impl Db {
     #[doc(hidden)]
     pub fn tables_held(&self) -> (u64, u64) {
         (
-            self.shared.tables_bytes.load(AtomicOrdering::Relaxed),
+            self.shared.own().block_tables.load(AtomicOrdering::Relaxed),
             self.shared.tables_refusals.load(AtomicOrdering::Relaxed),
         )
     }
 
     /// A test's: the bytes `Options::frozen_bytes` is held against as the
     /// store stands, the frozen tables' with the live table's, and the
-    /// bound as the open resolved it.
+    /// bound as resolved against the memory limit last read.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn frozen_bytes_held(&self) -> (u64, u64) {
         let _op = self.look();
-        (Db::frozen_held(self.state()), self.shared.frozen_bytes)
+        (
+            Db::frozen_held(self.state()),
+            self.shared.frozen_bytes.load(AtomicOrdering::Relaxed),
+        )
     }
 
     /// A test's: `hold_seal_landing(false)` from a thread of its own once
@@ -1340,21 +1472,21 @@ impl Db {
         })
     }
 
-    /// A test's: `hold_seal_durable(false)` after `after`, from a thread
-    /// of its own, for a test whose thread is the writer waiting on the
-    /// seal the hold keeps between its phases.
+    /// A test's: `hold_seal_durable(false)` and `hold_seal_sync(false)`
+    /// after `after`, from a thread of its own, for a test whose thread is
+    /// the writer waiting on the seal a hold keeps, or would be were a call
+    /// to be answered under the hold not answered: let go, the test fails at
+    /// its assertion.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
-    pub fn release_seal_durable_after(
-        &self,
-        after: std::time::Duration,
-    ) -> std::thread::JoinHandle<()> {
+    pub fn release_seal_after(&self, after: std::time::Duration) -> std::thread::JoinHandle<()> {
         let shared = self.shared.clone();
         std::thread::spawn(move || {
             std::thread::sleep(after);
-            shared
-                .seal_hold
-                .fetch_and(!SEAL_HOLD_DURABLE, AtomicOrdering::AcqRel);
+            shared.seal_hold.fetch_and(
+                !(SEAL_HOLD_DURABLE | SEAL_HOLD_SYNC),
+                AtomicOrdering::AcqRel,
+            );
         })
     }
 
@@ -1372,6 +1504,16 @@ impl Db {
         )
     }
 
+    /// Partitions that held no key and gave their range to a neighbour, or
+    /// to one another (`Maint::fold_ranges`), since the open; for a test
+    /// that asserts the arm was reached or was not.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn ranges_given(&self) -> u64 {
+        let c = &self.shared.seal_counts;
+        c.ranges_given.load(AtomicOrdering::Relaxed)
+    }
+
     /// A test's: how many of the words kept for the stride files a build
     /// of this process left on disk (`Shared::z_left_seals`) name a live
     /// partition's form file -- each such partition's until the attach that
@@ -1379,6 +1521,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_left_seals(&self) -> usize {
+        self.await_landing();
         let names: std::collections::HashSet<String> = {
             let _op = self.look();
             self.segs()
@@ -1436,6 +1579,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_stride_nos(&self) -> Vec<u8> {
+        self.await_landing();
         let _op = self.look();
         self.segs()
             .iter()
@@ -1450,6 +1594,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_stride_foot(&self) -> u64 {
+        self.await_landing();
         let _op = self.look();
         self.segs()
             .iter()
@@ -1461,12 +1606,30 @@ impl Db {
             .sum()
     }
 
+    /// The segments listed for the next point read to put back
+    /// (`Shared::near`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn near_listed(&self) -> usize {
+        self.shared.near().len()
+    }
+
+    /// How many of those are alive: what the state has and what replaced
+    /// ones hold until they are freed.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn near_alive(&self) -> usize {
+        let near = self.shared.near();
+        near.iter().filter(|s| s.strong_count() > 0).count()
+    }
+
     /// The store's partitions in key order, each as its fences, its
     /// file's bytes and its keys: what a test holds the cuts to, wherever
     /// the store keeps its files and whatever the directory names them.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn partition_ranges(&self) -> Vec<PartitionRange> {
+        self.await_landing();
         let _op = self.look();
         self.segs()
             .iter()
@@ -1480,7 +1643,10 @@ impl Db {
             .collect()
     }
 
+    /// The segments, and the tables on their way to being one, once the
+    /// segment of a flush already answered is among them (`Db::flush`).
     pub fn segments(&self) -> usize {
+        self.await_landing();
         let _op = self.look();
         // The segments and the seals in flight from one state: the frozen
         // table stands for the segment its seal has not yet published, and
@@ -1497,9 +1663,9 @@ impl Db {
         st.segs.len() + st.frozen.len() + usize::from(handed)
     }
 
-    /// A test's: while `on`, every seal thread waits between its two
-    /// phases -- its segments renamed into place and published to readers,
-    /// their fsyncs not yet paid -- so a test can hold the store in that
+    /// A test's: while `on`, every seal thread waits before its
+    /// job ends -- its segments synced and published to readers, no
+    /// manifest naming them yet -- so a test can hold the store in that
     /// window and ask what lands in it. A `settle`, a `flush` or the next
     /// seal waits for the release, so the caller lifts it before any of
     /// those.
@@ -1507,6 +1673,18 @@ impl Db {
     #[doc(hidden)]
     pub fn hold_seal_durable(&self, on: bool) {
         self.set_seal_hold(SEAL_HOLD_DURABLE, on);
+    }
+
+    /// A test's: while `on`, every seal thread waits with its segments in
+    /// place under their names, before any of them is synced or readable:
+    /// the table still answers, and a failure armed for the sync
+    /// (`fail_next_seal_sync`) is met once the hold is lifted. Lifted
+    /// before a `settle`, a `flush` or the next seal, as
+    /// `hold_seal_durable` is.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_seal_sync(&self, on: bool) {
+        self.set_seal_hold(SEAL_HOLD_SYNC, on);
     }
 
     /// A test's: while `on`, the segment work's own turn (`Maint::collect`)
@@ -1589,6 +1767,14 @@ impl Db {
         }
     }
 
+    /// A test's: what the store counts itself holding of the memory, by
+    /// owner (`StoreBytes`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn own_bytes(&self) -> Vec<(&'static str, u64)> {
+        self.shared.own().by_owner().to_vec()
+    }
+
     /// A test's: the makings of this store's blocks refused so far
     /// (`refuse_blocks`).
     #[cfg(feature = "testing")]
@@ -1619,8 +1805,8 @@ impl Db {
         })
     }
 
-    /// A test's: the next seal's directory fsync at its readable landing
-    /// fails, after its segments are published and its sequence counted.
+    /// A test's: the next seal's directory fsync for its names
+    /// fails, its segments in place and published to nobody.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_seal_dir_sync(&self) {
@@ -1630,7 +1816,7 @@ impl Db {
     }
 
     /// A test's: a seal thread's next step that makes its segments durable
-    /// fails -- after its readable landing, where the seal reached it.
+    /// fails, and with it the seal: nothing of it is published.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_seal_sync(&self) {
@@ -1691,15 +1877,6 @@ impl Db {
     #[doc(hidden)]
     pub fn open_synced_files(&self) -> Vec<String> {
         self.shared.open_synced.clone()
-    }
-
-    /// A test's: whether a fault set by `fail_next_seal_sync` or
-    /// `fail_next_seal_dir_sync` is still waiting for the sync it fails.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn seal_sync_fault_pending(&self) -> bool {
-        self.shared.fail_seal_sync.load(AtomicOrdering::Acquire)
-            || self.shared.fail_seal_dir_sync.load(AtomicOrdering::Acquire)
     }
 
     /// A test's: the live log's next write hands the file the first
@@ -1781,9 +1958,8 @@ impl Db {
     /// a log file this life is at least what its last recorded sync
     /// covered, and a header rewritten after its file's last sync may be
     /// lost (`wal_syncs_traced`). A trace begins with the fdatasyncs the
-    /// open made of the log: of each file it replayed, where the policy
-    /// has it sync them or it took a run, and of the live file where it
-    /// cut a torn tail off it.
+    /// open made of the log: of each file it replayed, and of the live
+    /// file where it cut a torn tail off it.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn trace_wal_syncs(&mut self, on: bool) {
@@ -1802,6 +1978,14 @@ impl Db {
     #[doc(hidden)]
     pub fn wal_syncs_traced(&self) -> Vec<(PathBuf, Option<u64>)> {
         self.wal_trace.clone().unwrap_or_default()
+    }
+
+    /// A test's: while `on`, the segment work waits ahead of the slot that
+    /// names a landed seal's segments, as a slow device's sync holds it.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_landing_slot(&self, on: bool) {
+        self.set_seal_hold(SEAL_HOLD_SLOT, on);
     }
 
     /// A test's: while `on`, a slot a buffered drain leaves owed its
@@ -1835,8 +2019,7 @@ impl Db {
     }
 
     /// A test's: the next fdatasync of a manifest slot the segment work
-    /// makes -- a publish's own, a drain's owed one, or the sync helper's
-    /// of a pending slot (`Options::manifest_pending`) -- fails, as a
+    /// makes -- a publish's own, or a drain's owed one -- fails, as a
     /// device error would.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
@@ -1876,6 +2059,15 @@ impl Db {
     #[doc(hidden)]
     pub fn fail_next_loose_wal_sync(&mut self) {
         self.fail_log_sync |= FAIL_SYNC_LOOSE;
+    }
+
+    /// A test's: the write that chains the live file's header, once nothing
+    /// before the file is loose (`Db::sync_wal`), is refused. Apart from a
+    /// write of the log's frames (`fail_next_wal_write`), which is put back.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn fail_next_wal_header(&mut self) {
+        self.fail_log_sync |= FAIL_CHAIN;
     }
 
     /// A test's: the next loose rotation is refused the handle it keeps of
@@ -2008,6 +2200,14 @@ impl Db {
     #[doc(hidden)]
     pub fn short_next_run_write(&mut self) {
         self.run_fault(RUN_FAULT_SHORT);
+    }
+
+    /// A test's: the next run of ordered ingest is refused as it begins,
+    /// its note written in the head and the note's copy not.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn fail_next_run_note(&mut self) {
+        self.run_fault_open = RUN_FAULT_NOTE;
     }
 
     /// A test's: the next fdatasync of the direct run's file (as
@@ -2207,10 +2407,21 @@ impl Db {
             .store(on, AtomicOrdering::Release);
     }
 
+    /// A test's: the kinds of wait, of every store of this process, that a
+    /// checked build has asked whether the store's own thread holds nothing
+    /// of a cache of plaintext through it (`pager::holds_nothing`). None in
+    /// a build with no debug assertions.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn waits_asked() -> Vec<&'static str> {
+        pager::waits_asked()
+    }
+
     /// A test's: while `on`, a builder ahead waits with the first forms it
     /// has built in hand and none sent, so that the scan that started it
     /// returns with none of them installed, whichever thread runs first. A
-    /// builder that is stopped or whose store is crashed waits no longer.
+    /// builder that is stopped or whose store is crashed waits no longer; and
+    /// whoever stops it goes on once it has ended.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn hold_ahead(&self, on: bool) {
@@ -2499,7 +2710,7 @@ impl Db {
     }
 
     #[cfg(feature = "testing")]
-    pub(super) fn set_seal_hold(&self, bit: u8, on: bool) {
+    pub(super) fn set_seal_hold(&self, bit: u16, on: bool) {
         if on {
             self.shared.seal_hold.fetch_or(bit, AtomicOrdering::AcqRel);
         } else {
@@ -2719,9 +2930,9 @@ impl Db {
     /// and the others that read the store's files end with it too, since
     /// a test may cut a file back once this returns, and so do the
     /// threads of an encrypted store's registration (`vault::crash`), and
-    /// the handles' writes, each refused from here on (`end_writes`);
-    /// the trim thread, which touches no file, runs on until the process
-    /// ends.
+    /// the handles' writes, each refused from here on (`end_writes`), and
+    /// the trim thread, which looks at the room a merged segment leaves in
+    /// a store of one file.
     #[doc(hidden)]
     pub fn crash(self) {
         let me = std::mem::ManuallyDrop::new(self);
@@ -2738,7 +2949,13 @@ impl Db {
             MaintHome::Away(a) => a.thread.as_ref(),
             MaintHome::Here(_) => None,
         };
+        // The trim thread by its own word, and none started from here by a
+        // handle's sweep.
+        me.shared.end_trimmer();
         me.shared.life.end([maint, me.shared.upkeep.thread.get()]);
+        // No landing comes from here: a handle that outlives the store and
+        // looks at its segments waits for none.
+        me.shared.landing_paid();
         // And the threads of an encrypted store's registration, which run
         // on past a forget where a dead process's do not.
         vault::crash(&me.dir);
@@ -2753,7 +2970,7 @@ impl Db {
         // And what a dead process holds no longer, now that nothing of the
         // store runs: the writer's descriptions of its directory and of
         // its live log file, and, where the segment work is inline, that
-        // work's own and its manifest thread (`Maint::give_up_dead`). Each
+        // work's own (`Maint::give_up_dead`). Each
         // is closed and no owner's drop runs, since a death writes
         // nothing: the log's drop spills what it holds
         // (`SyncPolicy::Explicit`). A write-back error the kernel recorded
@@ -2784,7 +3001,7 @@ impl Db {
             drop(std::ptr::read(&me.upkeeper));
             drop(std::ptr::read(&me.dir_held));
             drop(std::ptr::read(&me.wal.file));
-            drop(std::ptr::read(&me.loose_wal_files));
+            drop(std::ptr::read(&me.loose_wals));
             // The runs of ordered ingest: the one open, its writer's file
             // and the thread that syncs beside it, which stops without a
             // sync (`WriterHelper::stop`), and those closed loose.
@@ -2797,8 +3014,10 @@ impl Db {
             drop(std::ptr::read(&me.drain_run));
         }
         me.lock.release();
-        // The lock's own description last, as the kernel closes a dead
-        // process's: given up above by its unlock.
+        // The lock's own descriptions last, `LOCK`'s and the directory's, as
+        // the kernel closes a dead process's: given up above by its unlock.
+        // SAFETY: as above.
+        drop(unsafe { std::ptr::read(&me.lock.dir) });
         // SAFETY: as above.
         drop(unsafe { std::ptr::read(&me.lock.file) });
     }
@@ -2814,11 +3033,37 @@ impl Db {
     /// Every thread the store made is joined before close returns, and
     /// before a drop does.
     ///
+    /// A store gives the memory it freed back to the system through the C
+    /// library's allocator (`malloc_trim`, on Linux with glibc), as it runs
+    /// and once more here. The whole process shares that allocator: while
+    /// it gives pages back, another thread's `malloc` or `free` may wait.
+    ///
+    /// Close is the store's last call, and answers what a call after it
+    /// would have: a failure of the segment work's, a merge's or a kept one
+    /// (`ErrorKind::Kept`), met before the flush and the settle or after
+    /// them, while that work stops. An error from the flush or the settle
+    /// leaves the commits as that failure leaves them (`SyncPolicy`); past
+    /// them every commit is durable whatever close answers, and what failed
+    /// is work the next open does again.
+    ///
     /// A handle's read goes on past the close, over the store as it ended.
     /// Its write (`Reader::put`) is refused once the store has closed or
     /// dropped, and from inside the close.
     pub fn close(mut self) -> crate::Result<()> {
-        self.close_inner().map_err(crate::Error::from)
+        self.close_inner()?;
+        self.close_ended()
+    }
+
+    /// The close past its settle: the store dropped, which joins every
+    /// thread of it, and then the failure the segment work left for a call
+    /// after its last one (`Shared::maint_err`), which no call would hear.
+    pub(super) fn close_ended(self) -> crate::Result<()> {
+        let shared = self.shared.clone();
+        drop(self);
+        match shared.take_maint_err() {
+            Some(e) => Err(e.into()),
+            None => Ok(()),
+        }
     }
 
     pub(super) fn close_inner(&mut self) -> Result<()> {
@@ -2838,7 +3083,7 @@ impl Db {
         // what offers the spare (`Maint::retire_covered`): wait for them,
         // or the spare is offered after it was taken here and outlives
         // the close.
-        self.settle()?;
+        self.settle_work()?;
         // Nothing will rotate into a spare again.
         if let Some(spare) = self.shared.take_spare() {
             let _ = vault::remove_file(spare);
@@ -2948,7 +3193,7 @@ impl Db {
                 side.flat_slack = true;
                 side.cursor_view = true;
                 side.group_ahead = true;
-                let installed = seg.z.install(side);
+                let installed = seg.z_install(side);
                 if installed {
                     zfile::ZEvents::add(&ev.attached, 1);
                     if lines.drop_raw {
@@ -3007,6 +3252,9 @@ impl Db {
         {
             return;
         }
+        // Read again, since the attach just asked may be the one that
+        // refused the file: the build that declines removes it.
+        let refused = seg.z_declined.load(AtomicOrdering::Relaxed) == zfile::DECLINED_REFUSED;
         let out = self.dir.join(zfile::zpg_name(id, end));
         let made = if self.shared.fail_zbuild.swap(false, AtomicOrdering::AcqRel) {
             Err(err("the form file's build was made to fail"))
@@ -3016,8 +3264,6 @@ impl Db {
                     self.opts.zpages_min_bytes(),
                     self.opts.zpages_drop_behind,
                 );
-                plan.rides = self.opts.one_file;
-                plan.sync = self.opts.z_build_syncs(plan.drop_output);
                 plan.ahead = ZBUILD_AHEAD;
                 plan.verify = seg.build_verify(&self.shared.store_checks);
                 plan.group_bytes = zpages::ZGROUP_BYTES;
@@ -3061,7 +3307,7 @@ impl Db {
                         side.flat_slack = true;
                         side.cursor_view = true;
                         side.group_ahead = true;
-                        if seg.z.install(side) {
+                        if seg.z_install(side) {
                             ev.built(&b);
                             zfile::ZEvents::add(&ev.attached, 1);
                             if z_drop_now(&self.opts, &self.shared) {
@@ -3116,7 +3362,11 @@ impl Db {
     /// one. For a form file out of service after a page failed a check: what
     /// the rebuild replaces.
     pub(super) fn z_retire(&self, seg: &Seg) -> bool {
-        z_retire_cell(&self.shared, &self.dir, seg).is_some()
+        let taken = z_take_cell(&self.shared, seg, false);
+        if taken {
+            z_dead_rename(&self.shared, &self.dir, seg);
+        }
+        taken
     }
 
     /// The form files in `dir` that none of the segments named `live`
@@ -3128,9 +3378,17 @@ impl Db {
     pub(super) fn z_sweep<'a>(dir: &Path, live: impl Iterator<Item = &'a str>) -> Result<u64> {
         let claimed: std::collections::HashSet<String> =
             live.filter_map(zfile::zpg_name_for).collect();
+        Db::z_sweep_but(dir, &claimed)
+    }
+
+    /// `z_sweep` of every form file but the `claimed` names.
+    pub(super) fn z_sweep_but(
+        dir: &Path,
+        claimed: &std::collections::HashSet<String>,
+    ) -> Result<u64> {
         let mut removed = 0;
         for name in vault::names(dir)? {
-            if zfile::is_zpg_file(&name)
+            if matches!(name_kind(&name), Some((Named::Form, _)))
                 && !claimed.contains(&name)
                 && vault::remove_file(dir.join(&name)).is_ok()
             {
@@ -3169,7 +3427,7 @@ impl Db {
             // writer has not heard yet too, is this call's answer as it is
             // `settle`'s.
             if self.lost.is_some() || self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
-                return self.settle();
+                return self.settle_work();
             }
             return Ok(());
         }
@@ -3177,12 +3435,12 @@ impl Db {
         // its (`Maint::z_step`): this waits for every partition to have
         // its form file or its reason.
         if matches!(self.maint, MaintHome::Away(_)) {
-            self.settle()?;
+            self.settle_work()?;
             self.maint_request(MaintAsk::ZSettle)?;
             return self.z_settle_end().map_err(crate::Error::from);
         }
         for _ in 0..ZSETTLE_ROUNDS {
-            self.settle()?;
+            self.settle_work()?;
             // The segments are held past the pin: a build is seconds, and a
             // pin held across one keeps every state a landing replaces
             // alive.
@@ -3244,7 +3502,11 @@ impl Db {
                         (Db::name_id(&seg.name), Db::name_end_seq(&seg.name))
                     {
                         let path = self.dir.join(zfile::zpg_name(id, end));
-                        if let Ok(w) = zfile::warm_file(&path, None, true) {
+                        let fits = match &self.maint {
+                            MaintHome::Here(m) => m.z_warm_fits(),
+                            MaintHome::Away(_) => true,
+                        };
+                        if let Ok(w) = zfile::warm_file(&path, None, fits) {
                             ev.warmed(&w);
                         }
                     }
@@ -3255,7 +3517,7 @@ impl Db {
                     self.z_give(seg);
                 }
             }
-            self.settle()?;
+            self.settle_work()?;
             let live: Vec<String> = {
                 let _op = self.op();
                 self.segs()
@@ -3398,6 +3660,23 @@ impl Db {
         Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_RENAME, on);
     }
 
+    /// A test's: while `on`, a build that has ended, or failed, waits
+    /// before the segment work takes it in (`ZHOLD_END`). Lifted before
+    /// any settle of the form or the close, which wait for the build.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_zpage_end(&self, on: bool) {
+        Db::set_zhold(&self.shared.zbuild_hold, ZHOLD_END, on);
+    }
+
+    /// Whether a build that has ended is parked there.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn zpage_end_held(&self) -> bool {
+        let h = self.shared.zbuild_hold.load(AtomicOrdering::Acquire);
+        (h >> ZHOLD_WAITING) & h & ZHOLD_END != 0
+    }
+
     /// Whether the builder's thread is parked at one of the holds. A test
     /// that lands something under a hold waits for this first: a build
     /// that has started is in its pages until it reaches the rename, and a
@@ -3451,6 +3730,7 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn zpage_form_files(&self) -> Vec<(String, u64, usize, bool)> {
+        self.await_landing();
         let _op = self.look();
         self.segs()
             .iter()

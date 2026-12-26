@@ -17,7 +17,8 @@
 # or its drop, which the library's own tests hold, and what the sanitizer's
 # word on leaks would add is open (ROADMAP.md). A data race and a use after free have titles
 # of their own, the tests print `ok` past either, and either fails. It fails
-# too where a binary's tests fail, and where one ran no test or printed no
+# too where a binary's tests fail, where the sanitizer's own runtime does
+# (scripts/sanbins.py), and where one ran no test or printed no
 # result ("did not run" is a failure, not a pass).
 #
 # The red inputs first, in a copy of the tree: the lean read's copy made a
@@ -195,7 +196,12 @@ set -- \
   "lib::db::pager::tests::the_child_reads_through_a_cache_of_locked_pages=$locked" \
   "lib::db::pager::tests::a_process_that_locks_its_memory_gets_the_caches_back=$locked" \
   "lib::db::room_order::*=$litmus" \
+  "lib::db::threading::a_forked_childs_drop_waits_for_no_lock_held_at_the_fork=$fork" \
+  "lib::db::threading::a_forked_child_frees_nothing_its_parent_had_replaced=$fork" \
+  "lib::db::threading::a_forked_childs_drop_leaves_the_memo_and_a_handed_table=$fork" \
   "resident=it measures what the allocator's trim returns, and the sanitizer has its own allocator" \
+  "handle_memos=its bound is on the process's anonymous bytes, which hold the sanitizer's own memory" \
+  "trims=$trim" \
   "db::a_cache_kept_to_fit_gives_the_allocator_back*=$trim" \
   "db::the_segment_work_goes_on_while_a_trim_is_in_progress=$trim" \
   "lock::a_forked_childs_copy_of_a_store_is_refused_and_takes_nothing_of_its_parents=$fork" \

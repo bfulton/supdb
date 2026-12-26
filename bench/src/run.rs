@@ -1414,7 +1414,6 @@ fn counters_line(
             "fill_passes",
             "fill_cuts",
             "ahead_skip_cold",
-            "upkeep_partial",
             "upkeep_skipped",
             "upkeep_passes",
             "forms_rebased",
@@ -3502,6 +3501,9 @@ enum Kept {
     Apart,
     /// It read under nothing by more than the controls agree to.
     UnderNothing,
+    /// The files the store removed were still being given back when they were
+    /// counted (`held_still`).
+    GivingBack,
 }
 
 impl Kept {
@@ -3510,6 +3512,7 @@ impl Kept {
             Kept::Bytes(_) => None,
             Kept::Apart => Some("the last two rewrites with nothing held grew it apart"),
             Kept::UnderNothing => Some("the snapshot kept less than nothing"),
+            Kept::GivingBack => Some("still giving files back"),
         }
     }
 }
@@ -5023,12 +5026,68 @@ fn beside_rewrite_priced(
     e.sync()?;
     e.settle()?;
     let (mut got, device, _) = device_bytes(e, (&at, dev.as_ref()), true, |e| {
-        let got = beside_rewrite(e, arm, size, plan, payload, counting)?;
+        let got = beside_rewrite_counted(e, arm, size, plan, payload, counting)?;
         e.sync()?;
         Ok(got)
     })?;
     let of = got.updates as f64 * (plan.keys.key_len() + plan.value_size) as f64;
     got.device_bpb = device.map(|w| w.device as f64 / of);
+    Ok(got)
+}
+
+/// `beside_rewrite` with the store's counters around the pass under
+/// `SUPDB_LAG_COUNTERS`, as around a lag point.
+fn beside_rewrite_counted(
+    e: &mut dyn Engine,
+    arm: &str,
+    size: u64,
+    plan: &Plan,
+    payload: &Payload,
+    counting: &mut Counting<'_>,
+) -> Result<Beside, String> {
+    let watched = std::env::var_os("SUPDB_LAG_COUNTERS").is_some().then(|| {
+        (
+            e.counters(),
+            lag_majflt(),
+            minflt_of("supdb-upkeep"),
+            minflt_self(),
+        )
+    });
+    let got = beside_rewrite(e, arm, size, plan, payload, counting)?;
+    if let Some((k0, mf0, up0, main0)) = watched {
+        let mf1 = lag_majflt();
+        let k1 = e.counters();
+        counters_line(
+            "lagcounters",
+            arm,
+            BESIDE_WORKLOAD,
+            (
+                minflt_of("supdb-upkeep").saturating_sub(up0),
+                minflt_self().saturating_sub(main0),
+            ),
+            (got.secs * 1e3, got.secs * 1e3),
+            &k0,
+            &k1,
+        );
+        census_line("lagcensus", arm, BESIDE_WORKLOAD, e, true);
+        let of =
+            |c: &[(&str, f64)], n: &str| c.iter().find(|(k, _)| *k == n).map_or(0.0, |(_, v)| *v);
+        let d = |n: &str| of(&k1, n) - of(&k0, n);
+        eprintln!(
+            "besideforms {arm} abandons {:.0} unscanned {:.0} trims {:.0} settle_off {:.0} settle_far {:.0} \
+             settle_noroom {:.0} settle_notdue {:.0} | majflt up {} maint {} main {}",
+            d("upkeep_abandons"),
+            d("upkeep_abandons_unscanned"),
+            d("forms_trims"),
+            d("settle_off"),
+            d("settle_far"),
+            d("settle_noroom"),
+            d("settle_notdue"),
+            mf1[0].saturating_sub(mf0[0]),
+            mf1[1].saturating_sub(mf0[1]),
+            mf1[2].saturating_sub(mf0[2]),
+        );
+    }
     Ok(got)
 }
 
@@ -5716,8 +5775,8 @@ fn one_pass(
     }
     // What the loaded store occupies, read after the read pass and outside
     // every clock: reads write nothing, so it is the load's store, and the
-    // work the load's `sync` left standing -- supdb's seal answered at its
-    // readable landing, its fsyncs and manifest slot to come -- has had the
+    // work the load's `sync` left standing -- supdb's flush answered with its
+    // seal's files written, their fsyncs and manifest slot to come -- has had the
     // pass to land, where read straight after the `sync` it was read before
     // the slot and with the log the slot retires. Whether any stood still
     // is recorded beside it (`read_seal_in_flight` and the rest).
@@ -6363,6 +6422,14 @@ fn one_pass(
         let (timed, timed_s, read_p99_us) = read(reads.min(LATENCY_READS), true)?;
         let latency = latency_phase(workload);
         counting.end(c2, &latency, "", None, timed, timed_s);
+        // This store's own: the counters above are the first store's.
+        for (name, n) in e.counters() {
+            match (workload, name) {
+                (MULTI_WORKLOAD, "fills") => counters.push(("multi_fills", n)),
+                (MULTI_WORKLOAD, "fill_ends") => counters.push(("multi_fill_ends", n)),
+                _ => {}
+            }
+        }
         *slot = Some(Multi {
             appends_s: values as f64 / append_s,
             reads_s: made as f64 / read_s,
@@ -7005,6 +7072,28 @@ pub(crate) const HOLD_SLACK: f64 = 0.05;
 /// between two rewrites of one store.
 const HOLD_SLACK_MEMORY: f64 = 0.5;
 
+/// The looks `held_still` takes at most, a millisecond apart.
+const HELD_LOOKS: usize = 100;
+
+/// The bytes of the files a store removed and still holds, once it gives no
+/// more of them back: supdb's own thread lets go the last mapping of a file a
+/// merge replaced, and `settle` does not wait for it. None are left, or what
+/// is left stood still for the second half of `HELD_LOOKS` looks; `None` where
+/// it did not.
+fn held_still(look: &mut dyn FnMut() -> u64) -> Option<u64> {
+    let (mut now, mut same) = (look(), 0);
+    for _ in 1..HELD_LOOKS {
+        if now == 0 {
+            return Some(0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let next = look();
+        same = if next == now { same + 1 } else { 0 };
+        now = next;
+    }
+    (now == 0 || same >= HELD_LOOKS / 2).then_some(now)
+}
+
 /// What a snapshot held across a rewrite of the store keeps, on the store
 /// the lag sweep leaves: the store rewritten, every key updated once in key
 /// order in the plan's batches, with nothing held (the control) until two
@@ -7020,7 +7109,7 @@ const HOLD_SLACK_MEMORY: f64 = 0.5;
 /// scanned by one entry: supdb keeps the tables its landings replaced until
 /// the writer's upkeep looks at them, which it does for a scan. It is the
 /// bytes of its files on disk, with the files it removed and still holds open
-/// or mapped (`held_deleted_bytes`) and less what it may write again
+/// or mapped (`held_deleted_bytes`, `held_still`) and less what it may write again
 /// (`Engine::reusable_bytes`), and the process's anonymous bytes after the
 /// allocator's free pages are given back. The cell is what the held rewrite
 /// grew the footprint by less what the last control did, per byte stored. An
@@ -7039,9 +7128,24 @@ fn snapshot_hold(
     plan: &Plan,
     payload: &Payload,
 ) -> Result<Option<SnapshotHeld>, String> {
+    let look = &mut || held_deleted_bytes(dir);
+    snapshot_hold_by(e, arm, look, size, km, plan, payload)
+}
+
+/// `snapshot_hold` with the count of the files removed and held given.
+#[allow(clippy::too_many_arguments)]
+fn snapshot_hold_by(
+    e: &mut dyn Engine,
+    arm: &str,
+    look: &mut dyn FnMut() -> u64,
+    size: u64,
+    km: &KeyMap,
+    plan: &Plan,
+    payload: &Payload,
+) -> Result<Option<SnapshotHeld>, String> {
     by_width!(
         plan.keys.key_len(),
-        snapshot_hold_w::<N>(e, arm, dir, size, km, plan, payload)
+        snapshot_hold_w::<N>(e, arm, look, size, km, plan, payload)
     )
 }
 
@@ -7050,7 +7154,7 @@ fn snapshot_hold(
 fn snapshot_hold_w<const N: usize>(
     e: &mut dyn Engine,
     arm: &str,
-    dir: &Path,
+    look: &mut dyn FnMut() -> u64,
     size: u64,
     km: &KeyMap,
     plan: &Plan,
@@ -7061,7 +7165,8 @@ fn snapshot_hold_w<const N: usize>(
         Some(hold) => drop(hold),
         None => return Ok(None),
     }
-    let settled = |e: &mut dyn Engine| -> Result<[i64; 2], String> {
+    let mut giving_back = false;
+    let mut settled = |e: &mut dyn Engine| -> Result<[i64; 2], String> {
         e.sync()?;
         e.settle()?;
         e.compact()?;
@@ -7069,8 +7174,10 @@ fn snapshot_hold_w<const N: usize>(
         km.key_into(0, &mut first);
         e.range(&first, 1)?;
         e.settle()?;
+        let held = held_still(look);
+        giving_back |= held.is_none();
         release_freed_memory();
-        let disk = (e.size_bytes() + held_deleted_bytes(dir)) as i64 - e.reusable_bytes()? as i64;
+        let disk = (e.size_bytes() + held.unwrap_or(0)) as i64 - e.reusable_bytes()? as i64;
         Ok([disk, anon_resident_bytes().unwrap_or(0) as i64])
     };
     let mut vrng = Rng::new(0x5A9);
@@ -7129,7 +7236,11 @@ fn snapshot_hold_w<const N: usize>(
         }
     };
     let held = SnapshotHeld {
-        disk: kept(0),
+        disk: if giving_back {
+            Kept::GivingBack
+        } else {
+            kept(0)
+        },
         memory: kept(1),
     };
     let line = |i: usize, kept: Kept| {
@@ -12343,6 +12454,10 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let mut e = engines::open(arm, &dir, 1).unwrap();
             load(e.as_mut(), size, &plan, &payload, Batch::flush, |i| i).unwrap();
+            // Asked before the reads, as the runner's pass asks it: supdb
+            // answers once the load's segment has landed, and a read before
+            // that is of the table, which no form or index serves.
+            e.memtable_entries();
             // The threads' own counters are Linux's `/proc` files, read by
             // the runner only for a bounded pass, whose bound is a
             // cgroup's; elsewhere the pass counts nothing, as the runner's
@@ -13990,6 +14105,8 @@ mod tests {
         /// When each batch came.
         at: Vec<Instant>,
         freshened: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        /// The batch that waits until the reader has asked, where one does.
+        awaits: Option<u64>,
     }
 
     /// What a read and a batch of a `Rewriting` read of the device, far
@@ -14049,8 +14166,16 @@ mod tests {
                 (0, _) => 2,
                 (slow, _) => slow,
             };
-            std::thread::sleep(std::time::Duration::from_millis(ms));
-            Ok(())
+            // The batch a test names waits for the reader to have taken a
+            // commit, however late its thread runs, and a minute at most.
+            let t = Instant::now();
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(ms));
+                let taken = self.freshened.load(std::sync::atomic::Ordering::Relaxed) > 0;
+                if taken || self.awaits != Some(self.batches) || t.elapsed().as_secs() >= 60 {
+                    return Ok(());
+                }
+            }
         }
         fn get(&mut self, _: &[u8]) -> engines::Res<usize> {
             if self.calls.last() != Some(&"read") {
@@ -14093,6 +14218,7 @@ mod tests {
             calls: Vec::new(),
             at: Vec::new(),
             freshened: Default::default(),
+            awaits: None,
         }
     }
 
@@ -14107,6 +14233,7 @@ mod tests {
         plan.min_pass_secs = 0.0;
         let payload = Payload::new(100, 0.5, 0xE1);
         let mut e = rewriting(100, false);
+        e.awaits = Some(6);
         let mut counting = Counting::new(None, Path::new("."), None).unwrap();
         let b = beside_rewrite(&mut e, "rewriting", 5_500, &plan, &payload, &mut counting).unwrap();
         assert_eq!(
@@ -15492,6 +15619,75 @@ mod tests {
         assert!(cell(&mut none).is_none());
         assert_eq!(none.records, 0, "nothing rewritten");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The files a store removed are counted once it gives no more of them
+    /// back: those let go a look after another are no part of the cell, one
+    /// that stays is, and where they are still going at the last look the cell
+    /// is left out in a word of its own, never read early.
+    #[test]
+    fn the_snapshot_cell_waits_for_the_files_a_store_gives_back() {
+        let mut plan = Plan::new(Scale::Quick, vec![], 30_000, 4);
+        plan.batch = 100;
+        let payload = Payload::new(plan.value_size, plan.compress, 0xE3);
+        let size = GROWING_KEYS;
+        let km = plan.keymap(size);
+        let stored = (size * (KEY_SIZE + plan.value_size) as u64) as f64;
+        // What the looks after a rewrite find, by the look: `held` whether a
+        // snapshot is.
+        let cell = |found: fn(usize, bool) -> u64| {
+            let mut e = growing(|_, _| (0, 0));
+            let held = e.held.clone();
+            let mut looks = 0;
+            let mut look = || {
+                let at = found(looks, held.load(std::sync::atomic::Ordering::SeqCst));
+                looks = if at == 0 { 0 } else { looks + 1 };
+                at
+            };
+            snapshot_hold_by(&mut e, "growing", &mut look, size, &km, &plan, &payload)
+                .unwrap()
+                .expect("a cell")
+                .disk
+        };
+        let whole = Kept::Bytes((1 << 20) as f64 / stored);
+        // Given back over seven looks with nothing held; under the hold what
+        // the snapshot keeps stays.
+        let got = cell(|n, held| match (n, held) {
+            (_, true) => (1 << 20) + (7u64.saturating_sub(n as u64) << 20),
+            (n, false) => 7u64.saturating_sub(n as u64) << 20,
+        });
+        assert_eq!(got, whole);
+        // Going at every look, to the last.
+        let got = cell(|n, _| (1 << 30) - n as u64);
+        assert_eq!(got, Kept::GivingBack);
+        let left = SnapshotHeld {
+            disk: got,
+            memory: Kept::Bytes(0.0),
+        };
+        let why: Vec<_> = left.left_out().collect();
+        assert_eq!(
+            why,
+            [("kept_disk_bytes_per_byte", "still giving files back")]
+        );
+        // The looks' two ends: still for the second half, and for less.
+        let still = |from: usize| {
+            let mut n = 0;
+            held_still(&mut || {
+                n += 1;
+                1 + from.saturating_sub(n) as u64
+            })
+        };
+        assert_eq!(still(HELD_LOOKS / 2), Some(1));
+        assert_eq!(still(HELD_LOOKS / 2 + 1), None);
+        let mut one = 0;
+        assert_eq!(
+            held_still(&mut || {
+                one += 1;
+                0
+            }),
+            Some(0)
+        );
+        assert_eq!(one, 1, "nothing held is waited for by no look more");
     }
 
     /// The files a store removed and holds: one held open is counted by its
