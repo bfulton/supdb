@@ -30,7 +30,7 @@ fn the_state_is_shared_and_the_handle_is_sent() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_forked_childs_drop_waits_for_no_lock_held_at_the_fork() {
-    let d = std::env::temp_dir().join(format!("supdb-next-fork-locks-{}", std::process::id()));
+    let d = crate::scratch::path("fork-locks");
     let _ = std::fs::remove_dir_all(&d);
     let opts = super::Options {
         direct_ingest: true,
@@ -57,7 +57,7 @@ fn a_forked_childs_drop_waits_for_no_lock_held_at_the_fork() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_forked_child_frees_nothing_its_parent_had_replaced() {
-    let d = std::env::temp_dir().join(format!("supdb-next-fork-retired-{}", std::process::id()));
+    let d = crate::scratch::path("fork-retired");
     let _ = std::fs::remove_dir_all(&d);
     let opts = super::Options {
         seal_bytes: 64 << 20,
@@ -133,7 +133,7 @@ fn a_forked_child_frees_nothing_its_parent_had_replaced() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_forked_childs_drop_of_a_handle_that_wrote_waits_for_nothing() {
-    let d = std::env::temp_dir().join(format!("supdb-next-fork-wrote-{}", std::process::id()));
+    let d = crate::scratch::path("fork-wrote");
     let _ = std::fs::remove_dir_all(&d);
     let opts = super::Options {
         share_on_write: true,
@@ -165,7 +165,7 @@ fn a_forked_childs_drop_of_a_handle_that_wrote_waits_for_nothing() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_forked_childs_drop_leaves_the_memo_and_a_handed_table() {
-    let d = std::env::temp_dir().join(format!("supdb-next-fork-memo-{}", std::process::id()));
+    let d = crate::scratch::path("fork-memo");
     for memo in [true, false] {
         let _ = std::fs::remove_dir_all(&d);
         let opts = super::Options {
@@ -203,7 +203,7 @@ fn a_forked_childs_drop_leaves_the_memo_and_a_handed_table() {
 #[test]
 fn a_forked_child_gives_up_what_was_handed_over() {
     use super::snapshot_ends::{form_swept, hold_frees, threaded};
-    let d = std::env::temp_dir().join(format!("supdb-next-fork-given-{}", std::process::id()));
+    let d = crate::scratch::path("fork-given");
     let _ = std::fs::remove_dir_all(&d);
     let db = super::Db::create(&d, threaded()).unwrap();
     let sh = db.shared.clone();
@@ -321,7 +321,7 @@ impl HasStore for (&super::Db, &super::Reader) {
 /// none of what it was making. The parent's writer goes on.
 #[test]
 fn a_forked_childs_segment_writer_waits_for_no_helper() {
-    let d = std::env::temp_dir().join(format!("supdb-next-fork-helper-{}", std::process::id()));
+    let d = crate::scratch::path("fork-helper");
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     let o = super::SegmentOptions {
@@ -566,7 +566,7 @@ fn no_thread_of_a_store_runs_past_its_close_or_its_drop() {
     .enumerate()
     {
         let what = format!("close {close}, forms {zpages:?}");
-        let d = std::env::temp_dir().join(format!("supdb-next-past-{n}-{}", std::process::id()));
+        let d = crate::scratch::path(&format!("past-{n}"));
         let _ = std::fs::remove_dir_all(&d);
         let opts = Options {
             publish_in_background: true,
@@ -656,7 +656,7 @@ fn no_thread_of_a_store_runs_past_its_close_or_its_drop() {
 fn a_crash_waits_for_the_trim_thread() {
     use super::AtomicOrdering::SeqCst;
     use std::sync::atomic::AtomicBool;
-    let d = std::env::temp_dir().join(format!("supdb-next-crash-trim-{}", std::process::id()));
+    let d = crate::scratch::path("crash-trim");
     let _ = std::fs::remove_dir_all(&d);
     let opts = super::Options {
         publish_in_background: true,
@@ -701,7 +701,7 @@ fn a_crash_waits_for_the_trim_thread() {
 #[cfg(debug_assertions)]
 fn a_standing_snapshot_is_no_threads_pin() {
     use super::{pager, Db, Options, Reader};
-    let d = std::env::temp_dir().join(format!("supdb-next-snap-pin-{}", std::process::id()));
+    let d = crate::scratch::path("snap-pin");
     let _ = std::fs::remove_dir_all(&d);
     let mut db = Db::create(&d, Options::default()).unwrap();
     db.put(b"k", b"v");

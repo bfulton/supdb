@@ -327,7 +327,7 @@ fn a_log_header_the_device_refuses_is_an_error_and_a_short_one_is_not() {
 /// closed before it.
 #[test]
 fn a_loose_file_chained_names_the_commits_it_named() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-chain-named-{}", std::process::id()));
+    let dir = crate::scratch::path("chain-named");
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(
         &dir,
@@ -363,7 +363,7 @@ fn a_loose_file_chained_names_the_commits_it_named() {
 /// last life's header stands under no log file's name.
 #[test]
 fn a_recycled_file_is_headed_before_it_is_named() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-walhead-{}", std::process::id()));
+    let dir = crate::scratch::path("walhead");
     let _ = std::fs::remove_dir_all(&dir);
     let (spare, path) = (dir.join("spare-00000001"), dir.join("wal-00000007"));
     // A directory under the log's name: the rename onto it fails.
@@ -388,10 +388,7 @@ fn a_recycled_file_is_headed_before_it_is_named() {
 /// takes the older file's tail leaves a gap before the new one.
 #[test]
 fn a_file_begun_past_an_older_loose_one_is_loose() {
-    let dir = std::env::temp_dir().join(format!(
-        "supdb-next-loose-past-empty-{}",
-        std::process::id()
-    ));
+    let dir = crate::scratch::path("loose-past-empty");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         sync: SyncPolicy::EveryN(u32::MAX),
@@ -416,7 +413,7 @@ fn a_file_begun_past_an_older_loose_one_is_loose() {
 /// A buffered store that seals nothing by itself, for the tests of what a
 /// rotation leaves loose.
 fn loose_store(name: &str, opts: Options) -> (PathBuf, Db) {
-    let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let dir = crate::scratch::path(name);
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         sync: SyncPolicy::EveryN(u32::MAX),
@@ -656,7 +653,7 @@ fn a_flush_lets_go_of_the_log_files_left_loose() {
 #[test]
 #[cfg(all(target_os = "linux", feature = "cipher"))]
 fn an_open_under_a_cipher_cuts_its_frames_only_where_a_record_may_stand_past() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-walcut-{}", std::process::id()));
+    let dir = crate::scratch::path("walcut");
     let opts = || Options {
         encryption: Encryption::Cipher(vault::tests::cipher(3)),
         direct_ingest: false,
@@ -794,7 +791,7 @@ fn a_record_written_in_one_reservation_is_the_frame_grown() {
 }
 
 fn held_log(name: &str) -> (PathBuf, Wal) {
-    let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let dir = crate::scratch::path(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("wal-00000007");
@@ -837,7 +834,7 @@ fn replayed(path: &Path, from: u64) -> Result<Vec<String>> {
 /// Each kind after the ones this release writes, paged or not.
 #[test]
 fn a_log_of_a_kind_this_release_does_not_read_is_refused_as_maybe_a_newer_releases() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-wal-unread-{}", std::process::id()));
+    let dir = crate::scratch::path("wal-unread");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("wal-00000007");
@@ -919,7 +916,7 @@ fn log_of(path: &Path, batches: &[&[Frame]]) -> Vec<u8> {
 /// is the log's end, as any byte there is.
 #[test]
 fn a_frame_of_a_kind_this_release_does_not_read_is_judged_by_its_batch() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-wal-kind-{}", std::process::id()));
+    let dir = crate::scratch::path("wal-kind");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("wal-00000007");
@@ -1111,7 +1108,7 @@ fn a_word_of_what_is_covered_that_fails_is_laid_again() {
 /// of any of it is then refused and not read as the log's end.
 #[test]
 fn an_open_knows_durable_what_it_replayed() {
-    let d = std::env::temp_dir().join(format!("supdb-next-wal-replayed-{}", std::process::id()));
+    let d = crate::scratch::path("wal-replayed");
     let _ = std::fs::remove_dir_all(&d);
     let opts = || Options {
         sync: SyncPolicy::EveryN(1000),
@@ -1254,7 +1251,7 @@ fn a_holding_log_moves_what_it_holds_behind_a_larger_drop() {
 /// the run follow it.
 #[test]
 fn a_run_with_no_seed_and_no_note_is_placed_by_its_piece_before_chained_frames() {
-    let d = std::env::temp_dir().join(format!("supdb-next-unseeded-{}", std::process::id()));
+    let d = crate::scratch::path("unseeded");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         sync: SyncPolicy::Always,

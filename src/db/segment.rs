@@ -1820,7 +1820,7 @@ mod long_names {
     /// piece by piece: the pieces promoted, the partitions' fences, and
     /// whether every key reads its value.
     fn load(name: &str, collide: bool) -> (u64, Vec<PartitionRange>, bool) {
-        let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+        let dir = crate::scratch::path(name);
         let dir = dir.canonicalize().unwrap_or(dir);
         let _ = std::fs::remove_dir_all(&dir);
         if collide {

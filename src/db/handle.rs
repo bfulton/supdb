@@ -1739,8 +1739,7 @@ mod store_lock_tests {
     /// refused, as one open of a store refuses another.
     #[test]
     fn a_lock_taken_on_a_file_unlinked_before_its_flock_is_taken_again() {
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-lock-unlinked-{}", std::process::id()));
+        let dir = crate::scratch::path("lock-unlinked");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (opened, at_seam) = std::sync::mpsc::channel::<()>();
@@ -1801,8 +1800,7 @@ mod store_lock_tests {
     #[test]
     fn a_put_back_leaves_a_directory_another_creation_is_in() {
         use crate::db::{put_back, Found};
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-lock-another-{}", std::process::id()));
+        let dir = crate::scratch::path("lock-another");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let made = Found {
@@ -1826,8 +1824,7 @@ mod store_lock_tests {
     #[test]
     fn a_put_back_leaves_a_file_another_program_made_meanwhile() {
         use crate::db::{put_back, Found};
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-lock-beside-{}", std::process::id()));
+        let dir = crate::scratch::path("lock-beside");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let made = Found {
@@ -1852,8 +1849,7 @@ mod store_lock_tests {
     #[test]
     fn a_put_back_that_leaves_a_slot_marks_the_directory() {
         use crate::db::{put_back, Found};
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-lock-marked-{}", std::process::id()));
+        let dir = crate::scratch::path("lock-marked");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let made = Found {
@@ -1878,8 +1874,7 @@ mod store_lock_tests {
     #[cfg(unix)]
     #[test]
     fn a_forked_childs_drop_leaves_its_parents_lock() {
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-lock-child-{}", std::process::id()));
+        let dir = crate::scratch::path("lock-child");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let lock = StoreLock::take(&dir).unwrap();

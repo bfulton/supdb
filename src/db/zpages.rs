@@ -10272,8 +10272,7 @@ mod tests {
     // ---- images out of real segments ------------------------------------
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("supdb-next-zpages-{name}-{}", std::process::id()));
+        let d = crate::scratch::path(&format!("zpages-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

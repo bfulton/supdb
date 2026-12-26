@@ -657,7 +657,7 @@ block cache keeps merged copies of what scans read.
 | `src/not_lent.rs` | calls that must not compile |
 | `src/error.rs` | the error and its kinds |
 | `src/sync.rs` | atomics, std's or loom's |
-| `src/litmus.rs` | litmus tests' rounds |
+| `src/litmus.rs`, `src/scratch.rs` | tests' helpers |
 | `src/format.rs` | the superblock's fixed quantities |
 | `src/bytes.rs` | the byte source a reader reads through |
 | `src/blob.rs` | the reader of a segment, over any byte source |

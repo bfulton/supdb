@@ -83,7 +83,7 @@ fn reads(db: &Db, want: &BTreeMap<Vec<u8>, u64>, when: &str) {
 /// after it none.
 #[test]
 fn a_pair_of_one_id_opens_reads_and_stops_costing_once_one_retires() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-twin-ids-{}", std::process::id()));
+    let dir = crate::scratch::path("twin-ids");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut db = Db::create(&dir, opts()).unwrap();

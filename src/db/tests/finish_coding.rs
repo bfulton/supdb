@@ -11,8 +11,7 @@ use super::*;
 /// built it.
 #[test]
 fn a_finish_build_records_the_coding_the_builds_ahead_record_for_its_plan() {
-    let base =
-        std::env::temp_dir().join(format!("supdb-next-finish-coding-{}", std::process::id()));
+    let base = crate::scratch::path("finish-coding");
     let _ = std::fs::remove_dir_all(&base);
     let (store, segs) = (base.join("store"), base.join("segs"));
     std::fs::create_dir_all(&segs).unwrap();
@@ -123,7 +122,7 @@ fn a_finish_build_records_the_coding_the_builds_ahead_record_for_its_plan() {
 /// and the build ends.
 #[test]
 fn the_end_of_a_finish_build_wakes_its_waiters() {
-    let base = std::env::temp_dir().join(format!("supdb-next-finish-wake-{}", std::process::id()));
+    let base = crate::scratch::path("finish-wake");
     let _ = std::fs::remove_dir_all(&base);
     let (store, segs) = (base.join("store"), base.join("segs"));
     std::fs::create_dir_all(&segs).unwrap();
@@ -196,7 +195,7 @@ fn the_end_of_a_finish_build_wakes_its_waiters() {
 /// and its count stands.
 #[test]
 fn a_finish_build_that_said_it_ended_holds_the_store_under_its_count_alone() {
-    let base = std::env::temp_dir().join(format!("supdb-next-finish-end-{}", std::process::id()));
+    let base = crate::scratch::path("finish-end");
     let _ = std::fs::remove_dir_all(&base);
     let (store, segs) = (base.join("store"), base.join("segs"));
     std::fs::create_dir_all(&segs).unwrap();
@@ -272,7 +271,7 @@ fn a_finish_build_that_said_it_ended_holds_the_store_under_its_count_alone() {
 /// failed spawn is a stack no address space holds.
 #[test]
 fn a_finish_build_whose_spawn_fails_gives_its_slot_back() {
-    let base = std::env::temp_dir().join(format!("supdb-next-finish-spawn-{}", std::process::id()));
+    let base = crate::scratch::path("finish-spawn");
     let _ = std::fs::remove_dir_all(&base);
     let (store, segs) = (base.join("store"), base.join("segs"));
     std::fs::create_dir_all(&segs).unwrap();
@@ -317,7 +316,7 @@ fn a_finish_build_whose_spawn_fails_gives_its_slot_back() {
 /// kept past its give-back (`Shared::finish_end_pause`) to widen that.
 #[test]
 fn a_close_joins_the_builds_at_a_merges_finish() {
-    let base = std::env::temp_dir().join(format!("supdb-next-finish-join-{}", std::process::id()));
+    let base = crate::scratch::path("finish-join");
     let _ = std::fs::remove_dir_all(&base);
     let (store, segs) = (base.join("store"), base.join("segs"));
     std::fs::create_dir_all(&segs).unwrap();
@@ -368,10 +367,7 @@ fn a_close_joins_the_builds_at_a_merges_finish() {
 /// segments, where the settle waits for the phase, and otherwise after,
 /// where it waits in the join.
 fn a_third_threads_stop_under_a_waiting_settle(tag: &str, before_names: bool) {
-    let dir = std::env::temp_dir().join(format!(
-        "supdb-next-third-stop-{tag}-{}",
-        std::process::id()
-    ));
+    let dir = crate::scratch::path(&format!("third-stop-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(&dir, Options::default()).unwrap();
     db.put(b"k", b"v");
@@ -502,10 +498,7 @@ fn a_third_threads_stop_while_a_settle_joins_a_seal_writes_no_slot() {
 /// queue: the merge's landing writes no slot and retires no input.
 #[test]
 fn a_third_threads_stop_while_a_settle_joins_a_merge_writes_no_slot() {
-    let dir = std::env::temp_dir().join(format!(
-        "supdb-next-third-stop-merge-{}",
-        std::process::id()
-    ));
+    let dir = crate::scratch::path("third-stop-merge");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         partition_bytes: Some(64 << 20),
@@ -608,8 +601,7 @@ fn a_third_threads_stop_while_a_settle_joins_a_merge_writes_no_slot() {
 #[test]
 fn a_builders_job_that_panics_is_said_ended() {
     for (kind, what) in [(1, "build"), (2, "warm")] {
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-z{what}-panic-{}", std::process::id()));
+        let dir = crate::scratch::path(&format!("z{what}-panic"));
         let _ = std::fs::remove_dir_all(&dir);
         let mut db = Db::create(
             &dir,
@@ -653,7 +645,7 @@ fn a_builders_job_that_panics_is_said_ended() {
 /// cancelled for the merge that took its partition too.
 #[test]
 fn the_builds_time_is_reported_to_the_selector() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-zspent-{}", std::process::id()));
+    let dir = crate::scratch::path("zspent");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         zpages: ZPages::Always,
@@ -709,7 +701,7 @@ fn the_builds_time_is_reported_to_the_selector() {
 /// as it has them: the conversion's of a decode, the census's of a fault.
 #[test]
 fn the_stride_forms_room_is_weighed_at_the_stores_own_prices() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-zprice-{}", std::process::id()));
+    let dir = crate::scratch::path("zprice");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         publish_in_background: false,
@@ -751,7 +743,7 @@ fn the_stride_forms_room_is_weighed_at_the_stores_own_prices() {
 /// retire them: a sleep with no deadline would keep them for good.
 #[test]
 fn a_store_at_rest_wakes_to_retire_the_form_files_it_kept() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-zretire-{}", std::process::id()));
+    let dir = crate::scratch::path("zretire");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         publish_in_background: false,
@@ -784,7 +776,7 @@ fn a_store_at_rest_wakes_to_retire_the_form_files_it_kept() {
 /// waited on it for good.
 #[test]
 fn a_finish_build_that_panics_gives_its_slot_back() {
-    let base = std::env::temp_dir().join(format!("supdb-next-finish-panic-{}", std::process::id()));
+    let base = crate::scratch::path("finish-panic");
     let _ = std::fs::remove_dir_all(&base);
     let (store, segs) = (base.join("store"), base.join("segs"));
     std::fs::create_dir_all(&segs).unwrap();

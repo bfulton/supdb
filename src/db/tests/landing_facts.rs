@@ -6,7 +6,7 @@ use super::*;
 /// a segment opened either way answers `may_hold` alike.
 #[test]
 fn the_writers_facts_are_the_walks() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-landing-facts-{}", std::process::id()));
+    let dir = crate::scratch::path("landing-facts");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let opts = Options::default();
@@ -257,7 +257,7 @@ fn the_block_a_hash_names_is_the_remainder_a_divide_gives() {
 #[cfg(all(feature = "cipher", target_os = "linux"))]
 #[test]
 fn a_first_slot_to_say_a_log_stands_hears_of_a_directory_sync_that_failed() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-log-said-{}", std::process::id()));
+    let dir = crate::scratch::path("log-said");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         publish_in_background: false,
@@ -294,7 +294,7 @@ fn a_first_slot_to_say_a_log_stands_hears_of_a_directory_sync_that_failed() {
 /// for the time its segments take to be durable.
 #[test]
 fn a_landed_table_is_let_go_before_its_segments_are_durable() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-letgo-{}", std::process::id()));
+    let dir = crate::scratch::path("letgo");
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(
         &dir,
@@ -344,7 +344,7 @@ fn a_landed_table_is_let_go_before_its_segments_are_durable() {
 /// table is let go ahead of the slot's sync.
 #[test]
 fn a_landed_table_is_let_go_before_the_slot_that_names_its_segments() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-letgo-slot-{}", std::process::id()));
+    let dir = crate::scratch::path("letgo-slot");
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(&dir, Options::default()).unwrap();
     for i in 0..5_000u32 {
