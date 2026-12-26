@@ -948,23 +948,29 @@ load,mixes --ops-div 1 --reps 2`, at `6658da4`.
 ### A store loaded beside scans in a container
 
 Three million keys of 100-byte values, some 350 MB of records, in a memory group
-of the size named, with nothing stated (`Options::memory_budget`) and no swap. In
-the first row the keys are written three times over at full speed, a commit a
-thousand, beside two handles that scan without a rest. In the second they are
-loaded once and settled, and then keys drawn at random are written at full speed
-for 50 seconds, a commit two hundred, beside two handles that rest a millisecond
-between scans. So the rows are not to be compared with each other. Medians, with
-the range over the runs; the peak is of the process's own memory, anonymous and
-shared. `bench/examples/beside_scans.rs` at `4b7543413`, the two rows by turns:
+of the size named and no swap. In the first row the keys are written three times
+over at full speed, a commit a thousand, beside two handles that scan without a
+rest. In the other two they are loaded once and settled, and then keys drawn at
+random are written at full speed for 50 seconds, a commit two hundred, beside
+two handles that rest a millisecond between scans. So the first row is not to be
+compared with the others. The first two state nothing
+(`Options::memory_budget`), and the third states 128 MiB. Medians, with the
+range, over the runs that finished; the peak is of the process's own memory,
+anonymous and shared. `bench/examples/beside_scans.rs`, the first two rows by
+turns at `4b7543413` and the third in a sitting of its own at `bab8981e4`:
 
 | Group | Options | Runs | Killed | Peak, MiB | Commits/s | Scans/s | Longest commit, s |
 |---|---|---|---|---|---|---|---|
 | 1,024 MiB | `passes 3000000 3 0 DIR 1000 2 0 0` | 24 | 0 | 804 (688-968) | 594 (479-698) | 8,899 (4,318-23,954) | 0.074 (0.052-0.378) |
 | 276 MiB | `writes 3000000 50 0 DIR` | 24 | 0 | 246 (219-271) | 834 (551-1,019) | 275 (240-433) | 0.387 (0.264-0.448) |
+| 276 MiB | `writes 3000000 50 128 DIR` | 24 | 3 | 261 (192-266) | 1,070 (890-1,140) | 95 (79-230) | 0.46 (0.11-0.66) |
 
 None killed in 24 runs still allows a rate of up to about one in eight. In the
 second row the process's own memory stood 5 MiB under the limit at its highest
 peak, the kernel's memory for it not counted.
+Three killed in 24 allow a rate of 3 in a hundred to a third, so the third row
+does not show more kills than the second. Taken in separate sittings, the two do
+not show either that a statement gives up scans for commits.
 
 ### The block cache's budget grows into the room
 
