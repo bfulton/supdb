@@ -1022,14 +1022,17 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   Done when what such a scan waits for is named by a count.
 - **Where a partition's first value lies.** Where its blocks outweigh its
   records a merge starts them on a page, so that a value of 1,024, 2,048 or
-  4,096 bytes stays within its pages. On some machines a scan whose caller
-  copies such values into a buffer a few bytes into a page is then several times
-  slower, and why is not known. Started one line past the page they read level
-  or better for a caller that copies, slightly slower at 1,024 bytes for one
-  that reads them in place, and every 4,096-byte value takes two pages, which a
-  point read of a cold store pays for. Done when the cause is named, the cold
-  read and a buffer the allocator maps on its own are timed, and the place is
-  chosen by them.
+  4,096 bytes stays within its pages. A scan whose caller copies such values
+  into a buffer a few bytes into a page can then be several times slower: at
+  4,096 bytes, four bytes in, 1,488 ns an entry against 232 with the order
+  before on one machine and 1,246 against 148 on another, but 249 against 195,
+  170 against 163 and 106 against 141 on three more
+  (`bench/examples/place_sweep.rs`, with `4096 25000 12 30`, at `57164504807a`).
+  Why is not known. Started one line past the page they read level or better for
+  a caller that copies, slightly slower at 1,024 bytes for one that reads them
+  in place, and every 4,096-byte value takes two pages, which a point read of a
+  cold store pays for. Done when the cause is named, the cold read and a buffer
+  the allocator maps on its own are timed, and the place is chosen by them.
 
 ### Performance past memory
 
