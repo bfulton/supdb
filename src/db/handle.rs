@@ -1467,6 +1467,9 @@ pub struct Db {
     /// The seal `hand_seal` hands next is a drain's whose answer will be
     /// asked early (`SealJob::early_hint`), read and cleared by it.
     pub(super) hand_early: bool,
+    /// How long a closing run's trailer waits for the writer's sync of the
+    /// run's file (`TRAILER_WAITS`), which a test lengthens.
+    pub(super) trailer_waits: std::time::Duration,
     /// The drain under way may be answered with its segments' sync owed
     /// (`Options::drain_answers_readable`): read while `draining` alone.
     pub(super) drain_early: bool,

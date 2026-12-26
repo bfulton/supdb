@@ -104,6 +104,58 @@ impl Drop for SealEnd {
     }
 }
 
+/// The longest a closing run's trailer waits for the writer's sync of the
+/// run's records (`Db::close_run`).
+///
+/// A device that answers the sync in less has it over first, and the sync
+/// does not take the trailer's bytes with it. One that takes longer is not
+/// waited for: the trailer's own sync comes after the records' either way,
+/// and written beside them it has less left to do.
+pub(super) const TRAILER_WAITS: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// The writer's side of a sync it makes of a file another thread is to write
+/// to (`sync_under_way`): that the sync is over is said where this is
+/// dropped, answered, failed or never made.
+pub(super) struct SyncUnderWay(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+/// The other thread's side: what its write waits for.
+pub(super) struct SyncAwaited(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+
+/// A sync about to be made, and the word that it is over.
+///
+/// One flag under one lock, set once and never taken back, with its waiter
+/// told under that lock: there is no order between two words here for a
+/// model to check.
+pub(super) fn sync_under_way() -> (SyncUnderWay, SyncAwaited) {
+    let word = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    (SyncUnderWay(word.clone()), SyncAwaited(word))
+}
+
+impl Drop for SyncUnderWay {
+    fn drop(&mut self) {
+        *self.0 .0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.0 .1.notify_one();
+    }
+}
+
+impl SyncAwaited {
+    pub(super) fn over(&self) -> bool {
+        *self.0 .0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Waits, parked, until the sync is over, `most` at the longest: whether
+    /// it is.
+    pub(super) fn wait(&self, most: std::time::Duration) -> bool {
+        let over = self.0 .0.lock().unwrap_or_else(|e| e.into_inner());
+        let (over, _) = self
+            .0
+             .1
+            .wait_timeout_while(over, most, |over| !*over)
+            .unwrap_or_else(|e| e.into_inner());
+        *over
+    }
+}
+
 /// `Shared::presync_seam`: the next presync fails (`Reader::fail_next_presync`).
 pub(super) const PRESYNC_FAIL: u8 = 1;
 /// `Shared::presync_seam`: the writer's presync waits (`Reader::hold_presync`).
