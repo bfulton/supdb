@@ -325,8 +325,10 @@ done
 if [ -n "$SUITE" ] && ! python3 - "$SRC/bench/src/engines.rs" "$HEAD_TREE/bench/src/engines.rs" <<'PY'
 import sys
 # The suite's per-operation items: a toggle starts in one of them, or they
-# are inlined into one. Each from its first line to its closing brace.
-ITEMS = ["static SINK:", "fn consume(", "fn supdb_get(", "fn supdb_range(",
+# are inlined into one. Each from its first line to its closing brace. What
+# only a value of another size than the suite's reaches (`consume_any`, the
+# thread's `SINK`) is none of them: no probe here has such a value.
+ITEMS = ["static SINK_BUF:", "fn consume(", "fn supdb_get(", "fn supdb_range(",
          "impl Engine for Supdb {/fn get(", "impl Engine for Supdb {/fn range(",
          "impl Engine for Supdb {/fn write_batch("]
 def item(text, spec):

@@ -45,6 +45,7 @@ pub mod proto;
 pub mod readme;
 pub mod row;
 pub mod run;
+mod sink;
 pub mod stats;
 pub mod v0;
 pub mod workload;

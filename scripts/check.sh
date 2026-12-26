@@ -629,7 +629,9 @@ for g in $groups; do
       # On the library built with its cipher (`cipher`): the test group runs
       # every test on the library as it ships, and this group and onefile
       # are where the tests of a store under a cipher run, each held to
-      # having run (`cipher_ran`).
+      # having run (`cipher_ran`). The library's own tests take no option
+      # from the switch: they are here for macOS, where no other group runs
+      # them on that build.
       # shellcheck disable=SC2046
       SUPDB_TEST_STRIDE=1 cargo test --profile checked --features cipher --no-fail-fast \
         --lib $(targets_but)
@@ -660,8 +662,10 @@ for g in $groups; do
       # store's directory. A group that fails leaves its stores to be read.
       one_tmp=$(mktemp -d "${TMPDIR:-/tmp}/supdb-onefile.XXXXXX")
       one_tmp=$(cd "$one_tmp" && pwd -P)
+      # The library's own tests take no option from the switch.
+      # shellcheck disable=SC2046
       TMPDIR="$one_tmp" SUPDB_TEST_ONEFILE=1 \
-        cargo test --profile checked --features cipher --no-fail-fast --lib $(targets_but)
+        cargo test --profile checked --features cipher --no-fail-fast $(targets_but)
       # The fault binary builds on a helper of its own (tests/durable.rs,
       # `base`), its one link to the switch: its count that a store it
       # builds is in one file, asked for by name, so a helper gone back to
@@ -1016,10 +1020,10 @@ for g in $groups; do
       # (scripts/costs.py).
       python3 scripts/costs.py --red || exit 1
       python3 scripts/costs.py || exit 1
-      # The second reader, written from docs/layout.md alone, reads every
-      # checked-in store in the clear to what its expected.txt says, its red
-      # inputs (a segment's key section, or its extension, damaged) first
-      # (scripts/layout.py).
+      # The second reader, written from docs/layout.md alone, reads each
+      # checked-in store in the clear that has an expected.txt to what that
+      # says, its red inputs (a segment's key section, or its extension,
+      # damaged) first (scripts/layout.py).
       for f in tests/data/v4/*/ tests/data/v0.1.0/*-clear/; do
         python3 scripts/layout.py --red "$f" || exit 1
         python3 scripts/layout.py "$f" || exit 1

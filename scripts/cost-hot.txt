@@ -149,7 +149,6 @@ supdb::db::zlz4::
 # where a landing takes the step without the call: the bounds are the run's
 # eight landings of each.
 ~land: supdb::db::Maint::step_front 0.013
-~land: supdb::db::Maint::land_front 0.0037
 # The writer's end of an operation, which is `Reader::leave`'s where the compiler
 # leaves it out of line: it asks what has retired, and a merge beside it decides
 # at how many of the operations something has. One build's runs of `merge` were
@@ -540,7 +539,7 @@ scan_at_probe::scans
 # by the store's segments.
 +scan_long,scan_long_z,scan_long_s: supdb::db::Reader::first_reaching 60.1
 +scan_long,scan_long_z,scan_long_s: supdb::db::Reader::scan_enters 54.2
-+scan_long,scan_long_z,scan_long_s: supdb::db::Reader::advise_scan 29.1
++scan_long,scan_long_z,scan_long_s: supdb::db::Reader::advise_scan 31.2
 # The walk over unsealed keys that no partition holds asks what it asked, in
 # the same order, in 159 instructions a key for 155: four values are read back
 # from the stack that stood in registers. Of five changes to the function each
@@ -1335,3 +1334,218 @@ scan_at_probe::scans
 +load_buffered: supdb::db::Db::maint_request 0.0109
 +land_many: supdb::db::Maint::start_compact 0.0911
 +land_many: supdb::db::Maint::open_placed 0.0728 adds
+# A reading of the memory says whether its limit is a group's
+# (`zselect::Budget::grouped`), a word more in what each reading hands on:
+# 54 more a landing. And a block given back asks whether the kernel has
+# refused one before it (`blocks::unmap_refused`).
++land: supdb::db::Shared::budget_of 0.0045 adds
++land_many: supdb::db::Shared::budget_of 0.0098 adds
++land: supdb::db::blocks::free 0.004
++land_many: supdb::db::blocks::free 0.0075
+# A walk of a partition's bounds asks whether it is an upkeep pass's, which
+# looks as it goes (`build::BoundsLook`): once a walk.
++land_many: supdb::db::BlockTable::snap_at 0.22 adds
++land_many: supdb::db::BuildCtx::snap_bounds 0.44 adds
++land_many: supdb::db::BuildCtx::table_bounds 0.11 adds
++land_many: supdb::db::Reader::make_table 0.037 adds
+# The settled head of the joined branches, counted once against its base
+# (`cost.yml`): what its functions gain that no line above allows, by what it
+# buys. Where a line above names the function, the gains of two branches met
+# in it, or its body stands in its caller.
+# What the probe and the suite hold of the reads and the scans inlined into
+# them: `Reader::scan`, whose lines above are of when it stood by itself. The
+# scans count 1,110 and 21,667 fewer in all, and the round 30 fewer an
+# operation.
++scan: supdb_bench::engines::supdb_range 14.2
++scan_long: supdb_bench::engines::supdb_range 22.1
++work: work_probe::round 15.8 adds
+# The walk of a form's groups, and out of line of it the walk of what is no
+# block group, which returns to it at a limit: 13 more a short scan and 286 a
+# long one than the branches that changed it counted apart, where the two
+# scans count 6,497 and 10,931 fewer; 3 more a scan of stride arrays.
++scan_z: supdb::db::zfile::ZCursor::walk_impl 13.5 adds
++scan_long_z: supdb::db::zfile::ZCursor::walk_impl 288 adds
++scan_long_z: supdb::db::zfile::ZCursor::walk_off_block 0.0853
++scan_s,scan_long_s: supdb::db::zfile::ZCursor::walk_off_block 3 adds
+# A read and a scan ask the state which pieces lie over a partition, and are
+# given those alone where some piece reaches over several: 20 a scan over
+# many partitions, and 5 a read past the memtable. What it takes away is the
+# question put to every piece of the store by each read, as soon as one piece
+# is cut at other fences than the partitions.
++work: supdb::db::Reader::read_sources 1.34 adds
++scan_long,scan_long_z,scan_long_s: supdb::db::State::pieces_over 20.1
++work: supdb::db::State::pieces_over 3.35
+# A settle of a scan's writes names the block each goes to and leaves the
+# records unread. The forms a fill made are a list kept with the tables it
+# names, cut to them and sorted by them as they move
+# (`Reader::keep_unwalked`). A fill stops where a commit waits for it.
++land: <[(u32, u32, u32)]>::partition_point (over the engine) 0.0071
++land_many: <[(u32, u32, u32)]>::partition_point (over the engine) 0.348
++land: alloc::vec::Vec::extend_desugared (over the engine) 0.932
++land_many: alloc::vec::Vec::extend_desugared (over the engine) 1.25
++land: core::slice::sort::unstable::ipnsort 0.82
++land: supdb::db::Reader::cache_scan 0.000863 adds
++land_many: supdb::db::Reader::cache_scan 0.0449 adds
++land_many: supdb::db::Reader::fill_left 0.418
++land: supdb::db::Reader::keep_unwalked 2.14
++land_many: supdb::db::Reader::keep_unwalked 0.0059
++land_many: supdb::db::Reader::rebase_tables 0.971 adds
++land: supdb::db::Reader::settle_each 5.4 adds
++land_many: supdb::db::Reader::settle_each 5.5 adds
++scan,scan_long: supdb::db::Reader::settle_pending 0.0723
++land: supdb::db::Reader::settle_pending 0.0123
++land_many: supdb::db::Reader::settle_pending 0.0227
+# The build of a block: a changed key's place and values are taken in one
+# pass, the run between two of them is walked out of line, and a copy is
+# counted where it is finished. `materialize_with`, 148 an operation over
+# many partitions, is gone into it.
++land: supdb::db::BuildCtx::built 0.0471 adds
++land_many: supdb::db::BuildCtx::built 0.11 adds
++land: supdb::db::BuildCtx::copy_block 1.42 adds
++land_many: supdb::db::BuildCtx::copy_block 2.2 adds
++land: supdb::db::BuildCtx::copy_from_deltas 0.00121 adds
++land: supdb::db::BuildCtx::deltas_for 0.031 adds
++land_many: supdb::db::BuildCtx::deltas_for 0.515
++land: supdb::db::BuildCtx::overlay_runs 0.00617 adds
++land_many: supdb::db::BuildCtx::overlay_runs 0.0323 adds
++land_many: supdb::db::BuildCtx::walk_deltas 0.0287
++land: supdb::db::SnapBounds::cuts_of 0.00455 adds
++land_many: supdb::db::SnapBounds::cuts_of 0.016 adds
+# A segment's ordered index is written behind the landing's answer
+# (`src/db/ords.rs`): each index owed is asked for at a segment's open and
+# let go with the segment.
++land: supdb::db::Maint::dir_sync 0.00129 adds
++load_buffered: supdb::db::Maint::open_placed 0.0162
++land_many: supdb::db::Maint::open_placed 0.0553 adds
++load_buffered: supdb::db::Maint::ords_live 0.037
++merge: supdb::db::Maint::ords_live 0.0125
++load_buffered: supdb::db::Maint::ords_look_owed 0.0136
++load_buffered: supdb::db::Maint::pay_ord 0.0125
++land: supdb::db::Maint::pay_ords 0.0019
++land_many: supdb::db::Maint::pay_ords 0.00422
++land_many: supdb::db::Maint::retire_segs 0.453 adds
++land: supdb::db::Maint::run_spare_synced 0.00121
++load_buffered: supdb::db::OrdsOwed::forget 0.0102
++land: supdb::db::OrdsOwed::forget 0.00221
++land_many: supdb::db::OrdsOwed::forget 2.01
++land: supdb::db::OrdsOwed::of 0.00201
++land_many: supdb::db::OrdsOwed::of 1.83
++load_buffered: supdb::db::OrdsOwed::owe 0.0328
++merge: supdb::db::OrdsOwed::owe 0.0115
++load_buffered: supdb::db::Seg::open_ord 0.0123 adds
++land: supdb::db::Seg::open_ord 0.00161 adds
++land_many: supdb::db::Seg::open_ord 1.46 adds
++land: supdb::db::Seg::open_ord::{closure#1} 0.0015 adds
++land_many: supdb::db::Seg::open_ord::{closure#1} 2.73 adds
++load_buffered: supdb::db::Seg::open_ord::{closure#2} 0.00191 adds
+# An open holds a segment to the range its file's name gives and an index to
+# the segment it was made of. A key is compared with the name's digits in
+# place, in the two functions that ask, where bytes were made of them:
+# `unhex`, the allocator and the compares of a landing over many partitions
+# count thousands fewer.
++land_many: supdb::blob::Blob::blocks_apart 0.574 adds
++land_many: supdb::blob::Blob::open_with 0.899 adds
++land: supdb::blob::Blob::scan_at_in 0.273
++land_many: supdb::blob::Blob::scan_at_in 0.481
++load_durable: supdb::blob::open_head 0.0131
++load_buffered: supdb::blob::open_head 0.131
++load_durable: supdb::db::Db::name_field 0.0133
++load_buffered: supdb::db::Db::name_field 0.133
++merge: supdb::db::Db::name_field 0.0834 adds
++land_many: supdb::db::Db::name_reached 71.4
++load_buffered: supdb::db::Db::name_takes 0.036
++land_many: supdb::db::Db::name_takes 197 adds
++land: supdb::ordindex::OrdIndex::open_bound 0.00482
++land_many: supdb::ordindex::OrdIndex::open_bound 4.39
+# A segment is read from memory until its sync has returned, so that a file's
+# mapping, and the advice given for it, are asked which of the two stands.
++land: supdb::bytes::MmapBytes::advise_file 0.00683
++land_many: supdb::bytes::MmapBytes::advise_file 6.21
++load_buffered: supdb::bytes::MmapBytes::store_map 0.014
++merge: supdb::bytes::MmapBytes::store_map 0.0137
++land: supdb::bytes::MmapBytes::store_map 0.00923
++land_many: supdb::bytes::MmapBytes::store_map 8.41
+# A put asks the table for the length of its log, where it asked whether it
+# held a key: a run of ordered ingest opens over a table whose batches were
+# all dropped.
++load_durable,load_buffered,commit_durable,commit_buffered: supdb::db::Db::append_pinned 1.01 adds
+# A merge hands its keys to one closure from two walks, the second for sixteen
+# inputs and more, so it is a function of its own: `compact_run`, which held
+# it, counts 387 fewer, and the merge as a whole 129 fewer.
++merge: supdb::db::compact_run::{closure#8} 381 adds
+# Once an open, a run, a seal, a landing or a sweep, a few instructions each:
+# a seal's steps towards its readers are told apart, its names are synced
+# where a read may ask for a copy, a sweep hands what is much to the thread
+# that frees, and a landing asks what waits behind it.
++land: <<supdb::db::RetireList>::new::{closure#3} as core::ops::function::FnOnce>::call_once (over the engine) 0.00147
++land_many: <<supdb::db::RetireList>::new::{closure#3} as core::ops::function::FnOnce>::call_once (over the engine) 0.00281
++land: alloc::sync::Arc::drop_slow 0.00145
++land_many: alloc::sync::Arc::drop_slow 0.00289
++land: land_probe::rounds 0.0152
++land_many: land_probe::rounds 0.0304
++read: supdb::blob::Blob::read_all_fixed_hashed 0.00402 adds
++commit_durable: supdb::db::AlignedWriter::landed 0.00145 adds
++load_buffered,commit_buffered: supdb::db::Db::begin_run 0.0246
++commit_durable: supdb::db::Db::begin_run 0.00223
++load_buffered: supdb::db::Db::close_run::{closure#2} 0.0111
++load_buffered: supdb::db::Db::create_in 0.0259
++load_buffered: supdb::db::Db::create_in::{closure#6} 0.147 adds
++commit_durable: supdb::db::Db::finish_hand 0.00448 adds
++load_buffered: supdb::db::Db::flush_as 0.0133
++land_many: supdb::db::Db::frozen_over 0.00402
++merge: supdb::db::Db::open_in 0.0505
++land: supdb::db::Db::seal_live 0.00137
++land: supdb::db::Db::settle 0.0111
++land_many: supdb::db::Db::settle 0.0245
++land: supdb::db::FormsState::new 0.000963
++land: supdb::db::Maint::answer 0.000793 adds
++load_buffered: supdb::db::Maint::collect_seal 0.0249
++land: supdb::db::Maint::join_merge 0.00249
++load_buffered: supdb::db::Maint::join_ranges 0.0179
++load_buffered: supdb::db::Maint::land_front_whole 0.0332
++merge: supdb::db::Maint::land_front_whole 0.0119
++land: supdb::db::Maint::land_front_whole 0.0282
++land_many: supdb::db::Maint::land_front_whole 0.64
++land: supdb::db::Maint::landed_decisions 0.00378
++land_many: supdb::db::Maint::landed_decisions 0.00755
++land_many: supdb::db::Maint::maybe_compact_at 0.646
++load_buffered: supdb::db::Maint::new 0.025
++load_buffered: supdb::db::Maint::publish 0.0105
++load_buffered: supdb::db::Maint::seal_placed_wait 0.0121
++load_buffered: supdb::db::Maint::step_front 0.0362
++load_buffered: supdb::db::MaintAway::hand 0.023
++load_buffered: supdb::db::PieceWriter::create 0.0111
++commit_buffered: supdb::db::PieceWriter::create 0.00993 adds
++land: supdb::db::Reader::adopt_snapshot 0.0036
++land_many: supdb::db::Reader::adopt_snapshot 0.00666
++land: supdb::db::Reader::log_moved 0.000673 adds
++merge: supdb::db::Reader::range_behind 0.0102
++land: supdb::db::Reader::settle_room_bytes 0.00122
++land_many: supdb::db::Reader::uncount 0.0041
++land: supdb::db::Readers::engine_in_flight 0.0112
++land_many: supdb::db::Readers::engine_in_flight 0.0247
++commit_durable: supdb::db::RetireList::free 0.000693
++commit_buffered: supdb::db::RetireList::free 0.00693
++land: supdb::db::RetireList::free 0.00108 adds
++load_buffered: supdb::db::RetireList::see_off 0.0146
++land: supdb::db::RetireList::see_off 0.00623
++land_many: supdb::db::RetireList::see_off 0.012
++commit_durable: supdb::db::RetireList::sweep_taking 0.000983 adds
++commit_buffered: supdb::db::RetireList::sweep_taking 0.0124 adds
++land: supdb::db::RetireList::sweep_taking 0.0184 adds
++land_many: supdb::db::RetireList::sweep_taking 0.0324 adds
++merge: supdb::db::Shared::budget_of 0.0101
++land_many: supdb::db::Shared::budget_of 0.00592 adds
++merge: supdb::db::StoreBytes::budget 0.0142
++land: supdb::db::StoreBytes::budget 0.00273 adds
++land_many: supdb::db::StoreBytes::budget 0.0132 adds
++load_buffered: supdb::db::StoreBytes::default 0.0117
++load_buffered: supdb::db::seal_placed 0.0122
++land: supdb::db::vault::HeldDir::sync 0.00233
++land_many: supdb::db::vault::HeldDir::sync 0.00466
++load_buffered: supdb::db::vault::rename_only 0.0161
++load_buffered: supdb::db::vault::sync_dir_alone 0.0199
+# A segment opened is handed on by value once more, and it and its reader hold
+# more: what the memory copies are of, by their callers. The landing they are
+# in counts 10,017 fewer.
++land_many: __memcpy_avx_unaligned_erms 29.2

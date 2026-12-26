@@ -1,7 +1,7 @@
 use super::*;
 
 fn dirs(name: &str) -> PathBuf {
-    let root = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let root = crate::scratch::path(name);
     let _ = std::fs::remove_dir_all(&root);
     for d in ["a", "b", "t"] {
         std::fs::create_dir_all(root.join(d)).unwrap();

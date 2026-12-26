@@ -88,6 +88,11 @@ pub(super) struct MergePlan {
     pub(super) ahead_shares: bool,
     /// The builds at each output's finish (`Options::zpages_build_at_finish`).
     pub(super) zfinish: Option<std::sync::Arc<ZFinish>>,
+    /// Whether a flush waits for the merge (`Maint::flush_waits`): its
+    /// outputs' ordered indexes are then written behind it
+    /// (`Options::ords_behind`), and at their landing where none does,
+    /// since they would stand in memory for nobody.
+    pub(super) waited: bool,
 }
 
 /// How many ranks of an input a merge's walk passes between two looks at
@@ -895,6 +900,17 @@ thread_local! {
         const { std::cell::Cell::new((ORDERED, 0)) };
 }
 
+/// Whether a walk over `n` keeps them in order, noted for a test.
+pub(super) fn walks_ordered(n: usize) -> bool {
+    let ordered = n >= ordered_from();
+    #[cfg(test)]
+    ORDERED_HERE.set((
+        ORDERED_HERE.get().0,
+        ORDERED_HERE.get().1 + usize::from(ordered),
+    ));
+    ordered
+}
+
 /// `ORDERED`, or a test's own.
 fn ordered_from() -> usize {
     #[cfg(test)]
@@ -1385,6 +1401,8 @@ pub(super) struct Emitter<'a, R: MergeRest> {
     /// Each output's form file built as it is finished
     /// (`Options::zpages_build_at_finish`).
     pub(super) zfinish: Option<std::sync::Arc<ZFinish>>,
+    /// Whether a call waits for the merge (`MergePlan::waited`).
+    pub(super) waited: bool,
     /// The syncs the outputs' writers made behind them
     /// (`SegmentOptions::sync_ahead`).
     pub(super) syncs: u64,
@@ -1533,7 +1551,8 @@ impl<R: MergeRest> Emitter<'_, R> {
             .finish_unsynced()
             .map_err(|e| vault::context(e, "compact finish"))?;
         self.syncs += flushes.load(AtomicOrdering::Relaxed);
-        let ord = write_ord_ahead(self.dir, &name, &ord)?;
+        let home = self.ids.home(self.dir);
+        let ord = home.merge_ord(self.waited, &name, &ord)?;
         merge_landing(seg, ord).map_err(|e| vault::context(e, "compact finish"))?;
         vault::rename(&tmp, self.dir.join(&name))?;
         self.out.push(name.clone());
@@ -1751,6 +1770,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         read_ahead,
         ahead_shares,
         zfinish,
+        waited,
     } = plan;
     let mut steps = MergeSteps::new();
     if background_io == BackgroundIo::Low {
@@ -1781,8 +1801,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         .map(|(name, b)| {
             let oname = Db::ord_name_for(name)?;
             let row = key_row_crc(b).ok()?;
-            let mut ord =
-                crate::ordindex::OrdIndex::open_bound(&dir.join(&oname), b.keys(), row).ok()?;
+            let mut ord = ids.home(&dir).open_ord(&oname, b.keys(), row).ok()?;
             ord.learn_prefix(b.key_at(0)?);
             let mut buf = Vec::new();
             ord.whole_key_at(0, &mut buf)?;
@@ -1833,7 +1852,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
             let (seg, ord) = w
                 .finish_unsynced()
                 .map_err(|e| vault::context(e, "compact finish"))?;
-            let ord = write_ord_ahead(&dir, &name, &ord)?;
+            let ord = ids.home(&dir).merge_ord(waited, &name, &ord)?;
             merge_landing(seg, ord).map_err(|e| vault::context(e, "compact finish"))?;
             vault::rename(&tmp, dir.join(&name))?;
             empties.push(name);
@@ -1871,6 +1890,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         fresh: 0,
         kept_keys: Vec::new(),
         zfinish: zfinish.clone(),
+        waited,
         syncs: 0,
         helpers: 0,
     };
@@ -2388,6 +2408,13 @@ pub(super) struct SealCounts {
     /// copies' places.
     pub(super) landings_copied: AtomicU64,
     pub(super) copies_back: AtomicU64,
+    /// Ordered indexes written behind their landings or their open
+    /// (`Options::ords_behind`), and those never written, their segment
+    /// merged away first.
+    pub(super) ords_behind: AtomicU64,
+    pub(super) ords_unwritten: AtomicU64,
+    /// Those that met a test's hold (`Db::hold_ords_behind`).
+    pub(super) ords_held: AtomicU64,
     /// Drains that paid the sync they owed beside their seal
     /// (`Options::drain_syncs_beside`).
     pub(super) drains_beside: AtomicU64,
@@ -2473,6 +2500,11 @@ impl SealCounts {
             drains_early: get(&self.drains_early),
             landings_copied: get(&self.landings_copied),
             copies_back: get(&self.copies_back),
+            ords_behind: get(&self.ords_behind),
+            ords_unwritten: get(&self.ords_unwritten),
+            ords_owed: 0,
+            ords_refused: 0,
+            ords_held: get(&self.ords_held),
             drains_beside: get(&self.drains_beside),
             drains_owed: get(&self.drains_owed),
             flush_owed_paid: get(&self.flush_owed_paid),
@@ -2542,6 +2574,7 @@ pub struct IdleWakes {
     /// Its sleeps with no deadline (`Maint::fall_asleep`), and those with only a
     /// deadline that is the clock's own work.
     pub sleeps: u64,
+    /// Its sleeps with only a deadline that is the clock's own work.
     pub clock_sleeps: u64,
     /// The reads that woke it from one.
     pub read_wakes: u64,
@@ -2549,6 +2582,8 @@ pub struct IdleWakes {
     /// and the quiet sweeps that found something retired waiting
     /// (`Shared::sweep_quiet`), its own and the upkeep thread's.
     pub owed: u64,
+    /// The quiet sweeps that found something retired waiting
+    /// (`Shared::sweep_quiet`).
     pub quiet_sweeps: u64,
     /// Its looks a test's hold stopped on the way to a sleep
     /// (`Db::hold_idle_sleep`).
@@ -2563,11 +2598,15 @@ pub struct IdleWakes {
     /// The looks at whether a trim may be due (`Maint::trim_ask`), and
     /// those that asked the trim thread.
     pub trim_asks: u64,
+    /// The looks that asked the trim thread.
     pub trim_wants: u64,
     /// The upkeep thread's parks, its sleeps with no deadline, and the
     /// commits that woke it from one.
     pub upkeep_parks: u64,
+    /// The upkeep thread's sleeps with no deadline.
     pub upkeep_sleeps: u64,
+    /// The commits that woke the upkeep thread from a sleep with no
+    /// deadline.
     pub upkeep_wakes: u64,
 }
 
@@ -2642,9 +2681,13 @@ impl Shared {
 /// publishing the manifest with its two barriers (`publish_ns`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SealWaits {
+    /// Nanoseconds the writer waited for a seal that had not finished.
     pub join_wait_ns: u64,
+    /// Nanoseconds of the last wait a `flush` makes for its seals.
     pub drain_wait_ns: u64,
+    /// Nanoseconds spent publishing manifests, their barriers included.
     pub publish_ns: u64,
+    /// The joins that waited for a seal that had not finished.
     pub blocked_joins: u64,
     /// Seal threads joined, those that had finished among them.
     pub joins: u64,
@@ -2671,6 +2714,7 @@ pub struct SealWaits {
     /// durable landing plans the merges the landed set makes due, and so
     /// does a merge's own under `Options::merge_chains`.
     pub merges: u64,
+    /// Plans of merges that landings made.
     pub plans: u64,
     /// Partition merges started while another was in flight
     /// (`Options::merge_parallel`).
@@ -2682,8 +2726,11 @@ pub struct SealWaits {
     /// table, building and publishing its snapshot,
     /// writing the records, and the thread's whole run.
     pub seal_sort_ns: u64,
+    /// Nanoseconds building and publishing the frozen table's snapshot.
     pub seal_snap_ns: u64,
+    /// Nanoseconds writing the records.
     pub seal_records_ns: u64,
+    /// Nanoseconds of the seal thread's whole run.
     pub seal_thread_ns: u64,
     /// Seals that sorted their table themselves; the rest took the order
     /// a freeze, a scan or the keeper had set on it.
@@ -2713,10 +2760,22 @@ pub struct SealWaits {
     /// (`Options::drain_answers_readable`).
     pub drains_early: u64,
     /// Seals published from copies of their segments in memory ahead of
-    /// their syncs (`Options::drain_lands_copied`), and those whose files
-    /// took the copies' places once synced.
+    /// their syncs (`Options::drain_lands_copied`).
     pub landings_copied: u64,
+    /// Those whose files took the copies' places once synced.
     pub copies_back: u64,
+    /// Ordered indexes written behind their segments' landings, or behind
+    /// the open that composed them (`Options::ords_behind`).
+    pub ords_behind: u64,
+    /// Those never written, their segment merged away first.
+    pub ords_unwritten: u64,
+    /// Those owed now.
+    pub ords_owed: u64,
+    /// Those written at the landing, there being no room to keep them, or
+    /// let go, refused a step of their write.
+    pub ords_refused: u64,
+    /// Those that met a test's hold (`Db::hold_ords_behind`).
+    pub ords_held: u64,
     /// Drains that paid the sync they owed beside their seal
     /// (`Options::drain_syncs_beside`).
     pub drains_beside: u64,
@@ -2736,7 +2795,9 @@ pub struct SealWaits {
     /// See `SealCounts`: WAL rotations and the bytes they left unsynced,
     /// and the writer's time in the seals its commits started.
     pub wal_rotations: u64,
+    /// Bytes the rotations left unsynced.
     pub rotated_unsynced: u64,
+    /// Closed log files and runs a later sync covered.
     pub loose_synced: u64,
     /// Directory barriers made for the temp names of runs of ordered
     /// ingest (`SealCounts`).
@@ -2744,6 +2805,7 @@ pub struct SealWaits {
     /// Runs that began in a file made ahead of them, and the files the
     /// segment work made so (`Options::run_spare`).
     pub run_spares: u64,
+    /// Files the segment work made ahead for runs.
     pub run_spares_made: u64,
     /// Merge outputs given the key sequence of the partition they rewrote
     /// (`Options::identity_by_keys`).
@@ -2763,15 +2825,19 @@ pub struct SealWaits {
     /// stood beside headers naming past the slot, and none otherwise.
     pub log_dry_walks: u64,
     /// Bytes of segments the open read whole before it removed a file that
-    /// may have held the same records: what a merge a crash cut short of its
-    /// last step wrote, and nothing where no such file stood.
+    /// may have held the same records, or wrote over an older version's slot
+    /// that led to them another way: what a merge a crash cut short of its
+    /// last step wrote, and nothing where no such file or slot stood.
     pub open_read_whole: u64,
+    /// Nanoseconds the writer spent freezing tables.
     pub freeze_ns: u64,
     /// Freezes by the tables frozen ahead of them, none to
     /// `FROZEN_CAP - 1`, and the waits for room the frozen tables' bytes
     /// made where their count had room (`Options::frozen_bytes`), with
     /// their time.
     pub frozen_ahead: [u64; FROZEN_CAP],
+    /// Waits for room the frozen tables' bytes made.
     pub frozen_byte_waits: u64,
+    /// Nanoseconds of those waits.
     pub frozen_byte_wait_ns: u64,
 }

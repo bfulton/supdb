@@ -280,8 +280,8 @@ The symbols of the [cost tables](design.md#amplification):
   durable is never written (`SlotChoice`). (2) A reader's place in the
   reader table (`Readers::pin`). (3) A place in a hash table.
 - **pending.** Of a name in a slot: a segment named before its sync, as an
-  option of 0.1.0 had it. No slot is written so now, and an open passes over
-  one that is (`MANIFEST_PENDING`).
+  option of 0.1.0 had it. No slot is written so now, and an open refuses a
+  store whose newest one is (`MANIFEST_PENDING`).
 - **fall back.** An open taking the older slot because the newer fails its
   check (`MANIFEST_SLOTS`, `Db::open`).
 - **store format version.** One number for the layout of a store's files,
@@ -454,7 +454,6 @@ The symbols of the [cost tables](design.md#amplification):
 - **arm.** (1) An option kept so that the suite can price a shape against
   the default in one process (`Options`). (2) In the suite: see below.
 - **experiment.** An option that is no default and that no release promises.
-  `PROTOTYPE` in a doc comment marks code of that standing.
 - **cut, power cut.** A simulated power loss: the tests' file layer keeps
   only what a sync covered, and a *cut* at a *step*, a numbered file call,
   leaves a state such a loss could leave (`tests/cutfs`, `Session::cut_at`,

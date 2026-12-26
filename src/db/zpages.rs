@@ -152,9 +152,7 @@ pub const ZGROUP_BYTES: usize = 2048;
 /// A fence entry's page number for records the form does not hold.
 pub const ZNOPAGE: u32 = u32::MAX;
 /// A page's tag, `"ZPG2"` as the bytes on disk: the digit moves whenever an
-/// older reader would misread a page rather than refuse it. It moved when
-/// the page became a container of groups: a `ZPG1` reader takes the
-/// directory for the payload.
+/// older reader would misread a page rather than refuse it.
 pub const ZTAG: u32 = u32::from_le_bytes(*b"ZPG2");
 /// The trailer's magic: the digit moves whenever an older reader would
 /// misread the file rather than refuse it; it moves with the page's tag,
@@ -3967,10 +3965,9 @@ fn open_trailer(bytes: &[u8], magic: &[u8; 8], version: u32) -> Result<(), ZErro
 ///
 /// A form file holds values, so it is bound to its segment by content and not
 /// by a name: the engine hands segment ids out again after a crash, and the
-/// ordered index binds to its segment by key count alone, which is enough for
-/// heads and not for a file that carries values. The segment's key-section
-/// checksum row is the strong part -- four bytes per 16 KiB are a fingerprint
-/// of every byte the records live in.
+/// ordered index is bound the same way (`ordindex::OrdIndex::open_bound`).
+/// The segment's key-section checksum row is the strong part -- four bytes
+/// per 16 KiB are a fingerprint of every byte the records live in.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Trailer {
     /// Pages in region A.
@@ -9737,6 +9734,57 @@ mod tests {
         assert!(coded > 0, "a record-coded group in the page");
     }
 
+    /// A page's directory may change after its check: a payload with the page
+    /// after it is what [`PageView::payload`] hands out, or none where the
+    /// directory names bytes past the page, whichever bit of an offset or a
+    /// length changed.
+    #[test]
+    fn a_payload_and_the_rest_of_a_changed_page_is_its_payload_or_none() {
+        let bytes: Vec<u8> = (0..800u32).map(|i| (i * 7) as u8).collect();
+        let keys: Vec<Vec<u8>> = (0..5u8).map(|j| vec![b'k', j]).collect();
+        // One block a group, the group verbatim, and the record coding.
+        for (kind, stored, coded) in [
+            ("block", false, false),
+            ("stored", true, false),
+            ("records", false, true),
+        ] {
+            let groups: Vec<PageGroup> = (keys.iter().enumerate())
+                .map(|(j, key)| PageGroup {
+                    count: 3,
+                    payload: &bytes[..800 - 40 * j],
+                    ulen: (800 - 40 * j) as u32,
+                    stored,
+                    coded,
+                    key,
+                })
+                .collect();
+            let mut page = [0u8; ZPAGE];
+            encode_page(&mut page, 9, &groups, 0x5eed).unwrap();
+            let (mut offsets, mut lengths) = (0, 0);
+            for g in 0..groups.len() {
+                for bit in 0..32 {
+                    let at = ZHDR + g * ZDIR_ENTRY + D_COFF + bit / 8;
+                    page[at] ^= 1 << (bit % 8);
+                    // A view refuses a first payload that is not where the
+                    // keys end.
+                    if let Ok(v) = view_trusted(&page) {
+                        for j in 0..v.groups() {
+                            let rest = v.payload_and_rest(j).map(|(r, n)| &r[..n]);
+                            assert_eq!(rest, v.payload(j), "{kind}: group {g}, bit {bit}, of {j}");
+                        }
+                        let e = v.group(g).unwrap();
+                        let (coff, clen) = (usize::from(e.coff), usize::from(e.clen));
+                        offsets += usize::from(coff > ZPAGE);
+                        lengths += usize::from(coff <= ZPAGE && clen > ZPAGE - coff);
+                    }
+                    page[at] ^= 1 << (bit % 8);
+                }
+            }
+            assert!(offsets > 0, "{kind}: premise: an offset past the page");
+            assert!(lengths > 0, "{kind}: premise: a length past the page");
+        }
+    }
+
     /// A stored group whose directory entry changed under a verified page, so
     /// that its two lengths differ: refused where it is copied out, wherever
     /// the page lies, and no reader takes the process down.
@@ -10224,8 +10272,7 @@ mod tests {
     // ---- images out of real segments ------------------------------------
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("supdb-next-zpages-{name}-{}", std::process::id()));
+        let d = crate::scratch::path(&format!("zpages-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

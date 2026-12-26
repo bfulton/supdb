@@ -52,10 +52,7 @@ fn a_batch_past_what_a_table_addresses_is_refused_at_its_commit() {
         }),
     ];
     for (what, direct_ingest, batch) in batches {
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-table-ends-{what}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("table-ends-{what}"));
         let _ = std::fs::remove_dir_all(&dir);
         let opts = Options {
             direct_ingest,
@@ -453,10 +450,7 @@ pub(super) fn replayed_into_several(
     live: usize,
     before: impl Fn(&mut Db),
 ) {
-    let dir = std::env::temp_dir().join(format!(
-        "supdb-next-table-ends-replay{name}-{first}-{top}-{}",
-        std::process::id()
-    ));
+    let dir = crate::scratch::path(&format!("table-ends-replay{name}-{first}-{top}"));
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         direct_ingest: false,
@@ -557,10 +551,7 @@ pub(super) fn replayed_into_several(
 /// key section's limit, and with it under either arena's end.
 #[test]
 fn a_grown_threshold_is_held_under_what_a_table_addresses() {
-    let dir = std::env::temp_dir().join(format!(
-        "supdb-next-table-ends-threshold-{}",
-        std::process::id()
-    ));
+    let dir = crate::scratch::path("table-ends-threshold");
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(&dir, Options::default()).unwrap();
     db.put(b"k", b"v");
@@ -602,10 +593,7 @@ fn a_grown_threshold_is_held_under_what_a_table_addresses() {
 /// A store of the one writer's hashed table with `held` keys of `bytes`
 /// each committed in it.
 fn hashed(name: &str, held: usize, bytes: usize) -> (std::path::PathBuf, Db) {
-    let dir = std::env::temp_dir().join(format!(
-        "supdb-next-table-ends-{name}-{}",
-        std::process::id()
-    ));
+    let dir = crate::scratch::path(&format!("table-ends-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         direct_ingest: false,
@@ -827,8 +815,7 @@ pub(super) fn lone_run_made(key: &[u8]) {
 /// reads the chain again to compare: the two differ, and nothing is wrong.
 #[test]
 fn a_batch_dropped_under_the_upkeeps_pass_fails_no_check_of_it() {
-    let dir =
-        std::env::temp_dir().join(format!("supdb-next-table-ends-lone-{}", std::process::id()));
+    let dir = crate::scratch::path("table-ends-lone");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         direct_ingest: false,
@@ -914,10 +901,7 @@ pub(super) fn form_copied(first: Option<&[u8]>) {
 /// stood across it, nor the writer's own.
 #[test]
 fn a_form_that_holds_a_dropped_batch_is_read_by_none() {
-    let dir = std::env::temp_dir().join(format!(
-        "supdb-next-table-ends-copied-{}",
-        std::process::id()
-    ));
+    let dir = crate::scratch::path("table-ends-copied");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         direct_ingest: false,
@@ -1091,10 +1075,7 @@ fn a_form_that_holds_a_dropped_batch_is_read_by_none() {
 /// writer and a snapshot.
 #[test]
 fn a_form_that_held_a_batch_rolled_back_is_put_right_by_a_commit_elsewhere() {
-    let dir = std::env::temp_dir().join(format!(
-        "supdb-next-table-ends-rolled-{}",
-        std::process::id()
-    ));
+    let dir = crate::scratch::path("table-ends-rolled");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         direct_ingest: false,

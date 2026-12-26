@@ -5,8 +5,7 @@ use super::*;
 /// the set, so that the list holds no more than the refusals standing.
 #[test]
 fn a_refused_set_whose_inputs_retire_is_dropped_at_the_next_plan() {
-    let dir =
-        std::env::temp_dir().join(format!("supdb-next-refused-pruned-{}", std::process::id()));
+    let dir = crate::scratch::path("refused-pruned");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut opts = Options {

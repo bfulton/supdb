@@ -655,7 +655,8 @@ mod merge_join_tests {
         ins.into_iter().map(|s| s.into_iter().collect()).collect()
     }
 
-    fn walk_both(dir: &Path, ins: &[Vec<Vec<u8>>], rest: Option<usize>) -> (Walk, Walk) {
+    /// The inputs written as segments under `dir`, each open.
+    fn written(dir: &Path, ins: &[Vec<Vec<u8>>]) -> Vec<Blob<MmapBytes>> {
         let mut maps = Vec::new();
         for (i, keys) in ins.iter().enumerate() {
             let path = dir.join(format!("in-{i}.sup"));
@@ -670,6 +671,10 @@ mod merge_join_tests {
             // as it is while the walks read it.
             maps.push(Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).unwrap());
         }
+        maps
+    }
+
+    fn walk_both(maps: &[Blob<MmapBytes>], rest: Option<usize>) -> (Walk, Walk) {
         let blobs: Vec<&Blob<MmapBytes>> = maps.iter().collect();
         let ords = vec![None; blobs.len()];
         let mut by_ranks = Walk::new();
@@ -701,21 +706,22 @@ mod merge_join_tests {
     /// with and without rests, and wherever the ordered walk takes them over.
     #[test]
     fn a_walk_that_joins_inputs_at_their_first_key_is_the_walk_over_every_input() {
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-merge-joins-{}", std::process::id()));
+        let dir = crate::scratch::path("merge-joins");
         let _ = std::fs::remove_dir_all(&dir);
+        crate::db::vault::leave_unsynced(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut shapes = [0usize; 4];
         let mut handed = [0usize; 3];
         for seed in 1..=400u64 {
             let ins = inputs(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let want = linear(&ins);
+            let maps = written(&dir, &ins);
             // Handed to the ordered walk as the first input joins, as the
             // fifth does, and at none.
             for from in [1, 5, usize::MAX] {
                 for rest in [None, Some(1), Some(3)] {
                     ORDERED_HERE.set((from, 0));
-                    let (ranks, keys) = walk_both(&dir, &ins, rest);
+                    let (ranks, keys) = walk_both(&maps, rest);
                     handed[usize::from(from > 1) + usize::from(from > 5)] += ORDERED_HERE.get().1;
                     let at = format!("seed {seed}, rest {rest:?}, ordered from {from}");
                     assert_eq!(ranks, want, "{at}: merge_ranks");
@@ -826,8 +832,7 @@ mod merge_join_tests {
         // One key in 97 is in every input.
         let all = |k: usize| k.is_multiple_of(97);
         for most in [32u64 << 20, 1 << 20] {
-            let name = format!("supdb-next-merge-let-{most}-{}", std::process::id());
-            let dir = std::env::temp_dir().join(name);
+            let dir = crate::scratch::path(&format!("merge-let-{most}"));
             let _ = std::fs::remove_dir_all(&dir);
             let room = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(most));
             let said = room.clone();
@@ -895,8 +900,7 @@ mod merge_join_tests {
         const KEYS: usize = 1_500_000;
         for (enc, thin) in [(false, false), (false, true), (true, false), (true, true)] {
             for n in [2usize, 4, 6, 8, 12, 16, 64] {
-                let dir =
-                    std::env::temp_dir().join(format!("supdb-next-walks-{}", std::process::id()));
+                let dir = crate::scratch::path("walks");
                 let _ = std::fs::remove_dir_all(&dir);
                 let mut opts = Options {
                     upkeep: Upkeep::Inline,
@@ -1226,8 +1230,7 @@ mod pace_runs_tests {
     /// unfiled, which are more than the eighty.
     #[test]
     fn a_stores_long_runs_hold_no_commit_for_the_whole_backlog() {
-        let d =
-            std::env::temp_dir().join(format!("supdb-next-pace-long-runs-{}", std::process::id()));
+        let d = crate::scratch::path("pace-long-runs");
         let _ = std::fs::remove_dir_all(&d);
         let mut db = Db::create(
             &d,
@@ -2718,6 +2721,7 @@ impl Db {
 
     /// Microseconds the fill's dense conversions spent building their
     /// copies, and in the whole conversion, over the store's life.
+    #[doc(hidden)]
     pub fn convert_us(&self) -> (u64, u64) {
         (
             self.shared.convert_build_ns.load(AtomicOrdering::Relaxed) / 1000,
@@ -2822,8 +2826,7 @@ impl Db {
 
     /// Whether this open took one of the manifest's two slots with the
     /// other there and not taken: the other failed its check -- a write a
-    /// power cut tore, or a slot damaged -- or, the newer, was passed over
-    /// for pending segments that did not read whole.
+    /// power cut tore, or a slot damaged.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn slot_fell_back(&self) -> bool {
@@ -2833,6 +2836,8 @@ impl Db {
     /// Ordered indexes this open made again from their segments' keys: those
     /// missing, damaged or describing another segment, and those an older
     /// release wrote, which gave an index its name unsynced.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn ord_rebuilt(&self) -> u64 {
         self.shared.ord_rebuilt.load(AtomicOrdering::Relaxed)
     }
@@ -2896,6 +2901,7 @@ impl Db {
     /// Partitions' ordered-index heads copied into anonymous memory over
     /// the store's life, copies given back, and the bytes of the copies
     /// the live segments hold now (`Options::heads_owned`).
+    #[doc(hidden)]
     pub fn heads_owned_counts(&self) -> (u64, u64, u64) {
         self.await_landing();
         let _e = self.r.entered();
@@ -2932,6 +2938,7 @@ impl Db {
 
     /// `Reader::memory_census` with the table a `sync` handed to a seal
     /// without freezing it, which only the writer holds.
+    #[doc(hidden)]
     pub fn memory_census(&self) -> Vec<(String, u64)> {
         let handed: Vec<_> = self.mem_handed.iter().cloned().collect();
         let mut c = self.r.memory_census_with(&handed);
@@ -2969,6 +2976,7 @@ impl Db {
     }
 
     /// The writer's block cache by partition (`Reader::forms_by_partition`).
+    #[doc(hidden)]
     pub fn forms_by_partition(&self) -> Vec<String> {
         self.r.forms_by_partition()
     }
@@ -2994,12 +3002,16 @@ impl Db {
 
     /// Direct runs whose segment mapping the writer grew past the file's
     /// end for a recycled record stream, over this store's life.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn run_remaps(&self) -> u64 {
         self.shared.run_remaps.load(AtomicOrdering::Relaxed)
     }
 
     /// Blocks of a direct run's record stream given up for recycling
     /// once the file held them, over this store's life.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn stream_recycled(&self) -> u64 {
         self.shared.stream_recycled.load(AtomicOrdering::Relaxed)
     }
@@ -3019,6 +3031,7 @@ impl Db {
 
     /// Patches that copied a form shared with a published copy before
     /// writing it, over the store's life.
+    #[doc(hidden)]
     pub fn forms_cloned(&self) -> u64 {
         self.shared.forms_cloned.load(AtomicOrdering::Relaxed)
     }
@@ -3318,6 +3331,7 @@ impl Db {
     /// none is any more: it stands so that a suite of an older engine reads
     /// each of the others where it was. Atomics only: a read of them takes
     /// nothing back from the thread.
+    #[doc(hidden)]
     pub fn upkeep_counts(&self) -> [u64; 11] {
         let l = &self.shared.upkeep;
         [
@@ -3397,6 +3411,7 @@ impl Db {
     /// unmapped, process-wide: zero past every
     /// store's close, which the leak test holds it to, and what the suite
     /// reads beside the allocator's bytes in use.
+    #[doc(hidden)]
     pub fn mapped_bytes() -> usize {
         blocks::mapped_bytes()
     }
@@ -3426,6 +3441,8 @@ impl Db {
     /// (`Db::resident_beyond_use`) takes out, since a mapped page never
     /// touched is resident nowhere; the mapped bytes whole where the kernel
     /// cannot be asked.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
     pub fn mapped_resident_bytes() -> usize {
         blocks::mapped_resident_bytes()
     }
@@ -3439,12 +3456,14 @@ impl Db {
     /// say alone which are the engine's. It takes the list's lock for a
     /// copy and asks the kernel each block's pages, and takes nothing of a
     /// store's, so a thread beside a pass can read it. For the suite.
+    #[doc(hidden)]
     pub fn mapped_by_length() -> Vec<(usize, usize, usize, usize)> {
         blocks::by_length()
     }
     /// The jobs' large mappings standing now, by site and in bytes,
     /// process-wide (`blocks::big_live`): what of `mapped_by_length` is a
     /// job's array and not a table's block. For the suite.
+    #[doc(hidden)]
     pub fn mapped_by_site() -> Vec<(&'static str, usize)> {
         blocks::big_live()
     }
@@ -3503,8 +3522,7 @@ mod unscanned_tests {
     /// said first, and with nothing owed the time and the reads begin anew.
     #[test]
     fn a_look_asks_once_and_begins_anew_with_nothing_owed() {
-        let d =
-            std::env::temp_dir().join(format!("supdb-next-unscanned-look-{}", std::process::id()));
+        let d = crate::scratch::path("unscanned-look");
         let _ = std::fs::remove_dir_all(&d);
         let mut db = Db::create(
             &d,
@@ -3679,7 +3697,7 @@ mod unscanned_tests {
     /// A store of `keys` keys in partitions, scanned whole, whose upkeep is
     /// level 1's.
     fn scanned(name: &str, keys: u32, sync: SyncPolicy) -> (PathBuf, Db) {
-        let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+        let d = crate::scratch::path(name);
         let _ = std::fs::remove_dir_all(&d);
         let mut db = Db::create(
             &d,

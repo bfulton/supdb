@@ -91,7 +91,7 @@
 //! | SUSPECT | building | all of (a) `excess >= C_build`, or, eager ([`ZSelect::set_eager`]) and no build cancelled nor COMPACT left yet, the partitions unchanged and the segment work idle ([`Input::rewriting`]) for [`EAGER_SETTLE`], in which case the measured half of (b) is waived too, the first build being bought on the prediction before any read has wasted its price; (b) the predicted saving `phi_raw - phi_z >= theta_enter`, unless the pressure term is on, and the measured saving `phi_meas - phi_z >= theta_enter` in some class; (c) `phi_raw >= theta_sus` or the pressure term; (d) a [`ZSelect::dwell`] since the last switch; (e) the sampler has a reading of the partitions as they are, has not declined them, and the wasted-build budget has not suspended building |
 //! | building | SUSPECT | the measured saving is under `theta_enter / 2` in every class with evidence, on [`VANISH_INTERVALS`] evidence intervals; or the budget trips; or the sampler declines the partitions. The build is cancelled and **counts as a switch** |
 //! | building | COMPACT | form files attached for at least [`COVERED_ENOUGH`] of the covered footprint |
-//! | COMPACT | SUSPECT | **E1** the maximum of the smoothed `phi_raw`, with the part of the model's error that is positive added, over a dwell is under `theta_sus / 2`, the pressure term is off throughout, and the scans have not been held against the model; **E3** the realized saving, the raw form's believed rate less `phi_meas_z`, stays under `saving*` for a dwell; **E2** the trial says the raw form fits |
+//! | COMPACT | SUSPECT | **E1** the maximum of the smoothed `phi_raw`, with the part of the model's error that is positive added, over a dwell is under `theta_sus / 2`, the pressure term is off throughout, and the scans have not been held against the model; **E3** the realized saving, the raw form's believed rate less the compact form's measured one, stays under `saving*` for a dwell; **E2** the trial says the raw form fits |
 //! | COMPACT | trial | the z faults a read are under `theta_sus` and the raw footprint of the pages touched is under half the budget, on [`E2_MEASURES`] consecutive measures of [`E2_MEASURE`], a dwell since the last switch, and the back-off has run |
 //! | trial | COMPACT | the refilled raw form still faults: its saving over the compact form's predicted rate, `phi_meas - phi_z`, is at least `theta_enter`. The back-off doubles |
 //! | trial | SUSPECT | it does not: E2. The form files are retained |
@@ -382,7 +382,9 @@ pub const PRIOR_T_Z_SCAN: f64 = 11.3e-6;
 /// that partition's part of a form.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Population {
+    /// Its bytes.
     pub bytes: u64,
+    /// The touches a page of it takes, in the caller's unit.
     pub touches: f64,
 }
 
@@ -480,7 +482,9 @@ pub fn model_z(budget: u64, resident: u64, z_bytes: u64) -> f64 {
 /// whose point read copies one record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Coding {
+    /// The LZ4 block coding, one block a group.
     Block,
+    /// The record coding with raw tails.
     RawTails,
 }
 
@@ -488,7 +492,9 @@ pub enum Coding {
 /// partitions): its bytes, and the part of it resident whatever the reads do.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FormSize {
+    /// The form's bytes.
     pub w_z: u64,
+    /// The bytes of it resident whatever the reads do.
     pub resident: u64,
 }
 
@@ -569,6 +575,7 @@ pub struct FormPart {
     /// What it holds of the page cache in the block form, its form file
     /// and the heads its scans seek, and in the stride form, its values.
     pub block_bytes: u64,
+    /// What it holds of the page cache in the stride form: its values.
     pub stride_bytes: u64,
     /// Its reads a second as the groups of the block form they open: a
     /// block file's decodes and opens, and a stride file's reads counted as
@@ -607,14 +614,19 @@ impl FormPart {
 /// over one through the stride form, which is the decode, and a fault.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FormCosts {
+    /// Seconds a touch through the block form costs over one through the
+    /// stride form.
     pub t_decode: f64,
+    /// Seconds a fault costs.
     pub t_fault: f64,
 }
 
 /// A partition's move between the two forms, by its place in the parts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Conversion {
+    /// From the block form to the stride form.
     ToStride(usize),
+    /// From the stride form to the block form.
     ToBlock(usize),
 }
 
@@ -684,8 +696,11 @@ const CONVERSION_CANDIDATES: usize = 16;
 /// is better as it is -- and whether it pays.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PricedMove {
+    /// The move.
     pub conv: Conversion,
+    /// Seconds of a second of wall it saves.
     pub gain: f64,
+    /// Whether it pays.
     pub pays: bool,
 }
 
@@ -1033,11 +1048,19 @@ impl Sampler {
 /// raw through a sweep with `suspended` true from its load's end.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BuyState {
+    /// The rent paid so far toward a build ([`ZSelect::step`]).
     pub excess: f64,
+    /// The sampler's reading, where one stands: the build's price in
+    /// seconds, whether it is an attach's, and the generation it was read
+    /// at.
     pub reading: Option<(f64, bool, u64)>,
+    /// Whether the partitions have stood for [`EAGER_SETTLE`].
     pub stood: bool,
+    /// Whether the eager purchase is spent.
     pub eager_spent: bool,
+    /// Whether building is suspended.
     pub suspended: bool,
+    /// Whether a switch is allowed now.
     pub switch_allowed: bool,
 }
 
@@ -1763,6 +1786,8 @@ impl ZSelect {
         self.eager = on;
     }
 
+    /// Whether the first build is bought on the prediction
+    /// ([`ZSelect::set_eager`]).
     pub fn eager(&self) -> bool {
         self.eager
     }
@@ -2764,9 +2789,13 @@ impl ZSelect {
 /// (`Budget::within_available`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Budget {
+    /// The limit in effect, bytes.
     pub limit: u64,
+    /// The anonymous memory charged against it, bytes.
     pub anon: u64,
+    /// The group's file refaults so far, where the platform counts them.
     pub refaults: Option<u64>,
+    /// What the page cache may take, bytes.
     pub budget: u64,
     /// The file pages the group holds now, `None` where the platform does
     /// not say: what `slack` is read from.
@@ -2797,6 +2826,9 @@ pub struct Budget {
     /// The budget with its margin: what the limit and the machine leave,
     /// less the anonymous memory and `apart` (`cold_room`).
     pub cold: u64,
+    /// Whether the limit is a group's, under which the kernel kills, and
+    /// not the machine's memory or a caller's statement (`tables_limit`).
+    pub grouped: bool,
 }
 
 /// The least room a fill is begun for (`fill_begins`).
@@ -2880,6 +2912,21 @@ pub fn margin(limit: u64) -> u64 {
     (limit / 20).max((64 << 20).min(limit / 10))
 }
 
+/// The limit the tables' room is read from (`Options::room_top`) under a
+/// group's: an eighth of it left out, `TABLES_KEPT_OUT` at most, for what a
+/// store takes between two readings that no step has shown yet -- tables
+/// that landed behind a pin, a seal's copy, a merge's buffers and the freed
+/// pages the allocator keeps, which come at once where handles scan. Those
+/// are the store's and not the limit's in size: a part of a large limit
+/// would take the whole room of a store beside a program that fills most
+/// of it.
+pub fn tables_limit(limit: u64) -> u64 {
+    limit - (limit / 8).min(TABLES_KEPT_OUT)
+}
+
+/// The most `tables_limit` leaves out.
+pub const TABLES_KEPT_OUT: u64 = 64 << 20;
+
 /// What a store's own files hold of the memory where they are memory files,
 /// whose pages the kernel cannot take back: none for a store whose files are
 /// the page cache's.
@@ -2942,6 +2989,8 @@ pub fn stated_room(memory: u64, others: u64) -> u64 {
 }
 
 impl Budget {
+    /// The budget of these three: the limit less the anonymous memory and
+    /// the margin.
     pub fn of(limit: u64, anon: u64, refaults: Option<u64>) -> Budget {
         Budget {
             limit,
@@ -2955,6 +3004,7 @@ impl Budget {
             gives: 0,
             apart: 0,
             cold: limit.saturating_sub(anon),
+            grouped: false,
         }
     }
 
@@ -3146,6 +3196,7 @@ pub struct WindowMax {
 }
 
 impl WindowMax {
+    /// A window of `span` with nothing read in it.
     pub fn new(span: Duration) -> WindowMax {
         WindowMax {
             span,
@@ -3173,6 +3224,7 @@ impl WindowMax {
         self.cur = self.cur.max(v);
     }
 
+    /// The greatest value of the span in progress and the one before it.
     pub fn get(&self) -> u64 {
         self.cur.max(self.prev)
     }
@@ -3301,8 +3353,11 @@ fn unescaped(field: &str) -> String {
 /// total.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatV1 {
+    /// The limit in effect through the hierarchy, bytes.
     pub limit: Option<u64>,
+    /// The anonymous memory, bytes.
     pub rss: u64,
+    /// File pages read back after they were reclaimed, a count.
     pub refaults: Option<u64>,
     /// The page cache the group holds (`cache`), `None` where absent.
     pub cache: Option<u64>,
@@ -3310,6 +3365,7 @@ pub struct StatV1 {
     pub shmem: Option<u64>,
 }
 
+/// What `text`, a v1 group's `memory.stat`, says.
 pub fn parse_stat_v1(text: &str) -> StatV1 {
     let mut s = StatV1::default();
     let (mut rss, mut cache, mut shmem) = (None, None, None);
@@ -3341,7 +3397,9 @@ pub fn parse_stat_v1(text: &str) -> StatV1 {
 /// refaults.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StatV2 {
+    /// The anonymous memory, bytes.
     pub anon: u64,
+    /// File pages read back after they were reclaimed, a count.
     pub refaults: Option<u64>,
     /// The file-backed pages the group holds (`file`), `None` where absent.
     pub file: Option<u64>,
@@ -3349,6 +3407,7 @@ pub struct StatV2 {
     pub shmem: Option<u64>,
 }
 
+/// What `text`, a v2 group's `memory.stat`, says.
 pub fn parse_stat_v2(text: &str) -> StatV2 {
     let mut s = StatV2::default();
     for line in text.lines() {
@@ -4242,6 +4301,9 @@ mod tests {
         on_disk: bool,
         log: Vec<Rec>,
         checker: Checker,
+        /// What `model_raw` last said, and of what: a cell stands still for
+        /// hours of steps, and the model is a search.
+        raw_said: std::cell::Cell<Option<([u64; 3], f64)>>,
     }
 
     impl Sim {
@@ -4280,7 +4342,18 @@ mod tests {
                 on_disk: false,
                 log: Vec::new(),
                 checker: Checker::default(),
+                raw_said: Default::default(),
             }
+        }
+
+        fn model_raw(&self, budget: u64, hash: u64, records: u64) -> f64 {
+            let of = [budget, hash, records];
+            if let Some((_, said)) = self.raw_said.get().filter(|was| was.0 == of) {
+                return said;
+            }
+            let said = model_raw(budget, hash, records);
+            self.raw_said.set(Some((of, said)));
+            said
         }
 
         fn model(&self) -> Model {
@@ -4290,7 +4363,7 @@ mod tests {
             Model {
                 phi_raw: self
                     .phi_raw_override
-                    .unwrap_or_else(|| model_raw(b, c.hash, c.records)),
+                    .unwrap_or_else(|| self.model_raw(b, c.hash, c.records)),
                 phi_z,
                 phi_z_scan: phi_z.map(|z| z * c.scan_pages),
                 refault_rate: c.neighbours + self.own_refaults as f64 / S1_PERIOD.as_secs_f64(),

@@ -137,7 +137,7 @@ fn spin_to(go: &AtomicUsize, r: usize) -> usize {
 /// the thread set (`SealReadable::ended`).
 #[test]
 fn a_seal_thread_that_ends_unnamed_wakes_its_join() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-seal-end-{}", std::process::id()));
+    let dir = crate::scratch::path("seal-end");
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(
         &dir,

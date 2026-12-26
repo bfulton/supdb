@@ -206,6 +206,21 @@ pub(crate) fn filled_here() -> u64 {
     FILLED.get()
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// This thread's looks at a cache that it found not full
+    /// (`Pager::pressed`), and of the last of them the budget, what was held
+    /// and what of it could be given back.
+    static NOT_FULL: Cell<(u64, [u64; 3])> = const { Cell::new((0, [0; 3])) };
+}
+
+/// The chunks this thread has read, and its looks at a cache not full with
+/// the last one's bytes (`NOT_FULL`), for the words of a test.
+#[cfg(all(test, target_os = "linux", feature = "cipher"))]
+pub(crate) fn reads_here() -> (u64, (u64, [u64; 3])) {
+    (FILLED.get(), NOT_FULL.get())
+}
+
 /// What this thread has put into the caches (`PUT`), for a test of whose
 /// the chunks read are.
 #[cfg(all(test, target_os = "linux", feature = "cipher"))]
@@ -617,6 +632,7 @@ pub struct PagerCounts {
     /// now: whole pages of the platform's, so that a chunk read by itself is
     /// the pages it lies in.
     pub budget: u64,
+    /// What the cache holds now, bytes, in whole pages.
     pub held: u64,
     /// The most it has held.
     pub peak: u64,
@@ -627,6 +643,7 @@ pub struct PagerCounts {
     pub adopted_bytes: u64,
     /// Units given back, and the memory they held.
     pub evicted_units: u64,
+    /// The memory those units held, bytes.
     pub evicted_bytes: u64,
     /// Units marked and taken back by a reader before their pages went.
     pub rescues: u64,
@@ -635,6 +652,8 @@ pub struct PagerCounts {
     /// Passes of the evictor, and those that found nothing to give back
     /// with the cache over its budget or whose pages the kernel kept.
     pub passes: u64,
+    /// Passes that found nothing to give back with the cache over its
+    /// budget, or whose pages the kernel kept.
     pub stalls: u64,
     /// Units whose pages the kernel would not take back when asked to
     /// (`madvise` with `MADV_REMOVE`), each time it was asked: they stay
@@ -649,6 +668,7 @@ pub struct PagerCounts {
     /// what it was lent until it ends or rests, so a long wait is one
     /// long read, and the cache holds what was read during it.
     pub waited_us: u64,
+    /// The longest one wait, microseconds.
     pub longest_wait_us: u64,
     /// Waits of a reader for the cache to come back from well past its
     /// budget, each twenty milliseconds at most (`StoreCipher::cache_bytes`).
@@ -667,6 +687,8 @@ pub struct PagerCounts {
     /// times the budget was lowered between two readings for memory the
     /// process had claimed since (`StoreCipher::cache_bytes` unset).
     pub rooms: u64,
+    /// Times the budget was lowered between two readings for memory the
+    /// process had claimed since.
     pub gave_way: u64,
     /// What the last reading of the room kept back from the budget for
     /// the cache's own overshoot, bytes.
@@ -677,6 +699,7 @@ pub struct PagerCounts {
     /// Of `evicted_units` and `evicted_bytes`, the units a drop of their
     /// file's pages gave back (`Paged::forget`), and their plaintext.
     pub dropped_units: u64,
+    /// The plaintext those units held, bytes.
     pub dropped_bytes: u64,
     /// The evictor's thread id (`gettid`), 0 before its first look and off
     /// Linux: what a test reads `/proc/self/task` by to hold that a store's
@@ -1167,8 +1190,13 @@ impl Pager {
         let follows = self.follow.is_some();
         #[cfg(all(test, target_os = "linux", feature = "testing"))]
         let follows = follows || self.pressing.load(Ordering::Relaxed);
-        let budget = self.budget();
-        follows && self.could_give().saturating_add((budget / 16).max(FULL)) >= budget
+        let (budget, could) = (self.budget(), self.could_give());
+        let full = follows && could.saturating_add((budget / 16).max(FULL)) >= budget;
+        #[cfg(all(test, target_os = "linux"))]
+        if !full {
+            NOT_FULL.set((NOT_FULL.get().0 + 1, [budget, self.held(), could]));
+        }
+        full
     }
 
     /// A test's: the units a drop asked for and the evictor has not taken.
@@ -4118,10 +4146,11 @@ fn gives_back() -> Result<()> {
 /// hold again, and a slab's bytes are zeroes once nothing holds them.
 ///
 /// A lock can be refused (`RLIMIT_MEMLOCK`, on a platform with none): the
-/// slab is used unlocked and the refusal counted (`secrets_unlocked`), since
-/// a store that cannot open is the worse failure. Nothing here is on a read
-/// or a write: a piece is taken where a key is drawn or unwrapped and where
-/// a file's cipher is made, once a file.
+/// slab is used unlocked and the refusal counted
+/// (`CipherCounts::secret_unlocked`), since a store that cannot open is the
+/// worse failure. Nothing here is on a read or a write: a piece is taken
+/// where a key is drawn or unwrapped and where a file's cipher is made, once
+/// a file.
 pub(crate) mod secret {
     use std::alloc::Layout;
     use std::io::{Error, Result};
@@ -4993,8 +5022,7 @@ mod tests {
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("supdb-next-pager-{name}-{}", std::process::id()));
+        let d = crate::scratch::path(&format!("pager-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

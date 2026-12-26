@@ -1002,7 +1002,12 @@ Beside each timed phase is `cpu_us_per_op`, the CPU time of every thread of
 the process inside the phase, over its operations: what the engine's own
 threads spend beside a rate is here and nowhere else. The cold reads and the
 rewrite beside reads have none, since the first walk the caches over between
-their reads and the second is reads and updates at once. It is no cell.
+their reads and the second is reads and updates at once. It is no cell. For a
+point of `lag` it is the CPU of every thread over the scans made, so where the
+store's background work runs inside the pass, as it does with every key of
+100,000 rewritten, it moves with how many scans shared that work. A scan's own
+cost there is the scanning thread's, which `SUPDB_SCAN_OPS=1` prints
+(`lagops`).
 
 The file is written again as each rung finishes, so a run that is cut leaves
 the rungs it completed.
@@ -1115,8 +1120,27 @@ reads so there, and what is the engine's reads so on each.
   both sides are started by paths of one length, and each gives up a block of
   every heap before it does anything, as long as the run says
   (`duet::scatter`). A block the allocator maps on its own is at one place of
-  its page in every run. To sample a layout as one samples a rate is
+  its page in every run. The buffer a value of more than 256 bytes is copied
+  into starts where the run says too (`duet::place_sink`): a copy across the
+  end of a page is slower, and so are some distances between the value's place
+  in its page and the buffer's. Outside a duet it starts where the rep says,
+  the same for every arm. The draw does not reach a value of 256 bytes or less,
+  the suite's own among them: its buffer is a fixed one whose place is the
+  build's, clear of a page's end in the three builds looked at. To sample a layout as one samples a rate is
   Curtsinger and Berger's, *Stabilizer* (2013).
+- **One heap** for every thread of both sides in a pass that opens store after
+  store in one process (`ONE_HEAP`, `scripts/duet.py`: `multi`), by
+  `MALLOC_ARENA_MAX=1`. glibc gives a new thread a heap that an ended thread
+  left, and which one hangs on the order the last store's threads ended in. One
+  whose pages went back to the kernel has the seal fault them in again: 140
+  faults in one store's seal and 280 in another's, by nothing the store being
+  timed does, and 240 in every one's in one heap (`perf record -e page-faults
+  -c 1 bench run --scale quick --reps 1 --min-pass-ms 300 --arms supdb --top
+  10000 --bottom 10000 --passes multi` at `78a6f2aee`, without the variable and
+  with it). A change that has a store's threads end in another order moves how
+  often each comes, and read slower for that alone. Every other pass has the
+  heaps a user's program has: with one lock for every thread it would be
+  another program.
 - **The verdict** is read after 8, 12, 18, 27 and 40 runs, by Student's t over
   the runs' log ratios. *Slower* is by two in a hundred at least, at a chance
   of one in a hundred thousand, and has to hold by the runs' signs as well,
@@ -1176,7 +1200,9 @@ reads so there, and what is the engine's reads so on each.
   judged as if the base were that much slower, so a change that loses more
   than it declared still fails. The line is spent once the base has it.
 - **What it cannot see**: threads that contend across cores, since they share
-  one; the rate of readers beside a writer, which on one CPU is the kernel's
+  one; which heap a new thread is given where a process opens store after
+  store, about a tenth of a millisecond a store; the rate of readers beside a
+  writer, which on one CPU is the kernel's
   division of it, and the tails there; a cold read, a cold open and the first
   read after an open, which are the device's answer; the tail of a read; a
   burst of updates too short to share; a write made by a call of its own

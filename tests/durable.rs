@@ -14630,14 +14630,6 @@ fn a_torn_publish_over_an_owed_slot(tag: &str, base: Options) {
     // A copy for the second sync's failure, below.
     let k2 = scratch(&format!("osl-torn-{tag}-fail"));
     copy_closed(&k, &k2);
-    // And one for the newest slot passed over for its pending names, below:
-    // plain only, since a sealed slot is not forged here.
-    let skipped_case = whole.starts_with(b"SUPDBMAN");
-    let k3 = scratch(&format!("osl-torn-{tag}-skipped"));
-    let at_kill = model.clone();
-    if skipped_case {
-        copy_closed(&k, &k3);
-    }
 
     // The reopen, the slot written torn passed over.
     let from = Db::trace_dir_io(&k, true).len();
@@ -14783,10 +14775,6 @@ fn a_torn_publish_over_an_owed_slot(tag: &str, base: Options) {
         "{tag}: the open removed nothing from the kill state; the case was not reached"
     );
     let _ = std::fs::remove_dir_all(&k2);
-    if skipped_case {
-        osl_skipped(tag, &k3, [a, b], &whole, [a_seq, owed], &at_kill, &opts);
-    }
-    let _ = std::fs::remove_dir_all(&k3);
 
     for (p, _, _) in &t.kills {
         let _ = std::fs::remove_dir_all(p);
@@ -14795,116 +14783,6 @@ fn a_torn_publish_over_an_owed_slot(tag: &str, base: Options) {
     let _ = std::fs::remove_dir_all(&cut);
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&t.root);
-}
-
-/// A plain slot of this version: `whole`'s manifest under the sequence
-/// `seq`, each of `pending` flagged pending, its checksum made again.
-fn osl_pending_of(whole: &[u8], seq: u64, pending: &[String]) -> Vec<u8> {
-    assert_eq!(&whole[..9], b"SUPDBMAN\x04", "a plain slot of this version");
-    let mut m = common::plain_slot(whole).expect("a whole slot");
-    m.seq = seq;
-    for (name, flag) in &mut m.names {
-        if pending.iter().any(|x| x == name) {
-            *flag = true;
-        }
-    }
-    common::plain_slot_bytes(&m)
-}
-
-/// The other slot passed over because it is the newest and marks names
-/// pending, as an option of 0.1.0's had them: the open writes over that slot itself, but
-/// only after its sweep. `k` is a kill state whose cache holds, in slot
-/// `b`, a publish after the owed one -- forged here, the owed publish's new
-/// segments marked pending under the next sequence -- and whose device may hold the owed publish whole there. The open's
-/// own slot write torn (`Options::tear_open_slot_write`) stops it before
-/// anything rewrites `b`, and before the sweep of what the slot it takes
-/// does not name; a power cut then hands the next open what the
-/// device holds of `b`, which must not be the owed publish.
-fn osl_skipped(
-    tag: &str,
-    k: &Path,
-    [a, b]: [usize; 2],
-    whole: &[u8],
-    [a_seq, owed]: [u64; 2],
-    model: &BTreeMap<Vec<u8>, Vec<u8>>,
-    opts: &Options,
-) {
-    let names_of =
-        |bytes: &[u8]| -> Vec<String> { oo_names(bytes).1.into_iter().map(|(n, _)| n).collect() };
-    let a_names = names_of(&std::fs::read(k.join(OS_SLOTS[a])).unwrap());
-    let new: Vec<String> = names_of(whole)
-        .into_iter()
-        .filter(|n| n.ends_with(".sup") && !a_names.contains(n))
-        .collect();
-    assert!(
-        !new.is_empty(),
-        "{tag}: premise: the owed publish names a segment {} does not",
-        OS_SLOTS[a]
-    );
-    std::fs::write(k.join(OS_SLOTS[b]), osl_pending_of(whole, owed + 1, &new)).unwrap();
-    // The premise, on a copy: the open passes the slot over for the other.
-    let w = scratch(&format!("osl-skip-{tag}-whole"));
-    copy_closed(k, &w);
-    let seq = Db::open(&w, opts.clone())
-        .expect("the store with a slot of pending names opens")
-        .manifest_seq();
-    assert!(
-        seq > a_seq && seq <= owed,
-        "{tag}: premise: the open passed the forged slot over for {} at {a_seq}: {seq}",
-        OS_SLOTS[a]
-    );
-    let _ = std::fs::remove_dir_all(&w);
-    // The open stopped at its own write over `b`.
-    let from = Db::trace_dir_io(k, true).len();
-    let refused = match Db::open(
-        k,
-        Options {
-            tear_open_slot_write: true,
-            ..opts.clone()
-        },
-    ) {
-        Ok(_) => panic!("{tag}: the open answered Ok over a torn slot write"),
-        Err(e) => e.to_string(),
-    };
-    assert!(
-        refused.contains("a test tore this manifest slot write"),
-        "{tag}: the open failed for another reason: {refused}"
-    );
-    let calls = osl_calls(k, from);
-    Db::trace_dir_io(k, false);
-    assert!(
-        new.iter().all(|n| k.join(n).exists()),
-        "{tag}: the open swept some of {new:?} before its slot write"
-    );
-    // The power cut: every file as the page cache holds it, and `b` the
-    // owed publish whole where no fdatasync of that file ran since the kill.
-    let cut = scratch(&format!("osl-skip-{tag}-cut"));
-    copy_closed(k, &cut);
-    let b_synced = calls
-        .iter()
-        .any(|(what, p)| *what == "sync_slot" && *p == k.join(OS_SLOTS[b]));
-    if !b_synced {
-        std::fs::write(cut.join(OS_SLOTS[b]), whole).unwrap();
-    }
-    let failures = os_check_all(
-        &[(
-            cut.clone(),
-            format!(
-                "a power cut after an open that passed over {} for its pending names, it \
-                 holding {}",
-                OS_SLOTS[b],
-                if b_synced {
-                    "the image the open synced and then tore"
-                } else {
-                    "the owed publish whole"
-                }
-            ),
-        )],
-        model,
-        opts,
-    );
-    assert!(failures.is_empty(), "{tag}: {failures:?}");
-    let _ = std::fs::remove_dir_all(&cut);
 }
 
 #[test]
@@ -24485,6 +24363,193 @@ fn an_open_removes_no_merges_input_before_its_output_has_read() {
             an_output_reads_before_its_inputs_go(cipher, value, check);
         }
     }
+}
+
+/// So with an output whose block table is damaged, which has no checksum of
+/// its own, by damage that leaves every checksum there is standing: zeroes over
+/// the file's end, one entry of the table, a block's lengths, how many blocks
+/// there are, and where one lies, which without the blocks' checksums the
+/// entry's own alone says. A merge of one block and of several, with the blocks' checksums
+/// and without.
+#[test]
+fn an_open_removes_no_merges_input_over_an_output_whose_table_is_damaged() {
+    for (n, blocks) in [(16u32, 1..2), (140, 6..8)] {
+        for sums in [true, false] {
+            for check in [supdb::KeyCheck::AtOpen, supdb::KeyCheck::AtFirstRead] {
+                a_table_answers_for_its_records_before_the_inputs_go(n, &blocks, sums, check);
+            }
+        }
+    }
+}
+
+fn a_table_answers_for_its_records_before_the_inputs_go(
+    n: u32,
+    blocks: &std::ops::Range<usize>,
+    sums: bool,
+    check: supdb::KeyCheck,
+) {
+    type Files = std::collections::BTreeMap<String, Vec<u8>>;
+    let d = scratch("dur-inputs-table");
+    let opts = |l0_trigger: usize| {
+        let mut o = Options {
+            l0_trigger,
+            publish_in_background: false,
+            key_check: check,
+            ..common::files(base())
+        };
+        o.segment.checksums = sums;
+        o
+    };
+    let files = || -> Files {
+        std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect()
+    };
+    let lay = |to: &Files| {
+        for n in files().keys() {
+            std::fs::remove_file(d.join(n)).unwrap();
+        }
+        for (n, b) in to {
+            std::fs::write(d.join(n), b).unwrap();
+        }
+    };
+    let whole = |db: &Db| {
+        (0..n).all(|i| {
+            let mut read = Vec::new();
+            db.read_all(key(i).as_bytes(), |v| read.push(v.to_vec()))
+                .is_ok()
+                && read == [vec![i as u8; 3000]]
+        })
+    };
+    let mut db = Db::create(&d, opts(1000)).unwrap();
+    for part in 0..2 {
+        for i in (0..n / 2).rev() {
+            let i = i * 2 + part;
+            db.put(key(i).as_bytes(), &[i as u8; 3000]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+    }
+    let mut inputs = files();
+    inputs.retain(|n, _| n.ends_with(".sup") || n.ends_with(".oidx"));
+    db.close().unwrap();
+    let mut db = Db::open(&d, opts(1)).unwrap();
+    db.put(key(0).as_bytes(), &[0; 3000]);
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.close().unwrap();
+    let merged = files();
+    let what = format!("{n} records, checksums {sums}, {check:?}");
+    let out: Vec<&String> = merged.keys().filter(|n| n.ends_with(".sup")).collect();
+    assert!(
+        !inputs.is_empty() && inputs.keys().all(|n| !merged.contains_key(n)) && out.len() == 1,
+        "premise, {what}: the inputs merged into one: {out:?}"
+    );
+    let file = &merged[out[0]];
+    let word = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap()) as usize;
+    let table = word(48);
+    let held = word(table + 8);
+    assert!(blocks.contains(&held), "premise, {what}: {held} blocks");
+    assert_eq!(
+        table + 16 + 96 * held,
+        file.len(),
+        "premise, {what}: at the end"
+    );
+    let entry = table + 16 + 32 * (held / 2);
+    let cut = 4096u32.to_le_bytes();
+    let zeroed = |a: usize, b: usize| (a, vec![0; b - a]);
+    let end = file.len();
+    let mut damages = vec![
+        ("the last sector", vec![zeroed(end - 512, end)]),
+        ("the entry in the middle", vec![zeroed(entry, entry + 32)]),
+        (
+            "both its lengths",
+            vec![(entry + 8, cut.to_vec()), (entry + 12, cut.to_vec())],
+        ),
+        (
+            "one block fewer",
+            vec![(table + 8, (held as u64 - 1).to_le_bytes().to_vec())],
+        ),
+        ("no block", vec![zeroed(table + 8, table + 16)]),
+    ];
+    // Where the blocks are several these are of their rows alone, which a
+    // store without checksums does not read.
+    if held == 1 || sums {
+        damages.push(("the last 88 bytes", vec![zeroed(end - 88, end)]));
+    }
+    let places: Vec<(String, usize, i64)> =
+        [("first", 0), ("middle", held / 2), ("last", held - 1)]
+            .iter()
+            .flat_map(|&(which, i)| {
+                [1, 8, -8].map(|by| (format!("the {which} block moved by {by}"), i, by))
+            })
+            .collect();
+    for (damage, i, by) in &places {
+        let at = table + 16 + 32 * i;
+        let off = (word(at) as u64).wrapping_add_signed(*by);
+        damages.push((damage, vec![(at, off.to_le_bytes().to_vec())]));
+    }
+    for (damage, edits) in damages {
+        let what = format!("{what}, {damage}");
+        let mut torn = merged.clone();
+        let file = torn.get_mut(out[0]).unwrap();
+        for (at, bytes) in edits {
+            file[at..at + bytes.len()].copy_from_slice(&bytes);
+        }
+        lay(&torn);
+        if let Ok(db) = Db::open(&d, opts(1000)) {
+            assert!(!whole(&db), "premise, {what}: a record the damage takes");
+        }
+        torn.extend(inputs.clone());
+        lay(&torn);
+        let e = match Db::open(&d, opts(1000)) {
+            Ok(db) => panic!("{what}: opened, every record there: {}", whole(&db)),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("were not removed"), "{what}: {e}");
+        assert!(
+            files() == torn,
+            "{what}: the refused open changed the store"
+        );
+    }
+    // As written, and as the release v0.1.0 wrote it, whose entries have no
+    // checksum of their own: the flag clear and the row zero.
+    let mut older = merged.clone();
+    let file = older.get_mut(out[0]).unwrap();
+    for i in 0..held {
+        let flags = table + 16 + 32 * i + 24;
+        assert_eq!(
+            file[flags] & 8 != 0,
+            !sums,
+            "premise, {what}: an entry's own"
+        );
+        if !sums {
+            file[flags] &= !8;
+            file[table + 16 + 32 * held + 64 * i..][..4].fill(0);
+        }
+    }
+    for whose in [&merged, &older] {
+        let mut both = whose.clone();
+        both.extend(inputs.clone());
+        lay(&both);
+        let db = Db::open(&d, opts(1000)).unwrap();
+        assert!(whole(&db), "{what}");
+        drop(db);
+        let left = files();
+        assert!(
+            inputs.keys().all(|n| !left.contains_key(n)),
+            "{what}: the inputs go once the output has read"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The segments an open reads before it removes a merge's inputs are that

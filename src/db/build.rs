@@ -133,6 +133,95 @@ pub(super) fn advance_piece(
     })
 }
 
+/// The boundaries an upkeep pass's bounds walk places between two looks for
+/// the ask to give the forms up.
+pub(super) const BOUNDS_LOOK: u32 = 256;
+
+/// The look an upkeep pass makes inside a walk of a partition's bounds
+/// (`Reader::abandon_asked`), whose pin holds every table that lands behind
+/// it, and whose walk is as long as the partition. Given up, the walk goes to
+/// its end placing nothing (`over`), and its bounds are no one's (`done`). A
+/// walk of any other handle's looks at nothing.
+struct BoundsLook<'a> {
+    rd: &'a Reader,
+    walked: Cell<u32>,
+    left: Cell<bool>,
+}
+
+impl<'a> BoundsLook<'a> {
+    fn new(rd: &'a Reader) -> BoundsLook<'a> {
+        BoundsLook {
+            rd,
+            walked: Cell::new(0),
+            left: Cell::new(false),
+        }
+    }
+
+    /// `advance`'s answer up to `end`, or `end` once the walk is given up,
+    /// past which no boundary is read (`block_bounds_of`).
+    fn over(&self, end: usize, advance: impl FnOnce() -> usize) -> usize {
+        let n = self.walked.get() + 1;
+        self.walked.set(n);
+        if n.is_multiple_of(BOUNDS_LOOK) && self.rd.understudy && self.rd.abandon_asked() {
+            self.left.set(true);
+        }
+        if self.left.get() {
+            end
+        } else {
+            advance()
+        }
+    }
+
+    fn done(&self, at: Vec<u32>) -> Result<Vec<u32>> {
+        if self.left.get() {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        Ok(at)
+    }
+}
+
+/// The bounds of the piece `p` against the partition `seg` as an upkeep pass
+/// walks them in a store in the clear, with its look (`BoundsLook`). Out of
+/// line, so that a read walks as it would with no look in the build.
+#[cold]
+#[inline(never)]
+fn piece_bounds_looked(rd: &Reader, seg: &Seg, p: &Seg) -> Result<Vec<u32>> {
+    let (lost, look) = (Cell::new(None), BoundsLook::new(rd));
+    let at = block_bounds_of(
+        seg,
+        seg.blocks(),
+        p.blob.keys(),
+        rd.bounds_by_heads(),
+        |k| p.ord.seek(p.cursor_from(k), |r| key_or_lost(p, r, &lost)),
+        |i, end, bound| {
+            look.over(end, || {
+                p.ord
+                    .advance_below_to(i, end, bound, |r| key_or_lost(p, r, &lost))
+            })
+        },
+        |r, out| rd.cache_key_at(seg, r, out),
+    )?;
+    bounds_read(p, &lost)?;
+    look.done(at)
+}
+
+/// `piece_bounds_looked` for the snapshot's keys (`BuildCtx::snap_bounds`).
+#[cold]
+#[inline(never)]
+fn snap_bounds_looked(rd: &Reader, seg: &Seg, unsealed: &Snapshot) -> Result<Vec<u32>> {
+    let look = BoundsLook::new(rd);
+    let at = block_bounds_of(
+        seg,
+        seg.blocks(),
+        unsealed.len(),
+        rd.bounds_by_heads(),
+        |k| unsealed.seek(k),
+        |i, end, bound| look.over(end, || unsealed.advance_below(i, end, bound)),
+        |r, out| rd.cache_key_at(seg, r, out),
+    )?;
+    look.done(at)
+}
+
 /// The bounds of the piece `p` against the partition `seg` in a store under
 /// a cipher: the walk a store in the clear makes, with a rest before each
 /// key it reads, `key_at` reading the partition's. Out of line, and asked
@@ -147,21 +236,21 @@ pub(super) fn piece_bounds_rested(
     rd: &Reader,
     key_at: &dyn Fn(usize, &mut Vec<u8>) -> bool,
 ) -> Result<Vec<u32>> {
-    let lost = Cell::new(None);
+    let (lost, look) = (Cell::new(None), BoundsLook::new(rd));
     let at = block_bounds_of(
         seg,
         seg.blocks(),
         p.blob.keys(),
         by_heads,
         |k| p.ord.seek(p.cursor_from(k), |r| key_or_lost(p, r, &lost)),
-        |i, end, bound| advance_piece(p, i, end, bound, rd, &lost),
+        |i, end, bound| look.over(end, || advance_piece(p, i, end, bound, rd, &lost)),
         |r, out| {
             rd.bounds_rest();
             key_at(r, out)
         },
     )?;
     bounds_read(p, &lost)?;
-    Ok(at)
+    look.done(at)
 }
 
 /// `piece_bounds_rested` for the snapshot's keys (`BuildCtx::snap_bounds`),
@@ -169,18 +258,20 @@ pub(super) fn piece_bounds_rested(
 #[cold]
 #[inline(never)]
 fn snap_bounds_rested(rd: &Reader, seg: &Seg, unsealed: &Snapshot) -> Result<Vec<u32>> {
-    block_bounds_of(
+    let look = BoundsLook::new(rd);
+    let at = block_bounds_of(
         seg,
         seg.blocks(),
         unsealed.len(),
         rd.bounds_by_heads(),
         |k| unsealed.seek(k),
-        |i, end, bound| unsealed.advance_below(i, end, bound),
+        |i, end, bound| look.over(end, || unsealed.advance_below(i, end, bound)),
         |r, out| {
             rd.bounds_rest();
             rd.cache_key_at(seg, r, out)
         },
-    )
+    )?;
+    look.done(at)
 }
 
 /// The bounds of every level-0 piece in `segs` against every partition
@@ -244,12 +335,12 @@ pub(super) fn bound_pieces_of(
 /// carry: `None` past the bases or for a base without bounds.
 pub(super) type FrozenRuns<'c> = [Option<(std::ops::Range<usize>, Cuts<'c>)>; MAX_FROZEN];
 
-/// PROTOTYPE: what building a cached block reads, and nothing the cache
-/// keeps: the segments, the live and the frozen memtables, and whether any
-/// source holds a tombstone. A handle makes one over the state it holds
-/// for every build and every settle; the builder ahead of the reader is a
-/// handle holding the state as of a commit, and the store splices in the
-/// keys written after that commit when it installs a block.
+/// What building a cached block reads, and nothing the cache keeps: the
+/// segments, the live and the frozen memtables, and whether any source holds
+/// a tombstone. A handle makes one over the state it holds for every build
+/// and every settle; the builder ahead of the reader is a handle holding the
+/// state as of a commit, and the store splices in the keys written after that
+/// commit when it installs a block.
 pub(super) struct BuildCtx<'s> {
     /// The handle the build reads a covered partition through: its memo of
     /// decoded groups and the gate, for the form file's dispatch
@@ -270,13 +361,13 @@ pub(super) struct BuildCtx<'s> {
     pub(super) stale: std::cell::Ref<'s, SlotSet>,
     /// Where `take_offs` keeps the chain-offset scratch between uses.
     pub(super) offs: Option<&'s std::cell::RefCell<Vec<usize>>>,
-    /// PROTOTYPE: whether a block the unsealed run covers is copied now
-    /// or walked. A read's first touch walks it: every partition record
-    /// under a run that covers the block is masked by its update's
-    /// tombstone, so a copy of such a block is a copy of the run, and
-    /// the walk streams the run itself. The writer's fill at a commit,
-    /// the builder ahead and a promotion copy, since they run where no
-    /// read waits or for a block whose reads have repaid it.
+    /// Whether a block the unsealed run covers is copied now or walked. A
+    /// read's first touch walks it: every partition record under a run that
+    /// covers the block is masked by its update's tombstone, so a copy of
+    /// such a block is a copy of the run, and the walk streams the run
+    /// itself. The writer's fill at a commit, the builder ahead and a
+    /// promotion copy, since they run where no read waits or for a block
+    /// whose reads have repaid it.
     pub(super) copy_dense: bool,
     /// A block wide by its count built as a copy, kept past the wide bound
     /// (`Options::forms_copy_hot_wide`), where the build would answer the
@@ -326,6 +417,7 @@ impl<'s> BuildCtx<'s> {
             rent_keys: 0,
             heavy,
             short: false,
+            counted_by: CountedBy::new(),
         })
     }
     /// Whether the runs the overlay's keys hold in the level-0 pieces are
@@ -355,10 +447,10 @@ impl<'s> BuildCtx<'s> {
         BuildCtx::held_fits(src, ov, left)
             && (!src.seg.blob.has_blocks() || ranks.into_iter().all(|r| pr.run_fits(r, left)))
     }
-    /// PROTOTYPE: where a partition's block boundaries fall in every
-    /// level-0 piece meeting its range, `met` of `l0`, oldest first
-    /// (`pieces_met`, `State::pieces_met_at`): the source map a table
-    /// starts from beside the snapshot's (`snap_bounds`).
+    /// Where a partition's block boundaries fall in every level-0 piece
+    /// meeting its range, `met` of `l0`, oldest first (`pieces_met`,
+    /// `State::pieces_met_at`): the source map a table starts from beside the
+    /// snapshot's (`snap_bounds`).
     pub(super) fn table_bounds(
         &self,
         seg: &Seg,
@@ -381,6 +473,8 @@ impl<'s> BuildCtx<'s> {
                     let at = std::sync::Arc::new(if self.rd.shared.pager.is_some() {
                         let key_at = |r, out: &mut _| self.rd.cache_key_at(seg, r, out);
                         piece_bounds_rested(seg, p, by_heads, self.rd, &key_at)?
+                    } else if self.rd.understudy {
+                        piece_bounds_looked(self.rd, seg, p)?
                     } else {
                         let lost = Cell::new(None);
                         let at = block_bounds_of(
@@ -423,8 +517,8 @@ impl<'s> BuildCtx<'s> {
         (lo as u32, hi as u32)
     }
 
-    /// PROTOTYPE: a cut carried with a key, as `cut_at` would answer it for
-    /// a walk standing at `rank` and ending at `end`.
+    /// A cut carried with a key, as `cut_at` would answer it for a walk
+    /// standing at `rank` and ending at `end`.
     pub(super) fn cut_known(cut: u32, rank: usize, end: usize) -> (usize, Ordering) {
         let c = (cut >> 1) as usize;
         debug_assert!(
@@ -440,10 +534,9 @@ impl<'s> BuildCtx<'s> {
             (c, Ordering::Greater)
         }
     }
-    /// PROTOTYPE: where the snapshot's keys fall against the partition's
-    /// block boundaries, resting as it goes (`Reader::bounds_rest`): a caller
-    /// with a cursor over the partition puts it down first
-    /// (`Reader::snap_ahead`).
+    /// Where the snapshot's keys fall against the partition's block
+    /// boundaries, resting as it goes (`Reader::bounds_rest`): a caller with
+    /// a cursor over the partition puts it down first (`Reader::snap_ahead`).
     pub(super) fn snap_bounds(
         rd: &Reader,
         seg: &Seg,
@@ -456,6 +549,8 @@ impl<'s> BuildCtx<'s> {
         }
         let at = if rd.shared.pager.is_some() {
             snap_bounds_rested(rd, seg, unsealed)?
+        } else if rd.understudy {
+            snap_bounds_looked(rd, seg, unsealed)?
         } else {
             block_bounds_of(
                 seg,
@@ -471,7 +566,7 @@ impl<'s> BuildCtx<'s> {
         unsealed.bounds.put(against, sb.clone());
         Ok(sb)
     }
-    /// PROTOTYPE: the memtables' keys of a block, in order: a run of the
+    /// The memtables' keys of a block, in order: a run of the
     /// snapshot's live entries, a run of each base's frozen ones, and the
     /// filed keys, merged, a key more than one of them holds folded into
     /// one. The filed keys are put in key order here unless `sorted` says
@@ -743,15 +838,15 @@ impl<'s> BuildCtx<'s> {
         }
         merged
     }
-    /// PROTOTYPE: the filed entries of a block in key order.
+    /// The filed entries of a block in key order.
     pub(super) fn sorted_filed(&self, filed: &[(u32, u32)]) -> Vec<(u32, u32)> {
         let key_of = |slot: u32| self.mem.key_of(self.mem.entry(slot as usize));
         let mut v = filed.to_vec();
         v.sort_by(|x, y| key_of(x.0).cmp(key_of(y.0)));
         v
     }
-    /// PROTOTYPE: the memtables' keys and the pieces' over given runs,
-    /// folded by key with the pieces holding it oldest first.
+    /// The memtables' keys and the pieces' over given runs, folded by key
+    /// with the pieces holding it oldest first.
     pub(super) fn overlay_runs<'a>(
         &'a self,
         src: Sources<'a>,
@@ -1007,13 +1102,11 @@ impl<'s> BuildCtx<'s> {
             cut: false,
         })
     }
-    /// PROTOTYPE: every key above the partition in block `b`, from the
-    /// table's bounds; nothing is seeked.
-    /// Block `b`'s filed keys with every cut a settle left unresolved
-    /// resolved: through the same exact
-    /// resolve the settle would have made, for this block alone, where
-    /// the build reads its groups anyway. The list as it is where it holds
-    /// none.
+    /// Every key above the partition in block `b`, from the table's bounds;
+    /// nothing is seeked. Block `b`'s filed keys with every cut a settle left
+    /// unresolved resolved: through the same exact resolve the settle would
+    /// have made, for this block alone, where the build reads its groups
+    /// anyway. The list as it is where it holds none.
     pub(super) fn filed_cuts<'f>(
         &self,
         src: Sources<'_>,
@@ -1098,15 +1191,15 @@ impl<'s> BuildCtx<'s> {
             .sum();
         snap + frozen + table.added[b].len() + pieces
     }
-    /// PROTOTYPE: a floor under how many keys above the partition block
-    /// `b` has, from the table's bounds alone: its largest source's run
-    /// over it. Summing the runs was tried first, and a key updated in
-    /// every seal is in every piece, so the sum counted it once per
-    /// piece: with seven pieces over a range it called every hot block
-    /// wide, and a wide block's walk merges every source for every scan
-    /// through it. Any one source holds distinct keys, so its run is a
-    /// floor; a block can hold more than the floor, spread thin across
-    /// its sources, and the merge at `l0_trigger` bounds how thin.
+    /// A floor under how many keys above the partition block `b` has, from
+    /// the table's bounds alone: its largest source's run over it. Summing
+    /// the runs was tried first, and a key updated in every seal is in every
+    /// piece, so the sum counted it once per piece: with seven pieces over a
+    /// range it called every hot block wide, and a wide block's walk merges
+    /// every source for every scan through it. Any one source holds distinct
+    /// keys, so its run is a floor; a block can hold more than the floor,
+    /// spread thin across its sources, and the merge at `l0_trigger` bounds
+    /// how thin.
     pub(super) fn overlay_count(table: &BlockTable, b: usize) -> usize {
         // Without the bounds the floor is under the filed keys and the
         // pieces alone, which is what the settle asks of it: whoever asks
@@ -1122,17 +1215,16 @@ impl<'s> BuildCtx<'s> {
         runs.max(table.added[b].len())
             .max(pieces.max().unwrap_or(0))
     }
-    /// PROTOTYPE: a wide block's keys above the partition from `cursor`
-    /// on, at most `limit` from each source and no more than
-    /// `WIDE_WINDOW`: each source seeked to the cursor inside the block's
-    /// run of it, and the runs merged as a build merges whole ones. What a
-    /// scan of a wide block walks, and all it ever assembles of the block,
-    /// whose length is the rent the walk pays (`Reader::wide_copy_pays`).
-    /// Out of line, as `resnap` is: a
-    /// build without the `cipher` feature inlined both into
-    /// `scan_blocks`, whose loop over the partitions then loaded and
-    /// spilled their snapshot's fields ahead of every scan, used on paths
-    /// the scan did not take (`cost`, the `scan` probe).
+    /// A wide block's keys above the partition from `cursor` on, at most
+    /// `limit` from each source and no more than `WIDE_WINDOW`: each source
+    /// seeked to the cursor inside the block's run of it, and the runs merged
+    /// as a build merges whole ones. What a scan of a wide block walks, and
+    /// all it ever assembles of the block, whose length is the rent the walk
+    /// pays (`Reader::wide_copy_pays`). Out of line, as `resnap` is: a build
+    /// without the `cipher` feature inlined both into `scan_blocks`, whose
+    /// loop over the partitions then loaded and spilled their snapshot's
+    /// fields ahead of every scan, used on paths the scan did not take
+    /// (`cost`, the `scan` probe).
     #[inline(never)]
     pub(super) fn overlay_window<'a>(
         &'a self,
@@ -1220,13 +1312,13 @@ impl<'s> BuildCtx<'s> {
         Self::window_cut(&mut ov, frontier);
         Ok(ov)
     }
-    /// PROTOTYPE: the oldest source whose values for an overlay key are
-    /// live: 0 with no tombstone in the way, else one past the newest
-    /// source holding one. Sources are numbered oldest to newest -- the
-    /// partition 0, level-0 pieces 1 through their count, the frozen
-    /// memtables oldest first, the live one. `look` is the live chain's,
-    /// the one its values are then read from; `None` where the snapshot
-    /// carries the key's run or the live table lacks the key.
+    /// The oldest source whose values for an overlay key are live: 0 with no
+    /// tombstone in the way, else one past the newest source holding one.
+    /// Sources are numbered oldest to newest -- the partition 0, level-0
+    /// pieces 1 through their count, the frozen memtables oldest first, the
+    /// live one. `look` is the live chain's, the one its values are then read
+    /// from; `None` where the snapshot carries the key's run or the live
+    /// table lacks the key.
     pub(super) fn oldest_live(
         &self,
         em: &Emit,
@@ -1287,14 +1379,13 @@ impl<'s> BuildCtx<'s> {
         }
         start
     }
-    /// PROTOTYPE: one overlay key emitted as `scan_merged` emits it.
-    /// Sources are numbered oldest to newest -- the partition 0, level-0
-    /// pieces 1 through their count, the frozen memtables oldest first,
-    /// the live one --
-    /// and the newest that holds a tombstone for the key cuts every older
-    /// one. `part` names the partition's own record for the key, if it has
-    /// one, and the block's reader to read it through. Whether a value was
-    /// handed over: a key a delete left none of is no key of a scan's.
+    /// One overlay key emitted as `scan_merged` emits it. Sources are
+    /// numbered oldest to newest -- the partition 0, level-0 pieces 1 through
+    /// their count, the frozen memtables oldest first, the live one -- and
+    /// the newest that holds a tombstone for the key cuts every older one.
+    /// `part` names the partition's own record for the key, if it has one,
+    /// and the block's reader to read it through. Whether a value was handed
+    /// over: a key a delete left none of is no key of a scan's.
     pub(super) fn emit_over<F: FnMut(&[u8], &[u8])>(
         &self,
         f: &mut F,
@@ -1382,14 +1473,13 @@ impl<'s> BuildCtx<'s> {
         }
         Ok(answered)
     }
-    /// PROTOTYPE: the walk over the partition's ranks with the overlay's
-    /// keys laid over: the walk `scan_partitions` makes, on a block, with
-    /// every source. `on_key` sees every key once before its values,
-    /// tombstone-only keys included, which is what a copy needs and a
-    /// caller's closure does not. Answers the keys that handed over a
-    /// value, which a scan's limit counts, and whether every
-    /// overlay key it emitted replaced a partition record of its own,
-    /// which is `copy_block`'s identity.
+    /// The walk over the partition's ranks with the overlay's keys laid over:
+    /// the walk `scan_partitions` makes, on a block, with every source.
+    /// `on_key` sees every key once before its values, tombstone-only keys
+    /// included, which is what a copy needs and a caller's closure does not.
+    /// Answers the keys that handed over a value, which a scan's limit
+    /// counts, and whether every overlay key it emitted replaced a partition
+    /// record of its own, which is `copy_block`'s identity.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn walk_block<F: FnMut(&[u8], &[u8]), K: FnMut(&[u8])>(
         &self,
@@ -1465,7 +1555,7 @@ impl<'s> BuildCtx<'s> {
         }
         Ok((seen, all_same))
     }
-    /// PROTOTYPE: the cached form of block `b`, built on its first touch:
+    /// The cached form of block `b`, built on its first touch:
     /// `Clean` with no key above the partition in its range, resolved
     /// deltas with a few, and a merged copy when it is dense with them.
     ///
@@ -1614,10 +1704,10 @@ impl<'s> BuildCtx<'s> {
             *o.borrow_mut() = v;
         }
     }
-    /// PROTOTYPE: the overlay's keys resolved against the partition once:
-    /// where each cuts the walk, and its values from every source that
-    /// holds it, the partition's own for an equal key first, packed into
-    /// one block; none where they are more bytes than a form copies.
+    /// The overlay's keys resolved against the partition once: where each
+    /// cuts the walk, and its values from every source that holds it, the
+    /// partition's own for an equal key first, packed into one block; none
+    /// where they are more bytes than a form copies.
     pub(super) fn deltas_for(
         &self,
         src: Sources,
@@ -1644,6 +1734,7 @@ impl<'s> BuildCtx<'s> {
             ents: Vec::with_capacity(ov.over.len()),
             vals: Vec::with_capacity(ov.over.len() * 128),
             refused: None,
+            counted_by: CountedBy::new(),
         };
         let mut rank = ranks.start;
         let mut fits = true;
@@ -1764,9 +1855,14 @@ impl<'s> BuildCtx<'s> {
             ov.cut = true;
         }
     }
-    /// PROTOTYPE: the walk over ranks `from..hi` with the block's resolved
-    /// keys slipped in at their cuts; only keys not below `cursor` are
-    /// emitted, which is every one after the first block.
+    /// The walk over ranks `from..hi` with the block's resolved keys slipped
+    /// in at their cuts; only keys not below `cursor` are emitted, which is
+    /// every one after the first block.
+    ///
+    /// Never inlined, so that the loop has the registers to itself, as
+    /// `CachedBlock::walk` does, and a key of one value, the common one,
+    /// handed over by a compare ahead of the loop over several.
+    #[inline(never)]
     pub(super) fn walk_deltas<F: FnMut(&[u8], &[u8])>(
         &self,
         pr: &mut PartReader<'_>,
@@ -1799,7 +1895,10 @@ impl<'s> BuildCtx<'s> {
                 return Ok(seen);
             }
             let k = blk.key(e);
-            blk.each_value(e, |v| f(k, v));
+            match blk.one_value(e) {
+                Some(v) => f(k, v),
+                None => blk.each_value(e, |v| f(k, v)),
+            }
             seen += usize::from(e.holds_values());
             if e.same {
                 rank += 1;
@@ -1811,14 +1910,13 @@ impl<'s> BuildCtx<'s> {
         }
         Ok(seen)
     }
-    /// PROTOTYPE: the memtable lines an overlay's emits will miss, fetched
-    /// in two sweeps so the misses overlap instead of following one
-    /// another key by key: every key's entry, then the chunk at its head
-    /// with the line before it, where the tombstone a put leaves sits.
-    /// At three hundred thousand keys, with nothing sealed since the
-    /// mixes, every overlay value is in the memtable, and a copy's build
-    /// spent 15 of its 23 us emitting 33 keys: two misses a key into a
-    /// 5 MB arena.
+    /// The memtable lines an overlay's emits will miss, fetched in two sweeps
+    /// so the misses overlap instead of following one another key by key:
+    /// every key's entry, then the chunk at its head with the line before it,
+    /// where the tombstone a put leaves sits. At three hundred thousand keys,
+    /// with nothing sealed since the mixes, every overlay value is in the
+    /// memtable, and a copy's build spent 15 of its 23 us emitting 33 keys:
+    /// two misses a key into a 5 MB arena.
     pub(super) fn prefetch_overlay(&self, ov: &Overlay) {
         // A key read from its run streams the snapshot's arena; only the
         // chains are chased. Fetching the runs and the pieces' records
@@ -1873,12 +1971,12 @@ impl<'s> BuildCtx<'s> {
         let blk = self.copy_block(src, &mut pr, lo..hi, &ov, usize::MAX)?;
         blk.ok_or_else(|| err("block cache: a copy with no bound was refused"))
     }
-    /// PROTOTYPE: the merged copy of the ranks with the overlay laid over
-    /// them; none where its keys and values come to more than `room` bytes
-    /// or one key's to more than a form copies (`FORM_RUN_MAX`), and a copy
-    /// whatever they come to where `room` is `usize::MAX`. A function of its
-    /// own in every build, so that its instructions are counted under its
-    /// name whatever its callers come to (`scripts/cost.sh`).
+    /// The merged copy of the ranks with the overlay laid over them; none
+    /// where its keys and values come to more than `room` bytes or one key's
+    /// to more than a form copies (`FORM_RUN_MAX`), and a copy whatever they
+    /// come to where `room` is `usize::MAX`. A function of its own in every
+    /// build, so that its instructions are counted under its name whatever
+    /// its callers come to (`scripts/cost.sh`).
     #[inline(never)]
     pub(super) fn copy_block(
         &self,
@@ -2110,7 +2208,7 @@ pub(super) fn cut_reads(seg: &Seg, cut: (usize, Ordering)) -> Result<(usize, Ord
 #[cold]
 #[inline(never)]
 pub(super) fn lost_at(seg: &Seg, rank: usize) -> Result<()> {
-    (seg.raw().ends_at(rank)).map_err(|e| vault::context(e, "segment scan read"))
+    (seg.raw().ends_at(rank)).map_err(|e| seg.said("segment scan read", e))
 }
 
 /// The bytes of the runs a record's extents name.

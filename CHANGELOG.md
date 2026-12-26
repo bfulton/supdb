@@ -91,6 +91,12 @@ the open, and refuses a newer one by its version.
   by their deletes, with no `flush` asked for.
 - A partition of large values is cut by its bytes, near
   `Options::partition_bytes`.
+- A read beside a load in random order asks only the unmerged segments that reach
+  its key's partition. One such segment cut at bounds a merge had since moved made
+  every read ask, and every scan walk, all of the store's.
+- A `flush` of a store of files on Linux no longer waits for the ordered indexes of
+  the segments it wrote. They stand in memory, 16 MiB at most, and are written a
+  moment later. A store killed before that makes them again at its next open.
 - An `open` of a large store checks its segments on several cores.
 - A store under a cipher writes only as many merge outputs and form files at
   once as an eighth of its memory limit holds, and at least one. A form file's
@@ -146,6 +152,10 @@ the open, and refuses a newer one by its version.
   the page, and a range that does not fit is not kept.
 - A program that depends on the crate no longer builds a shared library beside
   it.
+- What a store takes for its tables and caches is sized by the memory limit less
+  what else the process holds, and follows a limit that moves while the store
+  runs. The machine's memory is read on macOS too.
+- Compressed blocks are decoded with no unsafe code.
 - Browser: 0.1.0's module does not read a segment this release writes. Deploy the
   new `supdb.wasm` before publishing one. A segment of a version the module does
   not know is `Unsupported`, where it was `Damaged`.
@@ -165,9 +175,13 @@ the open, and refuses a newer one by its version.
   sync policy. An open after a killed buffered store takes longer by that write.
 - The first open of a store 0.1.0 wrote makes every ordered index again, about 8
   bytes a key, and goes on without one where the disk has no room.
-- A store in the clear holds a `flock` on its directory beside its `LOCK`. While
-  another program holds an exclusive one there, as `flock DIR program` does, the
-  store does not open; beside a shared one it does.
+- That open also checks every key index before it writes, and after a kill reads
+  whole each segment whose records it is about to drop another copy of. One that
+  is damaged refuses the open, with every file as it was.
+- A store in the clear holds a `flock` on its directory beside its `LOCK`. Where
+  another program holds an exclusive one there, as `flock DIR program` does, an
+  open waits up to three seconds for it and is then refused; beside a shared one
+  the store opens.
 - The engine no longer compiles for a target that is 32-bit or big-endian. The
   browser's module is not touched by this.
 - `Blob::read_all_hashed`, `read_all_fixed_hashed` and `count_hashed`, and
@@ -198,7 +212,13 @@ the open, and refuses a newer one by its version.
   `FenceView::region_len`, `flatindex::is_block_section` and
   `flatindex::decode_blocks` are no longer public: read a key section through
   `Blob`, or by `FlatIndex::lookup` and `FlatIndex::with_lookup`.
-
+- Counters no program needs are no longer public: `Db::block_pool_misses`,
+  `block_pool_on`, `forms_position`, `live_shared`, `mapped_resident_bytes`,
+  `ord_rebuilt`, `phase_ns`, `run_remaps`, `same_blocks_asked`, `sharing`,
+  `snapshot_lean_builds`, `stream_recycled`, `sweep_walks` and `wal_durable`, and
+  `Reader::advice_random`, `block_state` and `ords_advised`. Others that the
+  benchmark suite reads are off the docs' page. `Db::stats` and `Reader::stats`
+  have the counts a program reads.
 - `flatindex` takes the seed a file is hashed under, and its calls for a section
   with room to grow are gone.
 
@@ -206,6 +226,9 @@ the open, and refuses a newer one by its version.
 
 - An open passes over a log file that a power cut left empty, where it refused
   the store.
+- A container's memory limit is found where the container sees its group at
+  another path than the machine does. The store took the machine's memory for it.
+- A read made while its thread ends answers, where it ended the process.
 - An error at the limit of open files or of memory mappings names the limit and
   what raises it.
 - A scan through a reader handle beside a writer sees every committed key and its
@@ -236,12 +259,13 @@ the open, and refuses a newer one by its version.
   leaves of an ordered load's place is damaged or cut short. They could come back
   after a second crash. Such an open is now refused, or finds the place another way.
 - An open after a crash keeps a merge's inputs until it has read what the merge
-  wrote. Where a crash came in the short time between a merge's end and the removal
-  of its inputs, and the merged file was damaged as well, the open removed the
-  inputs, the one whole copy of those records, and then answered, or refused the
-  store. It now refuses the store with every file in place. After such a crash the
-  open takes as long as reading that merge's output does; any other is as it was.
-  Under `KeyCheck::Never` nothing is read first.
+  wrote and held its block table to every run its records name. Where a crash
+  came in the short time between a merge's end and the removal of its inputs,
+  and the merged file was damaged as well, the open removed the inputs, the one
+  whole copy of those records, and then answered, or refused the store. It now
+  refuses the store with every file in place. After such a crash the open takes
+  as long as reading that merge's output does; any other is as it was. Under
+  `KeyCheck::Never` nothing is read first.
 - A key whose inline value is longer than 16 MiB, with `Options::inline_bytes`
   raised that far, reads back from a store under a cipher, where it read as
   absent.

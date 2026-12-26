@@ -15,10 +15,7 @@ fn writer_unfiled(db: &Db) -> usize {
 #[test]
 fn the_forms_word_under_a_cipher_is_a_rest_and_stays_one() {
     for paged in [false, true] {
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-cipher-looks-{paged}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("cipher-looks-{paged}"));
         let _ = std::fs::remove_dir_all(&dir);
         let opts = Options {
             encryption: if paged {
@@ -56,7 +53,7 @@ fn the_forms_word_under_a_cipher_is_a_rest_and_stays_one() {
 #[test]
 fn a_rotations_barrier_holds_nothing_of_the_cache() {
     use std::sync::atomic::AtomicU64;
-    let dir = std::env::temp_dir().join(format!("supdb-next-rotation-idle-{}", std::process::id()));
+    let dir = crate::scratch::path("rotation-idle");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         encryption: Encryption::Cipher(vault::tests::cipher(3)),
@@ -97,10 +94,7 @@ fn a_rotations_barrier_holds_nothing_of_the_cache() {
 #[test]
 fn a_census_window_is_given_up_when_the_gate_returns_raw_under_a_cipher() {
     for paged in [false, true] {
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-cipher-census-{paged}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("cipher-census-{paged}"));
         let _ = std::fs::remove_dir_all(&dir);
         let opts = Options {
             encryption: if paged {
@@ -162,7 +156,7 @@ fn a_census_window_is_given_up_when_the_gate_returns_raw_under_a_cipher() {
 /// whole store says of one.
 #[test]
 fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-cipher-bare-{}", std::process::id()));
+    let dir = crate::scratch::path("cipher-bare");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         encryption: Encryption::Cipher(vault::tests::cipher(14)),
@@ -214,6 +208,7 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
         parts: cur.parts,
         part_totals: cur.part_totals,
         piece_runs: cur.piece_runs.clone(),
+        placed: cur.placed.clone(),
         fence_words: cur.fence_words.clone(),
         segs_tombs: cur.segs_tombs,
         segs_bare: false,
@@ -258,10 +253,7 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
 #[test]
 fn a_landing_reads_its_indexes_top_levels_under_a_cipher() {
     for away in [true, false] {
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-cipher-tops-{away}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("cipher-tops-{away}"));
         let _ = std::fs::remove_dir_all(&dir);
         let opts = || Options {
             encryption: Encryption::Cipher(vault::tests::cipher(11).cache_bytes(1 << 20)),
@@ -358,10 +350,7 @@ fn a_landing_reads_its_indexes_top_levels_under_a_cipher() {
 #[test]
 fn a_close_that_joins_a_merge_holds_nothing_of_the_cache() {
     for away in [true, false] {
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-cipher-close-{away}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("cipher-close-{away}"));
         let _ = std::fs::remove_dir_all(&dir);
         let cache: u64 = 2 << 20;
         let opts = Options {
@@ -456,7 +445,7 @@ fn a_close_that_joins_a_merge_holds_nothing_of_the_cache() {
 /// least, and no count at all where deleted keys lie in the walk's way.
 #[test]
 fn a_scan_rests_by_the_width_of_the_records_it_is_among() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-cipher-width-{}", std::process::id()));
+    let dir = crate::scratch::path("cipher-width");
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(
         &dir,
@@ -519,7 +508,7 @@ fn a_scan_rests_by_the_width_of_the_records_it_is_among() {
 /// hand over among records that hold theirs in line.
 #[test]
 fn a_scan_is_sized_by_two_records_whatever_the_store_holds_deleted() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-cipher-sized-{}", std::process::id()));
+    let dir = crate::scratch::path("cipher-sized");
     let _ = std::fs::remove_dir_all(&dir);
     let o = Options {
         encryption: Encryption::Cipher(vault::tests::cipher(22)),
@@ -616,7 +605,8 @@ fn a_scan_over_many_pieces_searches_them_less_than_once_a_key() {
             compact: false,
             ..Options::default()
         };
-        let mut db = store_of_keys_with(&name, 0, opts);
+        let dir = crate::scratch::path(&format!("keys-{name}"));
+        let mut db = store_of_keys_in(&dir, 0, opts);
         // Each piece's keys lie through the whole store's.
         for p in 0..pieces {
             for i in (p..KEYS).step_by(pieces) {
@@ -657,9 +647,192 @@ fn a_scan_over_many_pieces_searches_them_less_than_once_a_key() {
         drop(_in);
         drop(h);
         drop(db);
-        let dir = format!("supdb-next-keys-{name}-{}", std::process::id());
-        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// The walk that counts what it passes keeps its pieces in the order of
+/// their keys from `merge::ORDERED` of them on, and hands over what the walk
+/// that compares them all does, in every order of the pieces' ages: over
+/// partitions and pieces that overlap, keys several pieces hold, pieces that
+/// delete, a table and keys the partitions alone hold, from anywhere and to
+/// any limit.
+#[test]
+fn a_scan_over_many_pieces_in_order_hands_over_what_one_comparing_all_does() {
+    use crate::db::merge::{ORDERED, ORDERED_HERE};
+    const KEYS: u32 = 3_000;
+    let pieces = 2 * ORDERED;
+    for parted in [false, true] {
+        let name = format!("ordered-{parted}");
+        let opts = |compact| Options {
+            compact,
+            partition_bytes: Some(1 << 20),
+            ..Options::default()
+        };
+        let dir = crate::scratch::path(&format!("keys-{name}"));
+        let mut db = store_of_keys_in(&dir, 0, opts(true));
+        let mut model = std::collections::BTreeMap::<Vec<u8>, Vec<Vec<u8>>>::new();
+        if parted {
+            for i in (0..KEYS).step_by(2) {
+                let v = [&b"part"[..], &[0; 1500]].concat();
+                db.put(&rest_key(i), &v);
+                model.insert(rest_key(i), vec![v]);
+            }
+            db.flush().unwrap();
+            db.settle().unwrap();
+        }
+        db.close().unwrap();
+        let mut db = Db::open(&dir, of_keys(opts(false))).unwrap();
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        // The last round is the table's.
+        for p in 0..=pieces {
+            for _ in 0..200 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                // Half of them among a few keys, which many pieces hold.
+                let within = if x & 1 == 0 { KEYS } else { 40 };
+                let k = rest_key((x >> 8) as u32 % within);
+                if x >> 40 & 7 == 0 {
+                    db.delete(&k);
+                    model.remove(&k);
+                } else {
+                    let v = format!("{p}-{x}").into_bytes();
+                    db.append(&k, &v);
+                    model.entry(k).or_default().push(v);
+                }
+            }
+            db.commit().unwrap();
+            if p < pieces {
+                db.seal().unwrap();
+            }
+        }
+        db.settle().unwrap();
+        let (parts, stand) = db.levels();
+        // A seal cuts its piece where the partitions' ranges meet.
+        assert_eq!(parts > 1, parted, "the premise");
+        assert_eq!(stand, pieces * parts.max(1), "the premise");
+        let h = db.reader().unwrap();
+        for from in [ORDERED, usize::MAX, 1] {
+            ORDERED_HERE.set((from, 0));
+            for (at, limit) in [(0, usize::MAX), (0, 1), (17, 7), (1_501, 900), (2_990, 50)] {
+                let at = rest_key(at);
+                let mut got = Vec::<(Vec<u8>, Vec<u8>)>::new();
+                let _in = h.entered();
+                h.scan_body::<_, true>(&at, limit, limit, |k, v| {
+                    got.push((k.to_vec(), v.to_vec()));
+                })
+                .unwrap();
+                let want = model.range(at.clone()..).take(limit);
+                let want: Vec<_> = want
+                    .flat_map(|(k, vs)| vs.iter().map(|v| (k.clone(), v.clone())))
+                    .collect();
+                assert!(got == want, "{parted} {from} {at:?} {limit}");
+            }
+            let walks = ORDERED_HERE.get().1;
+            assert_eq!(walks > 0, from != usize::MAX, "{parted}: {walks} in order");
+        }
+        ORDERED_HERE.set((ORDERED, 0));
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A piece whose key does not read ends the walk that keeps its pieces in
+/// order with a failure, as it ends the one that compares them all, and
+/// never as a piece that has no key left: each byte tried of one piece's
+/// file is refused by both or by neither.
+#[test]
+fn a_scan_over_many_pieces_in_order_refuses_the_piece_that_does_not_read() {
+    use crate::db::merge::{ORDERED, ORDERED_HERE};
+    // Fewer than one rest's bytes in all, so that one walk is over them.
+    const EACH: usize = 700;
+    let opts = || Options {
+        compact: false,
+        key_check: KeyCheck::AtFirstRead,
+        one_file: false,
+        ..Options::default()
+    };
+    let name = "ordered-damaged";
+    let dir = crate::scratch::path(&format!("keys-{name}"));
+    let mut db = store_of_keys_in(&dir, 0, opts());
+    for p in 0..ORDERED {
+        for i in 0..EACH {
+            db.put(&rest_key((i * ORDERED + p) as u32), &[p as u8; 60]);
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+    }
+    db.settle().unwrap();
+    assert_eq!(db.levels(), (0, ORDERED), "the premise");
+    // The pieces as a message names them.
+    let shown: Vec<String> = {
+        let _op = db.op();
+        let segs = &db.r.state().segs;
+        segs.iter().map(|s| s.shown().to_string()).collect()
+    };
+    let mut named = std::collections::BTreeSet::new();
+    db.close().unwrap();
+    // One piece's file, whichever: it is named by a token of its own.
+    let path = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            let name = p.file_name().unwrap().to_str().unwrap();
+            name.starts_with("x-") && !name.contains('.')
+        })
+        .expect("a piece's file");
+    let pristine = std::fs::read(&path).unwrap();
+    let mut refused = 0;
+    for at in (pristine.len() / 40..pristine.len()).step_by(pristine.len() / 20) {
+        let mut bytes = pristine.clone();
+        bytes[at] ^= 0x5a;
+        std::fs::write(&path, &bytes).unwrap();
+        let Ok(db) = Db::open(&dir, of_keys(opts())) else {
+            continue;
+        };
+        // From the first key, where the damage is met at a record whose key
+        // read, and from keys past it, where no key of the piece does.
+        for start in [0, EACH / 4, EACH / 2] {
+            let first = rest_key((start * ORDERED) as u32);
+            let said = [1, usize::MAX].map(|from| {
+                ORDERED_HERE.set((from, 0));
+                let h = db.reader().unwrap();
+                let entered = h.entered();
+                let mut n = 0;
+                let all = usize::MAX;
+                let r = h.scan_body::<_, true>(&first, all, all, |_, _| n += 1);
+                drop(entered);
+                assert_eq!(ORDERED_HERE.get().1 > 0, from == 1, "the premise");
+                r.map(|_| n).map_err(|e| e.to_string())
+            });
+            assert_eq!(said[0], said[1], "byte {at} from {start}");
+            match &said[0] {
+                Ok(n) => assert_eq!(*n, (EACH - start) * ORDERED),
+                Err(e) => {
+                    let of = e.strip_prefix("segment scan read, segment ");
+                    let of = of.unwrap_or_else(|| panic!("{e}: names no segment"));
+                    let of = of.split(':').next().unwrap().to_string();
+                    assert!(shown.contains(&of), "{e}: none of {shown:?}");
+                    named.insert(of);
+                    refused += 1;
+                }
+            }
+        }
+        db.crash();
+    }
+    ORDERED_HERE.set((ORDERED, 0));
+    assert!(refused > 0, "the premise: a byte only a scan refuses");
+    assert_eq!(named.len(), 1, "one piece is damaged: {named:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `straddlers`' store with a key: every read of one with pieces over several
+/// partitions answers what was written.
+#[test]
+fn a_keyed_store_with_pieces_over_two_partitions_reads_what_was_written() {
+    straddlers::reads_what_was_written("keyed", of_keys(Options::default()));
 }
 
 /// A merge's walk rests at the step after its hold is asked to, between two
@@ -683,7 +856,7 @@ fn a_merge_rests_where_the_cache_waits_on_it() {
 /// each handle in turn behind the drop.
 #[test]
 fn a_handle_past_its_store_reads_within_the_caches_budget() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-cipher-past-{}", std::process::id()));
+    let dir = crate::scratch::path("cipher-past");
     let _ = std::fs::remove_dir_all(&dir);
     let cache: u64 = 2 << 20;
     let opts = || Options {
@@ -751,8 +924,7 @@ fn a_handle_past_its_store_reads_within_the_caches_budget() {
 /// would hold in memory all it read.
 #[test]
 fn a_store_whose_evictor_is_refused_is_refused() {
-    let dir =
-        std::env::temp_dir().join(format!("supdb-next-cipher-refused-{}", std::process::id()));
+    let dir = crate::scratch::path("cipher-refused");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
     let opts = || Options {
@@ -808,10 +980,7 @@ fn a_store_whose_evictor_is_refused_is_refused() {
 /// stands there. Its hold left standing, it gives back nothing.
 #[test]
 fn a_merge_writing_an_envelope_holds_nothing_of_the_cache() {
-    let dir = std::env::temp_dir().join(format!(
-        "supdb-next-cipher-merge-envelope-{}",
-        std::process::id()
-    ));
+    let dir = crate::scratch::path("cipher-merge-envelope");
     let _ = std::fs::remove_dir_all(&dir);
     let cache: u64 = 2 << 20;
     // The compact form off: its builds read through the cache beside
@@ -972,10 +1141,7 @@ fn a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they
         ..Options::default()
     };
     // The merge.
-    let dir = std::env::temp_dir().join(format!(
-        "supdb-next-cipher-merge-heard-{}",
-        std::process::id()
-    ));
+    let dir = crate::scratch::path("cipher-merge-heard");
     let _ = std::fs::remove_dir_all(&dir);
     let n = 40_000u32;
     let mut db = Db::create(&dir, opts.clone()).unwrap();
@@ -1013,10 +1179,7 @@ fn a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
     // The seal.
-    let dir = std::env::temp_dir().join(format!(
-        "supdb-next-cipher-seal-heard-{}",
-        std::process::id()
-    ));
+    let dir = crate::scratch::path("cipher-seal-heard");
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(&dir, opts).unwrap();
     for i in 0..2000u32 {
@@ -1058,10 +1221,7 @@ fn a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they
 #[test]
 fn a_reads_settle_ahead_of_its_walk_gives_the_cache_back() {
     for through_handle in [false, true] {
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-cipher-settle-rests-{through_handle}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("cipher-settle-rests-{through_handle}"));
         let _ = std::fs::remove_dir_all(&dir);
         let cache: u64 = 2 << 20;
         let opts = Options {
@@ -1238,10 +1398,7 @@ fn a_reads_settle_ahead_of_its_walk_gives_the_cache_back() {
 /// read between two waits.
 #[test]
 fn a_reads_rest_waits_for_a_cache_another_reader_holds() {
-    let dir = std::env::temp_dir().join(format!(
-        "supdb-next-cipher-rest-waits-{}",
-        std::process::id()
-    ));
+    let dir = crate::scratch::path("cipher-rest-waits");
     let _ = std::fs::remove_dir_all(&dir);
     let cache: u64 = 2 << 20;
     let opts = Options {
@@ -1361,23 +1518,19 @@ fn a_reads_rest_waits_for_a_cache_another_reader_holds() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A look inside a read rests where the read is its handle's
-/// outermost, and nowhere else: a read inside another read's callback
-/// is lent what the outer read is, whose callback reads the key and
-/// value it was handed after the inner read returns, and a rest there
-/// would let the cache give their page back. A rest is the slot's
-/// `page` moved to the epoch as it stands (`Readers::page_pin`), which
-/// is what the cache's evictor reads; the epoch is moved between the
-/// pin and each look so that a rest shows. A bounds walk's rest is held
-/// to the same. A handle that holds a snapshot and one beside whose read a
-/// cursor stands rest as any other: the read is as much the only one that
-/// was lent anything.
+/// A look inside a read rests where the read is its handle's outermost, and
+/// nowhere else: a read inside another read's callback is lent what the outer
+/// read is, whose callback reads the key and value it was handed after the
+/// inner read returns, and a rest there would let the cache give their page
+/// back. A rest is the slot's `page` moved to the epoch as it stands, which
+/// is what the cache's evictor reads; the epoch is moved between the pin and
+/// each look so that a rest shows. A bounds walk's rest is held to the same.
+/// A handle that holds a snapshot and one beside whose read a cursor stands
+/// rest as any other: the read is as much the only one that was lent
+/// anything.
 #[test]
 fn a_look_rests_in_a_handles_outermost_read_and_in_no_read_inside_it() {
-    let dir = std::env::temp_dir().join(format!(
-        "supdb-next-cipher-look-depth-{}",
-        std::process::id()
-    ));
+    let dir = crate::scratch::path("cipher-look-depth");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         encryption: Encryption::Cipher(vault::tests::cipher(9)),
@@ -1533,10 +1686,7 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
         }),
     ];
     for (what, key) in shapes {
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-cipher-bounds-{what}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("cipher-bounds-{what}"));
         let _ = std::fs::remove_dir_all(&dir);
         let o = Options {
             encryption: Encryption::Cipher(vault::tests::cipher(7).cache_bytes(4 << 20)),
@@ -1665,7 +1815,7 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
 #[test]
 fn a_bounds_walk_under_a_cipher_reads_a_group_of_one_head_once() {
     const GROUP: usize = 16_000;
-    let dir = std::env::temp_dir().join(format!("supdb-next-cipher-group-{}", std::process::id()));
+    let dir = crate::scratch::path("cipher-group");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         encryption: Encryption::Cipher(vault::tests::cipher(7)),
@@ -1753,17 +1903,20 @@ fn store_of_keys_sealed_at(name: &str, n: u32, seal_bytes: usize) -> Db {
     store_of_keys_with(name, n, opts)
 }
 
+/// `opts` under the cipher those stores are made with.
+fn of_keys(opts: Options) -> Options {
+    Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(7)),
+        ..opts
+    }
+}
+
 fn store_of_keys_with(name: &str, n: u32, opts: Options) -> Db {
-    let dir = std::env::temp_dir().join(format!("supdb-next-keys-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let mut db = Db::create(
-        &dir,
-        Options {
-            encryption: Encryption::Cipher(vault::tests::cipher(7)),
-            ..opts
-        },
-    )
-    .unwrap();
+    store_of_keys_in(&crate::scratch::path(&format!("keys-{name}")), n, opts)
+}
+
+fn store_of_keys_in(dir: &std::path::Path, n: u32, opts: Options) -> Db {
+    let mut db = Db::create(dir, of_keys(opts)).unwrap();
     for i in 0..n {
         db.put(&rest_key(i), &i.to_le_bytes());
     }
@@ -1835,7 +1988,7 @@ fn a_scan_of_values_in_line_reads_no_record_to_be_sized() {
 #[test]
 fn a_scan_that_asks_ahead_past_deleted_keys_reaches_the_end() {
     const KEYS: u32 = 3 * SCAN_REST as u32;
-    let dir = std::env::temp_dir().join(format!("supdb-next-ask-stops-{}", std::process::id()));
+    let dir = crate::scratch::path("ask-stops");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         encryption: Encryption::Cipher(vault::tests::cipher(7)),
@@ -2023,10 +2176,7 @@ fn a_read_that_outlives_the_cursor_it_began_beside_settles_the_handles_move() {
             let mut db = if paged {
                 store_of_keys(&format!("outlives-{release}"), 200)
             } else {
-                let dir = std::env::temp_dir().join(format!(
-                    "supdb-next-outlives-{release}-{}",
-                    std::process::id()
-                ));
+                let dir = crate::scratch::path(&format!("outlives-{release}"));
                 let _ = std::fs::remove_dir_all(&dir);
                 let mut db = Db::create(&dir, Options::default()).unwrap();
                 for i in 0..200 {
@@ -2140,7 +2290,7 @@ fn commits_beside_a_crowded_cache_rest_a_share_of_their_time() {
         }
         v.to_vec()
     };
-    let dir = std::env::temp_dir().join(format!("supdb-next-crowded-{}", std::process::id()));
+    let dir = crate::scratch::path("crowded");
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(
         &dir,
@@ -2295,7 +2445,7 @@ fn commits_beside_a_crowded_cache_rest_a_share_of_their_time() {
 /// wait is made, and what it wrote is read by the store and a handle.
 #[test]
 fn a_commit_fills_nothing_into_a_rooms_cache_that_is_full() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-floor-{}", std::process::id()));
+    let dir = crate::scratch::path("floor");
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(
         &dir,
@@ -2353,14 +2503,20 @@ fn a_commit_fills_nothing_into_a_rooms_cache_that_is_full() {
     for i in (0..N).step_by(50) {
         db.put(&rest_key(i), &val(i, 1));
     }
-    let (was, put) = (counts(), pager::put_here());
+    let here = || (pager::put_here(), pager::reads_here());
+    let (was, (put, (read, (looks, _)))) = (counts(), here());
     db.commit().unwrap();
+    let (put_now, (read_now, (n, at))) = here();
     let now = counts();
     assert!(pager.pressed(), "premise: full through the commit");
     assert_eq!(
-        pager::put_here(),
+        put_now,
         put,
-        "bytes this thread read for a form's sake"
+        "bytes this thread put there for a form's sake, {} chunks read and \
+         the rest files written; looks that found the cache not full: {}, the \
+         last [budget, held, could be given back] {at:?}",
+        read_now - read,
+        n - looks
     );
     assert_eq!(now.breaths, was.breaths, "waits");
     assert_eq!(now.given_up, was.given_up + 1);
@@ -2397,8 +2553,7 @@ fn forms_given_up_are_dropped_wherever_the_writers_operation_ends() {
         // The check walks the bounds of a run of the live table's keys, which a
         // batch has past a few thousand of them alone.
         let n: u32 = if end == "check" { 250_000 } else { 20_000 };
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-given-{end}-{}", std::process::id()));
+        let dir = crate::scratch::path(&format!("given-{end}"));
         let _ = std::fs::remove_dir_all(&dir);
         let mut db = Db::create(
             &dir,
@@ -2654,8 +2809,7 @@ fn cursors_past_a_16_bit_count_are_no_writers_operation() {
 #[test]
 fn a_cursors_first_none_ends_its_read_after_a_whole_last_page() {
     for n in [SCAN_REST - 1, SCAN_REST, SCAN_REST + 1, 2 * SCAN_REST] {
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-cursor-none-{n}-{}", std::process::id()));
+        let dir = crate::scratch::path(&format!("cursor-none-{n}"));
         let _ = std::fs::remove_dir_all(&dir);
         let mut db = Db::create(&dir, Options::default()).unwrap();
         for i in 0..n as u32 {
@@ -2678,7 +2832,7 @@ fn a_cursors_first_none_ends_its_read_after_a_whole_last_page() {
 /// leaves it as it was, and does not count it into the writer's operations.
 #[test]
 fn a_cursor_past_the_most_a_handle_holds_is_refused() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-cursors-most-{}", std::process::id()));
+    let dir = crate::scratch::path("cursors-most");
     let _ = std::fs::remove_dir_all(&dir);
     let db = Db::create(&dir, Options::default()).unwrap();
     let r = db.reader().unwrap();
@@ -2968,7 +3122,7 @@ fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
 /// where it may be lent them, and leaves the rest as it found it.
 #[test]
 fn a_blocks_state_asked_beside_a_resting_cursor_breaks_its_rest() {
-    let d = std::env::temp_dir().join(format!("supdb-next-state-rest-{}", std::process::id()));
+    let d = crate::scratch::path("state-rest");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         encryption: Encryption::Cipher(vault::tests::cipher(13)),
@@ -3049,10 +3203,7 @@ fn merges_and_form_builds_write_what_the_memory_holds_at_once() {
         (false, 16 << 20, usize::MAX),
     ] {
         let what = format!("memory files {in_memory} of {memory}");
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-outputs-room-{in_memory}-{most}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("outputs-room-{in_memory}-{most}"));
         let mut db = a_merge_due(&dir, in_memory, memory);
         let shared = db.shared.clone();
         let starts = || shared.z.build_starts.load(AtomicOrdering::Relaxed);
@@ -3140,10 +3291,7 @@ fn a_merge_that_begins_has_a_build_past_the_room_stop() {
         (false, 16 << 20, false, [false, false]),
     ] {
         let what = format!("memory files {in_memory} of {memory}, ahead {slot_ahead}");
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-builds-stop-{in_memory}-{memory}-{slot_ahead}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("builds-stop-{in_memory}-{memory}-{slot_ahead}"));
         let _ = std::fs::remove_dir_all(&dir);
         let mut db = a_merge_due(&dir, in_memory, memory);
         let shared = db.shared.clone();
@@ -3200,10 +3348,7 @@ fn a_merge_that_begins_has_a_build_past_the_room_stop() {
 #[test]
 fn a_settle_and_a_close_end_with_builds_left_beside_a_merge() {
     for closed in [false, true] {
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-builds-left-{closed}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("builds-left-{closed}"));
         let _ = std::fs::remove_dir_all(&dir);
         let opts = || Options {
             encryption: Encryption::Cipher(vault::tests::cipher(32)),
@@ -3314,10 +3459,7 @@ fn a_settle_and_a_close_end_with_builds_left_beside_a_merge() {
 #[test]
 fn a_store_does_not_end_on_its_caches_evictor() {
     for handle in [false, true] {
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-grace-ends-{handle}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("grace-ends-{handle}"));
         let _ = std::fs::remove_dir_all(&dir);
         let opts = Options {
             encryption: Encryption::Cipher(vault::tests::cipher(3)),
@@ -3366,7 +3508,7 @@ fn a_store_does_not_end_on_its_caches_evictor() {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_store_does_not_end_in_a_forked_child() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-grace-child-{}", std::process::id()));
+    let dir = crate::scratch::path("grace-child");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         encryption: Encryption::Cipher(vault::tests::cipher(3)),
@@ -3408,8 +3550,7 @@ fn a_store_does_not_end_in_a_forked_child() {
 #[test]
 fn an_open_looks_at_a_few_files_a_segment() {
     let looks = |n: u32| {
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-cipher-many-{n}-{}", std::process::id()));
+        let dir = crate::scratch::path(&format!("cipher-many-{n}"));
         let _ = std::fs::remove_dir_all(&dir);
         let opts = || Options {
             encryption: Encryption::Cipher(vault::tests::cipher(9)),
@@ -3446,7 +3587,7 @@ fn an_open_looks_at_a_few_files_a_segment() {
 /// nothing between its operations.
 #[test]
 fn a_keys_sources_are_read_under_a_hold_of_the_cache() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-cipher-debug-{}", std::process::id()));
+    let dir = crate::scratch::path("cipher-debug");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         encryption: Encryption::Cipher(vault::tests::cipher(4)),
@@ -3477,11 +3618,11 @@ fn a_keys_sources_are_read_under_a_hold_of_the_cache() {
 #[test]
 fn a_kept_list_keeps_no_end_from_its_looks() {
     let opts = kept_memory::clock_stands(Options::default());
-    let mut db = store_of_keys_with("kept-looks", 2_000, opts);
+    let dir = crate::scratch::path("keys-kept-looks");
+    let mut db = store_of_keys_in(&dir, 2_000, opts);
     kept_memory::ends_beside_a_list(&mut db, &rest_key(7), true);
     drop(db);
-    let dir = format!("supdb-next-keys-kept-looks-{}", std::process::id());
-    std::fs::remove_dir_all(std::env::temp_dir().join(dir)).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Staged keys filed into a handle's list of the unsealed ones are read by no
@@ -3490,9 +3631,8 @@ fn a_kept_list_keeps_no_end_from_its_looks() {
 #[test]
 fn staged_keys_in_a_list_stay_with_who_filed_them_past_a_merge() {
     let opts = super::kept_memory::merged_by_itself();
-    let db = store_of_keys_with("kept-filed", 3_000, opts);
-    let dir =
-        std::env::temp_dir().join(format!("supdb-next-keys-kept-filed-{}", std::process::id()));
+    let dir = crate::scratch::path("keys-kept-filed");
+    let db = store_of_keys_in(&dir, 3_000, opts);
     super::kept_memory::staged_keys_beneath_a_merge(db, 3_000, |i| rest_key(i as u32));
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -3504,7 +3644,8 @@ fn staged_keys_in_a_list_stay_with_who_filed_them_past_a_merge() {
 /// it: `page` moves to the epoch as a wait that gave it up ends.
 #[test]
 fn a_look_at_the_upkeep_leaves_a_read_what_it_was_lent() {
-    let mut db = store_of_keys("look-home", 3_000);
+    let dir = crate::scratch::path("keys-look-home");
+    let mut db = store_of_keys_in(&dir, 3_000, Options::default());
     let readers = &db.shared.clone().readers;
     let own = db.r.pin_slot.unwrap();
     let page = || readers.slots[own].page.load(AtomicOrdering::SeqCst);
@@ -3611,8 +3752,7 @@ fn a_look_at_the_upkeep_leaves_a_read_what_it_was_lent() {
         assert_eq!(ran, 1);
     }
     drop(db);
-    let dir = format!("supdb-next-keys-look-home-{}", std::process::id());
-    std::fs::remove_dir_all(std::env::temp_dir().join(dir)).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The writer waits for the upkeep it lent before it touches the forms,
@@ -3624,8 +3764,7 @@ fn a_look_at_the_upkeep_leaves_a_read_what_it_was_lent() {
 #[test]
 fn the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache() {
     for what in ["quiet", "handle", "share", "freeze"] {
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-lent-{what}-{}", std::process::id()));
+        let dir = crate::scratch::path(&format!("lent-{what}"));
         let _ = std::fs::remove_dir_all(&dir);
         let opts = Options {
             encryption: Encryption::Cipher(vault::tests::cipher(15)),
@@ -3680,7 +3819,7 @@ fn the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache() {
 #[test]
 fn a_failed_read_under_a_cipher_names_its_segments_id_and_no_key() {
     let lying = |on| vault::tests::LYING.store(on, AtomicOrdering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("supdb-next-shown-id-{}", std::process::id()));
+    let dir = crate::scratch::path("shown-id");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = || Options {
         encryption: Encryption::Cipher(vault::tests::lying_cipher(3)),
@@ -3734,10 +3873,7 @@ fn a_failed_read_under_a_cipher_names_its_segments_id_and_no_key() {
 #[test]
 fn an_open_under_a_cipher_keeps_no_name_of_a_file_that_is_gone() {
     for one_file in [false, true] {
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-cipher-gone-{one_file}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("cipher-gone-{one_file}"));
         let _ = std::fs::remove_dir_all(&dir);
         let opts = || Options {
             encryption: Encryption::Cipher(vault::tests::cipher(3)),
@@ -3794,10 +3930,7 @@ fn an_open_under_a_cipher_keeps_no_name_of_a_file_that_is_gone() {
 #[test]
 fn an_open_under_a_cipher_removes_nothing_for_a_name_a_promotion_replaced() {
     for one_file in [false, true] {
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-cipher-renamed-{one_file}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("cipher-renamed-{one_file}"));
         let _ = std::fs::remove_dir_all(&dir);
         let opts = || Options {
             encryption: Encryption::Cipher(vault::tests::cipher(3)),

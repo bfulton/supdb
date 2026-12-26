@@ -66,7 +66,7 @@ pub(super) fn set_look(at: At, look: impl FnOnce() + 'static) {
 /// three writes, never a log that stops before a write the watermark shows.
 #[test]
 fn a_dirty_position_is_of_one_moment_beside_a_writer() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-dirty-at-{}", std::process::id()));
+    let dir = crate::scratch::path("dirty-at");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         direct_ingest: false,
@@ -113,10 +113,7 @@ fn a_dirty_position_is_of_one_moment_beside_a_writer() {
 #[test]
 fn a_dirty_handle_reads_the_staged_tail_while_the_writer_leaves_a_run() {
     for committed in [0usize, 300] {
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-leave-run-{committed}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("leave-run-{committed}"));
         let _ = std::fs::remove_dir_all(&dir);
         let opts = Options {
             direct_ingest: true,
@@ -209,10 +206,7 @@ fn a_dirty_handle_reads_the_staged_tail_while_the_writer_leaves_a_run() {
 #[test]
 fn a_dirty_read_begun_while_a_run_is_cut_reads_its_staged_tail() {
     for nested in [false, true] {
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-run-cut-{nested}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("run-cut-{nested}"));
         let _ = std::fs::remove_dir_all(&dir);
         let opts = Options {
             direct_ingest: true,
@@ -282,7 +276,7 @@ fn a_dirty_read_begun_while_a_run_is_cut_reads_its_staged_tail() {
 /// the run goes with the unwinding, and the read answers from the run.
 #[test]
 fn a_dirty_read_does_not_wait_for_a_writer_that_panicked() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-run-panic-{}", std::process::id()));
+    let dir = crate::scratch::path("run-panic");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         direct_ingest: true,
@@ -323,10 +317,7 @@ fn a_dirty_read_begun_while_a_batch_is_dropped_reads_every_committed_key() {
     let keys = [&b"a"[..], b"b", b"c", b"d", b"new"];
     for (last, read) in keys.iter().flat_map(|&k| [(k, false), (k, true)]) {
         let name = String::from_utf8_lossy(last).into_owned();
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-dirty-drop-{name}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("dirty-drop-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         let opts = Options {
             direct_ingest: false,
@@ -408,7 +399,7 @@ fn a_dirty_read_begun_while_a_batch_is_dropped_reads_every_committed_key() {
 /// stands, or one reads commits.
 #[test]
 fn a_dirty_read_keeps_the_batch_a_rollback_drops() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-dirty-kept-{}", std::process::id()));
+    let dir = crate::scratch::path("dirty-kept");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         direct_ingest: false,
@@ -507,7 +498,7 @@ fn a_dirty_read_keeps_the_batch_a_rollback_drops() {
 /// and said.
 #[test]
 fn a_batch_a_dirty_read_holds_is_kept_with_the_failure_where_no_copy_is_to_be_had() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-dirty-lost-{}", std::process::id()));
+    let dir = crate::scratch::path("dirty-lost");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         direct_ingest: false,
@@ -556,7 +547,7 @@ fn a_batch_a_dirty_read_holds_is_kept_with_the_failure_where_no_copy_is_to_be_ha
 /// and another cursor of theirs still stands.
 #[test]
 fn a_cursor_over_a_snapshot_taken_inside_a_dirty_read_is_the_snapshots() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-dirty-moved-{}", std::process::id()));
+    let dir = crate::scratch::path("dirty-moved");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         direct_ingest: false,
@@ -624,7 +615,7 @@ fn a_cursor_over_a_snapshot_taken_inside_a_dirty_read_is_the_snapshots() {
 fn a_dirty_ranges_later_pages_sort_no_table_again() {
     const KEYS: usize = 20_000;
     const RANGES: usize = 50;
-    let dir = std::env::temp_dir().join(format!("supdb-next-dirty-pages-{}", std::process::id()));
+    let dir = crate::scratch::path("dirty-pages");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         direct_ingest: false,
@@ -699,7 +690,7 @@ fn staged_run(
     staged: usize,
     isolation: Isolation,
 ) -> (PathBuf, Db, Reader) {
-    let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let dir = crate::scratch::path(name);
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(&dir, run_opts()).unwrap();
     for i in 0..committed + staged {
@@ -878,7 +869,7 @@ fn a_dirty_read_keeps_the_staged_writes_of_a_run_cut_to_nothing() {
 }
 
 fn cut_to_nothing(deleted: bool) {
-    let dir = std::env::temp_dir().join(format!("supdb-next-dirty-cut-0-{}", std::process::id()));
+    let dir = crate::scratch::path("dirty-cut-0");
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(&dir, run_opts()).unwrap();
     if deleted {

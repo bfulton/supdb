@@ -135,6 +135,7 @@ pub const TAG: usize = 16;
 /// kilobyte to sixteen megabytes. The upper bound is what a hostile header
 /// can make a reader allocate.
 pub const MIN_CHUNK_SHIFT: u32 = 9;
+/// The largest chunk a header may name, as a shift (`MIN_CHUNK_SHIFT`).
 pub const MAX_CHUNK_SHIFT: u32 = 24;
 /// The chunk `EncryptOptions::default` writes: four kilobytes stored, a
 /// page, so that a read of one chunk faults one page of the stored object
@@ -424,6 +425,7 @@ impl Header {
         1 << self.chunk_shift
     }
 
+    /// The stored chunk's size, as a shift.
     pub fn chunk_shift(&self) -> u32 {
         self.chunk_shift
     }
@@ -1675,6 +1677,7 @@ impl<B: Bytes, A: Aead> Encrypted<B, A> {
         Ok(e)
     }
 
+    /// The envelope's header, as its tag was checked.
     pub fn header(&self) -> &Header {
         &self.hdr
     }
@@ -2891,9 +2894,9 @@ mod tests {
         assert_eq!(e.kept_bytes(), 2 * C as u64);
     }
 
-    /// The kept mapping's pages the kernel holds now, in bytes.
+    /// The kept mapping's pages the kernel holds now, by number.
     #[cfg(target_os = "linux")]
-    fn resident(e: &Encrypted<SliceBytes, Toy>) -> u64 {
+    fn there(e: &Encrypted<SliceBytes, Toy>) -> std::collections::BTreeSet<usize> {
         let k = e.kept.as_ref().unwrap();
         let page = crate::bytes::os_page_size();
         let mut vec = vec![0u8; k.map.len().div_ceil(page)];
@@ -2901,7 +2904,41 @@ mod tests {
         // byte for each of its pages.
         let rc = unsafe { libc::mincore(k.map.as_mut_ptr().cast(), k.map.len(), vec.as_mut_ptr()) };
         assert_eq!(rc, 0);
-        (vec.iter().filter(|&&b| b & 1 != 0).count() * page) as u64
+        (0..vec.len()).filter(|&i| vec[i] & 1 != 0).collect()
+    }
+
+    /// The pages the kept chunks lie on, by number.
+    #[cfg(target_os = "linux")]
+    fn lain_on(e: &Encrypted<SliceBytes, Toy>) -> std::collections::BTreeSet<usize> {
+        let k = e.kept.as_ref().unwrap();
+        let page = crate::bytes::os_page_size();
+        let one = e.hdr.chunk_plain_len(0);
+        let kept = (0..k.state.len()).filter(|&c| k.state[c].load(Ordering::Acquire) == READY);
+        let on = |c: usize| c * one / page..((c + 1) * one).min(k.map.len()).div_ceil(page);
+        kept.flat_map(on).collect()
+    }
+
+    /// The pages a reader just opened has that no chunk of it lies on: the
+    /// kernel may map a large page over an end of the mapping as a mapping
+    /// beside it is touched, until the reader's advice against them
+    /// (`Kept::new`). None come after it.
+    #[cfg(target_os = "linux")]
+    fn strays(e: &Encrypted<SliceBytes, Toy>) -> std::collections::BTreeSet<usize> {
+        let k = e.kept.as_ref().unwrap();
+        let strays = &there(e) - &lain_on(e);
+        let may = crate::bytes::may_be_resident(k.map.as_mut_ptr(), k.map.len(), 0..0);
+        let came = strays.len() * crate::bytes::os_page_size();
+        assert!(may.contains(&came), "{strays:?} came with the open");
+        strays
+    }
+
+    /// The bytes of the kept mapping's pages the kernel holds now that the
+    /// reader's chunks lie on, which are all it holds but `strays`.
+    #[cfg(target_os = "linux")]
+    fn resident(e: &Encrypted<SliceBytes, Toy>, strays: &std::collections::BTreeSet<usize>) -> u64 {
+        let on = lain_on(e);
+        assert_eq!(there(e), &on | strays, "the pages of the chunks kept");
+        (on.len() * crate::bytes::os_page_size()) as u64
     }
 
     /// A long range is kept where there is room for the whole of it and
@@ -2917,13 +2954,23 @@ mod tests {
         let keep_bytes = 16 * page;
         let bound = ReadOptions { keep_bytes };
         let e = Encrypted::open_with(SliceBytes(&stored), Toy::new(11), &bound).unwrap();
-        assert_eq!((e.kept_bytes(), resident(&e)), (4080, page), "the open's");
+        let had = strays(&e);
+        assert_eq!(
+            (e.kept_bytes(), resident(&e, &had)),
+            (4080, page),
+            "the open's"
+        );
         assert!(e.slice_at(0, p.len()).is_none(), "past the bound");
         assert_eq!(read_whole(&e).unwrap(), p);
-        assert_eq!((e.kept_bytes(), resident(&e)), (4080, page), "none of it");
+        assert_eq!(
+            (e.kept_bytes(), resident(&e, &had)),
+            (4080, page),
+            "none of it"
+        );
         let n = keep_bytes as usize - 4096;
         assert_eq!(e.slice_at(100, n).unwrap(), &p[100..100 + n], "that fits");
-        assert!(resident(&e) <= keep_bytes, "{} resident", resident(&e));
+        let came = resident(&e, &had);
+        assert!(came <= keep_bytes, "{came} resident");
         let kept = e.kept_bytes() / 4080;
         let before = e.aead.decrypts.load(Ordering::Relaxed);
         assert_eq!(read_whole(&e).unwrap(), p, "what is kept, and the rest");
@@ -2951,6 +2998,7 @@ mod tests {
         let keep_bytes = 9 * crate::bytes::os_page_size() as u64;
         let bound = ReadOptions { keep_bytes };
         let e = Encrypted::open_with(SliceBytes(&stored), Toy::new(11), &bound).unwrap();
+        let had = strays(&e);
         let held = || {
             let b = e.kept.as_ref().unwrap().bound.as_ref().unwrap();
             b.held.load(Ordering::Relaxed)
@@ -2958,13 +3006,13 @@ mod tests {
         for c in (20..240).step_by(20) {
             let at = c * 4080 + 7;
             assert!(e.slice_at(at as u64, 9).is_none_or(|b| b == &p[at..at + 9]));
-            assert_eq!(held(), resident(&e), "after chunk {c}");
+            assert_eq!(held(), resident(&e, &had), "after chunk {c}");
         }
         assert_eq!(held(), keep_bytes, "the bound is reached, and not passed");
         // The chunk beside a kept one lies on a page already counted and on
         // one more, which there is no room for.
         assert!(e.slice_at(21 * 4080, 9).is_none());
-        assert_eq!(held(), resident(&e));
+        assert_eq!(held(), resident(&e, &had));
     }
 
     /// A chunk given back takes with it the pages it alone lay on: a page a
@@ -2997,6 +3045,7 @@ mod tests {
         for _ in 0..20 {
             let bound = ReadOptions { keep_bytes };
             let e = Encrypted::open_with(SliceBytes(&stored), Toy::new(11), &bound).unwrap();
+            let had = strays(&e);
             let start = std::sync::Barrier::new(8);
             std::thread::scope(|s| {
                 for t in 0..8 {
@@ -3013,7 +3062,7 @@ mod tests {
             });
             let b = e.kept.as_ref().unwrap().bound.as_ref().unwrap();
             assert_eq!(b.held.load(Ordering::Relaxed), keep_bytes);
-            assert_eq!(resident(&e), keep_bytes);
+            assert_eq!(resident(&e, &had), keep_bytes);
         }
     }
 
