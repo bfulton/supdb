@@ -8338,6 +8338,9 @@ fn a_warm_counts_the_raw_files_that_stay_beside_the_forms() {
         // The settle's work on the calling thread, in the partitions' order.
         o.publish_in_background = false;
         o.zpages_eager = false;
+        // Checked as they are read, a settle reads the key sections no read
+        // has, and what was put out before it stands in the cache again.
+        o.key_check = supdb::KeyCheck::AtOpen;
     };
     let dir = scratch("warm-beside");
     let mut db = Db::create(&dir, forced_files(opts)).unwrap();
