@@ -3935,3 +3935,51 @@ fn the_forms_of_rewritten_partitions_are_never_counted_twice() {
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A form a sweep finds retired twice goes to the thread that frees, as one
+/// retired once does, with its last retirement: the one before it gives
+/// nothing back, and is the sweep's. So are both of one that the writer's
+/// cache holds as well.
+#[test]
+fn a_form_retired_twice_is_not_the_sweeps_to_free() {
+    let (dir, db) = fixture("aside-twice", threaded());
+    let sh = db.shared.clone();
+    let list = &sh.retired_forms;
+    let bytes = FREED_HERE;
+    let retire = |form: std::sync::Arc<Cached>| {
+        let form = Box::into_raw(Box::new(CanonicalForm { form, bytes, at: 0 }));
+        list.push(REACHED_OPEN, sh.readers.bump(), RetiredForm(form));
+    };
+    let made = || std::sync::Arc::new(Cached::Block(CachedBlock::default()));
+    let slot = sh.readers.claim().unwrap();
+    let swept_of = |retired: Vec<std::sync::Arc<Cached>>| {
+        sh.readers.pin(slot);
+        let n = retired.len();
+        retired.into_iter().for_each(retire);
+        assert_eq!(list.len(), n, "premise: one sweep's");
+        FORMS_FREED.set(0);
+        sh.readers.unpin(slot);
+        swept(&sh, list);
+        FORMS_FREED.get()
+    };
+    for round in 0..2 {
+        // The second round's are retired again, after a retirement that is
+        // over and one of a copy.
+        let form = made();
+        if round == 1 {
+            assert_eq!(swept_of(vec![form.clone()]), 1, "the cache's");
+        }
+        let form = std::sync::Arc::new((*form).clone());
+        assert_eq!(swept_of(vec![form.clone(), form]), 1, "round {round}");
+        let (form, cache) = (made(), made());
+        let shared = vec![cache.clone(), cache.clone(), form.clone(), form.clone()];
+        assert_eq!(swept_of(shared), 4, "round {round}: the cache's");
+        let three = vec![form.clone(), form.clone(), form];
+        assert_eq!(swept_of(three), 2, "let go of since");
+        drop(cache);
+    }
+    sh.readers.release(slot);
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
