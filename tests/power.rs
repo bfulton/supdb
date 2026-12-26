@@ -3570,9 +3570,11 @@ fn an_ordered_index_the_device_refuses_fails_its_landing_and_is_read_by_nobody()
             }
             round(&mut db, 2);
             // The indexes written from here on, by name: a merge's after
-            // the seal's it folds.
+            // the seal's it folds, which is never written where they are
+            // written behind their landings.
             let wrote = Arc::new(Mutex::new(Vec::<String>::new()));
-            let (w, at) = (wrote.clone(), usize::from(by == "merge"));
+            let behind = thread && arm == "clear" && cfg!(target_os = "linux");
+            let (w, at) = (wrote.clone(), usize::from(by == "merge" && !behind));
             let refused = move |c: &str, p: &Path| {
                 let n = p.to_string_lossy();
                 let sealed = n.trim_end_matches(".tmp").ends_with(".o");
@@ -5561,9 +5563,9 @@ fn a_failed_sync_of_a_seal_is_kept_and_the_store_reopens_to_what_returned() {
     });
 }
 
-/// A device out of space at each write in turn of a seal's segments, and of
-/// a manifest slot, of a store of separate files: kept, as a failed sync of
-/// theirs is, and nothing a call promised is lost.
+/// A device out of space at each write in turn of a seal's segments and of
+/// their indexes, and of a manifest slot, of a store of separate files: kept,
+/// as a failed sync of theirs is, and nothing a call promised is lost.
 #[test]
 fn a_full_device_at_a_write_of_a_seal_or_a_slot_is_kept() {
     let full = |name, hits| {
@@ -5578,7 +5580,9 @@ fn a_full_device_at_a_write_of_a_seal_or_a_slot_is_kept() {
         )
     };
     full("full-seal", |w, p| {
+        // Asked first, of every write.
         writes_to(w)
+            && !of_a_merge(p)
             && !on_a_merge()
             && ["seal-", "pcs-", "seg-", "ord-"]
                 .iter()
@@ -5598,12 +5602,38 @@ fn on_a_merge() -> bool {
     std::thread::current().name() == Some("supdb-merge")
 }
 
+/// Whether the file at `p`, one a write has just been made to, is an ordered
+/// index of a merge's output: the segment work writes those of the merges a
+/// call waits for behind their landings, on the thread that writes a
+/// seal's. Told by the temp name the segment of the index's id was written
+/// under last, so that it is asked of every write of a history.
+fn of_a_merge(p: &Path) -> bool {
+    static MADE: std::sync::Mutex<Vec<(std::path::PathBuf, bool)>> =
+        std::sync::Mutex::new(Vec::new());
+    let name = p.file_name().unwrap().to_string_lossy();
+    let mut parts = name.split(['-', '.']);
+    let (Some(kind), Some(id)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let of = p.with_file_name(id);
+    let mut made = MADE.lock().unwrap();
+    if ["seal", "direct", "compact"].contains(&kind) {
+        made.retain(|(d, _)| *d != of);
+        made.push((of, kind == "compact"));
+        return false;
+    }
+    kind == "ord" && made.contains(&(of, true))
+}
+
 /// A device out of space at each write in turn of a merge's outputs, a
 /// partition's or its index's: every commit and every seal goes on, the merge
 /// is made again once there is room, by a flush that answers `Ok`, and a
 /// power cut after it leaves every commit. A flush that merges answers the
 /// refusal it waited for; one that leaves the merges to the background
-/// (`partition_on_flush` off) answers none, and the settle after it may.
+/// (`partition_on_flush` off) answers none, and the settle after it may. An
+/// index written behind the merge a flush waited for (`Options::ords_behind`)
+/// puts nothing off and is told to nobody: the merge has landed, and its
+/// index is read from memory.
 #[test]
 fn a_full_device_at_a_merges_write_leaves_the_merge_to_be_made_again() {
     full_at_a_merges_write("full-merge", true);
@@ -5619,8 +5649,10 @@ fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
     let (mut met, mut answered) = (0, 0);
-    // Of the writes refused, a partition's: the rest are its index's.
+    // Of the writes refused, a partition's, and an index's behind its merge:
+    // the rest are an index's on the merge's thread.
     let parts = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let behind = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     for k in 1.. {
         clear(&d);
         s.restore(Mode::Drop);
@@ -5628,11 +5660,22 @@ fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
         let mut db = Db::create(&d, opts.clone()).unwrap();
         let mut left = k;
         let parts = parts.clone();
+        let (late, was) = (
+            behind.clone(),
+            behind.load(std::sync::atomic::Ordering::Relaxed),
+        );
         s.fault(Box::new(move |w, p| {
-            if left == 0 || !an_output(w, p) || !on_a_merge() {
+            if !writes_to(w) {
+                return None;
+            }
+            let index = of_a_merge(p);
+            if left == 0 || !(index || on_a_merge() && a_merges_partition(p)) {
                 return None;
             }
             left -= 1;
+            if left == 0 && !on_a_merge() {
+                late.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if left == 0 && a_merges_partition(p) {
                 parts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -5679,7 +5722,16 @@ fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
             full <= hit,
             "write {k}: {hit} refused, and answered {full} times"
         );
-        assert_eq!(db.stats().merges_put_off, hit, "write {k}: counted");
+        let late = behind.load(std::sync::atomic::Ordering::Relaxed) - was;
+        assert_eq!(
+            db.stats().merges_put_off,
+            hit - late,
+            "write {k}: counted, {late} behind its merge"
+        );
+        assert!(
+            full <= hit - late,
+            "write {k}: a landed merge's index is told"
+        );
         db.flush()
             .unwrap_or_else(|e| panic!("write {k}: a flush with room again: {e}"));
         db.settle().unwrap();
@@ -5696,11 +5748,19 @@ fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
         }
     }
     let parts = parts.load(std::sync::atomic::Ordering::Relaxed);
-    eprintln!("{name}: {met} writes refused, {parts} a partition's, {answered} answered by a call");
+    let behind = behind.load(std::sync::atomic::Ordering::Relaxed);
+    eprintln!(
+        "{name}: {met} writes refused, {parts} a partition's, {behind} behind a merge, \
+         {answered} answered by a call"
+    );
     assert!(met > 3, "premise: a merge's writes were refused: {met}");
     assert!(
         parts > 0 && parts < met,
         "premise: a partition's and its index's: {parts} of {met}"
+    );
+    assert!(
+        behind > 0 || !partition_on_flush,
+        "premise: an index's behind its merge"
     );
     // Off, whether the settle is what meets it is the background's timing.
     assert!(
@@ -9005,13 +9065,21 @@ fn an_ordered_index_in_memory_outlives_the_drop_of_the_raw_pages() {
 /// store: the open reads over the index in memory, leaves nothing of the file,
 /// and the next one, with room, writes it. With the segments' keys checked at
 /// the open and at their first read, whose open writes a piece's facts as
-/// well; and any other failure of the write refuses the open as it did.
+/// well. Any other failure of the write refuses the open that writes it, and
+/// is kept, and told by the next commit, where it is written behind the open
+/// (`Options::ords_behind`).
 #[test]
 fn an_open_with_no_room_for_an_ordered_index_reads_over_one_in_memory() {
     use supdb::KeyCheck::{AtFirstRead, AtOpen};
-    for (name, key_check) in [("ord-no-room", AtOpen), ("ord-no-room-first", AtFirstRead)] {
+    for (name, key_check, behind) in [
+        ("ord-no-room", AtOpen, false),
+        ("ord-no-room-first", AtFirstRead, false),
+        ("ord-no-room-behind", AtOpen, true),
+        ("ord-no-room-first-behind", AtFirstRead, true),
+    ] {
         let opts = Options {
             key_check,
+            ords_behind: behind,
             compact: false,
             ..no_runs(common::files(base()))
         };
@@ -9041,12 +9109,29 @@ fn an_open_with_no_room_for_an_ordered_index_reads_over_one_in_memory() {
             }));
         };
         refuse(libc::EIO);
-        let e = Db::open(&d, opts.clone()).map(drop).unwrap_err();
+        let e = match Db::open(&d, opts.clone()) {
+            Err(e) => {
+                assert!(!behind, "{name}: the open answers {e}");
+                e
+            }
+            Ok(mut db) => {
+                assert!(behind, "{name}: the open answers its own write");
+                common::wait_for("the failure kept", || db.seals_wedged());
+                assert_eq!(db.seal_waits().ords_owed, stood.len() as u64, "{name}");
+                scans_from_every_key(&db, 12, name);
+                write(&mut db, 12);
+                let e = db.commit().expect_err("a commit past it");
+                gone(db, &opts);
+                e
+            }
+        };
         assert!(s.faults() > 0, "{name}: premise: {e}");
         refuse(libc::ENOSPC);
         let before = s.faults();
         let db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        common::wait_for("none owed", || db.seal_waits().ords_owed == 0);
         assert!(s.faults() > before, "{name}: premise, no room for one");
+        assert!(!db.seals_wedged(), "{name}: no room is no failure");
         assert_eq!(db.ord_rebuilt(), stood.len() as u64, "{name}");
         assert_eq!(
             ords(&d),
@@ -9168,6 +9253,8 @@ fn another_pieces_index_is_not_read_where_there_is_no_room_for_the_pieces_own() 
         (w.contains("write") && named(p, "ord-")).then_some(libc::ENOSPC)
     }));
     let db = Db::open(&d, opts.clone()).unwrap();
+    scans(&db);
+    common::wait_for("none owed", || db.seal_waits().ords_owed == 0);
     assert!(s.faults() > 0, "premise: no room for one");
     assert_eq!(db.level0_facts_walked(), (1, 2), "premise: one misbound");
     assert_eq!(std::fs::read(d.join(&ords[0])).unwrap(), forged);
@@ -11654,8 +11741,10 @@ fn every_step_of_a_flush_answered_on_its_runs_own_sync_reopens_to_what_it_promis
 /// Each sync a flush answered on its run's own sync leaves behind the
 /// answer, failed by its file's name -- the segment's, its index's, the
 /// directory's, the slot's: the flush had answered `Ok`, the failure is
-/// kept and answered by the calls after it, the run's file stands under its
-/// temp name, and a reopen past a power cut holds every commit.
+/// kept and answered by the calls after it, and a reopen past a power cut
+/// holds every commit. The run's file stands under its temp name until a slot
+/// on the device names its segment, which the index is written behind: past
+/// that slot its commits are the segment's, and the index stays owed.
 #[test]
 fn a_sync_that_fails_behind_a_flush_answered_on_its_runs_own_sync_loses_nothing() {
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -11695,12 +11784,18 @@ fn a_sync_that_fails_behind_a_flush_answered_on_its_runs_own_sync_loses_nothing(
         db.append(b"p", b"p");
         assert!(db.commit().is_err(), "{turn}: the commit after it");
         assert!(db.sync().is_err(), "{turn}: the sync after it");
-        assert!(
-            names(&d).iter().any(|n| n.starts_with("direct-")
-                && std::fs::metadata(d.join(n)).is_ok_and(|m| m.len() > 0)),
-            "{turn}: the run's file is gone: {:?}",
-            names(&d)
-        );
+        if turn == "ord-" {
+            assert_eq!(db.seal_waits().ords_owed, 1, "{turn}: owed still");
+            let named = names(&d).iter().any(|n| n.ends_with(".oidx"));
+            assert!(!named, "{turn}: {:?}", names(&d));
+        } else {
+            assert!(
+                names(&d).iter().any(|n| n.starts_with("direct-")
+                    && std::fs::metadata(d.join(n)).is_ok_and(|m| m.len() > 0)),
+                "{turn}: the run's file is gone: {:?}",
+                names(&d)
+            );
+        }
         let trail = s.trail();
         s.cut_now();
         gone(db, &opts);
