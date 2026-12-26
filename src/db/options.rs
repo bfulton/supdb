@@ -3605,9 +3605,11 @@ impl Options {
     /// it -- 6 to 27 MB of the tables' blocks mapped and not resident at
     /// thirty million keys under 332 MiB (`SUPDB_BLOCKS_WATCH`, mapped
     /// against resident), inside what the step holds back. The page cache
-    /// is the kernel's to take back and is not subtracted. No limit read, no top; and a
-    /// table of ordered ingest, which is its run's file and no block of
-    /// the store's, takes none either.
+    /// is the kernel's to take back and is not subtracted. Of a group's
+    /// limit an eighth is left out, 64 MiB at most (`zselect::tables_limit`),
+    /// and of the machine's memory and a stated one nothing. No limit read,
+    /// no top; and a table of ordered ingest, which is its run's file and no
+    /// block of the store's, takes none either.
     ///
     /// Three things more are left out. The seals' copies of frozen tables
     /// standing (`CopyCharge`), which are the tables' bytes by their charge
@@ -3670,7 +3672,7 @@ impl Options {
                     .map_or(0, |i| i.room_piece())
                     .saturating_mul(pieces as u64);
                 (
-                    limit,
+                    zselect::tables_limit(limit),
                     others.saturating_add(tables).saturating_add(fed),
                     kernel,
                 )
@@ -3678,7 +3680,11 @@ impl Options {
             Some(None) => return unread(),
             None => match platform.room(self) {
                 Some(b) => (
-                    b.limit,
+                    if b.grouped {
+                        zselect::tables_limit(b.limit)
+                    } else {
+                        b.limit
+                    },
                     b.anon
                         .saturating_sub(b.gives)
                         .saturating_add(match self.memory_budget {
