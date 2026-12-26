@@ -45,7 +45,7 @@ const HEARD_MAX: usize = 16;
 
 impl Db {
     /// Buffered until `commit`; visible to this handle's reads immediately,
-    /// which is the read-your-writes contract `Store::read_all` set.
+    /// so the writer reads its own writes.
     ///
     /// A key longer than [`MAX_KEY_LEN`] bytes or a value longer than
     /// [`MAX_VALUE_LEN`] is refused: nothing of it is written, and the next
@@ -1477,13 +1477,13 @@ impl Db {
     /// file went, or the inputs of a merge.
     ///
     /// The log is walked with nothing applied, and that ends at the first
-    /// frame of a log that begins past where `older` covers. What is not told
-    /// counts as leading there: a run or a range held that begins where the
-    /// frames leave a gap (`starts`, `None` where a run's start is not known)
-    /// is taken to fill it, one that begins before the gap is not, as in the
-    /// open's own walk (`cov_at`), and a file may fail to be read. Damage does
-    /// not, which refuses an open by that slot too. A sequence two files hold
-    /// is passed over here.
+    /// frame of a log that begins past where `older` covers. A run, or a range
+    /// held, that begins just where the frames leave a gap (`starts`) is taken
+    /// to fill it, and one that begins before the gap is not, as in the open's
+    /// own walk (`cov_at`). What cannot be told counts as reaching: a run
+    /// whose start is not known (`starts` is `None`), a file that fails to be
+    /// read. Damage does not, which refuses an open by that slot too. A
+    /// sequence two files hold is passed over here.
     #[cold]
     #[inline(never)]
     pub(super) fn older_log_reaches(
@@ -1978,11 +1978,11 @@ impl Db {
     /// Replace a key's values with one new value: a delete and an append in
     /// the same batch, so a read after the commit sees the new value alone
     /// and a crash sees both or neither. This is the update YCSB means, and
-    /// what `Store::put` and every single-value engine do; `append` is the
-    /// other verb, and using it for an update piled every Zipfian rewrite
-    /// onto its key until each read walked the pile. A put of a key above
-    /// every key the store holds replaces nothing and is written as an
-    /// append is, so puts in key order are ordered ingest too.
+    /// what every single-value engine does; `append` is the other verb, and
+    /// using it for an update piled every Zipfian rewrite onto its key until
+    /// each read walked the pile. A put of a key above every key the store
+    /// holds replaces nothing and is written as an append is, so puts in key
+    /// order are ordered ingest too.
     ///
     /// A key or a value past the limits `append` names is refused as
     /// `append` refuses it.

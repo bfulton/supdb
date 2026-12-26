@@ -587,10 +587,11 @@ impl Seg {
     /// `whole`, of a segment that may hold the records of a file about to go
     /// (`Db::may_hold`), or that an older version's slot about to be written
     /// over leads to another way (`Db::older_log_reaches`), every byte a read
-    /// could need is read, and how many is the answer beside: its value blocks,
-    /// and under a cipher the whole file, whose check is its chunks' tags and
-    /// is left to the reads otherwise (`Bytes::authenticated`). `rest` is called between the reads for the
-    /// thread's hold on the cache. Not under `KeyCheck::Never`.
+    /// could need is read, and how many is the answer beside: its value
+    /// blocks, and under a cipher the whole file, whose check is its chunks'
+    /// tags and is left to the reads otherwise (`Bytes::authenticated`).
+    /// `rest` is called between the reads for the thread's hold on the cache.
+    /// Not under `KeyCheck::Never`.
     ///
     /// And no segment passes while the store's cache keeps a failure
     /// (`vault::check`): a read may take what it was not lent for what is not
@@ -1852,8 +1853,7 @@ mod taken_over_tests {
     use std::sync::Arc;
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("supdb-next-taken-{name}-{}", std::process::id()));
+        let d = crate::scratch::path(&format!("taken-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

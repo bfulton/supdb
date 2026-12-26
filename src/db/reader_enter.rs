@@ -1176,6 +1176,7 @@ impl Reader {
         self.asked.set(isolation);
     }
 
+    /// What a read of this handle sees now (`set_isolation`).
     pub fn isolation(&self) -> Isolation {
         self.isolation_now()
     }
@@ -1764,10 +1765,10 @@ impl Reader {
         }
     }
 
-    /// PROTOTYPE: hold a state under the mark `gen` (`State::forms_gen`) at
-    /// the commit `at` names -- its watermark, log length and entry count -- named by the
-    /// writer for its builder ahead, as `snapshot` holds the latest; false,
-    /// and nothing held, when the state has moved on already.
+    /// Hold a state under the mark `gen` (`State::forms_gen`) at the commit
+    /// `at` names -- its watermark, log length and entry count -- named by
+    /// the writer for its builder ahead, as `snapshot` holds the latest;
+    /// false, and nothing held, when the state has moved on already.
     pub(super) fn pin_at(&self, at: &AtCommit) -> bool {
         let AtCommit { gen, wm, log, len } = *at;
         let Some(_) = self.slot else { return false };

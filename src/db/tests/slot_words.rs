@@ -264,19 +264,13 @@ fn opened(
     same(&db, &model, "after a reopen")
 }
 
-/// Every word of a slot of a store of `slot_opts(sealed, one_file)` changed, one
-/// at a time, under the checksums and the seal made for what it then says,
-/// and no other slot beside it: the open refuses it with every file as it
-/// was, or answers as the store did.
+/// Every word of a slot of a store of `slot_opts(sealed, one_file)` changed,
+/// one at a time, under the checksums and the seal made for what it then
+/// says, and no other slot beside it: the open refuses it with every file as
+/// it was, or answers as the store did.
 fn every_word_changed(sealed: bool, one_file: bool) {
     let opts = || slot_opts(sealed, one_file);
-    let home = |what: &str| {
-        let at = format!(
-            "supdb-next-slot-{what}-{sealed}-{one_file}-{}",
-            std::process::id()
-        );
-        std::env::temp_dir().join(at)
-    };
+    let home = |what: &str| crate::scratch::path(&format!("slot-{what}-{sealed}-{one_file}"));
     let (dir, held, at) = (home("store"), home("held"), home("changed"));
     let _ = std::fs::remove_dir_all(&dir);
     let model = store(&dir, opts());

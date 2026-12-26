@@ -4,10 +4,7 @@ use std::collections::BTreeMap;
 type Model = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
 
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!(
-        "supdb-next-failed-merge-{name}-{}",
-        std::process::id()
-    ));
+    let d = crate::scratch::path(&format!("failed-merge-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -251,7 +248,10 @@ fn a_store_of_no_partitions_over_a_damaged_piece_goes_on_committing() {
     let scan_and_plan = |db: &mut Db| {
         db.scan(b"", 1, |_, _| ()).unwrap();
         db.with_maint(|m| {
+            // Joined here, and landed by no second look of the plan's.
+            hold_starts(m, true);
             m.idle_plan();
+            hold_starts(m, false);
             while !m.compacting.is_empty() {
                 m.join_merge(0)?;
             }
@@ -314,8 +314,10 @@ fn a_close_answers_a_merge_that_fails_past_its_settle() {
         let mut db = Db::open(&d, opts()).unwrap();
         db.scan(b"", 1, |_, _| ()).unwrap();
         db.with_maint(|m| {
+            hold_starts(m, true);
             m.idle_plan();
             assert_eq!(m.compacting.len(), 1, "premise: a merge in flight");
+            hold_starts(m, false);
             Ok(())
         })
         .unwrap();
@@ -1689,7 +1691,10 @@ fn a_merge_an_open_could_not_begin_refuses_no_commit() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// `Db::hold_merge_start`, by the segment work itself.
+/// `Db::hold_merge_start`, by the segment work itself: a plan looks again
+/// where a second merge may run (`Maint::plan_merges`), and lands one it has
+/// begun that ended meanwhile, so a test that counts what a plan began holds
+/// it until it has.
 fn hold_starts(m: &Maint, on: bool) {
     Db::set_hold(&m.shared.merge_hold, MERGE_HOLD_START, on);
 }
@@ -1726,8 +1731,11 @@ fn a_merge_chained_from_a_seals_beside_an_opens_is_asked_for() {
                 crate::bytes::wait_for("both to finish", || {
                     m.compacting.iter().all(|c| c.handle.is_finished())
                 });
+                hold_starts(m, true);
                 m.collect();
-                Ok(m.compacting.iter().map(|c| c.unasked).collect::<Vec<_>>())
+                let chained = m.compacting.iter().map(|c| c.unasked).collect::<Vec<_>>();
+                hold_starts(m, false);
+                Ok(chained)
             })
             .unwrap();
         assert!(!chained.is_empty(), "premise: a merge chained");
@@ -1756,8 +1764,11 @@ fn a_join_between_an_opens_merges_asks_for_none() {
             assert!(m.compacting.iter().all(|c| c.join), "premise");
             assert_eq!(m.compacting.len(), 1, "premise: a join in flight");
             crate::bytes::wait_for("it to finish", || m.compacting[0].handle.is_finished());
+            hold_starts(m, true);
             m.collect();
-            Ok(m.compacting.iter().map(|c| c.unasked).collect::<Vec<_>>())
+            let chained = m.compacting.iter().map(|c| c.unasked).collect::<Vec<_>>();
+            hold_starts(m, false);
+            Ok(chained)
         })
         .unwrap();
     assert!(!chained.is_empty(), "premise: a merge chained");
@@ -1880,8 +1891,10 @@ fn an_opens_merges_wait_until_it_has_been_open_for_a_while() {
             assert!(!look_slept(m, at - short), "asleep over merges owed");
         }
         assert!(m.compacting.is_empty(), "begun ahead of its time");
+        hold_starts(m, true);
         assert!(!look_slept(m, at));
         assert!(!m.compacting.is_empty(), "not begun at its time");
+        hold_starts(m, false);
         assert!(m.open_plan.is_none(), "owed past its beginning");
         Ok(())
     })
@@ -1901,7 +1914,9 @@ fn an_opens_merges_wait_for_a_seal_between_its_phases() {
         db.with_maint(|m| {
             let now = std::time::Instant::now();
             m.open_plan = Some(now);
+            hold_starts(m, true);
             m.open_look(now);
+            hold_starts(m, false);
             Ok((m.open_plan.is_none(), m.compacting.len()))
         })
         .unwrap()
@@ -2241,8 +2256,12 @@ fn a_join_waits_for_the_merge_that_is_due() {
             crate::bytes::wait_for("the merge's end", || m.merge_finished());
             // No read since the last landing, or this one plans for it.
             m.chain_life = m.scan_life();
+            // Landed by the plan's own second look, it would have the join
+            // begun behind it at once.
+            hold_starts(m, true);
             m.collect();
             let begun = m.compacting.iter().map(|c| c.inputs.len()).sum::<usize>();
+            hold_starts(m, false);
             let _op = m.op();
             m.join_compact()?;
             Ok((begun, m.segs().iter().filter(|s| s.bare).count()))

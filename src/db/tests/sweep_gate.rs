@@ -11,7 +11,7 @@ use super::*;
 /// decides what the test sees.
 #[test]
 fn a_writer_that_has_lent_its_upkeep_leaves_the_sweep_to_the_thread_that_has_it() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-sweep-gate-{}", std::process::id()));
+    let dir = crate::scratch::path("sweep-gate");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         forms_to_fit: true,
@@ -75,7 +75,7 @@ fn a_writer_that_has_lent_its_upkeep_leaves_the_sweep_to_the_thread_that_has_it(
 /// not at the end of every operation.
 #[test]
 fn a_held_form_file_is_swept_for_once_a_retry() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-sweep-z-{}", std::process::id()));
+    let dir = crate::scratch::path("sweep-z");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         forms_to_fit: true,

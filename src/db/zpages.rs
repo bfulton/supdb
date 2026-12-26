@@ -152,9 +152,7 @@ pub const ZGROUP_BYTES: usize = 2048;
 /// A fence entry's page number for records the form does not hold.
 pub const ZNOPAGE: u32 = u32::MAX;
 /// A page's tag, `"ZPG2"` as the bytes on disk: the digit moves whenever an
-/// older reader would misread a page rather than refuse it. It moved when
-/// the page became a container of groups: a `ZPG1` reader takes the
-/// directory for the payload.
+/// older reader would misread a page rather than refuse it.
 pub const ZTAG: u32 = u32::from_le_bytes(*b"ZPG2");
 /// The trailer's magic: the digit moves whenever an older reader would
 /// misread the file rather than refuse it; it moves with the page's tag,
@@ -3967,10 +3965,9 @@ fn open_trailer(bytes: &[u8], magic: &[u8; 8], version: u32) -> Result<(), ZErro
 ///
 /// A form file holds values, so it is bound to its segment by content and not
 /// by a name: the engine hands segment ids out again after a crash, and the
-/// ordered index binds to its segment by key count alone, which is enough for
-/// heads and not for a file that carries values. The segment's key-section
-/// checksum row is the strong part -- four bytes per 16 KiB are a fingerprint
-/// of every byte the records live in.
+/// ordered index is bound the same way (`ordindex::OrdIndex::open_bound`).
+/// The segment's key-section checksum row is the strong part -- four bytes
+/// per 16 KiB are a fingerprint of every byte the records live in.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Trailer {
     /// Pages in region A.
@@ -10275,8 +10272,7 @@ mod tests {
     // ---- images out of real segments ------------------------------------
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("supdb-next-zpages-{name}-{}", std::process::id()));
+        let d = crate::scratch::path(&format!("zpages-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d

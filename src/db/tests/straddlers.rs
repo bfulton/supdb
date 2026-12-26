@@ -65,7 +65,7 @@ fn straddled(name: &str, opts: Options) -> Straddled {
 }
 
 fn straddled_of(name: &str, opts: Options, key: fn(u32) -> Vec<u8>) -> Straddled {
-    let dir = std::env::temp_dir().join(format!("supdb-next-strad-{name}-{}", std::process::id()));
+    let dir = crate::scratch::path(&format!("strad-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         partition_bytes: Some(64 << 10),

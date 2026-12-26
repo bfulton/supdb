@@ -215,7 +215,7 @@ const TOP_RUN: usize = crate::bytes::WILLNEED_PIECE / HEAD;
 /// word existed.
 const UNIFORM_AT: usize = 32;
 /// Header words: where the facts a segment's open takes from its index lie
-/// and how long they are (`Composer::finish_with`), both 0 where the file
+/// and how long they are (`Composer::finish`), both 0 where the file
 /// carries none, as in every file from before the words. A file that
 /// carries them has its facts between its heads and its checksum, so a
 /// reader from before them finds heads that do not fill the file and
@@ -309,6 +309,7 @@ impl Default for Builder {
 }
 
 impl Builder {
+    /// A builder with no key.
     pub fn new() -> Builder {
         Builder::new_in(false)
     }
@@ -352,10 +353,12 @@ impl Builder {
         self.n += 1;
     }
 
+    /// Keys pushed so far.
     pub fn len(&self) -> usize {
         self.n
     }
 
+    /// Whether no key has been pushed.
     pub fn is_empty(&self) -> bool {
         self.n == 0
     }
@@ -1129,11 +1132,11 @@ impl OrdIndex {
         true
     }
 
-    /// The first rank at or past `from` whose key is not below `key`, or
-    /// `n`: `rank_below` run along the heads, with the prefix's verdict
-    /// and the query's head taken once. A table walks every key of a
-    /// piece against a partition's block boundaries when it is made, a
-    /// few keys per boundary; per key this is one sequential word.
+    /// The first rank at or past `from` whose key is not below `key`, or `n`:
+    /// a walk along the heads, with the prefix's verdict and the query's head
+    /// taken once. A table walks every key of a piece against a partition's
+    /// block boundaries when it is made, a few keys per boundary; per key
+    /// this is one sequential word.
     pub fn advance_below<'a>(
         &self,
         from: usize,
@@ -1280,10 +1283,12 @@ impl OrdIndex {
         self.advised.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Keys the index holds.
     pub fn len(&self) -> usize {
         self.n
     }
 
+    /// Whether the index holds no key.
     pub fn is_empty(&self) -> bool {
         self.n == 0
     }
@@ -1468,6 +1473,7 @@ impl OrdIndex {
         (HEADER + rank * HEAD) / page
     }
 
+    /// The first rank whose head is on a page after `rank`'s own.
     pub fn page_end(&self, rank: usize, page: usize) -> usize {
         ((self.head_page(rank, page) + 1) * page)
             .saturating_sub(HEADER)

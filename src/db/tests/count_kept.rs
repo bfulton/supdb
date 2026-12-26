@@ -19,7 +19,7 @@ pub(super) fn steps_of<T>(f: impl FnOnce() -> T) -> (u64, T) {
 }
 
 fn store(name: &str) -> (std::path::PathBuf, Db) {
-    let d = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let d = crate::scratch::path(name);
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         direct_ingest: false,

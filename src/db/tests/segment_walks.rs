@@ -30,7 +30,7 @@ fn partitioned(name: &str, least: usize, opts: Options) -> (Db, std::path::PathB
 }
 
 fn empty(name: &str, opts: Options) -> (Db, std::path::PathBuf) {
-    let d = std::env::temp_dir().join(format!("supdb-next-walks-{name}-{}", std::process::id()));
+    let d = crate::scratch::path(&format!("walks-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     crate::db::vault::leave_unsynced(&d);
     let opts = Options {
@@ -845,7 +845,7 @@ fn bounds_over_a_lost_record_are_not_kept() {
         one_file: false,
         ..Options::default()
     };
-    let d = std::env::temp_dir().join(format!("supdb-next-lost-bounds-{}", std::process::id()));
+    let d = crate::scratch::path("lost-bounds");
     let _ = std::fs::remove_dir_all(&d);
     let mut db = Db::create(&d, opts).unwrap();
     // No head tells two of the keys apart, and one is of a length of its own.

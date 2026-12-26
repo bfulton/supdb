@@ -1,24 +1,14 @@
 //! A read-only view of a sealed supdb file, over any `Bytes` source.
 //!
-//! `store::Reader` is the reader for a file this process can map. This is the
-//! reader for a file it cannot: an immutable object fetched out of S3 into a
-//! browser, addressed through a synchronous byte source. It is the same
-//! format, the same `flatindex`, the same `block` decoder -- what changes is
-//! only where the bytes come from, which is the whole of the seam the wasm
-//! build needed.
+//! `Blob` reads one segment, from a mapping of its file or from any other
+//! source of its bytes: an object a browser fetched, addressed through a
+//! synchronous byte source. A store reads its own segments through it, so the
+//! code a browser runs is the code the store runs. Over a mapping it lends
+//! what it reads; over a source that cannot lend, it copies.
 //!
-//! It compiles on every target, and on native it runs over a mapping and
-//! borrows exactly what `store::Reader` borrows. That is deliberate: the arm
-//! the browser runs is the arm the native test suite exercises, so the two
-//! cannot drift into disagreement without `tests/blob.rs` saying so. That test
-//! walks a real store with both readers and requires every key, every value
-//! and every count to match.
-//!
-//! ## What it does that `store::Reader` does not
-//!
-//! `count(key)` -- the number of values under a key, without materialising
-//! any of them. See the note on `count` for what that does and does not cost:
-//! it is O(values), not O(extents), and the format is the reason.
+//! `SparseBlob` reads the same file and fetches of its key section only what
+//! a read needs. `tests/blob.rs` holds the readers to each other: `Blob`
+//! lending, `Blob` copying and `SparseBlob`.
 //!
 //! ## What it deliberately does not do
 //!
@@ -131,9 +121,13 @@ pub const SX_BYTES: usize = SX_WORDS * 8 + flatindex::HEADER_BYTES + 8;
 /// A decoded superblock extension. Offsets are absolute.
 #[derive(Clone, Copy, Debug)]
 pub struct SuperExt {
+    /// Where the fence lies, and its length.
     pub fence: (u64, u64),
+    /// Where the directory lies, and its length.
     pub dir: (u64, u64),
+    /// Where the hash lies, and its length.
     pub hash: (u64, u64),
+    /// Where the key section's checksum row lies, and its length.
     pub row: (u64, u64),
     /// The block table, when it lives in the head reserve.
     pub table_copy: Option<(u64, u64)>,
@@ -152,6 +146,7 @@ pub struct SuperExt {
     /// does not. A reader from before the word ignores it and a segment
     /// from before it wrote zero there, which reads as `None`.
     pub payload: Option<u64>,
+    /// A copy of the key section's header (`flatindex::Header::parse`).
     pub header: [u8; flatindex::HEADER_BYTES],
 }
 
@@ -906,15 +901,6 @@ fn open_head<B: Bytes>(src: &B) -> Result<(Super, Option<SuperExt>)> {
     Ok((sb, ext))
 }
 
-/// How much to check on the way out.
-/// The span a walk asks next, ahead of itself: the asks' frontier
-/// `asked_to` over a region ending at `end`, the walk at offset `off`, a
-/// window of `window` bytes. `None` while the walk is more than half a
-/// window short of the frontier, or the frontier is at the region's end;
-/// else the window from the frontier, or from the walk where the walk has
-/// passed it, cut at the end. Shared by the open's verification walk
-/// (`BlobOptions::read_ahead`) and the merge's second pass
-/// (`Options::merge_read_ahead_cipher`).
 /// A window of a section asked for ahead of a walk over it, where the
 /// window's first page is not resident: the bytes the source says it asked
 /// for. Out of line: written into the open's walk of the key section's
@@ -931,6 +917,14 @@ fn ask_window<S: Bytes>(src: &S, from: u64, to: u64) -> usize {
     src.advise_willneed(from, (to - from) as usize)
 }
 
+/// The span a walk asks next, ahead of itself: the asks' frontier
+/// `asked_to` over a region ending at `end`, the walk at offset `off`, a
+/// window of `window` bytes. `None` while the walk is more than half a
+/// window short of the frontier, or the frontier is at the region's end;
+/// else the window from the frontier, or from the walk where the walk has
+/// passed it, cut at the end. Shared by the open's verification walk
+/// (`BlobOptions::read_ahead`) and the merge's second pass
+/// (`Options::merge_read_ahead_cipher`).
 pub fn ahead_span(asked_to: u64, end: u64, off: u64, window: u64) -> Option<(u64, u64)> {
     if asked_to >= end || off.saturating_add(window / 2) < asked_to {
         return None;
@@ -948,10 +942,7 @@ mod build_verify_tests {
     use std::sync::Arc;
 
     fn segment(name: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "supdb-next-verify-through-{name}-{}",
-            std::process::id()
-        ));
+        let d = crate::scratch::path(&format!("verify-through-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         let path = d.join("seg");
@@ -1069,14 +1060,13 @@ mod ahead_tests {
     }
 }
 
-/// How a [`Blob`] opens a segment, and what it checks.
+/// What a [`Blob`] checks as it opens and reads (`Blob::open_with`).
 #[derive(Clone, Copy, Debug)]
 pub struct BlobOptions {
-    /// Verify block checksums. On by default, matching `ReadOptions`: a
-    /// browser reading an object off a CDN has more reason to check than a
-    /// process reading its own disk, not less. A file whose writer stored
-    /// no block checksums says so in its superblock, and its blocks are
-    /// read unverified whatever this says (`Blob::block_checksums`).
+    /// Verify block checksums as blocks are read. On by default. A file whose
+    /// writer stored no block checksums says so in its superblock, and its
+    /// blocks are read unverified whatever this says
+    /// (`Blob::block_checksums`).
     pub verify_checksums: bool,
     /// The open's verification of the key section's checksum row asks the
     /// kernel for the section this many bytes ahead of its walk, a window
@@ -1166,8 +1156,10 @@ struct SparseIndex {
     head: [u8; flatindex::HEADER_BYTES],
 }
 
-/// One segment, read through any [`Bytes`]: over a mapping it lends what it
-/// reads, and over a source that cannot lend it copies.
+/// A segment open for reading, over any source of its bytes ([`Bytes`]): a
+/// mapping (`MmapBytes`), a slice, or a host's. Over a mapping it lends what
+/// it reads, and over a source that cannot lend it copies. Its key section is
+/// held or lent whole; `SparseBlob` holds the part a read asked for.
 pub struct Blob<B: Bytes> {
     src: B,
     index: Index,
@@ -1772,10 +1764,12 @@ impl<B: Bytes> Blob<B> {
         self.block_sums
     }
 
+    /// Open the segment `src` holds, under the default `BlobOptions`.
     pub fn open(src: B) -> crate::Result<Blob<B>> {
         Blob::open_with(src, BlobOptions::default())
     }
 
+    /// Open the segment `src` holds, checking what `opts` says.
     pub fn open_with(src: B, opts: BlobOptions) -> crate::Result<Blob<B>> {
         let (sb, ext) = open_head(&src)?;
         let opts = opts.for_file(&sb);
@@ -2075,6 +2069,7 @@ impl<B: Bytes> Blob<B> {
         }
     }
 
+    /// How many blocks the file's table names.
     pub fn blocks(&self) -> usize {
         self.blocks.len()
     }
@@ -2269,11 +2264,11 @@ impl<B: Bytes> Blob<B> {
         self.flat().is_none_or(|(sec, idx)| idx.ascends(sec))
     }
 
-    /// PROTOTYPE: a hint to fetch the lines of the records from `rank`
-    /// for `n` ranks, ahead of a walk over them; nothing is waited for.
-    /// The directory says where the first and the last lie, and the span
-    /// between them, capped at `cap` bytes, is what the walk streams; past
-    /// the directory's own lines nothing is read here.
+    /// A hint to fetch the lines of the records from `rank` for `n` ranks,
+    /// ahead of a walk over them; nothing is waited for. The directory says
+    /// where the first and the last lie, and the span between them, capped at
+    /// `cap` bytes, is what the walk streams; past the directory's own lines
+    /// nothing is read here.
     #[cfg(not(target_family = "wasm"))]
     pub fn prefetch_ranks(&self, rank: usize, n: usize, cap: usize) {
         let Some((sec, idx)) = self.flat() else {
@@ -2291,7 +2286,7 @@ impl<B: Bytes> Blob<B> {
         }
     }
 
-    /// PROTOTYPE: the records from `rank` for `n` ranks asked of the kernel
+    /// The records from `rank` for `n` ranks asked of the kernel
     /// ahead of a walk over them (`Bytes::advise_willneed`), by the span
     /// the directory says they lie in: the pages a block's build reads of
     /// this segment come in together, where read one fault at a time each
@@ -2532,14 +2527,14 @@ impl<B: Bytes> Blob<B> {
         Some(self.index_offset() + recs_at as u64 + a as u64)
     }
 
-    /// PROTOTYPE: a hint to fetch the directory's lines for the ranks
-    /// `rank` to `n` on, ahead of a seek that will read one of them;
-    /// nothing is waited for and nothing is read. A scan's start was three
-    /// fills in a row -- the stride's heads, then the directory word the
-    /// record hint needs, then the first record -- and the stride's window
-    /// is known before its heads are read, so the window's directory lines
-    /// asked for with the heads make the directory's fill the heads' and
-    /// not a fill of its own (`Reader::scan_seek`).
+    /// A hint to fetch the directory's lines for the ranks `rank` to `n` on,
+    /// ahead of a seek that will read one of them; nothing is waited for and
+    /// nothing is read. A scan's start was three fills in a row -- the
+    /// stride's heads, then the directory word the record hint needs, then
+    /// the first record -- and the stride's window is known before its heads
+    /// are read, so the window's directory lines asked for with the heads
+    /// make the directory's fill the heads' and not a fill of its own
+    /// (`Reader::scan_seek`).
     #[cfg(not(target_family = "wasm"))]
     pub fn prefetch_dir(&self, rank: usize, n: usize) {
         let Some((sec, idx)) = self.flat() else {
@@ -3131,8 +3126,7 @@ impl<B: Bytes> Blob<B> {
     /// version test-and-set before comparing, so one failed verification
     /// poisoned the bitmap and the very next read of the same block served
     /// the corrupt bytes as already-verified -- an error that reported once
-    /// and then stopped. `store::Reader::verify_range` always had the right
-    /// order; `tests/blob.rs` now pins this one.
+    /// and then stopped. `tests/blob.rs` holds the order.
     fn is_verified(&self, i: u32, j: usize) -> bool {
         let slot = i as usize * block::MAX_CHUNK_CRCS + j;
         let (w, bit) = (slot / 64, 1u64 << (slot % 64));
@@ -3503,11 +3497,7 @@ impl<B: Bytes> Blob<B> {
 
     /// Visit every value of a key, in append order. Returns how many.
     ///
-    /// Note the return: the number of *values*. `store::Reader::read_all`
-    /// returns the number of value *bytes*, which is a different quantity and
-    /// has been read as a count more than once -- the requirements document
-    /// this work was written against says "read_all returns a count", and it
-    /// does not.
+    /// The answer is the number of values, and not of their bytes.
     pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> crate::Result<u64> {
         indexed!(
             self,
@@ -3589,9 +3579,9 @@ impl<B: Bytes> Blob<B> {
             .map_err(std::io::Error::from)
     }
 
-    /// How the key index hashes a key (`flatindex::KeyHash`): what gives the
-    /// `_hashed` reads their word, under this file's seed. `None` for a file
-    /// with no key index.
+    /// How the key index hashes a key (`flatindex::KeyHash`): what gives
+    /// `read_all_hashed` and `count_hashed` their word, under this file's
+    /// seed. `None` for a file with no key index.
     ///
     /// ```no_run
     /// fn twice<B: supdb::Bytes>(b: &supdb::Blob<B>, key: &[u8]) -> supdb::Result<u64> {
@@ -4574,7 +4564,7 @@ mod tests {
     /// record form, whose extents a reader borrows where they lie, and
     /// every key's values.
     fn segment(name: &str) -> (Vec<u8>, Want) {
-        let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+        let dir = crate::scratch::path(name);
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         let path = dir.join("segment.supdb");
@@ -4617,7 +4607,7 @@ mod tests {
         let row = at + h.crc_off;
         let sums = flatindex::checksum_row(&twice[at..row], flatindex::PIECE_SHIFT, at as u64);
         twice[row..row + sums.len()].copy_from_slice(&sums);
-        let dir = std::env::temp_dir().join(format!("supdb-next-twice-{}", std::process::id()));
+        let dir = crate::scratch::path("twice");
         std::fs::create_dir_all(&dir).expect("scratch");
         let path = dir.join("segment.sup");
         for (bytes, whole) in [(&good, true), (&twice, false)] {
@@ -4812,7 +4802,7 @@ mod tests {
     /// by ranks in their order, one past the last and one again.
     #[test]
     fn the_one_run_of_a_record_is_read_as_any_record_is() {
-        let dir = std::env::temp_dir().join(format!("supdb-next-one-rec-{}", std::process::id()));
+        let dir = crate::scratch::path("one-rec");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         let path = dir.join("segment.supdb");
@@ -4918,16 +4908,16 @@ mod tests {
         }
     }
 
-    /// A segment whose block table answers for less than its records name does
-    /// not read whole (`Blob::reads_whole`), with the blocks' checksums and
-    /// without: an entry of no bytes, one cut at a chunk's end, a block that is
-    /// not there. The table has no checksum of its own, and each of these leaves
-    /// every checksum there is standing. One whose records with no value name
-    /// the block past the last, and every segment kept from the release v0.1.0
-    /// and of version 4, does.
+    /// A segment whose block table answers for less than its records name
+    /// does not read whole (`Blob::reads_whole`), with the blocks' checksums
+    /// and without: an entry of no bytes, one cut at a chunk's end, a block
+    /// that is not there. The table has no checksum of its own, and each of
+    /// these leaves every checksum there is standing. One whose records with
+    /// no value name the block past the last, and every segment kept from the
+    /// release v0.1.0 and of version 4, does.
     #[test]
     fn a_segment_reads_whole_only_where_its_table_holds_every_run() {
-        let dir = std::env::temp_dir().join(format!("supdb-next-table-{}", std::process::id()));
+        let dir = crate::scratch::path("table");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         let path = dir.join("read.supdb");
@@ -5068,7 +5058,7 @@ mod tests {
     /// values are laid.
     #[test]
     fn a_run_of_one_value_is_the_value_every_run_is_read_for() {
-        let dir = std::env::temp_dir().join(format!("supdb-next-one-run-{}", std::process::id()));
+        let dir = crate::scratch::path("one-run");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         let path = dir.join("segment.supdb");
@@ -5483,6 +5473,7 @@ fn fence_region(h: &flatindex::Header, sec_len: usize) -> Result<(usize, usize)>
     Ok(flatindex::fence_span(h, sec_len))
 }
 
+/// `open_sparse_ranges_opts` for a source: its first bytes read from it.
 pub fn sparse_open_ranges_via_opts<B: Bytes>(
     src: &B,
     directory: bool,
@@ -5492,6 +5483,8 @@ pub fn sparse_open_ranges_via_opts<B: Bytes>(
     open_sparse_ranges_opts(&head, src.len(), directory)
 }
 
+/// `open_sparse_fence_ranges_opts` for a source: its first bytes, and the key
+/// section's header, read from it.
 pub fn sparse_fence_ranges_via_opts<B: Bytes>(
     src: &B,
     directory: bool,
@@ -5532,10 +5525,12 @@ pub struct SparseBlob<B: Bytes> {
 }
 
 impl<B: Bytes> SparseBlob<B> {
+    /// Open the segment `src` holds, under the default `BlobOptions`.
     pub fn open(src: B) -> crate::Result<SparseBlob<B>> {
         SparseBlob::open_with(src, BlobOptions::default())
     }
 
+    /// Open the segment `src` holds, checking what `opts` says.
     pub fn open_with(src: B, opts: BlobOptions) -> crate::Result<SparseBlob<B>> {
         let (sb, ext) = open_head(&src)?;
         let opts = opts.for_file(&sb);
@@ -5803,6 +5798,7 @@ impl<B: Bytes> SparseBlob<B> {
         }
     }
 
+    /// Distinct keys in the file.
     pub fn keys(&self) -> usize {
         self.blob.keys()
     }
@@ -5813,10 +5809,13 @@ impl<B: Bytes> SparseBlob<B> {
         &self.blob.src
     }
 
+    /// Bytes of the key index the reader addresses, held or not.
     pub fn index_bytes(&self) -> usize {
         self.blob.index_bytes()
     }
 
+    /// The generation of the checkpoint this reader opened, and when it
+    /// was written, in seconds since the Unix epoch.
     pub fn version(&self) -> (u64, u64) {
         self.blob.version()
     }
@@ -6045,6 +6044,8 @@ impl<B: Bytes> SparseBlob<B> {
         self.blob.ranges_for_exts(exts)
     }
 
+    /// Every value in `exts`, in order, `tail` being the one `exts` came
+    /// with (`Blob::read_exts`). Returns how many.
     pub fn read_exts<F: FnMut(&[u8])>(
         &self,
         exts: &[Ext],
@@ -6182,7 +6183,7 @@ impl Blob<crate::bytes::MmapBytes> {
     /// verifies a piece before it lends it: what a background verify does
     /// so that a reader returns to the plain mapping without waiting for
     /// reads to touch every piece. The pieces are taken `per_ask` at a
-    /// time, each run's span asked of the kernel (`WILLNEED`) once, where
+    /// time, each run's span asked of the kernel (`MADV_WILLNEED`) once, where
     /// its pages are not resident, just before the walk touches it. The
     /// touch that follows reads whatever the kernel did not: the read an
     /// ask starts lands after the call returns, so a count of the span's
@@ -6281,14 +6282,15 @@ impl Blob<crate::bytes::MmapBytes> {
     }
 
     /// Every byte a read could need read here, in the order it stands: over a
-    /// source that checks what it lends (`Bytes::authenticated`) the file from
-    /// its first byte to its last, and otherwise every run of the records held
-    /// to the block table (`runs_lie_in_blocks`) and then each value block, held
-    /// to its checksums, where the reader was opened to verify them and the file
-    /// has them, and to its decode. How many bytes of blocks were read: one whose
-    /// bytes nothing could find damaged is not, and its entry in the table is held
-    /// to the checksum it has (`entry_sum`) and to a place in the file.
-    /// `rest` is called between the reads, where nothing lent is held.
+    /// source that checks what it lends (`Bytes::authenticated`) the file
+    /// from its first byte to its last, and otherwise every run of the
+    /// records held to the block table (`runs_lie_in_blocks`) and then each
+    /// value block, held to its checksums, where the reader was opened to
+    /// verify them and the file has them, and to its decode. How many bytes
+    /// of blocks were read: one whose bytes nothing could find damaged is
+    /// not, and its entry in the table is held to the checksum it has
+    /// (`entry_sum`) and to a place in the file. `rest` is called between the
+    /// reads, where nothing lent is held.
     ///
     /// The file whole, and not the parts a reader asks for, since a reader
     /// takes a part that is not lent for one that is not there wherever a file
