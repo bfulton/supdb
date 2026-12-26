@@ -1468,33 +1468,33 @@ impl Db {
         }
     }
 
-    /// Whether the slot `older` still leads to the store the slot taken does,
-    /// which covers up to `sealed`: an open that took it finds each segment it
-    /// names, and in the log the frames from where it covers to there. An open
-    /// that writes over it asks, to know whether the segments it does not name
-    /// have another copy (`Seg::check`). Of a store closed in order it leads
-    /// nowhere: the log file went, or the inputs of a merge.
+    /// Whether the log holds what the slot `older` lacks of the slot taken,
+    /// which covers up to `sealed`: the frames from where `older` covers to
+    /// there. With each segment it names in place (`open_refusals`), that slot
+    /// then still leads to the store, and an open that writes over it asks, to
+    /// know whether the segments it does not name have another copy
+    /// (`Seg::check`). Of a store closed in order it leads nowhere: the log
+    /// file went, or the inputs of a merge.
     ///
     /// The log is walked with nothing applied, and that ends at the first
     /// frame of a log that begins past where `older` covers. What is not told
     /// counts as leading there: a run or a range held that begins where the
     /// frames leave a gap (`starts`, `None` where a run's start is not known)
-    /// is taken to fill it, and a file may fail to be read. Damage does not,
-    /// which refuses an open by that slot too.
+    /// is taken to fill it, one that begins before the gap is not, as in the
+    /// open's own walk (`cov_at`), and a file may fail to be read. Damage does
+    /// not, which refuses an open by that slot too. A sequence two files hold
+    /// is passed over here.
     #[cold]
     #[inline(never)]
-    pub(super) fn older_leads(
+    pub(super) fn older_log_reaches(
         dir: &Path,
         older: &Manifest,
         listed: &[String],
-        (one, cipher): (Option<&onefile::One>, bool),
         sealed: u64,
         starts: Option<&[u64]>,
     ) -> bool {
-        let slot = MANIFEST_SLOTS[older.slot];
-        let there = Db::open_refusals(dir, slot, &older.names, listed, cipher, one, false);
-        if there.is_err() || older.covered >= sealed {
-            return there.is_ok();
+        if older.covered >= sealed {
+            return true;
         }
         let Some(starts) = starts else {
             return true;
@@ -1513,7 +1513,7 @@ impl Db {
                     &Db::wal_path(dir, id),
                     id,
                     at,
-                    if cipher { older.covered } else { at },
+                    at,
                     std::mem::take(&mut first),
                     walk.place(),
                     None,
