@@ -81,12 +81,13 @@ impl std::fmt::Debug for CreateSeam {
 /// An open that is to remove a file a crash left, which may hold the one
 /// other copy of a segment's records -- a merge's input, or a run's file --
 /// reads more under `AtOpen` and `AtFirstRead`: each segment that may hold
-/// those records is read whole first, its value blocks held to their
-/// checksums and under a cipher the whole file to its tags, and where one
-/// does not read the store is refused with every such file standing. That
-/// open takes as long as reading those segments does. A store in the clear
-/// written or opened with `SegmentOptions::checksums` off has nothing to hold
-/// a plain block to, and such a block is not read. Under `Never` nothing is
+/// those records is read whole first, its block table held to every run its
+/// records name, its value blocks to their checksums and under a cipher the
+/// whole file to its tags, and where one does not read the store is refused
+/// with every such file standing. That open takes as long as reading those
+/// segments does. A store in the clear written or opened with
+/// `SegmentOptions::checksums` off has nothing to hold a plain block's bytes
+/// to, and such a block is not read. Under `Never` nothing is
 /// held: an open after a crash removes what a merge replaced without having
 /// read what the merge wrote.
 ///
