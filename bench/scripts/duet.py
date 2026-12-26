@@ -271,6 +271,30 @@ def steps(text):
         elif l.startswith("drainsteps us") and ph:
             w=l.split()[2:]; last={a:float(b) for a,b in zip(w[::2],w[1::2]) if b!="-"}
     return out
+def longest(text):
+    """The loads of the ordered phase past three times its median, latest four of the longest."""
+    rows, at, last, ph, t0 = [], {}, "", None, None
+    for l in text.splitlines():
+        m = re.match(r"phasemark (\S+) (load\S*) (\w+) ([\d.]+)", l)
+        if m:
+            ph = m[2]
+            at[m[3]] = float(m[4])
+            t0 = t0 or at["start"]
+            if m[3] == "start":
+                last = ""
+        elif l.startswith("drainsteps us"):
+            last = " ".join(w for w in l.split()[2:])
+        elif l.startswith("loadphases") and ph == "load":
+            rows.append((1e3 * (at["end"] - at["start"]), at["start"] - t0, l.split(" ", 6)[6], last))
+    if not rows:
+        return
+    mid = st.median(r[0] for r in rows)
+    far = [r for r in rows if r[0] > 3 * mid]
+    yield f"of {len(rows)} loads {sum(r[0] for r in rows):.0f} ms, {len(far)} past three medians {sum(r[0] for r in far):.0f} ms"
+    for i in sorted(range(len(rows)), key=lambda i: -rows[i][0])[:3]:
+        yield "  #%d at %.3f s: %.1f ms: %s :: %s" % (i, rows[i][1], rows[i][0], rows[i][2], rows[i][3])
+
+
 def line(rows):
     med=lambda v:st.median(v) if v else float("nan")
     s=f"n {len(rows)} load {med([r[0] for r in rows]):.2f} ms (mean {st.mean(r[0] for r in rows):.2f}) = write {med([r[1] for r in rows]):.2f} + close {med([r[2] for r in rows]):.2f};"
@@ -280,7 +304,7 @@ def line(rows):
     return s
 
 
-HUNT = {"10000": 0, "10001": 1, "10002": 2, "10003": 3, "10009": 9}
+HUNT = {"10000": 0, "10001": 1, "10002": 2, "10003": 3, "10008": 8, "10009": 9}
 
 
 def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
@@ -296,6 +320,8 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
     hunt, size = HUNT[size], "10000"
     if hunt == 9:
         bins = [bins[0]] * 2
+    if hunt == 8:
+        bins = [bins[1]] * 2
     root = tempfile.mkdtemp(prefix="supdb-duet-")
     try:
         page = os.path.join(root, "page")
@@ -323,6 +349,7 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
                         BENCH_DUET_RUN=str(i),
                         SUPDB_HUNT=str(hunt),
                         SUPDB_LAG_MARK="1",
+                        SUPDB_LOAD_PHASES="1",
                         **meets,
                     ),
                     stdout=subprocess.DEVNULL,
@@ -348,7 +375,10 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
             got.append({q: v for q, v in of.items() if not CPU.search(q) or q.split()[0] in timed})
         for side in (0, 1):
             with open(os.path.join(root, str(places[side]), "err"), errors="replace") as f:
-                got_steps = steps(f.read())
+                err_text = f.read()
+                got_steps = steps(err_text)
+            for l in longest(err_text):
+                print(f"long {test} run {i} {('base', 'head')[side]} {'first' if side == first else 'second'}: {l}", flush=True)
             rows = got_steps.get("load", [])
             if rows:
                 q = lambda k: " ".join("%.2f" % x for x in st.quantiles([r[k] for r in rows], n=4))
