@@ -1,6 +1,7 @@
 //! Building a block of the cache from the segments and the memtable.
 
 use super::*;
+use crate::bytes::misread;
 use std::cell::Cell;
 
 /// `Blob::key_at` through the door, copied into `out`: the boundary key of
@@ -522,7 +523,7 @@ impl<'s> BuildCtx<'s> {
     pub(super) fn cut_known(cut: u32, rank: usize, end: usize) -> (usize, Ordering) {
         let c = (cut >> 1) as usize;
         debug_assert!(
-            cfg!(supdb_guided) || c >= rank,
+            cfg!(supdb_guided) || misread() || c >= rank,
             "an overlay key's cut is behind the walk"
         );
         let c = c.max(rank);

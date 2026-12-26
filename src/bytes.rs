@@ -542,6 +542,21 @@ struct Copied {
 #[cfg(target_os = "linux")]
 const HUGE: usize = 2 << 20;
 
+#[cfg(not(target_family = "wasm"))]
+thread_local! {
+    /// Whether a read of a store's file was refused on this thread, ever.
+    pub(crate) static MISREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a read of a store's file was refused on this thread: what it took
+/// for the bytes since may be none of the file's. Every operation of the store
+/// ends in the refusal, so nothing worked out from them is anyone's answer,
+/// and an assertion that holds two such reads to one another has no premise.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn misread() -> bool {
+    MISREAD.get()
+}
+
 #[cfg(all(test, target_os = "linux"))]
 thread_local! {
     /// The next move of `MmapBytes::file_back` on this thread refused, with

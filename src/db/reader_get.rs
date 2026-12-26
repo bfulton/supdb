@@ -4048,7 +4048,9 @@ impl Reader {
         if Reader::apart(raw) {
             bytes += raw.apart_bytes(rank, end, keys, SCAN_REST_BYTES)?;
             debug_assert!(
-                bytes > SCAN_REST_BYTES || bytes >= Reader::records_bytes_each(raw, rank, end),
+                crate::bytes::misread()
+                    || bytes > SCAN_REST_BYTES
+                    || bytes >= Reader::records_bytes_each(raw, rank, end),
                 "a segment's values lie out of key order"
             );
         }

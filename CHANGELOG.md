@@ -116,6 +116,9 @@ the open, and refuses a newer one by its version.
   filesystem without hard links a range is merged where it would have been
   promoted.
 - A block that cannot be read fails the scan that reads it, and no commit.
+- A panic of the caller's `Aead` or `KeyWrap` is an error of the store's call,
+  with the panic's words. One in `decrypt` closes the store to use until it is
+  opened again, as a tag that does not match does. 0.1.0 let it unwind.
 - A cursor answers a store's damage at the page that met it, where it handed
   the page over.
 - An open refuses a store where a segment's last key does not read, under every

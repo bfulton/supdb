@@ -1528,6 +1528,7 @@ impl Pager {
     /// Remember a read that failed: the first is kept, and every
     /// operation of the store answers with it from here on (`check`).
     fn poison(&self, what: &str) {
+        crate::bytes::MISREAD.set(true);
         let mut p = lock(&self.poison);
         if p.is_none() {
             *p = Some(what.to_string());
@@ -2189,13 +2190,15 @@ impl Back {
         let n = dst.len();
         dst.copy_from_slice(&stored[..n]);
         let tag: [u8; TAG] = stored[n..].try_into().expect("a tag's length");
-        if !self
-            .aead
-            .decrypt(&self.hdr.nonce(c as u64), &self.aad, dst, &tag)
-        {
+        let holds = caught("decrypted", || {
+            let nonce = self.hdr.nonce(c as u64);
+            Ok(self.aead.decrypt(&nonce, &self.aad, dst, &tag))
+        });
+        if !matches!(holds, Ok(true)) {
             // Whatever the cipher left there is not plaintext anyone may
             // see.
             dst.fill(0);
+            holds.map_err(|e| Error::other(format!("{label}: chunk {c}: {e}")))?;
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 format!(
@@ -4597,11 +4600,36 @@ fn plain_remap(at: *mut u8, cap: usize, to: usize, len: usize) -> *mut u8 {
 /// core file and swap (`secret`).
 pub(crate) type SecretAead = secret::Secret<DynAead>;
 
+/// What `ask`, which calls the caller's cipher (`Aead`), answers, a panic of
+/// that cipher the failure of what the store asked of it, for either call
+/// has no other way to say one. An unwind through the store would leave
+/// undone what each step does with a failure: a commit's take back of the
+/// write it could not make (`Wal::put_back`), whose batch would stand at the
+/// head of the next commit's; a handle's drop of the blocks it was settling,
+/// whose writes it had taken off its list and would never file.
+pub(crate) fn caught<T>(
+    what: &str,
+    ask: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask));
+    ran.unwrap_or_else(|p| {
+        let why = p
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic".to_string());
+        Err(std::io::Error::other(format!(
+            "the store's cipher panicked as it {what}: {why}"
+        )))
+    })
+}
+
 /// `make`'s cipher placed in secret memory, behind the trait.
 pub(crate) fn secret_aead<A: Aead + Send + Sync + 'static>(
     make: impl FnOnce() -> A,
 ) -> Result<SecretAead> {
-    Ok(secret::Secret::place(make)?.map_ptr(|p| p as *mut DynAead))
+    let placed = caught("was made of its key", || secret::Secret::place(make))?;
+    Ok(placed.map_ptr(|p| p as *mut DynAead))
 }
 
 /// Two store-buffering pairs meet in the
@@ -7155,12 +7183,12 @@ mod tests {
         }
     }
 
-    /// A caller's cipher that panics leaves its chunk to the next reader:
-    /// the panic is its caller's, the chunk is empty and counted nowhere,
-    /// the next reader fills it, and the evictor, which waits for a chunk
-    /// being filled, has none to wait for.
+    /// A caller's cipher that panics is a chunk that did not read: the read
+    /// answers so and unwinds past nobody, the words are the panic's, and
+    /// every read of the store after it is refused. The chunk is empty and
+    /// counted nowhere, and nobody waits for it.
     #[test]
-    fn a_cipher_that_panics_leaves_its_chunk_to_the_next_reader() {
+    fn a_cipher_that_panics_is_a_chunk_that_did_not_read() {
         let dir = scratch("trips");
         let bytes = plain(4 * 1024 * 1024, 9);
         envelope(&dir.join("e"), &bytes, 27);
@@ -7173,23 +7201,20 @@ mod tests {
         let h = pager.hold();
         assert!(p.ensure(0, 100));
         trip.store(true, Ordering::SeqCst);
-        let panicked =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.ensure(CHUNK as u64, 100)));
+        let read = p.ensure(CHUNK as u64, 100);
         trip.store(false, Ordering::SeqCst);
-        assert!(panicked.is_err(), "the premise: the cipher panicked");
+        assert!(!read, "a chunk lent that did not decrypt");
         // Asserted before anything reads the chunk or marks its unit, either
         // of which would wait for ever for a chunk left `BUSY`.
         assert_eq!(p.state[1].load(Ordering::SeqCst), EMPTY);
         assert_eq!(p.present_chunks(), 1);
         assert_eq!(pager.held(), pages_under(&bytes, &[0]));
-        assert!(pager.check().is_ok(), "a panic is no damage");
-        assert_eq!(
-            read(&p, CHUNK as u64, 100).as_deref(),
-            Some(&bytes[CHUNK..CHUNK + 100])
-        );
-        assert_eq!(pager.held(), pages_under(&bytes, &[0, 1]));
+        let kept = pager.check().expect_err("kept").to_string();
+        let words = "a file: chunk 1: the store's cipher panicked as it decrypted: a caller's \
+                     cipher trips";
+        assert!(kept.ends_with(words), "{kept}");
         wait_for("the unit marked", || p.mark(0) > 0);
-        assert_eq!(p.free(0), pages_under(&bytes, &[0, 1]));
+        assert_eq!(p.free(0), pages_under(&bytes, &[0]));
         drop(h);
         drop(p);
         pager.stop();

@@ -902,27 +902,6 @@ impl Nonces {
     }
 }
 
-/// What `write`, which encrypts under the caller's cipher, answers, with a
-/// panic of that cipher (`Aead::encrypt`) the failure of what was to be
-/// written: it has no other way to say one, and an unwind through a commit
-/// would pass every step that takes a failed write back (`Wal::put_back`),
-/// leaving the batch it closed at the head of the next commit's, whose
-/// checksum no replay then finds.
-#[cfg(feature = "cipher")]
-fn caught<T>(write: impl FnOnce() -> Result<T>) -> Result<T> {
-    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write));
-    ran.unwrap_or_else(|p| {
-        let why = p
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| p.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "a panic".to_string());
-        Err(Error::other(format!(
-            "the store's cipher panicked as it encrypted: {why}"
-        )))
-    })
-}
-
 /// `plain` sealed under `aead`: `nonce | ciphertext | tag`.
 #[cfg(feature = "cipher")]
 fn seal(aead: &DynAead, nonce: [u8; NONCE], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
@@ -930,24 +909,31 @@ fn seal(aead: &DynAead, nonce: [u8; NONCE], aad: &[u8], plain: &[u8]) -> Result<
     let mut out = crypt::Wiped(Vec::with_capacity(NONCE + plain.len() + TAG));
     out.0.extend_from_slice(&nonce);
     out.0.extend_from_slice(plain);
-    let tag = caught(|| Ok(aead.encrypt(&nonce, aad, &mut out.0[NONCE..])))?;
+    let tag = pager::caught("encrypted", || {
+        Ok(aead.encrypt(&nonce, aad, &mut out.0[NONCE..]))
+    })?;
     out.0.extend_from_slice(&tag);
     Ok(std::mem::take(&mut out.0))
 }
 
 /// What `seal` sealed, or nothing where the tag does not hold: zeroed
 /// where it is dropped, since what is sealed is keys, and a manifest that
-/// names the store's files by their fences.
+/// names the store's files by their fences. A cipher that panics says
+/// neither, and is an error.
 #[cfg(feature = "cipher")]
-fn unseal(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Option<crypt::Wiped> {
-    let body = sealed.len().checked_sub(NONCE + TAG)?;
+fn unseal(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Result<Option<crypt::Wiped>> {
+    let Some(body) = sealed.len().checked_sub(NONCE + TAG) else {
+        return Ok(None);
+    };
     let nonce: [u8; NONCE] = sealed[..NONCE].try_into().unwrap();
     let tag: [u8; TAG] = sealed[NONCE + body..].try_into().unwrap();
     // Whatever the cipher leaves there on a failure is nobody's to see,
     // and goes zeroed with it.
     let mut plain = crypt::Wiped(sealed[NONCE..NONCE + body].to_vec());
-    aead.decrypt(&nonce, aad, &mut plain.0, &tag)
-        .then_some(plain)
+    let holds = pager::caught("decrypted", || {
+        Ok(aead.decrypt(&nonce, aad, &mut plain.0, &tag))
+    })?;
+    Ok(holds.then_some(plain))
 }
 
 /// The key `seal` sealed, or nothing where the tag does not hold or what
@@ -965,9 +951,10 @@ fn unseal_key(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Result<Option<Key>> 
     // else; a key that does not open drops there, zeroed.
     let mut key = Key::zeroed()?;
     key.0.copy_from_slice(&sealed[NONCE..NONCE + KEY]);
-    Ok(aead
-        .decrypt(&nonce, aad, &mut key.0[..], &tag)
-        .then_some(key))
+    let holds = pager::caught("decrypted", || {
+        Ok(aead.decrypt(&nonce, aad, &mut key.0[..], &tag))
+    })?;
+    Ok(holds.then_some(key))
 }
 
 // ---------------------------------------------------------------- marker --
@@ -1111,9 +1098,10 @@ pub fn store_id(dir: impl AsRef<Path>) -> crate::Result<Option<[u8; 16]>> {
 /// where it could not answer, in words that name the step.
 fn marker_unwrap(m: &Marker, under: &DynWrap) -> Result<Key> {
     let mut key = Key::zeroed()?;
-    let opened = under
-        .unwrap(&m.wrap, &m.head, &mut key.0[..])
-        .map_err(|e| step_failed("could not unwrap the store's key", e))?;
+    let opened = pager::caught("unwrapped the store's key", || {
+        under.unwrap(&m.wrap, &m.head, &mut key.0[..])
+    })
+    .map_err(|e| step_failed("could not unwrap the store's key", e))?;
     pager::secret::scrub_stack();
     if !opened {
         return Err(Error::new(
@@ -1141,9 +1129,8 @@ fn marker_bytes(
     step: &str,
 ) -> Result<Vec<u8>> {
     let head = marker_head(cipher.key_id, store_id, bound);
-    let wrap = cipher
-        .master()?
-        .wrap(&key.0[..], &head)
+    let master = cipher.master()?;
+    let wrap = pager::caught("wrapped the store's key", || master.wrap(&key.0[..], &head))
         .map_err(|e| step_failed(step, e))?;
     pager::secret::scrub_stack();
     if wrap.is_empty() || wrap.len() > MARKER_WRAP_MAX {
@@ -3311,7 +3298,7 @@ impl Vault {
             return Ok(None);
         };
         let aead = self.sealer(salt.try_into().unwrap())?;
-        Ok(unseal(&*aead, aad, &sealed[SALT..]))
+        unseal(&*aead, aad, &sealed[SALT..])
     }
 
     /// A key wrapped under the store's, bound to what it is the key of.
@@ -4644,7 +4631,7 @@ impl Vault {
             .get(SLOT_HEAD..SLOT_HEAD + len)
             .ok_or_else(|| refused("manifest is truncated"))?;
         let body = if v1 {
-            unseal(self.store_v2()?, &slot_aad(seq), sealed)
+            unseal(self.store_v2()?, &slot_aad(seq), sealed)?
         } else {
             self.unseal_store(&slot_aad(seq), sealed)?
         }
@@ -5383,7 +5370,7 @@ impl LogCipher {
         out.extend_from_slice(&nonce);
         out.extend_from_slice(plain);
         let (aad, n) = self.aad(at, len, &self.last);
-        let tag = caught(|| {
+        let tag = pager::caught("encrypted", || {
             Ok(self
                 .aead
                 .encrypt(&nonce, &aad[..n], &mut out[RECORD_HEAD..]))
@@ -5407,28 +5394,34 @@ impl LogCipher {
         from: usize,
         after: Link,
         plain: &mut PlainBuf,
-    ) -> Opened {
+    ) -> Result<Opened> {
         let mut o = Opened {
             ends: Vec::new(),
             stop: from,
             tag: after,
             last: None,
         };
-        self.open_on_from(file, &mut o, plain);
-        o
+        self.open_on_from(file, &mut o, plain)?;
+        Ok(o)
     }
 
     /// `open_records`' walk gone on from `o.stop`, `o` extended to where
     /// it ends.
-    fn open_on_from(&self, file: &LogStream<'_>, o: &mut Opened, plain: &mut PlainBuf) {
+    fn open_on_from(
+        &self,
+        file: &LogStream<'_>,
+        o: &mut Opened,
+        plain: &mut PlainBuf,
+    ) -> Result<()> {
         let mut p = o.stop;
-        while let Some(end) = self.open_record(file, p, &o.tag, plain) {
+        while let Some(end) = self.open_record(file, p, &o.tag, plain)? {
             o.ends.push((plain.len(), end as u64));
             o.last = Some(p);
             o.tag = file.tag_before(end);
             p = end;
         }
         o.stop = p;
+        Ok(())
     }
 
     /// Whether the file's records, walked from its first at `head`, reach
@@ -5443,11 +5436,11 @@ impl LogCipher {
         head: usize,
         at: usize,
         header: &[u8],
-    ) -> (bool, PlainBuf) {
+    ) -> Result<(bool, PlainBuf)> {
         let mut plain = PlainBuf::with(header, header.len() + file.len());
         let after = self.link.unwrap_or(NO_LINK);
-        let stop = self.open_records(file, head, after, &mut plain).stop;
-        (stop >= at, plain)
+        let stop = self.open_records(file, head, after, &mut plain)?.stop;
+        Ok((stop >= at, plain))
     }
 
     /// Past the record `o` ended at, the first record of this file's
@@ -5475,7 +5468,7 @@ impl LogCipher {
                     o.last = Some(end - TAG - (plain.len() - at) - RECORD_HEAD);
                     o.stop = end;
                     o.tag = file.tag_before(end);
-                    self.open_on_from(file, o, plain);
+                    self.open_on_from(file, o, plain)?;
                     return Ok(true);
                 }
                 Some(false) => break,
@@ -5499,8 +5492,10 @@ impl LogCipher {
         p: usize,
         prev: &Link,
         plain: &mut PlainBuf,
-    ) -> Option<usize> {
-        let end = record_end(file, p)?;
+    ) -> Result<Option<usize>> {
+        let Some(end) = record_end(file, p) else {
+            return Ok(None);
+        };
         let body = p + RECORD_HEAD;
         let len = (end - TAG - body) as u32;
         let nonce: [u8; NONCE] = file.get(p + 4);
@@ -5508,11 +5503,13 @@ impl LogCipher {
         let at = plain.len();
         file.extend(body, end - TAG, &mut |b| plain.extend_from_slice(b));
         let (aad, n) = self.aad(p as u64, len, prev);
-        if !self.aead.decrypt(&nonce, &aad[..n], &mut plain[at..], &tag) {
+        let holds = pager::caught("decrypted", || {
+            Ok(self.aead.decrypt(&nonce, &aad[..n], &mut plain[at..], &tag))
+        });
+        if !matches!(holds, Ok(true)) {
             plain.truncate(at);
-            return None;
         }
-        Some(end)
+        Ok(holds?.then_some(end))
     }
 
     /// The first record at `p` or past it, along the chain the lengths
@@ -5529,7 +5526,7 @@ impl LogCipher {
     ) -> Result<Option<usize>> {
         while let Some(e) = record_end(file, p) {
             spend(e - p)?;
-            if self.open_record(file, p, &NO_LINK, plain).is_some() {
+            if self.open_record(file, p, &NO_LINK, plain)?.is_some() {
                 return Ok(Some(e));
             }
             p = e;
@@ -5633,7 +5630,7 @@ impl LogCipher {
             {
                 if let Some(e) = record_end(&flat, q) {
                     spend(e - q)?;
-                    if self.open_record(&flat, q, &NO_LINK, plain).is_some() {
+                    if self.open_record(&flat, q, &NO_LINK, plain)?.is_some() {
                         #[cfg(test)]
                         LOOK_TOOK.with(|t| t.borrow_mut().push(q));
                         return Ok(Some(e));
@@ -5668,7 +5665,7 @@ impl LogCipher {
                 if c == next || (c > after && &file[q + 4..q + 12] == prefix) {
                     if let Some(e) = record_end(flat, q) {
                         spend(e - q)?;
-                        if self.open_record(flat, q, &NO_LINK, plain).is_some() {
+                        if self.open_record(flat, q, &NO_LINK, plain)?.is_some() {
                             LOOK_TOOK.with(|t| t.borrow_mut().push(q));
                             return Ok(Some(e));
                         }
@@ -11578,6 +11575,7 @@ pub(crate) mod tests {
         let mut plain = PlainBuf::with(b"HEAD", 0);
         let got = log
             .open_records(&LogStream::whole(&file), 68, [7; TAG], &mut plain)
+            .unwrap()
             .ends;
         assert_eq!(&*plain, b"HEADfirst batchthe second, longer batch3");
         assert_eq!(got, vec![(15, ends[0]), (39, ends[1]), (40, ends[2])]);
@@ -11588,6 +11586,7 @@ pub(crate) mod tests {
             let mut plain = PlainBuf::with(&[], 0);
             let got = log
                 .open_records(&LogStream::whole(&bad), 68, [7; TAG], &mut plain)
+                .unwrap()
                 .ends;
             assert_eq!((&*plain, got.len()), (&b"first batch"[..], 1), "byte {at}");
         }
@@ -11596,6 +11595,7 @@ pub(crate) mod tests {
             let mut plain = PlainBuf::with(&[], 0);
             let got = log
                 .open_records(&LogStream::whole(&file[..cut]), 68, [7; TAG], &mut plain)
+                .unwrap()
                 .ends;
             assert_eq!(
                 got.len(),
@@ -11612,6 +11612,7 @@ pub(crate) mod tests {
                 [7; TAG],
                 &mut PlainBuf::with(&[], 0)
             )
+            .unwrap()
             .ends
             .is_empty());
         // Another file's cipher, and another file's wrapped key.
@@ -11633,6 +11634,7 @@ pub(crate) mod tests {
                 [7; TAG],
                 &mut PlainBuf::with(&[], 0)
             )
+            .unwrap()
             .ends
             .is_empty());
         // Zeroes, as a file's unwritten tail reads, are not a record.
@@ -11645,6 +11647,7 @@ pub(crate) mod tests {
                 [7; TAG],
                 &mut PlainBuf::with(&[], 0)
             )
+            .unwrap()
             .ends
             .len(),
             3
@@ -11705,7 +11708,7 @@ pub(crate) mod tests {
             LOOK_TOOK.with(|t| t.borrow_mut().clear());
             let src = LogStream::whole(f);
             let mut plain = PlainBuf::with(&[], 0);
-            let mut o = log.open_records(&src, HEAD, NO_LINK, &mut plain);
+            let mut o = log.open_records(&src, HEAD, NO_LINK, &mut plain).unwrap();
             while log
                 .open_past(&src, &mut o, &mut |_| Ok(()), &mut plain, |_| Some(true))
                 .unwrap()
@@ -11827,7 +11830,7 @@ pub(crate) mod tests {
         // past where they stop, every record found taken.
         let opened = |src: &LogStream<'_>| {
             let mut plain = PlainBuf::with(&[], 0);
-            let mut o = log.open_records(src, HEAD, NO_LINK, &mut plain);
+            let mut o = log.open_records(src, HEAD, NO_LINK, &mut plain).unwrap();
             let first = (plain.to_vec(), o.ends.clone());
             let mut found = 0;
             while log
@@ -12214,7 +12217,9 @@ pub(crate) mod tests {
         let third = a.len() - (RECORD_HEAD + 5 + TAG);
         let opened = |file: &[u8]| {
             let mut plain = PlainBuf::with(&[], file.len());
-            let o = enc.open_records(&LogStream::whole(file), 0, NO_LINK, &mut plain);
+            let o = enc
+                .open_records(&LogStream::whole(file), 0, NO_LINK, &mut plain)
+                .unwrap();
             (o.stop, plain.to_vec())
         };
         assert_eq!(opened(&b), (b.len(), b"firstanother!third".to_vec()));
@@ -12335,7 +12340,9 @@ pub(crate) mod tests {
             assert!(v.unwrap(b"another", w.bytes()).unwrap().is_none());
         }
         let slot = v.seal_store(b"slot", b"a slot's bytes").unwrap();
-        assert!(unseal(v.store_v2().unwrap(), b"slot", &slot[SALT..]).is_none());
+        assert!(unseal(v.store_v2().unwrap(), b"slot", &slot[SALT..])
+            .unwrap()
+            .is_none());
         assert_eq!(
             v.unseal_store(b"slot", &slot).unwrap().unwrap().0,
             b"a slot's bytes"

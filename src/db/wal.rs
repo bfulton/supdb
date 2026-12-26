@@ -3183,7 +3183,7 @@ impl Wal {
                 };
             if let Some(p) = placed {
                 if start > head && (buf.len() < start || buf.tag_before(start) != p.tag) {
-                    let (there, before) = enc.reaches(&buf, head, start, &wal_header(kind));
+                    let (there, before) = enc.reaches(&buf, head, start, &wal_header(kind))?;
                     if there {
                         return Err(Wal::another_history(id));
                     }
@@ -3212,7 +3212,7 @@ impl Wal {
                 *link = follows;
                 return Ok((from, file_end(head as u64), true));
             }
-            let mut opened = enc.open_records(&buf, start, tag, &mut frames);
+            let mut opened = enc.open_records(&buf, start, tag, &mut frames)?;
             // From a place on, every record follows the one before it, and
             // the walk ends at the first that does not open: a covered hole
             // is before the place, and what stands behind one past it

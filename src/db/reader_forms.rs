@@ -2,6 +2,7 @@
 //! the block cache -- built, brought up to date and given up.
 
 use super::*;
+use crate::bytes::misread;
 
 /// The partition of `parts` table `t`, which stood at place `p`, is over:
 /// at that place still, or where its last key says; none where a merge or
@@ -4004,11 +4005,12 @@ impl Reader {
                         // (`Reader::batch_dropped_in`).
                         #[cfg(debug_assertions)]
                         if let Some(copied) = &copied {
-                            let again = ctx
-                                .copy_of_sources(src, table, b, unsealed)
-                                .expect("the block just read");
+                            let again = ctx.copy_of_sources(src, table, b, unsealed);
+                            assert!(misread() || again.is_ok(), "the block just read");
+                            let again = again.unwrap_or_default();
                             debug_assert!(
-                                copied.agrees(&again)
+                                misread()
+                                    || copied.agrees(&again)
                                     || (self.opts.rebase_recuts_sparse() && copied.emits_as(&again))
                                     || self.batch_dropped_in(seg, b),
                                 "a copy from the form disagrees with the build from the sources: block {b}, {}",
@@ -6489,18 +6491,18 @@ impl Reader {
                 // `SparseBlock::find_at_cut`.
                 let (i, found) = {
                     let at = sb.find_at_cut(c as u32, same, key);
-                    debug_assert_eq!(
-                        at,
-                        {
-                            let i = sb
-                                .ents
-                                .partition_point(|e| key_cmp(sb.key(e), key) == Ordering::Less);
-                            (
-                                i,
-                                i < sb.ents.len()
-                                    && key_cmp(sb.key(&sb.ents[i]), key) == Ordering::Equal,
-                            )
-                        },
+                    debug_assert!(
+                        misread()
+                            || at == {
+                                let i = sb
+                                    .ents
+                                    .partition_point(|e| key_cmp(sb.key(e), key) == Ordering::Less);
+                                (
+                                    i,
+                                    i < sb.ents.len()
+                                        && key_cmp(sb.key(&sb.ents[i]), key) == Ordering::Equal,
+                                )
+                            },
                         "a sparse form's entry by cut disagrees with its search by key"
                     );
                     at
