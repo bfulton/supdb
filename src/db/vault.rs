@@ -7101,6 +7101,39 @@ fn open_write_at(path: &Path) -> Result<File> {
     f.map(File::os)
 }
 
+/// `open_rw` of a file whose pages an open is about to give back
+/// (`drop_pages`), once `drop` has: until then the file is open to be read
+/// alone, since ext4 gives a file somebody has open for writing, where its
+/// first writeback finds it with no place on the device, a place with room
+/// behind it and not the one its size asks for. With it what `drop` answered.
+///
+/// A writeback error recorded since the call began is an error of the file
+/// here, or is told to the description handed back at its next sync, whoever
+/// was told of it: the one held to read is asked for its own once the other
+/// is open, by a wait for writeback, which flushes nothing.
+///
+/// Where the file is not one of the filesystem's own, or its writeback
+/// cannot be waited for so, it is opened to be written from the first.
+pub(crate) fn open_rw_past<T>(
+    path: impl AsRef<Path>,
+    drop: impl FnOnce() -> Result<T>,
+) -> Result<(File, T)> {
+    let path = path.as_ref();
+    #[cfg(target_os = "linux")]
+    {
+        let held = open(path)?;
+        if held.ranges_reach_the_device() {
+            let dropped = drop()?;
+            let f = open_rw(path)?;
+            held.written_back(0, 0)?;
+            return Ok((f, dropped));
+        }
+    }
+    let f = open_rw(path)?;
+    let dropped = drop()?;
+    Ok((f, dropped))
+}
+
 /// A file that exists, opened to be read and written where the caller
 /// says, cut nowhere: a run's file an open resumes (`SegmentWriter::resume_run`).
 pub(crate) fn open_rw(path: impl AsRef<Path>) -> Result<File> {

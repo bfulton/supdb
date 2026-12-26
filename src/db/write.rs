@@ -763,32 +763,29 @@ impl Db {
                 continue;
             }
             let run = Db::run_id(name).is_some();
-            let mut file = None;
-            let (head, from) = if run || Db::log_id(name).is_some() {
-                let p = dir.join(on_disk);
-                let f = vault::open_rw(&p).map_err(|e| not_taken(on_disk, &e))?;
-                let from = match run && name == on_disk {
-                    true => RunWalk::doubted(&p)?,
-                    false => 0,
-                };
-                file = Some(f);
-                (RunWalk::BASE as u64, from)
+            let p = dir.join(on_disk);
+            let held = if run || Db::log_id(name).is_some() {
+                let taken = vault::open_rw_past(&p, || {
+                    let from = match run && name == on_disk {
+                        true => RunWalk::doubted(&p)?,
+                        false => 0,
+                    };
+                    vault::drop_pages_but(&p, RunWalk::BASE as u64, from)
+                });
+                let (f, held) = taken.map_err(|e| not_taken(on_disk, &e))?;
+                if heard.len() >= HEARD_MAX {
+                    f.sync_data().map_err(|e| not_taken(on_disk, &e))?;
+                } else {
+                    heard.push((name.to_string(), f));
+                }
+                held
             } else if Db::cov_range(name).is_some() {
-                (0, 0)
+                vault::drop_pages(&p).map_err(|e| not_taken(on_disk, &e))?
             } else {
                 continue;
             };
-            if vault::drop_pages_but(dir.join(on_disk), head, from)
-                .map_err(|e| not_taken(on_disk, &e))?
-            {
+            if held {
                 kept.push(name.to_string());
-            }
-            match file {
-                Some(f) if heard.len() >= HEARD_MAX => {
-                    f.sync_data().map_err(|e| not_taken(on_disk, &e))?;
-                }
-                Some(f) => heard.push((name.to_string(), f)),
-                None => {}
             }
         }
         Ok(())
