@@ -15,7 +15,7 @@ use supdb::{Db, Options, Reader, SyncPolicy};
 mod common;
 mod cutfs;
 
-use common::{scratch, vf};
+use common::{scratch, vf, Go};
 
 const KEYS: u64 = 400;
 
@@ -402,24 +402,6 @@ fn names_a_segment(d: &Path, p: &Path) -> bool {
             Some("supdb-maint" | "supdb-names")
         )
         && !common::seg_names(d).is_empty()
-}
-
-/// What lifts a hold of the layer's, by its drop too: a test that fails with
-/// the hold standing lets go of the thread it parked, whose wait would else
-/// run out inside the layer, where a panic ends the whole binary.
-#[derive(Default)]
-struct Go(Arc<AtomicBool>);
-
-impl Go {
-    fn lift(&self) {
-        self.0.store(true, SeqCst);
-    }
-}
-
-impl Drop for Go {
-    fn drop(&mut self) {
-        self.lift();
-    }
 }
 
 /// The copies standing once the seal's own of the frozen table has gone
