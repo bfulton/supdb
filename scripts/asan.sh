@@ -10,7 +10,8 @@
 # The engine frees what a reader may still hold only past every pin, and a
 # read of freed memory passes a test wherever the bytes are still what they
 # were: the sanitizer keeps freed memory apart and reports the read. It fails
-# by a report, by a test that fails, and by a binary that ran none.
+# by a report, by a failure of the sanitizer's own runtime, by a test that
+# fails, and by a binary that ran none.
 #
 # The red input first: a small program, built with the same flags, that reads
 # a box after freeing it. It has to be reported, or the run has shown nothing
@@ -85,6 +86,8 @@ set -- \
   "lib::db::pager::tests::a_process_that_locks_its_memory_gets_the_caches_back=$locked" \
   "lib::db::room_order::*=$litmus" \
   "resident=it measures what the allocator's trim returns, and the sanitizer has its own allocator" \
+  "handle_memos=its bound is on the process's anonymous bytes, which hold the sanitizer's own memory" \
+  "trims=$trim" \
   "db::a_cache_kept_to_fit_gives_the_allocator_back*=$trim" \
   "db::the_segment_work_goes_on_while_a_trim_is_in_progress=$trim" \
   "power=$cuts" "everysync=$cuts" "zpages=$long" \

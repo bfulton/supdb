@@ -28,7 +28,9 @@ fn a_writer_that_has_lent_its_upkeep_leaves_the_sweep_to_the_thread_that_has_it(
             at: 0,
         }));
         let tag = db.shared.readers.bump();
-        db.shared.retired_forms.push(tag, RetiredForm(form));
+        db.shared
+            .retired_forms
+            .push(REACHED_OPEN, tag, RetiredForm(form));
     };
 
     // The holder's operation ends, and sweeps it.
