@@ -1604,7 +1604,7 @@ pub(super) struct Maint {
     /// (`Maint::short_look`).
     pub(super) short_last: Option<std::time::Instant>,
     /// When the merges the store was opened with are begun, until they are
-    /// (`Maint::plan_at_open`).
+    /// (`Maint::plan_at_open`): `None` in a store opened with none due.
     pub(super) open_plan: Option<std::time::Instant>,
     /// How many of the loop's looks at itself in a row have found nothing
     /// in flight and nothing owed (`Maint::second_look`).
