@@ -1431,6 +1431,11 @@ impl Reader {
                 room.merged_pieces.load(AtomicOrdering::Relaxed),
             );
             put(&mut out, "room_piece_took_ns_n", room.piece_ns());
+            put(
+                &mut out,
+                "room_piece_asks_n",
+                room.plan_asks.load(AtomicOrdering::Relaxed),
+            );
             put(&mut out, "room_piece_bytes_n", room.piece_estimate());
             put(&mut out, "room_piece_const_n", room.piece_bytes);
             put(&mut out, "room_pieces_n", pieces_standing(&st.segs) as u64);

@@ -1135,9 +1135,9 @@ impl Db {
     /// is not: past what two merges more give back, the writer waits until
     /// the merges have taken as many as its seal adds, and the pieces
     /// standing rise no further however many the partitions (`PiecesOwed`).
-    /// Not where no merge is in flight or about to
-    /// be (`pieces_past`): pieces under every partition's trigger are
-    /// retired by nobody, and the writer goes on. One load and a compare where the
+    /// Not where no merge is in flight or due (`pieces_past`): pieces under
+    /// every partition's trigger are retired by nobody, and the writer goes
+    /// on. One load and a compare where the
     /// store's segments, pieces and partitions together, are within the
     /// allowance, which is every store out of reach of its room.
     #[inline]
@@ -1190,13 +1190,42 @@ impl Db {
         // owes that plan: the plan walks the pieces, seconds of it with
         // thousands standing, and a writer that took the landing for its
         // answer handed a seal into every such gap. With no seal in its
-        // hands and the plan made, a merge that is due and not started is
-        // one it has refused or cannot make, and the writer goes on.
+        // hands and the plan made, none may have been: a settle's landing,
+        // and one in a stretch that is only written, leave the rest to the
+        // next seal's, which is the one this wait holds. So the writer asks,
+        // and a merge that is due and not started then is one the segment
+        // work has refused or cannot make, and the writer goes on.
         let parts = (st.segs.len() - pieces).max(1);
         let due = pieces > self.opts.l0_trigger.saturating_sub(1).saturating_mul(parts);
         due && self.opts.compact()
             && (self.shared.in_seal.load(AtomicOrdering::Acquire) > 0
-                || room.plan_owed.load(AtomicOrdering::Acquire))
+                || room.plan_owed.load(AtomicOrdering::Acquire)
+                || self.plan_asked(room, owed))
+    }
+
+    /// Whether a plan this wait asks for is still to be made: asked for here
+    /// with none in flight, once for each merge landed since it began.
+    fn plan_asked(&self, room: &Room, owed: &mut PiecesOwed) -> bool {
+        if room.plan_asked.load(AtomicOrdering::Acquire) {
+            return true;
+        }
+        let landed = self.shared.seal_counts.merges.load(AtomicOrdering::Acquire);
+        // A merge the answer started is looked for once more: it may have
+        // begun, and landed, since this look read the merges in flight.
+        if owed.asked == Some(landed) {
+            return self.shared.in_merge.load(AtomicOrdering::Acquire) > 0;
+        }
+        let MaintHome::Away(away) = &self.maint else {
+            return false;
+        };
+        owed.asked = Some(landed);
+        room.plan_asked.store(true, AtomicOrdering::Release);
+        room.plan_asks.fetch_add(1, AtomicOrdering::Relaxed);
+        let handed = away.hand(MaintJob::Plan);
+        if !handed {
+            room.plan_asked.store(false, AtomicOrdering::Release);
+        }
+        handed
     }
 
     /// What `Options::frozen_bytes` is held against: the frozen tables'
@@ -1319,12 +1348,7 @@ impl Db {
         match &mut self.maint {
             MaintHome::Here(m) => m.sealing.push_back(job),
             MaintHome::Away(a) => {
-                if let Some(tx) = &a.tx {
-                    let _ = tx.send(MaintJob::Seal(job));
-                }
-                if let Some(t) = &a.thread {
-                    t.unpark();
-                }
+                a.hand(MaintJob::Seal(job));
             }
         }
         Ok(theirs)
@@ -1350,12 +1374,7 @@ impl Db {
             }
             MaintHome::Away(a) => {
                 let (tx, rx) = std::sync::mpsc::channel();
-                if let Some(jobs) = &a.tx {
-                    let _ = jobs.send(MaintJob::Ask(ask, tx));
-                }
-                if let Some(t) = &a.thread {
-                    t.unpark();
-                }
+                a.hand(MaintJob::Ask(ask, tx));
                 rx
             }
         };
