@@ -81,12 +81,14 @@ impl std::fmt::Debug for CreateSeam {
 /// An open that is to remove a file a crash left, which may hold the one
 /// other copy of a segment's records -- a merge's input, or a run's file --
 /// reads more under `AtOpen` and `AtFirstRead`: each segment that may hold
-/// those records is read whole first, its value blocks held to their
-/// checksums and under a cipher the whole file to its tags, and where one
-/// does not read the store is refused with every such file standing. That
-/// open takes as long as reading those segments does. A store in the clear
-/// written or opened with `SegmentOptions::checksums` off has nothing to hold
-/// a plain block to, and such a block is not read. Under `Never` nothing is
+/// those records is read whole first, its block table held to every run its
+/// records name, its value blocks to their checksums and under a cipher the
+/// whole file to its tags, and where one does not read the store is refused
+/// with every such file standing. That open takes as long as reading those
+/// segments does. A store in the clear written or opened with
+/// `SegmentOptions::checksums` off has nothing to hold a plain block's bytes
+/// to, and such a block is not read: damage inside a value of one is found by
+/// nothing, at that open either. Under `Never` nothing is
 /// held: an open after a crash removes what a merge replaced without having
 /// read what the merge wrote.
 ///
@@ -2250,6 +2252,28 @@ pub struct Options {
     /// Linux: those publish behind their syncs. Off, every flush does.
     #[doc(hidden)]
     pub drain_lands_copied: bool,
+    /// The ordered index of a seal, and of a merge a flush waits for, is
+    /// written behind its landing: kept in memory, which the segment's
+    /// readers read, and written, synced and named by the segment work a
+    /// moment after a flush has been answered, a second after the landing
+    /// where none is, or where a `settle`, a checkpoint or the close asks.
+    /// One an open composes again is written so too.
+    ///
+    /// No flush waits for the index's bytes. A store that dies before they
+    /// are written composes the index again at its next open, and a segment
+    /// merged away before has none written. A failed write, sync or rename
+    /// is kept as a seal's is (`SyncPolicy`); of a merge's index and one an
+    /// open composed a failed sync alone, any other leaving it in memory
+    /// for the segment's life and the next open to compose it.
+    ///
+    /// Up to 16 MiB of them stand in memory, less where the store is near
+    /// its memory's limit; one past that is written at its landing. So is
+    /// every one under a cipher, in a store kept in one file, off Linux,
+    /// under `KeyCheck::Never`, whose open may compose none, and where the
+    /// segment work has no thread (`publish_in_background`). Off, every one
+    /// is.
+    #[doc(hidden)]
+    pub ords_behind: bool,
     /// A flush over writes no sync has covered pays the sync it owes on
     /// the writer's thread while the seal thread writes the segment --
     /// the frames of the log, the files and runs left loose before it and
@@ -3605,9 +3629,11 @@ impl Options {
     /// it -- 6 to 27 MB of the tables' blocks mapped and not resident at
     /// thirty million keys under 332 MiB (`SUPDB_BLOCKS_WATCH`, mapped
     /// against resident), inside what the step holds back. The page cache
-    /// is the kernel's to take back and is not subtracted. No limit read, no top; and a
-    /// table of ordered ingest, which is its run's file and no block of
-    /// the store's, takes none either.
+    /// is the kernel's to take back and is not subtracted. Of a group's
+    /// limit an eighth is left out, 64 MiB at most (`zselect::tables_limit`),
+    /// and of the machine's memory and a stated one nothing. No limit read,
+    /// no top; and a table of ordered ingest, which is its run's file and no
+    /// block of the store's, takes none either.
     ///
     /// Three things more are left out. The seals' copies of frozen tables
     /// standing (`CopyCharge`), which are the tables' bytes by their charge
@@ -3670,7 +3696,7 @@ impl Options {
                     .map_or(0, |i| i.room_piece())
                     .saturating_mul(pieces as u64);
                 (
-                    limit,
+                    zselect::tables_limit(limit),
                     others.saturating_add(tables).saturating_add(fed),
                     kernel,
                 )
@@ -3678,7 +3704,11 @@ impl Options {
             Some(None) => return unread(),
             None => match platform.room(self) {
                 Some(b) => (
-                    b.limit,
+                    if b.grouped {
+                        zselect::tables_limit(b.limit)
+                    } else {
+                        b.limit
+                    },
                     b.anon
                         .saturating_sub(b.gives)
                         .saturating_add(match self.memory_budget {
@@ -4526,6 +4556,7 @@ impl Default for Options {
             drain_names_partition: true,
             drain_answers_readable: true,
             drain_lands_copied: true,
+            ords_behind: true,
             drain_syncs_beside: true,
             #[cfg(feature = "testing")]
             close_readable_inline: true,

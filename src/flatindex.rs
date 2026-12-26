@@ -4110,11 +4110,15 @@ mod fill_tests {
                     .map(|i| (0..(i * 7 + n) % spread).map(|b| b as u8).collect())
                     .collect();
                 let recs_len = n * 20 + recs_pad;
+                // A hash a rank and not a key: most of these keys are one
+                // another's equals, no length asks what the hashes are, and
+                // equal ones are searched past one by one.
+                let hash = |i: usize| key_hash(&(i as u64).to_le_bytes());
                 let (_, trailer, total) = stream_trailer(
                     n,
                     recs_len,
                     &|i| &keys[i][..],
-                    &mut |i| ((i * 20) as u32, key_hash(&keys[i])),
+                    &mut |i| ((i * 20) as u32, hash(i)),
                     1,
                     Seed::from_words([1, 2]),
                 )
@@ -4424,8 +4428,14 @@ mod compact_tests {
 
         let (mut answered, mut refused) = (0, 0);
         let regions = [ix.dir, ix.recs].map(|(at, len)| at..at + len);
-        for at in regions.into_iter().flatten().filter(|&at| at < wrote) {
-            for flip in [1u8, 2, 4, 0x40, 0x80, 0xff] {
+        let ats = regions.into_iter().flatten().filter(|&at| at < wrote);
+        // Under Miri a byte in 31, and two of its changes.
+        let (step, flips): (_, &[u8]) = match cfg!(miri) {
+            true => (31, &[1, 0x80]),
+            false => (1, &[1, 2, 4, 0x40, 0x80, 0xff]),
+        };
+        for at in ats.step_by(step) {
+            for &flip in flips {
                 let mut sec = sec.to_vec();
                 sec[at] ^= flip;
                 let sec = as_in_file(&sec);
@@ -4452,7 +4462,8 @@ mod compact_tests {
                 }
             }
         }
-        assert!(answered > 1_000 && refused > 100, "{answered} {refused}");
+        let few = if cfg!(miri) { 5 } else { 100 };
+        assert!(answered > 1_000 && refused > few, "{answered} {refused}");
     }
 
     /// The one run of a record in a block is known by each thing that makes it

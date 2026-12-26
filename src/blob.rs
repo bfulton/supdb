@@ -4918,6 +4918,149 @@ mod tests {
         }
     }
 
+    /// A segment whose block table answers for less than its records name does
+    /// not read whole (`Blob::reads_whole`), with the blocks' checksums and
+    /// without: an entry of no bytes, one cut at a chunk's end, a block that is
+    /// not there. The table has no checksum of its own, and each of these leaves
+    /// every checksum there is standing. One whose records with no value name
+    /// the block past the last, and every segment kept from the release v0.1.0
+    /// and of version 4, does.
+    #[test]
+    fn a_segment_reads_whole_only_where_its_table_holds_every_run() {
+        let dir = std::env::temp_dir().join(format!("supdb-next-table-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join("read.supdb");
+        let read = |file: Vec<u8>, sums: bool| {
+            std::fs::write(&path, file).unwrap();
+            // SAFETY: a file of this test's alone, written again only once the
+            // reader of it is gone.
+            let src = unsafe { crate::bytes::MmapBytes::open(&path) }.expect("map");
+            let opts = BlobOptions {
+                verify_checksums: sums,
+                ..Default::default()
+            };
+            Blob::open_with(src, opts)
+                .map_err(Error::from)
+                .and_then(|b| b.reads_whole(&|| ()).map(|_| b.blocks()))
+                .map_err(|e| e.to_string())
+        };
+        for sums in [true, false] {
+            for inline in [0, 256] {
+                let what = format!("checksums {sums}, inline to {inline}");
+                let path = dir.join("segment.supdb");
+                let opts = crate::SegmentOptions {
+                    checksums: sums,
+                    ..Default::default()
+                };
+                let mut w = crate::SegmentWriter::create(&path, &opts).expect("create");
+                w.set_inline_max(inline);
+                w.set_max_extent_values(1);
+                for i in 0..60u8 {
+                    w.begin(&[b'k', i]).expect("begin");
+                    w.value(&[i; 3000]);
+                    w.end().expect("end");
+                }
+                // Two runs, the second a block of its own, so that none is
+                // begun at the record after.
+                w.begin(b"l").expect("begin");
+                w.value(&[7; 3000]);
+                w.value(&[7; 70_000]);
+                w.end().expect("end");
+                w.begin(b"none").expect("begin");
+                w.end().expect("end");
+                w.finish(1).expect("finish");
+                let file = std::fs::read(&path).unwrap();
+                let blob = Blob::open(VecBytes(file.clone())).unwrap();
+                let runs = blob.exts_at(61).expect("the record with no value").1;
+                let past = runs.iter().any(|e| e.block as usize == blob.blocks());
+                assert!(past || inline > 0, "premise, {what}: {:?}", &*runs);
+                let table = u64::from_le_bytes(file[48..56].try_into().unwrap()) as usize;
+                let (n, entry) = (blob.blocks(), |i: usize| table + 16 + 32 * i);
+                assert!(n > 2, "premise, {what}: {n} blocks");
+                assert_eq!(read(file.clone(), sums), Ok(n), "{what}");
+                let word = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap());
+                assert!(word(entry(1) + 8) > 8192, "premise, {what}: chunks to cut");
+                let runs = blob.exts_at(60).unwrap().1;
+                let [_, last] = *runs else {
+                    panic!("premise, {what}: two runs: {:?}", &*runs);
+                };
+                assert_eq!(
+                    (last.block as usize, last.off + last.len),
+                    (n - 1, word(entry(n - 1) + 12)),
+                    "premise, {what}: the last run ends with its block"
+                );
+                let put = |edits: &[(usize, &[u8])]| {
+                    let mut file = file.clone();
+                    for (at, bytes) in edits {
+                        file[*at..*at + bytes.len()].copy_from_slice(bytes);
+                    }
+                    file
+                };
+                let one_less = (word(entry(n - 1) + 12) - 1).to_le_bytes();
+                let cut = 4096u32.to_le_bytes();
+                for (damage, torn, why) in [
+                    ("no entry", put(&[(entry(1), &[0; 32])]), "past its block"),
+                    (
+                        "no last",
+                        put(&[(entry(n - 1), &[0; 32])]),
+                        "past its block",
+                    ),
+                    (
+                        "a block cut at a chunk's end",
+                        put(&[(entry(1) + 8, &cut), (entry(1) + 12, &cut)]),
+                        "past its block",
+                    ),
+                    (
+                        "a table of one less",
+                        put(&[(table + 8, &(n as u64 - 1).to_le_bytes())]),
+                        "past its block",
+                    ),
+                    (
+                        "a table of two less",
+                        put(&[(table + 8, &(n as u64 - 2).to_le_bytes())]),
+                        "",
+                    ),
+                    ("a table of none", put(&[(table + 8, &[0; 8])]), ""),
+                    (
+                        "a block one byte short",
+                        put(&[
+                            (entry(n - 1) + 8, &one_less),
+                            (entry(n - 1) + 12, &one_less),
+                        ]),
+                        "past its block",
+                    ),
+                    ("a block past the file", put(&[(entry(1) + 5, &[1])]), ""),
+                ] {
+                    let said = read(torn, sums).expect_err(&format!("{what}: {damage}"));
+                    assert!(said.contains(why), "{what}, {damage}: {said}");
+                }
+            }
+        }
+        let (mut kept, mut blocks) = (0, 0);
+        let mut under = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data"
+        ))];
+        while let Some(at) = under.pop() {
+            for e in std::fs::read_dir(&at).unwrap() {
+                let at = e.unwrap().path();
+                if at.is_dir() {
+                    under.push(at);
+                } else if at.extension().is_some_and(|x| x == "sup") {
+                    let n = read(std::fs::read(&at).unwrap(), true);
+                    blocks += n.unwrap_or_else(|e| panic!("{}: {e}", at.display()));
+                    kept += 1;
+                }
+            }
+        }
+        assert!(
+            kept > 16 && blocks > 0,
+            "premise: {kept} of {blocks} blocks"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A run in a block handed out by `read_block_run` is the run with every
     /// value of it decoded, in what is handed out, in the count answered and
     /// in what it is refused for: whatever block it names, stored as it is or
@@ -6139,11 +6282,13 @@ impl Blob<crate::bytes::MmapBytes> {
 
     /// Every byte a read could need read here, in the order it stands: over a
     /// source that checks what it lends (`Bytes::authenticated`) the file from
-    /// its first byte to its last, and otherwise each value block, held to its
-    /// checksums, where the reader was opened to verify them and the file has
-    /// them, and to its decode. How many bytes were read: a block that nothing
-    /// could find damaged is not. `rest` is called between the reads, where
-    /// nothing lent is held.
+    /// its first byte to its last, and otherwise every run of the records held
+    /// to the block table (`runs_lie_in_blocks`) and then each value block, held
+    /// to its checksums, where the reader was opened to verify them and the file
+    /// has them, and to its decode. How many bytes of blocks were read: one whose
+    /// bytes nothing could find damaged is not, and its entry in the table is held
+    /// to the checksum it has (`entry_sum`) and to a place in the file.
+    /// `rest` is called between the reads, where nothing lent is held.
     ///
     /// The file whole, and not the parts a reader asks for, since a reader
     /// takes a part that is not lent for one that is not there wherever a file
@@ -6173,13 +6318,20 @@ impl Blob<crate::bytes::MmapBytes> {
             }
             return Ok(read);
         }
+        self.runs_lie_in_blocks()?;
         let sums = self.opts.verify_checksums && self.block_sums;
         for block in 0..self.blocks() as u32 {
             let loc = self.loc_of(block)?;
-            if loc.uncompressed == 0 || !(sums || !loc.is_plain()) {
+            let end = loc.off.saturating_add(u64::from(loc.stored));
+            if !sums && loc.is_plain() {
+                if end > self.src.len() {
+                    return Err(short(loc.off, loc.stored as usize, self.src.len()));
+                }
+                if !self.entry_sum(block) {
+                    return Err(corrupt("a block's table entry is not as it was written"));
+                }
                 continue;
             }
-            let end = loc.off.saturating_add(u64::from(loc.stored));
             walk.ahead(loc.off, end);
             let whole = Ext {
                 block,
@@ -6194,6 +6346,38 @@ impl Blob<crate::bytes::MmapBytes> {
             read += u64::from(loc.stored);
         }
         Ok(read)
+    }
+
+    /// Every run of every record held to the block table as a read of it is:
+    /// its block is there, and the run ends within it. The table has no
+    /// checksum of its own, and an entry that says less than its block holds
+    /// passes every checksum it leaves: what the records name says it, in the
+    /// key section, whose row the caller had verified. No value is touched.
+    ///
+    /// Not walked where the superblock, behind its own checksum, gives the
+    /// table room for no block: the records were written with none to name.
+    #[cfg(not(target_family = "wasm"))]
+    fn runs_lie_in_blocks(&self) -> Result<()> {
+        if self.blk.len() <= flatindex::block_table_len(0) {
+            return Ok(());
+        }
+        let walk = self
+            .flat()
+            .and_then(|(sec, idx)| idx.regions(sec).map(|(recs, dir)| (idx, recs, dir)));
+        let mut rank = 0;
+        while let Some(exts) = match walk {
+            Some((idx, recs, dir)) => idx.at_full_in(recs, dir, rank).map(|(_, e, _)| e),
+            None => self.exts_at(rank).map(|(_, e)| e),
+        } {
+            for e in exts.iter().filter(|e| !e.is_inline()) {
+                let held = self.loc_of(e.block)?.uncompressed;
+                if e.off.checked_add(e.len).is_none_or(|end| end > held) {
+                    return Err(corrupt("extent runs past its block"));
+                }
+            }
+            rank += 1;
+        }
+        self.walk_ends(rank, rank).map(|_| ())
     }
 
     /// `open_checked_as_read` after the open, in place: a reader opened with

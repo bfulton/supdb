@@ -223,7 +223,7 @@ partition, of writes durable in the log, is answered once the files are
 written. Commits go on while seals run. At most three frozen tables stand
 (`FROZEN_CAP`). The writer waits when that list is full, when the tables' bytes
 pass `Options::frozen_bytes`, or, near the memory's limit, when merges have
-fallen too far behind.
+fallen far behind.
 
 The log is rotated by size, not by a seal. A log file is retired once a
 durable manifest covers every record in it, and is kept to be written over
@@ -509,13 +509,14 @@ open understands.
 - **A commit** is a log append and one sync, or in a run of ordered ingest in
   the clear an append and a sync of the run's file. Replay takes the batch
   whole or stops before it.
-- **A seal** writes its segment under a temporary name, renames it, syncs it and
-  its index, gives them to readers, and only then names it in a manifest: a
-  failed sync leaves the table answering, or copies in memory of both, which reads
+- **A seal** writes its segment under a temporary name, renames it, syncs it,
+  gives it to readers, and then names it in a manifest: a
+  failed sync leaves the table answering, or copies in memory, which reads
   after a flush are given ahead of the syncs. A crash before the manifest leaves a
-  file none names, and the open replays the log.
+  file none names, and the open replays the log. Its index may follow: an open
+  remakes one.
 - **A manifest** is written into the slot that is not the newest known
-  durable, and synced. A crash tears at most that slot, and the
+  durable, and synced. A crash tears at most that slot; the
   open takes the other.
 - **A merge** starts only over inputs that a manifest on the device names, and
   its inputs are retired once a manifest names its outputs.
@@ -671,7 +672,7 @@ block cache keeps merged copies of what scans read.
 | `src/db/options.rs`, `src/db/bounds.rs`, `src/db/modes.rs`, `src/db/stats.rs` | what a store is opened with and counts |
 | `src/db/wal.rs`, `src/db/db_log.rs` | the log |
 | `src/db/memtable.rs`, `src/db/snapshot.rs` | the live table and its ordered snapshot |
-| `src/db/segment.rs`, `src/db/segment_writer.rs`, `src/db/segment_open.rs` | a segment held, written and opened |
+| `src/db/segment.rs`, `src/db/segment_writer.rs`, `src/db/segment_open.rs`, `src/db/ords.rs` | a segment held, written, opened |
 | `src/db/merge.rs` | a merge's plan and walk |
 | `src/db/manifest.rs`, `src/db/open.rs` | the manifest, and a store's open |
 | `src/db/state.rs`, `src/db/handle.rs`, `src/db/txn.rs`, `src/db/forked.rs` | the published state, the two handles, a transaction, a fork |

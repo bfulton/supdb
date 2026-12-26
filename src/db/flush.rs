@@ -444,6 +444,7 @@ impl Db {
             l0_aligned: cur.l0_aligned,
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
+            placed: cur.placed.clone(),
             fence_words: cur.fence_words.clone(),
             segs_tombs: cur.segs_tombs,
             segs_bare: cur.segs_bare,
@@ -1306,7 +1307,7 @@ impl Db {
                 // Before the segment's own rename, so that whoever finds
                 // the segment finds its index too, under one name or the
                 // other (`Seg::open_landed`).
-                let ordf = write_ord_ahead(&dir, &name, &ord)?;
+                let ordf = shared.home(&dir).land_ord(&name, &ord)?;
                 shared.drain_steps.stamp(4);
                 vault::rename(tmp.as_path(), dir.join(&name))?;
                 shared.drain_steps.stamp(5);
@@ -1573,6 +1574,7 @@ impl Db {
         // look for the same reason.
         let shared = self.shared.clone();
         let waiting = shared.room_wakers.enter();
+        let mut owed = None;
         loop {
             waiting.arm();
             // A handed table not yet replaced has its seal in flight, whose
@@ -1583,7 +1585,7 @@ impl Db {
             if replaced {
                 break;
             }
-            let short = self.frozen_room().1;
+            let short = self.frozen_room(&mut owed).1;
             let room = short.is_none();
             by_bytes |= short == Some(Short::Bytes);
             // Before the freeze, not only before the wait: frozen under a
@@ -1611,7 +1613,7 @@ impl Db {
             }
             waited = true;
             waiting.count_park();
-            let floor = waiting.floor();
+            let floor = PiecesOwed::park(owed.as_ref(), waiting.floor());
             // Pinned through the park, where `land_seal` gives its pin up
             // (`Reader::unpinned`): this wait ends at the landing of one
             // seal, the handed table's, which replaces the table whatever
@@ -2313,6 +2315,7 @@ impl Db {
             l0_aligned: cur.l0_aligned,
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
+            placed: cur.placed.clone(),
             fence_words: cur.fence_words.clone(),
             segs_tombs: cur.segs_tombs,
             segs_bare: cur.segs_bare,
@@ -2744,6 +2747,7 @@ impl Db {
                 l0_aligned: cur.l0_aligned,
                 parts: cur.parts,
                 piece_runs: cur.piece_runs.clone(),
+                placed: cur.placed.clone(),
                 fence_words: cur.fence_words.clone(),
                 segs_tombs: cur.segs_tombs,
                 segs_bare: cur.segs_bare,

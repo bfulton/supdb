@@ -141,6 +141,9 @@ pub(super) const SEAL_HOLD_SYNC: u16 = 256;
 /// thread returned (`Db::hold_landing_slot`).
 #[cfg(feature = "testing")]
 pub(super) const SEAL_HOLD_SLOT: u16 = 512;
+/// The segment work held with indexes to write behind their landings and
+/// none of them begun (`Db::hold_ords_behind`).
+pub(super) const SEAL_HOLD_ORDS: u16 = 1024;
 
 /// A test's holds on the merge (`Shared::merge_hold`): the merge thread
 /// held before it returns its outputs; a planned merge made to wait for the
@@ -478,7 +481,7 @@ pub(super) fn seal_hold_wait(shared: &Shared, bit: u16) {
     let mut at = None;
     while shared.seal_hold.load(AtomicOrdering::Acquire) & bit != 0 {
         #[cfg(feature = "testing")]
-        if bit & (SEAL_HOLD_LANDING | SEAL_HOLD_SYNC) != 0 {
+        if bit & (SEAL_HOLD_LANDING | SEAL_HOLD_SYNC | SEAL_HOLD_ORDS) != 0 {
             at.get_or_insert_with(|| AtLandingHold::new(shared));
             if bit == SEAL_HOLD_LANDING && landing_hold_expired(shared) {
                 break;
@@ -491,8 +494,8 @@ pub(super) fn seal_hold_wait(shared: &Shared, bit: u16) {
     }
 }
 
-/// A test's: a seal thread counted as waiting at a hold of
-/// `SEAL_HOLD_LANDING` or `SEAL_HOLD_SYNC` for as long as it is
+/// A test's: a thread counted as waiting at a hold of `SEAL_HOLD_LANDING`,
+/// `SEAL_HOLD_SYNC` or `SEAL_HOLD_ORDS` for as long as it is
 /// (`Reader::seals_at_landing_hold`).
 #[cfg(feature = "testing")]
 pub(super) struct AtLandingHold<'a>(pub(super) &'a Shared);
@@ -734,6 +737,15 @@ pub(super) const IDLE_FOREVER: std::time::Duration = std::time::Duration::from_s
 /// sleeps, so that a store under reads wakes it about once a period,
 /// through the read that finds it asleep, and not once a read.
 pub(super) const SHORT_LOOK_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's: how long the seconds of the segment work's clock are --
+    /// its looks', an open's before its first plan, the first wait of an
+    /// unlink that failed -- in every store this thread opens from here on.
+    pub(super) static SECOND: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
 
 /// The longest the segment work sleeps while the controller watches the
 /// store (`Maint::fall_asleep`): how late a store at rest may take the
@@ -1440,6 +1452,11 @@ pub(super) struct Maint {
     /// (`write_slot`) and every move of `slot` follows such a write; a
     /// publish before that sync writes the same slot, over it.
     pub(super) slot_sync_due: Option<vault::File>,
+    /// When a flush was last answered: the ordered indexes owed then are
+    /// written a while behind it (`Maint::ords_look`).
+    pub(super) flush_answered: Option<std::time::Instant>,
+    /// Until when none is looked for, those due having no live segment.
+    pub(super) ords_again: Option<std::time::Instant>,
     /// Whether the newest slot written is not known durable: written and
     /// its fdatasync owed (`slot_sync_due`), failed, or not reached. Set at
     /// every slot's write and cleared where `slot` lands, so that a merge
@@ -1549,6 +1566,9 @@ pub(super) struct Maint {
     /// is made again after a while (`failing`) and nobody is told: the commit
     /// that would hear of it has lost nothing and can do nothing about it.
     pub(super) waited_for: bool,
+    /// Of `waited_for`, a flush, which does not wait for the merges' ordered
+    /// indexes (`MergePlan::waited`) where a settle does.
+    pub(super) flush_waits: bool,
     /// Whether every merge joined in this turn of `collect` was one of
     /// those: what is chained from another may hold ranges that writes made
     /// due, and is asked for.
