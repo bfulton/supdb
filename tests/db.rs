@@ -23699,12 +23699,21 @@ fn a_seals_copy_is_charged_and_out_of_the_room_as_it_is_made() {
         get(&db, "mem_charged") >= charged_before + bytes,
         "the tables' bytes count the copy"
     );
+    // What the frozen table's own blocks are charged: the tables' bytes less
+    // the copy and the live table's. The copy's share of them is what the
+    // next copy is taken to be of the live table at its top.
+    let frozen = get(&db, "mem_charged") - bytes - get(&db, "mem_live_cap");
+    let share = bytes * 1024 / frozen;
+    assert!(
+        share > 0,
+        "premise: {bytes} bytes copied of {frozen} charged"
+    );
     let reserve = get(&db, "room_reserve");
+    let room = limit - others - kernel - reserve.max((others + kernel).min(limit / 8)) - bytes;
     assert_eq!(
         get(&db, "room_top"),
-        // The copy standing, and the next seal's ahead of it, taken as
-        // the largest made so far, which is this one.
-        (limit - others - kernel - reserve.max((others + kernel).min(limit / 8)) - 2 * bytes) / 3,
+        // Three tables, and the next seal's copy at its share of one.
+        room * 1024 / (3 * 1024 + share),
         "the live table's top leaves the copy out of the room, before the landing"
     );
     db.hold_readable_landing(false);
@@ -30319,23 +30328,27 @@ fn a_copy_of_the_directory_after_an_answered_flush_opens_with_every_key() {
 
 /// A flush whose writes were all durable before it is answered with its
 /// seal's segments written and none of them synced
-/// (`Maint::drain_early`), and what readers are given stays the table until
-/// the syncs have returned. Held there (`Db::hold_seal_sync`): the flush
-/// returns, every key reads right, and a call that reports the store's
-/// segments, made from another thread, waits. Let go, that call answers
-/// with the segment and not the table. And a store crashed in the window
-/// opens with every key: the segment, which no sync covered, torn in half.
+/// (`Maint::drain_early`), and what readers are given until the syncs have
+/// returned is the table, or the segment from a copy in memory
+/// (`Options::drain_lands_copied`), on Linux. Held there
+/// (`Db::hold_seal_sync`): the flush returns, every key reads right, and a
+/// call that reports the store's segments, made from another thread, waits,
+/// or with the copy answers with the segment. Let go, it answers with the
+/// segment and not the table. And a store crashed in the window opens with
+/// every key: the segment, which no sync covered, torn in half, under a
+/// reader that goes on reading the copy.
 #[test]
 fn a_durable_flush_is_answered_before_its_segments_sync() {
-    for ordered in [true, false] {
+    for (ordered, copied) in [(true, true), (true, false), (false, true), (false, false)] {
         for crash in [false, true] {
-            let tag = format!("ordered {ordered}, crash {crash}");
-            let d = scratch(&format!("drain-in-place-{ordered}-{crash}"));
+            let tag = format!("ordered {ordered}, copied {copied}, crash {crash}");
+            let d = scratch(&format!("drain-in-place-{ordered}-{copied}-{crash}"));
             // No form files, and a store of files, as
             // `a_crash_after_a_flush_answered_at_readable_keeps_every_commit`
             // has them.
             let opts = Options {
                 zpages: supdb::ZPages::Off,
+                drain_lands_copied: copied,
                 ..common::files(common::options())
             };
             assert!(opts.drain_answers_readable, "the engine's default");
@@ -30357,13 +30370,23 @@ fn a_durable_flush_is_answered_before_its_segments_sync() {
             assert!(db.in_flight().0, "{tag}: the seal waits at its sync");
             let r = db.reader().unwrap();
             drain_check(&r, &keys, "after the flush");
+            let copied = copied && cfg!(target_os = "linux");
+            if copied {
+                assert_eq!(r.levels(), (1, 0), "{tag}: a look while held");
+                assert!(db.in_flight().0, "{tag}: the seal still at its sync");
+            }
             if crash {
+                let look = db.reader().unwrap();
                 db.crash();
                 // A handle that outlives the store waits for no landing.
                 let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || tx.send(r.levels()));
+                std::thread::spawn(move || tx.send(look.levels()));
                 let at = rx.recv_timeout(std::time::Duration::from_secs(60));
-                assert_eq!(at, Ok((0, 0)), "{tag}: a look past the crash");
+                assert_eq!(
+                    at,
+                    Ok((usize::from(copied), 0)),
+                    "{tag}: a look past the crash"
+                );
                 for (p, n) in &synced {
                     let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
                     f.set_len(*n).unwrap();
@@ -30378,8 +30401,23 @@ fn a_durable_flush_is_answered_before_its_segments_sync() {
                         f.set_len(n / 2).unwrap();
                     }
                 }
+                if copied {
+                    drain_check(&r, &keys, "from the copy, its file torn");
+                }
+                drop(r);
                 let db = Db::open(&d, opts).unwrap();
                 drain_check(&db, &keys, "after the crash");
+                continue;
+            }
+            if copied {
+                db.hold_seal_sync(false);
+                wait_for("the landing", || !db.in_flight().0);
+                drain_check(&r, &keys, "after the landing");
+                drop(r);
+                drop(db);
+                let db = Db::open(&d, opts).unwrap();
+                assert_eq!((db.segments(), db.unsealed_keys()), (1, 0), "{tag}");
+                drain_check(&db, &keys, "after the reopen");
                 continue;
             }
             let (look, answer) = (db.reader().unwrap(), std::sync::mpsc::channel());
@@ -33168,6 +33206,9 @@ fn a_damaged_slot_of_a_piece_beside_a_delete_answers_no_older_value() {
         let d = scratch("slot-beside-delete");
         let opts = Options {
             key_check: supdb::KeyCheck::Never,
+            // Under a seed that gives the damaged slot's tag to the deleted
+            // key as well, its own count meets that slot and is damage.
+            hash_seed: Some([1, 2]),
             // The test damages a segment by its name.
             ..common::files(Options::default())
         };
@@ -33209,16 +33250,25 @@ fn a_damaged_slot_of_a_piece_beside_a_delete_answers_no_older_value() {
         // another key's tag may be the same.
         let recs = key_off + hdr.recs_off;
         let slots = key_off + hdr.hash_off;
-        let mut damaged = 0;
+        let (mut damaged, mut tags) = (0, Vec::new());
         for at in (slots..slots + hdr.hash_cap * 8).step_by(8) {
             let was = u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
             let (tag, rec) = (was >> 56 << 56, was as u32 as usize);
+            if was != 0 && b[recs + rec + 4..].starts_with(b"key-00100") {
+                tags.push(tag);
+            }
             if was != 0 && b[recs + rec + 4..].starts_with(key) {
+                tags.push(tag);
                 b[at..at + 8].copy_from_slice(&(tag | 0xffff_fff0).to_le_bytes());
                 damaged += 1;
             }
         }
         assert_eq!(damaged, 1, "premise: the key's slot damaged");
+        assert_eq!(tags.len(), 1 + usize::from(with_delete), "premise: tags");
+        assert!(
+            !with_delete || tags[0] != tags[1],
+            "premise: one tag for both"
+        );
         std::fs::write(&path, &b).unwrap();
         let db = Db::open(&d, opts).unwrap();
         assert_eq!(db.levels().1, 1, "premise: the piece stands");

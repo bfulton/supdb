@@ -765,6 +765,11 @@ pub(super) struct Shared {
     /// work last looked (`Options::adaptive_shape`): set by the read that
     /// finds it clear, which wakes the thread, cleared by the look.
     pub(super) unshaped_wake: std::sync::atomic::AtomicBool,
+    /// Whether the reads may ask for the segments of a flush answered ahead
+    /// of their syncs from memory (`Options::drain_lands_copied`): `COPY_OPEN`
+    /// from the answer, `COPY_ASKED` by the read that asks, which wakes the
+    /// segment work, and `COPY_SHUT` once it has looked or they are given.
+    pub(super) copy_ask: std::sync::atomic::AtomicU8,
     /// The segment work's thread, for a read to wake.
     pub(super) maint_thread: std::sync::OnceLock<std::thread::Thread>,
     /// Whether the segment work sleeps with no deadline (`Maint::fall_asleep`):
@@ -1103,6 +1108,9 @@ pub(super) struct Shared {
     /// A test's cut point short of the limit (`Db::set_merge_cut_bytes`),
     /// zero for none: read by each merge as it starts.
     pub(super) merge_cut_bytes: AtomicUsize,
+    /// The partitions a store keeps in place of `JOIN_PARTS`, where not 0.
+    #[cfg(test)]
+    pub(super) join_parts: AtomicU64,
     /// A test's: armed (1), the next merge output's id is kept (2), and
     /// the output after it is named by it (`Shared::twin_id`): the files
     /// an older release's reserved ids left two outputs in, one id and one
@@ -1634,7 +1642,8 @@ pub(super) struct Shared {
     /// the segment work at the look that first finds the store short
     /// (`Options::forms_fit_when_short`), or a sweep with more to free than
     /// it does itself (`Freer::ready`); the writer's close marks it
-    /// closed and joins the thread, so a start after that is refused.
+    /// closed and joins the thread, so a start after that is refused, as
+    /// one after a crash is.
     pub(super) trimmer: std::sync::Mutex<TrimSlot>,
     pub(super) trim: std::sync::Mutex<Trim>,
     pub(super) trims: AtomicU64,
@@ -2315,7 +2324,11 @@ fn start_trim_thread(
     let held = shared.clone();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = stop.clone();
-    let spawned = thread_named("supdb-trim").spawn(move || trim_loop(&held, &flag, stride));
+    // Counted: the last mapping of a merged segment goes here, and in a
+    // store of one file that looks at the room it leaves in the data file.
+    let builder = thread_named("supdb-trim");
+    let body = move || trim_loop(&held, &flag, stride);
+    let spawned = shared.life.thread(builder, body);
     if let Ok(handle) = spawned {
         let _ = shared.trim_thread.set(handle.thread().clone());
         slot.trimmer = Some(Trimmer {
@@ -2535,6 +2548,13 @@ pub(super) const FREED_HERE: usize = 1 << 20;
 /// The least a form counts for toward it: a mark has no bytes, nor one the
 /// writer's cache keeps any to give back, and each is a free all the same.
 pub(super) const FREED_LEAST: usize = 256;
+
+/// What one list has handed over and is not freed yet at most, in bytes of
+/// forms (`RetireList::given_bytes`), for a sweep to hand it more: past it a
+/// sweep frees what it finds itself. The thread that frees also trims, for
+/// as long as that takes, and nothing else holds what waits for it to any
+/// bound.
+pub(super) const GIVEN_MOST: usize = 32 << 20;
 
 /// Whom a sweep hands what it is not to free itself (`RetireList::see_off`):
 /// the trim thread, started by the first sweep that asks. Not where the
@@ -3115,12 +3135,14 @@ impl<T> RetireList<T> {
     }
 
     /// The chain from `first`, items no pin holds, freed: by this thread
-    /// where it is little, and otherwise by the one that is there for it.
+    /// where it is little or that one is far behind (`GIVEN_MOST`), and
+    /// otherwise by the one that is there for it.
     fn see_off(&self, first: *mut RetireNode<T>, pins: &impl PinTable) {
         let freer = pins.freer();
         let freer = freer.filter(|f| f.open.load(AtomicOrdering::Acquire));
         if let Some(f) = freer {
-            if self.dear(first) && f.ready() {
+            let waits = self.given_bytes.load(AtomicOrdering::Relaxed);
+            if waits < GIVEN_MOST && self.dear(first) && f.ready() {
                 self.hand(first, f);
                 return;
             }
@@ -3558,6 +3580,7 @@ pub(super) const REFUSE_AHEAD: u8 = 4;
 /// The segment work's own thread, made as the store is (`Db::go_away`):
 /// asked for ahead of the store by `REFUSE_AT_MAKING`.
 pub(super) const REFUSE_MAINT: u8 = 8;
+pub(super) const REFUSE_NAMES: u8 = 16;
 
 #[cfg(test)]
 thread_local! {
@@ -3862,6 +3885,21 @@ impl Shared {
         }
         stands.store(false, AtomicOrdering::Release);
         false
+    }
+
+    /// The trim thread told to end, and its slot closed so that nothing
+    /// starts it again; what is left of it, for whoever joins it.
+    pub(super) fn end_trimmer(&self) -> Option<Trimmer> {
+        let taken = {
+            let mut slot = self.trimmer.lock().unwrap_or_else(|e| e.into_inner());
+            slot.closed = true;
+            slot.trimmer.take()
+        }?;
+        taken.stop.store(true, AtomicOrdering::SeqCst);
+        if let Some(t) = self.trim_thread.get() {
+            t.unpark();
+        }
+        Some(taken)
     }
 
     /// The trim thread asked for a look at what the allocator holds free

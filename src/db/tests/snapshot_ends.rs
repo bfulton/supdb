@@ -3080,6 +3080,38 @@ fn forms_handed_over_are_no_pins_to_answer_for() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What waits for the thread that frees is bounded, however long that thread
+/// is at something else: past the bound a sweep frees what it finds itself.
+#[test]
+fn a_sweep_frees_its_own_past_what_waits_for_the_thread() {
+    let (dir, db) = fixture("aside-most", threaded());
+    let sh = db.shared.clone();
+    let waits = || {
+        let given = &sh.retired_forms.given_bytes;
+        given.load(AtomicOrdering::Relaxed)
+    };
+    form_swept(&sh, FREED_HERE);
+    assert!(sh.trim_thread.get().is_some(), "premise: started");
+    crate::bytes::wait_for("nothing waiting", || waits() == 0);
+    hold_frees(&sh, true);
+    FORMS_FREED.set(0);
+    for _ in 0..GIVEN_MOST / (4 << 20) {
+        form_swept(&sh, 4 << 20);
+    }
+    assert_eq!((waits(), FORMS_FREED.get()), (GIVEN_MOST, 0), "handed over");
+    for n in 1..4 {
+        form_swept(&sh, 4 << 20);
+        assert_eq!((waits(), FORMS_FREED.get()), (GIVEN_MOST, n));
+    }
+    hold_frees(&sh, false);
+    crate::bytes::wait_for("the frees", || waits() == 0);
+    form_swept(&sh, 4 << 20);
+    assert_eq!(FORMS_FREED.get(), 3, "the thread's again");
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A trim thread that a panic ended is handed nothing more: a sweep frees
 /// what it finds itself, and the close what the thread was handed.
 #[test]
@@ -3274,6 +3306,52 @@ fn a_close_that_joins_the_trim_thread_holds_nothing_of_the_cache() {
             assert!(idle && !gone, "{name}: idle {idle}, gone {gone}");
         });
         drop(sh);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// What the trim thread was handed and had not freed goes at the close, on
+/// the writer's thread and in its operation: a merged segment of a store of
+/// one file whose device failed a write waits there for its room to be
+/// written back, which a checked build refuses over anything lent.
+#[test]
+fn a_close_frees_what_waits_for_the_device_with_nothing_lent() {
+    for (name, opts) in each_store() {
+        let opts = Options {
+            one_file: true,
+            publish_in_background: true,
+            ..opts
+        };
+        let (dir, mut db) = fixture(&format!("close-frees-{name}"), opts);
+        let sh = db.shared.clone();
+        let round = |db: &mut Db, round: u8| {
+            for i in 0..40_000u32 {
+                db.put(&i.to_be_bytes(), &[round; 100]);
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            // Its own work alone: a settle waits for the frees held below.
+            db.settle_work().unwrap();
+        };
+        round(&mut db, 0);
+        let first = {
+            let _op = db.op();
+            std::sync::Arc::downgrade(&db.state().segs[0])
+        };
+        hold_frees(&sh, true);
+        round(&mut db, 1);
+        assert!(sh.trim_thread.get().is_some(), "premise: the thread");
+        // A pin of the engine's may have kept the state that names it past
+        // the last sweep.
+        swept(&sh, &sh.retired);
+        assert_eq!(first.strong_count(), 1, "premise: handed, not freed");
+        // As a failed sync of the data file leaves it.
+        let one = db.one_table().expect("premise: one file");
+        let file = one.reopen(&one.names().remove(0), false);
+        file.expect("its file").unwrap().mark_failed();
+        drop((sh, one));
+        drop(db);
+        assert_eq!(first.strong_count(), 0, "{name}: freed by the close");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

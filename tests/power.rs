@@ -1122,9 +1122,9 @@ thread_local! {
     /// Whether a control's skip names syncs after the reopen past a kill,
     /// and not the reopen's own (`killed_history`).
     static SKIP_AFTER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Whether the life before a kill is settled (`killed_history`): its
-    /// seals landed before the kill and its last commits in the log alone,
-    /// the same at every kill of a matrix.
+    /// Whether a history past a kill is a control's (`killed_history`): the
+    /// life before the kill settled, its seals landed and its last commits in
+    /// the log alone, and the cut taken as the promise is made.
     static SETTLED_KILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Of the cuts of this thread's matrices: the ones laid with a manifest
     /// slot torn, and the ones whose store reopened short of the commits
@@ -3071,14 +3071,27 @@ fn a_seal_after_a_failed_form_stands_in_the_room_the_form_was_in() {
                 }
                 db.commit()
             };
-            // A reader's view from before the base keeps the room of what is
-            // merged from being free, and the form is laid in room no file
-            // has had: a page refused there alone keeps its block unwritten.
+            // A snapshot of the base's first segment, taken before anything
+            // is merged, keeps that segment's room from being free, and the
+            // form is laid in room no file has had: a page refused there
+            // alone keeps its block unwritten.
+            db.hold_merge_start(true);
             batch(&mut db, 0).unwrap();
+            db.seal().unwrap();
+            common::wait_for("the base's seal to land", || {
+                !db.in_flight().0 && db.levels() != (0, 0)
+            });
             let r = db.reader().unwrap();
             r.snapshot();
+            db.hold_merge_start(false);
             db.flush().unwrap();
             db.settle().unwrap();
+            let (base, len) = Db::one_names(&d)
+                .iter()
+                .filter_map(|f| Db::one_place(&d, f))
+                .max()
+                .expect("the base has files");
+            let end = base + len;
             if kept {
                 s.keep_pages();
             }
@@ -3130,7 +3143,17 @@ fn a_seal_after_a_failed_form_stands_in_the_room_the_form_was_in() {
                 let failed = trail.iter().position(|t| t.contains("the layer fails"));
                 let failed = failed.expect("premise: the failure is told");
                 // What the builder's thread asked for back from there on.
-                let by = trail[failed - 1].split_whitespace().nth(1);
+                let of_builder = |t: &&String| {
+                    let mut w = t.split_whitespace().skip(1);
+                    let (by, call) = (w.next(), w.next());
+                    let is = call.is_some_and(|c| c.starts_with("pwrite") || c == "fdatasync");
+                    is && by.is_some() && t.ends_with("store.one")
+                };
+                let told = trail[..failed].iter().rfind(of_builder);
+                let by = told
+                    .expect("the call that failed")
+                    .split_whitespace()
+                    .nth(1);
                 let after = &trail[failed..];
                 let room: Vec<_> = after
                     .iter()
@@ -3147,6 +3170,10 @@ fn a_seal_after_a_failed_form_stands_in_the_room_the_form_was_in() {
                     })
                     .collect();
                 assert!(!room.is_empty(), "premise: the room is asked for back");
+                assert!(
+                    room.iter().all(|r| r.start >= end),
+                    "{tag}: premise: the form's room is past the base's files: {room:?}, {end}"
+                );
                 let in_it = Db::one_names(&d).iter().any(|f| {
                     let (base, _) = Db::one_place(&d, f).expect("it has a place");
                     room.iter().any(|r| r.contains(&base))
@@ -5978,11 +6005,12 @@ fn a_reopen_with_nothing_replayed_makes_no_fdatasync() {
 /// reopen, and `n` more commits with a sync every few. What the reopen
 /// replayed is promised once it returns, under every policy. `open_dir` is the
 /// flag a control's rule reads, set while the reopen runs, or after it.
-/// Where the life before the kill is settled (`SETTLED_KILL`), it seals
-/// only a group a later commit follows and settles before the kill: else
-/// its seals race the kill, and where they land first the reopen replays
-/// nothing, and where they land in part the steps a cut must take move
-/// between the matrix's histories.
+/// A control's (`SETTLED_KILL`) seals before the kill only a group a later
+/// commit follows, and settles: else its seals race the kill, and where they
+/// land first the reopen replays nothing. It is cut as the call its rule was
+/// in returns, the reopen or the first sync after it (`SKIP_AFTER`): by a
+/// step's number, the steps of the store's own thread moved it past the few
+/// between that return and the next sync of the log.
 fn killed_history(
     d: &Path,
     opts: &Options,
@@ -6026,6 +6054,9 @@ fn killed_history(
     if !s.taken() {
         acked = done;
     }
+    if settled && !after {
+        s.cut_now();
+    }
     for c in held..held + n {
         write(&mut db, c);
         db.commit().unwrap();
@@ -6037,6 +6068,9 @@ fn killed_history(
             db.sync().unwrap();
             if !s.taken() {
                 acked = done;
+            }
+            if settled {
+                s.cut_now();
             }
         }
     }
@@ -6056,33 +6090,12 @@ fn a_log_sync(w: &str, p: &Path) -> bool {
 }
 
 /// Every step of a history past a kill cut, dropped and torn: every open
-/// reads what was acknowledged, the reopen's replay among it. Under a
-/// skip, the syncs it names during the reopen are taken as not made: the
-/// failures, for the control.
-fn every_step_past_a_kill(
-    name: &str,
-    opts: Options,
-    n: usize,
-    skip: Option<fn(&str, &Path) -> bool>,
-) -> Vec<String> {
+/// reads what was acknowledged, the reopen's replay among it.
+fn every_step_past_a_kill(name: &str, opts: Options, n: usize) -> Vec<String> {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
-    let open_dir = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if let Some(rule) = skip {
-        let flag = open_dir.clone();
-        s.skip(Box::new(move |w, p| {
-            flag.load(std::sync::atomic::Ordering::SeqCst) && rule(w, p)
-        }));
-    }
+    let open_dir = std::sync::atomic::AtomicBool::new(false);
     killed_history(&d, &opts, &s, n, &open_dir);
-    // The premise of a settled control, before any cut is read: its rule
-    // took a sync as not made.
-    if skip.is_some() && SETTLED_KILL.with(|k| k.get()) {
-        assert!(
-            s.skipped() > 0,
-            "{name}: the control's rule took no sync as not made in the history past the kill"
-        );
-    }
     let total = s.steps();
     s.restore(Mode::Drop);
     let mut fails = Vec::new();
@@ -6090,12 +6103,6 @@ fn every_step_past_a_kill(
         for mode in [Mode::Drop, Mode::Tear(at * 31)] {
             clear(&d);
             s.restore(Mode::Drop);
-            if let Some(rule) = skip {
-                let flag = open_dir.clone();
-                s.skip(Box::new(move |w, p| {
-                    flag.load(std::sync::atomic::Ordering::SeqCst) && rule(w, p)
-                }));
-            }
             s.cut_at(at);
             let (acked, done) = killed_history(&d, &opts, &s, n, &open_dir);
             let cut = s.cut_step();
@@ -6118,6 +6125,35 @@ fn every_step_past_a_kill(
     fails
 }
 
+/// A control's history past a kill (`SETTLED_KILL`), the syncs `rule` names
+/// in its window taken as not made, and what its one cut lost of what was
+/// promised, `None` where nothing.
+fn a_promise_past_a_kill_unsynced(
+    name: &str,
+    opts: &Options,
+    n: usize,
+    rule: fn(&str, &Path) -> bool,
+) -> Option<String> {
+    let d = scratch(name);
+    let s = cutfs::watch(&[&d]);
+    let window = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = window.clone();
+    s.skip(Box::new(move |w, p| {
+        flag.load(std::sync::atomic::Ordering::SeqCst) && rule(w, p)
+    }));
+    let (acked, done) = killed_history(&d, opts, &s, n, &window);
+    assert!(
+        s.skipped() > 0,
+        "{name}: premise: the control's rule took a sync as not made"
+    );
+    assert!(acked > 0, "{name}: premise: a promise before the cut");
+    s.restore(Mode::Drop);
+    let lost = holds_a_prefix(&d, opts, acked, done).err();
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+    lost
+}
+
 /// Power cuts past a kill (ROADMAP, "A log's power cuts held on a device
 /// that loses pages"): through the reopen, its replay, a sync, a seal and
 /// the log's rotation, under each policy.
@@ -6128,7 +6164,7 @@ fn every_step_past_a_kill_reopens_to_what_was_acknowledged() {
         ("kill-held", held()),
         ("kill-one", one(every(u32::MAX))),
     ] {
-        let fails = every_step_past_a_kill(name, opts, 12, None);
+        let fails = every_step_past_a_kill(name, opts, 12);
         assert!(fails.is_empty(), "{}", fails.join("\n"));
     }
 }
@@ -6933,12 +6969,13 @@ fn every_step_of_a_reopen(
     n: usize,
     laid: &mut dyn FnMut(&Path) -> Result<(), String>,
 ) -> Vec<String> {
-    let cuts = every_named_step_of_a_reopen(name, opts, found, from, n, laid, |_, _| true);
+    let cuts = every_named_step_of_a_reopen(name, opts, found, from, n, laid, None);
     assert!(cuts.len() > 10, "{name}: the reopen took {cuts:?}");
     cuts
 }
 
-/// As `every_step_of_a_reopen`, of the calls `named` takes alone, whatever
+/// As `every_step_of_a_reopen`, of the calls `named` takes alone where it is
+/// given and of the layer's own steps where it is not (`cutfs`), whatever
 /// calls of the store's other threads fall between them in one run and not in
 /// the next: each of them is cut.
 #[cfg(feature = "cipher")]
@@ -6949,11 +6986,13 @@ fn every_named_step_of_a_reopen(
     from: usize,
     n: usize,
     laid: &mut dyn FnMut(&Path) -> Result<(), String>,
-    named: fn(&str, &Path) -> bool,
+    named: Option<fn(&str, &Path) -> bool>,
 ) -> Vec<String> {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
-    s.count_only(Box::new(named));
+    if let Some(named) = named {
+        s.count_only(Box::new(named));
+    }
     lay(&d, found);
     s.restore(Mode::Drop);
     let before = s.steps();
@@ -7600,7 +7639,7 @@ fn a_publish_after_a_reopen_past_a_hole_holds_the_store_at_every_cut() {
     let mut laid = |_: &Path| Ok(());
     let cuts = every_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut laid);
     let slot = |call: &str, p: &Path| named(p, "manifest") && !call.starts_with("dropped");
-    let slots = every_named_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut laid, slot);
+    let slots = every_named_step_of_a_reopen(NAME, &opts, &found, 20, 8, &mut laid, Some(slot));
     SEAL_IN_REOPEN.with(|v| v.set(false));
     let written = |w: &String| w.starts_with("write") || w.starts_with("pwrite");
     let publish = &slots[slots.iter().position(written).unwrap_or(slots.len())..];
@@ -8071,7 +8110,7 @@ fn a_reopen_past_a_kill_with_no_run_to_take_holds_what_its_policy_promised() {
                     ..opts.clone()
                 })
             });
-            let fails = every_step_past_a_kill(&name, opts, 12, None);
+            let fails = every_step_past_a_kill(&name, opts, 12);
             REOPEN_AS.with(|r| *r.borrow_mut() = None);
             assert!(fails.is_empty(), "{}", fails.join("\n"));
             let replayed = REPLAYED.with(|r| r.get());
@@ -8111,9 +8150,9 @@ fn a_reopen_past_a_kill_without_the_logs_sync_where_its_policy_puts_it_fails_the
                     continue;
                 }
                 SKIP_AFTER.with(|a| a.set(after));
-                let fails = every_step_past_a_kill(&name, opts.clone(), 12, Some(a_log_sync));
+                let lost = a_promise_past_a_kill_unsynced(&name, &opts, 12, a_log_sync);
                 assert!(
-                    !fails.is_empty(),
+                    lost.is_some(),
                     "{name}: the log's syncs taken out lost nothing, after the reopen: {after}"
                 );
             }
@@ -11518,11 +11557,20 @@ fn every_step_of_a_flush_answered_on_its_runs_own_sync_reopens_to_what_it_promis
             let mut acked = 0;
             let mut db = Db::create(&d, opts.clone()).unwrap();
             ordered_commits(&mut db, 0, RUN).unwrap();
+            // The seal still in flight as the flush asks: beside other tests
+            // it may be on the device by then, and the flush answered so.
+            db.hold_seal_sync(true);
+            // A flush that waits for the held seal ends, and red: the first,
+            // since the thread keeps the store's memory till then.
+            let _end = at
+                .is_none()
+                .then(|| db.release_seal_after(std::time::Duration::from_secs(20)));
             let from = s.steps();
             db.flush().unwrap();
             if !s.taken() {
                 acked = RUN;
             }
+            db.hold_seal_sync(false);
             assert_eq!(db.seal_waits().drains_early, 1, "{name}: answered early");
             ordered_commits(&mut db, RUN, RUN + 3).unwrap();
             db.sync().unwrap();

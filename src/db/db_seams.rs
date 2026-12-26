@@ -87,6 +87,7 @@ impl Reader {
             fall_asks: std::cell::Cell::new(0),
             rmw_below: std::cell::Cell::new(0),
             placed_live_probes: std::cell::Cell::new(0),
+            copy_reads: std::cell::Cell::new(0),
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
@@ -160,6 +161,7 @@ impl Reader {
                 fall_asks: std::cell::Cell::new(0),
                 rmw_below: std::cell::Cell::new(0),
                 placed_live_probes: std::cell::Cell::new(0),
+                copy_reads: std::cell::Cell::new(0),
                 layer_reads: std::cell::Cell::new(0),
                 placed_reads: std::cell::Cell::new(0),
                 live_ended: std::cell::Cell::new(0),
@@ -305,6 +307,7 @@ impl Reader {
             fall_asks: std::cell::Cell::new(0),
             rmw_below: std::cell::Cell::new(0),
             placed_live_probes: std::cell::Cell::new(0),
+            copy_reads: std::cell::Cell::new(0),
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
@@ -1251,6 +1254,7 @@ impl Db {
         let readable = std::sync::Arc::new(SealReadable {
             names: std::sync::OnceLock::new(),
             facts: std::sync::OnceLock::new(),
+            blocks_sum: Default::default(),
             synced: std::sync::atomic::AtomicBool::new(false),
             wake,
             ended: std::sync::atomic::AtomicBool::new(false),
@@ -1270,10 +1274,12 @@ impl Db {
             Ok(h) => h,
             Err(e) => return Err(self.seal_unstarted(&e)),
         };
+        let early_hint = std::mem::take(&mut self.hand_early);
         let job = SealJob {
             handle,
             readable,
             opened: None,
+            copied: Vec::new(),
             landed: false,
             table: Some(table),
             wal,
@@ -1281,7 +1287,8 @@ impl Db {
             draining,
             awaits_writer,
             early: false,
-            early_hint: std::mem::take(&mut self.hand_early),
+            early_hint,
+            early_due: draining && (early_hint || self.answers_unsynced()),
             wal_unsynced: self.log_unsynced() || !self.loose_wals.is_empty(),
         };
         // Counted before it is sent, so the count never reads zero with a
@@ -1787,7 +1794,8 @@ impl Db {
             .map_or(0, |p| p.refusal.refused())
     }
 
-    /// A test's: a reading of the seals' copies standing, their bytes and
+    /// A test's: a reading of the seals' copies standing, their bytes with
+    /// an early flush's segments' (`LandingCopy`) and
     /// their count (`CopyCharge`), that outlives the store: zero and zero
     /// once every table that held a copy is freed, the store's close
     /// included.
@@ -1803,6 +1811,14 @@ impl Db {
                 )
             })
         })
+    }
+
+    /// A test's: whether a read may ask, or has asked, for the segments of a
+    /// flush answered early (`Reader::ask_copy`).
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn copy_ask_open(&self) -> bool {
+        self.shared.copy_ask.load(AtomicOrdering::Acquire) != COPY_SHUT
     }
 
     /// A test's: the next seal's directory fsync for its names
@@ -2930,9 +2946,9 @@ impl Db {
     /// and the others that read the store's files end with it too, since
     /// a test may cut a file back once this returns, and so do the
     /// threads of an encrypted store's registration (`vault::crash`), and
-    /// the handles' writes, each refused from here on (`end_writes`);
-    /// the trim thread, which reads and writes no file, runs on until the
-    /// process ends, and may let go the last mapping of an unlinked one.
+    /// the handles' writes, each refused from here on (`end_writes`), and
+    /// the trim thread, which looks at the room a merged segment leaves in
+    /// a store of one file.
     #[doc(hidden)]
     pub fn crash(self) {
         let me = std::mem::ManuallyDrop::new(self);
@@ -2949,6 +2965,9 @@ impl Db {
             MaintHome::Away(a) => a.thread.as_ref(),
             MaintHome::Here(_) => None,
         };
+        // The trim thread by its own word, and none started from here by a
+        // handle's sweep.
+        me.shared.end_trimmer();
         me.shared.life.end([maint, me.shared.upkeep.thread.get()]);
         // No landing comes from here: a handle that outlives the store and
         // looks at its segments waits for none.

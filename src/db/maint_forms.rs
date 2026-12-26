@@ -4672,6 +4672,8 @@ impl Maint {
             .filter(|s| !self.z_ahead_holds(&s.name))
             .filter(|s| !self.z_finishing(&s.name))
             .filter(|s| !self.z_builder_holds(&s.name))
+            // As `z_next_where`.
+            .filter(|s| !s.copied())
             .filter(|s| s.z.get().is_none())
             .filter(|s| s.z_declined.load(AtomicOrdering::Relaxed) == 0)
             .filter(|s| cold_ok || !s.z_ahead_cold.load(AtomicOrdering::Relaxed))
@@ -5560,7 +5562,13 @@ impl Maint {
     ) -> Option<(std::sync::Arc<Seg>, ZKind)> {
         let in_flight = self.in_flight_inputs();
         for s in self.segs().iter().filter(|s| s.level > 0) {
-            if in_flight.has(&s.name) || self.z_ahead_holds(&s.name) || self.z_finishing(&s.name) {
+            // A build reads the file by its name, which is not to be read
+            // before its sync has answered (`Options::drain_lands_copied`).
+            if in_flight.has(&s.name)
+                || self.z_ahead_holds(&s.name)
+                || self.z_finishing(&s.name)
+                || s.copied()
+            {
                 continue;
             }
             let why = s.z_declined.load(AtomicOrdering::Relaxed);
@@ -5658,6 +5666,7 @@ impl Maint {
     /// promotion's unlink of its old name between now and the build's open
     /// does not fail the build.
     pub(super) fn z_start(&mut self, seg: std::sync::Arc<Seg>, kind: ZKind, dormant: bool) {
+        debug_assert!(!seg.copied(), "a form built from a file its sync is owed");
         let shared = self.shared.clone();
         let ev = &shared.z;
         let (Some(id), Some(end)) = (Db::name_id(&seg.name), Db::name_end_seq(&seg.name)) else {

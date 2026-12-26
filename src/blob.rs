@@ -1702,6 +1702,31 @@ macro_rules! indexed {
     };
 }
 
+/// What `Blob::read_once` read of a record.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) enum Values<'a> {
+    /// The one value of the common record.
+    One(&'a [u8]),
+    /// Any other record's extents and tail.
+    Runs(Exts<'a>, &'a [u8]),
+}
+
+/// `Blob::read_once` of a record that is not the common one. Inlined, so
+/// that what it read is not copied out to its caller: a store of such records
+/// asks for the common one in vain at each, and this is what pays for that.
+#[cfg(not(target_family = "wasm"))]
+#[inline(always)]
+fn runs_once<'a>(
+    idx: &FlatIndex,
+    recs: &'a [u8],
+    dir: &'a [u8],
+    rank: usize,
+) -> Option<(Values<'a>, bool)> {
+    let (_, exts, tail) = idx.at_full_in(recs, dir, rank)?;
+    let cuts = exts.iter().any(|e| e.is_tombstone());
+    Some((Values::Runs(exts, tail), cuts))
+}
+
 /// Whether the values of `width` bytes that `runs` hold, run after run, each
 /// stand at or past the one before it as bytes.
 fn ascend(runs: &[&[u8]], width: usize) -> bool {
@@ -2030,6 +2055,46 @@ impl<B: Bytes> Blob<B> {
 
     pub fn blocks(&self) -> usize {
         self.blocks.len()
+    }
+
+    /// Whether every block of the file is as this release wrote it: its row
+    /// and its bytes held to their checksums, whatever this reader verifies.
+    /// A file that keeps none is held to `aside`, what its writer took
+    /// of them as it wrote (`SegmentWriter::blocks_sum`), and is false
+    /// without. With the key section's row verified
+    /// (`BlobOptions::verify_index`) that is every byte a read is handed:
+    /// what a segment read back ahead of its sync is held to
+    /// (`Seg::map_copied`).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn blocks_hold(&self, aside: Option<u32>) -> bool {
+        let Ok(sec) = self.blk_sec() else {
+            return false;
+        };
+        let n = self.blocks.len();
+        let holds = |i: usize| {
+            let loc = self.blocks.get(sec, i)?;
+            let raw = self.src.slice_at(loc.off, loc.stored as usize)?;
+            let vouched = if loc.chunk_crc {
+                (raw.chunks(block::CHUNK).enumerate())
+                    .all(|(j, c)| self.blocks.chunk_crc(sec, i, j) == Some(block::crc32(c)))
+            } else {
+                self.blocks.entry_vouched(sec, i)
+            };
+            Some(vouched && block::crc32(raw) == loc.crc)
+        };
+        if sec.len() != flatindex::block_table_len(n) {
+            return false;
+        }
+        if n == 0 || self.block_sums {
+            return (0..n).all(|i| holds(i) == Some(true));
+        }
+        let blocks = (0..n).try_fold(0, |sum, i| {
+            let loc = self.blocks.get(sec, i)?;
+            let raw = self.src.slice_at(loc.off, loc.stored as usize)?;
+            Some(block::sum_in_quarters(sum, raw))
+        });
+        let sum = blocks.map(|sum| block::sum_in_quarters(sum, sec));
+        aside.is_some() && sum == aside
     }
 
     /// The file's bytes outside its key section, the most its blocks take;
@@ -2767,13 +2832,25 @@ impl<B: Bytes> Blob<B> {
         Ok(())
     }
 
-    /// `FlatIndex::one_value_at`, of a reader that holds its key section
-    /// whole: `None` sends the caller to `exts_at_full`.
+    /// The record at `rank`, for a caller that asks first whether a delete
+    /// stands in it, answered beside it, and then hands its values over: the
+    /// value itself where the record is the common one
+    /// (`FlatIndex::one_value_in`), in one compare, and any other's extents and
+    /// tail, for `read_ranked`. `None` where it does not read.
     #[cfg(not(target_family = "wasm"))]
     #[inline(always)]
-    pub(crate) fn one_value_at(&self, rank: usize) -> Option<(&[u8], bool)> {
-        let (sec, idx) = self.flat()?;
-        idx.one_value_at(sec, rank)
+    pub(crate) fn read_once(&self, rank: usize) -> Option<(Values<'_>, bool)> {
+        if let Some((sec, idx)) = self.flat() {
+            let (recs, dir) = idx.regions(sec)?;
+            if let Some((value, cuts)) = idx.one_value_in(recs, dir, rank) {
+                return Some((Values::One(value), cuts));
+            }
+            return runs_once(idx, recs, dir, rank);
+        }
+        core::hint::cold_path();
+        let (_, exts, tail) = self.exts_at_full(rank)?;
+        let cuts = exts.iter().any(|e| e.is_tombstone());
+        Some((Values::Runs(exts, tail), cuts))
     }
 
     /// `no_record` for a read, in its own error.
@@ -4906,6 +4983,50 @@ fn block_at(loc: &BlockLoc, at: usize) -> u64 {
     loc.off.wrapping_add(at as u64)
 }
 
+/// What `Blob::reads_whole` asks of a file that checks what it lends at a time.
+#[cfg(not(target_family = "wasm"))]
+const CHECK_STRETCH: usize = 64 << 10;
+
+/// What `Blob::reads_whole` asks the kernel for ahead of its walk, and gives
+/// back behind it, at a time: a segment writer's own piece.
+#[cfg(not(target_family = "wasm"))]
+const CHECK_PIECE: u64 = 1 << 20;
+
+/// A walk over a file in the order it stands, its next piece asked for ahead
+/// and those behind it let go.
+#[cfg(not(target_family = "wasm"))]
+struct Behind<'a, B: Bytes> {
+    src: &'a B,
+    from: u64,
+    asked: u64,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<B: Bytes> Behind<'_, B> {
+    /// `at..end` is read next.
+    fn ahead(&mut self, at: u64, end: u64) {
+        if at < self.from || at > self.asked {
+            // The first of a stretch apart from the one before it.
+            (self.from, self.asked) = (at, at);
+        }
+        if end.saturating_add(CHECK_PIECE / 2) > self.asked {
+            let to = self.asked.max(end).saturating_add(CHECK_PIECE);
+            let len = usize::try_from(to - self.asked).unwrap_or(usize::MAX);
+            self.src.advise_willneed(self.asked, len);
+            self.asked = to;
+        }
+    }
+
+    /// Everything before `end` has been read.
+    fn done(&mut self, end: u64) {
+        if end.saturating_sub(self.from) >= CHECK_PIECE {
+            let len = usize::try_from(end - self.from).unwrap_or(usize::MAX);
+            self.src.advise_dontneed_range(self.from, len);
+            self.from = end;
+        }
+    }
+}
+
 /// The stored bytes a read of `e` fetches from its block: the 4 KiB chunks
 /// the run spans when the block is plain and carries per-chunk checksums,
 /// else the whole block -- compressed and unchunked blocks are verified and
@@ -5735,6 +5856,65 @@ impl Blob<crate::bytes::MmapBytes> {
                 "key index checksum mismatch in piece {p}"
             )))
         }
+    }
+
+    /// Every byte a read could need read here, in the order it stands: over a
+    /// source that checks what it lends (`Bytes::authenticated`) the file from
+    /// its first byte to its last, and otherwise each value block, held to its
+    /// checksums, where the reader was opened to verify them and the file has
+    /// them, and to its decode. How many bytes were read: a block that nothing
+    /// could find damaged is not. `rest` is called between the reads, where
+    /// nothing lent is held.
+    ///
+    /// The file whole, and not the parts a reader asks for, since a reader
+    /// takes a part that is not lent for one that is not there wherever a file
+    /// may do without it: a chunk that holds nothing but rows of the blocks'
+    /// checksums fails no read of a block (`verify`).
+    #[cfg(not(target_family = "wasm"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn reads_whole(&self, rest: &dyn Fn()) -> Result<u64> {
+        let mut walk = Behind {
+            src: &self.src,
+            from: 0,
+            asked: 0,
+        };
+        let mut read = 0;
+        if self.src.authenticated() {
+            let len = self.src.len();
+            while read < len {
+                let n = (len - read).min(CHECK_STRETCH as u64);
+                walk.ahead(read, read + n);
+                if self.src.slice_at(read, n as usize).is_none() {
+                    return Err(corrupt("a part of it does not read"));
+                }
+                rest();
+                read += n;
+                walk.done(read);
+            }
+            return Ok(read);
+        }
+        let sums = self.opts.verify_checksums && self.block_sums;
+        for block in 0..self.blocks() as u32 {
+            let loc = self.loc_of(block)?;
+            if loc.uncompressed == 0 || !(sums || !loc.is_plain()) {
+                continue;
+            }
+            let end = loc.off.saturating_add(u64::from(loc.stored));
+            walk.ahead(loc.off, end);
+            let whole = Ext {
+                block,
+                off: 0,
+                len: loc.uncompressed,
+                last: 0,
+                count: 1,
+            };
+            self.with_extent(whole, |_| Ok(()))?;
+            rest();
+            walk.done(end);
+            read += u64::from(loc.stored);
+        }
+        Ok(read)
     }
 
     /// `open_checked_as_read` after the open, in place: a reader opened with

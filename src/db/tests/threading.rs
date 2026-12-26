@@ -241,9 +241,9 @@ fn a_forked_child_gives_up_what_was_handed_over() {
 
 /// `child` run on a copy of `of` in a forked child, every lock the store's
 /// memory goes back through, and its trim thread's, held by another thread of
-/// this process at the fork: the list of mapped blocks until the fork waits
+/// this process at the fork: each list of mapped blocks until the fork waits
 /// for it, or has returned. One such fork at a time: a second thread that
-/// took the list as the first let it go would hold it from a fork that has
+/// took a list as the first let it go would hold it from a fork that has
 /// the lock its own waits for.
 #[cfg(target_os = "linux")]
 fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
@@ -253,22 +253,20 @@ fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
     let (blocks, pieces) = (shared.block_pool.clone(), shared.piece_pool.clone());
     let (held, forked) = (std::sync::Barrier::new(2), std::sync::Barrier::new(2));
     let over = std::sync::atomic::AtomicBool::new(false);
-    let waited = || super::blocks::LIVE_WAITED.load(super::AtomicOrdering::SeqCst);
     let status = std::thread::scope(|s| {
         s.spawn(|| {
-            let live = super::blocks::live();
-            let before = waited();
             let _locks = (
                 blocks.as_ref().map(|p| p.hold()),
                 pieces.as_ref().map(|p| p.hold()),
                 shared.trimmer.lock().unwrap(),
                 shared.writer_slots.lock().unwrap(),
             );
-            held.wait();
-            while waited() == before && !over.load(super::AtomicOrdering::SeqCst) {
-                std::thread::yield_now();
-            }
-            drop(live);
+            super::blocks::hold_until_asked(
+                || {
+                    held.wait();
+                },
+                || over.load(super::AtomicOrdering::SeqCst),
+            );
             forked.wait();
         });
         held.wait();
@@ -278,6 +276,9 @@ fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
             // SAFETY: calls with no memory of this process's in them.
             unsafe {
                 libc::alarm(10);
+                if !super::blocks::lists_are_free() {
+                    libc::_exit(2);
+                }
                 child(std::ptr::read(of));
                 libc::_exit(0);
             }
@@ -289,7 +290,10 @@ fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
         assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
         status
     });
-    assert_eq!(status, 0, "the child's end: 14 is its alarm");
+    assert_eq!(
+        status, 0,
+        "the child's end: 14 is its alarm, 512 a list left held"
+    );
 }
 
 /// What `forked_beside_held_locks` copies: a store, or one with a handle.
@@ -543,8 +547,8 @@ fn a_thread_gives_its_count_up_after_all_it_held() {
 }
 
 /// No thread of a store runs once its close or its drop has returned: read
-/// by the store's count of its threads, and by who holds its shared state,
-/// which the one thread that is not counted holds, the trim's. The work is
+/// by the store's count of its threads, and by who holds its shared state.
+/// The work is
 /// in flight as the store goes: a seal, the forms' builds, the writer's
 /// builder ahead, held short of its work, or, with no builder to make, the
 /// trim's thread, held short of its end. A handle has no thread of its own.
@@ -644,6 +648,50 @@ fn no_thread_of_a_store_runs_past_its_close_or_its_drop() {
         assert_eq!(held.strong_count(), 0, "{what}: the state is gone");
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// A crash returns once the trim thread has ended, whose frees look at a
+/// data file's room, and nothing starts another after it.
+#[test]
+fn a_crash_waits_for_the_trim_thread() {
+    use super::AtomicOrdering::SeqCst;
+    use std::sync::atomic::AtomicBool;
+    let d = std::env::temp_dir().join(format!("supdb-next-crash-trim-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = super::Options {
+        publish_in_background: true,
+        // The trim's thread made with the store.
+        forms_to_fit: true,
+        ..super::Options::default()
+    };
+    let db = super::Db::create(&d, opts.clone()).unwrap();
+    let sh = db.shared.clone();
+    assert!(sh.trim_thread.get().is_some(), "premise: the thread");
+    let (let_go, gone) = (AtomicBool::new(false), AtomicBool::new(false));
+    let waited = std::thread::scope(|s| {
+        // The thread is held short of its end until `shut` goes.
+        let shut = sh.trim_gate.lock().unwrap();
+        let going = s.spawn(|| {
+            db.crash();
+            gone.store(true, SeqCst);
+            let_go.load(SeqCst)
+        });
+        let closed = || sh.trimmer.lock().unwrap().closed;
+        crate::bytes::wait_for("the crash to end it", || closed() || gone.load(SeqCst));
+        // As long as a crash that does not wait takes to return.
+        let t = std::time::Instant::now();
+        while !gone.load(SeqCst) && t.elapsed() < std::time::Duration::from_millis(100) {
+            std::thread::yield_now();
+        }
+        let_go.store(true, SeqCst);
+        drop(shut);
+        going.join().unwrap()
+    });
+    assert!(waited, "the crash returned beside the trim thread");
+    assert_eq!(sh.life.jobs.load(SeqCst), 0);
+    super::start_trimmer(&sh, &opts);
+    assert!(sh.trimmer.lock().unwrap().trimmer.is_none(), "one started");
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A snapshot that stands is no thread's pin: its handle may be let go on

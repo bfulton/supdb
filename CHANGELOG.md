@@ -235,6 +235,13 @@ the open, and refuses a newer one by its version.
 - Deleted keys stay deleted, and replaced values replaced, where the note an open
   leaves of an ordered load's place is damaged or cut short. They could come back
   after a second crash. Such an open is now refused, or finds the place another way.
+- An open after a crash keeps a merge's inputs until it has read what the merge
+  wrote. Where a crash came in the short time between a merge's end and the removal
+  of its inputs, and the merged file was damaged as well, the open removed the
+  inputs, the one whole copy of those records, and then answered, or refused the
+  store. It now refuses the store with every file in place. After such a crash the
+  open takes as long as reading that merge's output does; any other is as it was.
+  Under `KeyCheck::Never` nothing is read first.
 - A key whose inline value is longer than 16 MiB, with `Options::inline_bytes`
   raised that far, reads back from a store under a cipher, where it read as
   absent.
@@ -242,6 +249,9 @@ the open, and refuses a newer one by its version.
   files hold. A read could answer that a good file was damaged, or zeroes.
 - The writer's block cache makes room for the forms readers still hold and the
   ones being built, and no longer empties itself during a long pass.
+- A store short of memory whose partitions a merge has made more or fewer no longer
+  panics with an index out of bounds. A `commit`, or the writer's next scan, could;
+  no acknowledged write was lost.
 - A batch of more than one memtable addresses is refused at its `commit`, where
   it panicked. One whose keys pass what a segment's key section holds is sealed
   in several segments, where the store acknowledged it and then sealed nothing
@@ -256,6 +266,10 @@ the open, and refuses a newer one by its version.
 - A `flush` whose keys fall in many partitions holds a bounded number of files
   open. It held two or more for each, so a store of some five hundred
   partitions could fail with too many open files.
+- A read or a scan of a key whose newest sealed record is damaged after the store
+  was opened gives the damage as an error and hands over nothing of the key. It
+  could hand over the value that record had replaced or deleted, a point read
+  with no error at all.
 - An open after a failed sync reads what the device holds, and not what the page
   cache kept of it.
 - A creation makes its directory's own name durable in the parent, and the first

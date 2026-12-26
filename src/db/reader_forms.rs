@@ -20,6 +20,20 @@ fn place_of_table(parts: &[std::sync::Arc<Seg>], p: usize, t: &BlockTable) -> Op
     is(at).then_some(at)
 }
 
+/// The partition of `st` that shares the blocks of table `t`, which stood at
+/// place `p` in the state it was last carried to: found by its last key where
+/// it stands elsewhere, and none where a merge gave its keys other blocks.
+fn place_of_layout(st: &State, p: usize, t: &BlockTable) -> Option<usize> {
+    let is = |at: usize| st.layout.get(at) == Some(&t.layout);
+    if is(p) {
+        return Some(p);
+    }
+    let at = st.segs[..st.parts]
+        .partition_point(|s| !s.below_lo(&t.last_key))
+        .checked_sub(1)?;
+    is(at).then_some(at)
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's: the blocks this thread's publishes of the forms asked for
@@ -80,7 +94,7 @@ thread_local! {
     /// A test's: this thread's next settle of a write or more given up at
     /// its first look and failed past it.
     pub(super) static SETTLE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// A test's: the cache full at its floor from this thread's next check of
+    /// A test's: the cache pressed from this thread's next check of
     /// a publish on, and the bounds of its snapshot's run the check's to walk.
     pub(super) static CHECK_PRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -342,6 +356,11 @@ impl Reader {
             .as_ref()
             .map(|(_, s)| s.clone());
 
+        // The fills' list goes with the tables it names, by what no scan has
+        // walked since, which the carry below forgets.
+        self.keep_unwalked();
+        let listed = std::mem::take(&mut *self.fs().settle_built_at.borrow_mut());
+        let mut listed_now = Vec::with_capacity(listed.len());
         let old = std::mem::take(&mut *self.fs().tables.borrow_mut());
         let tables = Db::tables_for(st.segs.len());
         // By the layout, which no two partitions of a state share.
@@ -353,11 +372,16 @@ impl Reader {
             }));
         }
         held.sort_unstable();
-        for (cell, want) in tables.iter().zip(&st.layout[..np]) {
+        for (p, (cell, want)) in tables.iter().zip(&st.layout[..np]).enumerate() {
             if let Ok(i) = held.binary_search_by_key(want, |h| h.of) {
-                *cell.borrow_mut() = old[held[i].at as usize].take();
+                let was = held[i].at;
+                *cell.borrow_mut() = old[was as usize].take();
+                let from = listed.partition_point(|e| e.0 < was);
+                let of = listed[from..].iter().take_while(|e| e.0 == was);
+                listed_now.extend(of.map(|&(_, b, tick)| (p as u32, b, tick)));
             }
         }
+        *self.fs().settle_built_at.borrow_mut() = listed_now;
         // The tables of partitions the state has rewritten.
         for cell in old {
             if let Some(t) = cell.into_inner() {
@@ -837,8 +861,8 @@ impl Reader {
     /// A look's rest inside one of the writer's own operations, in a store
     /// under a cipher: `build_rest`, while the writer has worked off what
     /// its fills have rested (`WriterRests`). Past that, with the cache
-    /// crowded still, and wherever the cache is full at the least its room
-    /// leaves it (`pager::Pager::pressed`), the forms are given up as the
+    /// crowded still, and wherever the cache is full of what others leave of
+    /// a room (`pager::Pager::pressed`), the forms are given up as the
     /// thread's pass gives its own (`abandon_forms`): the caller's commit
     /// waits for them, and the reads can do without. Whether they are. The
     /// first look of a fill comes ahead of the first block it reads.
@@ -1207,6 +1231,7 @@ impl Reader {
         self.set_cache_bytes(0);
         self.fs().fill_owed.set(false);
         self.fs().built.borrow_mut().clear();
+        self.fs().settle_built_at.borrow_mut().clear();
         self.fs().pending.borrow_mut().clear();
         self.fs().pending_frozen.borrow_mut().clear();
     }
@@ -1778,10 +1803,40 @@ impl Reader {
     /// handle's own line, as its other statistics are, and nothing at all
     /// without the option.
     pub(super) fn count_unshaped(&self) {
+        // The seal of a flush that is answered ahead of its syncs makes the
+        // store's first partition, so every read it is asked for by is here.
+        if self.shared.copy_ask.load(AtomicOrdering::Relaxed) == COPY_OPEN {
+            self.ask_copy();
+        }
         if self.merge_asks == 0 {
             return;
         }
         self.merge_asked();
+    }
+
+    /// A read over the table of a flush answered ahead of its segments' syncs:
+    /// the handle's `COPY_ASKS`th has the segment work give the readers the
+    /// segments from a copy in memory (`Maint::open_front`), where the rest
+    /// would go on over the table for as long as the device takes. A load
+    /// nobody reads after asks for none and pays for none.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn ask_copy(&self) {
+        let n = self.copy_reads.get() + 1;
+        self.copy_reads.set(n % COPY_ASKS);
+        if n < COPY_ASKS {
+            return;
+        }
+        let ask = &self.shared.copy_ask;
+        let asked = ask.compare_exchange(
+            COPY_OPEN,
+            COPY_ASKED,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Relaxed,
+        );
+        if let (Ok(_), Some(t)) = (asked, self.shared.maint_thread.get()) {
+            t.unpark();
+        }
     }
 
     /// What `count_unshaped` asks of a scan the block cache did not serve,
@@ -3591,19 +3646,23 @@ impl Reader {
     /// store's blocks, which no shed could take more than one each of, so
     /// a prune leaves at most half of what calls the next.
     pub(super) fn prune_settle_built(&self) {
-        let np = self.segs().partition_point(|s| s.level > 0);
         let blocks = self.state().part_totals.blocks;
-        let mut list = self.fs().settle_built_at.borrow_mut();
-        if list.len() <= SETTLE_BUILT_LIST.max(2 * blocks) {
-            return;
+        if self.fs().settle_built_at.borrow().len() > SETTLE_BUILT_LIST.max(2 * blocks) {
+            self.keep_unwalked();
         }
+    }
+
+    /// The list (`settle_built_at`) cut to what a shed could take, by the
+    /// tables its places are of, and sorted by them.
+    pub(super) fn keep_unwalked(&self) {
+        let mut list = self.fs().settle_built_at.borrow_mut();
         let tables = self.fs().tables.borrow();
         list.retain(|&(pi, b, tick)| {
-            let (pi, b) = (pi as usize, b as usize);
-            pi < np
-                && tables[pi].borrow().as_ref().is_some_and(|t| {
-                    b < t.slots.len() && t.slots[b].is_some() && t.touched[b] <= tick
-                })
+            let table = tables[pi as usize].borrow();
+            table.as_ref().is_some_and(|t| {
+                let b = b as usize;
+                b < t.slots.len() && t.slots[b].is_some() && t.touched[b] <= tick
+            })
         });
         list.sort_unstable();
         list.dedup_by_key(|e| (e.0, e.1));
@@ -3710,20 +3769,23 @@ impl Reader {
     }
 
     /// The forms the fills built that no scan has walked since, shed: the
-    /// room they were built in has gone.
+    /// room they were built in has gone. The commit that finds it gone asks
+    /// before it reads the log, so a landing may have published a state the
+    /// tables are not carried to yet: the list's places are the tables', and
+    /// what is published of a form is withdrawn at the place its partition
+    /// has in the state now.
     pub(super) fn shed_settle_built(&self) {
+        self.keep_unwalked();
         let list = std::mem::take(&mut *self.fs().settle_built_at.borrow_mut());
-        let np = self.segs().partition_point(|s| s.level > 0);
         let tables = self.fs().tables.borrow();
-        for (pi, b, tick) in list {
+        let st = self.state();
+        for (pi, b, _) in list {
             let (pi, b) = (pi as usize, b as usize);
-            if pi >= np {
-                continue;
-            }
             let mut held = tables[pi].borrow_mut();
-            let Some(table) = held.as_mut() else { continue };
-            if b < table.slots.len() && table.slots[b].is_some() && table.touched[b] <= tick {
-                self.unlist(pi, b, table);
+            let table = held.as_mut().expect("kept with its table");
+            let now = place_of_layout(st, pi, table).unwrap_or(usize::MAX);
+            if let Some((form, _)) = self.unlist_kept(pi, b, table, false) {
+                self.let_go(now, b, &form, table);
                 self.fs().settle_shed.set(self.fs().settle_shed.get() + 1);
             }
         }
@@ -3899,6 +3961,8 @@ impl Reader {
                             Err(e) if self.block_not_made(table, b, &e) => continue,
                             Err(_) => return false,
                         };
+                        #[cfg(test)]
+                        super::table_ends::form_copied(seg.raw().key_at(lo));
                         // Held to a copy built from the sources, whatever
                         // the overlay's size there: a form kept across its
                         // partition's rewrite
@@ -3907,7 +3971,10 @@ impl Reader {
                         // having folded them in, and holds an entry of no
                         // values for a key the merge dropped, which the
                         // sources have no key for at all; such a copy is
-                        // held to what the two emit.
+                        // held to what the two emit. Nor where a batch the
+                        // pass filed was dropped meanwhile, which the form
+                        // holds and the sources no longer do
+                        // (`Reader::batch_dropped_in`).
                         #[cfg(debug_assertions)]
                         if let Some(copied) = &copied {
                             let again = ctx
@@ -3915,7 +3982,8 @@ impl Reader {
                                 .expect("the block just read");
                             debug_assert!(
                                 copied.agrees(&again)
-                                    || (self.opts.rebase_recuts_sparse() && copied.emits_as(&again)),
+                                    || (self.opts.rebase_recuts_sparse() && copied.emits_as(&again))
+                                    || self.batch_dropped_in(seg, b),
                                 "a copy from the form disagrees with the build from the sources: block {b}, {}",
                                 copied.disagreement(&again)
                             );
@@ -4864,6 +4932,39 @@ impl Reader {
     ) -> usize {
         self.unlist_kept(p, b, table, retract)
             .map_or(0, |(_, bytes)| bytes)
+    }
+
+    /// Whether a batch that wrote a key of block `b` was taken out of the
+    /// live table since this handle read its log, or one is being taken out:
+    /// where the block's form holds what its sources no longer do. The upkeep
+    /// files a batch while its commit syncs, and a sync that fails puts the
+    /// batch's heads back and logs its keys again (`MemTable::unlink_staged`),
+    /// which the lone key's run in `patch_block` is excused for by its head.
+    ///
+    /// No read takes such a form. It is published at the batch's own
+    /// position, past every commit before the batch and short of the keys
+    /// logged again: a handle takes the forms at its own position alone
+    /// (`scan_blocks`) and none published past it (`canonical`), a snapshot
+    /// none published past its own (`adopt_published`), and the writer has
+    /// the upkeep home and reads the log first. Nor does a commit follow a
+    /// sync that failed (`Db::sync_failed`). A checked build's, asked where
+    /// the two differ.
+    #[cfg(debug_assertions)]
+    fn batch_dropped_in(&self, seg: &Seg, b: usize) -> bool {
+        let mem = self.mem();
+        // The word first: raised before a head moves, and lowered once the
+        // position past the keys is said.
+        if mem.dropping.load(AtomicOrdering::SeqCst) {
+            return true;
+        }
+        let Ok((lo, hi)) = self.block_bounds(seg, b) else {
+            return false;
+        };
+        let to = mem.put_back_to.load(AtomicOrdering::Acquire);
+        (self.fs().log_seen.get()..to).any(|i| {
+            let k = mem.key_of(mem.entry(mem.log_at(i).0));
+            lo.as_deref().is_none_or(|lo| k >= lo) && hi.as_deref().is_none_or(|hi| k < hi)
+        })
     }
 
     /// The form of block `b` unlisted for the copy that takes its place, and

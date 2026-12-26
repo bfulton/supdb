@@ -3703,17 +3703,20 @@ impl FlatIndex {
 
     /// The value at `rank` where its record is a compact one of one fixed
     /// value, the common one, and whether a delete stands before it: known by
-    /// one compare, with none of what the others are asked. `None` is any
-    /// other record, and one that does not read, which `at_full_in` tells
-    /// apart.
+    /// one compare, with none of what the others are asked, against the regions
+    /// `at_full_in` takes. `None` is any other record, and one that does not
+    /// read, which `at_full_in` tells apart.
     #[cfg(not(target_family = "wasm"))]
     #[inline(always)]
-    pub(crate) fn one_value_at<'a>(&self, sec: &'a [u8], rank: usize) -> Option<(&'a [u8], bool)> {
+    pub(crate) fn one_value_in<'a>(
+        &self,
+        recs: &'a [u8],
+        dir: &'a [u8],
+        rank: usize,
+    ) -> Option<(&'a [u8], bool)> {
         if rank >= self.nkeys {
             return None;
         }
-        let recs = sec.part(self.recs.0, self.recs.1)?;
-        let dir = sec.part(self.dir.0, self.dir.1)?;
         let off = dir.u32_at(rank * 4)? as usize;
         // Each pair of halves out of one load.
         let head = recs.u32_at(off)?;
@@ -4373,12 +4376,13 @@ mod compact_tests {
         let wrote = sec.len();
         let sec = as_in_file(&sec);
         let ix = FlatIndex::parse(&sec).unwrap();
+        let (recs, dir) = ix.regions(&sec[..]).unwrap();
         for (rank, (lens, tomb)) in shapes.iter().enumerate() {
             let common = lens.len() == 1 && (1..COMPACT_RUN as u32).contains(&lens[0]);
             let want = common.then_some((tails[rank], *tomb));
-            assert_eq!(ix.one_value_at(&sec, rank), want, "{lens:?} {tomb}");
+            assert_eq!(ix.one_value_in(recs, dir, rank), want, "{lens:?} {tomb}");
         }
-        assert_eq!(ix.one_value_at(&sec, shapes.len()), None);
+        assert_eq!(ix.one_value_in(recs, dir, shapes.len()), None);
 
         let (mut answered, mut refused) = (0, 0);
         let regions = [ix.dir, ix.recs].map(|(at, len)| at..at + len);
@@ -4393,7 +4397,7 @@ mod compact_tests {
                 let (recs, dir) = ix.regions(&sec[..]).unwrap();
                 for rank in 0..shapes.len() {
                     let whole = ix.at_full_in(recs, dir, rank);
-                    let Some((v, cuts)) = ix.one_value_at(&sec, rank) else {
+                    let Some((v, cuts)) = ix.one_value_in(recs, dir, rank) else {
                         refused += u32::from(whole.is_none());
                         continue;
                     };
@@ -4900,7 +4904,7 @@ mod tests {
 // ------------------------------------------------------------ block table --
 
 /// "SBLK", little-endian.
-const BLK_MAGIC: u32 = 0x4B4C_4253;
+pub(crate) const BLK_MAGIC: u32 = 0x4B4C_4253;
 /// Header, padded so the first entry lands 8-aligned.
 const BLK_HEADER: usize = 16;
 
@@ -5148,6 +5152,17 @@ impl MappedBlocks {
             || self.chunk_crc(sec, i, 0) == Some(crate::block::crc32(entry))
     }
 
+    /// `entry_holds`, of an entry that says it has a checksum: what is asked
+    /// of one this release wrote, whose every entry has its own or its
+    /// chunks'.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn entry_vouched<'a, S: Sect<'a>>(&self, sec: S, i: usize) -> bool {
+        let flags = sec
+            .range(0, sec.size())
+            .and_then(|s| s.get(self.off + i * BLK_ENTRY + FLAGS_AT));
+        flags.is_some_and(|f| f & ENTRY_SUM != 0) && self.entry_holds(sec, i)
+    }
+
     /// The entry at `i`, read out of `sec`.
     ///
     /// Bounds are re-checked against the slice rather than trusted from
@@ -5255,6 +5270,24 @@ mod block_tests {
             );
         }
         assert!(m.get(&sec[..], blocks.len()).is_none());
+    }
+
+    /// An entry is vouched for by its own checksum and by nothing less: one
+    /// that no longer says it has one holds, as an older release's does, and
+    /// is not vouched for.
+    #[test]
+    fn an_entry_that_lost_its_flag_is_not_vouched_for() {
+        let blocks = corpus(4);
+        let mut sec = as_in_file(&encode_blocks(&blocks, &crc_rows(4))).to_vec();
+        let m = MappedBlocks::parse(&sec).expect("parse");
+        assert!(!blocks[1].chunk_crc, "premise: a checksum of its own");
+        assert!(m.entry_vouched(&sec[..], 1));
+        sec[BLK_HEADER + BLK_ENTRY + FLAGS_AT] &= !ENTRY_SUM;
+        assert!(m.entry_holds(&sec[..], 1) && !m.entry_vouched(&sec[..], 1));
+        sec[BLK_HEADER + BLK_ENTRY + FLAGS_AT] |= ENTRY_SUM;
+        sec[BLK_HEADER + BLK_ENTRY] ^= 1;
+        assert!(!m.entry_vouched(&sec[..], 1), "its bytes changed");
+        assert!(!m.entry_vouched(&sec[..], 4), "past the table");
     }
 
     /// Why `BlockRec` exists rather than mapping `BlockLoc` directly: a damaged
