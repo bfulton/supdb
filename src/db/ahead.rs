@@ -57,7 +57,7 @@ impl<T> IdCache<T> {
 
     /// A test's: nothing cached from here on. What was is leaked, for a
     /// reader that has it.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux", feature = "cipher", feature = "testing"))]
     pub(super) fn forget(&self) {
         self.head
             .store(std::ptr::null_mut(), AtomicOrdering::Release);

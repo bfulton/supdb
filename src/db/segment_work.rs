@@ -655,10 +655,9 @@ pub(super) struct SealJob {
     /// thread's return, as a strict drain's is.
     pub(super) early_hint: bool,
     /// The seal of a drain that is to be answered ahead of the segments'
-    /// syncs (`Db::answers_unsynced`), a table's and never a run's, said at
-    /// the hand-over: the drain asks for its answer only once it has synced
-    /// what it owes the log, and on a device slow to that the loop has opened
-    /// the segments before.
+    /// syncs (`Db::answers_unsynced`), said at the hand-over: the drain asks
+    /// for its answer only once it has synced what it owes the log, and on
+    /// a device slow to that the loop has opened the segments before.
     pub(super) early_due: bool,
     /// The log held frames not yet synced when the seal was handed over:
     /// a drain of such a seal is answered only behind a durable slot,
@@ -1294,6 +1293,9 @@ pub(super) enum AskedInto {
 /// its own handle pins what it reads, so the writer need not be the thread
 /// that runs it.
 pub(super) struct Maint {
+    /// The ordered indexes the last flush left owed are to be written
+    /// (`Maint::indexes_look`).
+    pub(super) indexes_due: bool,
     /// Its view of the store: a slot of the engine's own, pinned for each
     /// of its operations as the writer's is, and tables of its own it
     /// never fills.

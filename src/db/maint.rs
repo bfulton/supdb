@@ -81,6 +81,7 @@ impl Maint {
             self.one_look(false);
             self.second_look(rx);
             self.sweep_spares();
+            self.indexes_look();
             self.unlink_owed();
             self.run_spare_look();
             std::thread::park_timeout(self.poll_floor());
@@ -169,6 +170,7 @@ impl Maint {
                 drop(op);
             }
             MaintJob::Ask(ask, reply) => {
+                let drained = matches!(ask, MaintAsk::Drain { .. });
                 let out = self.answer(ask);
                 // A failed sync or barrier kept here, before this thread
                 // writes anything more or the writer reads the answer
@@ -187,6 +189,10 @@ impl Maint {
                 if let Err(e) = self.sync_owed_slot(true) {
                     self.post(e);
                 }
+                // The indexes its landings owe too, or once the merges it
+                // started have taken in what they do.
+                self.indexes_due = drained;
+                self.indexes_look();
             }
             #[cfg(feature = "testing")]
             MaintJob::Pause(..) => unreachable!("taken by the loop, before a pin"),
@@ -195,6 +201,23 @@ impl Maint {
                 panic!("a test's panic of the segment work (Db::panic_segment_work)")
             }
         }
+    }
+
+    /// The indexes owed written since a flush was answered, once nothing in
+    /// flight may take a segment of theirs away unwritten.
+    fn indexes_look(&mut self) {
+        if self.indexes_due && self.sealing.is_empty() && self.compacting.is_empty() {
+            self.indexes_due = false;
+            self.pay_indexes();
+        }
+    }
+
+    fn pay_indexes(&mut self) {
+        let live = {
+            let _op = self.op();
+            self.live_names()
+        };
+        owed::pay(&self.dir, &live);
     }
 
     /// The builds at the merges' finishes and the crossing's rewarm waited
@@ -255,7 +278,9 @@ impl Maint {
                 self.join_z_finishes();
                 self.z_join_asks();
                 self.z_raw_settle();
-                self.sync_owed_slot(true)
+                self.sync_owed_slot(true)?;
+                self.pay_indexes();
+                Ok(())
             }
             MaintAsk::Checkpoint(dest) => {
                 // Every seal landed and durable, and the slot a drain left
@@ -263,6 +288,7 @@ impl Maint {
                 // nothing lands while this thread links it.
                 self.join_seal(false)?;
                 self.sync_owed_slot(true)?;
+                self.pay_indexes();
                 // The checkpoint's own syncs are of the caller's directory:
                 // a failed one lost nothing of the store's and is the
                 // checkpoint's answer, once (`vault::unmarked`), where a
@@ -949,9 +975,9 @@ impl Maint {
     /// Everything of the front seal's readable landing that shows nothing
     /// to a reader, made once its segments are in place and beside their
     /// syncs: the segments opened, over pages the kernel still holds, and
-    /// their names in the directory synced. Where a table's flush is answered
-    /// ahead of that the names' sync goes to a thread (`names_begin`), so that
-    /// a read which asks for the segments from memory (`Reader::ask_copy`) does not
+    /// their names in the directory synced. Where a flush is answered ahead of
+    /// that the names' sync goes to a thread (`names_begin`), so that a read
+    /// which asks for the segments from memory (`Reader::ask_copy`) does not
     /// wait for the device: they are then opened again, copied
     /// (`landing_copy`), and published ahead of it.
     /// Dropped where a sync of the segments fails before they are
@@ -1026,9 +1052,13 @@ impl Maint {
             let seg = self.dir.join(name);
             let ord = Db::ord_name_for(name)?;
             // Under its temp name until its sync has answered.
-            let tmp = vault::len(self.dir.join(format!("{ord}.tmp")));
-            bytes +=
-                vault::len(seg).ok()? + tmp.or_else(|_| vault::len(self.dir.join(ord))).ok()?;
+            let ord = match owed::len(&self.dir.join(&ord)) {
+                Some(n) => n,
+                None => vault::len(self.dir.join(format!("{ord}.tmp")))
+                    .or_else(|_| vault::len(self.dir.join(ord)))
+                    .ok()?,
+            };
+            bytes += vault::len(seg).ok()? + ord;
         }
         let bytes = usize::try_from(bytes).ok()?;
         if bytes > self.opts.seal_bytes {
@@ -1357,6 +1387,8 @@ impl Maint {
         }
         self.join_finishes();
         let _ = self.sync_owed_slot(true);
+        self.pay_indexes();
+        owed::forget(&self.dir);
         self.one_look(true);
     }
 
@@ -1538,6 +1570,7 @@ impl Maint {
         }
         let now = std::time::Instant::now();
         Ok(Maint {
+            indexes_due: false,
             r,
             dir: dir.to_path_buf(),
             dir_held,
@@ -2149,9 +2182,6 @@ impl Maint {
             None
         };
         self.seal_landed = true;
-        if let Some(room) = &self.shared.table_pool.2 {
-            room.seal_pieces.store(names.len(), AtomicOrdering::Relaxed);
-        }
         self.publish_segs_with(segs, Some(table), fresh);
         self.shared.drain_steps.stamp(17);
         if self.shared.landing_owed.load(AtomicOrdering::Relaxed) {
@@ -3261,7 +3291,9 @@ impl Maint {
         };
         let claimed = live.binary_search(&fields).is_ok();
         if !claimed {
-            self.unlink_retired(self.dir.join(Db::ord_name(fields.0, fields.1)));
+            let ord = self.dir.join(Db::ord_name(fields.0, fields.1));
+            owed::drop_at(&ord);
+            self.unlink_retired(ord);
         }
         // A form file is named by the same two fields and claimed by the same
         // test: a promotion keeps them, so the retired name and the live one
@@ -3697,26 +3729,16 @@ impl Maint {
     /// merged eleven times each while the others stood at 40 and 58
     /// pieces. A store that keeps up merges in the order it did: its due
     /// ranges hold the trigger's count, and the tie is the lowest key's.
-    ///
-    /// Past the pieces the room allows, where the writer waits for the merge
-    /// to land (`Db::pieces_over`), no more ranges than give back the pieces a
-    /// seal adds (`pieces_wanted`): what the writer waits for, and the
-    /// shortest merge that ends its wait.
     pub(super) fn cap_due(&self, due: Vec<Fence>) -> Vec<Fence> {
         let cap = self.opts.merge_bytes_cap();
         if cap == 0 || !self.opts.merge_chains() || due.len() <= 1 {
             return due;
         }
-        let (from, held) = self.most_pieces(&due);
-        let wanted = self.pieces_wanted();
+        let from = self.most_pieces(&due);
         let parts = &self.segs()[..self.segs().partition_point(|s| s.level > 0)];
         let mut taken: Vec<Fence> = Vec::new();
         let mut bytes = 0u64;
-        let mut gives = 0usize;
-        for (f, n) in due.into_iter().zip(held).skip(from) {
-            if gives >= wanted {
-                break;
-            }
+        for f in due.into_iter().skip(from) {
             let size = part_at(parts, &f.0, &f.1)
                 .and_then(|i| vault::len(self.dir.join(&parts[i].name)).ok())
                 .unwrap_or(0);
@@ -3724,32 +3746,15 @@ impl Maint {
                 break;
             }
             bytes = bytes.saturating_add(size);
-            gives += n;
             taken.push(f);
         }
         taken
     }
 
-    /// The pieces after which a merge takes no further range: those the last
-    /// seal added, where more stand than the room allows, and no bound
-    /// otherwise.
-    fn pieces_wanted(&self) -> usize {
-        match &self.shared.table_pool.2 {
-            Some(room)
-                if pieces_standing(self.segs())
-                    > room.piece_allow.load(AtomicOrdering::Relaxed) =>
-            {
-                room.seal_pieces.load(AtomicOrdering::Relaxed).max(1)
-            }
-            _ => usize::MAX,
-        }
-    }
-
     /// Which of `due`, the due ranges in key order, holds the most pieces
-    /// cut at its fences, the first of those that hold as many, and how many
-    /// each holds. One walk of the pieces, each found among the ranges by its
-    /// lower fence.
-    pub(super) fn most_pieces(&self, due: &[Fence]) -> (usize, Vec<usize>) {
+    /// cut at its fences: the first of those that hold as many. One walk
+    /// of the pieces, each found among the ranges by its lower fence.
+    pub(super) fn most_pieces(&self, due: &[Fence]) -> usize {
         // The search below is by the lower fence, and the tie is the
         // lowest key's: both rest on the ranges' order.
         debug_assert!(due.windows(2).all(|w| w[0].0 < w[1].0));
@@ -3762,7 +3767,7 @@ impl Maint {
             }
         }
         let most = held.iter().copied().max().unwrap_or(0);
-        (held.iter().position(|&n| n == most).unwrap_or(0), held)
+        held.iter().position(|&n| n == most).unwrap_or(0)
     }
 
     /// Try to promote the aligned pieces of each of `due`'s ranges instead

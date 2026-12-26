@@ -569,16 +569,6 @@ pub(super) struct Room {
     /// the top last read or `SEAL_CAP_FLOOR` where that is more, at
     /// `vault::piece_standing_bytes` a piece; `usize::MAX` with no top.
     pub(super) piece_allow: AtomicUsize,
-    /// The pieces the last seal to land added: what the next is taken to
-    /// add, by the writer that pays the merges for as many (`PiecesOwed`)
-    /// and by the merge that gives them back (`Maint::cap_due`).
-    pub(super) seal_pieces: AtomicUsize,
-    /// The pieces the merges that landed gave back and the time they took
-    /// from their start to their landing, each merge's beside half of what
-    /// stood before it: twice what a merge gives back, about, and what a
-    /// piece takes (`Room::merged`).
-    pub(super) merged_pieces: AtomicU64,
-    pub(super) merged_ns: AtomicU64,
     /// The readings with the fewest pieces standing and the most, each
     /// with what the others and the kernel held at it: the store's own
     /// estimate of a piece's standing cost, for the census, beside the
@@ -622,51 +612,6 @@ pub(super) struct Room {
     pub(super) ordered_again: AtomicUsize,
 }
 
-/// What the writer waits for once more pieces stand than the room allows
-/// (`Db::pieces_over`), taken once, at the wait's start. The allowance moves
-/// with the live table's top: read again at each look, one that fell in the
-/// wait held the writer to several merges' landings where it had begun by
-/// waiting for one.
-pub(super) struct PiecesOwed {
-    /// The pieces allowed as the wait began: none is owed with these standing.
-    pub(super) allow: usize,
-    /// The pieces past which the time paid is not enough: the allowance and
-    /// what two merges give back.
-    pub(super) stop: usize,
-    /// When the merges will have taken the time a seal's pieces take them,
-    /// from the seal before.
-    pub(super) until: std::time::Instant,
-    /// The pieces one seal adds.
-    pub(super) seal: usize,
-    /// The pieces standing as the wait began, with those the tables then
-    /// frozen will add.
-    pub(super) from: usize,
-}
-
-impl PiecesOwed {
-    /// Whether the seal the writer is about to hand is paid for, `pieces`
-    /// standing now and `frozen` tables still to land: by the time, short of
-    /// the stop, and otherwise by the pieces the merges have taken, as many
-    /// as it adds. A table that lands in the wait is counted on both sides of
-    /// it, and neither ends the wait nor lengthens it.
-    pub(super) fn paid(&self, pieces: usize, frozen: usize) -> bool {
-        let standing = pieces + frozen * self.seal;
-        standing + self.seal <= self.from
-            || (standing <= self.stop && std::time::Instant::now() >= self.until)
-    }
-
-    /// How long a wait parks: `floor`, or until its time is up. Past it the
-    /// wait is for the pieces, which a landing takes.
-    pub(super) fn park(
-        owed: Option<&PiecesOwed>,
-        floor: std::time::Duration,
-    ) -> std::time::Duration {
-        owed.map(|o| o.until.saturating_duration_since(std::time::Instant::now()))
-            .filter(|left| !left.is_zero())
-            .map_or(floor, |left| floor.min(left))
-    }
-}
-
 /// The level-0 pieces among `segs`, the partitions first.
 pub(super) fn pieces_standing(segs: &[std::sync::Arc<Seg>]) -> usize {
     segs.len() - segs.partition_point(|s| s.level > 0)
@@ -690,9 +635,6 @@ impl Default for Room {
             landings: AtomicU64::new(0),
             fell: std::sync::atomic::AtomicBool::new(false),
             piece_allow: AtomicUsize::new(usize::MAX),
-            seal_pieces: AtomicUsize::new(0),
-            merged_pieces: AtomicU64::new(0),
-            merged_ns: AtomicU64::new(0),
             lo_pieces: AtomicUsize::new(usize::MAX),
             lo_held: AtomicU64::new(0),
             hi_pieces: AtomicUsize::new(0),
@@ -770,52 +712,6 @@ impl Room {
         }
         if top < SEAL_CAP_FLOOR {
             self.under_floor.fetch_add(1, AtomicOrdering::Relaxed);
-        }
-    }
-
-    /// A merge that landed `pieces` lighter after `ns`, taken into what a
-    /// piece takes. Half of what stood before is kept: one that gave back a
-    /// piece or two for the bytes of a whole partition says little of the
-    /// next, and priced by it alone a seal would wait for landings.
-    pub(super) fn merged(&self, pieces: u64, ns: u64) {
-        let at = AtomicOrdering::Relaxed;
-        self.merged_pieces
-            .store(self.merged_pieces.load(at) / 2 + pieces, at);
-        self.merged_ns.store(self.merged_ns.load(at) / 2 + ns, at);
-    }
-
-    /// What a piece takes the merges, nanoseconds: nothing before one has
-    /// landed, when they give back nothing either and the stop is the
-    /// allowance itself (`Room::owed`).
-    pub(super) fn piece_ns(&self) -> u64 {
-        let at = AtomicOrdering::Relaxed;
-        self.merged_ns.load(at) / self.merged_pieces.load(at).max(1)
-    }
-
-    /// The wait begun by a writer that finds `pieces` standing, `frozen`
-    /// tables still to land and `allow` allowed, which handed the seal before
-    /// at `handed`, a piece taking the merges `piece_ns`: more by as much as
-    /// the pieces are past what is allowed, so that they fall back to it.
-    pub(super) fn owed(
-        &self,
-        allow: usize,
-        pieces: usize,
-        frozen: usize,
-        piece_ns: u64,
-        handed: Option<std::time::Instant>,
-    ) -> PiecesOwed {
-        let at = AtomicOrdering::Relaxed;
-        let seal = self.seal_pieces.load(at).max(1);
-        let gives = usize::try_from(self.merged_pieces.load(at)).unwrap_or(usize::MAX);
-        let past = pieces as f64 / allow.max(1) as f64;
-        let handed = handed.unwrap_or_else(std::time::Instant::now);
-        let price = std::time::Duration::from_nanos((piece_ns as f64 * seal as f64 * past) as u64);
-        PiecesOwed {
-            allow,
-            stop: allow.saturating_add(gives),
-            until: handed.checked_add(price).unwrap_or(handed),
-            seal,
-            from: pieces + frozen * seal,
         }
     }
 

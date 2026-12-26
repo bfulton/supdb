@@ -5088,7 +5088,7 @@ impl Supdb {
 }
 
 /// The longest value `consume` copies into its fixed buffer; a longer one
-/// goes through the thread's `Sink`.
+/// goes through the thread's vector.
 const SINK_FIXED: usize = 256;
 const _: () = assert!(crate::run::VALUE_SIZE <= SINK_FIXED);
 
@@ -5100,7 +5100,7 @@ thread_local! {
         const { std::cell::UnsafeCell::new([0u8; SINK_FIXED]) };
     /// The same for a value longer than `SINK_FIXED`: reused across calls,
     /// so no call allocates once the first has grown it.
-    static SINK: std::cell::RefCell<crate::sink::Sink> = const { std::cell::RefCell::new(crate::sink::Sink::new()) };
+    static SINK: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Consume a value as a caller does: every byte copied out, into this
@@ -5147,7 +5147,7 @@ fn consume(v: &[u8]) -> usize {
 }
 
 /// `consume` for a value that is not the suite's size: at its own length
-/// into the fixed buffer where it fits, and into the thread's `Sink` past
+/// into the fixed buffer where it fits, and into the thread's vector past
 /// that. Apart from the suite's case, so that one stays a branch and a few
 /// moves where it is inlined.
 #[inline(never)]
@@ -5165,8 +5165,9 @@ fn consume_any(v: &[u8]) {
     } else {
         SINK.with(|s| {
             let mut s = s.borrow_mut();
-            s.take(v);
-            std::hint::black_box(s.holds());
+            s.clear();
+            s.extend_from_slice(v);
+            std::hint::black_box(s.as_slice());
         });
     }
 }
@@ -5185,7 +5186,7 @@ fn sink_holds(v: &[u8]) -> bool {
         // of `consume` in flight.
         SINK_BUF.with(|s| unsafe { (&(*s.get()))[..v.len()] == *v })
     } else {
-        SINK.with(|s| s.borrow().holds() == v)
+        SINK.with(|s| s.borrow().as_slice() == v)
     }
 }
 
@@ -12420,7 +12421,7 @@ mod tests {
 
     /// A consumed value is in the thread's buffer afterwards, every byte of
     /// it, at the suite's length, at the lengths either side of it and of
-    /// the fixed buffer's end, and past that through the `Sink`; and a
+    /// the fixed buffer's end, and past that through the vector; and a
     /// second value of the same length replaces the first, so the check is
     /// of this call's copy and not of what the last one left. A `consume`
     /// that copied nothing would post a rate like any other, which is what
@@ -12454,70 +12455,6 @@ mod tests {
         consume(&short);
         assert!(sink_holds(&short));
         assert!(!sink_holds(&long[..n / 2]));
-    }
-
-    /// A long value's buffer starts where the pass's place says, on every
-    /// thread, whatever the thread allocated before and however the buffer
-    /// grows, and moves with the place: in the suite's buffer and in the first
-    /// engine's library's own.
-    #[test]
-    fn a_long_value_is_copied_to_the_place_the_pass_has() {
-        // A process of its own: the place is the process's.
-        const CHILD: &str = "SUPDB_TEST_SINK_PLACE";
-        if std::env::var_os(CHILD).is_none() {
-            let name = "engines::tests::a_long_value_is_copied_to_the_place_the_pass_has";
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", name, "--nocapture"])
-                .env(CHILD, "1")
-                .output()
-                .unwrap();
-            let said = String::from_utf8_lossy(&out.stdout);
-            assert!(
-                out.status.success() && said.contains("every place"),
-                "{said}\n{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            return;
-        }
-        let root = std::env::temp_dir().join(format!("supdb-bench-sink-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        let mut v0 = crate::v0::V0::create(&root, "supdb-v0held", false).unwrap();
-        let lens = [SINK_FIXED + 1, 1024, 5000, 300, 200_000];
-        let value = |len: usize| vec![len as u8; len];
-        for len in lens {
-            v0.write_batch(&[(&len.to_be_bytes()[..], &value(len)[..])])
-                .unwrap();
-        }
-        v0.sync().unwrap();
-        let ours = move |place: usize| {
-            for len in lens {
-                consume(&value(len));
-                assert!(sink_holds(&value(len)));
-                let at = SINK.with(|s| s.borrow().holds().as_ptr() as usize);
-                assert_eq!(at % 4096, place, "{len} bytes");
-            }
-        };
-        for place in [0, 16, 1024, 3376, 4080] {
-            crate::sink::start_at(place);
-            ours(place);
-            for before in [16, 1000, 5008] {
-                std::thread::spawn(move || {
-                    let _first = std::hint::black_box(vec![0u8; before]);
-                    ours(place);
-                })
-                .join()
-                .unwrap();
-            }
-            crate::v0::place_sink().unwrap();
-            for len in lens {
-                assert_eq!(v0.get(&len.to_be_bytes()).unwrap(), len);
-                assert!(crate::v0::sink_holds(&value(len)).unwrap());
-                assert_eq!(crate::v0::sink_at().unwrap() % 4096, place, "{len} bytes");
-            }
-        }
-        drop(v0);
-        let _ = std::fs::remove_dir_all(&root);
-        println!("\nevery place");
     }
 
     /// `supdb-held` is `supdb-ingest` with its log held in the process

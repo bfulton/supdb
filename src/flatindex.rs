@@ -5278,7 +5278,7 @@ mod block_tests {
     #[test]
     fn an_entry_that_lost_its_flag_is_not_vouched_for() {
         let blocks = corpus(4);
-        let mut sec = as_in_file(&encode_blocks(&blocks, &crc_rows(4)));
+        let mut sec = as_in_file(&encode_blocks(&blocks, &crc_rows(4))).to_vec();
         let m = MappedBlocks::parse(&sec).expect("parse");
         assert!(!blocks[1].chunk_crc, "premise: a checksum of its own");
         assert!(m.entry_vouched(&sec[..], 1));

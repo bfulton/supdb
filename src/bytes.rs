@@ -608,6 +608,8 @@ enum Own {
 #[cfg(not(target_family = "wasm"))]
 struct Mapped {
     map: memmap2::Mmap,
+    /// Memory whose file has since been put in its place (`file_over`).
+    filed: std::sync::atomic::AtomicBool,
     /// What a mapping of part of a file holds on for as long as it stands
     /// (`MmapBytes::from_map_held`), behind `map` and so dropped once the
     /// mapping has gone. Beside the kind and no kind of its own: a mapped
@@ -1011,6 +1013,27 @@ impl MmapBytes {
         false
     }
 
+    /// Whether what is lent is memory with no file behind it (`from_memory`).
+    pub(crate) fn no_file(&self) -> bool {
+        self.fileless
+            && match &self.own {
+                Own::Map(m) => !m.filed.load(std::sync::atomic::Ordering::Acquire),
+                Own::Paged(_) => true,
+            }
+    }
+
+    /// A mapping's bytes whole, of memory with no file behind it.
+    pub(crate) fn whole(&self) -> &[u8] {
+        debug_assert!(self.fileless, "memory of the store's own");
+        // SAFETY: `ptr` and `lend` are the mapping `own` keeps, which nothing
+        // writes.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.lend as usize) }
+    }
+
+    pub(crate) fn len_whole(&self) -> usize {
+        self.lend as usize
+    }
+
     /// `charge` kept for as long as the copy stands, where one does.
     pub(crate) fn charge_copy(&self, charge: &std::sync::Arc<dyn MapHeld>) {
         #[cfg(target_os = "linux")]
@@ -1049,8 +1072,45 @@ impl MmapBytes {
             let Some(b) = file.take() else {
                 return;
             };
+            *file = MmapBytes::move_over(self.ptr, b);
+        }
+    }
+
+    /// The file at `path`, which holds what this memory does and is synced,
+    /// put in the memory's place under every borrow into it and every
+    /// mapping that shares it, as `file_back` puts a copy's: the memory
+    /// stands where the kernel refuses.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn file_over(&self, path: &std::path::Path) -> Result<()> {
+        let Own::Map(own) = &self.own else {
+            return Ok(());
+        };
+        let (file, map) = MmapBytes::store_map(path)?;
+        if !self.no_file() || map.len() != own.map.len() {
+            return Err(std::io::Error::other("no memory of the file's length"));
+        }
+        let b = Behind {
+            file,
+            map,
+            charge: None,
+        };
+        if MmapBytes::move_over(self.ptr, b).is_none() {
+            own.filed.store(true, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn file_over(&self, _: &std::path::Path) -> Result<()> {
+        Ok(())
+    }
+
+    /// `b`'s mapping moved to `ptr`, over as many bytes of memory that hold
+    /// what it does (`file_back`); handed back where the memory stands.
+    #[cfg(target_os = "linux")]
+    fn move_over(ptr: *const u8, b: Behind) -> Option<Behind> {
+        {
             let (from, len) = (b.map.as_ptr() as *mut libc::c_void, b.map.len());
-            let to = self.ptr as *mut libc::c_void;
+            let to = ptr as *mut libc::c_void;
             #[cfg(test)]
             let refused = MOVE_REFUSED.take();
             #[cfg(not(test))]
@@ -1082,13 +1142,12 @@ impl MmapBytes {
             };
             if at != libc::MAP_FAILED {
                 std::mem::forget(b.map);
-                return;
+                return None;
             }
             // SAFETY: a question of the range, which writes nothing: `ENOMEM`
             // where part of it is mapped by nothing.
             if unsafe { libc::msync(to, len, libc::MS_ASYNC) } == 0 {
-                *file = Some(b);
-                return;
+                return Some(b);
             }
             use std::os::fd::AsRawFd;
             // SAFETY: never over a mapping that stands there: the range is
@@ -1110,6 +1169,7 @@ impl MmapBytes {
                 );
                 std::process::abort();
             }
+            None
         }
     }
 
@@ -1118,7 +1178,11 @@ impl MmapBytes {
     /// every page is in memory, and the asks a reader makes ahead of its
     /// reads are not made. `open` tells the two apart.
     pub fn from_map(map: memmap2::Mmap) -> MmapBytes {
-        MmapBytes::over(std::sync::Arc::new(Mapped { map, _hold: None }))
+        MmapBytes::over(std::sync::Arc::new(Mapped {
+            map,
+            filed: Default::default(),
+            _hold: None,
+        }))
     }
 
     /// All of a mapped file, lent on the bounds check alone.
@@ -1181,6 +1245,7 @@ impl MmapBytes {
     pub(crate) fn from_map_held(map: memmap2::Mmap, held: Box<dyn MapHeld>) -> MmapBytes {
         MmapBytes::over(std::sync::Arc::new(Mapped {
             map,
+            filed: Default::default(),
             _hold: Some(held),
         }))
     }
@@ -1577,7 +1642,7 @@ impl Bytes for MmapBytes {
             p.forget(off, len);
             return;
         }
-        if self.fileless {
+        if self.no_file() {
             return;
         }
         // A copy's pages are the only ones there are until the file is in
@@ -1683,7 +1748,7 @@ impl Bytes for MmapBytes {
         Some(pages.iter().filter(|&&p| p).count() as f64 / pages.len() as f64)
     }
     fn advise_dontneed(&self) {
-        if self.fileless {
+        if self.no_file() {
             return;
         }
         // As `advise_dontneed_range`.

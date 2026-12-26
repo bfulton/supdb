@@ -11631,7 +11631,7 @@ fn every_step_of_a_flush_answered_on_its_runs_own_sync_reopens_to_what_it_promis
 }
 
 /// Each sync a flush answered on its run's own sync leaves behind the
-/// answer, failed by its file's name -- the segment's, its index's, the
+/// answer, failed in its turn -- the segment's, its index's, the
 /// directory's, the slot's: the flush had answered `Ok`, the failure is
 /// kept and answered by the calls after it, the run's file stands under its
 /// temp name, and a reopen past a power cut holds every commit.
@@ -11640,55 +11640,64 @@ fn a_sync_that_fails_behind_a_flush_answered_on_its_runs_own_sync_loses_nothing(
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     use std::sync::Arc;
     let opts = common::files(every(1 << 20));
-    for turn in ["direct-", "ord-", "directory", "manifest"] {
+    let mut turns = 0;
+    for turn in 0..50u64 {
         let d = scratch("drain-own-fails");
         let s = cutfs::watch(&[&d]);
         let mut db = Db::create(&d, opts.clone()).unwrap();
         ordered_commits(&mut db, 0, RUN).unwrap();
         db.hold_seal_sync(true);
         let _end = db.release_seal_after(std::time::Duration::from_secs(20));
-        // The first sync of that file by another thread than the writer, from
-        // the writer's presync on.
+        // The syncs of other threads than the writer's, from its presync on.
         // SAFETY: gettid reads this thread's id.
         let writer = unsafe { libc::syscall(libc::SYS_gettid) };
-        let hit = Arc::new(AtomicU64::new(0));
-        let h = hit.clone();
-        s.fault(Box::new(move |w, p| {
+        let (at, hit) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+        let (n, h) = (at.clone(), hit.clone());
+        s.fault(Box::new(move |w, _| {
             // SAFETY: as above.
             let other = unsafe { libc::syscall(libc::SYS_gettid) } != writer;
-            let it = match turn {
-                "directory" => a_dir_sync(w, p),
-                name => w.ends_with("sync") && named(p, name),
-            };
-            (other && it && h.fetch_add(1, SeqCst) == 0).then_some(libc::EIO)
+            let one = other && w.ends_with("sync") && n.fetch_add(1, SeqCst) == turn;
+            one.then(|| {
+                h.fetch_add(1, SeqCst);
+                libc::EIO
+            })
         }));
         let flushed = db.flush();
         let early = db.seal_waits().drains_early;
         db.hold_seal_sync(false);
-        assert!(flushed.is_ok(), "{turn}: {flushed:?}");
-        assert_eq!(early, 1, "{turn}: answered early");
+        assert!(flushed.is_ok(), "turn {turn}: {flushed:?}");
+        assert_eq!(early, 1, "turn {turn}: answered early");
         let settled = db.settle();
-        assert!(hit.load(SeqCst) > 0, "{turn}: premise: its sync failed");
-        assert!(settled.is_err(), "{turn}: the settle after it");
-        assert!(db.flush().is_err(), "{turn}: the flush after it");
-        db.append(b"p", b"p");
-        assert!(db.commit().is_err(), "{turn}: the commit after it");
-        assert!(db.sync().is_err(), "{turn}: the sync after it");
-        assert!(
-            names(&d).iter().any(|n| n.starts_with("direct-")
-                && std::fs::metadata(d.join(n)).is_ok_and(|m| m.len() > 0)),
-            "{turn}: the run's file is gone: {:?}",
-            names(&d)
-        );
+        let failed = hit.load(SeqCst) != 0;
+        if failed {
+            turns += 1;
+            assert!(settled.is_err(), "turn {turn}: the settle after it");
+            assert!(db.flush().is_err(), "turn {turn}: the flush after it");
+            db.append(b"p", b"p");
+            assert!(db.commit().is_err(), "turn {turn}: the commit after it");
+            assert!(db.sync().is_err(), "turn {turn}: the sync after it");
+            assert!(
+                names(&d).iter().any(|n| n.starts_with("direct-")
+                    && std::fs::metadata(d.join(n)).is_ok_and(|m| m.len() > 0)),
+                "turn {turn}: the run's file is gone: {:?}",
+                names(&d)
+            );
+        } else {
+            settled.unwrap();
+        }
         let trail = s.trail();
         s.cut_now();
         gone(db, &opts);
         s.restore(Mode::Drop);
         drop(s);
         let held = ordered_held(&d, &opts, RUN);
-        assert_eq!(held, Ok(RUN), "{turn}: {trail:#?}");
+        assert_eq!(held, Ok(RUN), "turn {turn}: {trail:#?}");
         let _ = std::fs::remove_dir_all(&d);
+        if !failed {
+            break;
+        }
     }
+    assert!(turns >= 4, "premise: {turns} syncs failed in their turn");
 }
 
 /// What such a flush answers on, failed: the records' sync, and the

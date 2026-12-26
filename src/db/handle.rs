@@ -1274,10 +1274,6 @@ pub struct Db {
     /// (`take_fresh_mem`), which freezes it under a fresh one -- and this
     /// is cleared once the writer has seen it replaced.
     pub(super) mem_handed: Option<std::sync::Arc<MemTable>>,
-    /// When the writer last came out of its look for room before a freeze:
-    /// what the time a seal's pieces take the merges is counted from
-    /// (`PiecesOwed`).
-    pub(super) seal_handed: Option<std::time::Instant>,
     /// The reads the writer last counted, scans and point reads, and
     /// whether none came between that look and the one before: a stretch
     /// of writes nobody reads, where the idle seals run
@@ -1598,12 +1594,13 @@ impl StoreLock {
             match f.try_lock() {
                 Ok(()) if !vault::is_at(&f, &path)? => continue,
                 Ok(()) => {
+                    owed::forget(dir);
                     return Ok(StoreLock {
                         dir: None,
                         dir_owed: false,
                         file: f,
                         pid: std::process::id(),
-                    })
+                    });
                 }
                 Err(e) => return Err(StoreLock::refusal(dir, e)),
             }

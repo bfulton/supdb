@@ -429,7 +429,7 @@ pub(super) struct Merging {
     pub(super) join: bool,
     /// Begun by the store's open and by nobody's ask (`Maint::unasked`).
     pub(super) unasked: bool,
-    pub(super) began: std::time::Instant,
+    pub(super) began: Option<std::time::Instant>,
     /// The ids the merge's outputs took (`Emitter::take_id`), for the
     /// removal of what it wrote where it lands nothing
     /// (`Maint::merge_failed`).

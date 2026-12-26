@@ -1573,7 +1573,6 @@ impl Db {
         // look for the same reason.
         let shared = self.shared.clone();
         let waiting = shared.room_wakers.enter();
-        let mut owed = None;
         loop {
             waiting.arm();
             // A handed table not yet replaced has its seal in flight, whose
@@ -1584,7 +1583,7 @@ impl Db {
             if replaced {
                 break;
             }
-            let short = self.frozen_room(&mut owed).1;
+            let short = self.frozen_room().1;
             let room = short.is_none();
             by_bytes |= short == Some(Short::Bytes);
             // Before the freeze, not only before the wait: frozen under a
@@ -1612,7 +1611,7 @@ impl Db {
             }
             waited = true;
             waiting.count_park();
-            let floor = PiecesOwed::park(owed.as_ref(), waiting.floor());
+            let floor = waiting.floor();
             // Pinned through the park, where `land_seal` gives its pin up
             // (`Reader::unpinned`): this wait ends at the landing of one
             // seal, the handed table's, which replaces the table whatever
@@ -2427,15 +2426,15 @@ impl Db {
     }
 
     /// What a stated memory leaves a store's plaintext beside what it holds
-    /// (`StoreBytes::plaintext_room`), after what its cache keeps whatever
-    /// they hold (`zselect::stated_kept`); none where none is stated.
+    /// (`StoreBytes::plaintext_room`), after the least it leaves it
+    /// (`zselect::stated_least`); none where none is stated.
     #[cfg(feature = "cipher")]
     pub(super) fn stated_room(
         opts: &Options,
         own: &std::sync::Arc<StoreBytes>,
     ) -> Option<(u64, impl Fn(u64) -> u64 + Send + Sync + 'static)> {
         let (memory, own) = (opts.memory_budget?, own.clone());
-        Some((zselect::stated_kept(memory), move |held| {
+        Some((zselect::stated_least(memory), move |held| {
             own.plaintext_room(memory, held)
         }))
     }

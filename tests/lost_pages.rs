@@ -758,12 +758,12 @@ fn a_names_sync_keeps_neither_a_flush_nor_an_ask_waiting() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// Which flushes sync their segment's name apart from the segment work: a
-/// table's, answered ahead of it, and not one that closes a run of ordered
-/// ingest, whose load would pay for the thread's start.
+/// Which flushes sync their segment's name apart from the segment work: those
+/// answered ahead of it, of a table and of a run of ordered ingest alike, whose
+/// close says so in words of its own (`Db::hand_early`).
 #[cfg(target_os = "linux")]
 #[test]
-fn a_tables_flush_syncs_its_names_apart_and_a_runs_does_not() {
+fn a_runs_flush_syncs_its_names_apart_as_a_tables_does() {
     for ordered in [false, true] {
         let d = scratch(&format!("copy-names-run-{ordered}"));
         let s = cutfs::watch(&[&d]);
@@ -794,12 +794,7 @@ fn a_tables_flush_syncs_its_names_apart_and_a_runs_does_not() {
             1,
             "premise: ordered {ordered}"
         );
-        let by_whom = if ordered {
-            "supdb-maint"
-        } else {
-            "supdb-names"
-        };
-        assert_eq!(by.lock().unwrap()[0], by_whom, "ordered {ordered}");
+        assert_eq!(by.lock().unwrap()[0], "supdb-names", "ordered {ordered}");
         drop(db);
         drop(s);
         let _ = std::fs::remove_dir_all(&d);

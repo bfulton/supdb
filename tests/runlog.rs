@@ -4345,12 +4345,9 @@ fn an_open_refused_for_a_lost_record_removes_no_segment() {
         // The kill between the segment's name and the slot that says it: the
         // slots as they stand before the seal, and the log file the seal
         // retires, put back over a life that sealed and went on.
-        // Those alone are read: the store is open, and a form's build renames
-        // its file beside this.
-        let kept: Vec<_> = [names(&d, "manifest"), names(&d, "wal-")]
-            .concat()
+        let kept: Vec<_> = files_of(&d)
             .into_iter()
-            .map(|n| (n.clone(), std::fs::read(d.join(n)).unwrap()))
+            .filter(|(n, _)| n.starts_with("wal-") || n.starts_with("manifest"))
             .collect();
         assert!(kept.len() >= 3, "premise: two slots and a log file");
         db.seal().unwrap();
