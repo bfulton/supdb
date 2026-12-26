@@ -31,6 +31,10 @@ pub(super) struct SealReadable {
     /// would otherwise walk the records for: the Bloom and the tombstone
     /// flag (`PieceWriter::landing_facts`). Set before the names.
     pub(super) facts: std::sync::OnceLock<Vec<Option<(BlockedBloom, Tombs)>>>,
+    /// Of the one segment a flush may be answered over, where the store
+    /// keeps no checksums of its blocks, the writer's own of them
+    /// (`PieceWriter::sum_blocks`). Set before the names.
+    pub(super) blocks_sum: std::sync::Arc<std::sync::OnceLock<u32>>,
     /// Every sync of the named segments has returned `Ok`.
     pub(super) synced: std::sync::atomic::AtomicBool,
     pub(super) wake: Option<std::thread::Thread>,
@@ -133,6 +137,13 @@ pub(super) const SEAL_HOLD_IDLE: u16 = 128;
 /// A seal's thread held with its segments in place under their names and
 /// none of them synced or told of (`Db::hold_seal_sync`).
 pub(super) const SEAL_HOLD_SYNC: u16 = 256;
+/// The segment work held ahead of the slot that names a seal's segments, its
+/// thread returned (`Db::hold_landing_slot`).
+#[cfg(feature = "testing")]
+pub(super) const SEAL_HOLD_SLOT: u16 = 512;
+/// The segment work held with indexes to write behind their landings and
+/// none of them begun (`Db::hold_ords_behind`).
+pub(super) const SEAL_HOLD_ORDS: u16 = 1024;
 
 /// A test's holds on the merge (`Shared::merge_hold`): the merge thread
 /// held before it returns its outputs; a planned merge made to wait for the
@@ -205,6 +216,10 @@ pub(super) const ZHOLD_WAITING: u8 = 2;
 /// anything (`Reader::hold_zpage_warm`), its waiting bit beside it as the
 /// build's are.
 pub(super) const ZHOLD_WARM: u8 = 16;
+/// A test's hold on the builder's thread once its build has ended, before
+/// the segment work can take it in (`Db::hold_zpage_end`): a failure is
+/// kept there, and what the store does before it is kept is the test's.
+pub(super) const ZHOLD_END: u8 = 32;
 
 /// A thread of the controller's that a test can hold before it does
 /// anything (`Reader::hold_zpage_thread`): the sampler's before it reads a
@@ -252,9 +267,9 @@ pub(super) fn zhold_of(opts: &Options) -> u8 {
 /// whether the store is dead, and the count of its threads that write its
 /// files or read them through a mapping -- the segment work's own, a
 /// seal's, a merge's, a form file's builder and its warm, the sampler, the
-/// rewarm, the upkeep thread, the builder ahead and the keeper -- each
-/// counted by
-/// whoever spawns it, before it exists, to its end. A crash marks the
+/// rewarm, the upkeep thread, the builder ahead, the keeper and the trim
+/// thread -- each counted by whoever spawns it, before it exists, to its
+/// end. A crash marks the
 /// store dead and returns once the count is nothing, so that nothing of
 /// the store moves in the directory under whoever opens it next, and
 /// nothing of it reads a file a test then cuts back, as nothing of a dead
@@ -429,12 +444,26 @@ pub(super) fn zbuild_hold_wait(
     bit: u8,
     life: Option<&Life>,
 ) -> bool {
+    zbuild_hold_wait_unless(hold, bit, life, None)
+}
+
+/// `zbuild_hold_wait`, which a build cancelled under the hold leaves: it
+/// ends at its first look at the flag, and one parked beyond its cancel
+/// kept a test from holding the build after it.
+pub(super) fn zbuild_hold_wait_unless(
+    hold: &std::sync::atomic::AtomicU8,
+    bit: u8,
+    life: Option<&Life>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
     if hold.load(AtomicOrdering::Acquire) & bit == 0 {
         return false;
     }
     hold.fetch_or(bit << ZHOLD_WAITING, AtomicOrdering::AcqRel);
     let mut died = false;
-    while hold.load(AtomicOrdering::Acquire) & bit != 0 {
+    while hold.load(AtomicOrdering::Acquire) & bit != 0
+        && !cancel.is_some_and(|c| c.load(AtomicOrdering::Acquire))
+    {
         if life.is_some_and(Life::dead) {
             died = true;
             break;
@@ -452,7 +481,7 @@ pub(super) fn seal_hold_wait(shared: &Shared, bit: u16) {
     let mut at = None;
     while shared.seal_hold.load(AtomicOrdering::Acquire) & bit != 0 {
         #[cfg(feature = "testing")]
-        if bit & (SEAL_HOLD_LANDING | SEAL_HOLD_SYNC) != 0 {
+        if bit & (SEAL_HOLD_LANDING | SEAL_HOLD_SYNC | SEAL_HOLD_ORDS) != 0 {
             at.get_or_insert_with(|| AtLandingHold::new(shared));
             if bit == SEAL_HOLD_LANDING && landing_hold_expired(shared) {
                 break;
@@ -465,8 +494,8 @@ pub(super) fn seal_hold_wait(shared: &Shared, bit: u16) {
     }
 }
 
-/// A test's: a seal thread counted as waiting at a hold of
-/// `SEAL_HOLD_LANDING` or `SEAL_HOLD_SYNC` for as long as it is
+/// A test's: a thread counted as waiting at a hold of `SEAL_HOLD_LANDING`,
+/// `SEAL_HOLD_SYNC` or `SEAL_HOLD_ORDS` for as long as it is
 /// (`Reader::seals_at_landing_hold`).
 #[cfg(feature = "testing")]
 pub(super) struct AtLandingHold<'a>(pub(super) &'a Shared);
@@ -587,17 +616,22 @@ impl MaintJob {
 /// the table it writes out -- the frozen one, or the live one a `sync`
 /// handed without a freeze (`Db::hand_tail`) -- which the readable
 /// landing retires from the front of the frozen list or from the live
-/// slot, whichever holds it; and the WAL and the temp name the durable
-/// landing retires. `draining` books the wait as a flush's.
+/// slot, whichever holds it, and lets go of; and the WAL and the temp
+/// name the durable landing retires. `draining` books the wait as a flush's.
 pub(super) struct SealJob {
     pub(super) handle: SealHandle,
     pub(super) readable: std::sync::Arc<SealReadable>,
     /// The segments opened once they were in place (`Maint::open_front`),
     /// their names behind the directory's sync, and given to no reader
-    /// before `landed`. Dropped where a sync of theirs fails.
+    /// before `landed`. Dropped where a sync of theirs fails before that.
     pub(super) opened: Option<Vec<std::sync::Arc<Seg>>>,
+    /// The opened segments lent from copies in memory (`Seg::open_copied`),
+    /// for their files to be put back once every sync has answered `Ok`
+    /// (`Maint::land_front_whole`). Where one fails they are let go as they
+    /// are, and a reader keeps the copy for as long as it keeps the segment.
+    pub(super) copied: Vec<std::sync::Arc<Seg>>,
     pub(super) landed: bool,
-    pub(super) table: std::sync::Arc<MemTable>,
+    pub(super) table: Option<std::sync::Arc<MemTable>>,
     pub(super) wal: Vec<PathBuf>,
     pub(super) tmp: Option<PathBuf>,
     pub(super) draining: bool,
@@ -605,8 +639,8 @@ pub(super) struct SealJob {
     /// thread after the hand-over (off the inline upkeep): the job's fsync of the same description reports nothing
     /// of a failure the writer's sync met, so the segment work lands it
     /// readable as it comes and durable only from the writer's own ask
-    /// (`join_seal`), which follows the presync, whose failure stops the
-    /// queue first.
+    /// (`join_seal`, or `drain_early`, which leaves it to the loop), which
+    /// follows the presync, whose failure stops the queue first.
     pub(super) awaits_writer: bool,
     /// A drain answered once this seal's segments were in place
     /// (`Options::drain_answers_readable`), its landings left to
@@ -614,7 +648,8 @@ pub(super) struct SealJob {
     /// it (`Maint::stop`), as a strict drain's is before its answer.
     pub(super) early: bool,
     /// A drain's seal whose segments the writer puts in place before the
-    /// drain's request is sent (`Options::close_readable_inline`), with
+    /// drain's request is sent (`Options::close_readable_inline`), or whose
+    /// records' sync the writer makes before it (`awaits_writer`), with
     /// the request to ask its answer there: the loop leaves the seal's
     /// phases to the request (`Maint::drain_early`), where opened by the
     /// loop first they cost the drain the directory's fsync, 0.3 ms of a
@@ -622,6 +657,12 @@ pub(super) struct SealJob {
     /// that never comes leaves them to the seal's whole landing at its
     /// thread's return, as a strict drain's is.
     pub(super) early_hint: bool,
+    /// The seal of a drain that is to be answered ahead of the segments'
+    /// syncs (`Db::answers_unsynced`), a table's and never a run's, said at
+    /// the hand-over: the drain asks for its answer only once it has synced
+    /// what it owes the log, and on a device slow to that the loop has opened
+    /// the segments before.
+    pub(super) early_due: bool,
     /// The log held frames not yet synced when the seal was handed over:
     /// a drain of such a seal is answered only behind a durable slot,
     /// since nothing else covers them.
@@ -654,6 +695,38 @@ pub(super) enum MaintAsk {
 /// no timeout (`Maint::second_look`).
 pub(super) const MAINT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
+/// The sync of a seal's names in the directory on a thread of its own
+/// (`Maint::names_begin`), and what it answered once it is joined. Joined
+/// where it is dropped, so that no path leaves it behind.
+pub(super) struct NamesSync {
+    pub(super) thread: Option<std::thread::JoinHandle<Result<()>>>,
+    pub(super) answer: Result<()>,
+    /// The spare run file made ahead of it (`Maint::run_spare_make`).
+    pub(super) spare: Option<u64>,
+}
+
+impl NamesSync {
+    /// Joined, and its answer, the same to each that asks: the kernel
+    /// reported a failure to this sync alone, so who syncs the directory
+    /// after it through the same description would hear nothing of it.
+    pub(super) fn wait(&mut self) -> Result<()> {
+        if let Some(t) = self.thread.take() {
+            self.answer = thread_joined("joins the sync of a seal's names", t)
+                .unwrap_or_else(|_| Err(err("the sync of a seal's names panicked")));
+        }
+        self.answer
+            .as_ref()
+            .map_err(|e| vault::reworded(e, e.to_string()))
+            .copied()
+    }
+}
+
+impl Drop for NamesSync {
+    fn drop(&mut self) {
+        let _ = self.wait();
+    }
+}
+
 /// The segment work's sleep with no deadline (`Maint::fall_asleep`), as a
 /// timeout: one call for both of its sleeps.
 pub(super) const IDLE_FOREVER: std::time::Duration = std::time::Duration::from_secs(1 << 40);
@@ -664,6 +737,28 @@ pub(super) const IDLE_FOREVER: std::time::Duration = std::time::Duration::from_s
 /// sleeps, so that a store under reads wakes it about once a period,
 /// through the read that finds it asleep, and not once a read.
 pub(super) const SHORT_LOOK_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's: how long the seconds of the segment work's clock are --
+    /// its looks', an open's before its first plan, the first wait of an
+    /// unlink that failed -- in every store this thread opens from here on.
+    pub(super) static SECOND: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The longest the segment work sleeps while the controller watches the
+/// store (`Maint::fall_asleep`): how late a store at rest may take the
+/// first reading that finds it no longer short, the readings that confirm
+/// it coming the shortest rest apart (`ZSelect::calming`).
+pub(super) const WATCH_REST_MAX: std::time::Duration = std::time::Duration::from_secs(64);
+
+/// Such a sleep after one of `last` that no read ended: twice as long, so
+/// that what the selector waits a time for comes late by no more than
+/// about the time it waited.
+pub(super) fn watch_rest_after(last: std::time::Duration) -> std::time::Duration {
+    (last * 2).clamp(SHORT_LOOK_PERIOD, WATCH_REST_MAX)
+}
 
 /// Who `Shared::slot_watching` tells of a slot's fdatasync
 /// (`Maint::slot_synced`): a test (`Db::watch_slot_writes`), and a store
@@ -829,6 +924,32 @@ impl<const N: usize> Wakers<N> {
     }
 }
 
+/// A sleep of `d` of the store's own, to a wake where one comes: `what`
+/// waits, holding nothing of a cipher's cache (`pager::holds_nothing`).
+#[inline(always)]
+pub(super) fn parked(what: &'static str, d: std::time::Duration) {
+    pager::holds_nothing(what);
+    std::thread::park_timeout(d);
+}
+
+/// `parked`, of a sleep nothing ends early.
+#[inline(always)]
+pub(super) fn slept(what: &'static str, d: std::time::Duration) {
+    pager::holds_nothing(what);
+    std::thread::sleep(d);
+}
+
+/// The join of a thread of the store's, the wait held to what `parked`
+/// holds its own to.
+#[inline(always)]
+pub(super) fn thread_joined<T>(
+    what: &'static str,
+    h: std::thread::JoinHandle<T>,
+) -> std::thread::Result<T> {
+    pager::holds_nothing(what);
+    h.join()
+}
+
 /// One thread's wait on a `Wakers`' condition, from `enter` to its drop.
 pub(super) struct Waiting<'a, const N: usize> {
     pub(super) of: &'a Wakers<N>,
@@ -862,8 +983,14 @@ impl<const N: usize> Waiting<'_, N> {
     /// A turn's sleep, to a wake or the floor.
     #[inline(always)]
     pub(super) fn park(&self) {
+        self.park_for(self.of.floor());
+    }
+
+    /// `park`, to a wake or `floor`.
+    #[inline(always)]
+    pub(super) fn park_for(&self, floor: std::time::Duration) {
         self.count_park();
-        std::thread::park_timeout(self.of.floor());
+        parked("waits to be woken", floor);
     }
 
     /// The floor this wait parks on (`Wakers::floor`).
@@ -1075,145 +1202,6 @@ pub(super) fn stands_in(have: u64, of: u64) -> bool {
     have.saturating_mul(2) >= of
 }
 
-/// The store's segment work: a seal's landing, a merge's and a piece
-/// merge's, a promotion, the manifest that names what is live, and the WAL
-/// files and temp names retired once the manifest covers what they held.
-/// Every change it makes to the live set is published by a
-/// compare-and-swap of the state pointer against whatever is current,
-/// made again over a state another thread published first -- the
-/// writer's publishes change the memtables and nothing this holds -- and
-/// its own handle pins what it reads, so the writer need not be the thread
-/// that runs it.
-/// The thread that makes a pending publish durable beside the seal's fsync
-/// (`Maint::land_readable`, `Options::manifest_pending`): one per segment
-/// work, parked between landings and woken by each. A thread spawned for
-/// each landing took a millisecond here to reach its first syscall, past
-/// the seal's fsync it was to overlap, where a wake takes tens of
-/// microseconds.
-pub(super) struct SyncHelper {
-    pub(super) jobs: Option<std::sync::mpsc::Sender<SyncJob>>,
-    pub(super) done: std::sync::mpsc::Receiver<std::io::Result<()>>,
-    pub(super) thread: Option<HelperThread>,
-    /// Where the system refused the thread: the directory it would have
-    /// synced and the end its outcomes are sent by, each sync made by the
-    /// caller as it hands it over, behind the seal's fsync instead of
-    /// beside it.
-    pub(super) refused: Option<SyncHere>,
-}
-
-/// The helper's thread, whose answers go by its channel.
-type HelperThread = std::thread::JoinHandle<()>;
-
-/// What `SyncHelper::refused` holds.
-type SyncHere = (
-    std::cell::RefCell<vault::HeldDir>,
-    std::sync::mpsc::Sender<std::io::Result<()>>,
-);
-
-/// A slot's sync handed to the manifest's thread: the slot, a test's
-/// failure, and the count a crash waits on while the sync runs (`Life`),
-/// taken by whoever hands it over; the directory is the thread's own.
-pub(super) type SyncJob = (vault::File, bool, LifeJob);
-
-impl SyncHelper {
-    /// The thread, with `dir`, its own description of the store's
-    /// directory, taken when the segment work was made (`Maint::new`) and
-    /// before anything its fsyncs cover: a thread that syncs a directory
-    /// another syncs too holds an open of its own, since the kernel tells a
-    /// writeback error once to a description.
-    ///
-    /// A refused thread is no failure of the store's, which has every
-    /// write it had before it: the syncs are then the caller's own.
-    pub(super) fn spawn(dir: vault::HeldDir) -> SyncHelper {
-        SyncHelper::spawn_by(dir, |body| thread_named("supdb-manifest").spawn(body))
-    }
-
-    /// `spawn`, the thread asked for by `ask`, which a test refuses.
-    pub(super) fn spawn_by(
-        dir: vault::HeldDir,
-        ask: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<HelperThread>,
-    ) -> SyncHelper {
-        let (jobs, rx) = std::sync::mpsc::channel::<SyncJob>();
-        let (tx, done) = std::sync::mpsc::channel();
-        // Left where a refused thread's directory is found again.
-        let lent = std::sync::Arc::new(std::sync::Mutex::new(Some(dir)));
-        let (theirs, sent) = (lent.clone(), tx.clone());
-        let taken = move || lent.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let asked = ask(Box::new(move || {
-            let dir = theirs.lock().unwrap_or_else(|e| e.into_inner()).take();
-            let Some(mut dir) = dir else { return };
-            // Counted for as long as it holds a slot's sync, by the
-            // count its job brings: a sync handed over was still
-            // running here when a crash returned. Parked between
-            // jobs it holds nothing of the store's, and is counted by
-            // nothing: a crash does not drop the sender it parks on.
-            while let Ok((slot, fail, live)) = rx.recv() {
-                let r = live.run(|| SyncHelper::sync(slot, fail, &mut dir));
-                if tx.send(r).is_err() {
-                    break;
-                }
-            }
-        }));
-        let (thread, refused) = match asked {
-            Ok(t) => (Some(t), None),
-            Err(_) => (None, taken().map(|d| (std::cell::RefCell::new(d), sent))),
-        };
-        SyncHelper {
-            jobs: Some(jobs),
-            done,
-            thread,
-            refused,
-        }
-    }
-
-    /// One slot's fdatasync and the directory's fsync behind it.
-    fn sync(slot: vault::File, fail: bool, dir: &mut vault::HeldDir) -> std::io::Result<()> {
-        if fail {
-            return Err(err("a test failed this manifest slot's fdatasync"));
-        }
-        slot.sync_data().and_then(|()| dir.sync())
-    }
-
-    /// `slot` fdatasynced and the thread's directory fsynced, in that
-    /// order, on the thread; with `fail`, a test's
-    /// (`Db::fail_next_slot_sync`), neither, and the outcome is the failure
-    /// a device would answer. `live` counts the job for a crash's wait.
-    pub(super) fn start(
-        &self,
-        slot: vault::File,
-        fail: bool,
-        live: LifeJob,
-    ) -> std::io::Result<()> {
-        if let Some((dir, sent)) = &self.refused {
-            let r = SyncHelper::sync(slot, fail, &mut dir.borrow_mut());
-            drop(live);
-            return sent
-                .send(r)
-                .map_err(|_| std::io::Error::other("the manifest's syncs have no reader"));
-        }
-        self.jobs
-            .as_ref()
-            .and_then(|j| j.send((slot, fail, live)).ok())
-            .ok_or_else(|| std::io::Error::other("the manifest's sync thread is gone"))
-    }
-
-    /// The outcome of the last `start`.
-    pub(super) fn wait(&self) -> std::io::Result<()> {
-        self.done
-            .recv()
-            .map_err(|_| std::io::Error::other("the manifest's sync thread is gone"))?
-    }
-}
-
-impl Drop for SyncHelper {
-    fn drop(&mut self) {
-        self.jobs.take();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
 /// A log file waiting to retire (`Maint::retiring_wals`).
 pub(super) struct RetiringWal {
     pub(super) path: PathBuf,
@@ -1249,6 +1237,14 @@ pub(super) enum Promotion {
     NoLinks,
 }
 
+/// A promotion linked and not yet published (`Maint::link_promoted`).
+pub(super) struct Linked {
+    /// The live set with each promoted segment in its place.
+    pub(super) segs: Vec<std::sync::Arc<Seg>>,
+    /// Each segment replaced, and the one in its place.
+    pub(super) replaced: Vec<(std::sync::Arc<Seg>, std::sync::Arc<Seg>)>,
+}
+
 /// A merge, or a promotion, that failed and may be made yet: its inputs,
 /// a promotion's the partition and the pieces it renames, none planned
 /// again before `until`, and the span that was waited, doubled at each
@@ -1269,11 +1265,46 @@ pub(super) struct FailedMerge {
 /// again, wrote the same merges at each of its lives and landed none.
 pub(super) const OPEN_PLAN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// A retired file whose unlink failed (`Maint::unlink_retired`): when it is
+/// tried again, and the wait before that, doubled at each failure from the
+/// failed merges' first wait to their most.
+pub(super) struct UnlinkOwed {
+    pub(super) path: PathBuf,
+    pub(super) at: std::time::Instant,
+    pub(super) wait: std::time::Duration,
+}
+
+/// The unlinks owed that one turn of the segment work tries again.
+pub(super) const UNLINKS_A_TURN: usize = 4;
+
+/// The unlinks owed that are kept to be tried again. The names past it are
+/// counted (`Stats::unlinks_failed`) and left to the next open, which
+/// removes every file no manifest names.
+pub(super) const UNLINKS_OWED_MOST: usize = 1024;
+
 /// The wait before a merge that failed is planned again, at its first
 /// failure and at most.
 pub(super) const MERGE_RETRY_FIRST: std::time::Duration = std::time::Duration::from_secs(1);
 pub(super) const MERGE_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(64);
 
+/// The room the store's ask for form files was held to.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AskedInto {
+    /// The budget (`Maint::z_rewarm_look`).
+    Budget,
+    /// The budget and its margin (`Maint::z_cross`).
+    ColdRoom,
+}
+
+/// The store's segment work: a seal's landing, a merge's and a piece
+/// merge's, a promotion, the manifest that names what is live, and the WAL
+/// files and temp names retired once the manifest covers what they held.
+/// Every change it makes to the live set is published by a
+/// compare-and-swap of the state pointer against whatever is current,
+/// made again over a state another thread published first -- the
+/// writer's publishes change the memtables and nothing this holds -- and
+/// its own handle pins what it reads, so the writer need not be the thread
+/// that runs it.
 pub(super) struct Maint {
     /// Its view of the store: a slot of the engine's own, pinned for each
     /// of its operations as the writer's is, and tables of its own it
@@ -1286,6 +1317,8 @@ pub(super) struct Maint {
     /// Files retired for the idle tick to unlink, off the path of whoever
     /// waits for the landing that retired them.
     pub(super) spares: Vec<PathBuf>,
+    /// Retired files whose unlink failed, in the order they were retired.
+    pub(super) unlinks_owed: Vec<UnlinkOwed>,
     /// A merge a flush that does not partition started in the background:
     /// collected at the first commit after it finishes, where a merge the
     /// seals start waits for the next seal, since a store that has stopped
@@ -1310,16 +1343,16 @@ pub(super) struct Maint {
     /// The segment work's own description of the store's directory, held
     /// from its making for every fsync of the directory it makes: the
     /// landings' and a promotion's, and the spare run file's
-    /// (`vault::HeldDir`); its sync helper holds one of its own
-    /// (`helper_dir`). A failure
+    /// (`vault::HeldDir`). A failure
     /// another party's fsync reported first -- the writer's barrier, a
     /// merge's -- is reported here at the next, and the seal that meets
     /// it fails, since its segments' names may be what that fsync lost.
-    pub(super) dir_held: vault::HeldDir,
-    /// The manifest's sync thread's own description of the directory,
-    /// taken here where the pending shape is on (`Options::manifest_pending`)
-    /// and handed to the thread at its spawn (`SyncHelper::spawn`).
-    pub(super) helper_dir: Option<vault::HeldDir>,
+    /// Shared with the thread of a seal's names' sync (`names`) alone, and
+    /// taken here only once that has ended (`Maint::dir_held`).
+    pub(super) dir_held: std::sync::Arc<std::sync::Mutex<vault::HeldDir>>,
+    /// The front seal's names' sync, from its beginning until the seal's
+    /// slot may be written (`Maint::names_begin`, `Maint::names_end`).
+    pub(super) names: Option<NamesSync>,
     /// A failure this description reported to a fsync that was no seal's
     /// own -- a promotion's, the spare run file's -- while a seal was in
     /// flight: kept for that seal's sync of the directory, which answers
@@ -1343,6 +1376,11 @@ pub(super) struct Maint {
     /// The store's scan count at the loop's last idle look
     /// (`Options::merge_plan_idle`).
     pub(super) idle_life: u64,
+    /// The generation the last idle plan looked at and when, where it
+    /// started nothing: the next would find the same until the generation
+    /// moves, a merge is started or joined, which clears this, or a failed
+    /// one's inputs are due again (`Maint::idle_settled`).
+    pub(super) idle_none: Option<(u64, std::time::Instant)>,
     /// WAL files whose records no segment has been *named* as covering
     /// yet. One rule governs every one of them: a WAL may be deleted only
     /// after the manifest names a segment that covers its records. The
@@ -1390,14 +1428,6 @@ pub(super) struct Maint {
     /// it; the open reads it from the manifest it took and hands it here
     /// with the manifests it wrote itself counted.
     pub(super) manifest_seq: u64,
-    /// The names the newest slot flags pending (`Options::manifest_pending`):
-    /// a seal's, written at its readable landing; durable once its thread
-    /// returns, and flagged so in the file by the next publish, or by the
-    /// close.
-    pub(super) pending: Vec<String>,
-    /// The thread that makes a pending slot durable beside the seal's
-    /// fsync, spawned at the first pending publish.
-    pub(super) sync_helper: Option<SyncHelper>,
     /// The store's table of the files it keeps in its data file, where it
     /// is kept in one (`Options::one_file`): told each manifest the device
     /// holds (`slot_durable`), which is what frees the room no manifest
@@ -1412,8 +1442,8 @@ pub(super) struct Maint {
     pub(super) one_wait: Option<std::time::Instant>,
     /// Which slot a publish writes: never the one holding the newest
     /// manifest known durable (`SlotChoice`), which moves only once a
-    /// publish's fdatasync has returned -- its own, the sync helper's for a
-    /// pending slot, or the owed one a drain left (`sync_owed_slot`).
+    /// publish's fdatasync has returned -- its own, or that
+    /// of the one a drain left owed (`sync_owed_slot`).
     pub(super) slot: SlotChoice,
     /// A drain's manifest slot written and not yet durable: synced once the drain is
     /// answered, and the WAL and temp names it covers retired behind it.
@@ -1422,6 +1452,11 @@ pub(super) struct Maint {
     /// (`write_slot`) and every move of `slot` follows such a write; a
     /// publish before that sync writes the same slot, over it.
     pub(super) slot_sync_due: Option<vault::File>,
+    /// When a flush was last answered: the ordered indexes owed then are
+    /// written a while behind it (`Maint::ords_look`).
+    pub(super) flush_answered: Option<std::time::Instant>,
+    /// Until when none is looked for, those due having no live segment.
+    pub(super) ords_again: Option<std::time::Instant>,
     /// Whether the newest slot written is not known durable: written and
     /// its fdatasync owed (`slot_sync_due`), failed, or not reached. Set at
     /// every slot's write and cleared where `slot` lands, so that a merge
@@ -1461,7 +1496,7 @@ pub(super) struct Maint {
     /// answers it, once. The first, where several failed since.
     pub(super) promotion_due: Option<std::io::Error>,
     /// The inputs a merge refused as damaged, at its open or as it read
-    /// their values, or a promotion at its open, with the
+    /// their records or values, or a promotion at its open, with the
     /// refusal's words (`InputDamage`): the failure is kept, the store's
     /// damage (`StoreChecks::keep`), and a merge planned over one of them
     /// answers it without reading the input again (`start_compact`).
@@ -1504,6 +1539,9 @@ pub(super) struct Maint {
     /// at the last model reading, for the rate.
     pub(super) zsel: zselect::ZSelect,
     pub(super) z_auto: bool,
+    /// When a store with no controller last read its memory limit, the
+    /// open's own reading the first (`Maint::limit_look`).
+    pub(super) limit_looked: std::time::Instant,
     pub(super) z_trace: bool,
     /// A line on stderr at every merge's start and landing, on the
     /// monotonic clock the suite's lag marks print (`SUPDB_MERGE_TRACE`):
@@ -1528,6 +1566,9 @@ pub(super) struct Maint {
     /// is made again after a while (`failing`) and nobody is told: the commit
     /// that would hear of it has lost nothing and can do nothing about it.
     pub(super) waited_for: bool,
+    /// Of `waited_for`, a flush, which does not wait for the merges' ordered
+    /// indexes (`MergePlan::waited`) where a settle does.
+    pub(super) flush_waits: bool,
     /// Whether every merge joined in this turn of `collect` was one of
     /// those: what is chained from another may hold ranges that writes made
     /// due, and is asked for.
@@ -1552,6 +1593,18 @@ pub(super) struct Maint {
     /// How many of the loop's looks at itself in a row have found nothing
     /// in flight and nothing owed (`Maint::second_look`).
     pub(super) quiet_looks: u32,
+    /// The length of the last sleep of a store watched, nothing where a
+    /// read or having nothing to watch has ended the run of them
+    /// (`watch_rest_after`).
+    pub(super) watch_rest: std::time::Duration,
+    /// The state's generation, its log's committed length and the caches'
+    /// bytes at the last look at what is resident (`trim_ask`), and whether
+    /// that look found them moved with a trim's worth resident: the clock's
+    /// to look at again (`clock_due`).
+    pub(super) trim_stands: Option<(u64, usize, usize)>,
+    pub(super) trim_clock: bool,
+    /// When `trim_ask` last looked.
+    pub(super) trim_last: Option<std::time::Instant>,
     /// The last quiet sweep left something a read in flight holds, and
     /// the park it asked for is a look again at the floor, no sleep
     /// (`fall_asleep`).
@@ -1571,6 +1624,24 @@ pub(super) struct Maint {
     pub(super) z_census_on: bool,
     pub(super) z_census_last: ZCensusSums,
     pub(super) z_census_refaults: Option<u64>,
+    /// The pages of forms given up whose room the page cache has yet to
+    /// fill (`Maint::z_refilling`).
+    pub(super) z_refill: u64,
+    /// Whether the misfit was those forms' own bytes when they were given
+    /// up (`z_misfit_caches`; `zselect::Input::cures`).
+    pub(super) z_refill_cures: bool,
+    /// The step that last had a page of them come, none until the next one.
+    pub(super) z_refill_came: Option<std::time::Duration>,
+    /// The upkeep's passes and the first step that read the count there,
+    /// and the store's scans at the last step
+    /// (`Maint::z_faults_are_the_caches`).
+    pub(super) z_kept: (u64, std::time::Duration),
+    /// What point reads waited on the block cache's faults against what
+    /// scans paid back, and the blocks walked at the last step.
+    pub(super) z_lately: Lately,
+    pub(super) z_walked: u64,
+    /// `ZEvents::read_waits` then.
+    pub(super) z_waited: u64,
     pub(super) z_census_slots: Vec<u64>,
     /// Whether the last decision wanted builds (`Decision::build`); the
     /// sample job in flight, with the generation it was started at and
@@ -1593,6 +1664,35 @@ pub(super) struct Maint {
     /// Whether the controller leaves the store raw at the census by its
     /// last steps (`heads_left_raw`): what `z_heads_look` copies heads on.
     pub(super) z_leaves_raw: bool,
+    /// The look at the page cache's unused room (`Maint::fill_look`):
+    /// whether the platform counts the cache against a limit, the steps the
+    /// next count of the files' pages is put off by and the bytes the last
+    /// one found held, and the process's major faults as the last look read
+    /// them.
+    pub(super) fill_bounded: bool,
+    pub(super) fill_wait: u32,
+    pub(super) fill_refused: u64,
+    pub(super) fill_faults: u64,
+    /// Whether the writer committed since the step before, by the live
+    /// table's log as that step found it, and nobody read in it: no commit
+    /// of it found a read since the one before (`Shared::commits_read`, as
+    /// that step found it), none came since the last
+    /// (`Shared::write_quiet`), and no handle holds a snapshot, whose reads
+    /// no commit finds. A load, beside which one build ahead runs and not
+    /// two while the one keeps up (`z_ahead_queue`).
+    pub(super) z_loading: bool,
+    /// The partitions the last look for a build ahead left waiting for the
+    /// next, and whether the builds fall behind the landings: partitions
+    /// landed while others waited, and the queue has not been empty since
+    /// (`z_prebuild_next`).
+    pub(super) z_ahead_queue: std::cell::Cell<(usize, bool)>,
+    pub(super) z_commits_read: u64,
+    /// The segments left the kernel's advice for a stretch of commits with
+    /// no read between, and where the next step of it begins
+    /// (`Maint::quiet_look`).
+    pub(super) quiet: Vec<std::sync::Weak<Seg>>,
+    pub(super) quiet_at: usize,
+    pub(super) z_log_mark: usize,
     /// Whether the misfit the model last read is the block cache's own
     /// bytes (`z_misfit_is_the_caches`): with no point read near, the
     /// store reads as left raw for `z_heads_look` all the same.
@@ -1644,9 +1744,14 @@ pub(super) struct Maint {
     /// Whether the store's look past that line has swapped the partitions
     /// built ahead under it (`Maint::z_cross`): once a store.
     pub(super) z_crossed: bool,
+    /// The form files have been retired at a retention's end, once or more
+    /// (`Maint::z_prebuild_next`, `Maint::z_finish_plan`).
+    pub(super) z_retired: bool,
     /// The store has asked the kernel for form files since a settle last
-    /// waited for them.
-    pub(super) z_ask_pending: bool,
+    /// waited for them: the next settle's to wait out, and no work that
+    /// keeps the thread awake (`Maint::idle_now`). With it the widest room
+    /// an ask of them was made into.
+    pub(super) z_ask_pending: Option<AskedInto>,
     /// The block builds collected: their form files' and ordered indexes'
     /// bytes, and what their partitions would take in the stride form. What
     /// `Maint::z_block_no_smaller` reads.
@@ -1830,12 +1935,24 @@ impl std::ops::Deref for Maint {
 }
 
 /// `old`, replaced in the state pointer by its caller, retired at an epoch
-/// the bump makes and freed once no reader is pinned before it.
+/// the bump makes and freed once no pin reaches it (`Pins::holds`). Forms it
+/// holds with the store's given up are memory a trim is owed for, once the
+/// state is freed (`Shared::trim_swept`): the look that drops what a landing
+/// carried (`Reader::give_up_carried`) reads the state that stands.
 pub(super) fn retire_state(shared: &Shared, old: *mut State) {
+    // SAFETY: the caller's until it is retired below.
+    let bytes = unsafe { &*old }.forms_bytes.load(AtomicOrdering::Relaxed);
     // SAFETY: the caller swapped it out of the state pointer and owns it.
-    retire_in(&shared.readers, &shared.retired, unsafe {
-        Box::from_raw(old)
-    });
+    let old = unsafe { Box::from_raw(old) };
+    retire_in(&shared.readers, &shared.retired, old.born, old);
+    // Owed once the state is on the list, where a look finds it, and looked
+    // at then: its reader may have left before the bytes were owed.
+    if bytes > 0 && shared.outran() {
+        shared.owe_trim(bytes);
+        #[cfg(test)]
+        AT_TRIM_OWED.with_borrow(|f| f.iter().for_each(|f| f(shared)));
+        shared.trim_swept();
+    }
     shared.owe();
 }
 
@@ -1893,6 +2010,7 @@ impl Shared {
         if end != QuietEnd::Nothing {
             IdleCounts::add(&self.idle.quiet_sweeps);
         }
+        self.trim_swept();
         end
     }
 }
@@ -1916,6 +2034,11 @@ pub(super) enum QuietEnd {
 pub(super) trait QuietList {
     fn len_quiet(&self) -> usize;
     fn sweep_past(&self, rd: &Readers);
+    /// `sweep_past`, and whether what is left is held by pins alone, none of
+    /// it in another sweep's hands.
+    fn sweep_whole(&self, rd: &Readers) -> bool;
+    /// Whether everything handed over to be freed is (`RetireList::given_len`).
+    fn given_gone(&self) -> bool;
 }
 
 impl<T> QuietList for RetireList<T> {
@@ -1923,7 +2046,13 @@ impl<T> QuietList for RetireList<T> {
         RetireList::len_quiet(self)
     }
     fn sweep_past(&self, rd: &Readers) {
-        self.sweep(|low| rd.oldest_for(low));
+        self.sweep(rd);
+    }
+    fn sweep_whole(&self, rd: &Readers) -> bool {
+        !self.sweep_holding(rd, |_| false)
+    }
+    fn given_gone(&self) -> bool {
+        self.given_len.load(AtomicOrdering::Acquire) == 0
     }
 }
 
@@ -1941,7 +2070,8 @@ impl<T> QuietList for RetireList<T> {
 /// `Readers::read_in_flight`). Where no read stands, every list is swept
 /// once more: a read whose pin held something at the first sweep and has
 /// ended since is past it now, and a pin taken since is at an epoch past
-/// everything that waits. `hold` is a test's seam between the first sweep
+/// everything that waits, a look of a snapshot's handle among them
+/// (`Reader::reach`). `hold` is a test's seam between the first sweep
 /// and the look at the pins.
 pub(super) fn sweep_quiet_lists(
     rd: &Readers,
@@ -1998,6 +2128,43 @@ pub(super) fn unless_leaving<T>(
 ) -> Option<T> {
     let at = read();
     (!leaving.load(AtomicOrdering::Acquire)).then_some(at)
+}
+
+/// A batch dropped from the table it is staged in where it lies
+/// (`Db::drop_where_it_lies`), unless a read that began before may hold it
+/// (`held`): the word that says so set (`MemTable::dropping`), then the
+/// readers asked, each of which is pinned and says it takes a position in
+/// the batch before it reads the word (`takes_staged`). A store-buffering
+/// pair: one of the two sees the other, so a read whose batch is dropped
+/// under it began under the word and is of the last commit. `None` where one
+/// may hold it, and nothing was dropped
+/// (`loom_models::a_batch_a_read_holds_is_not_dropped_under_it`).
+#[inline]
+pub(super) fn drop_unread<T>(
+    dropping: &crate::sync::AtomicBool,
+    held: impl FnOnce() -> bool,
+    drop: impl FnOnce() -> T,
+) -> Option<T> {
+    dropping.store(true, AtomicOrdering::SeqCst);
+    let dropped = (!held()).then(drop);
+    dropping.store(false, AtomicOrdering::Release);
+    dropped
+}
+
+/// Whether a read that is pinned may take a position in the staged batch at
+/// the epoch `now`: said first (`Readers::staged`), where no read at it or a
+/// later one has said it, then the writer's word read. The other half of
+/// `drop_unread`'s pair.
+#[inline]
+pub(super) fn takes_staged(
+    staged: &crate::sync::AtomicU64,
+    now: u64,
+    dropping: &crate::sync::AtomicBool,
+) -> bool {
+    if staged.load(AtomicOrdering::SeqCst) < now {
+        staged.fetch_max(now, AtomicOrdering::SeqCst);
+    }
+    !dropping.load(AtomicOrdering::SeqCst)
 }
 
 /// The writer's upkeep's look stands at `lives` (`Reader::note_over`): the
@@ -2167,6 +2334,21 @@ pub(super) fn write_is_out(s: &Slot, word: &crate::sync::AtomicBool) -> bool {
 /// only snapshots' pins sleeps on (`sweep_quiet_lists`).
 pub(super) fn release_and_sweep(rd: &Readers, s: &Slot, lists: &[&dyn QuietList]) {
     rd.unpin_snapshot(s);
+    sweep_waiting(rd, lists);
+}
+
+/// A snapshot taken inside an operation, at that operation's end
+/// (`Reader::snapshot_ends`): its slot moved to what the snapshot holds
+/// alone, and what waited for the operation's pin past that swept, as a
+/// release sweeps, since a quiet sweep that found it held sleeps on it.
+pub(super) fn move_and_sweep(rd: &Readers, s: &Slot, to: (u64, u64), lists: &[&dyn QuietList]) {
+    rd.move_up_at(s, to);
+    sweep_waiting(rd, lists);
+}
+
+/// Each list with anything in it swept, its length read sequentially
+/// consistent after its caller's store of a pin.
+fn sweep_waiting(rd: &Readers, lists: &[&dyn QuietList]) {
     for l in lists {
         if l.len_quiet() > 0 {
             l.sweep_past(rd);
@@ -2201,18 +2383,21 @@ pub(super) fn asleep_seen(flag: &crate::sync::AtomicBool) -> bool {
 /// at (`Readers::read_in_flight`): an item pushed at the epoch past the
 /// current one before its bump is held by a pin at the current one, which
 /// that count passes over, and the thread slept on it.
-pub(super) fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, item: T) {
+/// `born` is the epoch the item was published at, or one before it, or
+/// `REACHED_OPEN`.
+pub(super) fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, born: u64, item: T) {
     let tag = readers.bump();
-    list.push(tag, item);
+    list.push(born, tag, item);
 }
 
 /// `item`, which its caller has just replaced in what readers follow,
 /// retired at an epoch the bump makes -- one no reader that pins from here
 /// on is below -- and the list swept past every pin.
-pub(super) fn retire_in<T>(readers: &Readers, list: &RetireList<T>, item: T) {
+/// `born` is `retire_bumped`'s.
+pub(super) fn retire_in<T>(readers: &Readers, list: &RetireList<T>, born: u64, item: T) {
     let tag = readers.bump();
-    list.push(tag, item);
-    list.sweep(|low| readers.oldest_for(low));
+    list.push(born, tag, item);
+    list.sweep(readers);
 }
 
 /// `p` published over `cur` in what readers follow, or nothing where

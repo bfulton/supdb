@@ -117,6 +117,7 @@ mod merge;
 mod modes;
 mod open;
 mod options;
+mod ords;
 mod reader_enter;
 mod reader_forms;
 mod reader_get;
@@ -145,6 +146,7 @@ pub use memtable::*;
 pub use merge::*;
 pub use modes::*;
 pub use options::*;
+use ords::*;
 use reader_enter::*;
 pub(crate) use segment::*;
 pub(crate) use segment_work::*;
@@ -263,6 +265,8 @@ fn write_ord_tmp(
     Ok((f, tmp, name))
 }
 
+#[cold]
+#[inline(never)]
 fn err(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg)
 }
@@ -280,12 +284,25 @@ fn page_of_no_values() -> std::io::Error {
 
 /// A call refused as asked (`ErrorKind::Refused`): the caller's to change,
 /// with nothing wrong with the store's bytes.
+#[cold]
+#[inline(never)]
 fn misuse(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, msg)
 }
 
+/// The library's own failure (`ErrorKind::Internal`): one of its threads
+/// gone, or a state it should not reach, with nothing wrong with the
+/// store's bytes and nothing the caller asked wrongly.
+#[cold]
+#[inline(never)]
+fn internal(msg: &str) -> std::io::Error {
+    std::io::Error::other(msg)
+}
+
 /// Options this release does not make a store under
 /// (`ErrorKind::Unsupported`).
+#[cold]
+#[inline(never)]
 fn unsupported(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Unsupported, msg)
 }
@@ -435,9 +452,15 @@ mod value_bound {
 #[inline(never)]
 fn write_refused(key: usize, value: usize) -> std::io::Error {
     let what = if key > MAX_KEY_LEN {
-        format!("a key of {key} bytes is longer than the {MAX_KEY_LEN} a store holds")
+        format!(
+            "a key of {key} bytes is longer than the {MAX_KEY_LEN} a store holds: nothing \
+             staged with it was committed"
+        )
     } else {
-        format!("a value of {value} bytes is longer than the {MAX_VALUE_LEN} a store holds")
+        format!(
+            "a value of {value} bytes is longer than the {MAX_VALUE_LEN} a store holds: \
+             nothing staged with it was committed"
+        )
     };
     std::io::Error::new(std::io::ErrorKind::InvalidInput, what)
 }
@@ -496,7 +519,7 @@ fn checkpoint_claim(tmp: &Path, dest: &Path) -> Result<Option<StoreLock>> {
                 );
                 vault::reworded(&e, what)
             })?;
-            std::fs::remove_dir_all(tmp)?;
+            std::fs::remove_dir_all(tmp).map_err(|e| vault::said(e, "removing", tmp))?;
             drop(left);
         }
         Ok(_) => {
@@ -509,9 +532,9 @@ fn checkpoint_claim(tmp: &Path, dest: &Path) -> Result<Option<StoreLock>> {
             ))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        Err(e) => return Err(vault::said(e, "reading", tmp)),
     }
-    std::fs::create_dir(tmp).map_err(elsewhere)?;
+    std::fs::create_dir(tmp).map_err(|e| elsewhere(vault::said(e, "making the directory", tmp)))?;
     match StoreLock::take(tmp) {
         Ok(held) => Ok(Some(held)),
         Err(e) if vault::not_here(&e) => Ok(None),
@@ -615,6 +638,9 @@ mod streaming_writes;
 #[path = "db/tests/held_part.rs"]
 mod held_part;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "db/tests/copied.rs"]
+mod copied;
 #[cfg(test)]
 #[path = "db/tests/seg_missing.rs"]
 mod seg_missing;
@@ -638,6 +664,10 @@ mod piece_words;
 #[path = "db/tests/snap_arena.rs"]
 mod snap_arena;
 
+#[cfg(test)]
+#[path = "db/tests/held_sweep.rs"]
+mod held_sweep;
+
 #[cfg(all(test, target_os = "linux", feature = "cipher"))]
 #[path = "db/tests/cipher_looks.rs"]
 mod cipher_looks;
@@ -655,6 +685,14 @@ mod shared_table;
 mod put_index;
 
 #[cfg(test)]
+#[path = "db/tests/count_kept.rs"]
+mod count_kept;
+
+#[cfg(test)]
+#[path = "db/tests/newest.rs"]
+mod newest;
+
+#[cfg(test)]
 #[path = "db/tests/dirty.rs"]
 mod dirty;
 #[cfg(test)]
@@ -663,6 +701,10 @@ mod kept_memory;
 #[cfg(test)]
 #[path = "db/tests/table_ends.rs"]
 mod table_ends;
+
+#[cfg(test)]
+#[path = "db/tests/stream_blocks.rs"]
+mod stream_blocks;
 
 /// Why a handle's unpin cannot be trusted to see a retire list
 /// (`Readers::unpin`), on the processors: a leave's unpin (a release) and
@@ -684,8 +726,20 @@ mod lockfree;
 mod owed_slot;
 
 #[cfg(test)]
+#[path = "db/tests/ords_room.rs"]
+mod ords_room;
+
+#[cfg(test)]
 #[path = "db/tests/merge_runs.rs"]
 mod merge_runs;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "db/tests/census_ops.rs"]
+mod census_ops;
+
+#[cfg(test)]
+#[path = "db/tests/forms_room.rs"]
+mod forms_room;
 
 #[cfg(test)]
 #[path = "db/tests/trim_stride.rs"]
@@ -696,12 +750,32 @@ mod trim_stride;
 mod sweep_gate;
 
 #[cfg(test)]
+#[path = "db/tests/snapshot_ends.rs"]
+mod snapshot_ends;
+
+#[cfg(test)]
 #[path = "db/tests/finish_coding.rs"]
 mod finish_coding;
 
 #[cfg(test)]
+#[path = "db/tests/form_files.rs"]
+mod form_files;
+
+#[cfg(test)]
 #[path = "db/tests/wal_frames.rs"]
 mod wal_frames;
+
+#[cfg(test)]
+#[path = "db/tests/segment_walks.rs"]
+mod segment_walks;
+
+#[cfg(test)]
+#[path = "db/tests/straddlers.rs"]
+mod straddlers;
+
+#[cfg(test)]
+#[path = "db/tests/dropped_forms.rs"]
+mod dropped_forms;
 
 #[cfg(test)]
 #[path = "db/tests/drain_rounds.rs"]
@@ -755,6 +829,13 @@ mod promotions;
 #[cfg(test)]
 #[path = "db/tests/failed_merges.rs"]
 mod failed_merges;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "db/tests/unlinks.rs"]
+mod unlinks;
+
+#[cfg(test)]
+#[path = "db/tests/handle_settles.rs"]
+mod handle_settles;
 
 #[cfg(test)]
 #[path = "db/tests/merges_refused.rs"]
@@ -779,3 +860,7 @@ mod race_held;
 #[cfg(all(test, target_os = "linux", feature = "cipher"))]
 #[path = "db/tests/cipher_holes.rs"]
 mod cipher_holes;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "db/tests/slot_words.rs"]
+mod slot_words;

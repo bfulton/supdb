@@ -31,7 +31,7 @@
 // The door (scripts/door/clippy.toml, tests/data/door.txt): the engine's anonymous blocks.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// A block of at least this many bytes is mapped where its source maps;
@@ -170,10 +170,64 @@ pub(crate) fn live() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `LIVE` held, for a test of a child forked while another thread had it.
+/// `REFUSED` and `LIVE` held across a `fork` (`db::forked`), so that a child
+/// gives its copies of the mapped blocks back as its parent would: whichever
+/// thread had a list lets it go first. Nothing else is taken or waited for
+/// under either, nor one under the other but here, so they are taken last.
+pub(crate) struct Live {
+    _lists: [std::sync::MutexGuard<'static, Vec<(usize, usize)>>; 2],
+}
+
+pub(crate) fn hold_live() -> Live {
+    Live {
+        _lists: [held(&REFUSED), held(&LIVE)],
+    }
+}
+
+/// A list of `Live`'s, taken for a fork.
+fn held(
+    list: &'static Mutex<Vec<(usize, usize)>>,
+) -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+    #[cfg(test)]
+    if !is_free(list) {
+        WAITED_FOR.store(list as *const _ as usize, Ordering::SeqCst);
+    }
+    list.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+fn is_free(list: &Mutex<Vec<(usize, usize)>>) -> bool {
+    !matches!(list.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+/// Whether no thread holds either of `Live`'s lists.
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) fn hold_live() -> impl Sized {
-    live()
+pub(crate) fn lists_are_free() -> bool {
+    is_free(&LIVE) && is_free(&REFUSED)
+}
+
+/// Where the list is that `hold_live` last found held: a test's thread that
+/// holds both lets each go once a fork waits for it.
+#[cfg(test)]
+static WAITED_FOR: AtomicUsize = AtomicUsize::new(0);
+
+/// `Live`'s lists held, `ready` called, and each let go once a fork waits for
+/// it, or `over` says there is no more to wait for.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn hold_until_asked(ready: impl FnOnce(), over: impl Fn() -> bool) {
+    let mut lists =
+        [&REFUSED, &LIVE].map(|l| (l, Some(l.lock().unwrap_or_else(|e| e.into_inner()))));
+    WAITED_FOR.store(0, Ordering::SeqCst);
+    ready();
+    while !over() {
+        let at = WAITED_FOR.load(Ordering::SeqCst);
+        for (l, held) in &mut lists {
+            if *l as *const _ as usize == at {
+                *held = None;
+            }
+        }
+        std::thread::yield_now();
+    }
 }
 
 /// The stores' block pools, for the census to ask which blocks they hold
@@ -302,7 +356,10 @@ fn maps(len: usize, mapped: bool) -> bool {
 pub(crate) fn alloc(len: usize, zeroed: bool, mapped: bool) -> std::io::Result<*mut u8> {
     assert!(len > 0, "a block of no bytes");
     if maps(len, mapped) {
-        let p = map(len).ok_or_else(refused)?;
+        let p = match take_refused(len) {
+            Some(p) => p,
+            None => map(len).ok_or_else(refused)?,
+        };
         MAPPED.fetch_add(len, Ordering::Relaxed);
         live().push((p as usize, len));
         return Ok(p);
@@ -429,11 +486,11 @@ fn out_of_memory() -> std::io::Error {
 /// the TLB on every CPU the process runs on, an IPI beside a thread on
 /// another core. `MADV_POPULATE_WRITE` does it in one call where the
 /// kernel has it, and a store of a zero on each page does it where not;
-/// the bytes stay zero either way.
+/// zeroed bytes stay zero either way.
 ///
 /// # Safety
-/// `[p, p + len)` is a writable mapping of zeroed bytes nobody else reads
-/// or writes yet.
+/// `[p, p + len)` is a writable mapping nobody else reads or writes yet,
+/// and none of its bytes is one anybody wrote and still wants.
 pub(crate) unsafe fn populate_write(p: *mut u8, len: usize) {
     #[cfg(target_os = "linux")]
     {
@@ -445,7 +502,7 @@ pub(crate) unsafe fn populate_write(p: *mut u8, len: usize) {
     }
     let mut off = 0;
     while off < len {
-        // SAFETY: inside the caller's range, a zero over a zero.
+        // SAFETY: inside the caller's range, over a byte nobody wants.
         unsafe { std::ptr::write_volatile(p.add(off), 0) };
         off += 4096;
     }
@@ -465,7 +522,16 @@ pub(crate) unsafe fn free(p: *mut u8, len: usize, mapped: bool) {
             }
         }
         // SAFETY: mapped by `map` with this length.
-        unsafe { unmap(p, len) };
+        if !unsafe { unmap(p, len) } {
+            // SAFETY: the caller has done with it.
+            if !unsafe { keep_refused(p, len) } {
+                // Resident still, and so counted still.
+                live().push((p as usize, len));
+                return;
+            }
+        } else if !REFUSED_NONE.load(Ordering::Relaxed) {
+            unmap_refused();
+        }
         MAPPED.fetch_sub(len, Ordering::Relaxed);
         return;
     }
@@ -474,15 +540,92 @@ pub(crate) unsafe fn free(p: *mut u8, len: usize, mapped: bool) {
     unsafe { std::alloc::dealloc(p, layout) };
 }
 
-/// What a table's blocks cost while they are out, in the allocator's bytes:
-/// the table's own count, the store's count over every table it has made
-/// and not yet freed, and the table's top, which a block that takes the
-/// table's count to it or past marks the table `full`
-/// (`Reader::room_top`). The top is set once, as the table is made, and
-/// is no bound on what a block may take: the table is sealed at the next
-/// commit, never refused a block.
+/// The mappings freed that the kernel would not unmap, by address and
+/// length. Of a process at `vm.max_map_count` it refuses to take one out of
+/// the middle of a run of neighbours it keeps as one, which would make two of
+/// it. Their pages have gone back, so they are in neither `LIVE` nor
+/// `MAPPED`: addresses alone, for the next block of their length, or
+/// unmapped once the kernel unmaps another.
+static REFUSED: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+/// Whether `REFUSED` holds none, so that no other block asks for its lock.
+static REFUSED_NONE: AtomicBool = AtomicBool::new(true);
+
+fn refused_ones() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
+    REFUSED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A mapping the kernel would not unmap put by without its pages: false
+/// where it would not take those either, as of a process that locks its
+/// memory.
+///
+/// # Safety
+/// A mapping of `map`'s of this length that nobody reads or writes again.
+#[cold]
+unsafe fn keep_refused(p: *mut u8, len: usize) -> bool {
+    // Elsewhere the advice may leave the bytes, and a new block is zeroes.
+    // SAFETY: the caller's.
+    if cfg!(not(target_os = "linux")) || !unsafe { give_pages(p, len) } {
+        return false;
+    }
+    let mut kept = refused_ones();
+    kept.push((p as usize, len));
+    REFUSED_NONE.store(false, Ordering::Relaxed);
+    true
+}
+
+/// A mapping of `len` bytes put by, zeroed as a new one is.
+fn take_refused(len: usize) -> Option<*mut u8> {
+    if REFUSED_NONE.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut kept = refused_ones();
+    let i = kept.iter().position(|&(_, n)| n == len)?;
+    let (p, _) = kept.swap_remove(i);
+    REFUSED_NONE.store(kept.is_empty(), Ordering::Relaxed);
+    Some(p as *mut u8)
+}
+
+/// What was put by unmapped, now that the kernel has unmapped a block, as
+/// far as it goes.
+#[cold]
+fn unmap_refused() {
+    let mut kept = refused_ones();
+    while let Some((p, len)) = kept.pop() {
+        // SAFETY: a mapping of `map`'s, which nobody but this list has.
+        if !unsafe { unmap(p as *mut u8, len) } {
+            kept.push((p, len));
+            break;
+        }
+    }
+    REFUSED_NONE.store(kept.is_empty(), Ordering::Relaxed);
+}
+
+/// The pages of the `len` bytes at `p` given back to the kernel, and the
+/// range still mapped: whether it took them.
+///
+/// # Safety
+/// A mapping of `map`'s of this length that nobody reads or writes again
+/// before a fresh page stands there.
+unsafe fn give_pages(p: *mut u8, len: usize) -> bool {
+    #[cfg(target_os = "linux")]
+    let how = libc::MADV_DONTNEED;
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let how = libc::MADV_FREE;
+    #[cfg(unix)]
+    {
+        // SAFETY: the caller's range.
+        unsafe { libc::madvise(p as *mut libc::c_void, len, how) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (p, len);
+        true
+    }
+}
+
 /// The ordering of a store-buffering pair's accesses (`Charge::add`,
-/// `Charge::set_top`): sequentially consistent, or relaxed in the bare
+/// `Charge::set_mark`): sequentially consistent, or relaxed in the bare
 /// copy a litmus runs to show what the ordering is for.
 #[inline(always)]
 const fn pair_order<const FENCED: bool>() -> Ordering {
@@ -493,10 +636,21 @@ const fn pair_order<const FENCED: bool>() -> Ordering {
     }
 }
 
+/// What a table's blocks cost while they are out, in the allocator's bytes:
+/// the table's own count, the store's count over every table it has made
+/// and not yet freed, and the table's top (`Options::room_top`), which is
+/// no bound on what a block may take: the table is sealed at the next
+/// commit, never refused a block.
 #[derive(Debug)]
 pub(crate) struct Charge {
     bytes: AtomicUsize,
+    /// Of the bytes, the copies' (`copy_held`).
+    copy: AtomicUsize,
+    /// The top as read from the room, and the count that marks the table
+    /// `full`: the top, or a step short of it where the room is to be read
+    /// again on the way (`set_room`).
     top: AtomicUsize,
+    mark: AtomicUsize,
     /// What the room the top was read from left out for a merge's cuts
     /// (`merge_reserve`), for the census.
     reserve: std::sync::atomic::AtomicU64,
@@ -509,7 +663,9 @@ impl Charge {
     pub(crate) fn new(store: &std::sync::Arc<AtomicUsize>) -> Charge {
         Charge {
             bytes: AtomicUsize::new(0),
+            copy: AtomicUsize::new(0),
             top: AtomicUsize::new(usize::MAX),
+            mark: AtomicUsize::new(usize::MAX),
             reserve: std::sync::atomic::AtomicU64::new(0),
             full: std::sync::atomic::AtomicBool::new(false),
             store: store.clone(),
@@ -519,8 +675,8 @@ impl Charge {
     /// `len` bytes taken to the table: a block handed out, or the seal's
     /// copy of the table as it is made (`SnapArena::charged`).
     ///
-    /// The count is written and then the top read, and `set_top` writes the
-    /// top and then reads the count, from another thread -- a landing's, or
+    /// The count is written and then the mark read, and `set_mark` writes the
+    /// mark and then reads the count, from another thread -- a landing's, or
     /// the seal's that made a copy: the store-buffering shape, and with
     /// each side's read free to pass its own write a block could take the
     /// table past a top set beside it with neither marking it full, until
@@ -538,8 +694,8 @@ impl Charge {
     fn add_in<const FENCED: bool>(&self, len: usize) {
         self.store.fetch_add(len, Ordering::Relaxed);
         let now = self.bytes.fetch_add(len, pair_order::<FENCED>()) + len;
-        if now >= self.top.load(pair_order::<FENCED>()) {
-            self.full.store(true, Ordering::Relaxed);
+        if now >= self.mark.load(pair_order::<FENCED>()) {
+            self.full.store(true, Ordering::Release);
         }
     }
 
@@ -549,10 +705,27 @@ impl Charge {
         self.bytes.fetch_sub(len, Ordering::Relaxed);
     }
 
-    /// The table's blocks' bytes out now.
-    #[cfg(test)]
+    /// The bytes the table holds now, its blocks' and its copies'.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes.load(Ordering::Relaxed)
+    }
+
+    /// A copy, `len` bytes, taken to the table: its seal's of the table, or
+    /// its flush's of the segments (`LandingCopy`).
+    pub(crate) fn add_copy(&self, len: usize) {
+        self.copy.fetch_add(len, Ordering::Relaxed);
+        self.add(len);
+    }
+
+    /// And given back.
+    pub(crate) fn sub_copy(&self, len: usize) {
+        self.sub(len);
+        self.copy.fetch_sub(len, Ordering::Relaxed);
+    }
+
+    /// Of `bytes`, the copies'.
+    pub(crate) fn copy_held(&self) -> usize {
+        self.copy.load(Ordering::Relaxed)
     }
 
     /// The top set, `usize::MAX` for none.
@@ -560,11 +733,32 @@ impl Charge {
         self.top.load(Ordering::Relaxed)
     }
 
+    /// What the table's blocks may take before they come to its top.
+    pub(crate) fn left(&self) -> usize {
+        self.top()
+            .saturating_sub(self.bytes.load(Ordering::Relaxed))
+    }
+
     /// The table's top set to `top`, read from a room that left `reserve`
-    /// out for a merge's cuts.
+    /// out for a merge's cuts, and the table marked full an eighth of it on
+    /// from here, four megabytes at least: the commit that finds the mark
+    /// and not the top reached reads the room again (`Db::room_floor`). The
+    /// table takes minutes to fill at a slow writer's pace, and what others
+    /// take of the memory meanwhile no landing comes to read.
     pub(crate) fn set_room(&self, top: usize, reserve: u64) {
         self.reserve.store(reserve, Ordering::Relaxed);
-        self.set_top(top);
+        self.top.store(top, Ordering::Relaxed);
+        // Down before the mark moves, which raises it where the count is
+        // there: a block's own raise is lost to neither.
+        self.full.store(false, Ordering::SeqCst);
+        let step = (top / 8).max(4 << 20);
+        let on = self.bytes.load(Ordering::Relaxed).saturating_add(step);
+        self.set_mark(on.min(top));
+    }
+
+    /// Whether the table's blocks have come to the top itself.
+    pub(crate) fn spent(&self) -> bool {
+        self.bytes.load(Ordering::Relaxed) >= self.top.load(Ordering::Relaxed)
     }
 
     /// What the room the top was read from left out for a merge's cuts.
@@ -572,24 +766,55 @@ impl Charge {
         self.reserve.load(Ordering::Relaxed)
     }
 
-    /// The table's top set to `top`: full at once where its blocks are
-    /// there already.
-    pub(crate) fn set_top(&self, top: usize) {
-        self.set_top_in::<true>(top)
+    /// Whether the table's blocks have come to its mark (`set_room`).
+    pub(crate) fn marked(&self) -> bool {
+        self.bytes() >= self.mark.load(Ordering::Relaxed)
     }
 
-    /// `set_top`, its write of the top and its read of the count
-    /// sequentially consistent where `FENCED` -- the fence of `add`'s: the
-    /// top written, then the count read -- and relaxed where not.
-    #[inline(always)]
-    fn set_top_in<const FENCED: bool>(&self, top: usize) {
-        self.top.store(top, pair_order::<FENCED>());
-        if self.bytes.load(pair_order::<FENCED>()) >= top {
-            self.full.store(true, Ordering::Relaxed);
+    /// The table marked full whatever its blocks take, for the commit that
+    /// takes the mark (`asked`) to look.
+    pub(crate) fn ask(&self) {
+        self.full.store(true, Ordering::Release);
+    }
+
+    /// The top of a table in use set again (`set_room`): the next commit
+    /// looks, since it may have come down over a doubling of the index it
+    /// held when the table last asked (`MemTable::note_doubling`).
+    pub(crate) fn moved(&self) {
+        if self.top() != usize::MAX {
+            self.ask();
         }
     }
 
-    /// Whether a block took the table to its top.
+    /// The commit's own: the mark taken before it looks, so that an ask from
+    /// another thread stands for the look it was made after, or for the next;
+    /// and left where the table's blocks have come to it.
+    pub(crate) fn asked(&self) {
+        self.full.swap(false, Ordering::AcqRel);
+        if self.marked() {
+            self.ask();
+        }
+    }
+
+    /// The mark set to `at`: full at once where the table's blocks are
+    /// there already, so that the commit that takes the flag (`asked`) reads
+    /// this mark or a later one.
+    fn set_mark(&self, at: usize) {
+        self.set_mark_in::<true>(at)
+    }
+
+    /// `set_mark`, its write of the mark and its read of the count
+    /// sequentially consistent where `FENCED` -- the fence of `add`'s: the
+    /// mark written, then the count read -- and relaxed where not.
+    #[inline(always)]
+    fn set_mark_in<const FENCED: bool>(&self, at: usize) {
+        self.mark.store(at, pair_order::<FENCED>());
+        if self.bytes.load(pair_order::<FENCED>()) >= at {
+            self.full.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether a block took the table to its mark, or a look was asked for.
     #[inline]
     pub(crate) fn full(&self) -> bool {
         self.full.load(Ordering::Relaxed)
@@ -612,8 +837,9 @@ pub(crate) struct Source {
     /// handed out (`Options::index_populated`, `populate_write`).
     populate: bool,
     /// A mapped block of `HUGE` bytes or more is mapped on huge pages
-    /// (`map_huge`), and neither taken from the
-    /// pool nor given to it, whose blocks of its length are not.
+    /// (`map_huge`), and neither taken from the pool nor given to it, whose
+    /// blocks of its length are not, but for those made there for a run's
+    /// table (`BlockPool::stock`).
     huge: bool,
     /// What its blocks are for (`FOR_ARENA` and the rest), as a test's
     /// refusal names them (`Refusal`).
@@ -682,6 +908,11 @@ impl Source {
         self
     }
 
+    /// Whether the table charged for these blocks is at its top.
+    pub(crate) fn spent(&self) -> bool {
+        self.charge.as_ref().is_some_and(|c| c.spent())
+    }
+
     /// Whether this source populates its zeroed mapped blocks.
     #[cfg(test)]
     pub(crate) fn populates(&self) -> bool {
@@ -699,6 +930,60 @@ impl Source {
             c.add(len);
         }
         Ok(p)
+    }
+
+    /// `alloc(len, false)`, and whether the block's pages are still to be
+    /// made: one the pool held is taken to have them, made there whole
+    /// (`BlockPool::stock`) or given back by a table that filled it. Of the
+    /// last block a table came to, which it left part full, the rest are each
+    /// a fault at the first touch. One the pool holds none for is mapped for
+    /// a huge page where the caller will fill it (`whole`) and the pool's
+    /// writers take theirs (`BlockPool::large`).
+    pub(crate) fn alloc_told(&self, len: usize, whole: bool) -> std::io::Result<(*mut u8, bool)> {
+        let Some(pool) = self.pool.as_ref().filter(|_| maps(len, self.mapped)) else {
+            return Ok((self.alloc(len, false)?, true));
+        };
+        let large = whole && self.large(len);
+        self.ask(if large { BY_HUGE } else { BY_MAP })?;
+        let (p, fresh) = match pool.take(len) {
+            Some(p) => (p, false),
+            None => {
+                pool.missed(len);
+                let p = if large {
+                    alloc_huge(len)?
+                } else {
+                    alloc(len, false, true)?
+                };
+                (p, true)
+            }
+        };
+        if let Some(c) = &self.charge {
+            c.add(len);
+        }
+        Ok((p, fresh))
+    }
+
+    /// Whether a writer that maps a block of `len` bytes to fill it takes a
+    /// huge page for it (`BlockPool::large`).
+    pub(crate) fn large(&self, len: usize) -> bool {
+        len >= HUGE && maps(len, self.mapped) && self.pool.as_ref().is_some_and(|pool| pool.large())
+    }
+
+    /// Whether all of `p`, a block of `len` bytes mapped fresh, came into
+    /// memory with the first of it that was touched, which took `took`: it
+    /// does where the kernel gives it one page (`BlockPool::large`).
+    pub(crate) fn came_whole(&self, p: *mut u8, len: usize, took: std::time::Duration) -> bool {
+        #[cfg(target_os = "linux")]
+        let whole = resident_of(p, len) == len;
+        #[cfg(not(target_os = "linux"))]
+        let whole = {
+            let _ = (p, len);
+            false
+        };
+        if let Some(pool) = &self.pool {
+            pool.large_took(took, whole);
+        }
+        whole
     }
 
     fn alloc_uncharged(&self, len: usize, zeroed: bool) -> std::io::Result<*mut u8> {
@@ -759,8 +1044,9 @@ impl Source {
 }
 
 /// A store's mapped blocks given back by the tables it dropped, kept for
-/// its next tables' blocks of the same lengths instead of unmapped.
-/// A table's blocks are mapped fresh, and
+/// its next tables' blocks of the same lengths instead of unmapped; and the
+/// next blocks of a run's table, made ahead of it by the run's helper
+/// (`stock`). A table's blocks are mapped fresh, and
 /// every page of them is a fault at its first touch -- a microsecond and
 /// more on this guest, half of an update's time where the writer faulted
 /// once every dozen updates -- and the table after it asks for the same
@@ -776,16 +1062,27 @@ impl Source {
 pub(crate) struct BlockPool {
     held: Mutex<Held>,
     bytes: AtomicUsize,
-    cap: usize,
+    cap: AtomicUsize,
     on: std::sync::atomic::AtomicBool,
-    /// Blocks given out of the pool, and given to it, over its life.
+    /// Blocks given out of the pool, and given back to it, over its life.
     takes: AtomicUsize,
     gives: AtomicUsize,
+    /// Blocks made for it (`stock`), kept or not, over its life.
+    made: AtomicUsize,
     /// Blocks its tables asked for that it held none of the length of, so
     /// mapped fresh, and their bytes, over its life: the blocks whose
     /// pages are each a fault at the first touch.
     misses: AtomicUsize,
     missed_bytes: AtomicUsize,
+    /// Whether the writer of a run maps its table's blocks for huge pages
+    /// (`large`).
+    large: std::sync::atomic::AtomicBool,
+    /// Whether the last page of them a writer waited for was slow to come
+    /// (`large_took`).
+    slow: std::sync::atomic::AtomicBool,
+    /// A test's: `large` stays as it was set, however long a page takes.
+    #[cfg(all(test, target_os = "linux"))]
+    pinned: std::sync::atomic::AtomicBool,
     /// A test's: the store's blocks refused (`Refusal`).
     pub(crate) refusal: Refusal,
 }
@@ -808,13 +1105,54 @@ impl BlockPool {
         BlockPool {
             held: Mutex::new(Held::default()),
             bytes: AtomicUsize::new(0),
-            cap,
+            cap: AtomicUsize::new(cap),
             on: std::sync::atomic::AtomicBool::new(on),
             takes: AtomicUsize::new(0),
             gives: AtomicUsize::new(0),
+            made: AtomicUsize::new(0),
             misses: AtomicUsize::new(0),
             missed_bytes: AtomicUsize::new(0),
+            large: std::sync::atomic::AtomicBool::new(huge_is_cheap()),
+            slow: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(all(test, target_os = "linux"))]
+            pinned: std::sync::atomic::AtomicBool::new(false),
             refusal: Refusal::default(),
+        }
+    }
+
+    /// Whether a writer that fills a block of `HUGE` bytes maps it for a huge
+    /// page (`Source::alloc_told`), which the kernel zeroes whole at its first
+    /// touch, inside one commit: on a processor that is quick about it
+    /// (`huge_is_cheap`), until the kernel has not been (`large_took`).
+    pub(crate) fn large(&self) -> bool {
+        self.large.load(Ordering::Relaxed)
+    }
+
+    /// `large` set, for a test of either, and kept: a test's thread that
+    /// loses its processor while a page is made is no slow kernel.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn set_large(&self, on: bool) {
+        self.pinned.store(true, Ordering::Relaxed);
+        self.large.store(on, Ordering::Relaxed);
+    }
+
+    /// The first touch of a block mapped for a huge page took `took`, and
+    /// brought all of it (`whole`) or not: after two in a row past `HUGE_WAIT`
+    /// the writers of this pool's store map no more of them. A kernel with no
+    /// such page free moves others out of its way to make one, on the time of
+    /// whoever asked, and does so again at the next; one slow page alone may
+    /// be a thread that lost its processor meanwhile.
+    pub(crate) fn large_took(&self, took: std::time::Duration, whole: bool) {
+        #[cfg(all(test, target_os = "linux"))]
+        if self.pinned.load(Ordering::Relaxed) {
+            return;
+        }
+        if took > HUGE_WAIT {
+            if self.slow.swap(true, Ordering::Relaxed) {
+                self.large.store(false, Ordering::Relaxed);
+            }
+        } else if whole {
+            self.slow.store(false, Ordering::Relaxed);
         }
     }
 
@@ -863,19 +1201,57 @@ impl BlockPool {
         Some((p as *mut u8, n))
     }
 
-    /// `p`, a mapped block of `len` bytes, kept where the pool is on and
-    /// has room for it; false, and nothing kept, otherwise.
-    fn give(&self, p: *mut u8, len: usize) -> bool {
-        if !self.on.load(Ordering::Relaxed) {
-            return false;
+    /// Whether the pool, its lock held, keeps one more block of `len`
+    /// bytes: it is on, asked under the lock its blocks leave under as it is
+    /// turned off, and has the room.
+    fn keeps(&self, len: usize) -> bool {
+        self.on.load(Ordering::Relaxed) && self.bytes.load(Ordering::Relaxed) + len <= self.cap()
+    }
+
+    /// Blocks of `len` bytes made until the pool holds `ready` of them, or
+    /// keeps no more, or the kernel refuses one, each mapped on huge pages
+    /// (`map_huge`) and all of it in memory: by a thread beside the writer
+    /// that is to fill them, whose writes would else wait for every page in
+    /// turn. `wanted` is asked before each.
+    pub(crate) fn stock(&self, len: usize, ready: usize, wanted: impl Fn() -> bool) {
+        let short = || {
+            let mut held = self.held();
+            self.keeps(len) && held.stack(len).len() < ready
+        };
+        while wanted() && short() {
+            let asked = self.refusal.ask(FOR_ARENA, BY_HUGE);
+            let Ok(p) = asked.and_then(|()| alloc_huge(len)) else {
+                return;
+            };
+            self.made.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: the `len` bytes just mapped, nobody's yet.
+            unsafe { populate_write(p, len) };
+            if !self.keep(p, len) {
+                // SAFETY: mapped above with this length, and nobody's still.
+                return unsafe { free(p, len, true) };
+            }
         }
+    }
+
+    /// `p`, a mapped block of `len` bytes a table gives back, kept where the
+    /// pool is on and has room for it; false, and nothing kept, otherwise.
+    fn give(&self, p: *mut u8, len: usize) -> bool {
+        let kept = self.keep(p, len);
+        if kept {
+            self.gives.fetch_add(1, Ordering::Relaxed);
+        }
+        kept
+    }
+
+    /// `give`'s keeping, and `stock`'s, whose block no table had.
+    #[inline(always)]
+    fn keep(&self, p: *mut u8, len: usize) -> bool {
         let mut held = self.held();
-        if self.bytes.load(Ordering::Relaxed) + len > self.cap {
+        if !self.keeps(len) {
             return false;
         }
         held.give(p as usize, len);
         self.bytes.fetch_add(len, Ordering::Relaxed);
-        self.gives.fetch_add(1, Ordering::Relaxed);
         true
     }
 
@@ -896,7 +1272,7 @@ impl BlockPool {
             return false;
         }
         let mut held = self.held();
-        let over = (self.bytes.load(Ordering::Relaxed) + len).saturating_sub(self.cap);
+        let over = (self.bytes.load(Ordering::Relaxed) + len).saturating_sub(self.cap());
         let Some(out) = held.take_longest(len.max(1 << super::ARENA_SHIFT), over) else {
             return false;
         };
@@ -914,6 +1290,12 @@ impl BlockPool {
         true
     }
 
+    /// The blocks made for the pool over its life, and not given back to it
+    /// (`stock`).
+    pub(crate) fn made(&self) -> usize {
+        self.made.load(Ordering::Relaxed)
+    }
+
     /// The pool on or off: off, it keeps nothing more and gives back to
     /// the kernel what it holds.
     pub(crate) fn set_on(&self, on: bool) {
@@ -925,7 +1307,19 @@ impl BlockPool {
 
     /// The most bytes the pool keeps.
     pub(crate) fn cap(&self) -> usize {
-        self.cap
+        self.cap.load(Ordering::Relaxed)
+    }
+
+    /// The most bytes the pool keeps from here on, and what it holds given
+    /// back to the kernel where it is more.
+    pub(crate) fn set_cap(&self, cap: usize) {
+        let held = self.held();
+        self.cap.store(cap, Ordering::Relaxed);
+        let over = self.bytes.load(Ordering::Relaxed) > cap;
+        drop(held);
+        if over {
+            self.release();
+        }
     }
 
     /// Whether the pool keeps blocks now.
@@ -1168,6 +1562,7 @@ impl Drop for BlockPool {
 // SAFETY: the held blocks are addresses, owned by the pool and handed to
 // one owner at a time under its lock.
 unsafe impl Send for BlockPool {}
+// SAFETY: as `Send`'s.
 unsafe impl Sync for BlockPool {}
 
 /// A block from `alloc(old, _, mapped)` made `new` bytes long, its first
@@ -1926,14 +2321,20 @@ impl SlabInner {
 }
 
 impl Slab {
+    /// The bytes of a slab of `cells` cells of `cell` bytes.
+    pub(crate) fn bytes(cell: usize, cells: usize) -> usize {
+        let cell = cell.max(1).next_multiple_of(ALIGN);
+        cell.checked_mul(cells.max(1)).expect("slab: size overflow")
+    }
+
     /// `cells` cells of `cell` bytes, the size rounded up to a cache line
     /// so that every cell is aligned to one; zeroed, nothing touched.
     /// A block the kernel or the allocator will not give is `alloc`'s
     /// error.
     pub(crate) fn new(cell: usize, cells: usize) -> std::io::Result<Slab> {
+        let bytes = Slab::bytes(cell, cells);
         let cell = cell.max(1).next_multiple_of(ALIGN);
         let cells = cells.max(1);
-        let bytes = cell.checked_mul(cells).expect("slab: size overflow");
         Ok(Slab {
             inner: std::sync::Arc::new(SlabInner {
                 p: alloc(bytes, true, true)?,
@@ -1946,6 +2347,12 @@ impl Slab {
                 }),
             }),
         })
+    }
+
+    /// The block's bytes, for a test.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn held(&self) -> usize {
+        self.inner.bytes
     }
 
     /// A cell: one handed back before, else the next never handed out,
@@ -2036,6 +2443,50 @@ fn map(len: usize) -> Option<*mut u8> {
 /// A transparent huge page's bytes, the alignment `map_huge` maps at.
 pub(crate) const HUGE: usize = 2 << 20;
 
+/// What a writer's first touch of a huge page may take, twice in a row, before
+/// its store's writers ask for no more (`BlockPool::large_took`): longer than
+/// the 512 small pages in its place take on any processor `huge_is_cheap` was
+/// read on.
+pub(crate) const HUGE_WAIT: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Whether this processor zeroes a huge page soon enough for a commit to wait
+/// for it (`BlockPool::large`), by its maker: AMD's take 75 to 112
+/// microseconds, where the small pages in its place take 560 to 840, and
+/// Intel's 198 to 225, where they take 370 to 505 (`python3
+/// scripts/pageprobe.py`), which made a load's longest commit longer
+/// (`segment_writer::RUN_STOCKS_FROM`).
+fn huge_is_cheap() -> bool {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
+    {
+        static CHEAP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *CHEAP.get_or_init(|| zeroes_soon(&maker()))
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64", not(miri))))]
+    false
+}
+
+/// `huge_is_cheap` of a processor by its maker's name.
+#[cfg(any(test, all(target_os = "linux", target_arch = "x86_64", not(miri))))]
+fn zeroes_soon(maker: &[u8; 12]) -> bool {
+    maker == b"AuthenticAMD"
+}
+
+/// The name this processor's maker gave it.
+#[cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
+fn maker() -> [u8; 12] {
+    let r = std::arch::x86_64::__cpuid(0);
+    let mut name = [0; 12];
+    for (at, word) in name
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip([r.ebx, r.edx, r.ecx])
+    {
+        *at = word.to_le_bytes();
+    }
+    name
+}
+
 /// `len` bytes mapped as `map` maps them, at an address a multiple of
 /// `HUGE` and advised `MADV_HUGEPAGE`, so that the kernel can back every
 /// whole `HUGE` of it with one page, which a mapping at an address the
@@ -2102,11 +2553,11 @@ fn alloc_huge(len: usize) -> std::io::Result<*mut u8> {
     Ok(p)
 }
 
+/// Whether the kernel unmapped it.
 #[cfg(unix)]
-unsafe fn unmap(p: *mut u8, len: usize) {
+unsafe fn unmap(p: *mut u8, len: usize) -> bool {
     // SAFETY: the caller's, see `free`.
-    let r = unsafe { libc::munmap(p as *mut libc::c_void, len) };
-    debug_assert_eq!(r, 0, "block: munmap failed");
+    unsafe { libc::munmap(p as *mut libc::c_void, len) == 0 }
 }
 
 #[cfg(not(unix))]
@@ -2118,15 +2569,23 @@ fn map(len: usize) -> Option<*mut u8> {
 }
 
 #[cfg(not(unix))]
-unsafe fn unmap(p: *mut u8, len: usize) {
+unsafe fn unmap(p: *mut u8, len: usize) -> bool {
     let layout = std::alloc::Layout::from_size_align(len, ALIGN).expect("block layout");
     // SAFETY: the caller's, see `free`.
     unsafe { std::alloc::dealloc(p, layout) };
+    true
+}
+
+/// `vm_flags` where it must not be asked: qemu-user dies of the file's read
+/// while another thread maps, naming no test.
+#[cfg(all(test, target_os = "linux", supdb_emulated))]
+pub(crate) fn vm_flags(_: *const u8) -> String {
+    panic!("a mapping's flags read under qemu-user");
 }
 
 /// The flags the kernel keeps for the mapping that holds `p`, from
 /// `/proc/self/smaps`: `hg` where it was advised onto huge pages.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, target_os = "linux", not(supdb_emulated)))]
 pub(crate) fn vm_flags(p: *const u8) -> String {
     let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
     let mut inside = false;
@@ -2150,10 +2609,234 @@ pub(crate) fn vm_flags(p: *const u8) -> String {
     panic!("no mapping holds {p:?}");
 }
 
+/// The machine's memory and what the process holds of it that the kernel
+/// cannot take back (its footprint: anonymous and compressed pages, and no
+/// clean page of a file), in bytes; `None` where either is refused.
+#[cfg(target_os = "macos")]
+pub(crate) fn machine_memory() -> Option<(u64, u64)> {
+    let mut total = 0u64;
+    let mut len = std::mem::size_of::<u64>();
+    // SAFETY: the name is a C string, `total` has the `len` bytes the call
+    // may write, and nothing is set.
+    let said = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            std::ptr::from_mut(&mut total).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if said != 0 || len != std::mem::size_of::<u64>() || total == 0 {
+        return None;
+    }
+    // SAFETY: a structure of integers, for which zeroes are a value.
+    let mut usage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    // SAFETY: the flavour names the structure `usage` is, which the call
+    // fills for this process.
+    let said = unsafe {
+        libc::proc_pid_rusage(
+            libc::getpid(),
+            libc::RUSAGE_INFO_V2,
+            std::ptr::from_mut(&mut usage).cast(),
+        )
+    };
+    (said == 0).then_some((total, usage.ri_phys_footprint))
+}
+
+/// Nothing reads it elsewhere.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn machine_memory() -> Option<(u64, u64)> {
+    None
+}
+
+/// `bytes` in a mapping of memory, read as a mapped file is: outside what a
+/// store counts of its blocks.
+#[cold]
+#[inline(never)]
+pub(crate) fn map_of(bytes: &[u8]) -> std::io::Result<crate::bytes::MmapBytes> {
+    map_held(bytes, None)
+}
+
+/// `map_of`, and `held` kept until the mapping has gone.
+#[cold]
+#[inline(never)]
+pub(crate) fn map_held(
+    bytes: &[u8],
+    held: Option<Box<dyn crate::bytes::MapHeld>>,
+) -> std::io::Result<crate::bytes::MmapBytes> {
+    let mut m = memmap2::MmapMut::map_anon(bytes.len())?;
+    m.copy_from_slice(bytes);
+    Ok(crate::bytes::MmapBytes::from_memory(
+        m.make_read_only()?,
+        held,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::litmus;
+
+    /// At `vm.max_map_count` the kernel refuses to unmap a block that lies
+    /// between others. Its pages go back all the same and nothing counts it;
+    /// the next block of its length is that one, zeroed; and once there is
+    /// room for a mapping more, freeing any block unmaps what was put by. One
+    /// locked in memory, whose pages the kernel keeps as well, is counted for
+    /// as long as it holds them. Each in a process of its own, whose mappings
+    /// it uses up.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    #[test]
+    fn a_block_the_kernel_will_not_unmap_gives_its_pages_back() {
+        const ALONE: &str = "SUPDB_TEST_BLOCKS_ALONE";
+        if std::env::var_os(ALONE).is_none() {
+            let name = "db::blocks::tests::a_block_the_kernel_will_not_unmap_gives_its_pages_back";
+            for how in ["given", "locked"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", name, "--test-threads=1", "--nocapture"])
+                    .env(ALONE, how)
+                    .output()
+                    .unwrap();
+                let text =
+                    String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+                assert!(
+                    out.status.success() && text.contains("1 passed"),
+                    "in a process of its own, {how}: {text}"
+                );
+            }
+            return;
+        }
+        let locked = std::env::var_os(ALONE).is_some_and(|how| how == "locked");
+        const LEN: usize = 4 << 20;
+        let block = || {
+            let p = alloc(LEN, false, true).unwrap();
+            // SAFETY: a block just made.
+            unsafe { p.write_bytes(7, LEN) };
+            p as usize
+        };
+        // Eight that lie together, of more: the first may fill holes.
+        let mut all: Vec<usize> = (0..40).map(|_| block()).collect();
+        all.sort_unstable();
+        let from = all
+            .windows(8)
+            .position(|w| w[7] - w[0] == 7 * LEN)
+            .expect("premise: eight neighbours");
+        let at: Vec<usize> = all.drain(from..from + 8).collect();
+        for p in all {
+            // SAFETY: made by `block`, and read no more.
+            unsafe { free(p as *mut u8, LEN, true) };
+        }
+        // SAFETY: the eight blocks, side by side.
+        if locked && unsafe { libc::mlock(at[0] as *const libc::c_void, 8 * LEN) } != 0 {
+            eprintln!("skipped: this user may not lock so much memory");
+            return;
+        }
+        let mapped = mapped_bytes();
+        let mut pages = Vec::with_capacity(1 << 20);
+        let mut full = false;
+        while pages.len() < pages.capacity() {
+            let prot = [libc::PROT_NONE, libc::PROT_READ][pages.len() % 2];
+            // SAFETY: a page of nothing, anywhere.
+            let p = unsafe {
+                let how = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+                libc::mmap(std::ptr::null_mut(), 4096, prot, how, -1, 0)
+            };
+            if p == libc::MAP_FAILED {
+                full = true;
+                break;
+            }
+            pages.push(p);
+        }
+        for &p in &at[2..6] {
+            // SAFETY: made by `block`, and read no more.
+            unsafe { free(p as *mut u8, LEN, true) };
+        }
+        let left: usize = at[2..6]
+            .iter()
+            .map(|&p| resident_of(p as *mut u8, LEN))
+            .sum();
+        let put_by = refused_ones().len();
+        let counted = mapped_bytes();
+        let listed = live().iter().filter(|b| at[2..6].contains(&b.0)).count();
+        let again = (!locked).then(|| alloc(LEN, true, true).map(|p| p as usize));
+        for p in pages {
+            // SAFETY: a page mapped above.
+            unsafe { libc::munmap(p, 4096) };
+        }
+        assert!(full, "premise: a kernel that counts mappings");
+        let Some(again) = again else {
+            assert_eq!((left, listed, put_by), (4 * LEN, 4, 0));
+            assert_eq!(counted, mapped);
+            for p in at {
+                // SAFETY: made by `block`, and read no more: the four the
+                // kernel kept are listed as any block that is out.
+                unsafe { free(p as *mut u8, LEN, true) };
+            }
+            assert_eq!(mapped_bytes(), mapped - 8 * LEN);
+            return;
+        };
+        assert!(put_by > 0, "premise: an unmapping refused");
+        assert_eq!((left, listed), (0, 0));
+        assert_eq!(counted, mapped - 4 * LEN);
+        let again = again.expect("a block put by needs no mapping more");
+        assert!(at[2..6].contains(&again));
+        // SAFETY: a block of `LEN` bytes, just given.
+        let bytes = unsafe { std::slice::from_raw_parts(again as *const u8, LEN) };
+        assert!(bytes.iter().all(|&b| b == 0));
+        for p in [at[0], at[1], at[6], at[7], again] {
+            // SAFETY: made by `alloc`, and read no more.
+            unsafe { free(p as *mut u8, LEN, true) };
+        }
+        assert!(refused_ones().is_empty() && REFUSED_NONE.load(Ordering::Relaxed));
+        assert_eq!(mapped_bytes(), mapped - 8 * LEN);
+        let mut byte = 0u8;
+        for &p in &at {
+            // SAFETY: a question of an address, which writes `byte` alone.
+            let r = unsafe { libc::mincore(p as *mut libc::c_void, 4096, &mut byte) };
+            assert_eq!(r, -1, "unmapped");
+        }
+    }
+
+    /// The machine's reading moves with what the process writes, and is
+    /// under the machine's memory.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_machines_memory_and_the_footprint_are_read() {
+        let (total, before) = machine_memory().expect("both are read");
+        let held = std::hint::black_box(vec![1u8; 64 << 20]);
+        let (_, after) = machine_memory().expect("both are read");
+        assert!(after >= before + (32 << 20), "{before} then {after}");
+        assert!(after < total, "{after} of {total}");
+        drop(held);
+    }
+
+    /// Memory with no file behind it keeps its bytes under both advices to
+    /// drop its pages, and a mapped file lets its pages go to the same ones.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    #[test]
+    fn memory_with_no_file_keeps_its_bytes_under_an_advice_to_drop_them() {
+        use crate::bytes::{Bytes, MmapBytes};
+        let bytes = vec![7u8; 4 * crate::bytes::os_page_size()];
+        let path = std::env::temp_dir().join(format!("supdb-next-fileless-{}", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        for whole in [false, true] {
+            let drop_in = |m: &MmapBytes| {
+                assert_eq!(m.slice_at(0, bytes.len()).unwrap(), &bytes[..]);
+                assert_eq!(m.mapped_share(0, bytes.len()), Some(1.0));
+                match whole {
+                    true => m.advise_dontneed(),
+                    false => m.advise_dontneed_range(0, bytes.len()),
+                }
+                m.mapped_share(0, bytes.len())
+            };
+            let file = MmapBytes::open_store(&path).unwrap();
+            assert_eq!(drop_in(&file), Some(0.0), "premise: the advice is taken");
+            let m = map_of(&bytes).unwrap();
+            assert_eq!(drop_in(&m), Some(1.0));
+            assert_eq!(m.slice_at(0, bytes.len()).unwrap(), &bytes[..]);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 
     /// An index's block, whose length is a doubling the next table of that
     /// size asks for, keeps its place in a full pool.
@@ -2360,11 +3043,11 @@ mod tests {
 
     /// The store-buffering litmus of `Charge`: a block's bytes are added
     /// and the top read (`Charge::add`) while a landing sets the top and
-    /// reads the bytes (`Charge::set_top`), the two started together round
+    /// reads the bytes (`Charge::set_mark`), the two started together round
     /// after round, the block taking the table from under the new top to
     /// past it. The outcome the ordering forbids is a table past its top
     /// that neither marked full. Those missed of `rounds`. `FENCED` false is
-    /// the pair relaxed (`Charge::add_in`, `Charge::set_top_in`).
+    /// the pair relaxed (`Charge::add_in`, `Charge::set_mark_in`).
     fn charge_rounds<const FENCED: bool>(rounds: u64) -> u64 {
         use std::sync::atomic::AtomicPtr;
         use std::sync::Arc;
@@ -2396,7 +3079,7 @@ mod tests {
                     if adds {
                         c.add_in::<FENCED>(8);
                     } else {
-                        c.set_top_in::<FENCED>(8);
+                        c.set_mark_in::<FENCED>(8);
                     }
                     done.fetch_add(1, Ordering::AcqRel);
                 }
@@ -2412,7 +3095,11 @@ mod tests {
             litmus::until(|| done.load(Ordering::Acquire) >= 2);
             // SAFETY: made above, and both sides are done with it.
             let c = unsafe { Box::from_raw(c) };
-            assert_eq!((c.bytes(), c.top()), (8, 8), "the round's premise");
+            assert_eq!(
+                (c.bytes(), c.mark.load(Ordering::Relaxed)),
+                (8, 8),
+                "the round's premise"
+            );
             missed += u64::from(!c.full());
             c.sub(8);
         }
@@ -2450,15 +3137,15 @@ mod tests {
     /// read of the count a plain load, which x86-64 and aarch64 both let pass
     /// the store, so the processors show a table past its top that neither
     /// side marked full. Rounds until some show it (`litmus::missed_of`).
-    /// Under qemu-user and the cover group's instrumentation the outcome is
-    /// not asked for (`supdb_emulated`, `supdb_cover`), and the rounds still
-    /// run.
+    /// Under qemu-user and the cover and tsan groups' instrumentation the
+    /// outcome is not asked for (`supdb_emulated`, `supdb_cover`,
+    /// `supdb_tsan`), and the rounds still run.
     #[test]
     fn a_block_and_a_top_set_relaxed_can_miss_each_other() {
         let _alone = litmus::alone();
         let (ran, missed) = litmus::missed_of(20_000_000, charge_rounds::<false>);
         litmus::line(&format!("charge bare: {ran} rounds, {missed} missed"));
-        #[cfg(not(any(supdb_emulated, supdb_cover)))]
+        #[cfg(not(any(supdb_emulated, supdb_cover, supdb_tsan)))]
         assert!(missed > 0, "the processors never showed the pair's outcome");
     }
 
@@ -2832,6 +3519,16 @@ mod tests {
             unmapped.free(i, LEN);
         }
         assert_eq!(pool.counts(), held, "neither reaches the pool");
+        // A cap that comes down gives back what is past it, and holds the
+        // blocks after it to itself; at what is held it gives none back.
+        pool.set_cap(held.0);
+        assert_eq!(pool.counts().0, held.0, "none past the cap");
+        pool.set_cap(held.0 - 1);
+        assert_eq!(pool.counts().0, 0, "past the new cap, gone back");
+        assert!(held.0 > MAP_FROM, "a block fits the new cap");
+        // SAFETY: a block just allocated, read by nobody.
+        unsafe { src.free(alloc(MAP_FROM, false, true).unwrap(), MAP_FROM) };
+        assert_eq!(pool.counts().0, MAP_FROM, "and one under it is kept");
         // Off: nothing kept, and what it held gone back.
         pool.set_on(false);
         assert!(!pool.is_on());
@@ -2849,6 +3546,164 @@ mod tests {
         assert_eq!(pool.counts().0, LEN, "on again, held again");
         drop(src);
         drop(pool);
+    }
+
+    /// A block refused ends `stock`, and is no failure: what it was to make is
+    /// made at a later ask.
+    #[cfg(feature = "testing")]
+    #[test]
+    fn a_stocked_block_refused_is_made_at_a_later_ask() {
+        let pool = BlockPool::new(4 * HUGE, true);
+        pool.refusal.arm(FOR_ARENA, BY_HUGE, 1, 1);
+        for held in [1, 3] {
+            pool.stock(HUGE, 3, || true);
+            assert_eq!((pool.counts().0, pool.made()), (held * HUGE, held));
+        }
+        assert_eq!(pool.refusal.refused(), 1);
+    }
+
+    /// A writer waits for two slow huge pages in a row and no more: the next
+    /// block is mapped for small ones. One alone is forgotten at the next that
+    /// comes soon, and not at a block that came soon because it got none. A
+    /// block is told to have come whole where every page of it is in memory,
+    /// and not where some are.
+    #[cfg(all(target_os = "linux", feature = "testing"))]
+    #[test]
+    fn two_huge_pages_slow_to_come_are_the_last_a_writer_waits_for() {
+        let pool = std::sync::Arc::new(BlockPool::new(4 * HUGE, true));
+        let src = Source::new(true, Some(pool.clone())).role(FOR_ARENA);
+        pool.large.store(true, Ordering::Relaxed);
+        let (p, _) = src.alloc_told(HUGE, true).unwrap();
+        // SAFETY: the block just mapped, this test's alone.
+        unsafe { populate_write(p, HUGE) };
+        let slow = HUGE_WAIT + std::time::Duration::from_nanos(1);
+        // Under the emulator no block reads as whole, so the page between the
+        // two slow ones begins nothing anew.
+        let anew = !cfg!(supdb_emulated);
+        for (took, large) in [(slow, true), (HUGE_WAIT, true), (slow, anew)] {
+            let whole = src.came_whole(p, HUGE, took);
+            assert_eq!((whole, pool.large()), (!cfg!(supdb_emulated), large));
+        }
+        // One that got no such page says nothing of how long one takes.
+        let (none, _) = src.alloc_told(HUGE, false).unwrap();
+        assert!(!src.came_whole(none, HUGE, HUGE_WAIT));
+        let whole = src.came_whole(p, HUGE, slow);
+        assert_eq!((whole, pool.large()), (!cfg!(supdb_emulated), false));
+        // SAFETY: from this source with this length, read no more here.
+        unsafe { src.free(none, HUGE) };
+        pool.refusal.arm(FOR_ARENA, BY_HUGE, 0, u64::MAX);
+        let (q, _) = src.alloc_told(HUGE, true).unwrap();
+        assert_eq!(pool.refusal.refused(), 0);
+        // Small pages whatever the kernel gives unasked
+        // (`transparent_hugepage/enabled` at `always`).
+        // SAFETY: the block just mapped, advice alone.
+        unsafe { libc::madvise(q.cast(), HUGE, libc::MADV_NOHUGEPAGE) };
+        for touched in [0, MAP_FROM] {
+            // SAFETY: as above.
+            unsafe { populate_write(q, touched) };
+            assert!(!src.came_whole(q, HUGE, slow), "{touched} bytes touched");
+        }
+        // SAFETY: from this source with this length, read no more here.
+        unsafe {
+            src.free(p, HUGE);
+            src.free(q, HUGE);
+        }
+    }
+
+    /// A processor is taken for quick about a huge page by the name of its
+    /// maker, which is read as the kernel reads it.
+    #[test]
+    fn a_processor_is_taken_for_quick_about_a_huge_page_by_its_maker() {
+        for (maker, quick) in [
+            (b"AuthenticAMD", true),
+            (b"GenuineIntel", false),
+            (b"HygonGenuine", false),
+            (&[0; 12], false),
+        ] {
+            assert_eq!(zeroes_soon(maker), quick, "{}", maker.escape_ascii());
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64", not(miri)))]
+        {
+            let said = std::fs::read_to_string("/proc/cpuinfo").unwrap();
+            let id = said.lines().find(|l| l.starts_with("vendor_id")).unwrap();
+            assert!(id.as_bytes().ends_with(&maker()), "{id}");
+            assert_eq!(huge_is_cheap(), id.ends_with("AuthenticAMD"));
+            assert_eq!(BlockPool::new(0, true).large(), huge_is_cheap());
+        }
+    }
+
+    /// `stock` makes the blocks a pool is short of what is asked ready, and
+    /// none past those, past what the pool keeps, while it is off, or once
+    /// none is wanted. A block it made is handed out as one whose pages are
+    /// all there, and one mapped at the ask as one whose are not.
+    #[test]
+    fn a_pool_is_stocked_to_what_is_asked_and_no_further() {
+        const LEN: usize = HUGE;
+        let pool = std::sync::Arc::new(BlockPool::new(3 * LEN + MAP_FROM, true));
+        for (ready, held) in [(1, 1), (1, 1), (2, 2), (9, 3), (1, 3)] {
+            pool.stock(LEN, ready, || true);
+            assert_eq!(pool.counts(), (held * LEN, 0, 0), "{ready} asked for");
+            assert_eq!(pool.made(), held, "{ready} asked for: made for nothing");
+        }
+        pool.set_on(false);
+        pool.stock(LEN, 2, || true);
+        assert_eq!((pool.counts().0, pool.made()), (0, 3), "made while off");
+        pool.set_on(true);
+        let asked = std::cell::Cell::new(0);
+        pool.stock(LEN, 3, || asked.replace(asked.get() + 1) < 2);
+        assert_eq!(pool.counts().0, 2 * LEN, "made once none is wanted");
+        assert_eq!(pool.made(), 5);
+        let src = Source::new(true, Some(pool.clone()));
+        let (p, fresh) = src.alloc_told(LEN, false).unwrap();
+        assert!(!fresh, "a block made ahead");
+        let (q, other) = src.alloc_told(2 * LEN, false).unwrap();
+        assert!(other, "a block of a length nobody made");
+        assert_eq!((pool.counts().1, pool.misses()), (1, (1, 2 * LEN)));
+        #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+        assert_eq!((resident_of(p, LEN), resident_of(q, 2 * LEN)), (LEN, 0));
+        // SAFETY: from this source with these lengths, read no more here.
+        unsafe {
+            src.free(p, LEN);
+            src.free(q, 2 * LEN);
+        }
+    }
+
+    /// Whether the pool is on is asked under the lock its blocks leave
+    /// under: a give that waits for that lock while the pool is turned off
+    /// keeps nothing.
+    #[test]
+    fn a_pool_turned_off_beside_a_give_keeps_nothing() {
+        let pool = BlockPool::new(4 * MAP_FROM, true);
+        for round in 0..50 {
+            pool.set_on(true);
+            let held = pool.held();
+            let begun = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|s| {
+                let giver = s.spawn(|| {
+                    let p = alloc(MAP_FROM, false, true).unwrap();
+                    begun.store(true, Ordering::Release);
+                    let kept = pool.give(p, MAP_FROM);
+                    if !kept {
+                        // SAFETY: mapped above, and nobody's but this thread's.
+                        unsafe { free(p, MAP_FROM, true) };
+                    }
+                    kept
+                });
+                // Until it asks for the lock, as near as another thread can
+                // tell: a give that comes later sees the pool off as it is.
+                while !begun.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                for _ in 0..200 {
+                    std::thread::yield_now();
+                }
+                // What `set_on` does before it waits for the lock itself.
+                pool.on.store(false, Ordering::Relaxed);
+                drop(held);
+                assert!(!giver.join().unwrap(), "round {round}: kept while off");
+            });
+            assert_eq!(pool.counts().0, 0, "round {round}");
+        }
     }
 
     /// A `BigVec` holds what a `Vec` fed the same calls holds, through

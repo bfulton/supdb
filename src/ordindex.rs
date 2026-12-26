@@ -160,13 +160,10 @@
 //!
 //! It is a companion file rather than a region of the segment because that
 //! leaves the segment format, and the browser reader over it, untouched. It
-//! is written before its segment is renamed into place and is required to
-//! exist, so a segment a reader can see always has one. There is no fallback
-//! to the old seek: a companion missing or failing its checksum fails the
-//! open, which is what every other structure in this format does with
-//! damage. A fallback would be the slow path taken silently, and a check
-//! that reports a verdict it has not earned is how every gate here has
-//! broken.
+//! is written before its segment is renamed into place, so a segment a
+//! reader can see always has one. It is a function of its segment: where it
+//! is missing or fails its checksum, the open makes it again from the
+//! segment, and no read goes on without it.
 
 use crate::block::crc32;
 use crate::bytes::{Bytes, MmapBytes};
@@ -631,7 +628,11 @@ fn facts_fill(heads_at: usize, want: usize, body: usize, at: u64, len: u64) -> R
 /// without the file's checksum: they hold to a checksum of their own,
 /// which the caller takes (`db::Seg::open_first_read`).
 pub(crate) fn read_facts(path: &Path) -> Option<(Vec<u8>, usize)> {
-    let map = crate::db::vault::map(path).ok()?;
+    facts_in(&crate::db::vault::map(path).ok()?)
+}
+
+/// `read_facts` of an index already mapped.
+pub(crate) fn facts_in(map: &MmapBytes) -> Option<(Vec<u8>, usize)> {
     let head = map.slice_at(0, HEADER)?;
     let rd = |at: usize| u64::from_le_bytes(head[at..at + 8].try_into().expect("eight bytes"));
     if rd(0) != MAGIC {
@@ -713,6 +714,12 @@ pub struct OrdIndex {
     lim: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The searches this thread made of ordered indexes.
+    pub(crate) static SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl OrdIndex {
     /// Map and verify. `keys` is the segment's own key count: a companion
     /// describing a different segment -- an orphan a crashed merge left
@@ -731,6 +738,42 @@ impl OrdIndex {
     /// carry (`MmapBytes::open`).
     pub(crate) fn open_bound(path: &Path, keys: usize, row_crc: u32) -> crate::Result<OrdIndex> {
         Self::over(crate::db::vault::map(path)?, keys, Some(row_crc)).map_err(crate::Error::from)
+    }
+
+    /// `open_bound` of an index in memory whose file is not written yet
+    /// (`db::ords::OrdsOwed`).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn open_owed(map: MmapBytes, keys: usize, row_crc: u32) -> crate::Result<OrdIndex> {
+        Self::over(map, keys, Some(row_crc)).map_err(crate::Error::from)
+    }
+
+    /// `open_bound`, the index's bytes lent from a copy of them in memory
+    /// until its file is said to be synced (`vault::map_copied`): held to the
+    /// index's own checksum as every open is.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn open_copied(path: &Path, keys: usize, row_crc: u32) -> crate::Result<OrdIndex> {
+        Self::over(crate::db::vault::map_copied(path)?, keys, Some(row_crc))
+            .map_err(crate::Error::from)
+    }
+
+    /// The mapping the index is read through.
+    pub(crate) fn source(&self) -> &MmapBytes {
+        &self.map
+    }
+
+    /// `open_bound` of an index that has no file, its `bytes` in memory: one an
+    /// open composed and had no room to write.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn open_in_memory(
+        bytes: &[u8],
+        keys: usize,
+        row_crc: u32,
+    ) -> crate::Result<OrdIndex> {
+        Self::over(crate::db::blocks::map_of(bytes)?, keys, Some(row_crc))
+            .map_err(crate::Error::from)
     }
 
     /// `open` over a mapping already made: out of line, so that the counts
@@ -786,7 +829,7 @@ impl OrdIndex {
             0 => None,
             w => {
                 let l = (w - 1) as usize;
-                if l < pfx || l > pfx + HEAD {
+                if l < pfx || pfx.checked_add(HEAD).is_some_and(|most| l > most) {
                     return Err(bad("uniform length is outside the prefix and the head"));
                 }
                 Some(l)
@@ -928,10 +971,40 @@ impl OrdIndex {
         }
     }
 
+    /// Whether the heads are in the order every search takes them to be in:
+    /// none below the one before it, and none its equal where each is a whole
+    /// key. What the open of a store asks of an index it reads back, and no
+    /// landing of one it has just written: a pass over every head, with no
+    /// branch a head. Said of a mapping read by the piece without a look, whose
+    /// source has checked what it lends. Out of line, so that an open's walk is
+    /// counted by its own name.
+    #[inline(never)]
+    pub(crate) fn in_order(&self) -> bool {
+        let (mut last, mut falls, mut ties) = (0, false, false);
+        for (i, h) in self.heads_held().iter().enumerate() {
+            let h = u64::from_be_bytes(*h);
+            falls |= h < last;
+            ties |= h == last && i > 0;
+            last = h;
+        }
+        !falls && !(self.uniform() && ties)
+    }
+
     /// Every key of one length no more than the prefix plus eight bytes,
     /// so a seek reads no record.
     pub fn uniform(&self) -> bool {
         self.uniform_len.is_some()
+    }
+
+    /// The index, where its prefix is the one its segment's `first` and `last`
+    /// keys share, as its writer took it. Under any other the heads are of
+    /// other bytes than a seek takes from its query, and a scan would begin
+    /// past keys it was asked for.
+    pub(crate) fn of_ends(self, first: &[u8], last: &[u8]) -> crate::Result<OrdIndex> {
+        if self.n > 0 && self.pfx != common_prefix(first, last) {
+            return Err(bad("its prefix is not the one its segment's keys share").into());
+        }
+        Ok(self)
     }
 
     /// Learn the common prefix from the segment's first key, which every
@@ -1067,9 +1140,23 @@ impl OrdIndex {
         key: &[u8],
         key_at: impl Fn(usize) -> Option<&'a [u8]>,
     ) -> usize {
+        self.advance_below_to(from, self.n, key, key_at)
+    }
+
+    /// `advance_below` stopped at `end`, or at `n` where that is less: the
+    /// answer is that rank where every key before it is below `key`.
+    #[inline]
+    pub(crate) fn advance_below_to<'a>(
+        &self,
+        from: usize,
+        end: usize,
+        key: &[u8],
+        key_at: impl Fn(usize) -> Option<&'a [u8]>,
+    ) -> usize {
+        let end = end.min(self.n);
         let Some(prefix) = self.prefix.as_deref() else {
             let mut r = from;
-            while r < self.n && key_at(r).is_some_and(|k| k < key) {
+            while r < end && key_at(r).is_some_and(|k| k < key) {
                 r += 1;
             }
             return r;
@@ -1078,14 +1165,14 @@ impl OrdIndex {
             let m = self.pfx.min(key.len()).min(prefix.len());
             match cmp_short(&key[..m], &prefix[..m]) {
                 std::cmp::Ordering::Less => return from,
-                std::cmp::Ordering::Greater => return self.n,
+                std::cmp::Ordering::Greater => return end,
                 std::cmp::Ordering::Equal if m < self.pfx => return from,
                 std::cmp::Ordering::Equal => {}
             }
         }
         let hk = head_of(key, self.pfx);
         let mut r = from;
-        while r < self.n {
+        while r < end {
             let h = self.head(r);
             if h > hk {
                 break;
@@ -1102,6 +1189,42 @@ impl OrdIndex {
             r += 1;
         }
         r
+    }
+
+    /// This index again over the mapping it has, reading its heads where it
+    /// reads them now: for a second segment over the same file, whose index
+    /// is then neither mapped nor checked a second time. A copy of the
+    /// heads (`set_heads`) is held by whoever holds both. `None` for a
+    /// mapping read by the piece.
+    pub(crate) fn again(&self) -> Option<OrdIndex> {
+        // Taken apart by name, so that a field added is said to be carried
+        // or made again here.
+        let OrdIndex {
+            map,
+            advised,
+            n,
+            pfx,
+            uniform_len,
+            prefix,
+            top_eager,
+            // A mapped file's top level is `top_eager`.
+            top_late: _,
+            heads,
+            lim,
+        } = self;
+        let load = std::sync::atomic::Ordering::Acquire;
+        Some(OrdIndex {
+            map: map.plain()?,
+            advised: std::sync::atomic::AtomicBool::new(advised.load(load)),
+            n: *n,
+            pfx: *pfx,
+            uniform_len: *uniform_len,
+            prefix: prefix.clone(),
+            top_eager: top_eager.clone(),
+            top_late: std::sync::OnceLock::new(),
+            heads: std::sync::atomic::AtomicPtr::new(heads.load(load)),
+            lim: *lim,
+        })
     }
 
     /// `MADV_RANDOM` for the heads.
@@ -1537,6 +1660,8 @@ impl OrdIndex {
         key_at: impl Fn(usize) -> Option<&'a [u8]>,
         on_window: impl FnOnce(usize, usize),
     ) -> (usize, Option<bool>) {
+        #[cfg(test)]
+        SEARCHED.with(|n| n.set(n.get() + 1));
         if self.n == 0 {
             return (0, Some(false));
         }
@@ -1750,7 +1875,7 @@ impl OrdIndex {
         // `lim` is `n`, so the one bound is both of its tests.
         match heads.get(lo) {
             Some(x) if u64::from_be_bytes(*x) == h => self.exact_tied(lo, h, key, key_at),
-            _ => (lo, self.uniform_len.map(|_| false)),
+            _ => (lo, Some(false)),
         }
     }
 
@@ -1814,10 +1939,9 @@ impl OrdIndex {
         key_at: impl Fn(usize) -> Option<&'a [u8]>,
     ) -> (usize, Option<bool>) {
         if lo >= self.n || self.head(lo) != h {
-            // No head ties the query: with heads that are whole keys the
-            // key at the rank is not the query; otherwise the records
-            // would have to say.
-            return (lo, self.uniform_len.map(|_| false));
+            // No head ties the query, and equal keys have equal heads: the
+            // key at the rank is not the query.
+            return (lo, Some(false));
         }
         self.exact_tied(lo, h, key, key_at)
     }
@@ -1855,6 +1979,54 @@ impl OrdIndex {
         }
         (a, None)
     }
+
+    /// Where `key` stands by its head and by the records that read, for a
+    /// seek that stopped at one that does not: a search that asks the next
+    /// record that reads in a lost one's place.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn place_past_lost<'a>(
+        &self,
+        key: &[u8],
+        key_at: impl Fn(usize) -> Option<&'a [u8]>,
+    ) -> Stands {
+        if let Some((rank, _)) = self.outside_prefix(key, &key_at) {
+            return Stands::At(rank, false);
+        }
+        let h = head_of(key, self.pfx);
+        let lo = crate::db::select_lower_bound(self.n, |i| self.head(i) < h);
+        if lo >= self.n || self.head(lo) != h {
+            return Stands::At(lo, false);
+        }
+        let end = self.run_end(h, lo);
+        let reads = |from: usize, to: usize| (from..to).find_map(|r| key_at(r).map(|k| (r, k)));
+        // `a` is past every record that reads and is below the key.
+        let (mut a, mut b) = (lo, end);
+        while a < b {
+            let m = a + (b - a) / 2;
+            match reads(m, b) {
+                Some((r, k)) if k < key => a = r + 1,
+                _ => b = m,
+            }
+        }
+        match reads(a, end) {
+            _ if a == end => Stands::At(a, false),
+            Some((r, k)) if k == key => Stands::At(r, true),
+            Some((r, _)) if r == a => Stands::At(a, false),
+            Some((r, _)) => Stands::Among(a..r),
+            None => Stands::Among(a..end),
+        }
+    }
+}
+
+/// Where a key stands in a segment some of whose records do not read
+/// (`OrdIndex::place_past_lost`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Stands {
+    /// At this rank, the first not below it, and whether the key there is it.
+    At(usize, bool),
+    /// At one of these ranks, none of whose records reads, or just past them.
+    Among(std::ops::Range<usize>),
 }
 
 /// Two slices of one short length compared in place, a word at a time
@@ -2006,6 +2178,52 @@ mod tests {
         let p = std::env::temp_dir().join(format!("ordidx-{name}-{}", std::process::id()));
         std::fs::write(&p, bytes).expect("write");
         p
+    }
+
+    /// An index of another prefix than its segment's keys share, its checksum
+    /// made to match, seeks past keys: it is refused beside those keys, and a
+    /// prefix no length can lie past is refused at the open.
+    #[test]
+    fn an_index_of_another_prefix_than_its_keys_share_is_refused() {
+        let owned: Vec<Vec<u8>> = (0u32..100)
+            .map(|i| format!("key-{i:05}").into_bytes())
+            .collect();
+        let keys: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+        let good = build(&keys);
+        let shared = u64::from_le_bytes(good[16..24].try_into().unwrap());
+        assert_eq!(shared, 7, "premise: `key-000`");
+        let open = |pfx: u64| {
+            let mut b = good.clone();
+            b[16..24].copy_from_slice(&pfx.to_le_bytes());
+            let body = b.len() - 4;
+            let crc = crc32(&b[..body]).to_le_bytes();
+            b[body..].copy_from_slice(&crc);
+            let p = write(&b, &format!("pfx-{pfx}"));
+            let ord = OrdIndex::open(&p, keys.len());
+            let _ = std::fs::remove_file(&p);
+            ord
+        };
+        let (first, last) = (keys[0], keys[99]);
+        let ord = open(shared).unwrap().of_ends(first, last).unwrap();
+        assert_eq!(ord.seek_exact(keys[50], resolver(&keys)).0, 50);
+        for pfx in [6, 8] {
+            let ord = open(pfx).expect("the open has no keys to hold it to");
+            let at = ord.seek_exact(keys[50], resolver(&keys)).0;
+            assert_ne!(at, 50, "premise: a seek under {pfx} errs");
+            assert!(ord.of_ends(first, last).is_err(), "{pfx}");
+        }
+        assert!(open(u64::MAX).is_err());
+        // And one the word of the keys' one length agrees with.
+        let mut b = good.clone();
+        b[16..24].copy_from_slice(&(u64::MAX - 1).to_le_bytes());
+        b[UNIFORM_AT..UNIFORM_AT + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+        let body = b.len() - 4;
+        let crc = crc32(&b[..body]).to_le_bytes();
+        b[body..].copy_from_slice(&crc);
+        let p = write(&b, "pfx-uniform");
+        let ord = OrdIndex::open(&p, keys.len());
+        let _ = std::fs::remove_file(&p);
+        assert!(ord.unwrap().of_ends(first, last).is_err());
     }
 
     /// An index whose checksum holds over facts that do not lie where the
@@ -3060,6 +3278,55 @@ mod tests {
         let _ = std::fs::remove_file(&p);
     }
 
+    /// Over records of which any may be lost, a key is placed at its own rank
+    /// wherever that is said, and is among the ranks said where it is not: the
+    /// lost ones alone, no fewer than hold it, and none where a record that
+    /// reads tells.
+    #[test]
+    fn a_key_is_placed_by_the_records_that_read() {
+        let owned: Vec<Vec<u8>> = (0u32..4)
+            .flat_map(|i| {
+                let n = [1u32, 6, 2, 3][i as usize];
+                (0..n).map(move |j| format!("pre{i:02}000000{j:02}").into_bytes())
+            })
+            .collect();
+        let keys: Vec<&[u8]> = owned.iter().map(|k| k.as_slice()).collect();
+        let p = write(&build(&keys), "placed");
+        let mut idx = OrdIndex::open(&p, keys.len()).expect("opens");
+        idx.learn_prefix(keys[0]);
+        let mut probes: Vec<Vec<u8>> = vec![b"".to_vec(), b"pre".to_vec(), b"z".to_vec()];
+        for k in &owned {
+            let mut over = k.clone();
+            over.push(0);
+            probes.extend([k.clone(), over, k[..11].to_vec()]);
+        }
+        let (mut placed, mut among) = (0, 0);
+        for lost in 0u32..1 << keys.len() {
+            let reads = |r: usize| lost >> r & 1 == 0;
+            let key_at = |r: usize| keys.get(r).filter(|_| reads(r)).copied();
+            for q in &probes {
+                let (rank, what) = (lower_bound(&keys, q), format!("{q:02x?} lost {lost:b}"));
+                match idx.place_past_lost(q, key_at) {
+                    Stands::At(at, same) => {
+                        assert_eq!(at, rank, "{what}");
+                        assert_eq!(same, keys.get(at) == Some(&q.as_slice()), "{what}");
+                        placed += 1;
+                    }
+                    Stands::Among(r) => {
+                        assert!((r.start..=r.end).contains(&rank), "{what}: {r:?}");
+                        assert!(!r.is_empty() && !r.clone().any(reads), "{what}: {r:?}");
+                        among += 1;
+                    }
+                }
+            }
+        }
+        assert!(
+            placed > 1000 && among > 1000,
+            "{placed} placed, {among} not"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
     /// The flag `seek_exact` returns is believed: a point read
     /// (`Options::point_via_ord`) answers a key absent from `Some(false)`
     /// with no record read. So it is held to the keys and not only to the
@@ -3143,7 +3410,14 @@ mod tests {
                 assert_eq!(got, rank, "{what}: the rank");
                 match flag {
                     Some(f) => assert_eq!(f, is_key, "{what}: the flag against the key at {rank}"),
-                    None => assert!(!idx.uniform(), "{what}: a uniform index always says"),
+                    None => {
+                        assert!(!idx.uniform(), "{what}: a uniform index always says");
+                        let h = head_of(q, idx.pfx);
+                        assert!(
+                            (0..keys.len()).any(|r| idx.head(r) == h),
+                            "{what}: no head ties"
+                        );
+                    }
                 }
                 if !idx.uniform() {
                     assert_ne!(flag, Some(true), "{what}: only a uniform index says yes");
@@ -3209,7 +3483,8 @@ mod tests {
 
     /// `whole_key_at` is the key from the heads where a head is a whole
     /// key and nothing where it is not, and `advance_below` from any rank
-    /// against any query is what walking the records would answer: over
+    /// against any query, stopped at any rank or not, is what walking the
+    /// records would answer: over
     /// keys of one length, over keys of one length that tie on the head,
     /// over keys of many lengths that tie on the head, and with no prefix
     /// learned, where only the records can say.
@@ -3295,6 +3570,14 @@ mod tests {
                         idx.advance_below(from, q, resolver(&keys)),
                         naive(from, q),
                         "{name}: from {from} query {:?}",
+                        String::from_utf8_lossy(q)
+                    );
+                    // To one past the last rank, which is the last.
+                    let to = from + (next() % (keys.len() - from + 2) as u64) as usize;
+                    assert_eq!(
+                        idx.advance_below_to(from, to, q, resolver(&keys)),
+                        naive(from, q).min(to),
+                        "{name}: from {from} to {to} query {:?}",
                         String::from_utf8_lossy(q)
                     );
                 }

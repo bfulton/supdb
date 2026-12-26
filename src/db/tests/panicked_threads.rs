@@ -78,7 +78,9 @@ fn ends<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -
 /// A commit whose pass panics, with nothing of the writer's that takes the
 /// upkeep home after the commit that lent it. The upkeep is taken home
 /// before the panic is asked for: a pass an earlier commit lent, still in
-/// flight, would take it, and the put or the commit here raise it.
+/// flight, would take it, and the put or the commit here raise it. The
+/// pass's thread has ended when this returns: a commit that finds it still
+/// there posts to it and raises nothing.
 fn pass_panics(db: &mut Db) {
     db.take_back_upkeep();
     assert!(db.fs_home(), "premise: the upkeep is home");
@@ -86,7 +88,34 @@ fn pass_panics(db: &mut Db) {
     db.put(&key(1), b"lent");
     db.commit().unwrap();
     let sh = db.shared.clone();
-    crate::bytes::wait_for("the pass's panic kept", || kept(&sh));
+    let thread = db.upkeeper.as_ref().and_then(|u| u.handle.as_ref());
+    let thread = thread.expect("premise: the upkeep has a thread");
+    crate::bytes::wait_for("the pass's panic kept, and its thread's end", || {
+        kept(&sh) && thread.is_finished()
+    });
+}
+
+/// A grant of the raw records' place that the pass which panicked held for
+/// the writer goes with the upkeep it was kept in.
+#[test]
+fn a_panicked_passes_grant_is_not_left_standing() {
+    let d = scratch("grant");
+    let mut db = store(&d);
+    db.take_back_upkeep();
+    {
+        let _in = db.r.entered();
+        assert!(db.r.grant_copies(1 << 30, 4096), "premise: a grant");
+    }
+    let stand = |db: &Db| db.shared.copies_stand.load(AtomicOrdering::Acquire);
+    let unfilled = |db: &Db| db.shared.own().unfilled();
+    pass_panics(&mut db);
+    assert_eq!(stand(&db), 1, "premise: the grant stands at the panic");
+    assert!(unfilled(&db) > 0, "premise: and is not filled");
+    said(catch_unwind(AssertUnwindSafe(|| db.take_back_upkeep())));
+    assert_eq!(stand(&db), 0, "after the upkeep is given up");
+    assert_eq!(unfilled(&db), 0, "nor what it lacked");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A drop joins every thread of the store's before it raises the panic of
@@ -176,6 +205,61 @@ fn a_store_goes_on_past_a_caught_panic_of_its_upkeep() {
         assert_eq!(got, [b"after-19".to_vec()]);
         drop(db);
         assert_eq!(threads(&sh), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    })
+}
+
+/// The forms a pass that panicked left are out of what the store counts its
+/// writer's cache to hold, which is what the cache holds after.
+#[test]
+fn a_caught_panic_of_a_pass_leaves_the_caches_count_true() {
+    ends("the store", || {
+        let d = scratch("counted");
+        let mut db = store(&d);
+        let sh = db.shared.clone();
+        let counted = || sh.own().writers.load(AtomicOrdering::Relaxed);
+        let write = |db: &mut Db, by: &[u8]| {
+            for i in (0..KEYS).step_by(7) {
+                db.put(&key(i), by);
+            }
+            db.commit().unwrap();
+            assert_eq!(db.scan(b"", usize::MAX, |_, _| ()).unwrap(), KEYS as usize);
+        };
+        write(&mut db, b"over");
+        let was = counted();
+        assert!(was > 0, "a cache for the pass to leave");
+        pass_panics(&mut db);
+        let r = catch_unwind(AssertUnwindSafe(|| write(&mut db, b"beside")));
+        assert!(said(r).contains("a test's panic"));
+        write(&mut db, b"after");
+        let held = db.block_cache_bytes();
+        assert!(held > 0, "a cache built again");
+        assert_eq!(counted(), held);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    })
+}
+
+/// The upkeep that takes the place of one a pass left is bound to nothing,
+/// and the store says of its writer's cache what that says.
+#[test]
+fn a_caught_panic_of_a_pass_leaves_no_cache_said_to_be_bound() {
+    ends("the store", || {
+        let d = scratch("bound");
+        let mut db = store(&d);
+        let any = |db: &Db| db.shared.cache_bound_any.load(AtomicOrdering::Acquire);
+        db.r.bind_cache();
+        assert!(any(&db), "the premise");
+        pass_panics(&mut db);
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            db.put(&key(0), b"beside");
+            db.commit().unwrap();
+        }));
+        assert!(said(r).contains("a test's panic"));
+        db.put(&key(0), b"after");
+        db.commit().unwrap();
+        assert_eq!((db.r.fs().cache_bound.get(), any(&db)), (false, false));
+        drop(db);
         let _ = std::fs::remove_dir_all(&d);
     })
 }
