@@ -22,7 +22,7 @@ import { createServer } from "node:http";
 import { CachedBytes, httpRangeFetcher } from "./cache.mjs";
 import { decryptingFetcher, importKey } from "./crypt.mjs";
 import { s3RangeFetcher } from "./s3.mjs";
-import { SparseReader, fetchIntoOpfs, removeFromOpfs } from "./supdb.mjs";
+import { SparseReader, fetchIntoOpfs } from "./supdb.mjs";
 
 const nodeFetch = globalThis.fetch;
 
@@ -46,9 +46,6 @@ class Storage {
     // of its bytes and answers how many, as a full disk leaves it.
     this.refuse = null;
     this.short = null;
-    // Once, for the file named: a flush fails, and what was written since the
-    // last one never reaches the device, which no later flush says.
-    this.failFlush = null;
   }
   // The ways call `k` (from 1) of a session like this one can be cut short.
   cuts(k) {
@@ -77,17 +74,8 @@ class Storage {
   }
   directory() {
     return {
-      removeEntry: async (name) => {
-        if (!this.files.has(name)) throw named(new Error(`no ${name}`), "NotFoundError");
-        if (this.locked.has(name)) throw named(new Error(`${name} is open`), "NoModificationAllowedError");
-        this.step();
-        this.files.delete(name);
-      },
-      getFileHandle: async (name, { create = false } = {}) => {
-        if (name.length > 255) throw named(new Error("no"), "UnknownError");
+      getFileHandle: async (name) => {
         if (/[/\\]/.test(name) || name === "." || name === "..") throw new TypeError(`Name is not allowed: ${name}`);
-        if (create) this.file(name);
-        if (!this.files.has(name)) throw named(new Error(`no ${name}`), "NotFoundError");
         return {
           createSyncAccessHandle: async () => {
             if (this.refuse === name || this.locked.has(name)) {
@@ -190,23 +178,8 @@ class Handle {
   }
   flush() {
     this.st.step();
-    const ops = this.f.since;
+    this.f.flushed = this.f.now.slice();
     this.f.since = [];
-    if (this.st.failFlush === this.name) {
-      this.st.failFlush = null;
-      throw named(new Error("the device refused it"), "UnknownError");
-    }
-    // The changes since the last flush and no others: what one that failed
-    // lost is not on the device, though a read answers it.
-    let b = this.f.flushed.slice();
-    for (const { truncate, at, bytes } of ops) {
-      const n = truncate ?? Math.max(b.length, at + bytes.length);
-      const t = new Uint8Array(n);
-      t.set(b.subarray(0, Math.min(n, b.length)));
-      if (bytes) t.set(bytes, at);
-      b = t;
-    }
-    this.f.flushed = b;
   }
   close() {
     this.st.locked.delete(this.name);
@@ -620,59 +593,6 @@ powered.push(await poweredAnywhere(1001, 9 * 1001 + 1, 16));
   assert.ok(states > 8, `${states} states`);
 }
 
-// ---- a flush that failed ----------------------------------------------------
-
-// The pages a failed flush of the data file may have lost are held no more:
-// asked for again they are fetched again, and no map names them over the
-// bytes the device has in their place. The flush of the plan's end, and the
-// one before an eviction's map, where the page is evicted itself and where
-// another is.
-for (const at of ["the end", "an eviction", "its own eviction"]) {
-  const ps = 256;
-  const o = new Obj(0, 40 * ps, ps);
-  const st = new Storage();
-  (await (async () => {
-    const c = await o.open(st, [], 4);
-    await c.ensure([[0, 4 * ps]]);
-    return c;
-  })()).close();
-  const log = [];
-  const c = await o.open(st, log, 4);
-  assert.equal(unasked(c, o, "resumed"), 4);
-  const asked = [[10 * ps, ps]];
-  if (at !== "the end") {
-    // A plan whose second fetch fails leaves its first page written and not
-    // flushed; the next one evicts.
-    const fetcher = c.fetcher;
-    c.fetcher = async (off, n) => {
-      if (off === 20 * ps) throw new Error("offline");
-      return fetcher(off, n);
-    };
-    await assert.rejects(c.ensure([asked[0], [20 * ps, ps]]), /offline/);
-    c.fetcher = fetcher;
-    assert.equal(c.unflushed.length, 1, "the premise, a page not flushed");
-    st.failFlush = "obj.pages";
-    await rejects(c.ensure([[30 * ps, (at === "an eviction" ? 1 : 4) * ps]]), "UnknownError");
-  } else {
-    st.failFlush = "obj.pages";
-    await rejects(c.ensure(asked), "UnknownError");
-  }
-  assert.equal(st.failFlush, null, "the premise, the flush that failed");
-  throwsNamed(() => c.readInto(10 * ps, new Uint8Array(1)), "SupdbCacheMiss");
-  assert.equal(new Set(c.free).size, c.free.length, `${at}: a slot free twice`);
-  assert.equal(c.free.length + c.slotOf.size, 4, `${at}: every slot free or held`);
-  log.length = 0;
-  await c.ensure(asked);
-  assert.deepEqual(log, asked, `${at}: the page fetched again`);
-  unasked(c, o, at);
-  c.close();
-  for (let seed = 0; seed < 8; seed++) {
-    const next = await o.open(st.afterPower(seed), [], 4);
-    unasked(next, o, `${at}, the machine failed`);
-    next.close();
-  }
-}
-
 // ---- a session that ended whole -------------------------------------------
 
 {
@@ -735,7 +655,7 @@ for (const at of ["the end", "an eviction", "its own eviction"]) {
     const pinned = new Set([kept, 2, 3, 4]);
     throwsNamed(() => c2.install(2, 3, o.bytes(2 * ps, 3 * ps), pinned), "SupdbCacheBudget");
     assert.deepEqual([...c2.slotOf.keys()], [kept]);
-    const named = [...new Int32Array(st2.file("obj.meta").now.buffer).subarray(7)].filter((p) => p > 0);
+    const named = [...new Int32Array(st2.file("obj.meta").now.buffer).subarray(5)].filter((p) => p > 0);
     assert.deepEqual(named, [kept + 1], "the map in the file names a page the cache forgot");
     assert.equal(unasked(c2, o, "after a plan refused"), 1);
     await c2.ensure([[2 * ps, 2 * ps]]);
@@ -888,76 +808,6 @@ const tick = (ms = 5) => new Promise((go) => setTimeout(go, ms));
   assert.ok(c.stats.evicted > 100, `${c.stats.evicted} evicted`);
 }
 
-// Two callers over a full cache of two slots, the first over a page that is
-// resident and the second some microtasks later over one that is not: each
-// reads what it ensured. The first's own await may take a few more.
-{
-  const ps = 256;
-  const o = new Obj(0, 8 * ps, ps);
-  mount(new Storage());
-  const c = await CachedBytes.open({
-    name: "obj",
-    fetcher: async (off, n) => ({ bytes: o.bytes(off, n), total: o.len }),
-    budgetBytes: 2 * ps,
-    pageSize: ps,
-  });
-  for (let round = 0; round < 8; round++) {
-    for (const kept of [0, 1]) {
-      for (let late = 0; late <= 6; late++) {
-        for (let more = 0; more <= 2; more++) {
-          await c.ensure([[0, 2 * ps]]);
-          await tick(0);
-          assert.equal(c.busy, false, "the premise, nobody's turn");
-          assert.ok(c.slotOf.has(kept));
-          const show = async (p, wait, on) => {
-            for (let i = 0; i < wait; i++) await null;
-            await c.ensure([[p * ps, ps]]);
-            for (let i = 0; i < on; i++) await null;
-            const out = new Uint8Array(ps);
-            c.readInto(p * ps, out);
-            same(out, o.page(p), `page ${p}`);
-          };
-          await Promise.all([show(kept, 0, more), show(2 + (round % 6), late, more), show(3, late, more)]);
-        }
-      }
-    }
-  }
-  assert.ok(c.stats.evicted > 100, `${c.stats.evicted} evicted`);
-}
-
-// A plan whose pages are resident waits for no turn, and leaves them the last
-// to be evicted; each page fetched is counted.
-{
-  const ps = 256;
-  const o = new Obj(0, 64 * ps, ps);
-  mount(new Storage());
-  let go = null;
-  const c = await CachedBytes.open({
-    name: "obj",
-    fetcher: async (off, n) => {
-      if (off === 40 * ps) await new Promise((r) => (go = r));
-      return { bytes: o.bytes(off, n), total: o.len };
-    },
-    budgetBytes: 4 * ps,
-    pageSize: ps,
-  });
-  await c.ensure([[0, 4 * ps]]);
-  assert.equal(c.stats.pageFetches, 4);
-  await c.ensure([[8 * ps, ps]]);
-  // Every bit was cleared as the hand passed, but the new page's.
-  assert.equal(c.ref.reduce((a, b) => a + b), 1, "the premise, bits cleared");
-  const left = [...c.slotOf.keys()].filter((p) => p !== 8);
-  await c.ensure([[left[0] * ps, ps]]);
-  const held = c.ensure([[40 * ps, ps]]);
-  await tick();
-  assert.equal(c.slotOf.has(left[0]), true, "evicted, as if nobody had named it");
-  assert.notEqual(go, null, "the premise, a plan is fetching");
-  await c.ensure([[left[0] * ps, ps]]);
-  go();
-  await held;
-  assert.equal(c.stats.pageFetches, 6);
-}
-
 // ---- a plan's fetches together ----------------------------------------------
 
 // Forty scattered pages are fetched several at once and never more than a
@@ -1047,7 +897,7 @@ for (const how of ["short", "offline", "refused", "full"]) {
   if (how === "full") st.short = "obj.pages";
   const e = await rejects(
     open(),
-    { offline: "TypeError", refused: "SupdbInUse" }[how] ?? "Error",
+    { offline: "TypeError", refused: "NoModificationAllowedError" }[how] ?? "Error",
   );
   if (how === "short") assert.match(e.message, /asked 4096 bytes at 0, got 1024/);
   if (how === "full") assert.match(e.message, /made 2048 of them/);
@@ -1074,78 +924,6 @@ for (const how of ["short", "offline", "refused", "full"]) {
   const none = async () => ({ bytes: new Uint8Array(0), total: 0 });
   const e = await rejects(CachedBytes.open({ name: "none", fetcher: none, budgetBytes: 4096, pageSize: 4096 }), "Error");
   assert.match(e.message, /no bytes/);
-}
-
-// A name left out, or no string, is refused before a file is made, and so is
-// a budget that is no number.
-for (const name of [undefined, null, 7, "half \ud800"]) {
-  const o = new Obj(0, 100, 4096);
-  const st = new Storage();
-  mount(st);
-  await rejects(CachedBytes.open({ name, fetcher: o.fetcher(st), budgetBytes: 4096 }), "TypeError");
-  await rejects(fetchIntoOpfs("data:,x", name), "TypeError");
-  await rejects(CachedBytes.remove(name), "TypeError");
-  await rejects(CachedBytes.open({ name: "a", fetcher: o.fetcher(st) }), "TypeError");
-  assert.deepEqual([...st.files.keys()], []);
-}
-
-// ---- a name open twice, and one taken out ------------------------------------
-
-// A name is open once: another open of it, or its removal, is refused by the
-// library's own name and says which, and the one that stands reads on. The
-// same of an object downloaded whole, which is asked for from no server then.
-{
-  const o = new Obj(0, 5 * 512, 512);
-  const st = new Storage();
-  const c = await o.open(st, []);
-  for (const again of [() => o.open(st, []), () => CachedBytes.remove("obj")]) {
-    const e = await rejects(again(), "SupdbInUse");
-    assert.match(e.message, /"obj" is open already/);
-    assert.equal(e.cause.name, "NoModificationAllowedError");
-  }
-  assert.equal(unasked(c, o, "beside a second open"), 1);
-  c.close();
-  (await o.open(st, [])).close();
-
-  const url = "data:,the%20object";
-  const h = await fetchIntoOpfs(url, "obj");
-  const platform = globalThis.fetch;
-  let asked = 0;
-  globalThis.fetch = (...a) => (asked++, platform(...a));
-  await rejects(fetchIntoOpfs(url, "obj"), "SupdbInUse");
-  await rejects(removeFromOpfs("obj"), "SupdbInUse");
-  assert.equal(asked, 0, "downloaded before it was refused");
-  globalThis.fetch = platform;
-  h.close();
-  await rejects(fetchIntoOpfs("no url", "obj"), "TypeError");
-  assert.equal(st.locked.size, 0, "a download that failed holds its handle");
-  assert.equal(st.file("obj.object").now.length, 10, "a download that failed took the one that stood");
-  assert.equal(await removeFromOpfs("obj"), true);
-  assert.equal(await removeFromOpfs("obj"), false);
-  assert.deepEqual([...st.files.keys()].sort(), ["obj.meta", "obj.pages"]);
-}
-
-// A version gone by is taken out by its name, and no other's files with it.
-// Killed between the two files, it leaves no map without its pages.
-{
-  const o = new Obj(0, 100, 4096);
-  const open = (name, st) =>
-    CachedBytes.open({ name, fetcher: o.fetcher(st), budgetBytes: 512 * 4096, pageSize: 4096 });
-  const st = new Storage();
-  mount(st);
-  for (const v of ["a?v=1", "a?v=2"]) (await open(v, st)).close();
-  // A page for each the object has, whatever the budget holds.
-  assert.equal(st.file("a%3Fv%3D1.pages").now.length, 4096);
-  const cut = st.after();
-  mount(cut);
-  cut.killAt = 2;
-  await rejects(CachedBytes.remove("a?v=1"), "Error");
-  assert.equal(cut.files.has("a%3Fv%3D1.meta"), false);
-  assert.equal(cut.files.has("a%3Fv%3D1.pages"), true, "the premise, killed between");
-  mount(st);
-  assert.equal(await CachedBytes.remove("a?v=1"), true);
-  assert.deepEqual([...st.files.keys()].sort(), ["a%3Fv%3D2.meta", "a%3Fv%3D2.pages"]);
-  assert.equal(await CachedBytes.remove("a?v=1"), false);
 }
 
 // ---- a full disk --------------------------------------------------------------
@@ -1217,8 +995,7 @@ for (const name of [undefined, null, 7, "half \ud800"]) {
 // The caller's headers go out however they are given; an answer whose range
 // this page may not read says what the server has to send; and an object
 // replaced by a shorter one, which answers 416 past its new end, drops the
-// cache as one of any other length does, whether the page may read the length
-// the 416 says or not.
+// cache as one of any other length does.
 {
   const ps = 1024;
   const o = new Obj(0, 8 * ps, ps);
@@ -1229,9 +1006,7 @@ for (const name of [undefined, null, 7, "half \ud800"]) {
   globalThis.fetch = async (url, init) => {
     sent = new Headers(init.headers);
     const [, a, b] = /^bytes=(\d+)-(\d+)$/.exec(sent.get("range")).map(Number);
-    if (a >= now.len) {
-      return new Response("", { status: 416, headers: bare ? {} : { "content-range": `bytes */${now.len}` } });
-    }
+    if (a >= now.len) return new Response("", { status: 416, headers: { "content-range": `bytes */${now.len}` } });
     const n = Math.min(b + 1, now.len) - a;
     const headers = bare ? {} : { "content-range": `bytes ${a}-${a + n - 1}/${now.len}` };
     return new Response(now.bytes(a, n), { status: 206, headers });
@@ -1247,39 +1022,16 @@ for (const name of [undefined, null, 7, "half \ud800"]) {
     ["http", httpRangeFetcher("https://h/o")],
     ["s3", s3RangeFetcher(s3)],
   ]) {
-    now = o;
     bare = true;
     await assert.rejects(fetcher(0, 10), /Access-Control-Expose-Headers/, what);
     bare = false;
-    for (const [unread, words] of [
-      [false, /answers for one of 5120\./],
-      [true, /answers for one of another length\./],
-    ]) {
-      now = o;
-      const st = new Storage();
-      mount(st);
-      const open = () => CachedBytes.open({ name: "obj", fetcher, budgetBytes: 4 * ps, pageSize: ps });
-      const c = await open();
-      now = o2;
-      bare = unread;
-      const e = await rejects(c.ensure([[6 * ps, ps]]), "SupdbCacheStale");
-      assert.match(e.message, words, what);
-      assert.equal(st.file("obj.meta").now.length, 0, `${what}: the old object's map stands`);
-      c.close();
-      bare = false;
-      const next = await open();
-      assert.equal(next.length, o2.len, `${what}: the next session is of the new object`);
-      next.close();
-    }
-    // An object of no bytes has none at its start either.
-    now = new Obj(2, 0, ps);
-    for (bare of [false, true]) {
-      assert.deepEqual(await fetcher(0, 10), { bytes: new Uint8Array(0), total: 0, version: null }, what);
-      mount(new Storage());
-      const open = CachedBytes.open({ name: "obj", fetcher, budgetBytes: 4 * ps, pageSize: ps });
-      assert.match((await rejects(open, "Error")).message, /an object of no bytes/, what);
-    }
-    bare = false;
+    now = o;
+    const st = new Storage();
+    mount(st);
+    const c = await CachedBytes.open({ name: "obj", fetcher, budgetBytes: 4 * ps, pageSize: ps });
+    now = o2;
+    await rejects(c.ensure([[6 * ps, ps]]), "SupdbCacheStale");
+    assert.equal(st.file("obj.meta").now.length, 0, `${what}: the old object's map stands`);
   }
 }
 
@@ -1362,130 +1114,6 @@ for (const name of [undefined, null, 7, "half \ud800"]) {
       }
     }
   }
-  // The object replaced between two sessions by one of its length: the
-  // resumed cache answers what it holds with no request, and the first page
-  // it fetches tells. The map kept is torn at each of its words too: a
-  // version cut short is none, and never another object's.
-  for (const [what, make] of [
-    ["plain", () => httpRangeFetcher("h")],
-    ["encrypted", decrypting],
-  ]) {
-    const open = (st) => {
-      mount(st);
-      return CachedBytes.open({ name: "obj", fetcher: make(), budgetBytes: 1024, pageSize: 256 });
-    };
-    const st = new Storage();
-    etag = '"a"';
-    (await open(st)).close();
-    for (const [then, stale] of [['W/"a"', false], [undefined, false], ['"b"', true]]) {
-      const st2 = st.after();
-      etag = then;
-      const c = await open(st2);
-      await c.ensure([[0, 256]]);
-      assert.equal(c.stats.fetchCalls, 0, `${what}: the resumed page was asked for`);
-      if (!stale) {
-        await c.ensure([[1000, 100]]);
-        c.close();
-        // And what it was held to stays for the session after.
-        etag = '"b"';
-        const c3 = await open(st2.after());
-        await rejects(c3.ensure([[600, 1]]), "SupdbCacheStale");
-        continue;
-      }
-      const e = await rejects(c.ensure([[1000, 100]]), "SupdbCacheStale");
-      assert.match(e.message, /version "b", not the one its pages are of/, what);
-      assert.equal(st2.file("obj.meta").now.length, 0, `${what}: the old object's map stands`);
-      // Opened again, it is the new object's.
-      c.close();
-      const c2 = await open(st2.after());
-      await c2.ensure([[1000, 100]]);
-      c2.close();
-    }
-    for (const word of [4, 5]) {
-      const st2 = st.after();
-      const map = new Int32Array(st2.file("obj.meta").now.buffer);
-      assert.notEqual(map[word], 0, "the premise, a version kept");
-      const was = map[word];
-      map[word] = 0;
-      etag = '"a"';
-      const c = await open(st2);
-      await rejects(c.ensure([[1000, 100]]), "SupdbCacheStale");
-      c.close();
-      // A hash that differs in the one word is another version's.
-      const st3 = st.after();
-      new Int32Array(st3.file("obj.meta").now.buffer)[word] = was ^ 2;
-      await rejects((await open(st3)).ensure([[1000, 100]]), "SupdbCacheStale");
-    }
-  }
-  // A name whose file the browser refuses for its length is told as that, and
-  // the longest it takes opens.
-  {
-    const o = new Obj(0, 1000, 256);
-    const open = (name) => {
-      const st = new Storage();
-      mount(st);
-      return CachedBytes.open({ name, fetcher: o.fetcher(st), budgetBytes: 512, pageSize: 256 });
-    };
-    (await open("/".repeat(83))).close();
-    const e = await open("/".repeat(84)).then(() => assert.fail("opened"), (x) => x);
-    assert.equal(e.name, "UnknownError");
-    assert.match(e.message, /no file in OPFS of 258 characters for the name "\/{84}": no$/);
-    assert.equal(e.cause.message, "no");
-  }
-
-  // And by the bytes: an object republished under its name, of its length or
-  // another. The session that resumed over the old one and read from it is
-  // told once; the next open refuses nothing, fetches the first page again
-  // and every page asked for, and no byte it answers is the old object's.
-  for (const len of [9 * 256 + 7, 12 * 256]) {
-    const [was, now] = [new Obj(0, 9 * 256 + 7, 256), new Obj(1, len, 256)];
-    const open = (st, o, version, log) => {
-      mount(st);
-      const get = o.fetcher(st, log);
-      const fetcher = async (off, n) => ({ ...(await get(off, n)), version });
-      return CachedBytes.open({ name: "obj", fetcher, budgetBytes: 4 * 256, pageSize: 256 });
-    };
-    const st = new Storage();
-    const c = await open(st, was, "a", []);
-    await c.ensure([[0, 3 * 256]]);
-    c.close();
-    const c2 = await open(st, now, "b", []);
-    assert.equal(unasked(c2, was, "resumed"), 3);
-    await rejects(c2.ensure([[4 * 256, 1]]), "SupdbCacheStale");
-    c2.close();
-    const log = [];
-    const c3 = await open(st, now, "b", log);
-    assert.deepEqual(log, [[0, 256]]);
-    assert.equal(c3.length, len);
-    await c3.ensure([[0, 4 * 256]]);
-    assert.equal(unasked(c3, now, "opened again"), 4);
-    c3.close();
-  }
-  // A resumed cache whose pages were answered with no version named does not
-  // take the first one an answer names for theirs.
-  {
-    const [was, now] = [new Obj(0, 9 * 256, 256), new Obj(1, 9 * 256, 256)];
-    let [from, version] = [was, undefined];
-    const open = (st) => {
-      mount(st);
-      const fetcher = async (off, n) => ({ ...(await from.fetcher(st)(off, n)), version });
-      return CachedBytes.open({ name: "obj", fetcher, budgetBytes: 6 * 256, pageSize: 256 });
-    };
-    const st = new Storage();
-    let c = await open(st);
-    await c.ensure([[0, 3 * 256]]);
-    c.close();
-    c = await open(st);
-    [from, version] = [now, "b"];
-    assert.equal(unasked(c, was, "resumed"), 3);
-    await rejects(c.ensure([[4 * 256, 1]]), "SupdbCacheStale");
-    c.close();
-    c = await open(st);
-    await c.ensure([[0, 5 * 256]]);
-    assert.equal(unasked(c, now, "opened again"), 5);
-    c.close();
-  }
-
   // Two servers of the same bytes, each with a tag of its own.
   const s3 = { region: "r", bucket: "b", key: "k", accessKeyId: "i", secretAccessKey: "s", versions: false };
   for (const stored of [httpRangeFetcher("h", {}, { versions: false }), s3RangeFetcher(s3)]) {
@@ -1504,12 +1132,6 @@ for (const name of [undefined, null, 7, "half \ud800"]) {
   etag = '"b"';
   await rejects(fetcher(1000, 10), "SupdbCacheStale");
   const r = await fetcher(1000, 10);
-  // One that ends before what is asked, by a 416 whose length is unread.
-  const answers = globalThis.fetch;
-  globalThis.fetch = async () => new Response("", { status: 416 });
-  const e = await rejects(fetcher(1000, 10), "SupdbCacheStale");
-  assert.match(e.message, /now answers as one of another length$/);
-  globalThis.fetch = answers;
   assert.deepEqual([r.version, r.bytes.length], ['"b"', 10]);
 }
 

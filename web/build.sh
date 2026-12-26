@@ -64,8 +64,8 @@ for built in "$wasm" "$floor"; do
   }
 done
 
-# gzip -9, because that is what a CDN serves: what the user waits for rather than
-# what is on disk.
+# gzip -9, because that is what a CDN serves and the budget is about what the
+# user waits for rather than what is on disk.
 gz() { gzip -9 -c "$1" | wc -c | tr -d ' '; }
 sz() { wc -c < "$1" | tr -d ' '; }
 
