@@ -35,12 +35,14 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   each, and its commits' p99.9 is 1.14 and 1.17 times that arm's (`sh
   bench/scripts/pair.sh supdb supdb-nocache 3000000 --bound 1073741824 --passes
   load,lag,beside --reps 24` at `4b7543413`). Its updates are 0.91 in both,
-  unresolved. Without the burst before them the reads are level (`--passes
-  beside`, and `--passes load,beside`). Beside `lmdb-nordahead` in the same
-  shape, in six pairs, they are 1.46 and 1.00, unresolved. In the slow pairs the
-  store's own threads read more from the device. The README's table still has
-  the older rows' figure, which goes out with them. Done when what asks for
-  those reads is named by a count, and the reads and tails are level with
+  unresolved. Without the burst before them no loss of reads is resolved
+  (`--passes beside`, 1.02 and 0.99, and `--passes load,beside`, 1.04). Beside
+  `lmdb-nordahead` in the same shape, in six pairs, they are 1.46 and 1.00,
+  unresolved. In the slow pairs the upkeep thread goes on making scan blocks and
+  form files through a rewrite that no scan reads, and in the level ones it does
+  not; which of the two costs the reads is not shown. The README's table still
+  has the older rows' figure, which goes out with them. Done when what costs
+  them is named by a count, and the reads and tails are level with
   `supdb-nocache`'s in two sittings.
 - **An open that reads what it needs.** An open after a crash is slower than
   LMDB's at every size, by about a hundred times at three million keys after
