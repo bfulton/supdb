@@ -203,13 +203,23 @@ fn a_forked_childs_copy_of_a_store_is_refused_and_takes_nothing_of_its_parents()
             Shape::Held,
             Shape::Inline,
             Shape::Lent,
+            Shape::Owed,
         ] {
+            // Under a cipher each index is written at its landing.
+            if cipher && shape == Shape::Owed {
+                continue;
+            }
             for first in 0..CALLS.len() {
                 beside_a_child_that_writes(cipher, shape, first);
             }
         }
     }
 }
+
+/// What a refused child is told of how one goes on.
+#[cfg(target_os = "linux")]
+const GO_ON: &str =
+    "a child that is to open a store is forked once its parent has closed every one";
 
 /// The calls of a store's that promise durability; the last is none, a
 /// child whose first is the drop.
@@ -220,7 +230,7 @@ const CALLS: [fn(&mut Db) -> supdb::Result<()>; 6] = [
     |db| db.sync(),
     |db| db.flush(),
     |db| db.seal(),
-    |_| Err(supdb::Error::from(std::io::Error::other("forked from"))),
+    |_| Err(supdb::Error::from(std::io::Error::other(GO_ON))),
 ];
 
 /// What the store has open, and which threads beside it, as it is forked.
@@ -233,11 +243,13 @@ enum Shape {
     Runs,
     /// Commits in the process, under `SyncPolicy::Explicit`.
     Held,
-    /// The segment work on the writer's thread, with a thread of its own to
-    /// sync the slots.
+    /// The segment work on the writer's thread.
     Inline,
     /// The writer's upkeep out with its thread, which holds it.
     Lent,
+    /// A segment's ordered index landed and not written, which the segment
+    /// work holds before its write (`Options::ords_behind`).
+    Owed,
 }
 
 /// One child, which makes the calls from the `first` on and then those
@@ -249,6 +261,7 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
     let d = common::scratch(&format!("fork-writes-{cipher}-{shape:?}-{first}"));
     let (runs, held) = (shape == Shape::Runs, shape == Shape::Held);
     let inline = shape == Shape::Inline;
+    let owed = shape == Shape::Owed;
     let opts = || supdb::Options {
         direct_ingest: runs,
         sync: if held {
@@ -257,7 +270,6 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
             supdb::SyncPolicy::Always
         },
         publish_in_background: !inline,
-        manifest_pending: inline,
         segment: supdb::SegmentOptions {
             write_piece: 64 << 10,
             sync_ahead: 64 << 10,
@@ -295,7 +307,14 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
     db.settle().unwrap();
     db.hold_upkeep_pass(shape == Shape::Lent);
     batch(&mut db, 0, b"parent").unwrap();
-    if shape == Shape::Lent {
+    if owed {
+        db.hold_ords_behind(true);
+        db.flush().unwrap();
+        common::wait_for("the segment work at its hold", || {
+            db.seals_at_landing_hold() == 1
+        });
+        assert_eq!(db.seal_waits().ords_owed, 1, "{tag}: premise");
+    } else if shape == Shape::Lent {
         common::wait_for("the upkeep's thread to take it", || db.upkeep_holding());
     } else {
         db.settle().unwrap();
@@ -316,7 +335,7 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
             let _ = go_r.read(&mut [0u8]);
             let mut step = 1;
             let mut refused = |r: supdb::Result<()>| {
-                if !r.is_err_and(|e| e.to_string().contains("forked from")) {
+                if !r.is_err_and(|e| e.to_string().contains(GO_ON)) {
                     // SAFETY: ends the child, with what it was at.
                     unsafe { common::leave_child(step) };
                 }
@@ -365,6 +384,14 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
     assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
     assert_eq!(status, DONE, "{tag}: the child's step, or its signal");
     assert!(logs() == before, "{tag}: the child wrote the log");
+    if owed {
+        let ords = common::ord_names(&d);
+        assert!(ords.is_empty(), "{tag}: the child wrote {ords:?}");
+        assert_eq!(db.seal_waits().ords_owed, 1, "{tag}: the parent's still");
+        db.hold_ords_behind(false);
+        db.settle().unwrap();
+        assert_eq!(common::ord_names(&d).len(), 1, "{tag}: the parent's own");
+    }
     db.hold_upkeep_pass(false);
     for i in 5..8 {
         batch(&mut db, i, b"parent").unwrap();
@@ -539,6 +566,60 @@ fn a_forked_child_keeps_stores_beside_its_parents_handle_on_a_closed_one() {
     }
 }
 
+/// Nor to the file its parent's held blocks are on, which the copy shares.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_childs_segment_writer_leaves_its_parents_held_blocks() {
+    if !alone("a_forked_childs_segment_writer_leaves_its_parents_held_blocks") {
+        return;
+    }
+    let d = common::scratch("fork-held");
+    std::fs::create_dir_all(&d).unwrap();
+    let p = d.join("x.sup");
+    let mut w = supdb::SegmentWriter::create(&p, &supdb::SegmentOptions::default()).unwrap();
+    w.set_inline_max(256);
+    // Each run of seventeen is past the bound on what is held in memory.
+    let put = |w: &mut supdb::SegmentWriter, is: std::ops::Range<u32>, v: u8| {
+        is.into_iter()
+            .try_for_each(|i| w.put_one(format!("k{i:06}").as_bytes(), &vec![v; 1 << 20]))
+    };
+    put(&mut w, 0..17, 1).unwrap();
+    let (mut go_r, mut go_w) = std::io::pipe().unwrap();
+    // SAFETY: as `beside_a_child_that_writes`; this process has no store.
+    let pid = unsafe { libc::fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        // SAFETY: two calls with no memory of this process's in them.
+        unsafe {
+            libc::alarm(30);
+            libc::close(go_w.as_raw_fd());
+        }
+        let _ = go_r.read(&mut [0u8]);
+        let refused = |e: supdb::Error| e.to_string().contains("forked from");
+        let put = put(&mut w, 17..34, 2).is_err_and(refused);
+        // SAFETY: ends the child.
+        unsafe { libc::_exit(if put { SAID } else { 1 }) };
+    }
+    put(&mut w, 17..34, 1).unwrap();
+    go_w.write_all(&[1]).unwrap();
+    let mut status = 0;
+    // SAFETY: this test's own child, waited for once.
+    assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+    w.finish(1).unwrap();
+    // SAFETY: the file is finished, and nothing writes it from here.
+    let blob = supdb::Blob::open(unsafe { supdb::MmapBytes::open(&p) }.unwrap()).unwrap();
+    for i in 0..34 {
+        let mut whole = false;
+        blob.read_all(format!("k{i:06}").as_bytes(), |v| {
+            whole = v == vec![1u8; 1 << 20]
+        })
+        .unwrap();
+        assert!(whole, "key {i} reads the child's");
+    }
+    assert_eq!(status, DONE, "the child's puts");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A forked child's copy of a segment's writer writes nothing to its
 /// parent's file, in a process that has opened no store: the writer itself
 /// asks to be told of a fork.
@@ -594,5 +675,146 @@ fn a_forked_childs_segment_writer_is_refused_where_no_store_was_opened() {
     assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
     assert!(whole == std::fs::read(&p).unwrap(), "the child wrote it");
     assert_eq!(status, DONE, "the child's calls");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Another program's `flock` on a closed store's directory: held shared, as
+/// a backup's, it keeps no open out; held exclusive, it is not told from a
+/// store's whose `LOCK` was removed, and the refusal names the directory's
+/// lock and not `LOCK`, which nobody else holds.
+#[test]
+fn another_programs_lock_on_the_directory_is_not_said_to_be_the_stores() {
+    let d = common::scratch("dir-flock");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    db.put(b"a", b"1");
+    db.commit().unwrap();
+    db.close().unwrap();
+    let dir = std::fs::File::open(&d).unwrap();
+    dir.lock_shared().unwrap();
+    for _ in 0..2 {
+        let db = Db::open(&d, common::options()).expect("beside a shared lock");
+        let e = Db::open(&d, common::options()).err().expect("two opens");
+        assert!(e.to_string().contains("LOCK is held"), "{e}");
+        db.close().unwrap();
+    }
+    dir.unlock().unwrap();
+    dir.lock().unwrap();
+    let e = Db::open(&d, common::options()).err().expect("exclusive");
+    assert_eq!(e.kind(), supdb::ErrorKind::Locked);
+    let said = e.to_string();
+    assert!(
+        said.contains("directory of the store") && !said.contains("LOCK is held"),
+        "{e}"
+    );
+    dir.unlock().unwrap();
+    drop(Db::open(&d, common::options()).expect("the lock given up"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store opened, or made, beside another program's shared lock on its
+/// directory takes the lock for itself once the program has given it up, at
+/// the next flush, log file or run closed: with `LOCK` removed by hand, no
+/// second open gets in. Before that, while the program still has it, each
+/// ask leaves the program's lock and the store as they were.
+#[test]
+fn a_store_opened_beside_a_shared_lock_lets_no_second_open_in_once_it_is_gone() {
+    let batch = |db: &mut Db, ordered: bool| {
+        for i in 0..200u32 {
+            let i = if ordered { 1_000 + i } else { 999 - i };
+            db.put(format!("k{i:06}").as_bytes(), &[7; 100]);
+        }
+        db.commit().unwrap();
+    };
+    for (made, by) in [
+        (false, "flush"),
+        (true, "flush"),
+        (false, "log"),
+        (false, "run"),
+    ] {
+        let d = common::scratch(&format!("dir-shared-{made}-{by}"));
+        let opts = supdb::Options {
+            direct_ingest: by == "run",
+            direct_puts: by == "run",
+            seal_rotates_wal: by == "log",
+            ..common::options()
+        };
+        std::fs::create_dir_all(&d).unwrap();
+        if !made {
+            Db::create(&d, opts.clone()).unwrap().close().unwrap();
+        }
+        let program = std::fs::File::open(&d).unwrap();
+        program.lock_shared().unwrap();
+        let mut db = match made {
+            true => Db::create(&d, opts.clone()).unwrap(),
+            false => Db::open(&d, opts.clone()).unwrap(),
+        };
+        db.put(b"a", b"1");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let beside = std::fs::File::open(&d).unwrap();
+        beside
+            .try_lock_shared()
+            .expect("the store keeps no lock it was not given");
+        drop(beside);
+        let closed = |db: &Db| {
+            (
+                db.seal_waits().wal_rotations,
+                db.runs_unsynced().0.is_some(),
+            )
+        };
+        batch(&mut db, by == "run");
+        // Given up by an unlock: a child another test forks has a copy of
+        // the descriptor, and a close here would leave the lock held.
+        program.unlock().unwrap();
+        drop(program);
+        let before = closed(&db);
+        match by {
+            "flush" => db.flush().unwrap(),
+            _ => db.seal().unwrap(),
+        }
+        match by {
+            "log" => assert!(closed(&db).0 > before.0, "premise: a log file closed"),
+            "run" => assert!(before.1, "premise: a run stands"),
+            _ => {}
+        }
+        std::fs::remove_file(d.join("LOCK")).unwrap();
+        let e = Db::open(&d, opts)
+            .err()
+            .expect("a second open beside the first");
+        assert!(e.to_string().contains("`LOCK` file was removed"), "{e}");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// `LOCK` removed by hand under an open store: the next open makes the name
+/// again, and is refused by the lock on the directory, with the store left
+/// writing alone. Its close gives both up.
+#[test]
+fn a_lock_file_removed_by_hand_lets_no_second_open_in() {
+    let d = common::scratch("lock-removed");
+    let mut db = Db::create(&d, common::options()).unwrap();
+    db.put(b"a", b"1");
+    db.commit().unwrap();
+    std::fs::remove_file(d.join("LOCK")).unwrap();
+    for _ in 0..2 {
+        let e = Db::open(&d, common::options())
+            .err()
+            .expect("a second open beside the first");
+        assert!(e.to_string().contains("`LOCK` file was removed"), "{e}");
+        assert_eq!(e.kind(), supdb::ErrorKind::Locked);
+    }
+    db.put(b"b", b"2");
+    db.commit().unwrap();
+    db.close().unwrap();
+    let db = Db::open(&d, common::options()).expect("once the first has closed");
+    for (k, v) in [(b"a", b"1"), (b"b", b"2")] {
+        let mut got = Vec::new();
+        db.read_all(k, common::vf(&mut |b| got.extend_from_slice(b)))
+            .unwrap();
+        assert_eq!(got, v);
+    }
+    db.crash();
+    drop(Db::open(&d, common::options()).expect("once the holder crashed"));
     let _ = std::fs::remove_dir_all(&d);
 }
