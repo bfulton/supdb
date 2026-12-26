@@ -3142,9 +3142,14 @@ impl Reader {
     /// has dropped them all, and a block with no form is built by the read
     /// that walks it, which answers what it meets. Whether the failure is of
     /// the bytes read, which the next pass would read again to the same end.
+    /// A walk the pass gave up (`build::BoundsLook`) failed at nothing, and is
+    /// not counted.
     #[cold]
     #[inline(never)]
     pub(super) fn form_not_made(&self, e: &std::io::Error) -> bool {
+        if e.kind() == std::io::ErrorKind::Interrupted && self.abandon_pending() {
+            return false;
+        }
         self.shared
             .forms_not_made
             .fetch_add(1, AtomicOrdering::Relaxed);
