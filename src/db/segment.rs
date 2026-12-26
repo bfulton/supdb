@@ -263,7 +263,7 @@ impl BlockedBloom {
     /// there: `BLOOM_SIG` moves with any edit to it, and `zpages` pins the
     /// words.
     pub(super) fn hash(kh: &flatindex::KeyHash, key: &[u8]) -> u64 {
-        BlockedBloom::finalize(kh.hash(key))
+        BlockedBloom::finalize(kh.hash(key).bits())
     }
 
     /// The filter a walk of a segment's keys would build, from the keys'

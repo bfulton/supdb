@@ -521,9 +521,16 @@ impl Seg {
                 return Err(Seg::refused(dir, name, err(OUT_OF_RANGE)));
             }
         }
-        let (mut ord, ord_rebuilt) =
-            Seg::open_ord(dir, name, &oname, &blob, random, row == KeyRow::Landing)
-                .map_err(|e| Seg::refused(dir, name, e))?;
+        let ends = (first.unwrap_or_default(), last);
+        let found = Seg::open_ord(dir, name, &oname, &blob, ends, random, row)
+            .map_err(|e| Seg::refused(dir, name, e))?;
+        // An index is written again from keys that have been verified alone:
+        // out of a damaged key it would take the place of a good one, and
+        // the segment be refused behind it.
+        let Some((mut ord, ord_rebuilt)) = found else {
+            let row = KeyRow::Verify;
+            return Seg::open_full(dir, name, random, advise_ord, verify, row, facts);
+        };
         // The common prefix, once, off the first key, so a seek's prefix
         // check reads no record.
         let mut key0_len = 0u32;
@@ -741,33 +748,41 @@ impl Seg {
     }
 
     /// The segment's ordered index, mapped, and whether it had to be
-    /// rebuilt: an index missing, damaged, describing another segment or
+    /// rebuilt: an index missing, damaged, describing another segment, of a
+    /// prefix that is not its `(first_key, last_key)`'s (`of_ends`) or
     /// named unsynced -- what a power cut before the name was durable
     /// leaves, an orphan a crashed merge left under an id handed out again,
     /// or an older release's (`ordindex::SOURCE_SYNCED`) -- is composed again from the
     /// segment's keys exactly as its writer composed it, written synced
     /// under its name, and mapped. The walk is one pass over the key
-    /// section, on an open after a crash and nowhere else.
+    /// section, on an open after a crash and nowhere else. `None`, with
+    /// nothing written, where it is to be composed and `known` says that the
+    /// keys were not verified.
     pub(super) fn open_ord(
         dir: &Path,
         name: &str,
         oname: &str,
         blob: &Blob<MmapBytes>,
+        (first_key, last_key): (&[u8], &[u8]),
         random: bool,
-        landing: bool,
-    ) -> Result<(crate::ordindex::OrdIndex, bool)> {
+        known: KeyRow,
+    ) -> Result<Option<(crate::ordindex::OrdIndex, bool)>> {
         let path = dir.join(oname);
         let row = key_row_crc(blob)?;
-        let at = |p: &Path| crate::ordindex::OrdIndex::open_bound(p, blob.keys(), row);
+        let at = |p: &Path| {
+            crate::ordindex::OrdIndex::open_bound(p, blob.keys(), row)
+                .and_then(|ord| ord.of_ends(first_key, last_key))
+        };
         // The temp name first: the seal's thread takes the one away as it
         // gives the other.
-        let found = if landing {
+        let found = if known == KeyRow::Landing {
             at(&dir.join(format!("{oname}.tmp"))).or_else(|_| at(&path))
         } else {
             at(&path)
         };
         let first = match found {
-            Ok(ord) => return Ok((ord, false)),
+            Ok(ord) => return Ok(Some((ord, false))),
+            Err(_) if known != KeyRow::Verify => return Ok(None),
             Err(e) => e,
         };
         let b = Seg::read_around(blob, random, || Seg::ord_builder(blob, Walk::OrdRebuild))?;
@@ -778,7 +793,7 @@ impl Seg {
                 &format!("ordered index rebuilt after `{first}` and refused again"),
             )
         })?;
-        Ok((ord, true))
+        Ok(Some((ord, true)))
     }
 
     /// The builder an open composes `blob`'s ordered index in again, every
@@ -816,10 +831,6 @@ impl Seg {
         Ok(b)
     }
 
-    /// The Bloom for a level-0 piece, whether any of its extents carries
-    /// the tombstone flag and whether any of its records holds no value:
-    /// one walk of the key section for all three, which a piece pays for
-    /// the Bloom anyway.
     /// A level-0 piece's ordered index written again from its keys with the
     /// Bloom and tombstone flags its open walked for (`piece_facts`), so the
     /// next open under `KeyCheck::AtFirstRead` takes them from there: a new
@@ -1014,6 +1025,10 @@ impl Seg {
         Ok(seg)
     }
 
+    /// The Bloom for a level-0 piece, whether any of its extents carries
+    /// the tombstone flag and whether any of its records holds no value:
+    /// one walk of the key section for all three, which a piece pays for
+    /// the Bloom anyway.
     pub(super) fn bloom_and_tombs(
         blob: &Blob<MmapBytes>,
         walk: Walk,
@@ -1024,10 +1039,8 @@ impl Seg {
         // Keyed by the words the key index takes, so a read's word asks both.
         let kh = blob.key_hash().unwrap_or(flatindex::KeyHash::Fnv);
         for rank in 0..blob.keys() {
-            let (k, exts) = blob
-                .exts_at(rank)
-                .ok_or_else(|| err("segment key walk: a rank the index does not have"))?;
-            bloom.add_word(kh.hash(k));
+            let (k, exts) = blob.exts_at(rank).ok_or_else(|| blob.unread_record(rank))?;
+            bloom.add_word(kh.hash(k).bits());
             // A record with no value is a delete's, which carries the flag:
             // only a flagged record is asked whether it holds one.
             if exts.iter().any(|e| e.is_tombstone()) {
@@ -1182,7 +1195,7 @@ impl Seg {
     /// The bits of `w`, which is this segment's word and no other's: for
     /// this segment's filter, its slots and its lookup.
     #[inline(always)]
-    pub(super) fn bits(&self, w: SegWord) -> u64 {
+    pub(super) fn bits(&self, w: SegWord) -> flatindex::IndexHash {
         #[cfg(debug_assertions)]
         assert!(
             w.of == self.blob.id(),
@@ -1204,7 +1217,7 @@ impl Seg {
     pub(super) fn filter_may(&self, w: SegWord) -> bool {
         self.bloom
             .as_ref()
-            .is_none_or(|b| b.maybe_contains_word(self.bits(w)))
+            .is_none_or(|b| b.maybe_contains_word(self.bits(w).bits()))
     }
 
     /// `may_hold` for a read that may never look the key up here, the
@@ -1230,7 +1243,7 @@ impl Seg {
     #[inline(always)]
     pub(super) fn prefetch_probe(&self, w: SegWord) {
         match &self.bloom {
-            Some(b) => b.prefetch_word(self.bits(w)),
+            Some(b) => b.prefetch_word(self.bits(w).bits()),
             None => self.prefetch_slot(w),
         }
     }
@@ -1241,7 +1254,7 @@ impl Seg {
     /// without a slot table.
     #[inline(always)]
     pub(super) fn prefetch_slot(&self, w: SegWord) {
-        if let Some(a) = self.slot_addr(self.bits(w)) {
+        if let Some(a) = self.slot_addr(self.bits(w).bits()) {
             prefetch_lines(a as *const u8, crate::flatindex::SLOT_BYTES);
         }
     }
