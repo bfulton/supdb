@@ -182,7 +182,8 @@ nothing staged after, and keeps what a rollback drops while it is under way.
 - In a store in the clear, no file says which store it belongs to. A whole,
   undamaged file of another store, or of an older copy of the same one, put in
   place of a file of the same name is taken without an error wherever its range
-  and its place fit, and reads then answer from it.
+  and its place fit, and reads then answer from it. A segment that holds no key
+  fits any range.
 
 [The design](design.md#crashes) says how.
 
