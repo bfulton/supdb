@@ -1245,8 +1245,8 @@ impl Fetched {
 /// serve no other key, and kept they would hold the longest run each thread
 /// ever read for as long as the thread lives. A longer buffer a short run
 /// leaves, out of a longer block, serves the block's other keys: it goes with
-/// its reader (`ReaderId`), or at the next read the thread makes through
-/// another.
+/// its reader (`ReaderId`), or at the next block the thread fetches or decodes
+/// through another.
 const SCRATCH_KEEPS: usize = 1 << 20;
 
 thread_local! {
@@ -2921,10 +2921,7 @@ impl<B: Bytes> Blob<B> {
             if b > un || un > raw.len().saturating_mul(block::LZ4_MAX_RATIO) {
                 return Err(corrupt("extent runs past its block"));
             }
-            let mut dec = SCRATCH.with(|s| {
-                s.trim(|id| id == self.id.0);
-                s.dec.take()
-            });
+            let mut dec = SCRATCH.with(|s| s.dec.take());
             // What the buffer holds when the callback is called: what it
             // is put back under.
             let mut held = None;
@@ -2939,6 +2936,7 @@ impl<B: Bytes> Blob<B> {
                     && matches!(self.dec_at(), Some((blk, l, h))
                         if blk == e.block && l <= a && b <= h);
                 if !hit {
+                    self.trim_for(&mut dec);
                     self.entry_holds(e.block, loc)?;
                     if dec.len() < un {
                         crate::bytes::fill(&mut dec, un)?;
@@ -3015,6 +3013,20 @@ impl<B: Bytes> Blob<B> {
         }
         held.of = Some((self.id.0, at));
         Ok(&held.buf)
+    }
+
+    /// What the thread holds past `SCRATCH_KEEPS` of another reader's blocks
+    /// given back, `dec` among it: the buffer a decode took and is about to
+    /// write over. Out of line and where a block is decoded, since a walk
+    /// that decodes nothing has this inlined into its loop.
+    #[cold]
+    #[inline(never)]
+    fn trim_for(&self, dec: &mut Vec<u8>) {
+        SCRATCH.with(|s| {
+            s.dec.set(std::mem::take(dec));
+            s.trim(|id| id == self.id.0);
+            *dec = s.dec.take();
+        });
     }
 
     /// Whether a block that is not plain is as its table entry says: the
@@ -3909,13 +3921,14 @@ impl<B: Bytes> Blob<B> {
             // so a word read is one load: the count word was read as four
             // bytes and reassembled, nine instructions for one.
             let want = limit.saturating_sub(seen).min(nkeys.saturating_sub(rank));
-            // Past the last key `want` is 0, and the rank any number.
-            let words = match want {
-                0 => &[],
-                _ => dir.get(rank * 4..(rank + want) * 4).unwrap_or(&[]),
-            }
-            .as_chunks::<4>()
-            .0;
+            // Past the last key `want` is 0 and the rank any number, and what
+            // wraps is an empty range or none.
+            let end = rank.wrapping_add(want).wrapping_mul(4);
+            let words = dir
+                .get(rank.wrapping_mul(4)..end)
+                .unwrap_or(&[])
+                .as_chunks::<4>()
+                .0;
             walk_fixed!(
                 recs,
                 true,
