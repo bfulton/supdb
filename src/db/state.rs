@@ -765,6 +765,11 @@ pub(super) struct Shared {
     /// work last looked (`Options::adaptive_shape`): set by the read that
     /// finds it clear, which wakes the thread, cleared by the look.
     pub(super) unshaped_wake: std::sync::atomic::AtomicBool,
+    /// Whether the reads may ask for the segments of a flush answered ahead
+    /// of their syncs from memory (`Options::drain_lands_copied`): `COPY_OPEN`
+    /// from the answer, `COPY_ASKED` by the read that asks, which wakes the
+    /// segment work, and `COPY_SHUT` once it has looked or they are given.
+    pub(super) copy_ask: std::sync::atomic::AtomicU8,
     /// The segment work's thread, for a read to wake.
     pub(super) maint_thread: std::sync::OnceLock<std::thread::Thread>,
     /// Whether the segment work sleeps with no deadline (`Maint::fall_asleep`):
@@ -3575,6 +3580,7 @@ pub(super) const REFUSE_AHEAD: u8 = 4;
 /// The segment work's own thread, made as the store is (`Db::go_away`):
 /// asked for ahead of the store by `REFUSE_AT_MAKING`.
 pub(super) const REFUSE_MAINT: u8 = 8;
+pub(super) const REFUSE_NAMES: u8 = 16;
 
 #[cfg(test)]
 thread_local! {

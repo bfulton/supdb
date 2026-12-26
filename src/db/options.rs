@@ -2206,7 +2206,8 @@ pub struct Options {
     /// follows behind the answer: the segments' syncs, on the seal's
     /// thread, their opens and the directory's fsync of their names beside
     /// those in the segment work's loop, and then the landings. The
-    /// segments take over from the table once their syncs have returned,
+    /// segments take over from the table once their syncs have returned, or
+    /// from copies in memory where reads ask before that (`drain_lands_copied`),
     /// so a reader is given bytes from memory or from a file whose sync
     /// answered `Ok`; what reports the store's segments waits for that
     /// moment (`Shared::await_owed_landing`). The flush's durability never
@@ -2230,6 +2231,24 @@ pub struct Options {
     /// seal's fsync and slot, as before: `supdb-drainstrict`.
     #[doc(hidden)]
     pub drain_answers_readable: bool,
+    /// The segments of a flush answered early (`drain_answers_readable`)
+    /// take over from the table before their syncs have returned, where
+    /// reads ask for it: some tens of them by one handle over that table
+    /// have the segment work read the segments back into memory, their
+    /// ordered indexes with them, and readers are lent the copies, each held
+    /// to its file's checksums, or its blocks to their writer's where the
+    /// store keeps none, and once every sync has answered `Ok` the files are
+    /// put in the copies' places under them. Where a sync fails the copies
+    /// stay for as long as a reader has the segments, and the failure is
+    /// kept as any seal's is. Waited for instead, the reads after a load were the
+    /// table's for the tens of milliseconds a device takes over the segment;
+    /// made unasked, the copies were a tenth of a load nobody read after.
+    /// Not for segments past one `seal_bytes` together, nor where the room
+    /// the tables were last left does not hold the copies beside the live
+    /// table, nor in a store under a cipher or kept in one file, nor off
+    /// Linux: those publish behind their syncs. Off, every flush does.
+    #[doc(hidden)]
+    pub drain_lands_copied: bool,
     /// A flush over writes no sync has covered pays the sync it owes on
     /// the writer's thread while the seal thread writes the segment --
     /// the frames of the log, the files and runs left loose before it and
@@ -4505,6 +4524,7 @@ impl Default for Options {
             #[cfg(feature = "testing")]
             drain_names_partition: true,
             drain_answers_readable: true,
+            drain_lands_copied: true,
             drain_syncs_beside: true,
             #[cfg(feature = "testing")]
             close_readable_inline: true,

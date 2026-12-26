@@ -730,6 +730,21 @@ impl OrdIndex {
         Self::over(crate::db::vault::map(path)?, keys, Some(row_crc)).map_err(crate::Error::from)
     }
 
+    /// `open_bound`, the index's bytes lent from a copy of them in memory
+    /// until its file is said to be synced (`vault::map_copied`): held to the
+    /// index's own checksum as every open is.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn open_copied(path: &Path, keys: usize, row_crc: u32) -> crate::Result<OrdIndex> {
+        Self::over(crate::db::vault::map_copied(path)?, keys, Some(row_crc))
+            .map_err(crate::Error::from)
+    }
+
+    /// The mapping the index is read through.
+    pub(crate) fn source(&self) -> &MmapBytes {
+        &self.map
+    }
+
     /// `open_bound` of an index that has no file, its `bytes` in memory: one an
     /// open composed and had no room to write.
     #[cold]
