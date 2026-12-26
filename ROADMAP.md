@@ -892,6 +892,21 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   tell it from its own plaintext. It needs a count of its own memory files,
   those being written included. Done when a neighbour that takes shared
   memory lowers the room of such a store by as much.
+- **A commit of an encrypted load waits for a whole merge.** Beside two long
+  scans under a small stated memory the room for tables shrinks between two
+  seals, and the level-0 pieces' allowance and the stop past it fall with it, so
+  a writer that was under the stop is past it and waits for the merge in flight.
+  One run in several has a stretch where the room seals tables of a third the
+  size, and a commit there waits several times longer still. What cuts the room
+  there is not known. Done when a trace of such a run, second by second, of the
+  room (`Options::room_top`), what is held back from it and the tables names it,
+  and no commit of that load waits longer than its own pieces owe.
+- **The merges behind an encrypted load under a small stated memory.** Beside
+  two long scans the load takes longer than it did before the store was held to
+  its statement. Two merges beside each other are each charged their whole time,
+  and charging it once made the load shorter in both of two rounds. Leaving a
+  piece that lies across a split to its turn gained nothing. Done when the load
+  is within a fifth of what it was, with no more commits over a second.
 
 ### Performance in memory
 
