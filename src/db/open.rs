@@ -1881,15 +1881,32 @@ impl Db {
             .filter(|&&(id, _, len, note)| run_goes(id, len, note))
             .map(|&(id, ..)| id)
             .collect();
-        // The older slot an upgrade writes over may be a way of its own to the
-        // records of a segment it does not name: by the log they were sealed
-        // from, or by the files that go. One it names it has no other copy of.
-        // A promotion keeps a segment's id under its new name.
-        let older = slots.first().filter(|_| upgrade);
-        let past_older = |name: &str| {
-            let id = Db::name_id(name);
-            older.is_some_and(|o| o.names.iter().all(|n| Db::name_id(n) != id))
-        };
+        // The segments an upgrade reads whole ahead of its slots: those the
+        // older slot does not name, where that slot leads to their records
+        // another way (`Db::older_leads`), by the log they were sealed from or
+        // by the files that go. One it names has no other copy, and a slot
+        // that is gone or does not parse is none. A promotion keeps a
+        // segment's id under its new name.
+        let mut past_older: Vec<&String> = Vec::new();
+        if let Some(o) = slots.first().filter(|_| upgrade) {
+            let same = |a: &str, b: &str| Db::name_id(a) == Db::name_id(b);
+            let named = |n: &String| o.names.iter().any(|m| same(m, n));
+            past_older.extend(live.iter().filter(|n| !named(n)));
+            let runs = run_files.iter().filter(|&&(_, _, len, _)| len > 0);
+            let starts: Option<Vec<u64>> = runs.map(|r| r.3.map(|(start, _)| start)).collect();
+            let covs = listed.iter().filter_map(|n| Db::cov_range(n));
+            let starts = starts.map(|s| {
+                s.into_iter()
+                    .chain(covs.map(|(a, _)| a))
+                    .collect::<Vec<_>>()
+            });
+            let kept = (one.as_ref().map(|o| &**o.one()), held.is_some());
+            if past_older.is_empty()
+                || !Db::older_leads(dir, o, &listed, kept, sealed, starts.as_deref())
+            {
+                past_older.clear();
+            }
+        }
         let mut read_whole = 0;
         let rest = || {
             if let Some(h) = &opening {
@@ -1899,7 +1916,7 @@ impl Db {
         let runs_stand = run_files.iter().any(|&(_, _, len, _)| len > 0);
         if removes || runs_stand || upgrade {
             for name in &live {
-                let whole = past_older(name)
+                let whole = past_older.contains(&name)
                     || going.iter().any(|n| Db::may_hold(name, n))
                     || runs_going.iter().any(|&id| Db::name_id(name) >= Some(id));
                 let (held, read) = Seg::check(dir, name, &opts, (removes, upgrade, whole), &rest)
