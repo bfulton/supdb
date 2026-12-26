@@ -404,6 +404,33 @@ fn names_a_segment(d: &Path, p: &Path) -> bool {
         && !common::seg_names(d).is_empty()
 }
 
+/// What lifts a hold of the layer's, by its drop too: a test that fails with
+/// the hold standing lets go of the thread it parked, whose wait would else
+/// run out inside the layer, where a panic ends the whole binary.
+#[derive(Default)]
+struct Go(Arc<AtomicBool>);
+
+impl Go {
+    fn lift(&self) {
+        self.0.store(true, SeqCst);
+    }
+}
+
+impl Drop for Go {
+    fn drop(&mut self) {
+        self.lift();
+    }
+}
+
+/// The copies standing once the seal's own of the frozen table has gone
+/// with the table, which a landing retires and a look behind the last pin
+/// frees: what is left is the segments'. Read again behind the count, whose
+/// fall comes after the bytes'.
+fn segments_copies(copies: &dyn Fn() -> (u64, u64)) -> u64 {
+    common::wait_for("the frozen table's copy freed", || copies().1 == 0);
+    copies().0
+}
+
 /// The reads of one handle that ask for a copy (`COPY_ASKS`).
 const ASKS: u64 = 32;
 
@@ -422,8 +449,8 @@ fn a_held_flush(
     d: &Path,
     opts: Options,
     fails: bool,
-    ahead: impl FnOnce(),
-) -> (cutfs::Session, Db, Arc<AtomicBool>) {
+    ahead: impl FnOnce(&Db),
+) -> (cutfs::Session, Db, Go) {
     let held = a_flush_held(d, opts, fails, ahead);
     asks(&held.1.reader().unwrap(), ASKS);
     held
@@ -437,8 +464,8 @@ fn a_flush_held(
     d: &Path,
     opts: Options,
     fails: bool,
-    ahead: impl FnOnce(),
-) -> (cutfs::Session, Db, Arc<AtomicBool>) {
+    ahead: impl FnOnce(&Db),
+) -> (cutfs::Session, Db, Go) {
     let s = cutfs::watch(&[d]);
     if fails {
         s.evict_lost();
@@ -451,9 +478,9 @@ fn a_flush_held(
         db.append(&key((n * 171) % KEYS), &val((n * 171) % KEYS));
     }
     db.commit().unwrap();
-    let go = Arc::new(AtomicBool::new(false));
+    let go = Go::default();
     s.before_sync({
-        let (go, d) = (go.clone(), d.to_path_buf());
+        let (go, d) = (go.0.clone(), d.to_path_buf());
         Arc::new(move |w: &str, p: &Path| {
             if (w == "fsync" && a_segment(p)) || names_a_segment(&d, p) {
                 common::wait_for("the hold lifted", || go.load(SeqCst));
@@ -461,7 +488,7 @@ fn a_flush_held(
         })
     });
     assert!(!db.in_flight().0, "premise: nothing sealed yet");
-    ahead();
+    ahead(&db);
     db.flush().unwrap();
     assert_eq!(db.seal_waits().drains_early, 1, "premise");
     (s, db, go)
@@ -477,30 +504,56 @@ fn mapped(d: &Path) -> usize {
         .count()
 }
 
+/// A scan by `r` begun, and held at its first key until what is returned
+/// with its thread is dropped: a pin on the state it began in.
+fn a_scan_held(r: Reader) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let (end, ended) = std::sync::mpsc::channel::<()>();
+    let (at, begun) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        let mut held = |_: &[u8], _: &[u8]| {
+            at.send(()).unwrap();
+            let _ = ended.recv();
+        };
+        r.scan(b"", 1, common::kv(&mut held)).unwrap();
+    });
+    begun.recv().unwrap();
+    (end, t)
+}
+
 /// The store, a reader and the state a segment was published in, let go in
 /// each order around the end of the segment's sync, whether it answers or
 /// fails: the copy in memory and the file that waits to take its place go
-/// with the segment, and whoever is left reads every key right.
+/// with the segment, and whoever is left reads every key right. Under a
+/// stated budget the seal charges its own copy of the table as well, which
+/// a scan begun before the flush holds past the landing.
 #[test]
 fn a_copy_and_its_file_go_with_the_segment_that_holds_them() {
-    for (n, fails) in [
-        (0, false),
-        (1, false),
-        (2, false),
-        (0, true),
-        (1, true),
-        (2, true),
-    ] {
-        let name = format!("copy-order-{n}-{fails}");
+    for (n, fails, budget) in [None, Some(16 << 20)]
+        .into_iter()
+        .flat_map(|b| [false, true].map(|f| (f, b)))
+        .flat_map(|(f, b)| [0, 1, 2].map(|n| (n, f, b)))
+    {
+        let name = format!("copy-order-{n}-{fails}-{}", budget.is_some());
         let d = scratch(&name);
-        let opts = common::files(Options::default());
-        let (s, db, go) = a_held_flush(&d, opts, fails, || ());
+        let opts = Options {
+            memory_budget: budget,
+            ..common::files(Options::default())
+        };
+        let mut scan = None;
+        let (s, db, go) = a_held_flush(&d, opts, fails, |db| {
+            scan = budget.map(|_| a_scan_held(db.reader().unwrap()));
+        });
         let r = db.reader().unwrap();
         assert_eq!(r.levels(), (1, 0), "{name}: published");
         assert_eq!(db.seal_waits().landings_copied, 1, "{name}: from memory");
         assert!(wrong(&r, KEYS).is_empty(), "{name}: from memory");
         // Charged for as long as it stands, and no longer.
         let copies = db.copies_watch();
+        if let Some((end, scan)) = scan {
+            assert_eq!(copies().1, 1, "{name}: premise: the table's copy held");
+            drop(end);
+            scan.join().unwrap();
+        }
         let files = std::fs::read_dir(&d).unwrap().flatten();
         let len = |e: std::fs::DirEntry| match e.path().extension() {
             Some(x) if x == "sup" || e.file_name().to_string_lossy().contains(".oidx") => {
@@ -508,7 +561,8 @@ fn a_copy_and_its_file_go_with_the_segment_that_holds_them() {
             }
             _ => 0,
         };
-        assert_eq!(copies(), (files.map(len).sum(), 0), "{name}: charged");
+        let files: u64 = files.map(len).sum();
+        assert_eq!(segments_copies(&copies), files, "{name}: charged");
         let ended = |db: &Db| {
             common::wait_for("the seal's end", || match fails {
                 true => db.seals_wedged(),
@@ -519,7 +573,7 @@ fn a_copy_and_its_file_go_with_the_segment_that_holds_them() {
             // The reader first, then the sync, then the store.
             0 => {
                 drop(r);
-                go.store(true, SeqCst);
+                go.lift();
                 ended(&db);
                 assert!(wrong(&db.reader().unwrap(), KEYS).is_empty(), "{name}");
                 drop(db);
@@ -531,7 +585,7 @@ fn a_copy_and_its_file_go_with_the_segment_that_holds_them() {
                 for _ in 0..20 {
                     assert!(wrong(&r, KEYS).is_empty(), "{name}: beside the drop");
                 }
-                go.store(true, SeqCst);
+                go.lift();
                 t.join().unwrap();
                 assert!(wrong(&r, KEYS).is_empty(), "{name}: past the store");
                 drop(r);
@@ -539,7 +593,7 @@ fn a_copy_and_its_file_go_with_the_segment_that_holds_them() {
             // The state replaced, by a table the next flush would seal, and
             // the reader with it, before the store.
             _ => {
-                go.store(true, SeqCst);
+                go.lift();
                 ended(&db);
                 let mut db = db;
                 db.append(b"zz", b"past it");
@@ -570,7 +624,7 @@ fn a_copy_and_its_file_go_with_the_segment_that_holds_them() {
 #[test]
 fn a_reader_reads_on_as_the_files_take_their_copies_places() {
     let d = scratch("copy-swap");
-    let (s, db, go) = a_held_flush(&d, common::files(Options::default()), false, || ());
+    let (s, db, go) = a_held_flush(&d, common::files(Options::default()), false, |_| ());
     assert_eq!(db.reader().unwrap().levels(), (1, 0));
     assert_eq!(db.seal_waits().landings_copied, 1, "premise");
     let stop = Arc::new(AtomicBool::new(false));
@@ -599,10 +653,11 @@ fn a_reader_reads_on_as_the_files_take_their_copies_places() {
         })
     };
     common::wait_for("reads from memory", || reads.load(SeqCst) > 1000);
-    go.store(true, SeqCst);
+    go.lift();
     common::wait_for("the files back", || db.seal_waits().copies_back == 1);
     // The reader stands and the memory is given back: it reads the files.
-    assert_eq!(db.copies_watch()(), (0, 0), "charged past the swap");
+    let copies = db.copies_watch();
+    assert_eq!(segments_copies(&copies), 0, "charged past the swap");
     #[cfg(not(supdb_emulated))]
     assert!(
         mapped(&d) >= 2,
@@ -641,7 +696,7 @@ fn a_names_sync_that_fails_behind_the_publish_is_kept() {
     }
     let d = scratch("copy-dir-fails");
     let opts = common::files(Options::default());
-    let (s, mut db, go) = a_held_flush(&d, opts.clone(), false, || ());
+    let (s, mut db, go) = a_held_flush(&d, opts.clone(), false, |_| ());
     let r = db.reader().unwrap();
     assert_eq!(r.levels(), (1, 0), "published ahead of both");
     let held = kept_beside(&d);
@@ -650,7 +705,7 @@ fn a_names_sync_that_fails_behind_the_publish_is_kept() {
         let d = d.clone();
         move |_: &str, p: &Path| names_a_segment(&d, p).then_some(libc::EIO)
     }));
-    go.store(true, SeqCst);
+    go.lift();
     common::wait_for("the seal's end", || !db.in_flight().0);
     assert_eq!(db.seal_waits().copies_back, 0, "no file put back");
     assert_eq!(kept_beside(&d), held, "no slot written and no log let go");
@@ -721,9 +776,9 @@ fn a_names_sync_keeps_neither_a_flush_nor_an_ask_waiting() {
         db.append(&key(n * 171 % KEYS), &val(n * 171 % KEYS));
     }
     db.commit().unwrap();
-    let go = Arc::new(AtomicBool::new(false));
+    let go = Go::default();
     s.before_sync({
-        let (go, d) = (go.clone(), d.to_path_buf());
+        let (go, d) = (go.0.clone(), d.to_path_buf());
         Arc::new(move |w: &str, p: &Path| {
             if (w == "fsync" && a_segment(p)) || names_a_segment(&d, p) {
                 common::wait_for("the hold lifted", || go.load(SeqCst));
@@ -748,7 +803,7 @@ fn a_names_sync_keeps_neither_a_flush_nor_an_ask_waiting() {
     asks(&r, ASKS);
     assert_eq!(r.levels(), (1, 0), "published ahead of both syncs");
     assert!(db.in_flight().0);
-    go.store(true, SeqCst);
+    go.lift();
     common::wait_for("the landing", || !db.in_flight().0);
     assert_eq!(db.seal_waits().copies_back, 1);
     assert!(wrong(&r, KEYS).is_empty());
@@ -829,7 +884,7 @@ fn a_cut_beside_a_names_sync_leaves_every_commit() {
             db.append(&key((n * 171) % KEYS), &val((n * 171) % KEYS));
         }
         db.commit().unwrap();
-        let go = Arc::new(AtomicBool::new(false));
+        let go = Go::default();
         let done = [(); 2].map(|_| Arc::new(AtomicBool::new(false)));
         let which = {
             let d = d.clone();
@@ -840,7 +895,7 @@ fn a_cut_beside_a_names_sync_leaves_every_commit() {
             }
         };
         s.before_sync({
-            let (go, which) = (go.clone(), which.clone());
+            let (go, which) = (go.0.clone(), which.clone());
             Arc::new(move |w: &str, p: &Path| {
                 if which(w, p).is_some_and(|i| ![names, segment][i]) {
                     common::wait_for("the hold lifted", || go.load(SeqCst));
@@ -886,7 +941,7 @@ fn a_cut_beside_a_names_sync_leaves_every_commit() {
             drop(back);
             let _ = std::fs::remove_dir_all(&laid);
         }
-        go.store(true, SeqCst);
+        go.lift();
         common::wait_for("the landing", || !db.in_flight().0);
         assert!(wrong(&r, KEYS).is_empty(), "{tag}");
         drop(r);
@@ -971,7 +1026,7 @@ fn a_copy_is_made_when_reads_ask_for_it() {
         let tag = format!("{kind}-{reads}");
         let d = scratch(&format!("copy-asked-{tag}"));
         let opts = common::files(Options::default());
-        let (s, db, go) = a_flush_held(&d, opts, false, || ());
+        let (s, db, go) = a_flush_held(&d, opts, false, |_| ());
         let r = db.reader().unwrap();
         for _ in 0..reads {
             match kind {
@@ -990,7 +1045,7 @@ fn a_copy_is_made_when_reads_ask_for_it() {
             assert_eq!(r.levels(), (1, 0), "{tag}: a look while held");
             assert!(db.in_flight().0, "{tag}: held still");
         }
-        go.store(true, SeqCst);
+        go.lift();
         common::wait_for("the landing", || !db.in_flight().0);
         // An ask behind the syncs is for nothing.
         asks(&r, 2 * ASKS);
@@ -1011,9 +1066,9 @@ fn a_copy_is_made_when_reads_ask_for_it() {
 fn an_ask_behind_a_failed_sync_leaves_the_table_answering() {
     let d = scratch("copy-asked-failed");
     let opts = common::files(Options::default());
-    let (s, db, go) = a_flush_held(&d, opts, true, || ());
+    let (s, db, go) = a_flush_held(&d, opts, true, |_| ());
     let r = db.reader().unwrap();
-    go.store(true, SeqCst);
+    go.lift();
     common::wait_for("the failure kept", || db.seals_wedged());
     asks(&r, 2 * ASKS);
     assert!(wrong(&r, KEYS).is_empty());
@@ -1035,7 +1090,7 @@ fn no_form_is_built_of_a_segment_whose_sync_is_owed() {
         zpages_min_bytes: 0,
         ..common::files(Options::default())
     };
-    let (s, db, go) = a_held_flush(&d, opts, false, || ());
+    let (s, db, go) = a_held_flush(&d, opts, false, |_| ());
     let r = db.reader().unwrap();
     assert_eq!(r.levels(), (1, 0));
     // Built in the turn that published it, where it is.
@@ -1044,7 +1099,7 @@ fn no_form_is_built_of_a_segment_whose_sync_is_owed() {
     }
     let counts = || db.zpage_counts();
     assert_eq!((counts().builds, counts().form_files), (0, 0), "held");
-    go.store(true, SeqCst);
+    go.lift();
     common::wait_for("the form", || counts().form_files == 1);
     assert!(wrong(&r, KEYS).is_empty());
     drop(r);
@@ -1108,7 +1163,7 @@ fn a_segment_no_copy_is_taken_of_waits_for_its_sync() {
             ..opts
         };
         let d = scratch(&format!("copy-not-{name}"));
-        let (s, db, go) = a_held_flush(&d, opts, false, || {
+        let (s, db, go) = a_held_flush(&d, opts, false, |_| {
             inject.set_room(8 << 30, (8 << 30) - left, 0)
         });
         if copied == 1 {
@@ -1116,7 +1171,7 @@ fn a_segment_no_copy_is_taken_of_waits_for_its_sync() {
         }
         let r = db.reader().unwrap();
         assert!(wrong(&r, KEYS).is_empty(), "{name}: behind the hold");
-        go.store(true, SeqCst);
+        go.lift();
         common::wait_for("the landing", || !db.in_flight().0);
         let w = db.seal_waits();
         assert_eq!(

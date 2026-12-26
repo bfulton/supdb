@@ -23737,6 +23737,8 @@ fn a_seals_copy_is_charged_and_out_of_the_room_as_it_is_made() {
     db.settle().unwrap();
     db.flush().unwrap();
     db.settle().unwrap();
+    // A look behind the last pin frees a landed table.
+    common::wait_for("the landed tables' copies freed", || copies().1 == 0);
     assert_eq!(copies(), (0, 0), "the landed tables freed their copies");
     assert_eq!(
         get(&db, "room_copies_peak"),
