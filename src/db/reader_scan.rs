@@ -36,7 +36,7 @@ impl Reader {
         let (mut left, mut got, mut width) = (limit, seen, 0usize);
         loop {
             let asked = left.min(WIDE_WINDOW);
-            if width > 0 || got < asked.div_ceil(2) {
+            if got < asked.div_ceil(2) {
                 width = (width.max(asked) * 2).min(WIDE_WINDOW);
             }
             left -= got;

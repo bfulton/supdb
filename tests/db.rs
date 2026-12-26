@@ -14387,6 +14387,8 @@ fn a_scan_past_dead_keys_doubles_its_window() {
     // The dead run, and above it a run where one key in 500 lives.
     let (dead, sparse) = (32_000u32, 8_000u32);
     let lives = |k: u32| k >= dead + sparse || (k >= dead && (k - dead) % 500 == 499);
+    // A seal that lands drops the dead keys, and with them the walks.
+    db.hold_seal_landing(true);
     for k in 0..dead + sparse + 100 {
         db.append(&tail(k), b"tail");
     }
@@ -14431,6 +14433,7 @@ fn a_scan_past_dead_keys_doubles_its_window() {
     r.snapshot();
     check(&r, "a snapshot");
     drop(r);
+    db.hold_seal_landing(false);
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
