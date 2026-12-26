@@ -3150,15 +3150,17 @@ mod tests {
     #[test]
     fn a_populating_source_maps_a_zeroed_block_written_and_no_other() {
         let len = 4 * MAP_FROM;
-        for (populate, zeroed, resident) in [(true, true, len), (false, true, 0), (true, false, 0)]
-        {
+        for (populate, zeroed, touched) in [(true, true, len), (false, true, 0), (true, false, 0)] {
             let src = Source::new(true, None).populated(populate);
             assert_eq!(src.clone().populates(), populate, "a clone keeps it");
             let p = src.alloc(len, zeroed).unwrap();
-            assert_eq!(
+            let (came, may) = (
                 resident_of(p, len),
-                resident,
-                "populate {populate}, zeroed {zeroed}"
+                crate::bytes::may_be_resident(p, len, 0..touched),
+            );
+            assert!(
+                may.contains(&came),
+                "populate {populate}, zeroed {zeroed}: {came} of {may:?}"
             );
             if zeroed {
                 // SAFETY: `len` bytes just allocated.
@@ -3647,7 +3649,14 @@ mod tests {
         assert!(other, "a block of a length nobody made");
         assert_eq!((pool.counts().1, pool.misses()), (1, (1, 2 * LEN)));
         #[cfg(all(target_os = "linux", not(supdb_emulated)))]
-        assert_eq!((resident_of(p, LEN), resident_of(q, 2 * LEN)), (LEN, 0));
+        {
+            assert_eq!(resident_of(p, LEN), LEN, "made with its pages");
+            let (came, may) = (
+                resident_of(q, 2 * LEN),
+                crate::bytes::may_be_resident(q, 2 * LEN, 0..0),
+            );
+            assert!(may.contains(&came), "mapped at the ask: {came} of {may:?}");
+        }
         // SAFETY: from this source with these lengths, read no more here.
         unsafe {
             src.free(p, LEN);
@@ -3923,19 +3932,26 @@ mod tests {
                 *a.add(i * 4096) = 1;
             }
         }
-        let touched = if cfg!(target_os = "linux") {
-            3 * 4096
-        } else {
-            2 * len
+        // Three pages of the one and none of the other, and what the kernel
+        // may map with them.
+        let (of_a, of_b) = (
+            crate::bytes::may_be_resident(a, len, 0..3 * 4096),
+            crate::bytes::may_be_resident(b, len, 0..0),
+        );
+        let may = of_a.start() + of_b.start()..=of_a.end() + of_b.end();
+        let holds = |idle: usize, what: &str| {
+            let (n, came, idles) = at(len);
+            assert_eq!((n, idles), (2, idle), "{what}");
+            assert!(may.contains(&came), "{what}: {came} of {may:?}");
         };
-        assert_eq!(at(len), (2, touched, 0), "two blocks, three pages touched");
+        holds(0, "two blocks, three pages touched");
         // SAFETY: from this source with this length, read no more.
         unsafe { src.free(a, len) };
         assert_eq!(pool.counts().0, len, "the pool kept it");
-        assert_eq!(at(len), (2, touched, 1), "kept, and so idle");
+        holds(1, "kept, and so idle");
         let c = src.alloc(len, false).unwrap();
         assert_eq!(c, a, "the kept block taken again");
-        assert_eq!(at(len), (2, touched, 0), "in a table's hands again");
+        holds(0, "in a table's hands again");
         pool.set_on(false);
         // SAFETY: from this source with this length, read no more.
         unsafe {
@@ -3946,26 +3962,31 @@ mod tests {
     }
 
     /// A mapped block's resident bytes are the pages it has touched, read
-    /// from the kernel: none fresh, at least the touched ones after, and
-    /// never more than the block; and the live blocks' sum counts it while
-    /// it lives. The sum is the process's, moved by every other test's
-    /// blocks, so it is held to no less than this block's and no more.
+    /// from the kernel, and what it may map with them
+    /// (`crate::bytes::may_be_resident`): none asked for fresh, and the
+    /// touched ones after; and the live blocks' sum counts it while it lives.
+    /// The sum is the process's, moved by every other test's blocks, so it is
+    /// held to no less than this block's and no more.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_mapped_blocks_resident_bytes_are_the_pages_it_touched() {
         let len = 64 * 4096;
         let p = alloc(len, false, true).unwrap();
-        assert_eq!(resident_of(p, len), 0, "fresh pages are resident nowhere");
+        let (came, may) = (
+            resident_of(p, len),
+            crate::bytes::may_be_resident(p, len, 0..0),
+        );
+        assert!(may.contains(&came), "a fresh block: {came} of {may:?}");
         // SAFETY: `len` bytes just allocated.
         let s = unsafe { std::slice::from_raw_parts_mut(p, len) };
         for i in 0..16 {
             s[i * 4096] = 1;
         }
-        let r = resident_of(p, len);
-        assert!(
-            (16 * 4096..=len).contains(&r),
-            "sixteen pages touched: {r} resident"
+        let (r, may) = (
+            resident_of(p, len),
+            crate::bytes::may_be_resident(p, len, 0..16 * 4096),
         );
+        assert!(may.contains(&r), "sixteen pages touched: {r} of {may:?}");
         assert!(
             mapped_resident_bytes() >= r,
             "the live blocks' sum holds it"

@@ -1418,6 +1418,80 @@ impl MmapBytes {
     }
 }
 
+/// What the kernel's count (`mincore`) may say of the `len` mapped bytes at
+/// `p` once the bytes of `touched`, offsets in them, have been written and no
+/// others: no fewer than the pages touched, and no more than the kernel may
+/// have mapped with them. A kernel that hands out larger pages unasked maps a
+/// whole one, at a multiple of its size, at the touch of a byte in it: around
+/// the bytes touched here, and over an end of the block that lies inside one,
+/// which a touch of the mapping beside it brings. Where the kernel is not
+/// asked every byte is taken as there.
+#[cfg(test)]
+pub(crate) fn may_be_resident(
+    p: *const u8,
+    len: usize,
+    touched: std::ops::Range<usize>,
+) -> std::ops::RangeInclusive<usize> {
+    if !cfg!(target_os = "linux") {
+        return len..=len;
+    }
+    let page = os_page_size();
+    may_come(p as usize, len, touched, page, large_page(page))
+}
+
+/// `may_be_resident` of pages of `page` bytes under a kernel whose largest
+/// page unasked is `large`.
+#[cfg(test)]
+fn may_come(
+    p: usize,
+    len: usize,
+    touched: std::ops::Range<usize>,
+    page: usize,
+    large: usize,
+) -> std::ops::RangeInclusive<usize> {
+    let (from, to) = (p + touched.start, p + touched.end);
+    let (mut least, mut most) = (0, 0);
+    for at in (p..p + len).step_by(page) {
+        let there = |a: usize, n: usize| from < to && a < to && from < a + n;
+        let whole = at / large * large;
+        least += usize::from(there(at, page));
+        most += usize::from(there(whole, large) || whole < p || whole + large > p + len);
+    }
+    least * page..=most * page
+}
+
+/// The largest page this kernel may map at a touch of memory nobody advised:
+/// of the sizes it lists, the largest that is `always`, or that is `inherit`
+/// where the setting for all is; and `page` where none is.
+#[cfg(test)]
+fn large_page(page: usize) -> usize {
+    let at = std::path::Path::new("/sys/kernel/mm/transparent_hugepage");
+    let is = |f: std::path::PathBuf, what: &str| {
+        std::fs::read_to_string(f).is_ok_and(|s| s.contains(&format!("[{what}]")))
+    };
+    let all = is(at.join("enabled"), "always");
+    let mut sizes: Vec<usize> = Vec::new();
+    let mut listed = false;
+    for e in std::fs::read_dir(at).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let kb = name.to_str().and_then(|n| {
+            let kb = n.strip_prefix("hugepages-")?.strip_suffix("kB")?;
+            kb.parse::<usize>().ok()
+        });
+        let Some(kb) = kb else { continue };
+        listed = true;
+        let enabled = || e.path().join("enabled");
+        if is(enabled(), "always") || all && is(enabled(), "inherit") {
+            sizes.push(kb << 10);
+        }
+    }
+    // A kernel from before the list has the one size, and the one setting.
+    if !listed && all {
+        sizes.push(2 << 20);
+    }
+    sizes.into_iter().max().unwrap_or(page).max(page)
+}
+
 /// The system's page size.
 #[cfg(not(target_family = "wasm"))]
 pub fn os_page_size() -> usize {
@@ -1806,6 +1880,35 @@ pub(crate) fn wait_for(what: &str, done: impl FnMut() -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What may be resident is the run touched, out to the ends of the large
+    /// pages it lies in, and the large pages over the block's own ends, never
+    /// past the block; with no large page, the pages touched.
+    #[test]
+    fn what_may_be_resident_is_the_large_pages_that_meet_a_touch_or_an_end() {
+        const P: usize = 4096;
+        let at = |first: usize, pages: usize, touched: std::ops::Range<usize>, large: usize| {
+            let may = may_come(
+                (64 + first) * P,
+                pages * P,
+                touched.start * P..touched.end * P,
+                P,
+                large * P,
+            );
+            (may.start() / P, may.end() / P)
+        };
+        assert_eq!(at(0, 45, 0..3, 1), (3, 3), "small pages alone");
+        assert_eq!(at(1, 45, 0..0, 1), (0, 0));
+        assert_eq!(at(0, 48, 0..0, 4), (0, 0), "no end inside one");
+        assert_eq!(at(0, 48, 0..3, 4), (3, 4), "out to its end");
+        assert_eq!(at(0, 48, 5..6, 4), (1, 4));
+        assert_eq!(at(0, 48, 3..5, 4), (2, 8), "a run over two");
+        assert_eq!(at(1, 47, 0..0, 4), (0, 3), "the first end");
+        assert_eq!(at(0, 45, 0..0, 4), (0, 1), "and the last");
+        assert_eq!(at(2, 45, 0..3, 4), (3, 9), "a touch and both ends");
+        assert_eq!(at(0, 48, 0..1, 512), (1, 48), "never past the block");
+        assert_eq!(at(0, 48, 0..48, 4), (48, 48));
+    }
 
     /// The pages an advice covers begin and end at pages of the address
     /// space, whatever the mapping's bytes begin at: with pages of 64 KiB,
