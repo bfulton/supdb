@@ -481,7 +481,7 @@ pub(super) fn seal_hold_wait(shared: &Shared, bit: u16) {
     let mut at = None;
     while shared.seal_hold.load(AtomicOrdering::Acquire) & bit != 0 {
         #[cfg(feature = "testing")]
-        if bit & (SEAL_HOLD_LANDING | SEAL_HOLD_SYNC) != 0 {
+        if bit & (SEAL_HOLD_LANDING | SEAL_HOLD_SYNC | SEAL_HOLD_ORDS) != 0 {
             at.get_or_insert_with(|| AtLandingHold::new(shared));
             if bit == SEAL_HOLD_LANDING && landing_hold_expired(shared) {
                 break;
@@ -494,8 +494,8 @@ pub(super) fn seal_hold_wait(shared: &Shared, bit: u16) {
     }
 }
 
-/// A test's: a seal thread counted as waiting at a hold of
-/// `SEAL_HOLD_LANDING` or `SEAL_HOLD_SYNC` for as long as it is
+/// A test's: a thread counted as waiting at a hold of `SEAL_HOLD_LANDING`,
+/// `SEAL_HOLD_SYNC` or `SEAL_HOLD_ORDS` for as long as it is
 /// (`Reader::seals_at_landing_hold`).
 #[cfg(feature = "testing")]
 pub(super) struct AtLandingHold<'a>(pub(super) &'a Shared);
