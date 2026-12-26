@@ -655,8 +655,7 @@ mod merge_join_tests {
         ins.into_iter().map(|s| s.into_iter().collect()).collect()
     }
 
-    /// The inputs written as segments under `dir`, each open.
-    fn written(dir: &Path, ins: &[Vec<Vec<u8>>]) -> Vec<Blob<MmapBytes>> {
+    fn walk_both(dir: &Path, ins: &[Vec<Vec<u8>>], rest: Option<usize>) -> (Walk, Walk) {
         let mut maps = Vec::new();
         for (i, keys) in ins.iter().enumerate() {
             let path = dir.join(format!("in-{i}.sup"));
@@ -671,10 +670,6 @@ mod merge_join_tests {
             // as it is while the walks read it.
             maps.push(Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).unwrap());
         }
-        maps
-    }
-
-    fn walk_both(maps: &[Blob<MmapBytes>], rest: Option<usize>) -> (Walk, Walk) {
         let blobs: Vec<&Blob<MmapBytes>> = maps.iter().collect();
         let ords = vec![None; blobs.len()];
         let mut by_ranks = Walk::new();
@@ -715,13 +710,12 @@ mod merge_join_tests {
         for seed in 1..=400u64 {
             let ins = inputs(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let want = linear(&ins);
-            let maps = written(&dir, &ins);
             // Handed to the ordered walk as the first input joins, as the
             // fifth does, and at none.
             for from in [1, 5, usize::MAX] {
                 for rest in [None, Some(1), Some(3)] {
                     ORDERED_HERE.set((from, 0));
-                    let (ranks, keys) = walk_both(&maps, rest);
+                    let (ranks, keys) = walk_both(&dir, &ins, rest);
                     handed[usize::from(from > 1) + usize::from(from > 5)] += ORDERED_HERE.get().1;
                     let at = format!("seed {seed}, rest {rest:?}, ordered from {from}");
                     assert_eq!(ranks, want, "{at}: merge_ranks");
@@ -1533,6 +1527,7 @@ impl Reader {
         Reader {
             shared: self.shared.clone(),
             counted: false,
+            merge_asks: self.shared.merge_asks,
             understudy: true,
             looks: LOOKS_UNDERSTUDY,
             scan_ns: std::cell::Cell::new([0; 6]),
@@ -1545,7 +1540,6 @@ impl Reader {
             fall_asks: std::cell::Cell::new(0),
             rmw_below: std::cell::Cell::new(0),
             placed_live_probes: std::cell::Cell::new(0),
-            copy_reads: std::cell::Cell::new(0),
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
@@ -2142,25 +2136,20 @@ impl Db {
         true
     }
 
-    /// The forms taken back by a writer that gave them up, where a handle
-    /// that keeps block tables may scan what the writer publishes: at its
-    /// next commit, as it would at its next scan, since it may make none
-    /// while the handles read (`Options::scan_forms_off_unreused`). Asked
-    /// by every commit, whoever does its upkeep.
-    pub(super) fn forms_back_for_handles(&self) {
+    /// The upkeep handed to the thread, or the thread told of a later
+    /// commit while it has it, and woken for a batch worth waking it for;
+    /// and what the commit does after its barrier decided: see `Hand`.
+    pub(super) fn hand_over_upkeep(&mut self, syncs: bool) {
+        // A handle that keeps block tables may scan the forms the writer
+        // publishes: the writer that gave its forms up takes them back at its next
+        // commit, as it would at its next scan, since it may make none
+        // while the handles read (`Options::scan_forms_off_unreused`).
         if self.forms_off_now.get()
             && self.shared.table_handles.load(AtomicOrdering::Relaxed) > 0
             && !self.opts.scan_forms_off_flip()
         {
             self.forms_off_leave();
         }
-    }
-
-    /// The upkeep handed to the thread, or the thread told of a later
-    /// commit while it has it, and woken for a batch worth waking it for;
-    /// and what the commit does after its barrier decided: see `Hand`.
-    pub(super) fn hand_over_upkeep(&mut self, syncs: bool) {
-        self.forms_back_for_handles();
         let Upkeep::Background(level) = self.opts.upkeep else {
             return;
         };

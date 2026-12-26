@@ -644,7 +644,7 @@ const fn pair_order<const FENCED: bool>() -> Ordering {
 #[derive(Debug)]
 pub(crate) struct Charge {
     bytes: AtomicUsize,
-    /// Of the bytes, the copies' (`copy_held`).
+    /// Of the bytes, the seal's copy of the table (`copy_held`).
     copy: AtomicUsize,
     /// The top as read from the room, and the count that marks the table
     /// `full`: the top, or a step short of it where the room is to be read
@@ -705,13 +705,12 @@ impl Charge {
         self.bytes.fetch_sub(len, Ordering::Relaxed);
     }
 
-    /// The bytes the table holds now, its blocks' and its copies'.
+    /// The bytes the table holds now, its blocks' and its copy's.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes.load(Ordering::Relaxed)
     }
 
-    /// A copy, `len` bytes, taken to the table: its seal's of the table, or
-    /// its flush's of the segments (`LandingCopy`).
+    /// The seal's copy of the table, `len` bytes, taken to it.
     pub(crate) fn add_copy(&self, len: usize) {
         self.copy.fetch_add(len, Ordering::Relaxed);
         self.add(len);
@@ -723,7 +722,7 @@ impl Charge {
         self.copy.fetch_sub(len, Ordering::Relaxed);
     }
 
-    /// Of `bytes`, the copies'.
+    /// Of `bytes`, the seal's copy's.
     pub(crate) fn copy_held(&self) -> usize {
         self.copy.load(Ordering::Relaxed)
     }
@@ -2655,22 +2654,9 @@ pub(crate) fn machine_memory() -> Option<(u64, u64)> {
 #[cold]
 #[inline(never)]
 pub(crate) fn map_of(bytes: &[u8]) -> std::io::Result<crate::bytes::MmapBytes> {
-    map_held(bytes, None)
-}
-
-/// `map_of`, and `held` kept until the mapping has gone.
-#[cold]
-#[inline(never)]
-pub(crate) fn map_held(
-    bytes: &[u8],
-    held: Option<Box<dyn crate::bytes::MapHeld>>,
-) -> std::io::Result<crate::bytes::MmapBytes> {
     let mut m = memmap2::MmapMut::map_anon(bytes.len())?;
     m.copy_from_slice(bytes);
-    Ok(crate::bytes::MmapBytes::from_memory(
-        m.make_read_only()?,
-        held,
-    ))
+    Ok(crate::bytes::MmapBytes::from_memory(m.make_read_only()?))
 }
 
 #[cfg(test)]

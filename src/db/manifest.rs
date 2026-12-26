@@ -1568,9 +1568,6 @@ pub(super) fn manifest_open(dir: &Path, buf: &[u8]) -> Result<Manifest> {
         manifest_of_version_1(dir, &plain)?;
         let mut m = manifest_parse(&plain)?;
         v.adopt_all(&Db::with_ords(&m.names), files)?;
-        if !place.is_none_or(|p| wal_place_may_be(p.id, p.own.is_some(), p.at)) {
-            return Err(err("manifest's place in the log is none a log has"));
-        }
         m.place = place;
         Ok(m)
     };
@@ -2941,14 +2938,15 @@ mod store_format {
         db.commit().unwrap();
         db.hold_seal_durable(true);
         db.seal().unwrap();
-        // The seal's segment renamed into place, its ordered index in
-        // memory until the seal has landed (`Options::ords_behind`).
+        // The seal's segment renamed into place, and its ordered index,
+        // which has its name once synced: until then a copy may find it
+        // under neither of its two names.
         let renamed = |d: &Path| {
             let names: Vec<String> = std::fs::read_dir(d)
                 .unwrap()
                 .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
                 .collect();
-            names.iter().any(|n| n.ends_with(".sup"))
+            names.iter().any(|n| n.ends_with(".sup")) && names.iter().any(|n| n.ends_with(".oidx"))
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !renamed(&d) {

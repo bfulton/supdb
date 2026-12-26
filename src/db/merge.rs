@@ -88,11 +88,6 @@ pub(super) struct MergePlan {
     pub(super) ahead_shares: bool,
     /// The builds at each output's finish (`Options::zpages_build_at_finish`).
     pub(super) zfinish: Option<std::sync::Arc<ZFinish>>,
-    /// Whether a flush waits for the merge (`Maint::flush_waits`): its
-    /// outputs' ordered indexes are then written behind it
-    /// (`Options::ords_behind`), and at their landing where none does,
-    /// since they would stand in memory for nobody.
-    pub(super) waited: bool,
 }
 
 /// How many ranks of an input a merge's walk passes between two looks at
@@ -1390,8 +1385,6 @@ pub(super) struct Emitter<'a, R: MergeRest> {
     /// Each output's form file built as it is finished
     /// (`Options::zpages_build_at_finish`).
     pub(super) zfinish: Option<std::sync::Arc<ZFinish>>,
-    /// Whether a call waits for the merge (`MergePlan::waited`).
-    pub(super) waited: bool,
     /// The syncs the outputs' writers made behind them
     /// (`SegmentOptions::sync_ahead`).
     pub(super) syncs: u64,
@@ -1540,8 +1533,7 @@ impl<R: MergeRest> Emitter<'_, R> {
             .finish_unsynced()
             .map_err(|e| vault::context(e, "compact finish"))?;
         self.syncs += flushes.load(AtomicOrdering::Relaxed);
-        let home = self.ids.home(self.dir);
-        let ord = home.merge_ord(self.waited, &name, &ord)?;
+        let ord = write_ord_ahead(self.dir, &name, &ord)?;
         merge_landing(seg, ord).map_err(|e| vault::context(e, "compact finish"))?;
         vault::rename(&tmp, self.dir.join(&name))?;
         self.out.push(name.clone());
@@ -1759,7 +1751,6 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         read_ahead,
         ahead_shares,
         zfinish,
-        waited,
     } = plan;
     let mut steps = MergeSteps::new();
     if background_io == BackgroundIo::Low {
@@ -1790,7 +1781,8 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         .map(|(name, b)| {
             let oname = Db::ord_name_for(name)?;
             let row = key_row_crc(b).ok()?;
-            let mut ord = ids.home(&dir).open_ord(&oname, b.keys(), row).ok()?;
+            let mut ord =
+                crate::ordindex::OrdIndex::open_bound(&dir.join(&oname), b.keys(), row).ok()?;
             ord.learn_prefix(b.key_at(0)?);
             let mut buf = Vec::new();
             ord.whole_key_at(0, &mut buf)?;
@@ -1841,7 +1833,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
             let (seg, ord) = w
                 .finish_unsynced()
                 .map_err(|e| vault::context(e, "compact finish"))?;
-            let ord = ids.home(&dir).merge_ord(waited, &name, &ord)?;
+            let ord = write_ord_ahead(&dir, &name, &ord)?;
             merge_landing(seg, ord).map_err(|e| vault::context(e, "compact finish"))?;
             vault::rename(&tmp, dir.join(&name))?;
             empties.push(name);
@@ -1879,7 +1871,6 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         fresh: 0,
         kept_keys: Vec::new(),
         zfinish: zfinish.clone(),
-        waited,
         syncs: 0,
         helpers: 0,
     };
@@ -2392,18 +2383,6 @@ pub(super) struct SealCounts {
     /// its manifest left to the segment work's loop
     /// (`Options::drain_answers_readable`).
     pub(super) drains_early: AtomicU64,
-    /// Seals published from copies of their segments in memory, their syncs
-    /// owed (`Options::drain_lands_copied`), and those whose files took the
-    /// copies' places.
-    pub(super) landings_copied: AtomicU64,
-    pub(super) copies_back: AtomicU64,
-    /// Ordered indexes written behind their landings or their open
-    /// (`Options::ords_behind`), and those never written, their segment
-    /// merged away first.
-    pub(super) ords_behind: AtomicU64,
-    pub(super) ords_unwritten: AtomicU64,
-    /// Those that met a test's hold (`Db::hold_ords_behind`).
-    pub(super) ords_held: AtomicU64,
     /// Drains that paid the sync they owed beside their seal
     /// (`Options::drain_syncs_beside`).
     pub(super) drains_beside: AtomicU64,
@@ -2487,13 +2466,6 @@ impl SealCounts {
             remakes_put_off: get(&self.remakes_put_off),
             max_key_counts: get(&self.max_key_counts),
             drains_early: get(&self.drains_early),
-            landings_copied: get(&self.landings_copied),
-            copies_back: get(&self.copies_back),
-            ords_behind: get(&self.ords_behind),
-            ords_unwritten: get(&self.ords_unwritten),
-            ords_owed: 0,
-            ords_refused: 0,
-            ords_held: get(&self.ords_held),
             drains_beside: get(&self.drains_beside),
             drains_owed: get(&self.drains_owed),
             flush_owed_paid: get(&self.flush_owed_paid),
@@ -2733,21 +2705,6 @@ pub struct SealWaits {
     /// Drains answered once their seal was readable
     /// (`Options::drain_answers_readable`).
     pub drains_early: u64,
-    /// Seals published from copies of their segments in memory ahead of
-    /// their syncs (`Options::drain_lands_copied`), and those whose files
-    /// took the copies' places once synced.
-    pub landings_copied: u64,
-    pub copies_back: u64,
-    /// Ordered indexes written behind their segments' landings, or behind
-    /// the open that composed them (`Options::ords_behind`); those never
-    /// written, their segment merged away first; those owed now; and those
-    /// written at the landing, there being no room to keep them.
-    pub ords_behind: u64,
-    pub ords_unwritten: u64,
-    pub ords_owed: u64,
-    pub ords_refused: u64,
-    /// Those that met a test's hold (`Db::hold_ords_behind`).
-    pub ords_held: u64,
     /// Drains that paid the sync they owed beside their seal
     /// (`Options::drain_syncs_beside`).
     pub drains_beside: u64,

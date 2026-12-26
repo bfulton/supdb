@@ -25,7 +25,7 @@ fn piece(dir: &Path, id: u64, keys: &[u32], lo: &[u8], hi: Option<&[u8]>) -> std
     write_ord(dir, &name, &ord).unwrap();
     std::fs::rename(&tmp, dir.join(&name)).unwrap();
     let seg = Seg::open(
-        Home::at(dir),
+        dir,
         &name,
         false,
         false,

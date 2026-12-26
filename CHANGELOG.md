@@ -298,10 +298,6 @@ the open, and refuses a newer one by its version.
   `Options::scan_cache_bytes`, its build within what is free of it, and a walk
   merges 4,096 keys at a time. The builds going on at one time, over every
   handle, share half of the budget.
-- Under `Upkeep::Inline`, a writer that stopped keeping the block forms its
-  scans did not reuse keeps them again from its next commit once a reader handle
-  is there to scan them. They stayed off until the writer itself scanned, and
-  every handle built its own.
 - With `ReadAdvice::Prefetch`, a scan asks for the values it walks and not for
   as many keys of every segment.
 - A scan no longer fails for a damaged block elsewhere in the partition.

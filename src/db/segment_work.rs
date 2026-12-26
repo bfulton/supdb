@@ -31,10 +31,6 @@ pub(super) struct SealReadable {
     /// would otherwise walk the records for: the Bloom and the tombstone
     /// flag (`PieceWriter::landing_facts`). Set before the names.
     pub(super) facts: std::sync::OnceLock<Vec<Option<(BlockedBloom, Tombs)>>>,
-    /// Of the one segment a flush may be answered over, where the store
-    /// keeps no checksums of its blocks, the writer's own of them
-    /// (`PieceWriter::sum_blocks`). Set before the names.
-    pub(super) blocks_sum: std::sync::Arc<std::sync::OnceLock<u32>>,
     /// Every sync of the named segments has returned `Ok`.
     pub(super) synced: std::sync::atomic::AtomicBool,
     pub(super) wake: Option<std::thread::Thread>,
@@ -141,9 +137,6 @@ pub(super) const SEAL_HOLD_SYNC: u16 = 256;
 /// thread returned (`Db::hold_landing_slot`).
 #[cfg(feature = "testing")]
 pub(super) const SEAL_HOLD_SLOT: u16 = 512;
-/// The segment work held with indexes to write behind their landings and
-/// none of them begun (`Db::hold_ords_behind`).
-pub(super) const SEAL_HOLD_ORDS: u16 = 1024;
 
 /// A test's holds on the merge (`Shared::merge_hold`): the merge thread
 /// held before it returns its outputs; a planned merge made to wait for the
@@ -623,13 +616,8 @@ pub(super) struct SealJob {
     pub(super) readable: std::sync::Arc<SealReadable>,
     /// The segments opened once they were in place (`Maint::open_front`),
     /// their names behind the directory's sync, and given to no reader
-    /// before `landed`. Dropped where a sync of theirs fails before that.
+    /// before `landed`. Dropped where a sync of theirs fails.
     pub(super) opened: Option<Vec<std::sync::Arc<Seg>>>,
-    /// The opened segments lent from copies in memory (`Seg::open_copied`),
-    /// for their files to be put back once every sync has answered `Ok`
-    /// (`Maint::land_front_whole`). Where one fails they are let go as they
-    /// are, and a reader keeps the copy for as long as it keeps the segment.
-    pub(super) copied: Vec<std::sync::Arc<Seg>>,
     pub(super) landed: bool,
     pub(super) table: Option<std::sync::Arc<MemTable>>,
     pub(super) wal: Vec<PathBuf>,
@@ -657,12 +645,6 @@ pub(super) struct SealJob {
     /// that never comes leaves them to the seal's whole landing at its
     /// thread's return, as a strict drain's is.
     pub(super) early_hint: bool,
-    /// The seal of a drain that is to be answered ahead of the segments'
-    /// syncs (`Db::answers_unsynced`), a table's and never a run's, said at
-    /// the hand-over: the drain asks for its answer only once it has synced
-    /// what it owes the log, and on a device slow to that the loop has opened
-    /// the segments before.
-    pub(super) early_due: bool,
     /// The log held frames not yet synced when the seal was handed over:
     /// a drain of such a seal is answered only behind a durable slot,
     /// since nothing else covers them.
@@ -694,38 +676,6 @@ pub(super) enum MaintAsk {
 /// timeouts are the floor under a missed wake. A store at rest sleeps with
 /// no timeout (`Maint::second_look`).
 pub(super) const MAINT_POLL: std::time::Duration = std::time::Duration::from_millis(10);
-
-/// The sync of a seal's names in the directory on a thread of its own
-/// (`Maint::names_begin`), and what it answered once it is joined. Joined
-/// where it is dropped, so that no path leaves it behind.
-pub(super) struct NamesSync {
-    pub(super) thread: Option<std::thread::JoinHandle<Result<()>>>,
-    pub(super) answer: Result<()>,
-    /// The spare run file made ahead of it (`Maint::run_spare_make`).
-    pub(super) spare: Option<u64>,
-}
-
-impl NamesSync {
-    /// Joined, and its answer, the same to each that asks: the kernel
-    /// reported a failure to this sync alone, so who syncs the directory
-    /// after it through the same description would hear nothing of it.
-    pub(super) fn wait(&mut self) -> Result<()> {
-        if let Some(t) = self.thread.take() {
-            self.answer = thread_joined("joins the sync of a seal's names", t)
-                .unwrap_or_else(|_| Err(err("the sync of a seal's names panicked")));
-        }
-        self.answer
-            .as_ref()
-            .map_err(|e| vault::reworded(e, e.to_string()))
-            .copied()
-    }
-}
-
-impl Drop for NamesSync {
-    fn drop(&mut self) {
-        let _ = self.wait();
-    }
-}
 
 /// The segment work's sleep with no deadline (`Maint::fall_asleep`), as a
 /// timeout: one call for both of its sleeps.
@@ -1338,12 +1288,7 @@ pub(super) struct Maint {
     /// another party's fsync reported first -- the writer's barrier, a
     /// merge's -- is reported here at the next, and the seal that meets
     /// it fails, since its segments' names may be what that fsync lost.
-    /// Shared with the thread of a seal's names' sync (`names`) alone, and
-    /// taken here only once that has ended (`Maint::dir_held`).
-    pub(super) dir_held: std::sync::Arc<std::sync::Mutex<vault::HeldDir>>,
-    /// The front seal's names' sync, from its beginning until the seal's
-    /// slot may be written (`Maint::names_begin`, `Maint::names_end`).
-    pub(super) names: Option<NamesSync>,
+    pub(super) dir_held: vault::HeldDir,
     /// A failure this description reported to a fsync that was no seal's
     /// own -- a promotion's, the spare run file's -- while a seal was in
     /// flight: kept for that seal's sync of the directory, which answers
@@ -1443,9 +1388,6 @@ pub(super) struct Maint {
     /// (`write_slot`) and every move of `slot` follows such a write; a
     /// publish before that sync writes the same slot, over it.
     pub(super) slot_sync_due: Option<vault::File>,
-    /// When a flush was last answered: the ordered indexes owed then are
-    /// written a while behind it (`Maint::ords_look`).
-    pub(super) flush_answered: Option<std::time::Instant>,
     /// Whether the newest slot written is not known durable: written and
     /// its fdatasync owed (`slot_sync_due`), failed, or not reached. Set at
     /// every slot's write and cleared where `slot` lands, so that a merge
@@ -1555,9 +1497,6 @@ pub(super) struct Maint {
     /// is made again after a while (`failing`) and nobody is told: the commit
     /// that would hear of it has lost nothing and can do nothing about it.
     pub(super) waited_for: bool,
-    /// Of `waited_for`, a flush, which does not wait for the merges' ordered
-    /// indexes (`MergePlan::waited`) where a settle does.
-    pub(super) flush_waits: bool,
     /// Whether every merge joined in this turn of `collect` was one of
     /// those: what is chained from another may hold ranges that writes made
     /// due, and is asked for.

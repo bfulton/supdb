@@ -51,6 +51,13 @@ pub struct Reader {
     /// maintenance regime counts; the writer's own and the builder's are
     /// the engine's and are not.
     pub(super) counted: bool,
+    /// What a scan the block cache did not serve asks besides its count
+    /// (`Reader::count_unshaped`): bit 0 the partitioning it asks for
+    /// (`Options::adaptive_shape`), bit 1 the shared form's way out
+    /// (`Options::shares`, `Reader::leave_idle`). One byte of the handle's
+    /// own, so that a store that asks neither pays the one test it paid
+    /// for the first alone (`cost`).
+    pub(super) merge_asks: u8,
     /// What this handle's looks for an ask to give the forms up are to do
     /// (`abandon_asked`): nothing, the understudy's, or a rest alone, the
     /// writer's in a store under a cipher.
@@ -239,9 +246,6 @@ pub struct Reader {
     /// The live table's probes the placed read made (`Reader::read_placed`),
     /// which a read the lean probe found absent from it makes none of.
     pub(super) placed_live_probes: std::cell::Cell<u64>,
-    /// The reads this handle has made over the table of a flush whose
-    /// segments may be asked for (`Reader::ask_copy`).
-    pub(super) copy_reads: std::cell::Cell<u32>,
     pub(super) layer_reads: std::cell::Cell<u64>,
     /// Of `layer_reads`, the ones `read_placed` answered.
     pub(super) placed_reads: std::cell::Cell<u64>,
@@ -1274,10 +1278,6 @@ pub struct Db {
     /// (`take_fresh_mem`), which freezes it under a fresh one -- and this
     /// is cleared once the writer has seen it replaced.
     pub(super) mem_handed: Option<std::sync::Arc<MemTable>>,
-    /// When the writer last came out of its look for room before a freeze:
-    /// what the time a seal's pieces take the merges is counted from
-    /// (`PiecesOwed`).
-    pub(super) seal_handed: Option<std::time::Instant>,
     /// The reads the writer last counted, scans and point reads, and
     /// whether none came between that look and the one before: a stretch
     /// of writes nobody reads, where the idle seals run

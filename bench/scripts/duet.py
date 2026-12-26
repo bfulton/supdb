@@ -114,9 +114,8 @@ PASSES = (
 # starts with a wait for its log to be written back, the same few megabytes on
 # either side: two that open at one moment share the device, the side it serves
 # second waits for both writes, and one build against itself reads as two
-# shapes, one below level and one above. A load syncs: two at one moment wait
-# out each other's bytes, and the side that writes more is timed no slower.
-TURNS = ("recover", "load")
+# shapes, one below level and one above.
+TURNS = ("recover",)
 # The suite's others (`Passes::NAMES`, src/run.rs), each with why not.
 # `threads-held` is no name of a pass: it is the threaded mixes a row runs for
 # FASTER's guarantee alone, whose arms no build of a duet has.
@@ -228,60 +227,6 @@ def judged(q):
     return (lower(q) or bool(RATE.search(q))) and not UNPAIRED.search(q)
 
 
-# Measurement only: every sync of both sides, by thread, with the journal's commits over it.
-import collections as _c, statistics as _s
-SO = None
-
-
-def shim():
-    """{variable: value} for a process whose syncs are kept."""
-    global SO
-    if SO is None:
-        at = tempfile.mkdtemp(prefix="jsync-")
-        SO = os.path.join(at, "jsync.so")
-        subprocess.run(["cc", "-O2", "-w", "-shared", "-fPIC", "-o", SO, os.path.join(os.path.dirname(os.path.abspath(__file__)), "jsync.c")], check=True)
-        dev = os.stat(at).st_dev
-        part = os.path.basename(os.path.realpath(f"/sys/dev/block/{os.major(dev)}:{os.minor(dev)}"))
-        info = glob.glob(f"/proc/fs/jbd2/{part}-*/info")
-        print(f"jsync: stores on {part}, journal {info}", flush=True)
-        SO = (SO, info[0] if info else "/dev/null", f"/sys/class/block/{part}/stat")
-    return dict(LD_PRELOAD=SO[0], JBD_INFO=SO[1], BLK_STAT=SO[2], SUPDB_LAG_MARK="1")
-
-
-def told(marks, logs):
-    """Where a load's clock goes, ordered and shuffled apart: its commits, their syncs, the closing flush, and what lay beside them."""
-    E = []
-    for g in logs:
-        pid = g.split(".")[-1]
-        for l in open(g):
-            t, th, call, f, x, y, ta, tb, fa, fb, at = l.rstrip("\n").split("|")
-            f = "log" if f.startswith("wal") else "run" if f.startswith("direct") else "segment" if f.startswith(("par", "seal")) else "slot" if f.startswith("manifest") else "ord" if f.startswith("ord") else "dir"
-            E.append(("writer" if t == pid else th.replace("supdb-", ""), f, float(x), float(y), int(tb) - int(ta)))
-    E.sort(key=lambda e: e[2])
-    X, s, sy = _c.defaultdict(list), None, None
-    for l in marks.splitlines():
-        q = re.match(r"phasemark \S+ load (\w+) ([\d.]+)", l)
-        if not q:
-            continue
-        t = float(q[2])
-        if q[1] == "start":
-            s, sy = t, None
-        elif q[1] == "sync":
-            sy = t
-        elif s and sy:
-            W = [e for e in E if e[3] > s and e[2] < t]
-            w = [e for e in W if e[0] == "writer" and e[3] <= t]
-            if w:
-                X["ordered" if any(e[1] == "run" for e in W) else "shuffled"].append((s, sy, t, w, [e for e in W if e[0] != "writer"]))
-    for k, R in sorted(X.items()):
-        if len(R) < 4:
-            continue
-        for s, sy, t, w, O in R:
-            u = lambda v: str(round(1e6 * v))
-            o = " ".join(f"{a}.{f}@{u(x - sy)}+{u(y - x)}" for a, f, x, y, _ in O)
-            yield f"{k} {u(t - s)} {u(t - sy)} w " + ",".join(u(e[3] - e[2]) for e in w) + " c " + "".join(str(min(e[4], 9)) for e in w) + " o " + (o or "-")
-
-
 def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
     """One process of each of `bins` (base, head): {quantity: [log ratio]}, or
     a `LeftOut` for one that a side says it has no value for.
@@ -292,8 +237,6 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
     """
     first, places = i % 2, (0, 1) if i // 2 % 2 else (1, 0)
     arm, passes, size = test.split(":")
-    if size == "10009":
-        bins, size = [bins[0]] * 2, "10000"
     root = tempfile.mkdtemp(prefix="supdb-duet-")
     try:
         page = os.path.join(root, "page")
@@ -320,8 +263,6 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
                         TMPDIR=os.path.join(d, "tmp"),
                         BENCH_DUET_RUN=str(i),
                         **meets,
-                        **shim(),
-                        SYNC_LOG=os.path.join(d, "syncs"),
                     ),
                     stdout=subprocess.DEVNULL,
                     stderr=err,
@@ -335,9 +276,6 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
             if end:
                 with open(os.path.join(d, "err"), errors="replace") as f:
                     raise DidNotRun(f"{test}: {('base', 'head')[side]} ended {end}: {f.read()[-1500:]}")
-            with open(os.path.join(d, "err"), errors="replace") as f:
-                for said in told(f.read(), glob.glob(os.path.join(d, "syncs.*"))):
-                    print(f"syncs {test} run {i} {('base', 'head')[side]} {said}", flush=True)
             rows = glob.glob(os.path.join(d, "**", "*.json"), recursive=True)
             rows = [json.load(open(r)) for r in rows]
             ms = [m for r in rows for m in r["measurements"]]
@@ -1118,7 +1056,7 @@ def self_test():
                     f"#!{sys.executable}\nimport json, os, sys\na = sys.argv\n"
                     "if '--print-plan' in a: print('arms lmdb,supdb\\nrungs 30000,10000'); sys.exit()\n"
                     f"if {code}: sys.exit('broke')\n"
-                    f"meets = a[a.index('--passes') + 1] not in {TURNS!r}\n"
+                    "meets = a[a.index('--passes') + 1] != 'recover'\n"
                     "assert ('BENCH_DUET' in os.environ) == meets and len(os.sched_getaffinity(0)) == 1\n"
                     f"m = [dict(arm='supdb', workload='{workload}', quantity='{quantity}', samples=[{rate}, {rate}])]\n"
                     f"if {cpu}: m += [dict(m[0], quantity='cpu_us_per_op', samples=[{cpu}, {cpu}])]\n"
@@ -1164,16 +1102,15 @@ def self_test():
         numbered = stand_in("numbered", "100 + int(os.environ['BENCH_DUET_RUN'])")
         assert run([numbered] * 2, "supdb:scan:10000", 0, 7) == {"scan entries_per_s": [0.0, 0.0]}
         assert math.isclose(run([a, numbered], "supdb:scan:10000", 0, 7)["scan entries_per_s"][0], math.log(1.07))
-        # An open's two sides and a load's run one after the other, base first
-        # and head first by turns, and those of every other pass at one moment.
-        assert TURNS == ("recover", "load")
+        # An open's two sides run one after the other, base first and head
+        # first by turns, and those of every other pass at one moment.
         seen, there = os.path.join(d, "seen"), os.path.join(d, "there")
         with open(os.path.join(d, "turned"), "w") as f:
             f.write(
                 f"#!{sys.executable}\nimport json, os, sys, time\na = sys.argv\n"
-                f"seen, there, turns = {seen!r}, {there!r}, {TURNS!r}\n"
+                f"seen, there = {seen!r}, {there!r}\n"
                 "os.makedirs(os.path.join(there, str(os.getpid())))\n"
-                "end = time.monotonic() + (0.1 if a[a.index('--passes') + 1] in turns else 10)\n"
+                "end = time.monotonic() + (0.1 if a[a.index('--passes') + 1] == 'recover' else 10)\n"
                 "while (most := len(os.listdir(there))) < 2 and time.monotonic() < end: time.sleep(0.002)\n"
                 "with open(seen, 'a') as f: f.write(f'{most}{os.environ[\"BENCH_DUET_RUN\"]} ')\n"
                 "while most > 1 and open(seen).read().count(' ') < 2: time.sleep(0.002)\n"
@@ -1187,9 +1124,9 @@ def self_test():
             open(seen, "w").close()
             ratio = run([f.name] * 2, f"supdb:{name}:10000", 0, i)["scan entries_per_s"][0]
             with open(seen) as was:
-                assert was.read() == f"{1 if name in TURNS else 2}{i} " * 2, (name, i)
+                assert was.read() == f"{1 if name == 'recover' else 2}{i} " * 2, (name, i)
             # The side that ended first read half of what the other did.
-            by = math.log(2) * (-1) ** i if name in TURNS else 0
+            by = math.log(2) * (-1) ** i if name == "recover" else 0
             assert math.isclose(ratio, by, abs_tol=1e-9), (name, i, ratio)
         # The same rate on more CPU is slower, and on less is not.
         lean, busy = stand_in("lean", 100, cpu=10.0), stand_in("busy", 100, cpu=11.0)

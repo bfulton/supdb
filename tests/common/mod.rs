@@ -214,20 +214,6 @@ pub fn options() -> supdb::Options {
     })
 }
 
-/// `o` with the machine's refaults stated, and none: room to build the forms
-/// a commit files into, for a test that says what a commit files, builds or
-/// converts. Read from a machine short of page cache, a neighbour's refaults
-/// take the room and a commit files nothing.
-#[allow(dead_code)]
-pub fn room_to_build(o: supdb::Options) -> supdb::Options {
-    let inject = supdb::ZInject::new();
-    inject.set_refault_rate(0.0);
-    supdb::Options {
-        zpages_inject: Some(std::sync::Arc::new(inject)),
-        ..o
-    }
-}
-
 /// `options`, with the memory read from the machine and not stated, as a
 /// store opened with the defaults reads it: for a test that holds no
 /// landing, whose store has to come through on whatever room it finds.

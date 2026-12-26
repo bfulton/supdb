@@ -33,8 +33,7 @@ fn a_builds_verify_is_the_segments() {
         .find(|n| n.ends_with(".sup"))
         .expect("a segment");
     let store = std::sync::Arc::new(crate::flatindex::StoreChecks::default());
-    let open =
-        |k: KeyCheck| Seg::open(Home::at(&dir), &piece, false, false, true, k, &store).unwrap();
+    let open = |k: KeyCheck| Seg::open(&dir, &piece, false, false, true, k, &store).unwrap();
 
     let seg = open(KeyCheck::AtOpen);
     assert!(matches!(seg.build_verify(&store), zfile::KeyVerify::No));
@@ -305,16 +304,8 @@ fn a_quiet_stretchs_advice_goes_on_to_the_segment_that_replaces_one() {
     db.with_maint(|m| {
         let open = |m: &Maint, name: &str| {
             let checks = &m.shared.store_checks;
-            Seg::open(
-                Home::at(&m.dir),
-                name,
-                true,
-                true,
-                true,
-                KeyCheck::Never,
-                checks,
-            )
-            .map(std::sync::Arc::new)
+            Seg::open(&m.dir, name, true, true, true, KeyCheck::Never, checks)
+                .map(std::sync::Arc::new)
         };
         let old = open(m, &m.segs()[0].name)?;
         let new = open(m, &old.name)?;

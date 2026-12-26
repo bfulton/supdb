@@ -74,6 +74,7 @@ impl Reader {
         Ok(Reader {
             shared: self.shared.clone(),
             counted: false,
+            merge_asks: self.shared.merge_asks,
             understudy: false,
             looks: LOOKS_NONE,
             scan_ns: std::cell::Cell::new([0; 6]),
@@ -86,7 +87,6 @@ impl Reader {
             fall_asks: std::cell::Cell::new(0),
             rmw_below: std::cell::Cell::new(0),
             placed_live_probes: std::cell::Cell::new(0),
-            copy_reads: std::cell::Cell::new(0),
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
@@ -147,6 +147,7 @@ impl Reader {
             Reader {
                 shared: self.shared.clone(),
                 counted: false,
+                merge_asks: self.shared.merge_asks,
                 understudy: false,
                 looks: LOOKS_NONE,
                 scan_ns: std::cell::Cell::new([0; 6]),
@@ -159,7 +160,6 @@ impl Reader {
                 fall_asks: std::cell::Cell::new(0),
                 rmw_below: std::cell::Cell::new(0),
                 placed_live_probes: std::cell::Cell::new(0),
-                copy_reads: std::cell::Cell::new(0),
                 layer_reads: std::cell::Cell::new(0),
                 placed_reads: std::cell::Cell::new(0),
                 live_ended: std::cell::Cell::new(0),
@@ -288,6 +288,7 @@ impl Reader {
         let r = Reader {
             shared: self.shared.clone(),
             counted,
+            merge_asks: self.shared.merge_asks,
             understudy: false,
             looks: if rests {
                 LOOKS_READER_RESTS
@@ -304,7 +305,6 @@ impl Reader {
             fall_asks: std::cell::Cell::new(0),
             rmw_below: std::cell::Cell::new(0),
             placed_live_probes: std::cell::Cell::new(0),
-            copy_reads: std::cell::Cell::new(0),
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
@@ -977,7 +977,6 @@ impl Db {
         // The live table, kept across the parks below whatever a landing
         // retires of the state that named it.
         let live = self.r.mem().clone();
-        let mut owed = None;
         loop {
             waiting.arm();
             // A frozen table is a seal in flight, whose landing retires it,
@@ -985,7 +984,7 @@ impl Db {
             // before it is counted out (`Maint::stop_seals`). So a full list
             // with the queue going on is waited for, and nothing else.
             self.rehold();
-            let (ahead, short) = self.frozen_room(&mut owed);
+            let (ahead, short) = self.frozen_room();
             let Some(short) = short else {
                 SealCounts::add(&self.shared.seal_counts.frozen_ahead[ahead], 1);
                 break;
@@ -1001,7 +1000,7 @@ impl Db {
             hurry.get_or_insert_with(|| self.shared.pager.as_ref().map(|p| p.hurry()));
             waited = true;
             waiting.count_park();
-            let floor = PiecesOwed::park(owed.as_ref(), waiting.floor());
+            let floor = waiting.floor();
             // Parked holding no state (`Reader::unpinned`): the landings
             // waited for retire states, and a pin held here kept each.
             // The live table is kept by `live`, the writer's own.
@@ -1009,7 +1008,6 @@ impl Db {
         }
         drop(waiting);
         drop(live);
-        self.seal_handed = Some(std::time::Instant::now());
         if let Some(e) = self.shared.take_maint_err() {
             return Err(self.heard(e));
         }
@@ -1089,14 +1087,13 @@ impl Db {
     /// (`MemTable::kept_bytes`). The one definition of room for the
     /// writer's waits and its deferral; the publish that freezes holds
     /// the count alone, since the list only shrinks between this and it.
-    /// `owed`: what the wait this look is of is held to for the pieces.
-    pub(super) fn frozen_room(&self, owed: &mut Option<PiecesOwed>) -> (usize, Option<Short>) {
+    pub(super) fn frozen_room(&self) -> (usize, Option<Short>) {
         let st = self.state();
         let ahead = st.frozen.len();
         if ahead >= FROZEN_CAP {
             return (ahead, Some(Short::Count));
         }
-        if self.pieces_over(st, owed) {
+        if self.pieces_over(st) {
             return (ahead, Some(Short::Pieces));
         }
         if ahead == 0 {
@@ -1128,27 +1125,18 @@ impl Db {
     /// segment the heap holds, which no top makes room for: a writer that
     /// outran its merges twenty to one took the room's whole step in
     /// pieces and the tops to the floor. So past the allowance the writer
-    /// waits before each seal for as long as the merges take over the pieces
-    /// a seal adds, and goes at their pace: a merge gives back the pieces of
-    /// many seals at its landing alone, and waited for there it was all of
-    /// it the one commit's. That is by the clock, and what bounds the pieces
-    /// is not: past what two merges more give back, the writer waits until
-    /// the merges have taken as many as its seal adds, and the pieces
-    /// standing rise no further however many the partitions (`PiecesOwed`).
-    /// Not where no merge is in flight or about to
+    /// waits for a merge's landing before it hands another seal, and goes
+    /// at the merges' pace. Not where no merge is in flight or about to
     /// be (`pieces_past`): pieces under every partition's trigger are
     /// retired by nobody, and the writer goes on. One load and a compare where the
     /// store's segments, pieces and partitions together, are within the
     /// allowance, which is every store out of reach of its room.
     #[inline]
-    pub(super) fn pieces_over(&self, st: &State, owed: &mut Option<PiecesOwed>) -> bool {
+    pub(super) fn pieces_over(&self, st: &State) -> bool {
         match &self.shared.table_pool.2 {
             Some(room) => {
-                let allow = match owed {
-                    Some(o) => o.allow,
-                    None => room.piece_allow.load(AtomicOrdering::Relaxed),
-                };
-                st.segs.len() > allow && self.pieces_past(st, room, allow, owed)
+                let allow = room.piece_allow.load(AtomicOrdering::Relaxed);
+                st.segs.len() > allow && self.pieces_past(st, allow)
             }
             None => false,
         }
@@ -1156,28 +1144,9 @@ impl Db {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn pieces_past(
-        &self,
-        st: &State,
-        room: &Room,
-        allow: usize,
-        owed: &mut Option<PiecesOwed>,
-    ) -> bool {
+    pub(super) fn pieces_past(&self, st: &State, allow: usize) -> bool {
         let pieces = pieces_standing(&st.segs);
         if pieces <= allow {
-            return false;
-        }
-        let owed = owed.get_or_insert_with(|| {
-            let piece_ns = room.piece_ns();
-            #[cfg(feature = "testing")]
-            let piece_ns = self
-                .opts
-                .inject()
-                .and_then(|i| i.piece_ns())
-                .unwrap_or(piece_ns);
-            room.owed(allow, pieces, st.frozen.len(), piece_ns, self.seal_handed)
-        });
-        if owed.paid(pieces, st.frozen.len()) {
             return false;
         }
         if self.shared.in_merge.load(AtomicOrdering::Acquire) > 0 {
@@ -1196,7 +1165,12 @@ impl Db {
         let due = pieces > self.opts.l0_trigger.saturating_sub(1).saturating_mul(parts);
         due && self.opts.compact()
             && (self.shared.in_seal.load(AtomicOrdering::Acquire) > 0
-                || room.plan_owed.load(AtomicOrdering::Acquire))
+                || self
+                    .shared
+                    .table_pool
+                    .2
+                    .as_ref()
+                    .is_some_and(|room| room.plan_owed.load(AtomicOrdering::Acquire)))
     }
 
     /// What `Options::frozen_bytes` is held against: the frozen tables'
@@ -1277,7 +1251,6 @@ impl Db {
         let readable = std::sync::Arc::new(SealReadable {
             names: std::sync::OnceLock::new(),
             facts: std::sync::OnceLock::new(),
-            blocks_sum: Default::default(),
             synced: std::sync::atomic::AtomicBool::new(false),
             wake,
             ended: std::sync::atomic::AtomicBool::new(false),
@@ -1301,7 +1274,6 @@ impl Db {
             handle,
             readable,
             opened: None,
-            copied: Vec::new(),
             landed: false,
             table: Some(table),
             wal,
@@ -1310,7 +1282,6 @@ impl Db {
             awaits_writer,
             early: false,
             early_hint: std::mem::take(&mut self.hand_early),
-            early_due: draining && self.answers_unsynced(),
             wal_unsynced: self.log_unsynced() || !self.loose_wals.is_empty(),
         };
         // Counted before it is sent, so the count never reads zero with a
@@ -1414,11 +1385,7 @@ impl Db {
 
     /// The seal phase decomposed; see `SealWaits`.
     pub fn seal_waits(&self) -> SealWaits {
-        SealWaits {
-            ords_owed: self.shared.ords.len() as u64,
-            ords_refused: self.shared.ords.refused.load(AtomicOrdering::Relaxed),
-            ..self.shared.seal_counts.waits()
-        }
+        self.shared.seal_counts.waits()
     }
 
     /// Tables a `sync` handed to a seal without a freeze, replaced by the
@@ -1820,8 +1787,7 @@ impl Db {
             .map_or(0, |p| p.refusal.refused())
     }
 
-    /// A test's: a reading of the seals' copies standing, their bytes with
-    /// an early flush's segments' (`LandingCopy`) and
+    /// A test's: a reading of the seals' copies standing, their bytes and
     /// their count (`CopyCharge`), that outlives the store: zero and zero
     /// once every table that held a copy is freed, the store's close
     /// included.
@@ -1837,14 +1803,6 @@ impl Db {
                 )
             })
         })
-    }
-
-    /// A test's: whether a read may ask, or has asked, for the segments of a
-    /// flush answered early (`Reader::ask_copy`).
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn copy_ask_open(&self) -> bool {
-        self.shared.read_asks.load(AtomicOrdering::Acquire) & COPY_BITS != COPY_SHUT
     }
 
     /// A test's: the next seal's directory fsync for its names
@@ -2039,16 +1997,6 @@ impl Db {
     #[doc(hidden)]
     pub fn hold_owed_slot(&self, on: bool) {
         self.set_seal_hold(SEAL_HOLD_OWED_SLOT, on);
-    }
-
-    /// A test's: while `on`, the ordered indexes the store writes behind
-    /// their landings (`Options::ords_behind`) wait in memory, the segment
-    /// work with them, so that what a crash finds without them can be
-    /// looked at. A settle, a checkpoint and the close wait for the release.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn hold_ords_behind(&self, on: bool) {
-        self.set_seal_hold(SEAL_HOLD_ORDS, on);
     }
 
     /// A test's: how many slots drains left owed their fdatasync while
@@ -2497,14 +2445,6 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pause_segment_work(&self) -> Option<SegmentWorkPaused> {
-        self.pause_asked()?()
-    }
-
-    /// A test's: `pause_segment_work` asked for, in the segment work's
-    /// queue as this returns, and what waits until it is taken.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn pause_asked(&self) -> Option<impl FnOnce() -> Option<SegmentWorkPaused>> {
         let MaintHome::Away(a) = &self.maint else {
             return None;
         };
@@ -2515,10 +2455,8 @@ impl Db {
         if let Some(t) = &a.thread {
             t.unpark();
         }
-        Some(move || {
-            here.recv().ok()?;
-            Some(SegmentWorkPaused { _until: until })
-        })
+        here.recv().ok()?;
+        Some(SegmentWorkPaused { _until: until })
     }
 
     /// A test's: while `on`, a delete above the greatest key leaves the

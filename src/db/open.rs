@@ -783,7 +783,7 @@ impl Db {
                 shares: opts.shares(),
                 ended: std::sync::atomic::AtomicBool::new(false),
                 index_facts: opts.key_check == KeyCheck::AtFirstRead,
-                read_asks: std::sync::atomic::AtomicU8::new(merge_asks_of(&opts)),
+                merge_asks: merge_asks_of(&opts),
                 share_counts: Default::default(),
                 share_populated: AtomicU64::new(0),
                 shared_write_hold_us: AtomicU64::new(0),
@@ -800,7 +800,6 @@ impl Db {
                 snap_lean_builds: AtomicU64::new(0),
                 snap_refreshes: AtomicU64::new(0),
                 next_seg: AtomicU64::new(next_seg),
-                ords: std::sync::Arc::new(OrdsOwed::new(&opts, dir, &block_pool)),
                 seal_counts: SealCounts::default(),
                 drain_steps: DrainSteps::new(),
                 in_seal: AtomicUsize::new(0),
@@ -949,12 +948,14 @@ impl Db {
                 .ok_or_else(|| internal("reader table: the engine's slots are taken"))?;
             shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
             let pin_slot = Some(writer_pin);
+            let merge_asks = shared.merge_asks;
             let undo_on = opts.put_in_place && !opts.held_frames;
             let line = SlotLine::of(&shared.readers, None, pin_slot);
             let zmemo = opts.handle_memo(&shared.table_pool.3);
             let r = Reader {
                 shared,
                 counted: false,
+                merge_asks,
                 understudy: false,
                 looks: LOOKS_NONE,
                 scan_ns: std::cell::Cell::new([0; 6]),
@@ -967,7 +968,6 @@ impl Db {
                 fall_asks: std::cell::Cell::new(0),
                 rmw_below: std::cell::Cell::new(0),
                 placed_live_probes: std::cell::Cell::new(0),
-                copy_reads: std::cell::Cell::new(0),
                 layer_reads: std::cell::Cell::new(0),
                 placed_reads: std::cell::Cell::new(0),
                 live_ended: std::cell::Cell::new(0),
@@ -1057,7 +1057,6 @@ impl Db {
                 trim_at_close,
                 direct: None,
                 mem_handed: None,
-                seal_handed: None,
                 read_mode: (0, 0, true),
                 max_key: Vec::new(),
                 direct_inline,
@@ -2655,26 +2654,19 @@ impl Db {
             jobs.push(std::sync::Mutex::new((name.as_str(), made)));
         }
         let advise_ord = opts.read_advice != ReadAdvice::Normal;
-        // An index the open composes again is written behind it, as a
-        // landing's is.
-        let ords = std::sync::Arc::new(OrdsOwed::new(&opts, dir, &block_pool));
-        let home = Home {
-            dir,
-            ords: Some(&ords),
-        };
         let open_one = |(name, made): (&str, Option<(BlockedBloom, Tombs)>)| -> Result<_> {
             let checks = opts.segment.checksums;
             let read = |made: Option<_>| match made {
                 // A piece this open made of a run, a moment ago.
                 Some(fact) => {
-                    Seg::open_landed(home, name, starts_random, advise_ord, checks, Some(fact))
+                    Seg::open_landed(dir, name, starts_random, advise_ord, checks, Some(fact))
                 }
                 // A segment the open checked a moment ago, its key section
                 // verified by that read: opened as one this process has
                 // read, under every check (`Seg::open`'s `verify_index`), so
                 // that nothing checks it again.
                 None if checked.iter().any(|n| n == name) => Seg::open_full(
-                    home,
+                    dir,
                     name,
                     starts_random,
                     advise_ord,
@@ -2683,7 +2675,7 @@ impl Db {
                     None,
                 ),
                 None => Seg::open(
-                    home,
+                    dir,
                     name,
                     starts_random,
                     advise_ord,
@@ -3153,7 +3145,7 @@ impl Db {
             shares: opts.shares(),
             ended: std::sync::atomic::AtomicBool::new(false),
             index_facts: opts.key_check == KeyCheck::AtFirstRead,
-            read_asks: std::sync::atomic::AtomicU8::new(merge_asks_of(&opts)),
+            merge_asks: merge_asks_of(&opts),
             share_counts: Default::default(),
             share_populated: AtomicU64::new(0),
             shared_write_hold_us: AtomicU64::new(0),
@@ -3170,7 +3162,6 @@ impl Db {
             snap_lean_builds: AtomicU64::new(0),
             snap_refreshes: AtomicU64::new(0),
             next_seg: AtomicU64::new(next_seg),
-            ords,
             seal_counts: SealCounts::default(),
             drain_steps: DrainSteps::new(),
             in_seal: AtomicUsize::new(0),
@@ -3321,12 +3312,14 @@ impl Db {
             .ok_or_else(|| internal("reader table: the engine's slots are taken"))?;
         shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
         let pin_slot = Some(writer_pin);
+        let merge_asks = shared.merge_asks;
         let line = SlotLine::of(&shared.readers, None, pin_slot);
         let undo_on = opts.put_in_place && !opts.held_frames;
         let zmemo = opts.handle_memo(&shared.table_pool.3);
         let r = Reader {
             shared,
             counted: false,
+            merge_asks,
             understudy: false,
             looks: LOOKS_NONE,
             scan_ns: std::cell::Cell::new([0; 6]),
@@ -3339,7 +3332,6 @@ impl Db {
             fall_asks: std::cell::Cell::new(0),
             rmw_below: std::cell::Cell::new(0),
             placed_live_probes: std::cell::Cell::new(0),
-            copy_reads: std::cell::Cell::new(0),
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
@@ -3424,7 +3416,6 @@ impl Db {
             trim_at_close,
             direct: None,
             mem_handed: None,
-            seal_handed: None,
             read_mode: (0, 0, true),
             max_key,
             direct_inline,
