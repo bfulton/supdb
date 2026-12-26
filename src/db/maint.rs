@@ -48,7 +48,7 @@ impl Maint {
         // A store opened with pieces and no partition is shaped now, and
         // what is due by its deletes once it has been open for a while.
         self.shape_if_read(true);
-        let _ = OPEN_PLAN_AFTER; self.plan_at_open();
+        self.open_plan = (self.opts.compact() && self.opts.merge_chains() && self.range_behind(usize::MAX)).then(|| std::time::Instant::now() + self.shared.second(OPEN_PLAN_AFTER));
         loop {
             self.shared
                 .maint_cpu_ns
