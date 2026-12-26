@@ -2057,6 +2057,46 @@ impl<B: Bytes> Blob<B> {
         self.blocks.len()
     }
 
+    /// Whether every block of the file is as this release wrote it: its row
+    /// and its bytes held to their checksums, whatever this reader verifies.
+    /// A file that keeps none is held to `aside`, what its writer took
+    /// of them as it wrote (`SegmentWriter::blocks_sum`), and is false
+    /// without. With the key section's row verified
+    /// (`BlobOptions::verify_index`) that is every byte a read is handed:
+    /// what a segment read back ahead of its sync is held to
+    /// (`Seg::map_copied`).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn blocks_hold(&self, aside: Option<u32>) -> bool {
+        let Ok(sec) = self.blk_sec() else {
+            return false;
+        };
+        let n = self.blocks.len();
+        let holds = |i: usize| {
+            let loc = self.blocks.get(sec, i)?;
+            let raw = self.src.slice_at(loc.off, loc.stored as usize)?;
+            let vouched = if loc.chunk_crc {
+                (raw.chunks(block::CHUNK).enumerate())
+                    .all(|(j, c)| self.blocks.chunk_crc(sec, i, j) == Some(block::crc32(c)))
+            } else {
+                self.blocks.entry_vouched(sec, i)
+            };
+            Some(vouched && block::crc32(raw) == loc.crc)
+        };
+        if sec.len() != flatindex::block_table_len(n) {
+            return false;
+        }
+        if n == 0 || self.block_sums {
+            return (0..n).all(|i| holds(i) == Some(true));
+        }
+        let blocks = (0..n).try_fold(0, |sum, i| {
+            let loc = self.blocks.get(sec, i)?;
+            let raw = self.src.slice_at(loc.off, loc.stored as usize)?;
+            Some(block::sum_in_quarters(sum, raw))
+        });
+        let sum = blocks.map(|sum| block::sum_in_quarters(sum, sec));
+        aside.is_some() && sum == aside
+    }
+
     /// The file's bytes outside its key section, the most its blocks take;
     /// zero for a file with none.
     #[cfg(not(target_family = "wasm"))]
@@ -4943,7 +4983,7 @@ fn block_at(loc: &BlockLoc, at: usize) -> u64 {
     loc.off.wrapping_add(at as u64)
 }
 
-/// What `Blob::reads_whole` asks of a key section at a time.
+/// What `Blob::reads_whole` asks of a file that checks what it lends at a time.
 #[cfg(not(target_family = "wasm"))]
 const CHECK_STRETCH: usize = 64 << 10;
 
@@ -5818,28 +5858,46 @@ impl Blob<crate::bytes::MmapBytes> {
         }
     }
 
-    /// Every byte a read could need read here, in the order it stands: each
-    /// value block held to its checksums, where the reader was opened to
-    /// verify them and the file has them, and to its decode, and over a source
-    /// that checks what it lends (`Bytes::authenticated`) every block and the
-    /// key section to that. How many bytes were read: a block that nothing
+    /// Every byte a read could need read here, in the order it stands: over a
+    /// source that checks what it lends (`Bytes::authenticated`) the file from
+    /// its first byte to its last, and otherwise each value block, held to its
+    /// checksums, where the reader was opened to verify them and the file has
+    /// them, and to its decode. How many bytes were read: a block that nothing
     /// could find damaged is not. `rest` is called between the reads, where
     /// nothing lent is held.
+    ///
+    /// The file whole, and not the parts a reader asks for, since a reader
+    /// takes a part that is not lent for one that is not there wherever a file
+    /// may do without it: a chunk that holds nothing but rows of the blocks'
+    /// checksums fails no read of a block (`verify`).
     #[cfg(not(target_family = "wasm"))]
     #[cold]
     #[inline(never)]
     pub(crate) fn reads_whole(&self, rest: &dyn Fn()) -> Result<u64> {
-        let checked = self.src.authenticated();
-        let sums = self.opts.verify_checksums && self.block_sums;
         let mut walk = Behind {
             src: &self.src,
             from: 0,
             asked: 0,
         };
         let mut read = 0;
+        if self.src.authenticated() {
+            let len = self.src.len();
+            while read < len {
+                let n = (len - read).min(CHECK_STRETCH as u64);
+                walk.ahead(read, read + n);
+                if self.src.slice_at(read, n as usize).is_none() {
+                    return Err(corrupt("a part of it does not read"));
+                }
+                rest();
+                read += n;
+                walk.done(read);
+            }
+            return Ok(read);
+        }
+        let sums = self.opts.verify_checksums && self.block_sums;
         for block in 0..self.blocks() as u32 {
             let loc = self.loc_of(block)?;
-            if loc.uncompressed == 0 || !(checked || sums || !loc.is_plain()) {
+            if loc.uncompressed == 0 || !(sums || !loc.is_plain()) {
                 continue;
             }
             let end = loc.off.saturating_add(u64::from(loc.stored));
@@ -5855,20 +5913,6 @@ impl Blob<crate::bytes::MmapBytes> {
             rest();
             walk.done(end);
             read += u64::from(loc.stored);
-        }
-        if let (true, Index::Flat { key, .. }) = (checked, &self.index) {
-            let (off, len) = (key.off(), key.len());
-            for at in (0..len).step_by(CHECK_STRETCH) {
-                let n = CHECK_STRETCH.min(len - at);
-                let from = off + at as u64;
-                walk.ahead(from, from + n as u64);
-                if self.src.slice_at(from, n).is_none() {
-                    return Err(corrupt("the key section does not read"));
-                }
-                rest();
-                walk.done(from + n as u64);
-                read += n as u64;
-            }
         }
         Ok(read)
     }

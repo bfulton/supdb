@@ -641,6 +641,7 @@ impl Db {
                 same_blocks_asked: [AtomicU64::new(0), AtomicU64::new(0)],
                 frozen_sorts: AtomicU64::new(0),
                 unshaped_wake: std::sync::atomic::AtomicBool::new(false),
+                copy_ask: std::sync::atomic::AtomicU8::new(COPY_SHUT),
                 maint_thread: std::sync::OnceLock::new(),
                 idle_asleep: IdleFlag::default(),
                 idle: IdleCounts::default(),
@@ -968,6 +969,7 @@ impl Db {
                 fall_asks: std::cell::Cell::new(0),
                 rmw_below: std::cell::Cell::new(0),
                 placed_live_probes: std::cell::Cell::new(0),
+                copy_reads: std::cell::Cell::new(0),
                 layer_reads: std::cell::Cell::new(0),
                 placed_reads: std::cell::Cell::new(0),
                 live_ended: std::cell::Cell::new(0),
@@ -1855,11 +1857,18 @@ impl Db {
         // life's renames durable before the file is there to say they are.
         manifest_make_slots(dir, opts.fail_open_dir_sync(), true)?;
         // The retired log files (`spare_extra`, below), where the log has been
-        // walked, ahead of what needs room from here.
-        for n in listed.iter().filter(|_| dry_walked) {
-            if Db::spare_id(n).is_some() {
-                let _ = vault::remove_file(dir.join(n));
+        // walked, ahead of what needs room: of the slot this open writes over
+        // one of another version, and otherwise of the runs' finish, behind
+        // the check of the segments, whose refusal leaves the store as found.
+        let spares_go = || {
+            for n in listed.iter().filter(|_| dry_walked) {
+                if Db::spare_id(n).is_some() {
+                    let _ = vault::remove_file(dir.join(n));
+                }
             }
+        };
+        if marked || upgrade {
+            spares_go();
         }
         // A name an earlier open linked to a run it finished and named in no
         // slot, before the run is taken again below: the run's temp name is
@@ -1998,13 +2007,12 @@ impl Db {
         // The files that go and may hold the one whole copy of a record: the
         // segments no slot names, and the runs a segment holds. An envelope
         // neither slot names is not among them: its key was in the slots.
-        let mut going: Vec<&str> = unnamed.iter().map(String::as_str).collect();
+        let going: Vec<&str> = unnamed.iter().map(String::as_str).collect();
         let runs_going: Vec<u64> = run_files
             .iter()
             .filter(|&&(id, _, len, note)| run_goes(id, len, note))
             .map(|&(id, ..)| id)
             .collect();
-        going.sort_unstable();
         let mut read_whole = 0;
         let rest = || {
             if let Some(h) = &opening {
@@ -2034,6 +2042,9 @@ impl Db {
             if let Some(h) = &held {
                 h.vault().sweep()?;
             }
+        }
+        if !(marked || upgrade) {
+            spares_go();
         }
         // The names alone, which the store's table would hold until it closes.
         for name in &retired {
@@ -2994,6 +3005,7 @@ impl Db {
             same_blocks_asked: [AtomicU64::new(0), AtomicU64::new(0)],
             frozen_sorts: AtomicU64::new(0),
             unshaped_wake: std::sync::atomic::AtomicBool::new(false),
+            copy_ask: std::sync::atomic::AtomicU8::new(COPY_SHUT),
             maint_thread: std::sync::OnceLock::new(),
             idle_asleep: IdleFlag::default(),
             idle: IdleCounts::default(),
@@ -3323,6 +3335,7 @@ impl Db {
             fall_asks: std::cell::Cell::new(0),
             rmw_below: std::cell::Cell::new(0),
             placed_live_probes: std::cell::Cell::new(0),
+            copy_reads: std::cell::Cell::new(0),
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),

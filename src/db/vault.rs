@@ -486,11 +486,11 @@ impl StoreCipher {
     /// write again, a chunk the cache holds copied from it, and nothing of
     /// the inputs put into the cache or given back from it. Whatever this
     /// says, a merge does so for the inputs that do not fit a cache whose
-    /// budget is what others leave of a room (`pager::Hold::beside`). As shipped, off elsewhere: priced against
-    /// the shape that reads them through the cache it read the pass after a
-    /// full rewrite better and the passes after the load worse, the cache
-    /// coming out of the load holding the merges' outputs where it had held
-    /// their inputs (`ROADMAP.md`).
+    /// budget is what others leave of a room (`pager::Hold::beside`). As
+    /// shipped, off elsewhere: priced against the shape that reads them
+    /// through the cache it read the pass after a full rewrite better and the
+    /// passes after the load worse, the cache coming out of the load holding
+    /// the merges' outputs where it had held their inputs (`ROADMAP.md`).
     #[doc(hidden)]
     pub fn merges_beside_cache(mut self, on: bool) -> StoreCipher {
         self.beside = on;
@@ -9279,6 +9279,29 @@ fn map_at(path: &Path) -> Result<MmapBytes> {
             None => MmapBytes::open_store(path),
         },
     }
+}
+
+/// `map`, the file's bytes lent from a copy of them in memory until it is
+/// said to be synced (`MmapBytes::open_store_copied`): a plain store's file
+/// alone, and `map` of any other. Out of line, for the one landing that
+/// publishes ahead of a sync.
+#[cold]
+#[inline(never)]
+pub(crate) fn map_copied(path: &Path) -> Result<MmapBytes> {
+    match behind(path) {
+        Behind::Fitted(p) => round(&p, map_copied),
+        Behind::Plain => {
+            door("maps a file");
+            named(MmapBytes::open_store_copied(path), "mapping", path)
+        }
+        _ => map(path),
+    }
+}
+
+/// Whether `map_copied` lends `path` from memory: a file of a directory's
+/// own, in the clear.
+pub(crate) fn lends_copied(path: &Path) -> bool {
+    matches!(behind(path), Behind::Plain | Behind::Fitted(_))
 }
 
 /// A file of the store in `dir` read once and in order under `hold`, beside

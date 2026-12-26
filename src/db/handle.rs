@@ -246,6 +246,9 @@ pub struct Reader {
     /// The live table's probes the placed read made (`Reader::read_placed`),
     /// which a read the lean probe found absent from it makes none of.
     pub(super) placed_live_probes: std::cell::Cell<u64>,
+    /// The reads this handle has made over the table of a flush whose
+    /// segments may be asked for (`Reader::ask_copy`).
+    pub(super) copy_reads: std::cell::Cell<u32>,
     pub(super) layer_reads: std::cell::Cell<u64>,
     /// Of `layer_reads`, the ones `read_placed` answered.
     pub(super) placed_reads: std::cell::Cell<u64>,
@@ -988,7 +991,8 @@ pub(super) struct FormsState {
     /// Whether the fill may build them now (`SettleRoom`), and the blocks
     /// it built with the scan tick each was built at, for a shed of the
     /// ones no scan has walked since when the room goes; and the forms so
-    /// shed, over the store's life.
+    /// shed, over the store's life. A place is a partition's in `tables`, and
+    /// moves with its table (`Reader::rebase_tables`).
     pub(super) settle_room: std::cell::Cell<SettleRoom>,
     pub(super) settle_built_at: std::cell::RefCell<Vec<(u32, u32, u32)>>,
     pub(super) settle_shed: std::cell::Cell<u64>,

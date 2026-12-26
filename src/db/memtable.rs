@@ -539,7 +539,8 @@ pub(super) struct Room {
     /// The reserve the last reading left out (`merge_reserve`).
     pub(super) reserve: AtomicU64,
     /// The seals' copies standing, in bytes and by count, and the most of
-    /// each that stood at once.
+    /// each that stood at once; the bytes with those of the copies an early
+    /// flush's segments are lent from (`LandingCopy`).
     pub(super) copies: AtomicUsize,
     pub(super) copies_n: AtomicUsize,
     pub(super) copies_peak: AtomicUsize,
@@ -548,7 +549,9 @@ pub(super) struct Room {
     /// `COPY_WHOLE`ths: what the copy of the live table at its top is taken
     /// to be, and left out of the room ahead of it (`Options::room_top`). A
     /// share and not the largest copy's bytes, which one early table of a
-    /// large top held against every top after it.
+    /// large top held against every top after it. A table's bytes are
+    /// whole blocks, so the share of one sealed small reads low, and the
+    /// first large one sealed raises it.
     pub(super) copy_share: AtomicU64,
     /// The readings made; what the other owners and the kernel held at
     /// the last; and the step, the most that grew from one reading to the
@@ -899,6 +902,47 @@ impl Drop for CopyCharge {
             .copies
             .fetch_sub(self.bytes, AtomicOrdering::Relaxed);
         self.room.copies_n.fetch_sub(1, AtomicOrdering::Relaxed);
+    }
+}
+
+/// The copies in memory a drain's segments are lent from until their syncs
+/// have answered (`Maint::landing_copy`), charged to the drain's table and
+/// to the seals' copies standing until the last of them is given back. Not
+/// one of the count a reading takes the next seal's copy from, nor the
+/// largest it takes it to be: a seal makes none of these.
+pub(super) struct LandingCopy {
+    table: std::sync::Arc<blocks::Charge>,
+    room: Option<std::sync::Arc<Room>>,
+    bytes: usize,
+}
+
+impl LandingCopy {
+    pub(super) fn new(
+        table: &std::sync::Arc<blocks::Charge>,
+        room: Option<&std::sync::Arc<Room>>,
+        bytes: usize,
+    ) -> LandingCopy {
+        table.add_copy(bytes);
+        if let Some(room) = room {
+            let now = room.copies.fetch_add(bytes, AtomicOrdering::Relaxed) + bytes;
+            room.copies_peak.fetch_max(now, AtomicOrdering::Relaxed);
+        }
+        LandingCopy {
+            table: table.clone(),
+            room: room.cloned(),
+            bytes,
+        }
+    }
+}
+
+impl crate::bytes::MapHeld for LandingCopy {}
+
+impl Drop for LandingCopy {
+    fn drop(&mut self) {
+        self.table.sub_copy(self.bytes);
+        if let Some(room) = &self.room {
+            room.copies.fetch_sub(self.bytes, AtomicOrdering::Relaxed);
+        }
     }
 }
 
@@ -1285,6 +1329,19 @@ pub(super) const MERGE_ASKS_SHAPE: u8 = 1;
 /// `Reader::merge_asks`: such a scan asks the shared form's way out
 /// (`Options::shares`, `Reader::leave_idle`).
 pub(super) const MERGE_ASKS_SHARE: u8 = 2;
+
+/// `Shared::copy_ask`: no segments to ask for, segments a read may ask for,
+/// and asked.
+pub(super) const COPY_SHUT: u8 = 0;
+pub(super) const COPY_OPEN: u8 = 1;
+pub(super) const COPY_ASKED: u8 = 2;
+/// The reads a handle makes over the table before it asks. A read of the table
+/// costs a microsecond more than one of the segment and a copy 0.3 ms a
+/// megabyte, so a copy of a load of ten thousand keys is paid for by some
+/// three hundred reads, and the syncs it stands in for take the time of
+/// thousands: few enough to lose none of that, and enough that a look or
+/// two behind a load asks for nothing.
+pub(super) const COPY_ASKS: u32 = 32;
 
 /// `Reader::merge_asks` as the options resolve it at the open.
 pub(super) fn merge_asks_of(opts: &Options) -> u8 {

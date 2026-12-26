@@ -765,6 +765,11 @@ pub(super) struct Shared {
     /// work last looked (`Options::adaptive_shape`): set by the read that
     /// finds it clear, which wakes the thread, cleared by the look.
     pub(super) unshaped_wake: std::sync::atomic::AtomicBool,
+    /// Whether the reads may ask for the segments of a flush answered ahead
+    /// of their syncs from memory (`Options::drain_lands_copied`): `COPY_OPEN`
+    /// from the answer, `COPY_ASKED` by the read that asks, which wakes the
+    /// segment work, and `COPY_SHUT` once it has looked or they are given.
+    pub(super) copy_ask: std::sync::atomic::AtomicU8,
     /// The segment work's thread, for a read to wake.
     pub(super) maint_thread: std::sync::OnceLock<std::thread::Thread>,
     /// Whether the segment work sleeps with no deadline (`Maint::fall_asleep`):
@@ -2544,6 +2549,13 @@ pub(super) const FREED_HERE: usize = 1 << 20;
 /// writer's cache keeps any to give back, and each is a free all the same.
 pub(super) const FREED_LEAST: usize = 256;
 
+/// What one list has handed over and is not freed yet at most, in bytes of
+/// forms (`RetireList::given_bytes`), for a sweep to hand it more: past it a
+/// sweep frees what it finds itself. The thread that frees also trims, for
+/// as long as that takes, and nothing else holds what waits for it to any
+/// bound.
+pub(super) const GIVEN_MOST: usize = 32 << 20;
+
 /// Whom a sweep hands what it is not to free itself (`RetireList::see_off`):
 /// the trim thread, started by the first sweep that asks. Not where the
 /// store has no threads of its own (`Options::publish_in_background`), nor
@@ -3123,12 +3135,14 @@ impl<T> RetireList<T> {
     }
 
     /// The chain from `first`, items no pin holds, freed: by this thread
-    /// where it is little, and otherwise by the one that is there for it.
+    /// where it is little or that one is far behind (`GIVEN_MOST`), and
+    /// otherwise by the one that is there for it.
     fn see_off(&self, first: *mut RetireNode<T>, pins: &impl PinTable) {
         let freer = pins.freer();
         let freer = freer.filter(|f| f.open.load(AtomicOrdering::Acquire));
         if let Some(f) = freer {
-            if self.dear(first) && f.ready() {
+            let waits = self.given_bytes.load(AtomicOrdering::Relaxed);
+            if waits < GIVEN_MOST && self.dear(first) && f.ready() {
                 self.hand(first, f);
                 return;
             }
@@ -3566,6 +3580,7 @@ pub(super) const REFUSE_AHEAD: u8 = 4;
 /// The segment work's own thread, made as the store is (`Db::go_away`):
 /// asked for ahead of the store by `REFUSE_AT_MAKING`.
 pub(super) const REFUSE_MAINT: u8 = 8;
+pub(super) const REFUSE_NAMES: u8 = 16;
 
 #[cfg(test)]
 thread_local! {

@@ -808,3 +808,5 @@ tests/data/couplings.txt	src/db.rs MergeRest/NoRest test	6	8	a test's rest of a 
 tests/data/couplings.txt	src/db.rs sealed log/manifest test	14	17	cipher_holes: a slot's place that no log has, or that its file ends short of, sealed under the store's key by hand
 tests/data/couplings.txt	src/db.rs vault::Place test	7	8	cipher_holes: a slot's place that no log has, or that its file ends short of, sealed under the store's key by hand
 tests/data/couplings.txt	src/db.rs sealed log/manifest code	16	17	a place a slot says is held to the sealed header's length before a walk of the log takes it
+tests/data/couplings.txt	src/db.rs vault::check code	3	4	an open that is to remove a merge's inputs asks the cache for a kept failure before it takes what the merge wrote as read (Seg::check)
+tests/data/hidden.txt	Options::drain_lands_copied	0	1	an early flush published from memory ahead of its segments' syncs: off in the tests that hold what happens without it
