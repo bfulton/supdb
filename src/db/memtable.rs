@@ -569,14 +569,20 @@ pub(super) struct Room {
     /// The reserve the last reading left out (`merge_reserve`).
     pub(super) reserve: AtomicU64,
     /// The seals' copies standing, in bytes and by count, and the most of
-    /// each that stood at once.
+    /// each that stood at once; the bytes with those of the copies an early
+    /// flush's segments are lent from (`LandingCopy`).
     pub(super) copies: AtomicUsize,
     pub(super) copies_n: AtomicUsize,
     pub(super) copies_peak: AtomicUsize,
     pub(super) copies_n_peak: AtomicUsize,
-    /// The largest copy a seal has made: what the next seal's is taken to
-    /// be, and left out of the room ahead of it (`Options::room_top`).
-    pub(super) copy_most: AtomicUsize,
+    /// The largest share of its table's bytes a seal's copy has taken, in
+    /// `COPY_WHOLE`ths: what the copy of the live table at its top is taken
+    /// to be, and left out of the room ahead of it (`Options::room_top`). A
+    /// share and not the largest copy's bytes, which one early table of a
+    /// large top held against every top after it. A table's bytes are
+    /// whole blocks, so the share of one sealed small reads low, and the
+    /// first large one sealed raises it.
+    pub(super) copy_share: AtomicU64,
     /// The readings made; what the other owners and the kernel held at
     /// the last; and the step, the most that grew from one reading to the
     /// next.
@@ -652,7 +658,7 @@ impl Default for Room {
             copies_n: AtomicUsize::new(0),
             copies_peak: AtomicUsize::new(0),
             copies_n_peak: AtomicUsize::new(0),
-            copy_most: AtomicUsize::new(0),
+            copy_share: AtomicU64::new(0),
             reads: AtomicU64::new(0),
             held: AtomicU64::new(0),
             step: AtomicU64::new(0),
@@ -885,6 +891,9 @@ impl<'a> Standing<'a> {
     }
 }
 
+/// A table whole, in the parts `Room::copy_share` counts a copy by.
+pub(super) const COPY_WHOLE: u64 = 1 << 10;
+
 /// The seal's copy of a frozen table (`Snapshot::from_frozen`), charged to
 /// the table's `Charge` and to the store's count of copies standing from
 /// the writer's hand-off of the seal until the copy is freed with the
@@ -901,12 +910,13 @@ impl CopyCharge {
         room: &std::sync::Arc<Room>,
         bytes: usize,
     ) -> CopyCharge {
+        let share = (bytes as u64).saturating_mul(COPY_WHOLE) / (table.bytes() as u64).max(1);
+        room.copy_share.fetch_max(share, AtomicOrdering::Relaxed);
         table.add_copy(bytes);
         let now = room.copies.fetch_add(bytes, AtomicOrdering::Relaxed) + bytes;
         room.copies_peak.fetch_max(now, AtomicOrdering::Relaxed);
         let n = room.copies_n.fetch_add(1, AtomicOrdering::Relaxed) + 1;
         room.copies_n_peak.fetch_max(n, AtomicOrdering::Relaxed);
-        room.copy_most.fetch_max(bytes, AtomicOrdering::Relaxed);
         CopyCharge {
             table: table.clone(),
             room: room.clone(),
@@ -922,6 +932,47 @@ impl Drop for CopyCharge {
             .copies
             .fetch_sub(self.bytes, AtomicOrdering::Relaxed);
         self.room.copies_n.fetch_sub(1, AtomicOrdering::Relaxed);
+    }
+}
+
+/// The copies in memory a drain's segments are lent from until their syncs
+/// have answered (`Maint::landing_copy`), charged to the drain's table and
+/// to the seals' copies standing until the last of them is given back. Not
+/// one of the count a reading takes the next seal's copy from, nor the
+/// largest it takes it to be: a seal makes none of these.
+pub(super) struct LandingCopy {
+    table: std::sync::Arc<blocks::Charge>,
+    room: Option<std::sync::Arc<Room>>,
+    bytes: usize,
+}
+
+impl LandingCopy {
+    pub(super) fn new(
+        table: &std::sync::Arc<blocks::Charge>,
+        room: Option<&std::sync::Arc<Room>>,
+        bytes: usize,
+    ) -> LandingCopy {
+        table.add_copy(bytes);
+        if let Some(room) = room {
+            let now = room.copies.fetch_add(bytes, AtomicOrdering::Relaxed) + bytes;
+            room.copies_peak.fetch_max(now, AtomicOrdering::Relaxed);
+        }
+        LandingCopy {
+            table: table.clone(),
+            room: room.cloned(),
+            bytes,
+        }
+    }
+}
+
+impl crate::bytes::MapHeld for LandingCopy {}
+
+impl Drop for LandingCopy {
+    fn drop(&mut self) {
+        self.table.sub_copy(self.bytes);
+        if let Some(room) = &self.room {
+            room.copies.fetch_sub(self.bytes, AtomicOrdering::Relaxed);
+        }
     }
 }
 
@@ -1200,6 +1251,10 @@ pub(super) struct MemTable {
     /// that begins meanwhile, which is of the last commit
     /// (`Reader::dirty_at`).
     pub(super) dropping: crate::sync::AtomicBool,
+    /// The log's length past the keys the last such batch put back, for a
+    /// check of a checked build that met one (`Reader::batch_dropped_in`).
+    #[cfg(debug_assertions)]
+    pub(super) put_back_to: AtomicUsize,
     /// Under `ordered` and `stream`: an
     /// entry is a word of `slim`, and `entries` holds only the fat ones a
     /// word points at with `SLIM_FAT`.
@@ -1298,14 +1353,40 @@ pub(super) struct MemTable {
     pub(super) recs_bound: AtomicUsize,
 }
 
-/// `Reader::merge_asks`: a scan the cache did not serve asks for the
+/// `Shared::read_asks`: a scan the cache did not serve asks for the
 /// store's partitioning (`Options::adaptive_shape`).
 pub(super) const MERGE_ASKS_SHAPE: u8 = 1;
-/// `Reader::merge_asks`: such a scan asks the shared form's way out
+/// `Shared::read_asks`: such a scan asks the shared form's way out
 /// (`Options::shares`, `Reader::leave_idle`).
 pub(super) const MERGE_ASKS_SHARE: u8 = 2;
 
-/// `Reader::merge_asks` as the options resolve it at the open.
+/// `Shared::read_asks`, in `COPY_BITS`: no segments to ask for, segments a read may
+/// ask for, and asked.
+pub(super) const COPY_BITS: u8 = 12;
+pub(super) const COPY_SHUT: u8 = 0;
+pub(super) const COPY_OPEN: u8 = 4;
+pub(super) const COPY_ASKED: u8 = 8;
+
+/// `COPY_BITS` of `Shared::read_asks` made `to`: by the segment work alone, beside
+/// the read that turns `COPY_OPEN` into `COPY_ASKED`, whose turn is over one
+/// way or the other: shut in the moment between, which asks for nothing. The
+/// options' bits stay.
+pub(super) fn set_copy_ask(asks: &std::sync::atomic::AtomicU8, to: u8) {
+    asks.fetch_and(!COPY_BITS, AtomicOrdering::AcqRel);
+    if to != COPY_SHUT {
+        asks.fetch_or(to, AtomicOrdering::Release);
+    }
+}
+
+/// The reads a handle makes over the table before it asks. A read of the table
+/// costs a microsecond more than one of the segment and a copy 0.3 ms a
+/// megabyte, so a copy of a load of ten thousand keys is paid for by some
+/// three hundred reads, and the syncs it stands in for take the time of
+/// thousands: few enough to lose none of that, and enough that a look or
+/// two behind a load asks for nothing.
+pub(super) const COPY_ASKS: u32 = 32;
+
+/// `Shared::read_asks` as the options resolve it at the open.
 pub(super) fn merge_asks_of(opts: &Options) -> u8 {
     (if opts.adaptive_shape {
         MERGE_ASKS_SHAPE
@@ -5664,6 +5745,8 @@ impl MemTable {
             log_range: false,
             leaving: crate::sync::AtomicBool::new(false),
             dropping: crate::sync::AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            put_back_to: AtomicUsize::new(0),
             slim_entries: false,
             records: false,
             rewrites: false,
@@ -5933,6 +6016,8 @@ impl MemTable {
             log_range: true,
             leaving: crate::sync::AtomicBool::new(false),
             dropping: crate::sync::AtomicBool::new(false),
+            #[cfg(debug_assertions)]
+            put_back_to: AtomicUsize::new(0),
             slim_entries: true,
             slim: Slab::new(src(blocks::FOR_SLAB)),
             vals2: ByteArena::new(src(blocks::FOR_ARENA)),
@@ -6889,6 +6974,9 @@ impl MemTable {
             }
             self.log_write(w.by_ref(), id, false);
         }
+        #[cfg(debug_assertions)]
+        self.put_back_to
+            .store(self.log_len(), AtomicOrdering::Release);
         hole += LOGGED * (self.log_len() - log);
         if self.bare_to.load(AtomicOrdering::Relaxed) == log {
             self.bare_to.store(self.log_len(), AtomicOrdering::Relaxed);

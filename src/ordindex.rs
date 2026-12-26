@@ -710,6 +710,12 @@ pub struct OrdIndex {
     lim: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The searches this thread made of ordered indexes.
+    pub(crate) static SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl OrdIndex {
     /// Map and verify. `keys` is the segment's own key count: a companion
     /// describing a different segment -- an orphan a crashed merge left
@@ -728,6 +734,21 @@ impl OrdIndex {
     /// carry (`MmapBytes::open`).
     pub(crate) fn open_bound(path: &Path, keys: usize, row_crc: u32) -> crate::Result<OrdIndex> {
         Self::over(crate::db::vault::map(path)?, keys, Some(row_crc)).map_err(crate::Error::from)
+    }
+
+    /// `open_bound`, the index's bytes lent from a copy of them in memory
+    /// until its file is said to be synced (`vault::map_copied`): held to the
+    /// index's own checksum as every open is.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn open_copied(path: &Path, keys: usize, row_crc: u32) -> crate::Result<OrdIndex> {
+        Self::over(crate::db::vault::map_copied(path)?, keys, Some(row_crc))
+            .map_err(crate::Error::from)
+    }
+
+    /// The mapping the index is read through.
+    pub(crate) fn source(&self) -> &MmapBytes {
+        &self.map
     }
 
     /// `open_bound` of an index that has no file, its `bytes` in memory: one an
@@ -1627,6 +1648,8 @@ impl OrdIndex {
         key_at: impl Fn(usize) -> Option<&'a [u8]>,
         on_window: impl FnOnce(usize, usize),
     ) -> (usize, Option<bool>) {
+        #[cfg(test)]
+        SEARCHED.with(|n| n.set(n.get() + 1));
         if self.n == 0 {
             return (0, Some(false));
         }

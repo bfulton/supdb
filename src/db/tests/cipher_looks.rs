@@ -601,6 +601,67 @@ fn a_scan_is_sized_by_two_records_whatever_the_store_holds_deleted() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A whole scan over many standing pieces searches their indexes fewer times
+/// than it hands over keys, where every count of a stretch searches each of
+/// them: after a failed one it goes over to the walk that counts what it
+/// passes. That walk ends once a rest's bytes have passed, and a short scan
+/// is counted whatever stands.
+#[test]
+fn a_scan_over_many_pieces_searches_them_less_than_once_a_key() {
+    const KEYS: usize = 1_500;
+    const VALUE: usize = 8_000;
+    for pieces in [300, 100] {
+        let name = format!("pieces-{pieces}");
+        let opts = Options {
+            compact: false,
+            ..Options::default()
+        };
+        let mut db = store_of_keys_with(&name, 0, opts);
+        // Each piece's keys lie through the whole store's.
+        for p in 0..pieces {
+            for i in (p..KEYS).step_by(pieces) {
+                db.put(&rest_key(i as u32), &[b'v'; VALUE]);
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+        }
+        db.settle().unwrap();
+        assert_eq!(db.levels(), (0, pieces), "the premise: pieces that stand");
+        let h = db.reader().unwrap();
+        crate::ordindex::SEARCHED.with(|n| n.set(0));
+        let mut n = 0;
+        h.scan(b"", usize::MAX, |k, _| {
+            assert_eq!(k, rest_key(n as u32));
+            n += 1;
+        })
+        .unwrap();
+        assert_eq!(n, KEYS);
+        let searched = crate::ordindex::SEARCHED.with(|n| n.get());
+        println!("{pieces} pieces: {searched} searches for {KEYS} keys");
+        assert!(
+            searched >= pieces && searched < KEYS,
+            "{pieces} pieces: {searched} searches for {KEYS} keys"
+        );
+        let _in = h.entered();
+        assert_eq!(h.rest_keys(b"", usize::MAX), None, "{pieces} pieces");
+        assert_eq!(h.rest_keys(b"", 1), Some(1), "{pieces} pieces");
+        let mut bytes = 0;
+        let (handed, next) = h
+            .scan_walk(b"", (KEYS, KEYS), KEYS, |k, v| bytes += k.len() + v.len())
+            .unwrap();
+        let most = SCAN_REST_BYTES as usize;
+        assert!(
+            (most / 2..most + VALUE + 100).contains(&bytes) && next.is_some(),
+            "{pieces} pieces: a walk of {handed} keys and {bytes} bytes"
+        );
+        drop(_in);
+        drop(h);
+        drop(db);
+        let dir = format!("supdb-next-keys-{name}-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(dir));
+    }
+}
+
 /// A merge's walk rests at the step after its hold is asked to, between two
 /// of the rests it counts keys to.
 #[test]
@@ -2229,21 +2290,23 @@ fn commits_beside_a_crowded_cache_rest_a_share_of_their_time() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A commit reads nothing through a cache that is full at the least its
-/// room leaves it for a form's sake: the writer's blocks are given up, no
+/// A commit reads nothing through a cache that is full of what others leave
+/// of a room for a form's sake: the writer's blocks are given up, no
 /// wait is made, and what it wrote is read by the store and a handle.
 #[test]
-fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
+fn a_commit_fills_nothing_into_a_rooms_cache_that_is_full() {
     let dir = std::env::temp_dir().join(format!("supdb-next-floor-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(
         &dir,
-        Options {
+        forms_room::room_to_build(Options {
             encryption: Encryption::Cipher(vault::tests::cipher(15)),
             memory_budget: Some(16 << 20),
+            // No builder of a form file's, whose hold and waits are its own.
+            zpages: ZPages::Off,
             upkeep: Upkeep::Inline,
             ..Options::default()
-        },
+        }),
     )
     .unwrap();
     const N: u32 = 200_000;
@@ -2266,19 +2329,27 @@ fn a_commit_fills_nothing_into_a_cache_full_at_its_floor() {
     let hold = |on| pager.hold_evictor(on);
     let counts = || pager.counts();
     db.scan(b"", usize::MAX, |_, _| ()).unwrap();
-    // Full, with the evictor through with what the scan read.
-    let mut from = 0;
-    crate::bytes::wait_for("a cache full at its floor", || {
-        handle.scan(&rest_key(from), 1_000, |_, _| ()).unwrap();
-        from = (from + 1_000) % N;
-        // The evictor held from the look on: a turn of it begun over what
-        // the scan read gives back under the commit, and the cache is full
-        // no longer.
+    // Full, by reads a few keys at a time beside an evictor that is through
+    // with what the scan read and is held: nothing is given back and the
+    // budget stands from there on, so the first look that finds the cache
+    // full finds it short of its first line. Looked at once it is held:
+    // what the scan read past the budget may come off it at a later turn.
+    crate::bytes::wait_for("the evictor through with the scan", || {
+        let read = counts().rooms;
+        crate::bytes::wait_past("a reading of the room", read, || counts().rooms);
         hold(true);
-        let full = pager.pressed() && !pager.crowded();
-        hold(full);
-        full
+        let through = pager.held() <= pager.budget();
+        hold(through);
+        through
     });
+    for from in (0..N).step_by(20) {
+        if pager.pressed() {
+            break;
+        }
+        handle.scan(&rest_key(from), 20, |_, _| ()).unwrap();
+    }
+    let full = pager.pressed() && !pager.crowded();
+    assert!(full, "premise: full, and short of its first line");
     for i in (0..N).step_by(50) {
         db.put(&rest_key(i), &val(i, 1));
     }
@@ -3653,4 +3724,122 @@ fn a_failed_read_under_a_cipher_names_its_segments_id_and_no_key() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An open under a cipher lists what either slot holds, the older one's
+/// segments among it, whose files the last landing retired: with no file
+/// standing under one it is out of the store's table once the store is
+/// open, however often the store is opened, written and closed, and in a
+/// store kept in one file as in one of files.
+#[test]
+fn an_open_under_a_cipher_keeps_no_name_of_a_file_that_is_gone() {
+    for one_file in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-cipher-gone-{one_file}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = || Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(3)),
+            one_file,
+            l0_trigger: 1,
+            direct_ingest: false,
+            publish_in_background: false,
+            ..Options::default()
+        };
+        // The segments and the indexes the store's table names, and those
+        // that are its own.
+        let table = |db: &Db| {
+            let mut n = vault::names(db.vault.as_ref().unwrap().dir()).unwrap();
+            n.retain(|n| matches!(name_kind(n), Some((Named::Segment | Named::Index, _))));
+            n.sort_unstable();
+            n
+        };
+        let own = |db: &Db| {
+            let _op = db.op();
+            let mut n: Vec<String> = db.segs().iter().map(|s| s.name.clone()).collect();
+            n.extend(n.clone().iter().filter_map(|n| Db::ord_name_for(n)));
+            n.sort_unstable();
+            n
+        };
+        drop(Db::create(&dir, opts()).unwrap());
+        let mut last = Vec::new();
+        for round in 0..5u32 {
+            let mut db = Db::open(&dir, opts()).unwrap();
+            assert_eq!(table(&db), own(&db), "one_file {one_file}, open {round}");
+            let walks = db.seal_waits().log_dry_walks;
+            assert_eq!(walks, 0, "one_file {one_file}, open {round}: none is to go");
+            for i in 0..200 {
+                db.put(format!("key-{i:04}").as_bytes(), &round.to_le_bytes());
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            db.settle().unwrap();
+            let now = own(&db);
+            assert!(
+                !now.is_empty() && last.iter().all(|n| !now.contains(n)),
+                "premise: every round retires the segments before it: {last:?}, {now:?}"
+            );
+            last = now;
+            db.close().unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A promotion's old name and its new one are over one file, and the older
+/// slot holds the old one after a clean close: a reopen takes the name from
+/// the table and has no file to remove, so it neither walks the log ahead of
+/// a removal nor reads a key section for one.
+#[test]
+fn an_open_under_a_cipher_removes_nothing_for_a_name_a_promotion_replaced() {
+    for one_file in [false, true] {
+        let dir = std::env::temp_dir().join(format!(
+            "supdb-next-cipher-renamed-{one_file}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = || Options {
+            encryption: Encryption::Cipher(vault::tests::cipher(3)),
+            one_file,
+            seal_bytes: 64 << 10,
+            partition_bytes: Some(64 << 10),
+            l0_trigger: 2,
+            direct_ingest: false,
+            publish_in_background: false,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts()).unwrap();
+        for i in 0..4000 {
+            db.put(format!("key-{i:06}").as_bytes(), &[7; 100]);
+            if i % 50 == 49 {
+                db.commit().unwrap();
+            }
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        assert!(db.promotions().0 > 0, "premise: a promotion");
+        db.close().unwrap();
+        let db = Db::open(&dir, opts()).unwrap();
+        let mut live = {
+            let _op = db.op();
+            db.segs().iter().map(|s| s.name.clone()).collect::<Vec<_>>()
+        };
+        let own = db.vault.as_ref().unwrap().dir();
+        let mut table = vault::names(&own).unwrap();
+        table.retain(|n| matches!(name_kind(n), Some((Named::Segment, _))));
+        table.sort_unstable();
+        live.sort_unstable();
+        assert_eq!(table, live, "one_file {one_file}: the names it holds");
+        assert_eq!(db.seal_waits().log_dry_walks, 0, "one_file {one_file}");
+        let size: u64 = live.iter().map(|n| vault::len(own.join(n)).unwrap()).sum();
+        let read = db.cipher_counts().unwrap().cache.fills * 4096;
+        assert!(
+            2 * read < size,
+            "one_file {one_file}: {read} bytes read at the open of {size}"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

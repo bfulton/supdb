@@ -227,11 +227,14 @@ const ELSEWHERE: &[(&str, &str)] = &[
 ];
 
 /// The kinds no test comes to in a store under a cipher. A failure's or a
-/// refusal's, each asked where a store meets it.
+/// refusal's, each asked where a store meets it; and the join of the sync of a
+/// seal's names, which is on a thread of its own in the clear alone, where a
+/// read may ask for a copy of the segments (`Maint::lends_copies`).
 const UNREACHED: &[&str] = &[
     "frees the files it owes",
     "joins a failed seal",
     "joins a rewarm",
+    "joins the sync of a seal's names",
     "syncs a filesystem",
     "syncs the data file",
     "waits for a landed table to go",

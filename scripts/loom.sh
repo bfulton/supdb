@@ -80,6 +80,11 @@
 #                     taken before the sweep is counted
 #                     (`RetireList::sweep`): two leaves each read
 #                     the other's pin standing and the item stands;
+#   a pin with an end what a sweep kept believed of a pin with an end that
+#                     is not asked for (`RetireList::kept_stands`): each of
+#                     two releases leaves the item to the other; and
+#                     believed of a list that has grown: what was
+#                     published past the end waits for the snapshot;
 #   a take back       the sweep after it gone (`RetireList::take_back`): the
 #                     leave's sweep found the list in the take's hands and
 #                     left its part, and the item it held stands;
@@ -240,6 +245,8 @@ db::loom_models::a_snapshot_taken_inside_an_operation_holds_its_own_state_alone
 db::loom_models::a_pin_in_a_chunk_made_beside_a_sweep_holds_what_it_read
 db::loom_models::a_sweep_that_keeps_an_item_beside_a_leaves_sweep_leaves_nothing_behind
 db::loom_models::a_leave_that_reads_no_list_beside_another_leaves_nothing_behind
+db::loom_models::two_snapshots_let_go_beside_each_other_leave_nothing_behind
+db::loom_models::what_two_retire_past_a_snapshots_end_goes_under_its_pin
 db::loom_models::an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind
 db::loom_models::a_forms_block_is_one_hands_at_a_time
 db::loom_models::a_slab_is_given_up_or_taken_of_never_both
@@ -659,6 +666,22 @@ red asked-first src/db.rs db::loom_models::a_leave_that_reads_no_list_beside_ano
             return false;
         }
         let mut said = self.asks.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+EOF
+
+red ended-gone src/db/state.rs \
+  db::loom_models::two_snapshots_let_go_beside_each_other_leave_nothing_behind \
+  "an item left behind past every pin" <<'EOF'
+        pins.stands(slot, at, to >> KEPT_BITS) && to & KEPT_LOW == self.len() as u64
+=>
+        to & KEPT_LOW == self.len() as u64
+EOF
+
+red ended-longer src/db/state.rs \
+  db::loom_models::what_two_retire_past_a_snapshots_end_goes_under_its_pin \
+  "an item left behind past every pin" <<'EOF'
+        pins.stands(slot, at, to >> KEPT_BITS) && to & KEPT_LOW == self.len() as u64
+=>
+        pins.stands(slot, at, to >> KEPT_BITS)
 EOF
 
 red take-back src/db.rs db::loom_models::an_item_taken_back_beside_a_leaves_sweep_leaves_nothing_behind \

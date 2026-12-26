@@ -741,10 +741,13 @@ for g in $groups; do
       cargo clippy --release --all-targets --manifest-path supdev/Cargo.toml \
         --target-dir target/supdev -- -D warnings
       # The library as the coverage-guided fuzzers build it (fuzz/, the
-      # guided group): a cfg no other build sets.
+      # guided group): a cfg no other build sets. And their three targets
+      # type-checked over it, which nothing else before main's tier builds.
       say "lint: the fuzzers' build"
       RUSTFLAGS="${RUSTFLAGS:-} --cfg supdb_guided" cargo clippy --release --lib \
         --features testing,cipher --target-dir target/guided/lint -- -D warnings
+      (cd fuzz && RUSTFLAGS="${RUSTFLAGS:-} --cfg supdb_guided" cargo check --locked \
+        --target-dir ../target/guided/lint)
       # A target the engine does not run on is refused by its words, asked
       # of this host's compiler with the target's own cfg set.
       say "lint: the targets refused"

@@ -185,6 +185,8 @@ const DOOR: &[&str] = &[
     "open_append",
     "open_slot",
     "map",
+    "map_copied",
+    "lends_copied",
     "rename",
     "put_aside",
     "hard_link",
@@ -6928,6 +6930,39 @@ echo 'the pin let go'; echo; echo 'test result: FAILED. 1 passed; 1 failed'; exi
     std::fs::remove_dir_all(&at).expect("removed");
 }
 
+/// A line that says the sanitizer's own runtime failed is red though the
+/// binary's tests pass and it ends well, as where a test's forked child died,
+/// and is printed; a refused allocation's warning is not one.
+#[test]
+fn a_sanitizers_own_failure_is_red() {
+    let at = common::scratch("sandied");
+    let run = |line: &str| {
+        let body = format!(
+            "echo 'test a ... ok'; echo '{line}'; echo '  #0 the_child'
+echo 'test result: ok. 1 passed; 0 failed'"
+        );
+        stand_in_build(&at, &[("lib", body)]);
+        sanbins(&at, "", &["san", "WARNING: ThreadSanitizer: ", "logs"])
+    };
+    for line in [
+        "ThreadSanitizer: CHECK failed: registry.cpp:364 (tid=7)",
+        "FATAL: ThreadSanitizer: unexpected memory mapping",
+        "==7==FATAL: ThreadSanitizer: starting new threads",
+        "test b ... AddressSanitizer: CHECK failed: asan.cpp:1",
+        "AddressSanitizer:DEADLYSIGNAL",
+    ] {
+        let (code, said) = run(line);
+        assert_eq!(code, Some(1), "{line}: {said}");
+        let words = "san: lib: the sanitizer's own runtime failed, 1 times (";
+        assert!(said.contains(words), "{line}: {said}");
+        let printed = format!("\n  | {line}\n  |   #0 the_child\n");
+        assert!(said.contains(&printed), "{line}: {said}");
+    }
+    let (code, said) = run("==7==WARNING: AddressSanitizer failed to allocate 0x40 bytes");
+    assert_eq!(code, Some(0), "{said}");
+    std::fs::remove_dir_all(&at).expect("removed");
+}
+
 /// The legs of a sanitizer's run build what they name, run each test once
 /// between them, and say which they were and how many tests; one that would
 /// run nothing, or another number of tests than its own, is red.
@@ -10826,8 +10861,14 @@ const UNMARKED_DIR_SYNCS: &[(&str, &str, usize, &str)] = &[
     (
         "src/db.rs",
         "Db::create_in",
-        6,
+        4,
         "a creation whose sync fails is put back and is no store",
+    ),
+    (
+        "src/db.rs",
+        "sync_name",
+        2,
+        "a creation's directory, and those above it, before the store has a slot",
     ),
     (
         "src/db.rs",
@@ -11083,9 +11124,6 @@ const THREADS: &[(&str, &str)] = &[
     ("src/db.rs", "Life::thread"),
     // Joined by its writer's finish, on a counted thread.
     ("src/db.rs", "WriterHelper::spawn"),
-    // Reads and writes no file: it lets go the last mappings of files a
-    // merge replaced. Joined by the close (`Db::stop_trimmer`).
-    ("src/db.rs", "start_trim_thread"),
     // Joined before the call that makes them returns.
     ("src/db.rs", "in_order"),
     ("src/flatindex.rs", "on_threads"),

@@ -130,7 +130,7 @@ fn a_sweep_under_a_snapshot_frees_the_rest_and_walks_no_more() {
 fn fixture(name: &str, opts: Options) -> (std::path::PathBuf, Db) {
     let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let db = Db::create(&dir, opts).unwrap();
+    let db = Db::create(&dir, forms_room::room_to_build(opts)).unwrap();
     (dir, db)
 }
 
@@ -1656,7 +1656,7 @@ fn an_index_outgrown_waits_for_the_snapshots_that_hold_its_table() {
 /// replaces in place, and leaves the snapshot's end where it was.
 #[test]
 fn a_census_of_a_snapshots_handle_leaves_its_end() {
-    let (dir, mut db) = fixture("snapshot-ends-census", inline());
+    let (dir, mut db) = fixture("snapshot-ends-census-handle", inline());
     fill(&mut db, 1);
     sees(&db, 1);
     db.put(&5u32.to_be_bytes(), &[1; 100]);
@@ -3322,6 +3322,52 @@ fn a_close_that_joins_the_trim_thread_holds_nothing_of_the_cache() {
             assert!(idle && !gone, "{name}: idle {idle}, gone {gone}");
         });
         drop(sh);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// What the trim thread was handed and had not freed goes at the close, on
+/// the writer's thread and in its operation: a merged segment of a store of
+/// one file whose device failed a write waits there for its room to be
+/// written back, which a checked build refuses over anything lent.
+#[test]
+fn a_close_frees_what_waits_for_the_device_with_nothing_lent() {
+    for (name, opts) in each_store() {
+        let opts = Options {
+            one_file: true,
+            publish_in_background: true,
+            ..opts
+        };
+        let (dir, mut db) = fixture(&format!("close-frees-{name}"), opts);
+        let sh = db.shared.clone();
+        let round = |db: &mut Db, round: u8| {
+            for i in 0..40_000u32 {
+                db.put(&i.to_be_bytes(), &[round; 100]);
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            // Its own work alone: a settle waits for the frees held below.
+            db.settle_work().unwrap();
+        };
+        round(&mut db, 0);
+        let first = {
+            let _op = db.op();
+            std::sync::Arc::downgrade(&db.state().segs[0])
+        };
+        hold_frees(&sh, true);
+        round(&mut db, 1);
+        assert!(sh.trim_thread.get().is_some(), "premise: the thread");
+        // A pin of the engine's may have kept the state that names it past
+        // the last sweep.
+        swept(&sh, &sh.retired);
+        assert_eq!(first.strong_count(), 1, "premise: handed, not freed");
+        // As a failed sync of the data file leaves it.
+        let one = db.one_table().expect("premise: one file");
+        let file = one.reopen(&one.names().remove(0), false);
+        file.expect("its file").unwrap().mark_failed();
+        drop((sh, one));
+        drop(db);
+        assert_eq!(first.strong_count(), 0, "{name}: freed by the close");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

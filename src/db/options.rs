@@ -73,9 +73,24 @@ impl std::fmt::Debug for CreateSeam {
 /// What stays checked under each: a value in a block against its block's
 /// checksum at the first read of it through an open reader
 /// (`SegmentOptions::checksums`), the superblock,
-/// the manifest and the log; and a store under a cipher, whose envelopes
-/// are checked as they are read, verifies no key section under any of the
-/// three (`Bytes::authenticated`). A merge verifies its inputs' sections
+/// the manifest and the log. A store under a cipher has each chunk of an
+/// envelope checked by its tag when it is read, under each of the three, and
+/// its open leaves the key sections to the reads (`Bytes::authenticated`):
+/// damage in one is a later read's to answer.
+///
+/// An open that is to remove a file a crash left, which may hold the one
+/// other copy of a segment's records -- a merge's input, or a run's file --
+/// reads more under `AtOpen` and `AtFirstRead`: each segment that may hold
+/// those records is read whole first, its value blocks held to their
+/// checksums and under a cipher the whole file to its tags, and where one
+/// does not read the store is refused with every such file standing. That
+/// open takes as long as reading those segments does. A store in the clear
+/// written or opened with `SegmentOptions::checksums` off has nothing to hold
+/// a plain block to, and such a block is not read. Under `Never` nothing is
+/// held: an open after a crash removes what a merge replaced without having
+/// read what the merge wrote.
+///
+/// A merge verifies its inputs' sections
 /// whatever this says: damage a read passed over is refused where a merge
 /// next takes the segment, that merge is not made, and nothing unverified
 /// is written again under a new checksum. A `flush` whose merge is so
@@ -2191,7 +2206,8 @@ pub struct Options {
     /// follows behind the answer: the segments' syncs, on the seal's
     /// thread, their opens and the directory's fsync of their names beside
     /// those in the segment work's loop, and then the landings. The
-    /// segments take over from the table once their syncs have returned,
+    /// segments take over from the table once their syncs have returned, or
+    /// from copies in memory where reads ask before that (`drain_lands_copied`),
     /// so a reader is given bytes from memory or from a file whose sync
     /// answered `Ok`; what reports the store's segments waits for that
     /// moment (`Shared::await_owed_landing`). The flush's durability never
@@ -2215,6 +2231,24 @@ pub struct Options {
     /// seal's fsync and slot, as before: `supdb-drainstrict`.
     #[doc(hidden)]
     pub drain_answers_readable: bool,
+    /// The segments of a flush answered early (`drain_answers_readable`)
+    /// take over from the table before their syncs have returned, where
+    /// reads ask for it: some tens of them by one handle over that table
+    /// have the segment work read the segments back into memory, their
+    /// ordered indexes with them, and readers are lent the copies, each held
+    /// to its file's checksums, or its blocks to their writer's where the
+    /// store keeps none, and once every sync has answered `Ok` the files are
+    /// put in the copies' places under them. Where a sync fails the copies
+    /// stay for as long as a reader has the segments, and the failure is
+    /// kept as any seal's is. Waited for instead, the reads after a load were the
+    /// table's for the tens of milliseconds a device takes over the segment;
+    /// made unasked, the copies were a tenth of a load nobody read after.
+    /// Not for segments past one `seal_bytes` together, nor where the room
+    /// the tables were last left does not hold the copies beside the live
+    /// table, nor in a store under a cipher or kept in one file, nor off
+    /// Linux: those publish behind their syncs. Off, every flush does.
+    #[doc(hidden)]
+    pub drain_lands_copied: bool,
     /// A flush over writes no sync has covered pays the sync it owes on
     /// the writer's thread while the seal thread writes the segment --
     /// the frames of the log, the files and runs left loose before it and
@@ -3623,16 +3657,16 @@ impl Options {
         // And a table replaced that a pin still holds, with its copy: it is
         // none of the three either, and stands until the pin goes.
         let (replaced, copies) = standing.replaced(tables as usize, copies);
-        let mut copies = copies as u64;
-        // And the copy the next seal will make, taken as the largest one
-        // made so far, while fewer than two stand: the kept table's and
+        // And the copy the next seal will make, of the live table at the top
+        // this gives it, while fewer than two stand: the kept table's and
         // the frozen one's are the most that do, one frozen table standing
         // at a time in reach (`Db::frozen_room`). A top given with one
         // copy standing was given the room the next took half a second
         // later, in the full rewrite of thirty million keys under 332 MiB.
-        if kept.copies_n.load(AtomicOrdering::Relaxed) < 2 {
-            copies = copies.saturating_add(kept.copy_most.load(AtomicOrdering::Relaxed) as u64);
-        }
+        let coming = match kept.copies_n.load(AtomicOrdering::Relaxed) {
+            0 | 1 => kept.copy_share.load(AtomicOrdering::Relaxed),
+            _ => 0,
+        };
         let unread = || {
             kept.unread();
             usize::MAX
@@ -3696,9 +3730,11 @@ impl Options {
         let room = limit
             .saturating_sub(held)
             .saturating_sub(back)
-            .saturating_sub(copies)
+            .saturating_sub(copies as u64)
             .saturating_sub(replaced as u64);
-        let top = usize::try_from(room / TABLES_AT_THE_FLOORS).unwrap_or(usize::MAX - 1);
+        let parts = (TABLES_AT_THE_FLOORS * COPY_WHOLE).saturating_add(coming);
+        let top = u128::from(room) * u128::from(COPY_WHOLE) / u128::from(parts);
+        let top = usize::try_from(top).unwrap_or(usize::MAX - 1);
         kept.read(top, reserve, back);
         let part = self.memory_budget.map_or(0, zselect::stated_least);
         let each = self.inject().map_or(0, |i| i.room_piece());
@@ -4504,6 +4540,7 @@ impl Default for Options {
             #[cfg(feature = "testing")]
             drain_names_partition: true,
             drain_answers_readable: true,
+            drain_lands_copied: true,
             drain_syncs_beside: true,
             #[cfg(feature = "testing")]
             close_readable_inline: true,

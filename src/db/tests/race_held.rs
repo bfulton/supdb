@@ -743,7 +743,7 @@ fn a_landing_moves_the_bases_bounds_it_keeps_to_the_front() {
 #[test]
 fn bounds_by_heads_walk_a_group_of_one_head_once() {
     const GROUP: usize = 16_000;
-    let d = std::env::temp_dir().join(format!("supdb-next-one-head-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("supdb-next-heads-of-one-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     let mut db = Db::create(&d, Options::default()).unwrap();
     let key = |g: &str, i: usize| format!("{g}/orders/{i:012}").into_bytes();
@@ -1734,7 +1734,7 @@ fn a_budget_grown_beside_forms_made_is_promised_whole() {
 #[test]
 fn a_commit_looks_at_what_the_others_hold_of_a_stated_memory() {
     const MIB: usize = 1 << 20;
-    let d = std::env::temp_dir().join(format!("supdb-next-looks-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("supdb-next-looks-stated-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
@@ -2685,7 +2685,7 @@ fn a_freeze_with_forms_unpublished_carries_no_claim() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_partition_the_check_cannot_read_is_counted() {
-    let (d, mut db, h) = whole_tables("unread");
+    let (d, mut db, h) = whole_tables("unread-counted");
     db.put(b"z", b"above every record");
     db.commit().unwrap();
     let _in = db.r.entered();
@@ -3419,7 +3419,8 @@ fn builder_joined(name: &str, stops: bool, base: Options) {
 fn a_counted_store_looks_at_its_memory_at_every_ask() {
     const MIB: usize = 1 << 20;
     for counted in [false, true] {
-        let d = std::env::temp_dir().join(format!("supdb-next-looks-{}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("supdb-next-looks-counted-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let opts = Options {
             upkeep: Upkeep::Inline,

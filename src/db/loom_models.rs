@@ -839,6 +839,61 @@ fn a_leave_that_reads_no_list_beside_another_leaves_nothing_behind() {
     });
 }
 
+/// The same of two snapshots let go at once, whose pins have an end: a sweep
+/// has kept the item by the older's, and the release whose sweep finds that
+/// pin standing leaves the list as it is.
+#[test]
+fn two_snapshots_let_go_beside_each_other_leave_nothing_behind() {
+    model(2, || {
+        let rd = Arc::new(Readers::with_slots(false, 2));
+        let list = Arc::new(RetireList::<u64>::new());
+        let [old, young] = [(); 2].map(|()| {
+            let slot = rd.claim_in(0..2).expect("a slot");
+            rd.pin(slot);
+            rd.close_at(&rd.slots[slot]);
+            slot
+        });
+        list.push(0, rd.bump(), 0);
+        list.sweep(&*rd);
+        assert!(list.kept_stands(&*rd), "premise: kept by a pin with an end");
+        let (r, l) = (rd.clone(), list.clone());
+        let release = loom::thread::spawn(move || {
+            r.unpin_snapshot(&r.slots[young]);
+            l.sweep(&*r);
+        });
+        rd.unpin_snapshot(&rd.slots[old]);
+        list.sweep(&*rd);
+        release.join().unwrap();
+        assert_eq!(list.len(), 0, "an item left behind past every pin");
+    });
+}
+
+/// Two threads that each retire an item published past the end of the
+/// snapshot that holds what the list had (`RetireList::kept_to`), each with
+/// its sweep, which may have a part of the list: both items go under the
+/// snapshot's pin, and what it holds stays.
+#[test]
+fn what_two_retire_past_a_snapshots_end_goes_under_its_pin() {
+    model(2, || {
+        let rd = Arc::new(Readers::with_slots(false, 1));
+        let list = Arc::new(RetireList::<u64>::new());
+        let slot = rd.claim_in(0..1).expect("a slot");
+        rd.pin(slot);
+        rd.close_at(&rd.slots[slot]);
+        list.push(0, rd.bump(), 0);
+        list.sweep(&*rd);
+        assert!(list.kept_stands(&*rd), "premise: kept by a pin with an end");
+        let (r, l) = (rd.clone(), list.clone());
+        let other = loom::thread::spawn(move || retire_in(&r, &l, r.birth(), 1));
+        retire_in(&rd, &list, rd.birth(), 2);
+        other.join().unwrap();
+        assert_eq!(list.len(), 1, "an item left behind past every pin");
+        rd.unpin_snapshot(&rd.slots[slot]);
+        list.sweep(&*rd);
+        assert_eq!(list.len(), 0, "the snapshot's");
+    });
+}
+
 /// An item taken back (`RetireList::take_back`) beside a leave whose pin
 /// held another: the take has the whole list in hand, so the leave's sweep
 /// finds it taken and leaves its part, and the sweep after the take frees

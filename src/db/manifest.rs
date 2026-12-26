@@ -873,6 +873,32 @@ pub(super) fn parent_of(path: &Path) -> &Path {
     }
 }
 
+/// The directory `dir`'s own name made durable, for a creation, which `made`
+/// it or found it standing. One found standing is its caller's to have made
+/// durable, where the one it is in is not this process's to read or is of a
+/// filesystem that syncs no directory. One made here in a directory this
+/// process may not read is synced through itself (`vault::sync_made`).
+#[cold]
+#[inline(never)]
+pub(super) fn sync_name(dir: &Path, made: bool) -> std::io::Result<()> {
+    use std::io::ErrorKind::{InvalidInput, PermissionDenied};
+    let over = parent_of(dir);
+    match vault::sync_dir_alone(over) {
+        Err(e) if !made && matches!(e.kind(), PermissionDenied | InvalidInput) => Ok(()),
+        Err(e) if e.kind() == PermissionDenied => vault::sync_made(dir, e).map_err(|e| {
+            let what = format!(
+                "the name {} is in a directory that cannot be read, and was not synced: {e}",
+                dir.display()
+            );
+            vault::reworded(&e, what)
+        }),
+        r => r.map_err(|e| {
+            let what = format!("{} could not be synced: {e}", over.display());
+            vault::reworded(&e, format!("the name {} in {what}", dir.display()))
+        }),
+    }
+}
+
 /// A creation's refusal of a directory that is not empty and holds no
 /// creation a crash ended: nothing was removed.
 pub(super) fn create_refused(dir: &Path, names: &[String], verdict: &DirVerdict) -> std::io::Error {

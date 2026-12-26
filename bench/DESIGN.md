@@ -192,11 +192,25 @@ is atomic where the engine has one, as supdb and FASTER have (`Reader::rmw`,
 
 ### Answers
 
-Every measured read and scan, on one thread or several, is held to what the
-store holds. The pass sums the bytes it was handed and compares them once its
-clock has stopped (`answered`), and a pass that differs fails the run: an
-engine that ended its scans early or missed a key would post a higher rate
-for it.
+Every measured read and scan, on one thread or several, is held to the bytes
+the store holds for it. The pass sums the bytes it was handed and compares
+their count once its clock has stopped (`answered`), and a pass that differs
+fails the run: an engine that ended its scans early or missed a key would post
+a higher rate for it.
+
+A count does not see a value of before, which is as long as the value that
+replaced it. So a row reads some hundreds of keys back and compares their
+bytes with the value last written under each, for every engine alike, and one
+that differs fails the run (`src/wrote.rs`). It does so after the mixes, the
+updates of the lag sweep, the updates beside a reader, the mixes of several
+threads and YCSB's workloads. The keys are the last 256 written and about 256
+of all the store's, those of them that a pass wrote; after several threads'
+writes only the second, each held to be some thread's last. Each write's value
+is drawn from a pool of some eight million, and the draws are made again after
+the clock, so no pass records what it writes. The reads stand where they can
+warm no phase: before a read-through of the store, or after the last count
+taken of it. A pass of `bench long` and the mix of the memory passes are held to
+their counts alone.
 
 ### YCSB
 
@@ -1032,6 +1046,17 @@ ends it before both have made theirs (`src/duet.rs`). What the host takes from
 one it takes from the other, and the ratio of their rates stands. The method
 is that of Bulej et al., *Duet Benchmarking* (2020), with one CPU for their
 two.
+
+An open is the one pass whose two sides run one after the other
+(`TURNS`, `scripts/duet.py`), on the same CPU, the base first in one run and
+the head in the next. It starts with a wait for its log to be written back,
+and two that open at one moment ask one device for it: the side served second
+waits for both writes, and one build against itself reads as two shapes, one
+below level and one above. By turns, what the host
+takes from one side it does not take from the other, and a stall in one of the
+two stays in that run's ratio. So on a host whose disk stalls one side alone
+in more than a tenth of the runs, a loss of a fifth mostly ends unsettled,
+which fails nothing.
 
 Both leave their meeting alike: once both have come they sleep to one moment
 and wake by turns, one first in one round and the other in the next. The side

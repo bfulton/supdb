@@ -136,3 +136,67 @@ fn a_key_is_held_to_a_names_fences_as_to_their_bytes() {
         }
     }
 }
+
+/// What an open reads before it removes a segment (`Db::may_hold`): what was
+/// written after it, or is it under another name, over a range that meets
+/// its own.
+#[test]
+fn a_segment_may_hold_what_an_older_one_over_its_keys_held() {
+    let h = |k: &str| k.bytes().map(|b| format!("{b:02x}")).collect::<String>();
+    let name = |kind: &str, id: u64, lo: &str, hi: &str| {
+        format!("{kind}-{id:08}-{:016}-{}-{}.sup", 9, h(lo), h(hi))
+    };
+    let par = |id, lo: &str, hi: &str| name("par", id, lo, hi);
+    let seg = |id: u64| format!("seg-{id:08}-{:016}.sup", 9);
+    for (live, old, may, what) in [
+        (par(7, "c", "f"), par(4, "c", "f"), true, "an output"),
+        (
+            par(4, "c", "f"),
+            par(7, "c", "f"),
+            false,
+            "written before it",
+        ),
+        (par(7, "f", "m"), par(4, "c", "f"), false, "past its end"),
+        (
+            par(7, "a", "c"),
+            par(4, "c", "f"),
+            false,
+            "ends where it begins",
+        ),
+        (
+            par(7, "a", "c0"),
+            par(4, "c", "f"),
+            true,
+            "over its first key",
+        ),
+        (
+            par(7, "a", ""),
+            par(4, "c", "f"),
+            true,
+            "a join, no fence above",
+        ),
+        (
+            par(7, "", "c"),
+            par(4, "", "b"),
+            true,
+            "no fence below either",
+        ),
+        (par(7, "x", ""), par(4, "c", ""), true, "both open above"),
+        (par(4, "c", "f"), seg(4), true, "a promotion's names"),
+        (par(7, "c", "f"), seg(4), true, "a piece without fences"),
+        (
+            par(7, "a", "c"),
+            name("pcs", 4, "c", "f"),
+            true,
+            "a piece below its fence",
+        ),
+        (
+            par(7, "m", "z"),
+            name("pcs", 4, "c", "f"),
+            false,
+            "past a piece's end",
+        ),
+    ] {
+        assert_eq!(Db::may_hold(&live, &old), may, "{what}: {live} of {old}");
+    }
+}

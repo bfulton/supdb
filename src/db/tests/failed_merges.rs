@@ -2475,6 +2475,37 @@ fn a_flush_or_a_commit_that_lands_a_merge_gives_away_what_it_emptied() {
     }
 }
 
+/// Flushed ascending batches past the bound of a small partition are joined
+/// once the store holds more partitions than it keeps, and until then by
+/// nothing.
+#[test]
+fn an_ascending_load_of_many_flushes_is_held_to_a_count() {
+    for keeps in [0, 4] {
+        let d = scratch(&format!("held-count-{keeps}"));
+        let mut model = Model::new();
+        let o = Options {
+            join_partitions: true,
+            partition_bytes: Some(64 << 10),
+            ..opts()
+        };
+        let mut db = Db::create(&d, o).unwrap();
+        db.shared.join_parts.store(keeps, AtomicOrdering::Relaxed);
+        for r in 0..24 {
+            write(&mut db, &mut model, r * 100..r * 100 + 12, 0);
+            db.flush().unwrap();
+        }
+        let (parts, pieces) = db.levels();
+        assert_eq!(pieces, 0, "premise");
+        match keeps {
+            0 => assert_eq!(parts, 24, "joined under the count"),
+            _ => assert!(parts <= 4 + 24 * 13 / 64 + 1, "{parts} partitions"),
+        }
+        holds(&db, &model, "joined");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// Emptied partitions count for no bytes where a join is chosen and where it
 /// is begun: on a filesystem of no links, whose joins are merges, a run of
 /// them longer than an output's bytes in files is joined, and not asked for

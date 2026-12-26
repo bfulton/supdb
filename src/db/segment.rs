@@ -1060,6 +1060,11 @@ impl SegBlob {
         self.0.keys()
     }
 
+    /// The mapping the segment is read through.
+    pub(super) fn source(&self) -> &MmapBytes {
+        self.0.source()
+    }
+
     /// The bytes of the segment's record region.
     pub(super) fn record_region_bytes(&self) -> usize {
         self.0.record_region_bytes()
@@ -1192,6 +1197,10 @@ pub(super) enum KeyRow {
     /// answered: the ordered index may stand under its temp name
     /// (`sync_landing`).
     Landing,
+    /// `Landing`, the segment and its index read back into memory and lent
+    /// from there until their syncs have answered (`Seg::open_copied`), with
+    /// the writer's checksum of the blocks where the file has none.
+    Copied(Option<u32>),
 }
 
 /// A segment's reader lies at the segment's start, so that a read hands it
@@ -1413,7 +1422,10 @@ pub(super) struct Seg {
 /// The deletes of a queue or of a bulk delete come in one or two seals,
 /// which are too few pieces to be due by, and their values stand, and are
 /// stepped over by every scan, until a merge. At a quarter a merge writes
-/// at most four keys for each delete it settles.
+/// at most four keys for each delete it settles, and three more. The bound
+/// is of keys and not of bytes, and a delete of a key the partition does not
+/// hold counts as any other, since a seal looks for no older value: one
+/// delete has a partition of a few large values written again whole.
 pub(super) fn dead_due(dels: usize, keys: usize) -> bool {
     dels > 0 && dels >= keys / 4
 }

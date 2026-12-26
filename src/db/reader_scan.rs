@@ -1,6 +1,7 @@
 //! The walk of a scan over the block cache, the segments and the memtable.
 
 use super::*;
+use crate::blob::Values;
 
 impl Reader {
     /// The rest of a block scan of `limit` whose walk stopped at a cut
@@ -2230,13 +2231,17 @@ impl Reader {
                 if start == 0 {
                     for (j, c) in l0.iter().enumerate().rev() {
                         if c.seg.tombs && c.at == least {
-                            if let Some((_, exts, tail)) = c.seg.raw().exts_at_full(c.rank) {
-                                let cuts = exts.iter().any(|e| e.is_tombstone());
-                                read = Some((j, exts, tail));
+                            if let Some((values, cuts)) = c.seg.raw().read_once(c.rank) {
+                                read = Some((j, values));
                                 if cuts {
                                     start = j + 1;
                                     break;
                                 }
+                            } else {
+                                // Its own read below says so, before a value
+                                // it may have deleted is handed over.
+                                start = j + 1;
+                                break;
                             }
                         }
                     }
@@ -2272,7 +2277,11 @@ impl Reader {
                     }
                     if j + 1 >= start {
                         let handed = match &read {
-                            Some((at, exts, tail)) if *at == j => {
+                            Some((at, Values::One(v))) if *at == j => {
+                                emit(v);
+                                Ok(1)
+                            }
+                            Some((at, Values::Runs(exts, tail))) if *at == j => {
                                 c.seg.raw().read_ranked(c.rank, exts, tail, &mut emit)
                             }
                             _ => c.seg.raw().values_at(c.rank, &mut emit),

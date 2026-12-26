@@ -22,11 +22,13 @@ const PART_FLOOR: usize = 4 << 20;
 /// partition's target or a table's where that is less; and under a
 /// `JOIN_PARTS`th of the store where that is more, up to the same share of
 /// the target. So a load that fills its tables is rewritten by no join
-/// while its store holds fewer than `JOIN_PARTS` partitions of that size.
+/// while its store holds no more than `JOIN_PARTS` partitions past the full
+/// ones.
 const JOIN_SMALL: u64 = 8;
 
-/// The partitions a store is held to by joining the small ones, each two
-/// files and two mappings, however large it is.
+/// The partitions a store keeps, each two files and two mappings, past as
+/// many as its bytes fill to their target: with more, what is under half a
+/// target is small (`join_small`), whatever the load it came from.
 const JOIN_PARTS: u64 = 4096;
 
 /// A join's partitions hold together this many times what the largest of
@@ -53,12 +55,24 @@ fn joined(fences: Vec<Fence>) -> Vec<Fence> {
     }
 }
 
+/// The bytes a partition is small under, and whether the store holds more
+/// partitions than it keeps: `parts` of them in `held` bytes, `keeps` of them
+/// past as many as those fill at `target`, of which `most` is the share the
+/// bound stays in while it does not. Over the count the bound follows it, up
+/// to half a target: the output of a run that fills as much is joined no more.
+fn join_small(held: u64, parts: usize, target: u64, most: u64, keeps: u64) -> (u64, bool) {
+    let least = most.min(SEAL_CAP_FLOOR as u64) / JOIN_SMALL;
+    let over = parts as u64 > keeps && parts as u64 - keeps > held / target;
+    let top = if over { target / 2 } else { most / JOIN_SMALL };
+    ((held / keeps).clamp(least, top), over)
+}
+
 /// The run of neighbours a join takes of `sizes`, the partitions' bytes in
 /// key order, `None` for one that may not be joined: the longest whose sum
-/// is `JOIN_FAN` times its largest and no more than `cap`, up to `JOIN_MOST`
-/// of them. Where there is none, the longest under both of a run of more
-/// than `JOIN_RUN_MOST`.
-fn join_run(sizes: &[Option<u64>], cap: u64) -> Option<std::ops::Range<usize>> {
+/// is `JOIN_FAN` times its largest, or `fills`, and no more than `cap`, up to
+/// `JOIN_MOST` of them. Where there is none, the longest under both of a run
+/// of more than `JOIN_RUN_MOST`.
+fn join_run(sizes: &[Option<u64>], cap: u64, fills: u64) -> Option<std::ops::Range<usize>> {
     let mut best: Option<std::ops::Range<usize>> = None;
     let mut long: Option<std::ops::Range<usize>> = None;
     // Where the run of neighbours that `i` is in ends, and whether it is
@@ -89,7 +103,7 @@ fn join_run(sizes: &[Option<u64>], cap: u64) -> Option<std::ops::Range<usize>> {
                 long = Some(i..j + 1);
             }
             if j > i
-                && sum >= JOIN_FAN * most
+                && (sum >= JOIN_FAN * most || sum >= fills)
                 && j + 1 - i > best.as_ref().map_or(0, ExactSizeIterator::len)
             {
                 best = Some(i..j + 1);
@@ -233,8 +247,14 @@ impl Maint {
         let pb = self.opts.partition_limit() as u64;
         let most = pb.min(self.opts.seal_bytes as u64);
         let held: u64 = segs[..np].iter().map(|p| p.data).sum();
-        let least = most.min(SEAL_CAP_FLOOR as u64);
-        let small = (held / JOIN_PARTS).clamp(least / JOIN_SMALL, most / JOIN_SMALL);
+        #[cfg(not(test))]
+        let keeps = JOIN_PARTS;
+        #[cfg(test)]
+        let keeps = match self.shared.join_parts.load(AtomicOrdering::Relaxed) {
+            0 => JOIN_PARTS,
+            n => n,
+        };
+        let (small, over) = join_small(held, np, pb, most, keeps);
         let (parts, pieces) = segs.split_at(np);
         let pieces = pieces.iter().map(|s| (s.lo.as_slice(), &s.hi));
         let held = |p: &std::sync::Arc<Seg>| match p.blob.keys() {
@@ -252,7 +272,8 @@ impl Maint {
             c => c as u64,
         };
         let cap = pb.min(self.opts.segment.max_recs() as u64 / 4 * 3).min(cut);
-        if let Some(run) = join_run(&sizes, cap) {
+        let fills = if over { pb / 2 } else { u64::MAX };
+        if let Some(run) = join_run(&sizes, cap, fills) {
             let (names, fences): (Vec<String>, Vec<Fence>) = self.segs()[run]
                 .iter()
                 .map(|s| (s.name.clone(), (s.lo.clone(), s.hi.clone())))
@@ -268,7 +289,9 @@ impl Maint {
         Ok(folded || !self.compacting.is_empty())
     }
 
-    /// Whether a join may begin: no seal or merge is in flight.
+    /// Whether a join may begin: no seal or merge is in flight. Nothing makes
+    /// a gap between the seals of a writer that outruns them, so none is begun
+    /// until it pauses or falls behind them.
     fn joins_now(&self) -> bool {
         self.opts.join_partitions()
             && self.opts.compact()
@@ -413,6 +436,12 @@ impl Maint {
     pub(super) fn sync_dir_and_spare(&mut self) -> Result<()> {
         let made = self.run_spare_make();
         self.dir_sync()?;
+        self.run_spare_synced(made);
+        Ok(())
+    }
+
+    /// The spare `made` ahead of a sync of the directory that has returned.
+    pub(super) fn run_spare_synced(&mut self, made: Option<u64>) {
         // A test's hold between the sync and the slot's step
         // (`Db::hold_spare_named`): the window a run may begin in, taking
         // the file as one it made itself.
@@ -420,7 +449,6 @@ impl Maint {
             std::thread::park_timeout(std::time::Duration::from_millis(1));
         }
         self.run_spare_named(made);
-        Ok(())
     }
 
     /// A store opened has no landing to make its first spare at: made
@@ -448,7 +476,7 @@ impl Maint {
         {
             // A test's failure of the directory's sync
             // (`Db::fail_next_spare_sync`), left as a real one leaves it.
-            self.dir_held.failed_here();
+            self.dir_held().failed_here();
             let e = vault::sync_failed(std::io::Error::other(
                 "the directory's sync failed (injected)",
             ));
@@ -1501,7 +1529,7 @@ mod join_runs {
     fn a_join_takes_the_longest_run_of_like_sizes() {
         let run = |s: &[i64], cap| {
             let s: Vec<Option<u64>> = s.iter().map(|&n| u64::try_from(n).ok()).collect();
-            join_run(&s, cap)
+            join_run(&s, cap, u64::MAX)
         };
         assert_eq!(run(&[], 100), None);
         assert_eq!(run(&[1, 1, 1], 100), None);
@@ -1517,7 +1545,7 @@ mod join_runs {
         let (mut most, mut written) = (0, 0);
         for _ in 0..10_000 {
             sizes.push(Some(1));
-            while let Some(r) = join_run(&sizes, u64::MAX) {
+            while let Some(r) = join_run(&sizes, u64::MAX, u64::MAX) {
                 let sum: u64 = sizes[r.clone()].iter().flatten().sum();
                 written += sum;
                 sizes.splice(r, [Some(sum)]);
@@ -1630,7 +1658,7 @@ mod join_runs {
     fn a_join_takes_no_more_partitions_than_a_bound() {
         let mut sizes = vec![Some(4_500); 20_000];
         let mut joins = 0;
-        while let Some(r) = join_run(&sizes, 64 << 20) {
+        while let Some(r) = join_run(&sizes, 64 << 20, u64::MAX) {
             assert!(r.len() <= 1_024, "{} partitions in one join", r.len());
             let sum: u64 = sizes[r.clone()].iter().flatten().sum();
             sizes.splice(r, [Some(sum)]);
@@ -1638,6 +1666,65 @@ mod join_runs {
         }
         assert!(sizes.len() <= 24, "{} partitions left", sizes.len());
         assert!(joins <= 40, "{joins} joins");
+    }
+
+    /// Ascending loads of one flush size and of several, by the rule alone:
+    /// the partitions stay within what a store keeps past those its bytes
+    /// fill, or half fill where no two sizes make a full one, and the joins
+    /// the count asks for write a byte less than once.
+    #[test]
+    fn the_count_follows_the_bytes_whatever_a_flush_holds() {
+        const KEEPS: u64 = 64;
+        const TARGET: u64 = 64 << 10;
+        const MOST: u64 = 32 << 10;
+        let mixed = |n: u64| 256 + (n.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) % (24 << 10);
+        let pairs = |n: u64| [30 << 10, 3 << 10][n as usize % 2];
+        let loads: [&dyn Fn(u64) -> u64; 6] = [
+            &|_| 4 << 10,
+            &|_| 6 << 10,
+            &|_| 16 << 10,
+            &|_| 31 << 10,
+            &pairs,
+            &mixed,
+        ];
+        for (load, flush) in loads.iter().enumerate() {
+            let (mut parts, mut held, mut written) = (Vec::new(), 0u64, 0u64);
+            for n in 0.. {
+                parts.push(flush(n));
+                held += flush(n);
+                loop {
+                    let (small, over) = join_small(held, parts.len(), TARGET, MOST, KEEPS);
+                    let last = parts.len() - 1;
+                    let sizes: Vec<Option<u64>> = (parts.iter().enumerate())
+                        .map(|(i, &b)| (i < last && b < small).then_some(b))
+                        .collect();
+                    let fills = if over { TARGET / 2 } else { u64::MAX };
+                    let Some(run) = join_run(&sizes, TARGET, fills) else {
+                        break;
+                    };
+                    let sum: u64 = parts[run.clone()].iter().sum();
+                    written += sum;
+                    parts.splice(run, [sum]);
+                }
+                if held > 8 * KEEPS * TARGET {
+                    break;
+                }
+            }
+            let filled = if load < 4 { 1 } else { 2 };
+            let bound = KEEPS + filled * held / TARGET;
+            let count = parts.len() as u64;
+            assert!(
+                count <= bound + 1,
+                "load {load}: {count} partitions, {bound}"
+            );
+            assert!(count >= KEEPS, "load {load}: {count} partitions");
+            assert!(written < held, "load {load}: {written} written of {held}");
+        }
+        // Under the count, tables an eighth full are joined by nothing.
+        assert_eq!(
+            join_small(64 * MOST, 64, TARGET, MOST, KEEPS),
+            (MOST / 8, false)
+        );
     }
 
     /// Sizes no stretch of which holds four times its largest are left at
@@ -1650,16 +1737,16 @@ mod join_runs {
             let three = |i: u64| 3u64.pow(i.trailing_zeros());
             (1..=n).map(|i| Some(three(i))).collect()
         };
-        assert_eq!(join_run(&sizes(16), u64::MAX), None);
-        assert_eq!(join_run(&sizes(17), u64::MAX), Some(0..17));
-        assert_eq!(join_run(&sizes(17), 80), Some(0..15));
+        assert_eq!(join_run(&sizes(16), u64::MAX, u64::MAX), None);
+        assert_eq!(join_run(&sizes(17), u64::MAX, u64::MAX), Some(0..17));
+        assert_eq!(join_run(&sizes(17), 80, u64::MAX), Some(0..15));
         let mut parted = sizes(31);
         parted[15] = None;
-        assert_eq!(join_run(&parted, u64::MAX), None);
+        assert_eq!(join_run(&parted, u64::MAX, u64::MAX), None);
         let mut beside = sizes(20);
         beside.insert(0, None);
         beside.insert(0, Some(1));
-        assert_eq!(join_run(&beside, u64::MAX), Some(2..22));
+        assert_eq!(join_run(&beside, u64::MAX, u64::MAX), Some(2..22));
     }
 
     /// The run is the one a walk from every start finds, and is found among
@@ -1703,7 +1790,7 @@ mod join_runs {
                     (0..6).map(|i| [None, Some(0), Some(1), Some(3)][code / 4usize.pow(i) % 4]),
                 );
                 for cap in [0, 4, u64::MAX] {
-                    let run = join_run(&sizes, cap);
+                    let run = join_run(&sizes, cap, u64::MAX);
                     assert_eq!(run, slow(&sizes, cap), "{sizes:?} under {cap}");
                     runs += usize::from(run.is_some());
                     longs += usize::from(run.is_some_and(|r| r.len() > JOIN_RUN_MOST));
@@ -1715,7 +1802,7 @@ mod join_runs {
         let mut sizes = vec![Some(0); N];
         sizes[N / 2] = Some(1);
         let t = std::time::Instant::now();
-        assert_eq!(join_run(&sizes, 100), Some(0..JOIN_MOST));
+        assert_eq!(join_run(&sizes, 100, u64::MAX), Some(0..JOIN_MOST));
         assert!(t.elapsed().as_secs() < 5, "{:?}", t.elapsed());
     }
 

@@ -638,6 +638,9 @@ mod streaming_writes;
 #[path = "db/tests/held_part.rs"]
 mod held_part;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "db/tests/copied.rs"]
+mod copied;
 #[cfg(test)]
 #[path = "db/tests/seg_missing.rs"]
 mod seg_missing;

@@ -8568,8 +8568,10 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool, held: bool) {
     let opts = Options {
         close_readable_inline: !strict,
         drain_answers_readable: !strict,
+        drain_lands_copied: tag == "flushcopied",
         ..base()
     };
+    let copied = opts.drain_lands_copied && cfg!(target_os = "linux") && !opts.one_file;
     let mut model = SsModel::new();
     let mut db = Db::create(&d, opts.clone()).unwrap();
     for k in 0..3000u32 {
@@ -8589,6 +8591,13 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool, held: bool) {
         db.flush()
             .unwrap_or_else(|e| panic!("{tag}: the flush waited for its segment's fsync: {e}"));
         assert_eq!(db.seal_waits().drains_early, 1, "{tag}");
+        if copied {
+            for k in 0..64 {
+                db.read_all(&ss_key(k + 100_000), common::vf(&mut |_: &[u8]| ()))
+                    .unwrap();
+            }
+            wait_for("the copy's publish", || db.levels() == (1, 0));
+        }
         db.hold_seal_sync(false);
         wait_for("the failed seal's end", || {
             db.seals_wedged() && !db.in_flight().0
@@ -8628,7 +8637,9 @@ fn ss_run_close_fails(tag: &str, by_flush: bool, strict: bool, held: bool) {
         db.seal().unwrap();
         wait_for("the failed seal's end", || !db.in_flight().0);
     }
-    assert_eq!(db.levels(), (0, 0), "{tag}: the run's segment published");
+    // From memory alone, ahead of the sync (`Options::drain_lands_copied`).
+    let published = (usize::from(copied), 0);
+    assert_eq!(db.levels(), published, "{tag}: the run's segment published");
     assert!(!db.seal_sync_fault_pending(), "{tag}: the case was reached");
     // The segment work's error, left for the writer where the work met
     // the failure on its own, answered by a commit first; then a write
@@ -8691,6 +8702,7 @@ fn a_runs_close_whose_fsync_failed_is_named_by_no_manifest() {
     ss_run_close_fails("flush", true, true, false);
     ss_run_close_fails("flushheld", true, true, true);
     ss_run_close_fails("flushearly", true, false, false);
+    ss_run_close_fails("flushcopied", true, false, false);
 }
 
 // ---------------------------------------------------------------------
@@ -11745,15 +11757,27 @@ fn a_slot_write_torn_over_an_owed_slot_is_kept_and_named_durable_by_nothing_unde
 
 /// Every file of a store directory and its bytes.
 fn os_files(d: &Path) -> BTreeMap<String, Vec<u8>> {
+    os_files_but(d, |e| panic!("a file of a store nothing runs on: {e}"))
+}
+
+/// `os_files` of a store that still runs, whose own work renames and removes
+/// files between the directory's read and theirs: one that is gone is passed
+/// over.
+fn os_files_running(d: &Path) -> BTreeMap<String, Vec<u8>> {
+    os_files_but(d, |e| {
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound, "{e}")
+    })
+}
+
+/// Every file of `d` that reads, and `not` asked of each that does not.
+fn os_files_but(d: &Path, not: impl Fn(std::io::Error)) -> BTreeMap<String, Vec<u8>> {
     std::fs::read_dir(d)
         .unwrap()
         .flatten()
         .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-        .map(|e| {
-            (
-                e.file_name().to_string_lossy().into_owned(),
-                std::fs::read(e.path()).unwrap(),
-            )
+        .filter_map(|e| {
+            let bytes = std::fs::read(e.path()).map_err(&not).ok()?;
+            Some((e.file_name().to_string_lossy().into_owned(), bytes))
         })
         .collect()
 }
@@ -11816,7 +11840,7 @@ fn an_open_whose_slot_sync_fails(tag: &str, base: Options) {
     // as the write left it, and every file written since the copy that
     // the slot may name (under a cipher, the envelopes its manifest image
     // wrote) -- not the files the publish went on to remove.
-    let now = os_files(&d);
+    let now = os_files_running(&d);
     let bytes = now
         .get(OS_SLOTS[slot])
         .cloned()
@@ -13158,6 +13182,59 @@ fn a_run_taken_by_an_open_is_taken_again_where_the_slot_taken_names_none_of_it()
                             assert_eq!(of("cov-", ""), covs, "{tag}: the range is noted");
                         }
                     }
+                }
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+    }
+}
+
+/// And under a cipher, where a run's file is in memory and no open finds one
+/// to take or a range to note: what the run held is in the log as well. The
+/// slot that names the run's segment damaged, killed at once or after an
+/// open, the slot before it names none, and the store opens whole from the
+/// log, by that open and the ones after it.
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg(feature = "cipher")]
+fn a_run_under_a_cipher_is_read_from_the_log_where_the_slot_taken_names_none_of_it() {
+    for one_file in [false, true] {
+        for sync in [SyncPolicy::Always, SyncPolicy::EveryN(1000)] {
+            for opened in [false, true] {
+                let tag = &format!("sealed-{one_file}-{}-{opened}", sync == SyncPolicy::Always);
+                let d = scratch(&format!("oo-range-{tag}"));
+                let opts = Options {
+                    sync,
+                    direct_puts: true,
+                    one_file,
+                    ..under_cipher()
+                };
+                let mut db = Db::create(&d, opts.clone()).unwrap();
+                let mut model = SsModel::new();
+                for i in 0..17 {
+                    db.put(key(i).as_bytes(), b"kept");
+                    model.insert(key(i).into_bytes(), vec![b"kept".to_vec()]);
+                }
+                db.commit().unwrap();
+                assert_eq!(db.direct_runs().0, 1, "{tag}: premise: a run");
+                db.flush().unwrap();
+                db.settle().unwrap();
+                db.crash();
+                if opened {
+                    Db::open(&d, opts.clone()).unwrap().crash();
+                }
+                let runs = |n: &&String| n.starts_with("direct-") || n.starts_with("cov-");
+                let files = files_of(&d);
+                assert_eq!(files.keys().find(runs), None, "{tag}: premise");
+                let [newest, older] = oo_by_age(&d);
+                let len = |p: &Path| std::fs::metadata(p).unwrap().len();
+                assert!(len(&newest) > len(&older), "{tag}: premise: it names more");
+                oo_damage(&newest);
+                for _ in 0..3 {
+                    let db = Db::open(&d, opts.clone()).expect(tag);
+                    assert_eq!(db.levels(), (0, 0), "{tag}: premise: no segment");
+                    oo_holds(&db, &model, tag);
+                    db.crash();
                 }
                 let _ = std::fs::remove_dir_all(&d);
             }
@@ -21154,6 +21231,9 @@ fn a_rollback_corrects_the_forms_that_took_its_batch() {
         }
         db.commit().unwrap();
         db.flush().unwrap();
+        // Waited for: a flush can answer before its partition is there, and
+        // a scan until then has no blocks to build.
+        assert_eq!(db.levels(), (1, 0), "{tag}: premise, a partition");
         for i in 0..500u32 {
             db.append(format!("p-{:05}", i * 16).as_bytes(), b"live");
         }
@@ -21458,7 +21538,9 @@ fn a_table_made_again_is_kept_for_no_look() {
 /// Where what dropped batches left outweighs the table, one table is made
 /// again and no other while a read in progress keeps the one it replaced,
 /// and would keep the next. A snapshot, and a cursor that stands, keep what
-/// they were made over and none after.
+/// they were made over and none after: beside one a table is put off by a
+/// thread of the store's own alone, for as long as that thread's operation
+/// is, and is made while the snapshot or the cursor still stands.
 #[test]
 fn a_read_in_progress_keeps_one_table_made_again_at_the_most() {
     for (name, opts) in std::iter::once(("clear", base())).chain(cipher_arm()) {
@@ -21474,11 +21556,22 @@ fn keeps_one_table_made_again(name: &str, opts: Options) {
     db.commit().unwrap();
     let held = db.reader().unwrap();
     let want = whole(&held);
-    let tries = |db: &mut Db| {
+    let dropped = |db: &mut Db, i: u32| {
+        db.put(format!("z-{i}").as_bytes(), &[b'x'; 100]);
+        db.rollback().unwrap();
+    };
+    // `lasts`: whether what puts a table off is there to the end.
+    let tries = |db: &mut Db, lasts: bool| {
         let from = db.seal_waits();
         for i in 0..100u32 {
-            db.put(format!("z-{i}").as_bytes(), &[b'x'; 100]);
-            db.rollback().unwrap();
+            let was = db.seal_waits();
+            dropped(db, i);
+            if !lasts && db.seal_waits().remakes_put_off > was.remakes_put_off {
+                common::wait_for("a table put off to be made", || {
+                    dropped(db, i);
+                    db.seal_waits().tables_remade > was.tables_remade
+                });
+            }
         }
         assert_eq!(whole(db), want);
         let now = db.seal_waits();
@@ -21492,7 +21585,7 @@ fn keeps_one_table_made_again(name: &str, opts: Options) {
         b"",
         10,
         kv(&mut |_, _| {
-            inside.get_or_insert_with(|| tries(&mut db));
+            inside.get_or_insert_with(|| tries(&mut db, true));
         }),
     )
     .unwrap();
@@ -21500,9 +21593,8 @@ fn keeps_one_table_made_again(name: &str, opts: Options) {
     assert_eq!(made, 1, "{name}: inside a scan");
     assert!(put_off > 10, "each due after it put off: {put_off}");
     let mut cursor = held.cursor(b"", 10);
-    let (made, put_off) = tries(&mut db);
+    let (made, _) = tries(&mut db, false);
     assert!(made > 10, "{name}: while a cursor stands: {made}");
-    assert_eq!(put_off, 0, "while a cursor stands");
     let mut read = BTreeMap::new();
     while let Some((k, v)) = cursor.next_value().unwrap() {
         read.insert(k.to_vec(), vec![v.to_vec()]);
@@ -21511,9 +21603,8 @@ fn keeps_one_table_made_again(name: &str, opts: Options) {
     drop(cursor);
     held.snapshot();
     for when in ["while a snapshot is held", "once it is let go"] {
-        let (made, put_off) = tries(&mut db);
+        let (made, _) = tries(&mut db, false);
         assert!(made > 10, "{when}: {made}");
-        assert_eq!(put_off, 0, "{when}");
         assert_eq!(whole(&held), want, "{when}");
         held.release();
     }
@@ -24377,6 +24468,385 @@ fn an_open_removes_no_merges_input_before_its_output_has_opened() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::remove_dir_all(&kept);
+}
+
+/// A merge's inputs, left standing by a crash before their unlink, are the
+/// one whole copy of its records where its output is damaged: at an open that
+/// is to remove them a byte changed in any page of the output refuses the
+/// store with its directory as found, or is one no record needs. In the
+/// clear and under a cipher, the values held in the records and in blocks.
+#[test]
+fn an_open_removes_no_merges_input_before_its_output_has_read() {
+    for (cipher, value) in [(false, 100), (false, 3000), (true, 100), (true, 3000)] {
+        if cipher && cipher_arm().is_none() {
+            continue;
+        }
+        for check in [supdb::KeyCheck::AtOpen, supdb::KeyCheck::AtFirstRead] {
+            an_output_reads_before_its_inputs_go(cipher, value, check);
+        }
+    }
+}
+
+/// The segments an open reads before it removes a merge's inputs are that
+/// merge's outputs: the partitions beside them, written before or after, hold
+/// none of the inputs' keys, and one of theirs that is damaged neither refuses
+/// the open nor is read by it.
+#[test]
+fn an_open_reads_no_segment_that_holds_none_of_what_it_removes() {
+    for cipher in [false, true] {
+        if cipher && cipher_arm().is_none() {
+            continue;
+        }
+        let d = scratch("dur-inputs-beside");
+        let opts = || Options {
+            l0_trigger: 1,
+            seal_bytes: 256 << 10,
+            partition_bytes: Some(256 << 10),
+            publish_in_background: false,
+            direct_ingest: false,
+            ..common::files(match cipher {
+                true => cipher_arm().expect("run where there is one").1,
+                false => base(),
+            })
+        };
+        let segment = |n: &str| (n.starts_with("x-") && !n.ends_with(".o")) || n.ends_with(".sup");
+        let segs = || -> std::collections::BTreeMap<String, Vec<u8>> {
+            std::fs::read_dir(&d)
+                .unwrap()
+                .map(|e| e.unwrap())
+                .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+                .filter(|(n, _)| segment(n))
+                .map(|(n, p)| (n, std::fs::read(p).unwrap()))
+                .collect()
+        };
+        let mut db = Db::create(&d, opts()).unwrap();
+        for i in 0..400 {
+            db.put(key(i).as_bytes(), &[7; 3000]);
+            if i % 50 == 49 {
+                db.commit().unwrap();
+            }
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let before = segs();
+        assert!(before.len() > 3, "premise: partitions: {}", before.len());
+        // One of the middle written again.
+        db.put(key(200).as_bytes(), &[8; 3000]);
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.crash();
+        let after = segs();
+        let new: Vec<&String> = after.keys().filter(|n| !before.contains_key(*n)).collect();
+        let gone: Vec<&String> = before.keys().filter(|n| !after.contains_key(*n)).collect();
+        assert_eq!(gone.len(), 1, "premise: one partition merged: {gone:?}");
+        for n in &gone {
+            std::fs::write(d.join(n), &before[*n]).unwrap();
+        }
+        // A byte of every other partition's values changed.
+        for (n, b) in after.iter().filter(|(n, _)| before.contains_key(*n)) {
+            let mut b = b.clone();
+            let at = b.len() / 2;
+            b[at] ^= 1;
+            std::fs::write(d.join(n), b).unwrap();
+        }
+        let db = Db::open(&d, opts()).unwrap();
+        let written: u64 = new.iter().map(|n| after[*n].len() as u64).sum();
+        let read = db.seal_waits().open_read_whole;
+        assert!(
+            read <= written && read * 4 > written * 3,
+            "cipher {cipher}: {read} bytes read before one input went, of {written} the merge wrote"
+        );
+        assert!(!d.join(gone[0]).exists(), "cipher {cipher}: the input goes");
+        db.crash();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A segment's file, and an ordered index's, by its name.
+fn is_segment(n: &str) -> bool {
+    (n.starts_with("x-") && !n.ends_with(".o")) || n.ends_with(".sup")
+}
+
+fn is_index(n: &str) -> bool {
+    n.ends_with(".o") || n.ends_with(".oidx")
+}
+
+fn inputs_kept(cipher: bool, check: supdb::KeyCheck, l0_trigger: usize) -> Options {
+    Options {
+        l0_trigger,
+        publish_in_background: false,
+        key_check: check,
+        ..common::files(match cipher {
+            true => cipher_arm().expect("run where there is one").1,
+            false => base(),
+        })
+    }
+}
+
+fn inputs_keys(value: usize) -> u32 {
+    match value {
+        0..100 => 4000,
+        100..1000 => 400,
+        _ => 80,
+    }
+}
+
+/// The store in `d` made to be the files `to`.
+fn lay_files(d: &Path, to: &Files) {
+    for n in files_of(d).keys() {
+        std::fs::remove_file(d.join(n)).unwrap();
+    }
+    for (n, b) in to {
+        std::fs::write(d.join(n), b).unwrap();
+    }
+}
+
+/// A store's files by name, with their bytes (`files_of`).
+type Files = BTreeMap<String, Vec<u8>>;
+
+/// A store in `d` whose pieces merged into one segment, crashed, and a log
+/// file of its first life retired beside it: the merge's inputs, the store's files without
+/// them, and the segment's name.
+fn merged_store(
+    d: &Path,
+    cipher: bool,
+    value: usize,
+    check: supdb::KeyCheck,
+) -> (Files, Files, String) {
+    let n = inputs_keys(value);
+    let mut db = Db::create(d, inputs_kept(cipher, check, 1000)).unwrap();
+    for part in 0..2 {
+        for i in (0..n / 2).rev() {
+            db.put(key(i * 2 + part).as_bytes(), &vec![7; value]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+    }
+    let mut inputs = files_of(d);
+    let log = inputs.iter().find(|(n, _)| n.starts_with("wal-"));
+    let log = log.expect("a log file").1.clone();
+    inputs.retain(|n, _| is_segment(n) || is_index(n));
+    db.close().unwrap();
+    let mut db = Db::open(d, inputs_kept(cipher, check, 1)).unwrap();
+    db.put(key(0).as_bytes(), &vec![7; value]);
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.crash();
+    let mut merged = files_of(d);
+    merged.insert("spare-00000001".into(), log);
+    let what = format!("cipher {cipher}, values of {value}, {check:?}");
+    let out: Vec<&String> = merged.keys().filter(|n| is_segment(n)).collect();
+    assert!(
+        !inputs.is_empty() && inputs.keys().all(|n| !merged.contains_key(n)),
+        "premise, {what}: the inputs merged into {out:?}"
+    );
+    assert_eq!(out.len(), 1, "premise, {what}: one output: {out:?}");
+    let out = out[0].clone();
+    (inputs, merged, out)
+}
+
+/// Under a cipher a chunk of the output that holds nothing but rows of the
+/// blocks' checksums is read before the inputs go: no read of a value fails
+/// by it, a block being held to its own checksum where its row is not lent.
+#[test]
+fn an_output_reads_to_its_last_checksum_row_before_its_inputs_go() {
+    if cipher_arm().is_none() {
+        return;
+    }
+    for check in [supdb::KeyCheck::AtOpen, supdb::KeyCheck::AtFirstRead] {
+        last_rows_read_before_inputs_go(check);
+    }
+}
+
+fn last_rows_read_before_inputs_go(check: supdb::KeyCheck) {
+    let mut met = 0;
+    for value in (2000..2600).step_by(8) {
+        let d = scratch("dur-inputs-last-rows");
+        let (inputs, merged, out) = merged_store(&d, true, value, check);
+        // The rows stand last, sixty-four bytes a block, and the chunk's
+        // tag behind them.
+        let len = merged[&out].len();
+        if (17..=80).contains(&(len % 4096)) {
+            met += 1;
+            let mut torn = merged.clone();
+            torn.extend(inputs);
+            let at = len - len % 4096;
+            torn.get_mut(&out).unwrap()[at] ^= 1;
+            lay_files(&d, &torn);
+            let e = Db::open(&d, inputs_kept(true, check, 1000))
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("{check:?}, values of {value}: opened over byte {at} of {len}")
+                })
+                .to_string();
+            assert!(e.contains("were not removed"), "values of {value}: {e}");
+            assert!(
+                files_of(&d) == torn,
+                "values of {value}: the refused open changed the store"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    assert!(met > 0, "premise: an output whose last chunk is rows");
+}
+
+/// An open that has nothing to hold a merge's output to reads none of it
+/// before the inputs go: under `KeyCheck::Never`, and of plain blocks opened
+/// with `SegmentOptions::checksums` off. The control reads it.
+#[test]
+fn an_open_reads_no_output_it_has_nothing_to_hold_to() {
+    use supdb::KeyCheck::{AtOpen, Never};
+    for (check, checksums, reads) in [
+        (AtOpen, true, true),
+        (Never, true, false),
+        (AtOpen, false, false),
+    ] {
+        let d = scratch("dur-inputs-unheld");
+        let value = 3000;
+        let (inputs, merged, _) = merged_store(&d, false, value, check);
+        let mut both = merged.clone();
+        both.extend(inputs.clone());
+        lay_files(&d, &both);
+        let mut opts = inputs_kept(false, check, 1000);
+        opts.segment.checksums = checksums;
+        let db = Db::open(&d, opts).unwrap();
+        let what = format!("{check:?}, checksums {checksums}");
+        let read = db.seal_waits().open_read_whole;
+        assert_eq!(read > 0, reads, "{what}: {read} bytes read");
+        for i in 0..inputs_keys(value) {
+            let mut n = 0;
+            db.read_all(key(i).as_bytes(), |v| n += usize::from(v == vec![7; value]))
+                .unwrap();
+            assert_eq!(n, 1, "{what}: key {i}");
+        }
+        drop(db);
+        let left = files_of(&d);
+        assert!(
+            inputs.keys().all(|n| !left.contains_key(n)),
+            "{what}: the inputs go"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Under a cipher the read of a merge's output before its inputs go takes in
+/// no ordered index: one that is damaged past what an open reads of it is
+/// derived from its segment, whose records all read, and refuses no open.
+#[test]
+fn a_damaged_index_refuses_no_open_that_removes_a_merges_inputs() {
+    if cipher_arm().is_none() {
+        return;
+    }
+    for check in [supdb::KeyCheck::AtOpen, supdb::KeyCheck::AtFirstRead] {
+        let d = scratch("dur-inputs-index-damaged");
+        let value = 1;
+        let (inputs, merged, out) = merged_store(&d, true, value, check);
+        let index = format!("{out}.o");
+        let len = merged[&index].len();
+        assert!(len > 12 << 10, "premise: an index of {len} bytes");
+        for at in (8 << 10..len).step_by(4096).chain([len - 1]) {
+            let mut torn = merged.clone();
+            torn.extend(inputs.clone());
+            torn.get_mut(&index).unwrap()[at] ^= 1;
+            lay_files(&d, &torn);
+            let what = format!("{check:?}, byte {at} of {len}");
+            let db = Db::open(&d, inputs_kept(true, check, 1000))
+                .unwrap_or_else(|e| panic!("{what}: refused: {e}"));
+            assert!(db.seal_waits().open_read_whole > 0, "{what}: read whole");
+            for i in 0..inputs_keys(value) {
+                let mut read = Vec::new();
+                db.read_all(key(i).as_bytes(), |v| read.push(v.to_vec()))
+                    .unwrap_or_else(|e| panic!("{what}: key {i}: {e}"));
+                assert_eq!(read, [vec![7; value]], "{what}: key {i}");
+            }
+            drop(db);
+            let left = files_of(&d);
+            assert!(
+                inputs.keys().all(|n| !left.contains_key(n)),
+                "{what}: the inputs go"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+fn an_output_reads_before_its_inputs_go(cipher: bool, value: usize, check: supdb::KeyCheck) {
+    let d = scratch("dur-inputs-kept-whole");
+    let opts = |l0_trigger| inputs_kept(cipher, check, l0_trigger);
+    let files = || files_of(&d);
+    let lay = |to: &Files| lay_files(&d, to);
+    let n = inputs_keys(value);
+    let whole = |db: &Db| {
+        (0..n).all(|i| {
+            let mut read = Vec::new();
+            db.read_all(key(i).as_bytes(), |v| read.push(v.to_vec()))
+                .is_ok()
+                && read == [vec![7; value]]
+        })
+    };
+    let what = format!("cipher {cipher}, values of {value}, {check:?}");
+    let (inputs, merged, out) = merged_store(&d, cipher, value, check);
+    // A byte of each page, and the last of the file, whose page is short.
+    let len = merged[&out].len();
+    let places: Vec<usize> = (8..len).step_by(4096).chain([len - 1]).collect();
+    let (mut refused, mut silent) = (0, 0);
+    for &at in &places {
+        let what = format!("{what}, byte {at} of {len}");
+        let mut torn = merged.clone();
+        torn.get_mut(&out).unwrap()[at] ^= 1;
+        // Nothing to go: the reads answer for what the open left unread.
+        lay(&torn);
+        if let Ok(db) = Db::open(&d, opts(1000)) {
+            assert_eq!(db.seal_waits().open_read_whole, 0, "{what}: none is to go");
+            silent += usize::from(!whole(&db));
+        }
+        torn.extend(inputs.clone());
+        lay(&torn);
+        match Db::open(&d, opts(1000)) {
+            Ok(db) => assert!(whole(&db), "{what}: opened, a record lost with the inputs"),
+            Err(e) => {
+                let e = e.to_string();
+                assert!(e.contains("were not removed"), "{what}: {e}");
+                refused += 1;
+                assert!(
+                    files() == torn,
+                    "{what}: the refused open changed the store"
+                );
+            }
+        }
+    }
+    assert!(
+        refused * 4 > places.len() * 3,
+        "premise, {what}: {refused} of {}",
+        places.len()
+    );
+    // The one form whose every page an open reads whatever it removes.
+    let read_whole = !cipher && value < 1000 && check == supdb::KeyCheck::AtOpen;
+    assert!(
+        read_whole || silent > 0,
+        "premise, {what}: an open that removes nothing leaves pages unread"
+    );
+    let mut both = merged.clone();
+    both.extend(inputs.clone());
+    lay(&both);
+    let db = Db::open(&d, opts(1000)).unwrap();
+    assert!(whole(&db), "{what}");
+    let (read, len) = (db.seal_waits().open_read_whole, len as u64);
+    let held = cipher || value > 1000;
+    assert!(
+        read <= len && (read * 4 > len * 3) == held && (read > 0) == held,
+        "{what}: {read} bytes read of an output of {len}"
+    );
+    drop(db);
+    let mut left = files();
+    left.retain(|n, _| is_segment(n) || is_index(n));
+    assert!(
+        inputs.keys().all(|n| !left.contains_key(n)),
+        "{what}: the inputs go once the output has read"
+    );
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// What a creation by the release v0.1.0 left that was killed ahead of its

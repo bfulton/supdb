@@ -1103,6 +1103,9 @@ pub(super) struct Shared {
     /// A test's cut point short of the limit (`Db::set_merge_cut_bytes`),
     /// zero for none: read by each merge as it starts.
     pub(super) merge_cut_bytes: AtomicUsize,
+    /// The partitions a store keeps in place of `JOIN_PARTS`, where not 0.
+    #[cfg(test)]
+    pub(super) join_parts: AtomicU64,
     /// A test's: armed (1), the next merge output's id is kept (2), and
     /// the output after it is named by it (`Shared::twin_id`): the files
     /// an older release's reserved ids left two outputs in, one id and one
@@ -1178,10 +1181,16 @@ pub(super) struct Shared {
     /// (`KeyCheck::AtFirstRead`), read by the seal's job from the state
     /// it already holds rather than captured beside it.
     pub(super) index_facts: bool,
-    /// What a scan the block cache did not serve asks of the store
-    /// (`merge_asks_of`), resolved at the open, so that a reader made at
-    /// every seal copies a byte rather than ask the options again (`cost`).
-    pub(super) merge_asks: u8,
+    /// What a read of a store with no partition, and a scan the block cache
+    /// did not serve, asks besides its count (`Reader::count_unshaped`), in
+    /// one byte, so that a store that asks nothing pays one test (`cost`):
+    /// `MERGE_ASKS_SHAPE` and `MERGE_ASKS_SHARE` as the options resolve them
+    /// at the open (`merge_asks_of`), and in `COPY_BITS` whether the reads
+    /// may ask for the segments of a flush answered ahead of their syncs from
+    /// memory (`Options::drain_lands_copied`): `COPY_OPEN` from the answer,
+    /// `COPY_ASKED` by the read that asks, which wakes the segment work, and
+    /// `COPY_SHUT` once it has looked or they are given.
+    pub(super) read_asks: std::sync::atomic::AtomicU8,
     /// The tables the writer has installed for the handles and the shared
     /// tables it has retired for its own (`Db::share`, `Db::unshare`), and
     /// the seals that chose the one writer's table for the next
@@ -1634,7 +1643,8 @@ pub(super) struct Shared {
     /// the segment work at the look that first finds the store short
     /// (`Options::forms_fit_when_short`), or a sweep with more to free than
     /// it does itself (`Freer::ready`); the writer's close marks it
-    /// closed and joins the thread, so a start after that is refused.
+    /// closed and joins the thread, so a start after that is refused, as
+    /// one after a crash is.
     pub(super) trimmer: std::sync::Mutex<TrimSlot>,
     pub(super) trim: std::sync::Mutex<Trim>,
     pub(super) trims: AtomicU64,
@@ -2353,7 +2363,11 @@ pub(super) fn start_trim_thread(
     let held = shared.clone();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = stop.clone();
-    let spawned = thread_named("supdb-trim").spawn(move || trim_loop(&held, &flag, stride));
+    // Counted: the last mapping of a merged segment goes here, and in a
+    // store of one file that looks at the room it leaves in the data file.
+    let builder = thread_named("supdb-trim");
+    let body = move || trim_loop(&held, &flag, stride);
+    let spawned = shared.life.thread(builder, body);
     if let Ok(handle) = spawned {
         let _ = shared.trim_thread.set(handle.thread().clone());
         slot.trimmer = Some(Trimmer {
@@ -2729,20 +2743,33 @@ pub(super) struct RetireList<T> {
     /// `later-sweep`).
     pub(super) asks: crate::sync::AtomicU64,
     /// A pin that held every item the last sweep put back, by its slot and
-    /// its epoch, one that had no end (`Slot::upto`); `usize::MAX` as the
-    /// slot before any has. What is retired after is retired past it too,
-    /// so while it stands with no end there is nothing in the list to free,
-    /// but for an item it does not hold that came late to the list: that one
-    /// waits for the pin to go, whose holder sweeps. A sweep counted beside
-    /// another says none, since it has a part of the list. A sweep that
-    /// finds the pin standing (`PinTable::stands`) leaves the list as it is:
-    /// read whole at every operation's end, a list a long read holds cost
-    /// each operation what every publish since the read began had left in
-    /// it. Two words, which
-    /// two sweeps may write one of each: whatever they name stands with no
-    /// end when it is believed.
-    pub(super) kept_by: crate::sync::AtomicUsize,
-    pub(super) kept_past: crate::sync::AtomicU64,
+    /// its epoch (`kept_pin`); `KEPT_BY_NONE` where there was no one such
+    /// pin. A sweep that finds it standing (`RetireList::kept_stands`)
+    /// leaves the list as it is: read whole at every operation's end, a list
+    /// a long read holds cost each operation what every publish since the
+    /// read began had left in it. A sweep counted beside another says none,
+    /// since it has a part of the list.
+    pub(super) kept_by: crate::sync::AtomicU64,
+    /// What the pin has to be to be believed. `REACHED_OPEN` asks for one
+    /// with no end (`Slot::upto`): what is retired after is retired past it
+    /// too, so while it stands so there is nothing in the list to free, but
+    /// for an item it does not hold that came late to the list: that one
+    /// waits for the pin to go, whose holder sweeps. For a pin with an end
+    /// it is the latest epoch an item kept was published at, and how many
+    /// the sweep put back (`kept_list`), since the end says nothing of an
+    /// item that has come since: the list is left while it is as long. As
+    /// many are the same ones: an item goes by a sweep, past the pin that
+    /// held it, or by `take_back`, which unsays this.
+    ///
+    /// Two words, which two sweeps may write one of each. Whatever pin they
+    /// name is asked for as it stands when it is believed; and two sweeps
+    /// that each have a part of the list each name a length short of it,
+    /// until the one counted first has read the list again.
+    ///
+    /// Where more pins than one keep it, the length alone is said, and a
+    /// sweep that finds as many, each held as it was, puts them back as it
+    /// took them (`RetireList::kept_apart`).
+    pub(super) kept_to: crate::sync::AtomicU64,
     /// Told of an item a sweep finds no pin holds but snapshots' with an
     /// end (`Pins::ended`): what a snapshot does not read of it is given up
     /// there (`RetireList::of_states`).
@@ -2821,9 +2848,38 @@ pub(super) struct RetireNode<T> {
     pub(super) by: (usize, u64),
     /// Whether that pin stood at the look of the sweep in progress.
     pub(super) stood: bool,
+    /// Whether that pin had an end as it was found (`Slot::upto`).
+    pub(super) ended: bool,
     /// Held to be dropped, or taken back (`RetireList::take_back`).
     pub(super) _item: T,
     pub(super) next: *mut RetireNode<T>,
+}
+
+/// How many low bits of `RetireList::kept_by` are the slot, and of
+/// `RetireList::kept_to` the length; an epoch lies above them.
+const KEPT_BITS: u32 = 16;
+const KEPT_LOW: u64 = (1 << KEPT_BITS) - 1;
+
+/// `RetireList::kept_by` of no pin.
+pub(super) const KEPT_BY_NONE: u64 = u64::MAX;
+
+/// `low` and `epoch` as one word, or all ones where either has no room there.
+fn kept_word(epoch: u64, low: usize) -> u64 {
+    if low as u64 >= KEPT_LOW || epoch > u64::MAX >> KEPT_BITS {
+        return u64::MAX;
+    }
+    epoch << KEPT_BITS | low as u64
+}
+
+/// `RetireList::kept_by` of the pin of a slot at an epoch.
+pub(super) fn kept_pin((slot, at): (usize, u64)) -> u64 {
+    kept_word(at, slot)
+}
+
+/// `RetireList::kept_to` of a list of `len` items, the last published at
+/// `born`, or `REACHED_OPEN` where the word has no room for it.
+pub(super) fn kept_list(born: u64, len: usize) -> u64 {
+    kept_word(born, len)
 }
 
 impl<T> RetireNode<T> {
@@ -2834,6 +2890,7 @@ impl<T> RetireNode<T> {
             epoch: 0,
             by: (usize::MAX, 0),
             stood: false,
+            ended: false,
             _item: item,
             next: std::ptr::null_mut(),
         }))
@@ -2935,8 +2992,8 @@ impl<T> RetireList<T> {
             found_taken: crate::sync::AtomicU64::new(0),
             len: crate::sync::AtomicUsize::new(0),
             asks: crate::sync::AtomicU64::new(0),
-            kept_by: crate::sync::AtomicUsize::new(usize::MAX),
-            kept_past: crate::sync::AtomicU64::new(0),
+            kept_by: crate::sync::AtomicU64::new(KEPT_BY_NONE),
+            kept_to: crate::sync::AtomicU64::new(REACHED_OPEN),
             #[cfg(feature = "testing")]
             taken_hold: std::sync::atomic::AtomicU8::new(0),
         }
@@ -3031,6 +3088,9 @@ impl<T> RetireList<T> {
             return None;
         }
         let mut p = self.head.swap(std::ptr::null_mut(), AtomicOrdering::SeqCst);
+        // With one gone and one come the list is as long and another list
+        // (`kept_to`).
+        self.kept_to.store(REACHED_OPEN, AtomicOrdering::Relaxed);
         let mut found = None;
         while !p.is_null() {
             // SAFETY: taken off the list by the swap, so this call's alone.
@@ -3218,29 +3278,41 @@ impl<T> RetireList<T> {
     /// tag of the items no such pin holds, so it can answer without one
     /// when a pin with no end is below that tag (`Readers::pins_for`).
     ///
-    /// A list whose every item one pin with no end holds is not taken while
-    /// that pin stands (`kept_by`). Asked after this sweep is counted, as
+    /// A list whose every item one pin holds is not taken while that pin
+    /// stands (`kept_by`). Asked after this sweep is counted, as
     /// the pins are read after it: of two leaves that each read the other's
     /// pin standing, the one counted later reads the other's unpin.
     pub(super) fn sweep(&self, pins: &impl PinTable) {
         self.sweep_taking(pins, |_| false, false);
     }
 
-    /// Whether the pin the last sweep kept everything by stands still, with
-    /// no end (`kept_by`).
+    /// Whether the pin the last sweep kept everything by stands still, and
+    /// holds the list as it is now (`kept_by`).
     #[inline]
     pub(super) fn kept_stands(&self, pins: &impl PinTable) -> bool {
         let by = self.kept_by.load(AtomicOrdering::Relaxed);
-        by != usize::MAX
-            && pins.stands(
-                by,
-                self.kept_past.load(AtomicOrdering::Relaxed),
-                REACHED_OPEN,
-            )
+        if by == KEPT_BY_NONE {
+            return false;
+        }
+        let to = self.kept_to.load(AtomicOrdering::Relaxed);
+        let (slot, at) = ((by & KEPT_LOW) as usize, by >> KEPT_BITS);
+        if to == REACHED_OPEN {
+            return pins.stands(slot, at, REACHED_OPEN);
+        }
+        pins.stands(slot, at, to >> KEPT_BITS) && to & KEPT_LOW == self.len() as u64
     }
 
-    /// Whether the pin the last sweep kept everything by stands still, with
-    /// no end: nothing in the list is to be freed (`kept_by`), and what it
+    /// Whether `took` items, each held as the last sweep left it, are what
+    /// that sweep put back and weigh nothing: read again they say what it
+    /// said, and go back as they came. Asked where no one pin answers for
+    /// them (`kept_by`), so of what several keep between them.
+    #[inline]
+    fn kept_apart(&self, took: usize) -> bool {
+        took > 1 && self.kept_to.load(AtomicOrdering::Relaxed) == took as u64 && self.waiting() == 0
+    }
+
+    /// Whether the pin the last sweep kept everything by stands still:
+    /// nothing in the list is to be freed (`kept_by`), and what it
     /// weighs is said as a sweep that read it would. A sweep a
     /// test is to hold with the list taken takes it.
     fn all_held(&self, pins: &impl PinTable) -> bool {
@@ -3325,7 +3397,7 @@ impl<T> RetireList<T> {
                 return true;
             }
             let mut lowest = u64::MAX;
-            let mut q = p;
+            let (mut q, mut end, mut took) = (p, p, 0);
             while !q.is_null() {
                 #[cfg(test)]
                 SWEPT_READ.with(|n| n.set(n.get() + 1));
@@ -3336,6 +3408,7 @@ impl<T> RetireList<T> {
                 if !n.stood {
                     lowest = lowest.min(n.epoch);
                 }
+                (end, took) = (q, took + 1);
                 q = n.next;
             }
             let found = (lowest != u64::MAX).then(|| pins.pins_for(lowest));
@@ -3344,6 +3417,15 @@ impl<T> RetireList<T> {
             }
             #[cfg(feature = "testing")]
             self.taken_held();
+            if found.is_none() && !asked && self.kept_apart(took) {
+                self.splice(p, end);
+                let now = self.asks.load(AtomicOrdering::SeqCst);
+                if now == said {
+                    return false;
+                }
+                said = now;
+                continue;
+            }
             let (mut first, mut last) = (std::ptr::null_mut(), std::ptr::null_mut());
             let (mut gone, mut freed) = (std::ptr::null_mut(), 0);
             let (mut kept, mut held) = (0, false);
@@ -3360,6 +3442,9 @@ impl<T> RetireList<T> {
             // epoch that has no end, with the pin asked of last.
             let (mut low, mut open) = (u64::MAX, (usize::MAX, u64::MAX));
             let mut asked_of = open;
+            // And how often the pin was another than the item's before, and
+            // the latest birth, and how many a pin with an end holds.
+            let (mut pins_met, mut top, mut ended) = (0, 0, 0);
             while !p.is_null() {
                 // SAFETY: taken off the list by the swap, so this sweep's
                 // alone.
@@ -3370,7 +3455,8 @@ impl<T> RetireList<T> {
                 let by = match &found {
                     Some(found) if !n.stood => {
                         let by = found.holds(n.born, n.epoch);
-                        if by.is_some() && found.ended(n.epoch) {
+                        n.ended = found.ended(n.epoch);
+                        if by.is_some() && n.ended {
                             (self.alone)(&n._item);
                         }
                         by
@@ -3390,8 +3476,11 @@ impl<T> RetireList<T> {
                             others += (self.weight)(&n._item);
                         }
                         low = low.min(n.epoch);
+                        top = top.max(n.born);
+                        ended += usize::from(n.ended);
                         if by != asked_of {
                             asked_of = by;
+                            pins_met += 1;
                             if by.1 < open.1 && pins.stands(by.0, by.1, REACHED_OPEN) {
                                 open = by;
                             }
@@ -3424,14 +3513,22 @@ impl<T> RetireList<T> {
             if first.is_null() {
                 return held;
             }
-            if open.1 < low {
-                // Of what this sweep took, which is the list only where no
-                // other sweep has a part of it: else none is said, and the
-                // next one asked for reads the list.
-                let alone = self.asks.load(AtomicOrdering::Relaxed) == said;
-                let by = if alone { open.0 } else { usize::MAX };
+            // Of what this sweep took, which is the list only where no other
+            // sweep has a part of it: else no pin with no end is said, and
+            // the next one asked for reads the list. What was said of a pin
+            // with an end may stand: it is true of the list it was said of,
+            // and believed of no other (`kept_to`).
+            let alone = self.asks.load(AtomicOrdering::Relaxed) == said;
+            let says = match () {
+                () if open.1 < low && !alone => Some((KEPT_BY_NONE, REACHED_OPEN)),
+                () if open.1 < low => Some((kept_pin(open), REACHED_OPEN)),
+                () if !alone || ended == 0 => None,
+                () if pins_met > 1 => Some((KEPT_BY_NONE, kept_list(0, kept))),
+                () => Some((kept_pin(asked_of), kept_list(top, kept))),
+            };
+            if let Some((by, to)) = says {
                 self.kept_by.store(by, AtomicOrdering::Relaxed);
-                self.kept_past.store(open.1, AtomicOrdering::Relaxed);
+                self.kept_to.store(to, AtomicOrdering::Relaxed);
             }
             self.splice(first, last);
             // Another sweep counted since this one's count found the list
@@ -3522,6 +3619,7 @@ pub(super) const REFUSE_AHEAD: u8 = 4;
 /// The segment work's own thread, made as the store is (`Db::go_away`):
 /// asked for ahead of the store by `REFUSE_AT_MAKING`.
 pub(super) const REFUSE_MAINT: u8 = 8;
+pub(super) const REFUSE_NAMES: u8 = 16;
 
 #[cfg(test)]
 thread_local! {
@@ -3896,6 +3994,21 @@ impl Shared {
         }
         stands.store(false, AtomicOrdering::Release);
         false
+    }
+
+    /// The trim thread told to end, and its slot closed so that nothing
+    /// starts it again; what is left of it, for whoever joins it.
+    pub(super) fn end_trimmer(&self) -> Option<Trimmer> {
+        let taken = {
+            let mut slot = self.trimmer.lock().unwrap_or_else(|e| e.into_inner());
+            slot.closed = true;
+            slot.trimmer.take()
+        }?;
+        taken.stop.store(true, AtomicOrdering::SeqCst);
+        if let Some(t) = self.trim_thread.get() {
+            t.unpark();
+        }
+        Some(taken)
     }
 
     /// The trim thread asked for a look at what the allocator holds free
