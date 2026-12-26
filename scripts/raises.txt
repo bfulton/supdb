@@ -811,3 +811,7 @@ tests/data/couplings.txt	src/db.rs sealed log/manifest test	14	17	cipher_holes: 
 tests/data/couplings.txt	src/db.rs vault::Place test	7	8	cipher_holes: a slot's place that no log has, or that its file ends short of, sealed under the store's key by hand
 tests/data/couplings.txt	src/db.rs sealed log/manifest code	16	17	a place a slot says is held to the sealed header's length before a walk of the log takes it
 tests/data/couplings.txt	src/db.rs vault::leave_unsynced test	0	3	the syncs of three tests' stores were most of what the tests took, and a sync is the door's to leave out: segment_walks' and snapshot_ends' stores and the inputs of a merge's two walks name their directory to it; none of them reads what a crash leaves
+tests/data/couplings.txt	src/db.rs cipher test	168	170	slot_words: every word of a slot sealed again under the store's key by the vault's seam
+tests/data/couplings.txt	src/db.rs crypt test	104	107	slot_words: every word of a slot sealed again under the store's key by the vault's seam
+tests/data/couplings.txt	src/db.rs vault::tests test	60	61	slot_words: every word of a slot sealed again under the store's key by the vault's seam
+tests/data/couplings.txt	src/db.rs vault::shown code	5	6	the open's refusal of a slot that names a segment ending past what it covers names the segment by its label under a cipher

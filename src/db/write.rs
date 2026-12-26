@@ -308,6 +308,29 @@ impl Db {
         }
     }
 
+    /// The end each segment the slot taken names (`names`) gives in its name
+    /// held to what the slot covers, `sealed`: every slot covers to the end
+    /// of every segment it names (`manifest_image`), so the log an open
+    /// replays from there holds nothing a segment does. One that covers less
+    /// would have its log read again over its segments, and one that ends
+    /// past it ranks above segments sealed after it.
+    pub(super) fn ends_refusal(
+        dir: &Path,
+        slot: &str,
+        sealed: u64,
+        names: &[String],
+    ) -> Result<()> {
+        let past = |n: &&String| Db::name_end_seq(n).is_some_and(|end| end > sealed);
+        match names.iter().find(past) {
+            Some(n) => Err(err(&format!(
+                "refused: the manifest slot {slot} covers the store up to sequence {sealed} and \
+                 names {}, which ends past it; nothing was removed",
+                vault::shown(dir, n)
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// The partitions the slot taken names held to tiling the key space, as
     /// every publish leaves them (`Maint::partitions_tile`): a read goes by
     /// their fences to the one that holds its key, so a set that leaves a
