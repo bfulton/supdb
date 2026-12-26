@@ -16,8 +16,9 @@ and what they get from it. A store or an input that shows it is best.
 - Memory unsafety reachable from the public API, from a store whose files
   were altered, or from an object handed to the browser reader. Accidental
   damage in a store's files is answered with an error, within
-  [what is checked](#what-is-checked). Files altered by someone who recomputes
-  the checksums may be answered with other data, but never with undefined
+  [what is checked](#what-is-checked). In a store in the clear, files altered
+  by someone who recomputes the checksums may be answered with other data, or
+  without a key the store holds and with no error, but never with undefined
   behaviour. A store under a cipher never takes altered bytes as its own.
 - A store under a cipher that leaves plaintext on the device, reuses a
   nonce, makes a key that can be guessed, or takes altered ciphertext as its

@@ -152,7 +152,6 @@ Blob::record_region_bytes	-	a fact a form file's build or the controller reads, 
 Blob::record_region_place	-	a fact a form file's build or the controller reads, once a build or a sample
 Blob::raw_read_span	-	a fact a form file's build or the controller reads, once a build or a sample
 Blob::hash_region_bytes	-	a fact a form file's build or the controller reads, once a build or a sample
-Blob::z_records_len	-	a fact a form file's build or the controller reads, once a build or a sample
 Blob::z_source_facts	-	a fact a form file's build or the controller reads, once a build or a sample
 Blob::key_at	-	the engine's reader of a segment: reached through Reader::read_all and Reader::scan, whose probes count what the engine inlines of it
 Blob::exts_at	-	the engine's reader of a segment: reached through Reader::read_all and Reader::scan, whose probes count what the engine inlines of it
@@ -162,7 +161,6 @@ Blob::ranges_for_many	-	the browser's plan of a read's ranges; not a plain store
 Blob::ranges_for_exts	-	the browser's plan; not a plain store's operation
 Blob::read_all	-	the engine's reader of a segment: reached through Reader::read_all and Reader::scan, whose probes count what the engine inlines of it
 Blob::read_all_hashed	-	the engine's reader of a segment: reached through Reader::read_all and Reader::scan, whose probes count what the engine inlines of it
-Blob::lookup_hashed	-	the engine's reader of a segment: reached through Reader::read_all and Reader::scan, whose probes count what the engine inlines of it
 Blob::key_hash	-	the hash a segment's open takes of its index once (`Seg::key_hash`), at no key or step of an operation
 Blob::prefetch_slot	-	an ask or a drop of the page cache, made out of core or at a build; a store in core makes none of them on an operation
 Blob::read_exts	-	the engine's reader of a segment: reached through Reader::read_all and Reader::scan, whose probes count what the engine inlines of it
@@ -204,8 +202,8 @@ Reader::delete	-	main #30: a write through a handle under the held log (Options:
 Reader::rmw	shared_rmw,shared_rmw_resized,shared_rmw_appended
 Reader::put_if	-	a write on condition through a handle under the held log (Options::shared_writers, share_on_write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put, as Reader::put
 Reader::delete_if	-	the same write's delete, as Reader::delete
-Db::put_if	-	a write on condition: a point read, which the read probes count through read_all, and Db::put's path past its pin, which work and land count through Db::put; no probe writes on condition
-Db::delete_if	-	the same write's delete: the point read, and Db::delete's path, which work counts
+Db::put_if	-	a write on condition: a look at the key's newest value (Reader::holds_newest), the gap, and Db::put's path past its pin, which work and land count through Db::put; no probe writes on condition
+Db::delete_if	-	the same write's delete: the same look, and Db::delete's path, which work counts
 Blob::key_row_crc	-	the row an ordered index is bound to, read at a segment's open and a merge input's, once a segment, at no key or step of an operation
 Blob::check_as_read	-	an opened segment's source made the checked one in place (KeyCheck::AtFirstRead), once a segment's open, at no key, entry, block or step of an operation
 Blob::verify_key_pieces	-	the segment work's verify ahead of the reads under KeyCheck::AtFirstRead, a batch at a time off every read's path, at no key, entry, block or step of an operation

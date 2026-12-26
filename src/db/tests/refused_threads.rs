@@ -298,45 +298,42 @@ fn a_scan_whose_builder_ahead_is_refused_answers() {
 #[test]
 fn a_seal_past_a_table_with_no_seal_is_refused() {
     for background in [true, false] {
-        for pending in [false, true] {
-            let what = format!("background {background}, pending {pending}");
-            let d = scratch("past");
-            let opts = Options {
-                sync: SyncPolicy::Always,
-                direct_ingest: false,
-                publish_in_background: background,
-                manifest_pending: pending,
-                memory_budget: Some(table_ends::ROOM),
-                ..Options::default()
-            };
-            let mut db = Db::create(&d, opts).unwrap();
-            for i in (0..100).rev() {
-                db.append(&key(i), b"A");
-            }
-            db.commit().unwrap();
-            {
-                let _op = db.op();
-                db.freeze().unwrap();
-            }
-            for i in (0..100).rev() {
-                db.append(&key(i), b"B");
-            }
-            db.commit().unwrap();
-            db.seal().unwrap();
-            let e = db.settle().expect_err(&what);
-            assert_eq!(e.kind(), crate::ErrorKind::Kept, "{what}: {e}");
-            assert!(e.to_string().contains("out of its order"), "{what}: {e}");
-            for i in 0..100 {
-                assert_eq!(values(&db, &key(i)), [b"A", b"B"], "{what}: live {i}");
-            }
-            drop(db);
-            let db = Db::open(&d, Options::default()).unwrap();
-            for i in 0..100 {
-                assert_eq!(values(&db, &key(i)), [b"A", b"B"], "{what}: reopened {i}");
-            }
-            drop(db);
-            let _ = std::fs::remove_dir_all(&d);
+        let what = format!("background {background}");
+        let d = scratch("past");
+        let opts = Options {
+            sync: SyncPolicy::Always,
+            direct_ingest: false,
+            publish_in_background: background,
+            memory_budget: Some(table_ends::ROOM),
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        for i in (0..100).rev() {
+            db.append(&key(i), b"A");
         }
+        db.commit().unwrap();
+        {
+            let _op = db.op();
+            db.freeze().unwrap();
+        }
+        for i in (0..100).rev() {
+            db.append(&key(i), b"B");
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        let e = db.settle().expect_err(&what);
+        assert_eq!(e.kind(), crate::ErrorKind::Kept, "{what}: {e}");
+        assert!(e.to_string().contains("out of its order"), "{what}: {e}");
+        for i in 0..100 {
+            assert_eq!(values(&db, &key(i)), [b"A", b"B"], "{what}: live {i}");
+        }
+        drop(db);
+        let db = Db::open(&d, Options::default()).unwrap();
+        for i in 0..100 {
+            assert_eq!(values(&db, &key(i)), [b"A", b"B"], "{what}: reopened {i}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 

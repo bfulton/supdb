@@ -14,6 +14,9 @@
 //! batch acknowledged on stdout once its commit returned. The parent kills
 //! it with SIGKILL after `ACKS` acknowledgements and records every one it
 //! read.
+//!
+//! `gen.rs <out> pending <clear|cipher>` makes a store of files under
+//! `manifest_pending` instead (`pending`), without an `expected.txt`.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -21,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use ring::aead::{Aad, LessSafeKey, Nonce, Tag, UnboundKey, AES_256_GCM};
-use supdb::{Db, Encryption, Options, StoreCipher};
+use supdb::{Db, Encryption, Options, StoreCipher, SyncPolicy};
 
 /// AES-256-GCM as v0.1.0's `tests/common` defines it.
 pub struct Gcm(LessSafeKey);
@@ -322,9 +325,43 @@ fn child(dir: &Path, one_file: bool, cipher_on: bool) -> ! {
     unreachable!()
 }
 
+/// A store under `manifest_pending`, of two lives, whose newest slot names
+/// its one segment pending and whose older slot names nothing. It ends by
+/// `abort`, with a commit in the log behind the segment.
+fn pending(dir: &Path, cipher_on: bool) -> ! {
+    // The first life's one commit takes the log past `seal_bytes`, and the
+    // log goes on in its next file: an open keeps the last one live.
+    let opts = |seal_bytes| Options {
+        sync: SyncPolicy::EveryN(1000),
+        manifest_pending: true,
+        direct_ingest: false,
+        compact: false,
+        ..options(false, cipher_on, seal_bytes)
+    };
+    let mut db = Db::create(dir, opts(3000)).unwrap();
+    for i in 0..60 {
+        db.put(format!("sealed{i:03}").as_bytes(), &val("s", i));
+    }
+    db.commit().unwrap();
+    drop(db);
+    let mut db = Db::open(dir, opts(1 << 20)).unwrap();
+    db.seal().unwrap();
+    while dir.join("wal-00000000").exists() {
+        std::thread::yield_now();
+    }
+    db.put(b"logged", b"behind the segment");
+    db.commit().unwrap();
+    std::process::abort();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let out = PathBuf::from(&args[1]);
+    if args[2] == "pending" {
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        pending(&out.join("store"), args[3] == "cipher");
+    }
     let one_file = match args[2].as_str() {
         "files" => false,
         "onefile" => true,

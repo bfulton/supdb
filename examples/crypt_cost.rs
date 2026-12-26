@@ -297,7 +297,7 @@ fn main() {
             ),
         ];
         for s in shifts {
-            let stored = || unsafe { MmapBytes::open(&enc(s)) }.unwrap();
+            let stored = || unsafe { MmapBytes::open(enc(s)) }.unwrap();
             let nothing = ReadOptions { keep_bytes: 0 };
             results.push(arm(
                 &|| Blob::open(Encrypted::open_with(stored(), gcm(), &nothing).unwrap()).unwrap(),
@@ -367,7 +367,7 @@ fn main() {
             ),
         );
         for s in shifts {
-            let (path, stored) = (enc(s), || unsafe { MmapBytes::open(&enc(s)) }.unwrap());
+            let (path, stored) = (enc(s), || unsafe { MmapBytes::open(enc(s)) }.unwrap());
             row(
                 &format!("enc-copy@{s}"),
                 cold(

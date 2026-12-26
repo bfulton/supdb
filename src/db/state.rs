@@ -1,5 +1,33 @@
 //! The one state a reader takes, the structures the writer and the segment work
 //! share, and the lists that free what a state replaced.
+//!
+//! A thing is kept while somebody can still reach it, in three steps, each of
+//! which takes the epoch on by one or reads it, sequentially consistent
+//! (`loom_models` explores them):
+//!
+//! 1. *Published.* The epoch is taken before the publish (`Readers::birth`):
+//!    whoever finds the thing reads the epoch after that at no less. So a
+//!    snapshot, which reads the epoch once its state is loaded, ends no
+//!    sooner than anything it can reach was born
+//!    (`a_snapshots_end_is_gone_before_the_next_ones_pin`).
+//! 2. *Retired.* The epoch is taken once the thing is replaced
+//!    (`retire_in`): a pin at that epoch or later finds what replaced it. So
+//!    a sweep frees what no pin from before it reaches, by the pin's epoch
+//!    and, where it has one, its end
+//!    (`a_pin_holds_what_it_read_past_a_publish`).
+//! 3. *Swept.* By whoever retires it, by an engine thread's operation and a
+//!    snapshot's release at their end
+//!    (`a_snapshots_release_beside_a_quiet_sweep_leaves_nothing_behind`),
+//!    and by the thread that goes quiet last, which waits out the reads that
+//!    sweep nothing (`sweep_quiet_lists`,
+//!    `a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind`).
+//!
+//! What a word names that is replaced in place in a state that stands has no
+//! epoch a snapshot could compare (`REACHED_OPEN`): a snapshot's handle looks
+//! at it under a second pin, as any read
+//! (`a_snapshots_looks_at_what_is_replaced_in_place_hold_what_they_load`),
+//! and moved inside an operation it loads its next state with no end
+//! (`a_snapshot_taken_inside_an_operation_holds_its_own_state_alone`).
 
 use super::*;
 
@@ -88,6 +116,24 @@ mod raw_ahead_tests {
 /// kilobytes, and a walk past this much has the hardware's own stream.
 pub(super) const SCAN_RAW_AHEAD_CAP: usize = 16 << 10;
 
+/// The partitions of a segment set added up. A level-0 piece counts in
+/// neither: a piece sealed from updates holds keys a partition holds.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PartTotals {
+    pub(super) keys: usize,
+    pub(super) blocks: usize,
+}
+
+impl PartTotals {
+    pub(super) fn of(segs: &[std::sync::Arc<Seg>]) -> PartTotals {
+        let parts = segs.iter().take_while(|s| s.level > 0);
+        parts.fold(PartTotals::default(), |t, s| PartTotals {
+            keys: t.keys + s.blob.keys(),
+            blocks: t.blocks + s.blocks(),
+        })
+    }
+}
+
 /// What a reader reads: the store as of a publish. The writer builds a
 /// new one at every seal, join, merge or freeze and swaps it in whole,
 /// so a reader that loaded the old one keeps it, unchanged, until its
@@ -112,6 +158,16 @@ pub(super) struct State {
     /// are keyed by, so either is rebuilt when the segments or the
     /// memtables change under it.
     pub(super) gen: u64,
+    /// The generation of the last publish that changed what a block's form
+    /// is made of, the partitions, the pieces or the tables: every publish
+    /// but one of the segment work's over the segments that stood, by
+    /// identity and in their places, as a return to the plain mapping is
+    /// (`Maint::key_check_return`). What the builder ahead's forms are held to (`Ahead::gen`).
+    pub(super) forms_gen: u64,
+    /// The epoch the state was published at (`Db::swap_state`): a
+    /// snapshot whose end is short of it (`Slot::upto`) holds an older
+    /// state and cannot reach this one.
+    pub(super) born: u64,
     /// The live tables before `mem` over the store's life: bumped by
     /// every publish that replaces the live table -- a freeze, a switch,
     /// a landing that empties a handed one -- so the writer's upkeep can
@@ -140,29 +196,34 @@ pub(super) struct State {
     /// segments there measured 5% of an in-core scan. Refreshed by
     /// `sort_segs`, which every mutation of `segs` already ends with.
     pub(super) mean_key_bytes: usize,
-    /// The partitions' bytes on disk, refreshed with the segment set: what
-    /// a merge rewrites, and what the seal was sized against before
-    /// `data_bytes`.
-    pub(super) store_bytes: u64,
     /// The partitions' key and value bytes (`Seg::data`), refreshed with
     /// the segment set: what the seal is sized against, so the cadence
     /// does not move when the record format changes the file's density.
     pub(super) data_bytes: u64,
+    /// The partitions' keys and blocks (`PartTotals`), refreshed with the
+    /// segment set: a commit, a pass and a scan ask for them, and a walk of
+    /// the partitions there is a price that grows with the store.
+    pub(super) part_totals: PartTotals,
     /// Whether every level-0 piece is aligned to a partition -- its fence
-    /// one partition's -- so a read finds the pieces over its key by
-    /// binary search instead of a walk over all of them; see
-    /// `pieces_over`. Refreshed by `sort_segs`.
+    /// one partition's -- and with it which order the pieces of `segs` have
+    /// (`sort_segs`, which refreshes it): by range and then by age, or by
+    /// age alone.
     pub(super) l0_aligned: bool,
     /// How many of `segs` are partitions, which sort first.
     pub(super) parts: usize,
-    /// Each partition's run of pieces in `segs[parts..]`, by the
-    /// partition's place, where every piece is aligned to one
-    /// (`l0_aligned`); empty where no piece stands or one is unaligned,
-    /// and then a read consults them all. What `pieces_aligned_over`
-    /// finds by two searches of the pieces, taken once where the segments
-    /// are published (`State::placing`) for the point read that asks at
-    /// every key (`pieces_placed`, `Reader::read_placed`).
+    /// Each partition's run of pieces, by the partition's place: in
+    /// `segs[parts..]` where every piece is aligned to one (`l0_aligned`),
+    /// and in `placed` otherwise; empty where no piece stands or no
+    /// partition does, and then a read consults every piece there is.
+    /// Taken once where the segments are published (`State::placing`) for
+    /// the point read that asks at every key (`pieces_placed`,
+    /// `Reader::read_placed`).
     pub(super) piece_runs: Vec<(u32, u32)>,
+    /// The pieces that meet each partition's range, oldest first, one
+    /// partition's after another's, where a piece is aligned to none: such
+    /// a piece is in the run of every partition it meets. Empty where every
+    /// piece is aligned.
+    pub(super) placed: std::sync::Arc<[std::sync::Arc<Seg>]>,
     /// The upper fence of every partition but the last, which has none,
     /// as a word and a length (`fence_word`), for the point read's search
     /// (`State::part_of`); empty where a
@@ -195,12 +256,11 @@ pub(super) struct State {
     pub(super) layout: Vec<u64>,
     /// The canonical block forms of this state, a slot per
     /// block of every partition, null where none is installed; see
-    /// `CanonicalForm`.
+    /// `CanonicalForm`. A slot that has held one never goes back to null
+    /// while its state stands: a scan reads `forms_complete` once, at its
+    /// start, and takes a null slot after it for a block with no unsealed
+    /// key. What is taken back leaves a mark (`Reader::publish_marker`).
     pub(super) forms: Vec<Box<[AtomicPtr<CanonicalForm>]>>,
-    /// Whether the forms were carried into the state that
-    /// replaced this one, which owns them from then on: a retired state
-    /// whose forms moved frees none of them.
-    pub(super) forms_moved: std::sync::atomic::AtomicBool,
     /// This state's sorted unsealed keys, built by whichever
     /// handle wanted them first and adopted by the rest. A handle that
     /// builds its own sorts every unsealed key: at a hundred thousand
@@ -208,7 +268,7 @@ pub(super) struct State {
     /// builder's thread and the reading thread sorted the same 63,242
     /// keys inside one pass. The pointer is an `Arc` this state owns, so
     /// a handle adopts by cloning it under its pin; a swap retires the
-    /// reference the state gives up past every reader pinned before it,
+    /// reference the state gives up past every pin that reaches it,
     /// since a handle can be between the load and the clone. It only
     /// ever moves forward, to a snapshot over more of the memtable.
     pub(super) snap: AtomicPtr<Snapshot>,
@@ -269,6 +329,7 @@ pub(super) static NEWER_FORM: Cached = Cached::Wide(WideBlock {
     rent_keys: 0,
     heavy: false,
     short: false,
+    counted_by: CountedBy::new(),
 });
 
 /// A block form the writer keeps current at every commit,
@@ -343,7 +404,7 @@ impl State {
             if self.forms[q].len() != next.forms[p].len() {
                 continue;
             }
-            let rebased = !std::sync::Arc::ptr_eq(&self.segs[q], &next.segs[p]);
+            let rebased = self.segs[q].blob.id() != next.segs[p].blob.id();
             rebases += u64::from(rebased);
             for (b, slot) in self.forms[q].iter().enumerate() {
                 let ptr = slot.load(AtomicOrdering::Acquire);
@@ -367,6 +428,7 @@ impl State {
                         rent_keys: 0,
                         heavy: false,
                         short: false,
+                        counted_by: CountedBy::new(),
                     }))
                 } else {
                     form.clone()
@@ -390,21 +452,58 @@ impl State {
     }
 }
 
-impl Drop for State {
-    fn drop(&mut self) {
-        // A state is freed past every reader pinned before its
-        // retirement, so nothing walks its forms now. Carried into the
-        // next state, they are its to free.
-        if self.forms_moved.load(AtomicOrdering::Relaxed) {
-            self.forms.clear();
-        }
-        for slot in self.forms.iter().flat_map(|f| f.iter()) {
-            let p = slot.load(AtomicOrdering::Relaxed);
-            if !p.is_null() {
-                // SAFETY: installed by the writer, owned by the state since.
-                drop(unsafe { Box::from_raw(p) });
+impl State {
+    /// What of a state no pin holds takes long to free, handed over where it
+    /// is past `room`, what is left of what its sweep frees itself
+    /// (`FREED_HERE`), and taken off that where it is not: its forms, and
+    /// the segments that go with it, whose files a merge has unlinked and
+    /// whose last mapping gives their blocks back to the device. Nothing is
+    /// left once a state's went over, so a segment two states of a sweep
+    /// hold goes over with both and is never the sweep's to let go last. The
+    /// tables go with the state: a table's blocks are the next table's.
+    pub(super) fn hand_parts(&mut self, freer: &Freer, room: &mut usize) {
+        #[cfg(test)]
+        PARTS_READ.with(|n| n.set(n.get() + 1));
+        let bytes = self.forms_bytes.load(AtomicOrdering::Relaxed);
+        // Its second hold on the pieces first, or none reads as its last.
+        self.placed = Default::default();
+        if *room > 0 {
+            let last = |s: &&std::sync::Arc<Seg>| std::sync::Arc::strong_count(s) == 1;
+            let segs = self.segs.iter().filter(last).map(|s| s.file_bytes());
+            let cost = bytes.saturating_add(segs.sum::<u64>() as usize);
+            if cost < *room {
+                *room -= cost;
+                return;
             }
         }
+        if !freer.ready() {
+            return;
+        }
+        *room = 0;
+        let parts = StateParts {
+            forms: StateForms(std::mem::take(&mut self.forms)),
+            #[cfg(feature = "testing")]
+            bytes,
+            _segs: std::mem::take(&mut self.segs),
+        };
+        freer.states.hand(RetireNode::alone(parts), freer);
+    }
+}
+
+/// What a state hands over of itself (`State::hand_parts`): its forms, of
+/// `bytes` for a test's census, and its segments.
+pub(super) struct StateParts {
+    pub(super) forms: StateForms,
+    #[cfg(feature = "testing")]
+    pub(super) bytes: usize,
+    pub(super) _segs: Vec<std::sync::Arc<Seg>>,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        // A state is freed past every pin that reaches it
+        // (`Pins::holds`), so nothing walks its forms now.
+        drop(StateForms(std::mem::take(&mut self.forms)));
         let p = self.snap.load(AtomicOrdering::Relaxed);
         if !p.is_null() {
             // SAFETY: published into this state, which has owned the
@@ -414,8 +513,24 @@ impl Drop for State {
     }
 }
 
-/// What every handle on one store shares: the state, the reader table
-/// the writer frees against, and the mappings' advice mode.
+/// A state's published forms, its slots, on their way to being freed: past
+/// every pin that reaches the state.
+pub(super) struct StateForms(pub(super) Vec<Box<[AtomicPtr<CanonicalForm>]>>);
+
+impl Drop for StateForms {
+    fn drop(&mut self) {
+        for slot in self.0.iter().flat_map(|f| f.iter()) {
+            let p = slot.load(AtomicOrdering::Relaxed);
+            if !p.is_null() {
+                #[cfg(test)]
+                FORMS_FREED.with(|n| n.set(n.get() + 1));
+                // SAFETY: installed by the writer, owned by the state since.
+                drop(unsafe { Box::from_raw(p) });
+            }
+        }
+    }
+}
+
 /// The store-level word that says which form a read takes (`zselect`):
 /// `GATE_RAW`, `GATE_CENSUS` or `GATE_Z`, pinned at the raw form by
 /// `ZPages::Off` and at the compact form by `ZPages::Always`, and moved by
@@ -430,8 +545,11 @@ impl Drop for State {
 /// to sleep takes the slow path it takes for any other gate, and wakes the
 /// thread there (`Reader::wake_idle_work`), at no instruction a read pays
 /// while the thread is awake. That read writes the line once a sleep.
+///
+/// Beside it, the stretches of the compact form serving so far, one begun
+/// at each move of the gate to the form (`ZGate::stretch`).
 #[repr(align(128))]
-pub(super) struct ZGate(pub(super) std::sync::atomic::AtomicU8);
+pub(super) struct ZGate(pub(super) std::sync::atomic::AtomicU8, AtomicU64);
 
 /// `ZGate`'s words: the raw gate with the segment work asleep, the raw
 /// gate, and the compact form's.
@@ -457,16 +575,14 @@ pub(super) const ZGATE_Z: u8 = zselect::GATE_Z + 1;
 /// sleeps on a snapshot (`sweep_quiet_lists`): set after the pin and cleared
 /// before the unpin. Here and not in the slot, whose four lines are full.
 ///
-/// And the bytes a caller's handle in the slot holds in built blocks
-/// (`Reader::set_cache_bytes`), which the others read where one of them
-/// decides to build or shed (`Reader::others_bytes`): kept by the one that
-/// builds, so that handles building side by side write no line in common.
+/// And the reads and scans the handle made over a store with pieces and no
+/// partition (`Options::adaptive_shape`, `Reader::merge_asked`).
 #[repr(align(128))]
 pub(super) struct WriteCount {
     pub(super) count: AtomicU64,
     pub(super) writing: crate::sync::AtomicBool,
     pub(super) snapshot: std::sync::atomic::AtomicBool,
-    pub(super) built: AtomicUsize,
+    pub(super) unshaped: AtomicU64,
 }
 
 impl WriteCount {
@@ -475,17 +591,18 @@ impl WriteCount {
             count: AtomicU64::new(0),
             writing: crate::sync::AtomicBool::new(false),
             snapshot: std::sync::atomic::AtomicBool::new(false),
-            built: AtomicUsize::new(0),
+            unshaped: AtomicU64::new(0),
         }
     }
 }
 
 impl ZGate {
     pub(super) fn new(zpages: ZPages) -> ZGate {
-        ZGate(std::sync::atomic::AtomicU8::new(match zpages {
+        let word = match zpages {
             ZPages::Always => ZGATE_Z,
             ZPages::Off | ZPages::Auto => ZGATE_RAW,
-        }))
+        };
+        ZGate(std::sync::atomic::AtomicU8::new(word), AtomicU64::new(0))
     }
 
     /// The gate (`zselect::GATE_*`), the raw one while the segment work
@@ -513,13 +630,27 @@ impl ZGate {
         self.word() <= ZGATE_RAW
     }
 
+    /// The gate moved, by the controller's tick alone or a test's seam. A
+    /// move to the compact form begins a stretch, counted before the gate
+    /// shows it.
     pub(super) fn store(&self, gate: u8) {
+        if gate == zselect::GATE_Z && !self.is_z() {
+            self.1.fetch_add(1, AtomicOrdering::Relaxed);
+        }
         self.0.store(gate + 1, AtomicOrdering::Release);
     }
 
+    /// The stretch of the compact form serving now, or the last there was:
+    /// what a handle's count of the pages it touched is a count of
+    /// (`Reader::zfootprint_track`), since a handle that did nothing while
+    /// the raw form served in between has not seen its stretch end.
+    pub(super) fn stretch(&self) -> u64 {
+        self.1.load(AtomicOrdering::Relaxed)
+    }
+
     /// The segment work's, as it goes to sleep with no deadline: the raw
-    /// gate marked so, and false under any other gate, under which the
-    /// thread does not sleep so.
+    /// gate marked so, and false under any other gate, whose reads wake the
+    /// thread by its flag alone (`Maint::fall_asleep`).
     pub(super) fn sleep(&self) -> bool {
         self.0
             .compare_exchange(
@@ -557,12 +688,14 @@ pub(super) fn z_drop_now(opts: &Options, shared: &Shared) -> bool {
 
 /// Whether `ZPages::Auto` cannot run under these options and behaves as
 /// `Off`: the controller's tick is the segment work's thread's, the cell a
-/// read follows is freed through the epoch, and the budget is read from
-/// the platform's files.
+/// read follows is freed through the epoch, and what it weighs -- the
+/// refaults beside the budget -- is read from Linux's files alone.
 pub(super) fn z_auto_inert(opts: &Options) -> bool {
     opts.zpages == ZPages::Auto && (!opts.publish_in_background || !cfg!(target_os = "linux"))
 }
 
+/// What every handle on one store shares: the state, the reader table
+/// the writer frees against, and the mappings' advice mode.
 pub(super) struct Shared {
     pub(super) state: crate::sync::AtomicPtr<State>,
     /// The cache a store under a cipher reads its files through
@@ -573,8 +706,9 @@ pub(super) struct Shared {
     /// The reader table: slots for reader handles, and the epoch the
     /// writer bumps at each publish.
     pub(super) readers: Readers,
-    /// States a publish replaced, freed once no reader is pinned before
-    /// the epoch each was retired at. The writer and the segment work
+    /// States a publish replaced, freed once no pin reaches them: none
+    /// older than the epoch each was retired at with an end past the epoch
+    /// it was published at (`Pins::holds`). The writer and the segment work
     /// both publish, so both push.
     pub(super) retired: RetireList<Box<State>>,
     /// Which form a read takes (`ZGate`).
@@ -598,17 +732,30 @@ pub(super) struct Shared {
     pub(super) raw_ahead: std::sync::atomic::AtomicBool,
     /// The out-of-core asks' counts (`AskCounts`), on a line of their own.
     pub(super) asks: AskCounts,
-    /// Which mode the segment mappings are in: `true` is `MADV_RANDOM`.
-    /// One flag for the whole store rather than one per segment, because
+    /// What the segment mappings are advised by, a bit each: whether the
+    /// store is in a phase of reads far apart (`ADVICE_FAR`), and whether
+    /// the page cache has room standing unused for the files such reads
+    /// bring in (`ADVICE_FILL`, `Maint::fill_look`). The mappings are
+    /// `MADV_RANDOM` in the first without the second (`advice_maps_random`),
+    /// and but for those left the kernel's advice (`Seg::near`): by a long scan
+    /// that walked them, or in a stretch of commits with nobody reading
+    /// (`Maint::quiet_look`).
+    /// One word for the whole store rather than one per segment, because
     /// the phase is a property of what the caller is doing and not of
-    /// which file answers; the mappings are shared, so the flag is.
-    pub(super) advice_random: std::sync::atomic::AtomicBool,
+    /// which file answers, and a read in the phase asks one word; and one
+    /// word for the two bits, since what a scan leaves a segment rests on
+    /// both.
+    pub(super) advice: std::sync::atomic::AtomicU8,
+    /// The segments long scans have left the kernel's advice, for the point
+    /// read that ends the phase to put back (`Reader::scan_enters`). Not
+    /// owned: one a merge retires goes when its states do.
+    pub(super) near: std::sync::Mutex<Vec<std::sync::Weak<Seg>>>,
     /// Canonical forms the writer replaced, each with the
-    /// epoch it was replaced at, freed once no reader is pinned at or
-    /// before that epoch.
+    /// epoch it was replaced at, freed once no pin older than that epoch
+    /// follows a word replaced in place (`Reader::reach`).
     pub(super) retired_forms: RetireList<RetiredForm>,
-    /// Snapshots a publish replaced, freed past every pinned
-    /// reader as the forms beside them are. Any handle may push here.
+    /// Snapshots a publish replaced, freed as the forms beside them are.
+    /// Any handle may push here.
     pub(super) retired_snaps: RetireList<RetiredSnap>,
     /// Scan snapshots built over this store's life, which is
     /// what publishing one is meant to bring down; for a test.
@@ -686,11 +833,11 @@ pub(super) struct Shared {
     pub(super) store_checks: std::sync::Arc<crate::flatindex::StoreChecks>,
     /// The bits every handle's two bytes take at its constructor's end
     /// (`Reader::paged_bits`): `ATTN_PAGED` where the store is under a
-    /// cipher (`pager`), and `ATTN_LAZY` where its open left pieces of its
-    /// segments' key sections to their reads (`KeyCheck::AtFirstRead`),
-    /// whose reads then end through the slow end that answers a piece's
-    /// failure. Set at the open; `ATTN_LAZY` goes once no segment's
-    /// pieces are left to its reads (`Maint::key_check_step`), and a
+    /// cipher (`pager`), and `ATTN_LAZY` where its open left a segment on
+    /// the checks of its key section (`KeyCheck::AtFirstRead`), whose
+    /// reads then end through the slow end that answers a piece's
+    /// failure. Set at the open; `ATTN_LAZY` goes once every segment is
+    /// returned to the plain mapping (`Maint::key_check_step`), and a
     /// handle then drops it at its next slow end (`Reader::lazy_end`).
     pub(super) attn_bits: std::sync::atomic::AtomicU8,
     /// The partitions the open walked for a record with no value, the slot
@@ -698,11 +845,6 @@ pub(super) struct Shared {
     /// ones that held one (`Seg::walk_bare`); see `Db::bare_walks`.
     #[cfg(feature = "testing")]
     pub(super) bare_walks: [AtomicU64; 2],
-    /// The pending segments the open read back whole before it took their
-    /// slot (`Db::pending_whole`), and of those the ones it opened under
-    /// its own check after; see `Db::pending_checks`.
-    #[cfg(feature = "testing")]
-    pub(super) pending_checks: [u64; 2],
     /// The pieces the open found below the fence their names give and
     /// widened (`Db::widen_below_fence`); see `Db::pieces_widened`.
     #[cfg(feature = "testing")]
@@ -721,14 +863,15 @@ pub(super) struct Shared {
     /// Form files taken out of their cells -- out of service after a page
     /// failed a check, and retired before the partition's is built again
     /// -- each under the epoch its retirement bumped, freed past every
-    /// pinned reader as the forms and the snapshots are; a reader that
+    /// pin that reaches the segment they were of; a reader that
     /// loaded the pointer before the take may be walking it.
     pub(super) retired_z: RetireList<RetiredZ>,
     /// Copies of partitions' heads given up where a form file came to
     /// serve the partition (`Options::heads_owned`), each under the epoch
-    /// its giving up bumped, freed past every pinned reader by the look
-    /// that gives them up (`Maint::z_heads_look`), on a later turn.
-    pub(super) retired_heads: RetireList<HeadsBuf>,
+    /// its giving up bumped, freed past every pin that reaches the segment
+    /// by the look that gives them up (`Maint::z_heads_look`), on a later
+    /// turn.
+    pub(super) retired_heads: RetireList<std::sync::Arc<HeadsBuf>>,
     /// Copies of heads made, copies given up, and of the copies made
     /// those made for a grant of the records' place alone, the model
     /// saying the raw form does not fit.
@@ -761,9 +904,10 @@ pub(super) struct Shared {
     /// segment work's, woken at each build's end.
     pub(super) z_finish_wakers: Wakers<8>,
     /// Who waits for the front seal's next phase (`Maint::join_seal`,
-    /// `Maint::drain_readable`): the thread holding the segment work,
+    /// `Maint::drain_early`): the thread holding the segment work,
     /// the writer's inline or its own. Woken where the seal's segments
-    /// are named and at its thread's end (`SealReadable`).
+    /// are in place, where they are synced and at its thread's end
+    /// (`SealReadable`).
     pub(super) seal_wakers: Wakers<2>,
     /// Who waits for room in the frozen list or for its handed table's
     /// landing (`Db::land_seal`, `Db::take_fresh_mem`): the writer, woken
@@ -776,6 +920,13 @@ pub(super) struct Shared {
     /// end: the second form's settle (`MaintAsk::ZSettle`), woken at each
     /// job's end.
     pub(super) z_job_wakers: Wakers<2>,
+    /// A settle's wait for what was handed over to be let go of
+    /// (`Shared::let_go`), woken past the frees (`Shared::free_given`).
+    pub(super) given_wakers: Wakers<1>,
+    /// A test's: the builder's next build (1) or warm (2) panics as it
+    /// starts (`ZJobEnd::panics`).
+    #[cfg(test)]
+    pub(super) panic_zjob: std::sync::atomic::AtomicU8,
     /// A test's: the next build at a merge's finish panics as it starts.
     #[cfg(test)]
     pub(super) panic_finish: std::sync::atomic::AtomicBool,
@@ -816,6 +967,11 @@ pub(super) struct Shared {
     /// as the store goes, which `ahead_hold` holds no builder through.
     #[cfg(test)]
     pub(super) ahead_gate: std::sync::Arc<std::sync::Mutex<()>>,
+    /// A test's: the merges the segment work has gone to join (`join_merge`).
+    #[cfg(test)]
+    pub(super) joins_begun: AtomicUsize,
+    #[cfg(all(test, feature = "cipher"))]
+    pub(super) grace_hold: std::sync::Arc<GraceHold>,
     /// A test's: the trim's thread passes this as it ends.
     #[cfg(test)]
     pub(super) trim_gate: std::sync::Arc<std::sync::Mutex<()>>,
@@ -848,9 +1004,9 @@ pub(super) struct Shared {
     /// file they install at once (`Options::zpages_stride_trust_built`). Taken by that attach, and
     /// held to the live partitions' names as the codings' record is
     /// (`Maint::z_take_finish_codings`), since a file whose partition a
-    /// merge retired never reaches it. A later attach of the same file, a
-    /// promotion's or a way back from a release, checks its pages as any
-    /// re-attach of a file this process installed does.
+    /// merge retired never reaches it. A later attach of the same file, on
+    /// the way back from a release, checks its pages as any re-attach of a
+    /// file this process installed does.
     pub(super) z_left_seals: std::sync::Mutex<std::collections::HashMap<String, u32>>,
     /// A test's: the next form file build fails as a write error would.
     pub(super) fail_zbuild: std::sync::atomic::AtomicBool,
@@ -885,9 +1041,9 @@ pub(super) struct Shared {
     /// or a rename is durable, with the sequence that manifest carries,
     /// and never with the one a readable landing has only published
     /// (`Maint::note_covered`). The writer drops the frames its log
-    /// holds below it (`Db::log_trim`, `SyncPolicy::Explicit`). Zero
-    /// until this process has made a manifest durable: the one the open
-    /// read may have been in the page cache alone.
+    /// holds below it (`Db::log_trim`, `SyncPolicy::Explicit`). An
+    /// open begins it at what the slot it took covers, which it synced; a
+    /// creation at zero.
     pub(super) log_covered: AtomicU64,
     /// Patches that found the form shared with a published copy and had
     /// to copy it before writing (`Arc::make_mut` on a shared form).
@@ -945,12 +1101,20 @@ pub(super) struct Shared {
     pub(super) merge_ahead_bytes: AtomicU64,
     /// The syncs merge writers made behind them (`SegmentOptions::sync_ahead`).
     pub(super) merge_syncs: AtomicU64,
+    /// The most bytes of blocks or records one seal's or merge's writer
+    /// held in memory at once (`SegmentWriter::held_most`), and the times
+    /// they went from holding the one to the other.
+    pub(super) writer_held: AtomicU64,
+    pub(super) writer_turns: AtomicU64,
     /// The outputs a merge ended ahead of a key whose record could take
     /// them past the key section's limit (`Emitter::cut`).
     pub(super) merge_cap_cuts: AtomicU64,
     /// A test's cut point short of the limit (`Db::set_merge_cut_bytes`),
     /// zero for none: read by each merge as it starts.
     pub(super) merge_cut_bytes: AtomicUsize,
+    /// The partitions a store keeps in place of `JOIN_PARTS`, where not 0.
+    #[cfg(test)]
+    pub(super) join_parts: AtomicU64,
     /// A test's: armed (1), the next merge output's id is kept (2), and
     /// the output after it is named by it (`Shared::twin_id`): the files
     /// an older release's reserved ids left two outputs in, one id and one
@@ -982,9 +1146,11 @@ pub(super) struct Shared {
     /// its own apart (`Reader::mode_note`).
     pub(super) mode_scans: AtomicU64,
     pub(super) mode_points: AtomicU64,
-    /// Handles the caller made and still holds: who the forms are
-    /// published for.
+    /// Handles the caller made and still holds.
     pub(super) live_handles: AtomicUsize,
+    /// Of those, the ones that have scanned: whom the forms are published
+    /// for (`Reader::publishing`).
+    pub(super) scan_handles: AtomicUsize,
     /// The caller's handles that keep block tables: the live ones less
     /// those claimed past the cache's budget (`Reader::tables_refused`),
     /// which make none for their lives. What is kept or made for the
@@ -1001,11 +1167,6 @@ pub(super) struct Shared {
     /// Each reader slot's count of the shared writes its handles asked,
     /// by the slot's index (`WriteCount`).
     pub(super) write_counts: Grown<WriteCount>,
-    /// One past the highest slot a caller's handle has claimed, which the
-    /// sum over the handles' blocks walks to (`Shared::handles_bytes`): a
-    /// claim takes the lowest slot free, so it is about as many as the most
-    /// handles the caller held at once.
-    pub(super) slots_claimed: AtomicUsize,
     /// The writes of the handles that have left `writer_slots`, added
     /// under its lock as each leaves, so that what `handle_writes` sums
     /// never goes down.
@@ -1029,10 +1190,16 @@ pub(super) struct Shared {
     /// (`KeyCheck::AtFirstRead`), read by the seal's job from the state
     /// it already holds rather than captured beside it.
     pub(super) index_facts: bool,
-    /// What a scan the block cache did not serve asks of the store
-    /// (`merge_asks_of`), resolved at the open, so that a reader made at
-    /// every seal copies a byte rather than ask the options again (`cost`).
-    pub(super) merge_asks: u8,
+    /// What a read of a store with no partition, and a scan the block cache
+    /// did not serve, asks besides its count (`Reader::count_unshaped`), in
+    /// one byte, so that a store that asks nothing pays one test (`cost`):
+    /// `MERGE_ASKS_SHAPE` and `MERGE_ASKS_SHARE` as the options resolve them
+    /// at the open (`merge_asks_of`), and in `COPY_BITS` whether the reads
+    /// may ask for the segments of a flush answered ahead of their syncs from
+    /// memory (`Options::drain_lands_copied`): `COPY_OPEN` from the answer,
+    /// `COPY_ASKED` by the read that asks, which wakes the segment work, and
+    /// `COPY_SHUT` once it has looked or they are given.
+    pub(super) read_asks: std::sync::atomic::AtomicU8,
     /// The tables the writer has installed for the handles and the shared
     /// tables it has retired for its own (`Db::share`, `Db::unshare`), and
     /// the seals that chose the one writer's table for the next
@@ -1059,10 +1226,17 @@ pub(super) struct Shared {
     pub(super) writer_forms_off: std::sync::atomic::AtomicBool,
     /// Whether the writer's last commit came after no read at all since
     /// the commit before, no read having come since: what lets a third
-    /// merge start (`Options::merge_parallel_quiet`). Set by the writer's
+    /// merge start (`Options::merge_parallel_quiet`), and of a step of the
+    /// controller, beside `commits_read`, whether nobody read in it
+    /// (`Maint::z_loading`). Set by the writer's
     /// commit and cleared by the first read through the writer or a
     /// handle (`Reader::note_read`).
     pub(super) write_quiet: std::sync::atomic::AtomicBool,
+    /// The writer's commits that found a read since the commit before
+    /// (`Db::note_read_mode`), by the writer alone. `write_quiet` is of the
+    /// last two commits, and a reader slower than they come reads between
+    /// two of many.
+    pub(super) commits_read: AtomicU64,
     /// Blocks materialised, by a handle the caller made and by the
     /// engine's own. These were added to size what sharing the block
     /// tables between handles would be worth, the last structure thought
@@ -1109,9 +1283,9 @@ pub(super) struct Shared {
     /// queue, landed in the order they were handed -- a seal's WAL retires
     /// only after its own manifest, and the manifest's covered sequence is
     /// a maximum -- each in two phases: its segments published to readers
-    /// once its thread has them in place (`Maint::land_readable`), and the
-    /// manifest once their fsyncs are paid (`Maint::land_durable`), where
-    /// the seal is counted out. The writer waits for room in the frozen
+    /// once its thread has them in place and synced
+    /// (`Maint::land_readable`), and the manifest once the thread has
+    /// returned (`Maint::land_durable`), where the seal is counted out. The writer waits for room in the frozen
     /// list before its next freeze, not on this: a table a `sync` handed
     /// without a freeze (`Db::hand_tail`) is a seal in flight that holds
     /// no place in the list.
@@ -1126,6 +1300,10 @@ pub(super) struct Shared {
     /// still to be merged, read beside `in_merge`
     /// (`Db::merge_in_flight_bytes`).
     pub(super) in_merge_bytes: AtomicU64,
+    /// The merges put off for want of room, and the last one's code, zero
+    /// once a merge has landed since (`Stats::merges_put_off`).
+    pub(super) merges_put_off: AtomicU64,
+    pub(super) merge_put_off_for: std::sync::atomic::AtomicI32,
     /// Whether the store is short of memory: its partitions' raw bytes
     /// over the budget, as the segment work last looked
     /// (`Options::forms_fit_when_short`).
@@ -1133,17 +1311,19 @@ pub(super) struct Shared {
     /// A test's: bits under which a seal thread waits, so a test can hold
     /// the store at a point of the seal and ask what it sees there.
     /// `SEAL_HOLD_LANDING` holds it before its segments are renamed into
-    /// place, the frozen table still what reads see; `SEAL_HOLD_DURABLE`
-    /// between its two phases, the segments published and their fsyncs
-    /// not yet paid (`Db::hold_seal_landing`, `Db::hold_seal_durable`).
-    pub(super) seal_hold: std::sync::atomic::AtomicU8,
+    /// place, the frozen table still what reads see; `SEAL_HOLD_SYNC` once
+    /// they are in place and before their syncs; `SEAL_HOLD_DURABLE`
+    /// between its two phases, the segments published and no manifest
+    /// naming them (`Db::hold_seal_landing`, `Db::hold_seal_sync`,
+    /// `Db::hold_seal_durable`).
+    pub(super) seal_hold: std::sync::atomic::AtomicU16,
     /// A test's: the instant a hold of `SEAL_HOLD_LANDING` lifts itself,
     /// where one was set with a bound (`Db::hold_seal_landing_until`), and
     /// whether one did (`Db::seal_landing_hold_expired`).
     #[cfg(feature = "testing")]
     pub(super) seal_landing_bound: std::sync::Mutex<(Option<std::time::Instant>, bool)>,
     /// A test's: the seal threads waiting at a hold of `SEAL_HOLD_LANDING`
-    /// (`Reader::seals_at_landing_hold`).
+    /// or `SEAL_HOLD_SYNC` (`Reader::seals_at_landing_hold`).
     #[cfg(feature = "testing")]
     pub(super) seals_at_landing: AtomicUsize,
     /// A test's: the clock of `Maint::failing` stopped while set: a range
@@ -1175,9 +1355,13 @@ pub(super) struct Shared {
     /// builder waits with the forms it has built in hand.
     #[cfg(feature = "testing")]
     pub(super) ahead_hold: std::sync::atomic::AtomicBool,
+    /// A builder ahead has come to `ahead_hold` and stands in it, past every
+    /// place it ends at by itself.
+    #[cfg(test)]
+    pub(super) ahead_stands: std::sync::atomic::AtomicBool,
     /// The segment work's failure is kept (`Shared::wedge`): a seal
     /// failed -- its landing, or the step that makes its segments durable,
-    /// before its readable landing or after it, or the presync of a
+    /// which comes before it, or the presync of a
     /// closing run's records -- or a manifest slot's write or fdatasync, or
     /// any other sync or barrier of the store's files (`vault::SyncFailed`).
     /// No seal lands from here until the store is reopened, and the
@@ -1196,6 +1380,14 @@ pub(super) struct Shared {
     /// replays every WAL the manifest does not cover and sweeps the
     /// segments it does not name.
     pub(super) seal_wedged: crate::sync::AtomicBool,
+    /// A drain was answered with its seal's segments in place and their
+    /// readable landing still to come (`Maint::drain_early`): set by the
+    /// segment work before the answer, and cleared by it at that landing. A
+    /// look at the store's segments waits for the landing or for the
+    /// queue's stop, after which none comes (`await_owed_landing`).
+    pub(super) landing_owed: std::sync::atomic::AtomicBool,
+    /// Who waits for it.
+    pub(super) owed_wakers: Wakers<2>,
     /// Why the queue stopped: the first failure's kind, and what failed and
     /// why in its own words, which the store's answer carries
     /// (`Shared::kept_err`).
@@ -1233,11 +1425,11 @@ pub(super) struct Shared {
     /// process saw return covered -- the open's, and while `slot_watching`
     /// is set the segment work's (`SlotWrite::synced`).
     pub(super) slot_synced: [AtomicU64; 2],
-    /// Whether the open took one manifest slot of two, the other passed
-    /// over or failing its check (`Db::slot_fell_back`).
+    /// Whether the open took one manifest slot of two, the other failing
+    /// its check (`Db::slot_fell_back`).
     #[cfg(feature = "testing")]
     pub(super) slot_fell_back: bool,
-    /// A test's: the next seal's directory fsync at its readable landing
+    /// A test's: the next seal's directory fsync for its names
     /// fails, as a device error would (`Db::fail_next_seal_dir_sync`).
     pub(super) fail_seal_dir_sync: std::sync::atomic::AtomicBool,
     /// A test's: a seal thread's next step that makes a segment durable --
@@ -1254,8 +1446,8 @@ pub(super) struct Shared {
     /// has retired (`Maint::retire_covered`), each noted before the file
     /// is unlinked or renamed, since a durable manifest covers it: the
     /// writer reads the absence of one it tracks as no name owed
-    /// (`Db::guard_names`), and any other absence as a name lost. Pruned
-    /// by the writer to the names it tracks (`Db::prune_retired`). A lock
+    /// (`Db::guard_names`), and any other absence as a name lost. Taken
+    /// by the writer as it forgets those files (`Db::forget_retired`). A lock
     /// the two take for a push or a look and nothing else, as `spare_run`.
     pub(super) retired_names: std::sync::Mutex<Vec<std::ffi::OsString>>,
     /// A test's: the segment work's next sync of the directory for a run's
@@ -1319,26 +1511,31 @@ pub(super) struct Shared {
     /// Loom's under `cfg(loom)` (`crate::sync`), for the model of a look
     /// beside a publish (`look_stands`).
     pub(super) upkeep_lives: crate::sync::AtomicU64,
-    /// `Options::upkeep_keep_bytes` as resolved at open: the bytes the
+    /// The memory the store may have (`Db::room_of`) that the three
+    /// quantities under it were last resolved against, `u64::MAX` for none
+    /// read: the open's, then what a look finds in its place
+    /// (`Db::limit_moved`).
+    pub(super) mem_limit: AtomicU64,
+    /// `Options::upkeep_keep_bytes` as resolved against `mem_limit`: the bytes the
     /// tables kept for the upkeep's look may take, `u64::MAX` where
     /// nothing bounds them but the count.
-    pub(super) keep_bytes: u64,
-    /// `Options::frozen_bytes` as resolved at open: the bytes the frozen
+    pub(super) keep_bytes: AtomicU64,
+    /// `Options::frozen_bytes` as resolved against `mem_limit`: the bytes the frozen
     /// tables may take before a freeze waits for a landing, more than any
     /// tables hold where nothing bounds them but the count.
-    pub(super) frozen_bytes: u64,
+    pub(super) frozen_bytes: AtomicU64,
     /// The seal's divisor as the open made it (`Reader::seal_threshold`):
     /// `DATA_PER_FILE.0` times `4 * l0_trigger`, which the data's bytes
     /// times `DATA_PER_FILE.1` is divided by for the growth. Made once, so
     /// a commit's threshold divides once.
     pub(super) seal_div: u64,
-    /// The block cache's automatic budget as resolved at open
+    /// The block cache's automatic budget as resolved against `mem_limit`
     /// (`Options::scan_cache_auto`), zero for none.
-    pub(super) auto_cache_bytes: usize,
-    /// The bytes of every handle's block tables' per-block vectors
-    /// (`TableCharge`), which a caller's handle claimed past the cache's
-    /// budget does not add to (`Reader::tables_refused`).
-    pub(super) tables_bytes: std::sync::Arc<AtomicU64>,
+    pub(super) auto_cache_bytes: AtomicUsize,
+    /// The most a trim lets stand (`Trim::rest`): a sixteenth of the memory
+    /// available, resolved again as it moves (`Db::limit_moved`), or none
+    /// past the stride where that cannot be read.
+    pub(super) trim_most: AtomicUsize,
     /// Caller's handles claimed with no block tables (`tables_refused`).
     pub(super) tables_refusals: AtomicU64,
     /// The times a handle's automatic budget bound.
@@ -1346,22 +1543,23 @@ pub(super) struct Shared {
     /// The times a handle's automatic budget grew into the room the
     /// partitions leave instead of binding (`Options::scan_cache_auto_room`).
     pub(super) cache_growths: AtomicU64,
+    /// Looks that cut a grown budget for want of memory, and cuts given back
+    /// whole (`Reader::hold_grown`).
+    pub(super) cache_cuts: [AtomicU64; 2],
     /// The times a handle's automatic budget was granted the raw records'
     /// place (`Options::scan_cache_copies_fit`), and the times a grant was
     /// taken back for a point read come near.
     pub(super) cache_copies_grants: AtomicU64,
     pub(super) cache_copies_revokes: AtomicU64,
-    /// Whether a grant of the raw records' place stands
-    /// (`Options::scan_cache_copies_fit`): set by the writer's side where
-    /// it grants one and cleared where it takes one back, for the segment
-    /// work's look at the heads,
-    /// which cannot read the writer's own record of it.
-    pub(super) copies_stand: std::sync::atomic::AtomicBool,
-    /// The writer's block cache, bytes, as its last commit's maintenance
-    /// counted it (`Reader::maintain_forms`): what the controller's tick
-    /// gives back to the model's budget to ask whose the misfit is
-    /// (`Maint::z_misfit_is_the_caches`).
-    pub(super) cache_seen: AtomicUsize,
+    /// The grants of the raw records' place that stand
+    /// (`Options::scan_cache_copies_fit`), the writer's side's and each
+    /// caller's handle's: counted where one is made and where it is given
+    /// back (`Reader::give_copies_back`), for the segment work's look at
+    /// the heads, which cannot read a handle's own record of it.
+    pub(super) copies_stand: std::sync::atomic::AtomicUsize,
+    /// The bytes asked for the builds of wide blocks' copies in progress, of
+    /// every handle (`Reader::copy_room`).
+    pub(super) copies_building: std::sync::Arc<AtomicUsize>,
     /// Whether the store reads as far from point reads: none in its life,
     /// or two stores' worth of writes since the last, as scans are read
     /// (`reads_around`). Published by the writer's commit
@@ -1374,16 +1572,18 @@ pub(super) struct Shared {
     /// for the blocks it sheds (`Reader::bind_cache`): what the chain
     /// through writes reads (`Maint::forms_uncovered`).
     pub(super) cache_bound_any: std::sync::atomic::AtomicBool,
-    /// The store's scans (`Shared::scans_all`) when a publish kept fewer
-    /// tables than the upkeep was behind and asked the thread to give up
-    /// its forms, `u64::MAX` when nothing is
-    /// asked. A scan since makes the ask stale: the writer's look has
-    /// dropped the tables by then, and the scan wants forms again.
+    /// The store's scans (`Shared::scans_all`) when the writer asked the
+    /// thread to give up its forms, `u64::MAX` when nothing is asked: a
+    /// publish kept fewer tables than the upkeep was behind, or keeping
+    /// the forms has cost more than building them again with no scan to
+    /// use them (`Db::unscanned_look`). A scan since makes the ask stale:
+    /// the writer's look has dropped the tables by then, and the scan wants
+    /// forms again. Or `DROP_ASKED`, which none does.
     pub(super) abandon_at: AtomicU64,
     /// The store's scans when the upkeep thread last gave up its forms,
     /// `u64::MAX` before it ever has: while the count is still that, the
-    /// writes have outrun the upkeep since the last scan, and the store
-    /// is far from reads whatever the count of writes says.
+    /// forms were not worth their upkeep since the last scan, and the
+    /// store is far from scans whatever the count of writes says.
     pub(super) outran_at: AtomicU64,
     /// The times the upkeep thread gave its forms up, on an ask and on
     /// what its own pin held.
@@ -1394,6 +1594,8 @@ pub(super) struct Shared {
     pub(super) drop_reasons: [AtomicU64; 16],
     pub(super) rebase_refusals: [AtomicU64; 16],
     pub(super) abandons_pinned: AtomicU64,
+    /// The asks `Db::unscanned_look` made.
+    pub(super) abandons_unscanned: AtomicU64,
     /// `Options::scan_forms_off_unreused`: the times a handle gave its
     /// forms up and took them back, and the scans it made without them.
     pub(super) forms_off_entries: AtomicU64,
@@ -1408,8 +1610,10 @@ pub(super) struct Shared {
     pub(super) tables_landed: AtomicU64,
     /// A test's (`Db::hold_upkeep_pass`): bit 1 holds the upkeep thread
     /// before it begins a pass, bit 2 holds it inside one, pinned, and bit
-    /// 4 inside a settle's apply (`Db::hold_upkeep_applying`); and whether
-    /// it is waiting at any.
+    /// 4 inside a settle's apply (`Db::hold_upkeep_applying`), and bit 16
+    /// inside a settle, between the keys whose blocks it finds, bit 32
+    /// before the fill and bit 64 before each block it would build, each
+    /// until the writer wants its upkeep; and whether it is waiting at any.
     pub(super) upkeep_hold_at: std::sync::atomic::AtomicU8,
     pub(super) upkeep_holding: std::sync::atomic::AtomicBool,
     /// A test's (`Db::hold_landing_swap`, `Db::look_after_a_landing`): bit
@@ -1420,18 +1624,38 @@ pub(super) struct Shared {
     pub(super) kept_holding: std::sync::atomic::AtomicU8,
     /// `Options::forms_trim_bytes`: a handle has freed enough forms that
     /// the trim thread is to look at what the allocator holds free, and
-    /// the thread to wake; what the allocator held free after the last
-    /// trim; and the trims made. Only the trim thread reads the floor and
-    /// writes the counts.
+    /// the thread to wake; what its looks found (`Trim`), which the segment
+    /// work's look reads too (`Maint::trim_ask`); and the trims made.
     pub(super) trim_wanted: std::sync::atomic::AtomicBool,
+    /// The bytes of forms the writer gave up (`Reader::give_up_blocks`) over
+    /// the store's life, and those of them a look was asked for: the retire list holds their published copies
+    /// until every read that could be walking one has ended, so it is asked
+    /// once the list has emptied (`Shared::trim_swept`).
+    pub(super) trim_owed: AtomicU64,
+    pub(super) trim_asked: AtomicU64,
+    /// The bytes of forms given up since the controller's last step
+    /// (`Maint::z_refilling`); whether the trim asked is one of theirs, and
+    /// whether it has been made and the records are to be asked back into
+    /// its room (`Maint::z_refill_look`).
+    pub(super) room_given: AtomicU64,
+    /// The blocks the store's scans have walked by the block path
+    /// (`Reader::note_walked`): what the forms' upkeep is weighed against.
+    pub(super) blocks_walked: AtomicU64,
+    /// Nanoseconds the reads have waited on faults the block cache's own
+    /// bytes made (`Maint::z_faults_are_the_caches`).
+    pub(super) fault_ns: AtomicU64,
+    pub(super) trim_refills: std::sync::atomic::AtomicBool,
+    pub(super) refill_due: std::sync::atomic::AtomicBool,
     pub(super) trim_thread: std::sync::OnceLock<std::thread::Thread>,
     /// The trim thread in flight, where whoever starts it puts it: the
     /// writer at the open of a store that fits its forms from the start,
     /// the segment work at the look that first finds the store short
-    /// (`Options::forms_fit_when_short`); the writer's close marks it
-    /// closed and joins the thread, so a start after that is refused.
+    /// (`Options::forms_fit_when_short`), or a sweep with more to free than
+    /// it does itself (`Freer::ready`); the writer's close marks it
+    /// closed and joins the thread, so a start after that is refused, as
+    /// one after a crash is.
     pub(super) trimmer: std::sync::Mutex<TrimSlot>,
-    pub(super) trim_floor: AtomicUsize,
+    pub(super) trim: std::sync::Mutex<Trim>,
     pub(super) trims: AtomicU64,
     /// The looks a landing asked of the trim thread because the room no
     /// longer held the live table (`Maint::publish_segs_with`), and what
@@ -1439,9 +1663,24 @@ pub(super) struct Shared {
     /// allocator's use (`heap::resident_beyond_use`), before less after.
     pub(super) room_trim_asks: AtomicU64,
     pub(super) trim_returned: AtomicU64,
-    /// The next look is a landing's, for the room: it trims whatever the
-    /// allocator holds free, with no stride to wait for.
+    /// The next look is a landing's, for the room, with no stride to wait
+    /// for but what turnover lets stand (`Trim::rest`); or that of a store about to go quiet, whose freed memory
+    /// nothing is about to take again (`TrimFor`).
     pub(super) trim_for_room: std::sync::atomic::AtomicBool,
+    pub(super) trim_for_quiet: std::sync::atomic::AtomicBool,
+    /// The bytes of forms the callers' handles left as they went
+    /// (`Reader::leave_forms`) since the segment work last looked at what
+    /// is resident.
+    pub(super) handles_freed: AtomicUsize,
+    /// Of `handles_freed`, the memos', which are in no count of what the
+    /// caches hold: told to the trim at the segment work's next look
+    /// (`Trim::freed`).
+    pub(super) memos_freed: AtomicUsize,
+    /// The most the store has held in its caches since its last trim
+    /// (`Shared::own_bytes`): the most of the allocator's free memory that
+    /// is the store's own, and what the segment work's looks
+    /// (`Maint::trim_ask`) and its close (`TrimAtClose`) trim by.
+    pub(super) own_most: AtomicUsize,
     /// The looks the thread made at the allocator, those that trimmed and
     /// those that found too little free to, and the time they took
     /// altogether, in nanoseconds.
@@ -1452,6 +1691,12 @@ pub(super) struct Shared {
     /// requests it has taken up (`Db::hold_trim`).
     pub(super) trim_hold: std::sync::atomic::AtomicBool,
     pub(super) trim_begun: AtomicU64,
+    /// A test's: while the first is set the trim thread stands at the head
+    /// of its turn and frees nothing it was handed, to its end where the
+    /// store closes meanwhile; the second says it stands there; and the
+    /// third ends it there by a panic.
+    #[cfg(test)]
+    pub(super) free_hold: [std::sync::atomic::AtomicBool; 3],
     /// What the sweep of the retired snapshots and forms at the end of an
     /// engine thread's operation (`Options::forms_fit_sweep`: the
     /// writer's, the segment work's, the upkeep thread's pass) left
@@ -1462,6 +1707,41 @@ pub(super) struct Shared {
     /// sweep or skips one.
     pub(super) fit_swept: AtomicUsize,
     pub(super) fit_skips: std::sync::atomic::AtomicU32,
+}
+
+/// The store is in a phase of reads far apart (`Shared::advice`).
+pub(super) const ADVICE_FAR: u8 = 1;
+/// The page cache has room standing unused for what those reads bring in
+/// (`Shared::advice`).
+pub(super) const ADVICE_FILL: u8 = 2;
+
+impl Shared {
+    /// The list of the segments long scans walked (`Shared::near`), under
+    /// its lock.
+    pub(super) fn near(&self) -> std::sync::MutexGuard<'_, Vec<std::sync::Weak<Seg>>> {
+        self.near.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Segment `s` put on a list of the segments whose advice is owed a change
+/// (`Shared::near`, `Maint::quiet`), which owns none of them: those that
+/// merges have retired since are let go before the list grows, and the room
+/// they had with them, so that it is bounded by twice the segments that were
+/// alive as it was last full, a replaced state's till that is freed among
+/// them.
+pub(super) fn list_seg(list: &mut Vec<std::sync::Weak<Seg>>, s: &std::sync::Arc<Seg>) {
+    if list.len() == list.capacity() {
+        list.retain(|s| s.strong_count() > 0);
+        list.shrink_to(2 * list.len());
+    }
+    list.push(std::sync::Arc::downgrade(s));
+}
+
+/// Whether the segment mappings are `MADV_RANDOM` under `word`
+/// (`Shared::advice`).
+#[inline]
+pub(super) fn advice_maps_random(word: u8) -> bool {
+    word & (ADVICE_FAR | ADVICE_FILL) == ADVICE_FAR
 }
 
 /// A mapping's length, a paged one's included, whose slice is empty.
@@ -1580,39 +1860,48 @@ pub(super) mod heap {
         })
     }
 
-    /// The bytes the allocator holds free, or none where it cannot say.
-    pub fn free_bytes() -> Option<usize> {
-        let f = mallinfo2()?;
-        // SAFETY: reads the allocator's own totals under its own locks.
-        Some(unsafe { f() }.fordblks)
-    }
-
-    /// The anonymous bytes this process holds resident beyond what the
-    /// allocator has in use: `RssAnon` of `/proc/self/status` less
-    /// `mallinfo2`'s in-use bytes in the arenas and its mmapped chunks.
-    /// Free chunks' resident pages, mostly, since the engine maps no
-    /// anonymous memory of its own; the stacks and the binary's data are a
-    /// constant a difference of two readings absorbs, and an allocation not yet touched
-    /// counts as in use and not as resident, so the reading runs under the
-    /// truth and never over it. None where either reading cannot be had.
+    /// The anonymous bytes this process has resident: its resident pages
+    /// less those of files and shared memory, `/proc/self/statm`'s second
+    /// number less its third. No lock of the allocator's and no walk.
     // The door (tests/data/door.txt): a /proc read for the trim (G3: Memory).
     #[allow(clippy::disallowed_methods)]
-    pub fn resident_beyond_use() -> Option<usize> {
+    pub fn resident_anon() -> Option<usize> {
+        let text = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let mut n = text.split(' ').skip(1).map(|n| n.parse::<usize>().ok());
+        let (all, shared) = (n.next()??, n.next()??);
+        // SAFETY: a constant's read.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as usize;
+        Some(all.saturating_sub(shared) * page)
+    }
+
+    /// The anonymous bytes this process holds resident, and those of them
+    /// beyond what the allocator has in use: less `mallinfo2`'s in-use
+    /// bytes in the arenas and its mmapped chunks.
+    /// Free chunks' resident pages, mostly; the stacks and the binary's data
+    /// are a constant a difference of two readings absorbs, and an
+    /// allocation not yet touched counts as in use and not as resident, so
+    /// the reading runs under the truth and never over it. None where either
+    /// reading cannot be had.
+    /// The allocator's count walks every free chunk under its arena's lock.
+    pub fn resident() -> Option<super::Resident> {
         let f = mallinfo2()?;
-        let text = std::fs::read_to_string("/proc/self/status").ok()?;
-        let anon = super::zselect::parse_status_rss_anon(&text)? as usize;
+        let anon = resident_anon()?;
         // SAFETY: reads the allocator's own totals under its own locks.
         let mi = unsafe { f() };
-        // The engine's own mapped blocks are
-        // anonymous bytes the allocator knows nothing of, so what of them
+        // The engine's own mapped blocks are anonymous bytes the
+        // allocator knows nothing of, so what of them
         // is resident comes out too, read from the kernel and never the
         // blocks whole: a store's tables in flight map tens of megabytes
         // they have barely written, and taken out whole they read a dead
         // arena of thirty-two megabytes as seven.
-        Some(
-            anon.saturating_sub(mi.uordblks.saturating_add(mi.hblkhd))
-                .saturating_sub(super::blocks::mapped_resident_bytes()),
-        )
+        let beyond = anon
+            .saturating_sub(mi.uordblks.saturating_add(mi.hblkhd))
+            .saturating_sub(super::blocks::mapped_resident_bytes());
+        Some(super::Resident { beyond, anon })
+    }
+
+    pub fn resident_beyond_use() -> Option<usize> {
+        resident().map(|r| r.beyond)
     }
 
     /// The pages inside every free chunk of every arena given back,
@@ -1633,7 +1922,11 @@ pub(super) mod heap {
 
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 pub(super) mod heap {
-    pub fn free_bytes() -> Option<usize> {
+    pub fn resident_anon() -> Option<usize> {
+        None
+    }
+
+    pub fn resident() -> Option<super::Resident> {
         None
     }
 
@@ -1646,48 +1939,276 @@ pub(super) mod heap {
     pub fn set_mmap_threshold(_bytes: usize) {}
 }
 
-/// Whether an allocator holding `held` bytes free is to be trimmed, and
-/// the floor the next stride is counted from: the bytes it held after the
-/// last trim (`floor`), lowered to what it holds now when that is less,
-/// so a cache that has grown into the free memory is not waited on for a
-/// trim it no longer needs. Due when it holds `stride` more.
-pub(super) fn trim_due(held: usize, floor: usize, stride: usize) -> (usize, bool) {
-    let floor = floor.min(held);
-    (floor, held >= floor.saturating_add(stride))
+/// The process's anonymous bytes resident, and those of them the allocator
+/// has not in use (`heap::resident`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Resident {
+    pub(super) beyond: usize,
+    pub(super) anon: usize,
 }
 
-/// Give the system the pages the allocator holds free, if it holds
-/// `stride` more than it did when it was last asked to (`trim_due`), by
-/// its free count (`heap::free_bytes`). Pages, not chunks: glibc releases
+impl Resident {
+    fn used(&self) -> usize {
+        self.anon.saturating_sub(self.beyond)
+    }
+}
+
+/// Who asked for a look at the allocator: a handle's frees or the segment
+/// work's look, which wait for a stride; a landing, for a room that fell
+/// short, which waits for no more than what turnover has shown is taken
+/// again (`Trim::rest`); and the segment work about to go quiet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TrimFor {
+    Stride,
+    Room,
+    Quiet,
+}
+
+/// How long the segment work's look goes without the allocator's word on
+/// the ground that nothing it can see for itself moved (`Trim::worth`).
+pub(super) const TRIM_LOOK_AGAIN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// What the trim is due by (`Options::forms_trim_bytes`): what is resident
+/// beyond the allocator's use, against what the last trim left of it. The
+/// bytes the allocator holds free do not say it: a page given back is as
+/// free as it was, so once a trim has been made that count does not rise
+/// when the pages are taken again and freed again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Trim {
+    /// Beyond use after the last trim, lowered to what a look since found
+    /// where that was less, so that a cache grown into the free memory is
+    /// not waited on for a trim it no longer needs.
+    pub(super) floor: usize,
+    /// The stride in force past the option's, zero for none: doubled where
+    /// what a trim gave back was taken again by the next time one was due,
+    /// up to a bound (`Shared::trim_most`), and halved where a store gone
+    /// quiet gives back what nothing took. A trim's pages cost a fault each
+    /// to take again, and the writer waits for the trim where it frees into
+    /// an arena in its turn, so memory in turnover is let stand as far as
+    /// its turnover reaches.
+    pub(super) rest: usize,
+    /// The least let stand while the store is at work: a quarter of the
+    /// bound on `rest`.
+    pub(super) least: usize,
+    /// What the last trim gave back, the anonymous bytes it left, and the
+    /// most a look has seen since (`Trim::saw`), until `rest` has been judged
+    /// by them.
+    pub(super) gave: Option<(usize, usize, usize)>,
+    /// The last look: what it read, the bytes the caches held beside it,
+    /// and when.
+    pub(super) looked: Option<(Resident, usize, std::time::Instant)>,
+    /// The bytes of the handles' memos freed as they went over the store's
+    /// life, and as many of them as the last look was made after. A memo is
+    /// in no count of the caches (`Shared::cached_bytes`): resident at the
+    /// look and still, it showed as nothing moved (`worth`), and a store at
+    /// rest kept the memos of every handle that had gone.
+    pub(super) freed: usize,
+    pub(super) freed_then: usize,
+}
+
+impl Trim {
+    /// The bytes beyond use a trim is due at.
+    fn due_at(&self, stride: usize, of: TrimFor) -> usize {
+        self.floor.saturating_add(match of {
+            TrimFor::Stride => stride.max(self.least).max(self.rest),
+            TrimFor::Room => self.rest,
+            TrimFor::Quiet => stride,
+        })
+    }
+
+    /// The anonymous bytes resident as a look finds them. What was given
+    /// back is told to be taken again by the most since, and not by what
+    /// stands when a trim is next due: a cache may have grown over it and
+    /// gone by then.
+    pub(super) fn saw(&mut self, anon: usize) {
+        if let Some((_, _, most)) = &mut self.gave {
+            *most = anon.max(*most);
+        }
+    }
+
+    /// Whether as many anonymous bytes are resident as a store gone quiet
+    /// would give back a trim's worth of.
+    pub(super) fn could(&self, anon: usize, stride: usize) -> bool {
+        anon >= self.due_at(stride, TrimFor::Quiet)
+    }
+
+    /// Whether a look at the allocator could find a trim due, asked without
+    /// one: where the anonymous bytes resident (`anon`) are as many, and
+    /// have grown and the caches' bytes (`cached`) have shrunk by half of
+    /// what the last look was short of it, or that look is old. The half is
+    /// for what is freed that the caches do not count.
+    pub(super) fn worth(
+        &self,
+        anon: usize,
+        cached: usize,
+        stride: usize,
+        of: TrimFor,
+        now: std::time::Instant,
+    ) -> bool {
+        let due = self.due_at(stride, of);
+        if anon < due {
+            return false;
+        }
+        let Some((was, had, at)) = self.looked else {
+            return true;
+        };
+        let moved = anon.saturating_sub(was.anon) + had.saturating_sub(cached) + self.memos_left();
+        moved >= due.saturating_sub(was.beyond) / 2
+            || now.saturating_duration_since(at) >= TRIM_LOOK_AGAIN
+    }
+
+    /// The bytes of memos freed since the last look.
+    pub(super) fn memos_left(&self) -> usize {
+        self.freed.wrapping_sub(self.freed_then)
+    }
+
+    /// `look` for the trim thread, on a copy put back, so that the segment
+    /// work's look, which tells the shared one what it saw (`saw`), waits
+    /// for no trim; a peak it told meanwhile of what the last trim left is
+    /// kept, where this look has not judged it, and so are the least a moved
+    /// limit set (`Db::limit_moved`) and what handles have freed, which is
+    /// the next look's. `most` is read under the lock, at the copy and as it
+    /// is put back: a limit that moves before either is held to there, and
+    /// one that moves after bounds `rest` itself.
+    pub(super) fn look_of(
+        shared: &std::sync::Mutex<Trim>,
+        stride: usize,
+        most: &AtomicUsize,
+        of: TrimFor,
+        read: impl Fn() -> Option<(Resident, usize, std::time::Instant)>,
+        trim: impl FnOnce(),
+    ) -> Option<usize> {
+        let lock = || shared.lock().unwrap_or_else(|e| e.into_inner());
+        let most = || most.load(AtomicOrdering::Relaxed);
+        let (mut own, bound) = {
+            let shared = lock();
+            (*shared, most())
+        };
+        let gave = own.look(stride, bound, of, read, trim);
+        let mut now = lock();
+        if let (None, Some((_, _, seen)), Some(_)) = (gave, now.gave, own.gave) {
+            own.saw(seen);
+        }
+        own.rest = own.rest.min(most().max(stride));
+        (own.least, own.freed) = (now.least, now.freed);
+        *now = own;
+        gave
+    }
+
+    /// One look at what is resident beyond use (`read`), and the pages given
+    /// back (`trim`) where that is due: what the trim gave back, or none
+    /// where it was not due. What a thread frees while the trim runs may lie
+    /// in an arena it has passed, so as much as went out of use between the
+    /// two readings does not count as left by the trim, nor does more than
+    /// stood before it. `most` bounds `rest`.
+    pub(super) fn look(
+        &mut self,
+        stride: usize,
+        most: usize,
+        of: TrimFor,
+        read: impl Fn() -> Option<(Resident, usize, std::time::Instant)>,
+        trim: impl FnOnce(),
+    ) -> Option<usize> {
+        let looked = read()?;
+        let held = looked.0;
+        self.looked = Some(looked);
+        self.freed_then = self.freed;
+        self.saw(held.anon);
+        self.floor = self.floor.min(held.beyond);
+        if held.beyond < self.due_at(stride, of) {
+            return None;
+        }
+        if let Some((gave, left, seen)) = self.gave.take() {
+            self.rest = if seen.saturating_sub(left) >= gave / 2 {
+                let from = stride.max(self.least);
+                (self.rest * 2).max(from).min(most.max(stride))
+            } else if of == TrimFor::Quiet {
+                self.rest / 2
+            } else {
+                self.rest
+            };
+            if held.beyond < self.due_at(stride, of) {
+                return None;
+            }
+        }
+        trim();
+        let after = read()?;
+        self.looked = Some(after);
+        let freed = held.used().saturating_sub(after.0.used());
+        self.floor = after.0.beyond.saturating_sub(freed).min(held.beyond);
+        let gave = held.beyond - self.floor;
+        self.gave = Some((gave, after.0.anon, after.0.anon));
+        Some(gave)
+    }
+}
+
+/// Give the system the pages the allocator holds free, if they are due
+/// (`Trim::look`). Pages, not chunks: glibc releases
 /// the whole pages inside every free chunk of every arena, not only a
 /// heap's top.
-pub(super) fn trim_free_memory(shared: &Shared, stride: usize) {
+pub(super) fn trim_free_memory(shared: &Shared, stride: usize, of: TrimFor) {
     let t = std::time::Instant::now();
-    let Some(held) = heap::free_bytes() else {
-        return;
-    };
-    let (floor, due) = trim_due(
-        held,
-        shared.trim_floor.load(AtomicOrdering::Relaxed),
+    let read = || heap::resident().map(|r| (r, shared.cached_bytes(), std::time::Instant::now()));
+    let gave = Trim::look_of(
+        &shared.trim,
         stride,
+        &shared.trim_most,
+        of,
+        read,
+        heap::trim,
     );
-    shared.trim_floor.store(floor, AtomicOrdering::Relaxed);
-    if due {
-        let before = heap::resident_beyond_use();
-        heap::trim();
-        if let (Some(b), Some(a)) = (before, heap::resident_beyond_use()) {
-            shared
-                .trim_returned
-                .fetch_add(b.saturating_sub(a) as u64, AtomicOrdering::Relaxed);
-        }
-        let left = heap::free_bytes().unwrap_or(held);
-        shared.trim_floor.store(left, AtomicOrdering::Relaxed);
+    if let Some(gave) = gave {
         shared.trims.fetch_add(1, AtomicOrdering::Relaxed);
+        shared
+            .own_most
+            .store(shared.cached_bytes(), AtomicOrdering::Relaxed);
+        shared
+            .trim_returned
+            .fetch_add(gave as u64, AtomicOrdering::Relaxed);
     }
     shared.trim_looks.fetch_add(1, AtomicOrdering::Relaxed);
     shared
         .trim_ns
         .fetch_add(t.elapsed().as_nanos() as u64, AtomicOrdering::Relaxed);
+}
+
+/// The trim of a store that closes, dropped after everything the store
+/// owned (`Db::trim_at_close`), whose memory is the allocator's by then: the
+/// free pages given back where they are a stride more than the last close
+/// left, a handle's still open keeping what it keeps. Only for a store that
+/// held a stride since its last trim (`own`): the look and the trim each
+/// take the lock of every arena in turn, and hold it for as long as what
+/// the whole program has free in it takes to walk.
+pub(super) struct TrimAtClose {
+    pub(super) stride: usize,
+    /// `Shared::own_bytes`, as the store began to close.
+    pub(super) own: usize,
+}
+
+impl TrimAtClose {
+    pub(super) fn new(stride: usize) -> TrimAtClose {
+        TrimAtClose { stride, own: 0 }
+    }
+}
+
+impl Drop for TrimAtClose {
+    fn drop(&mut self) {
+        static LEFT: AtomicUsize = AtomicUsize::new(0);
+        let stride = self.stride;
+        if stride == 0 || self.own < stride {
+            return;
+        }
+        let left = LEFT.load(AtomicOrdering::Relaxed);
+        let Some(held) = heap::resident_beyond_use() else {
+            return;
+        };
+        let mut left = left.min(held);
+        if held >= left.saturating_add(stride) {
+            heap::trim();
+            left = heap::resident_beyond_use().unwrap_or(left);
+        }
+        LEFT.store(left, AtomicOrdering::Relaxed);
+    }
 }
 
 /// The monotonic clock in seconds, as the suite's lag marks print it, for
@@ -1702,31 +2223,76 @@ pub(super) fn mono_secs() -> f64 {
     ts.tv_sec as f64 + ts.tv_nsec as f64 / 1e9
 }
 
-/// The trim thread (`Options::forms_trim_bytes`): asleep until a handle
-/// has freed a stride of forms, then a look at the allocator, and a trim if
-/// it holds a stride more free than after the last one. A thread of its
-/// own and not the segment work's, which a trim of tens of milliseconds
+/// The trim thread (`Options::forms_trim_bytes`): asleep until a sweep
+/// hands it something, a handle has freed a stride of forms or the segment
+/// work's look asks, then a look at the allocator, and a trim if one is due
+/// (`Trim`). A thread of its own and not the segment work's, which a trim of tens of milliseconds
 /// held from landing a seal or answering a flush; and not niced, since it
 /// holds an arena's lock for as long as it trims it and a thread that
 /// could be preempted holding one is the one that keeps the rest waiting.
+///
+/// It frees what the sweeps hand over (`Freer`), what a sweep's own thread
+/// would wait on, a commit's among them; and of what was handed over before
+/// a look was asked for, before that look.
 pub(super) fn trim_loop(shared: &Shared, stop: &std::sync::atomic::AtomicBool, stride: usize) {
+    let unwound = AtUnwind(&shared.readers.freer);
     while !stop.load(AtomicOrdering::Acquire) {
-        if shared.trim_wanted.swap(false, AtomicOrdering::AcqRel) {
+        #[cfg(test)]
+        if shared.frees_held(stop) {
+            break;
+        }
+        // What the look is for is taken with the word that asks for it, and
+        // before what was handed over: each is said after the frees it is
+        // of were, so those are made by the look that takes it. One said
+        // since waits for its own word.
+        let looks = stride > 0 && shared.trim_wanted.swap(false, AtomicOrdering::AcqRel);
+        let taken =
+            |f: &std::sync::atomic::AtomicBool| looks && f.swap(false, AtomicOrdering::AcqRel);
+        let room = taken(&shared.trim_for_room);
+        // The room of forms given up is the records', who are asked back
+        // into it: all but the stride goes, as of a store gone quiet.
+        let refills = taken(&shared.trim_refills);
+        let quiet = taken(&shared.trim_for_quiet) || refills;
+        shared.free_given();
+        if looks {
             shared.trim_begun.fetch_add(1, AtomicOrdering::Release);
             while shared.trim_hold.load(AtomicOrdering::Acquire)
                 && !stop.load(AtomicOrdering::Acquire)
             {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            // A landing's ask for the room trims whatever is free.
-            let room = shared.trim_for_room.swap(false, AtomicOrdering::AcqRel);
-            trim_free_memory(shared, if room { 0 } else { stride });
+            let of = match (room, quiet) {
+                (true, _) => TrimFor::Room,
+                (_, true) => TrimFor::Quiet,
+                _ => TrimFor::Stride,
+            };
+            trim_free_memory(shared, stride, of);
+            if refills {
+                if room {
+                    trim_free_memory(shared, stride, TrimFor::Quiet);
+                }
+                shared.refill_due.store(true, AtomicOrdering::Release);
+                if let Some(t) = shared.maint_thread.get() {
+                    t.unpark();
+                }
+            }
             continue;
         }
         std::thread::park();
     }
+    std::mem::forget(unwound);
     #[cfg(test)]
     drop(shared.trim_gate.lock());
+}
+
+/// The trim thread gone by a panic: nothing more is handed to it, and what
+/// was waits for the close. Dropped by an unwinding alone.
+struct AtUnwind<'a>(&'a Freer);
+
+impl Drop for AtUnwind<'_> {
+    fn drop(&mut self) {
+        self.0.close(|| ());
+    }
 }
 
 /// The trim thread in flight: its handle and the flag that stops it.
@@ -1747,18 +2313,32 @@ pub(super) struct TrimSlot {
 /// the stride is zero: one thread for whoever frees forms to ask, and a
 /// request made before it starts is waiting for it (`Shared::trim_wanted`).
 pub(super) fn start_trimmer(shared: &std::sync::Arc<Shared>, opts: &Options) {
-    if opts.forms_trim_bytes == 0 {
-        return;
+    // A forked child has none of the store's threads and takes none of its
+    // locks.
+    if opts.forms_trim_bytes > 0 && !shared.forked.here() {
+        let slot = shared.trimmer.lock().unwrap_or_else(|e| e.into_inner());
+        start_trim_thread(shared, opts.forms_trim_bytes, slot);
     }
-    let mut slot = shared.trimmer.lock().unwrap_or_else(|e| e.into_inner());
+}
+
+/// `start_trimmer` whatever the stride: one of zero asks no look of the
+/// thread, which frees what it is handed all the same (`Freer`).
+fn start_trim_thread(
+    shared: &std::sync::Arc<Shared>,
+    stride: usize,
+    mut slot: std::sync::MutexGuard<'_, TrimSlot>,
+) {
     if slot.closed || slot.trimmer.is_some() {
         return;
     }
     let held = shared.clone();
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = stop.clone();
-    let stride = opts.forms_trim_bytes;
-    let spawned = thread_named("supdb-trim").spawn(move || trim_loop(&held, &flag, stride));
+    // Counted: the last mapping of a merged segment goes here, and in a
+    // store of one file that looks at the room it leaves in the data file.
+    let builder = thread_named("supdb-trim");
+    let body = move || trim_loop(&held, &flag, stride);
+    let spawned = shared.life.thread(builder, body);
     if let Ok(handle) = spawned {
         let _ = shared.trim_thread.set(handle.thread().clone());
         slot.trimmer = Some(Trimmer {
@@ -1784,16 +2364,32 @@ pub(super) struct RetiredForm(pub(super) *mut CanonicalForm);
 pub(super) struct RetiredSnap(pub(super) *const Snapshot);
 
 /// A form file taken out of its segment's cell (`zfile::ZCell::take`), as
-/// `RetiredForm`: dropping it frees the form file and its mapping, past every
-/// reader that could have loaded the pointer.
-pub(super) struct RetiredZ(pub(super) *mut zfile::ZFile);
+/// `RetiredForm`: dropping it gives up the cell's count of the form file,
+/// past every reader that could have loaded the pointer, and frees it and
+/// its mapping where no other cell holds it (`zfile::ZCell::share`).
+pub(super) struct RetiredZ {
+    pub(super) z: *mut zfile::ZFile,
+    /// The segment it was attached to (`SegBlob::id`), where its file was
+    /// left on disk under its name for the way back (`Maint::z_hot_back`),
+    /// which takes this one again while it waits (`RetireList::take_back`).
+    pub(super) back: Option<u64>,
+}
+
+impl RetiredZ {
+    /// The form file's address, the list's hold of it given up: for its
+    /// segment's cell again, where a reader that still walks it from
+    /// before it was taken out finds it where it was.
+    pub(super) fn into_raw(self) -> *mut zfile::ZFile {
+        std::mem::ManuallyDrop::new(self).z
+    }
+}
 
 impl Drop for RetiredZ {
     fn drop(&mut self) {
-        // SAFETY: from `Box::into_raw` in `ZCell::install`, taken out of
-        // the cell once by `take`, and the sweep drops it past every pinned
-        // reader.
-        drop(unsafe { Box::from_raw(self.0) });
+        // SAFETY: from `Arc::into_raw` in `ZCell`, taken out of the cell
+        // with its count once by `take`, and the sweep drops it past every
+        // pinned reader.
+        drop(unsafe { std::sync::Arc::from_raw(self.z) });
     }
 }
 
@@ -1803,14 +2399,20 @@ impl Drop for RetiredZ {
 /// counted with the store's other mapped blocks. Dropping it frees the
 /// copy: with its segment, or through the retire list, past every reader
 /// that could have loaded its address, where the segment gave it up.
+/// Counted by whoever holds it, since a segment opened again over the same
+/// bytes reads the copy its predecessor reads (`Seg::returned`).
 pub(super) struct HeadsBuf {
     pub(super) p: *mut u8,
     pub(super) len: usize,
+    /// The segment they are of (`SegBlob::id`), which takes them again
+    /// while they wait (`RetireList::take_back`).
+    pub(super) of: u64,
 }
 
 // SAFETY: plain bytes, written once before the address is published and
 // only read after.
 unsafe impl Send for HeadsBuf {}
+// SAFETY: as `Send`'s.
 unsafe impl Sync for HeadsBuf {}
 
 impl Drop for HeadsBuf {
@@ -1926,13 +2528,155 @@ mod heads_left_raw_tests {
 /// thread every landing goes through.
 pub(super) const HEADS_A_LOOK: usize = 4;
 
-/// Things replaced in what readers follow, each with the first epoch no
-/// reader pinned at or after can reach it by, freed once every pinned
-/// reader is at or past that epoch. Any thread
+/// `RetireNode::born` of what a snapshot's own pin never holds, whenever it
+/// was published: a published form, a published scan snapshot. The slot it
+/// stood in is looked at only under a pin with no end (`Reader::reach`).
+pub(super) const REACHED_OPEN: u64 = u64::MAX;
+
+/// What a sweep asks of the pins: the reader table (`Readers`), or a
+/// test's stand-in.
+pub(super) trait PinTable {
+    /// See `Readers::stands`.
+    fn stands(&self, by: usize, at: u64, born: u64) -> bool;
+    /// See `Readers::pins_for`.
+    fn pins_for(&self, lowest: u64) -> Pins;
+    /// A sweep whose every item waits for the pin that held it before.
+    fn answered(&self) {}
+    /// Who frees what a sweep's own thread is not to wait for.
+    fn freer(&self) -> Option<&Freer> {
+        None
+    }
+}
+
+/// What a sweep of one list frees itself at most, in bytes, of the lists
+/// that hand over (`RetireList::dear`, `State::hand_parts`): a
+/// replaced state goes with a form for every block an unsealed key overlays,
+/// each some frees of its own, and with the files of the segments merged
+/// since, and the sweep is the end of a commit or a read.
+pub(super) const FREED_HERE: usize = 1 << 20;
+
+/// The least a form counts for toward it: a mark has no bytes, nor one the
+/// writer's cache keeps any to give back, and each is a free all the same.
+pub(super) const FREED_LEAST: usize = 256;
+
+/// What one list has handed over and is not freed yet at most, in bytes of
+/// forms (`RetireList::given_bytes`), for a sweep to hand it more: past it a
+/// sweep frees what it finds itself. The thread that frees also trims, for
+/// as long as that takes, and nothing else holds what waits for it to any
+/// bound.
+pub(super) const GIVEN_MOST: usize = 32 << 20;
+
+/// Whom a sweep hands what it is not to free itself (`RetireList::see_off`):
+/// the trim thread, started by the first sweep that asks. Not where the
+/// store has no threads of its own (`Options::publish_in_background`), nor
+/// past the start of its close.
+pub(super) struct Freer {
+    /// From the store's making to its close.
+    pub(super) open: crate::sync::AtomicBool,
+    /// The store, and the trim's stride.
+    pub(super) store: std::sync::OnceLock<(std::sync::Weak<Shared>, usize)>,
+    /// What states handed over of themselves (`State::hand_parts`):
+    /// `RetireList::given` alone, nothing being retired here.
+    pub(super) states: RetireList<StateParts>,
+}
+
+impl Default for Freer {
+    fn default() -> Freer {
+        Freer {
+            open: crate::sync::AtomicBool::new(false),
+            store: std::sync::OnceLock::new(),
+            states: RetireList::new(),
+        }
+    }
+}
+
+impl Freer {
+    pub(super) fn arm(&self, shared: &std::sync::Arc<Shared>, stride: usize) {
+        let _ = self.store.set((std::sync::Arc::downgrade(shared), stride));
+        self.open.store(true, AtomicOrdering::Release);
+    }
+
+    /// Whether a thread is there to free what is handed over, started if it
+    /// was not; not where another thread has the lock of its start, which
+    /// this one, a commit's maybe, does not wait for.
+    #[cold]
+    #[inline(never)]
+    fn ready(&self) -> bool {
+        let Some((shared, stride)) = self.store.get() else {
+            return false;
+        };
+        let Some(shared) = shared.upgrade() else {
+            return false;
+        };
+        if shared.trim_thread.get().is_none() {
+            use std::sync::TryLockError::{Poisoned, WouldBlock};
+            let slot = match shared.trimmer.try_lock() {
+                Ok(slot) => slot,
+                Err(Poisoned(e)) => e.into_inner(),
+                Err(WouldBlock) => return false,
+            };
+            start_trim_thread(&shared, *stride, slot);
+        }
+        shared.trim_thread.get().is_some()
+    }
+
+    /// Something has been put where the thread takes it: the thread woken,
+    /// or `free` called where the store has begun to close, whose last look
+    /// (`close`) may have come before. The put and that look are both
+    /// read-modify-writes of the list's head: the later reads the earlier's,
+    /// so the look finds what was put or this reads the store closed.
+    pub(super) fn given(&self, free: impl FnOnce()) {
+        if !self.open.load(AtomicOrdering::Acquire) {
+            free();
+            return;
+        }
+        let shared = self.store.get().and_then(|(s, _)| s.upgrade());
+        if let Some(t) = shared.as_ref().and_then(|s| s.trim_thread.get()) {
+            t.unpark();
+        }
+    }
+
+    /// Nothing is handed over from here on but what its giver frees itself
+    /// (`given`); `last` is the store's look at what was, the thread gone,
+    /// and comes after the store says so.
+    pub(super) fn close(&self, last: impl FnOnce()) {
+        self.open.store(false, AtomicOrdering::Release);
+        last();
+    }
+
+    /// `RetireList::leave`'s, in a forked child, which has not the thread.
+    pub(super) fn leave(&self) {
+        self.open.store(false, AtomicOrdering::Relaxed);
+        self.states.leave();
+    }
+}
+
+impl PinTable for Readers {
+    #[inline]
+    fn stands(&self, by: usize, at: u64, born: u64) -> bool {
+        Readers::stands(self, by, at, born)
+    }
+    #[inline]
+    fn pins_for(&self, lowest: u64) -> Pins {
+        Readers::pins_for(self, lowest)
+    }
+    fn answered(&self) {
+        self.block_hits.fetch_add(1, AtomicOrdering::Relaxed);
+    }
+    fn freer(&self) -> Option<&Freer> {
+        Some(&self.freer)
+    }
+}
+
+/// Things replaced in what readers follow, each with the epoch it was
+/// published at and the first epoch no reader pinned at or after can reach
+/// it by, freed once no pin can reach it: none stands from before the
+/// second epoch but a snapshot's that ends short of the first
+/// (`Pins::holds`). Any thread
 /// pushes and any thread sweeps, and none of them waits: a push is one
 /// compare-and-swap onto the head, and a sweep takes the whole list with
-/// one swap, drops what no pinned reader can reach and puts the rest back
-/// the same way. Two sweeps at once split the list between them, and what
+/// one swap, frees what no pinned reader can reach, or hands it to who
+/// does (`Freer`), and puts the rest back the same way. Two sweeps at once split the list between them, and what
 /// one holds the other does not see; nothing is freed early, because only
 /// a sweep that took an item decides it, and nothing is left behind,
 /// because a sweep says that it came before it takes the list and reads
@@ -1969,6 +2713,74 @@ pub(super) struct RetireList<T> {
     /// and take weakened fail it (`scripts/loom.sh`'s red input
     /// `later-sweep`).
     pub(super) asks: crate::sync::AtomicU64,
+    /// A pin that held every item the last sweep put back, by its slot and
+    /// its epoch (`kept_pin`); `KEPT_BY_NONE` where there was no one such
+    /// pin. A sweep that finds it standing (`RetireList::kept_stands`)
+    /// leaves the list as it is: read whole at every operation's end, a list
+    /// a long read holds cost each operation what every publish since the
+    /// read began had left in it. A sweep counted beside another says none,
+    /// since it has a part of the list.
+    pub(super) kept_by: crate::sync::AtomicU64,
+    /// What the pin has to be to be believed. `REACHED_OPEN` asks for one
+    /// with no end (`Slot::upto`): what is retired after is retired past it
+    /// too, so while it stands so there is nothing in the list to free, but
+    /// for an item it does not hold that came late to the list: that one
+    /// waits for the pin to go, whose holder sweeps. For a pin with an end
+    /// it is the latest epoch an item kept was published at, and how many
+    /// the sweep put back (`kept_list`), since the end says nothing of an
+    /// item that has come since: the list is left while it is as long. As
+    /// many are the same ones: an item goes by a sweep, past the pin that
+    /// held it, or by `take_back`, which unsays this.
+    ///
+    /// Two words, which two sweeps may write one of each. Whatever pin they
+    /// name is asked for as it stands when it is believed; and two sweeps
+    /// that each have a part of the list each name a length short of it,
+    /// until the one counted first has read the list again.
+    ///
+    /// Where more pins than one keep it, the length alone is said, and a
+    /// sweep that finds as many, each held as it was, puts them back as it
+    /// took them (`RetireList::kept_apart`).
+    pub(super) kept_to: crate::sync::AtomicU64,
+    /// Told of an item a sweep finds no pin holds but snapshots' with an
+    /// end (`Pins::ended`): what a snapshot does not read of it is given up
+    /// there (`RetireList::of_states`).
+    pub(super) alone: fn(&T),
+    /// The bytes an item keeps, where the list is held to them
+    /// (`RetireList::of_forms`), and what the items keep together: added
+    /// at the push and taken off as each goes.
+    pub(super) weight: fn(&T) -> usize,
+    /// The word of what an item keeps that says which item its bytes are
+    /// counted with, and the item's own name there (`CountedBy`): the one
+    /// retired last of those that keep one thing, which every pin that holds
+    /// another of them holds too. None for an item that keeps its bytes
+    /// alone.
+    pub(super) counted_by: fn(&T) -> Option<(&CountedBy, usize)>,
+    pub(super) bytes: std::sync::Arc<AtomicUsize>,
+    /// What no pin holds, handed over to be freed (`Freer`): out of `len`,
+    /// and in `bytes` until it is.
+    pub(super) given: crate::sync::AtomicPtr<RetireNode<T>>,
+    /// What of `bytes` is there: garbage, and no pin's to hold.
+    pub(super) given_bytes: AtomicUsize,
+    /// How many were handed over and are not let go of yet, in `given` or in
+    /// the hands of who frees them: what a settle waits for
+    /// (`Shared::let_go`). Added to ahead of the hand-over and taken from
+    /// past the frees.
+    pub(super) given_len: crate::sync::AtomicUsize,
+    /// The bytes freeing an item gives back, of a list whose items are
+    /// handed over (`RetireList::dear`).
+    pub(super) cost: fn(&T) -> usize,
+    /// What of an item is handed over by itself, before the item is freed
+    /// where it was found (`State::hand_parts`).
+    pub(super) part: fn(&mut T, &Freer, &mut usize),
+    /// Of a list that is weighed: the pin, by its slot and its epoch, of the
+    /// operation that retired last (`RetireList::retired_in`), what the list
+    /// kept from before it, and what of the bytes the last sweep left is held
+    /// by others than the operation it was retired in: all of them once that
+    /// pin is gone, and until then what was there before it.
+    pub(super) op_slot: AtomicUsize,
+    pub(super) op_at: AtomicU64,
+    pub(super) before: AtomicUsize,
+    pub(super) held: std::sync::Arc<AtomicUsize>,
     /// A test's hold (`Reader::hold_sweep_taken`): a sweep on the upkeep
     /// thread waits with the list taken, past its read of the pins and
     /// before it frees or puts anything back, while `TAKEN_HOLD` is set;
@@ -1990,20 +2802,178 @@ thread_local! {
     pub(super) static ON_UPKEEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test's: the retired items this thread's sweeps read.
+    pub(super) static SWEPT_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A test's: the freed states whose parts this thread weighed.
+    pub(super) static PARTS_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A test's: the published forms this thread freed, a replaced state's
+    /// and those replaced in place.
+    pub(super) static FORMS_FREED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) struct RetireNode<T> {
+    /// The epoch the item was published at, or one before it: a pin that
+    /// ends short of it (`Slot::upto`) cannot reach the item.
+    pub(super) born: u64,
     pub(super) epoch: u64,
-    /// Never read: held to be dropped.
+    /// The pin the last sweep found holding the item, by its slot and its
+    /// epoch, `usize::MAX` as the slot before the first: while it stands
+    /// (`Readers::stands`) the item is held, and a sweep of nothing but
+    /// such items walks no slot.
+    pub(super) by: (usize, u64),
+    /// Whether that pin stood at the look of the sweep in progress.
+    pub(super) stood: bool,
+    /// Whether that pin had an end as it was found (`Slot::upto`).
+    pub(super) ended: bool,
+    /// Held to be dropped, or taken back (`RetireList::take_back`).
     pub(super) _item: T,
     pub(super) next: *mut RetireNode<T>,
 }
 
+/// How many low bits of `RetireList::kept_by` are the slot, and of
+/// `RetireList::kept_to` the length; an epoch lies above them.
+const KEPT_BITS: u32 = 16;
+const KEPT_LOW: u64 = (1 << KEPT_BITS) - 1;
+
+/// `RetireList::kept_by` of no pin.
+pub(super) const KEPT_BY_NONE: u64 = u64::MAX;
+
+/// `low` and `epoch` as one word, or all ones where either has no room there.
+fn kept_word(epoch: u64, low: usize) -> u64 {
+    if low as u64 >= KEPT_LOW || epoch > u64::MAX >> KEPT_BITS {
+        return u64::MAX;
+    }
+    epoch << KEPT_BITS | low as u64
+}
+
+/// `RetireList::kept_by` of the pin of a slot at an epoch.
+pub(super) fn kept_pin((slot, at): (usize, u64)) -> u64 {
+    kept_word(at, slot)
+}
+
+/// `RetireList::kept_to` of a list of `len` items, the last published at
+/// `born`, or `REACHED_OPEN` where the word has no room for it.
+pub(super) fn kept_list(born: u64, len: usize) -> u64 {
+    kept_word(born, len)
+}
+
+impl<T> RetireNode<T> {
+    /// A chain of `item` alone, its epochs still to be set.
+    pub(super) fn alone(item: T) -> *mut RetireNode<T> {
+        Box::into_raw(Box::new(RetireNode {
+            born: 0,
+            epoch: 0,
+            by: (usize::MAX, 0),
+            stood: false,
+            ended: false,
+            _item: item,
+            next: std::ptr::null_mut(),
+        }))
+    }
+}
+
+impl RetireList<Box<State>> {
+    /// The replaced states' list. One held by snapshots alone gives up the
+    /// tables it lists for the upkeep's look (`State::replaced`), which an
+    /// operation of the writer or its upkeep reads, under a pin with no
+    /// end, and no snapshot does.
+    pub(super) fn of_states() -> RetireList<Box<State>> {
+        let mut l: RetireList<Box<State>> = RetireList::new();
+        l.alone = |st| st.replaced().clear();
+        l.part = |st, freer, room| st.hand_parts(freer, room);
+        l
+    }
+}
+
+impl RetireList<RetiredForm> {
+    /// The replaced forms' list, which counts their bytes for the writer to
+    /// hold them to (`Reader::held_forms_past`).
+    /// `own` has the store's counts of them (`StoreBytes::forms_kept`,
+    /// `StoreBytes::forms_held`).
+    pub(super) fn of_forms(own: &StoreBytes) -> RetireList<RetiredForm> {
+        let mut l: RetireList<RetiredForm> = RetireList::new();
+        // SAFETY: the list's own until it drops it.
+        l.weight = |f| unsafe { &*f.0 }.bytes;
+        // SAFETY: as above.
+        l.counted_by = |f: &RetiredForm| Some((unsafe { &*f.0 }.form.counted_by()?, f.0 as usize));
+        l.cost = |f| {
+            // SAFETY: as above.
+            let f = unsafe { &*f.0 };
+            // The writer's cache may share the block, and keep it.
+            if std::sync::Arc::strong_count(&f.form) > 1 {
+                return FREED_LEAST;
+            }
+            f.bytes.max(FREED_LEAST)
+        };
+        l.bytes = own.forms_kept.clone();
+        l.held = own.forms_held.clone();
+        l
+    }
+
+    /// Said ahead of a push, by the thread that has the writer's upkeep: the
+    /// operation pinned at `slot` retires.
+    pub(super) fn retired_in(&self, slot: usize, readers: &Readers) {
+        let at = readers.slots[slot].epoch.load(AtomicOrdering::Relaxed);
+        let was = (
+            self.op_slot.load(AtomicOrdering::Relaxed),
+            self.op_at.load(AtomicOrdering::Relaxed),
+        );
+        if was != (slot, at) {
+            let kept = self.waiting();
+            self.before.store(kept, AtomicOrdering::Relaxed);
+            self.op_slot.store(slot, AtomicOrdering::Relaxed);
+            self.op_at.store(at, AtomicOrdering::Relaxed);
+        }
+    }
+}
+
+impl RetireList<RetiredZ> {
+    /// The form files' list: the last hold of one unmaps its file, unlinked
+    /// by then or not. One handed over is not taken back (`z_take_back`),
+    /// and is attached from its name again.
+    pub(super) fn of_files() -> RetireList<RetiredZ> {
+        let mut l: RetireList<RetiredZ> = RetireList::new();
+        // SAFETY: the list's own until it drops it.
+        l.cost = |r| unsafe { &*r.z }.file_bytes() as usize;
+        l
+    }
+}
+
 impl<T> RetireList<T> {
+    /// The list emptied and nothing of it freed, by stores to its own words
+    /// alone: what a child is left with as it is forked.
+    pub(super) fn leave(&self) {
+        self.head
+            .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
+        self.given
+            .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
+        self.len.store(0, AtomicOrdering::Relaxed);
+        self.given_len.store(0, AtomicOrdering::Relaxed);
+    }
+
     pub(super) fn new() -> RetireList<T> {
         RetireList {
+            alone: |_| {},
+            weight: |_| 0,
+            counted_by: |_| None,
+            bytes: Default::default(),
+            given: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
+            given_bytes: AtomicUsize::new(0),
+            given_len: crate::sync::AtomicUsize::new(0),
+            cost: |_| 0,
+            part: |_, _, _| {},
+            op_slot: AtomicUsize::new(usize::MAX),
+            op_at: AtomicU64::new(0),
+            before: AtomicUsize::new(0),
+            held: Default::default(),
             head: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
             found_taken: crate::sync::AtomicU64::new(0),
             len: crate::sync::AtomicUsize::new(0),
             asks: crate::sync::AtomicU64::new(0),
+            kept_by: crate::sync::AtomicU64::new(KEPT_BY_NONE),
+            kept_to: crate::sync::AtomicU64::new(REACHED_OPEN),
             #[cfg(feature = "testing")]
             taken_hold: std::sync::atomic::AtomicU8::new(0),
         }
@@ -2039,36 +3009,165 @@ impl<T> RetireList<T> {
         self.len.load(AtomicOrdering::SeqCst)
     }
 
-    /// `f` on every item, for `Reader::memory_census`: the list is taken
+    /// `f` on every item, those handed over to be freed among them, for
+    /// `Reader::memory_census`: the list is taken
     /// as a sweep takes it, walked, and put back whole, so a sweep or a
     /// push meanwhile finds the list empty or adds to its front, and
-    /// nothing is freed that a sweep would not have.
-    pub(super) fn census(&self, mut f: impl FnMut(&T)) {
-        let first = self
-            .head
-            .swap(std::ptr::null_mut(), AtomicOrdering::Acquire);
-        if first.is_null() {
-            return;
-        }
-        let (mut last, mut q) = (first, first);
-        while !q.is_null() {
-            // SAFETY: taken off the list by the swap, so this walk's alone.
-            unsafe {
-                f(&(*q)._item);
-                last = q;
-                q = (*q).next;
+    /// nothing is freed that a sweep would not have. The list is swept
+    /// after, as `take_back`'s is: a sweep that found it taken left its part,
+    /// and in a store at rest no other comes. The trim thread that comes
+    /// while what was handed over is in these hands makes its look without
+    /// it, and is woken to free it after.
+    pub(super) fn census(&self, pins: &impl PinTable, mut f: impl FnMut(&T)) {
+        for head in [&self.given, &self.head] {
+            let first = head.swap(std::ptr::null_mut(), AtomicOrdering::Acquire);
+            if first.is_null() {
+                continue;
+            }
+            let (mut last, mut q) = (first, first);
+            while !q.is_null() {
+                // SAFETY: taken off the list by the swap, so this walk's
+                // alone.
+                unsafe {
+                    f(&(*q)._item);
+                    last = q;
+                    q = (*q).next;
+                }
+            }
+            RetireList::splice_onto(head, first, last);
+            // The thread that frees may have looked meanwhile, as a sweep
+            // may have.
+            if std::ptr::eq(head, &self.given) {
+                if let Some(freer) = pins.freer() {
+                    freer.given(|| self.free_given());
+                }
             }
         }
-        self.splice(first, last);
+        self.sweep(pins);
     }
 
-    /// `item`, which no reader pinned at `epoch` or later can reach.
-    pub(super) fn push(&self, epoch: u64, item: T) {
-        let node = Box::into_raw(Box::new(RetireNode {
-            epoch,
-            _item: item,
-            next: std::ptr::null_mut(),
-        }));
+    /// An item that waits here and that `want` says is wanted again, taken
+    /// out for its caller to publish as it was: what a held snapshot keeps
+    /// serves again, where a second beside it would wait for the snapshot
+    /// in its turn. Only one retired as published at `born`, which is what
+    /// its caller will retire it by again: the readers that held it hold it
+    /// still, since it is retired at a later epoch than before and by the
+    /// same birth. By a later one, a pin that ends between the two births
+    /// would hold it no more. The list is swept after,
+    /// since a sweep that came while it was in these hands left its part
+    /// (`asks`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn take_back(
+        &self,
+        pins: &impl PinTable,
+        born: u64,
+        want: impl Fn(&T) -> bool,
+    ) -> Option<T> {
+        if self.len() == 0 {
+            return None;
+        }
+        let mut p = self.head.swap(std::ptr::null_mut(), AtomicOrdering::SeqCst);
+        // With one gone and one come the list is as long and another list
+        // (`kept_to`).
+        self.kept_to.store(REACHED_OPEN, AtomicOrdering::Relaxed);
+        let mut found = None;
+        while !p.is_null() {
+            // SAFETY: taken off the list by the swap, so this call's alone.
+            let n = unsafe { &*p };
+            let next = n.next;
+            if found.is_none() && n.born == born && want(&n._item) {
+                // SAFETY: made by `push`, and in nobody else's hands.
+                let item = unsafe { Box::from_raw(p) }._item;
+                let bytes = self.count_off(&item);
+                self.bytes.fetch_sub(bytes, AtomicOrdering::Relaxed);
+                found = Some(item);
+                self.len.fetch_sub(1, AtomicOrdering::Relaxed);
+            } else {
+                self.splice(p, p);
+            }
+            p = next;
+        }
+        self.sweep(pins);
+        found
+    }
+
+    /// An item's bytes counted (`RetireList::weight`), ahead of its push:
+    /// with it from here on where an item before it that keeps the same thing
+    /// has them counted already (`RetireList::counted_by`), and as waiting for a
+    /// pin again where that one was handed over.
+    #[inline]
+    fn weigh(&self, item: &T) {
+        let bytes = (self.weight)(item);
+        if bytes == 0 {
+            return;
+        }
+        let was = match (self.counted_by)(item) {
+            Some((by, me)) => by.0.swap(me, AtomicOrdering::AcqRel),
+            None => 0,
+        };
+        if was == 0 {
+            self.bytes.fetch_add(bytes, AtomicOrdering::Relaxed);
+        } else if was & COUNT_GIVEN != 0 {
+            self.given_bytes.fetch_sub(bytes, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// The bytes counted with an item that waits in the list: none where a
+    /// later one has them.
+    #[inline]
+    fn weighs(&self, item: &T) -> usize {
+        match (self.counted_by)(item) {
+            Some((by, me)) if by.0.load(AtomicOrdering::Relaxed) != me => 0,
+            _ => (self.weight)(item),
+        }
+    }
+
+    /// The bytes that go as an item is freed, or is taken out of the list:
+    /// none where a later one has them, and counted with nothing after.
+    #[inline]
+    fn count_off(&self, item: &T) -> usize {
+        let bytes = (self.weight)(item);
+        let Some((by, me)) = (self.counted_by)(item).filter(|_| bytes > 0) else {
+            return bytes;
+        };
+        // This item's word, whether it was handed over or not: whoever hands
+        // it over is done with it by now.
+        let at = by.0.load(AtomicOrdering::Relaxed);
+        let (all, one) = (AtomicOrdering::AcqRel, AtomicOrdering::Relaxed);
+        let ours = at & !COUNT_GIVEN == me;
+        match ours && by.0.compare_exchange(at, 0, all, one).is_ok() {
+            true => bytes,
+            false => 0,
+        }
+    }
+
+    /// An item's bytes counted as handed over (`RetireList::given_bytes`),
+    /// but where a later one has them: ahead of the word that says so, from
+    /// which on such a one takes them back.
+    fn count_given(&self, item: &T) {
+        let bytes = (self.weight)(item);
+        if bytes == 0 {
+            return;
+        }
+        self.given_bytes.fetch_add(bytes, AtomicOrdering::Relaxed);
+        let Some((by, me)) = (self.counted_by)(item) else {
+            return;
+        };
+        let (all, one) = (AtomicOrdering::AcqRel, AtomicOrdering::Relaxed);
+        let given = by.0.compare_exchange(me, me | COUNT_GIVEN, all, one);
+        if given.is_err() {
+            self.given_bytes.fetch_sub(bytes, AtomicOrdering::Relaxed);
+        }
+    }
+
+    /// `item`, published at `born` or after it, which no reader pinned at
+    /// `epoch` or later can reach.
+    pub(super) fn push(&self, born: u64, epoch: u64, item: T) {
+        self.weigh(&item);
+        let node = RetireNode::alone(item);
+        // SAFETY: just made, and not published yet.
+        unsafe { ((*node).born, (*node).epoch) = (born, epoch) };
         // Sequentially consistent: the first access of the retirement's
         // half of two store-buffering pairs, whose second is its read of
         // the quiet side's flag (`Shared::owe`) or the quiet sweep's read of
@@ -2087,14 +3186,22 @@ impl<T> RetireList<T> {
 
     /// The chain `first..=last` put on the front of the list.
     pub(super) fn splice(&self, first: *mut RetireNode<T>, last: *mut RetireNode<T>) {
-        let mut head = self.head.load(AtomicOrdering::Relaxed);
+        RetireList::splice_onto(&self.head, first, last);
+    }
+
+    fn splice_onto(
+        at: &crate::sync::AtomicPtr<RetireNode<T>>,
+        first: *mut RetireNode<T>,
+        last: *mut RetireNode<T>,
+    ) {
+        let mut head = at.load(AtomicOrdering::Relaxed);
         loop {
             // SAFETY: the chain is this call's until the swap below
             // publishes it.
             unsafe { (*last).next = head };
             // Sequentially consistent, for the sweep that reads `asks`
             // after it.
-            match self.head.compare_exchange_weak(
+            match at.compare_exchange_weak(
                 head,
                 first,
                 AtomicOrdering::SeqCst,
@@ -2106,26 +3213,252 @@ impl<T> RetireList<T> {
         }
     }
 
-    /// Drop every item no reader pinned at `oldest()` or later can reach
-    /// -- `oldest` answering the oldest epoch a reader is pinned at -- and
-    /// keep the rest. The list is taken before the pins are read, never
-    /// after: an item another thread retired between a read of the pins
+    /// The chain from `first`, items no pin holds, freed: by this thread
+    /// where it is little or that one is far behind (`GIVEN_MOST`), and
+    /// otherwise by the one that is there for it. Where it looks little, it
+    /// is asked again without the items that give nothing back
+    /// (`RetireList::free_earlier`): until those are gone, what they share
+    /// with a later one looks held by another.
+    fn see_off(&self, mut first: *mut RetireNode<T>, pins: &impl PinTable) {
+        let freer = pins.freer();
+        let freer = freer.filter(|f| f.open.load(AtomicOrdering::Acquire));
+        if let Some(f) = freer {
+            let waits = self.given_bytes.load(AtomicOrdering::Relaxed);
+            let much = waits < GIVEN_MOST
+                && (self.dear(first) || self.free_earlier(&mut first) && self.dear(first));
+            if much && f.ready() {
+                self.hand(first, f);
+                return;
+            }
+        }
+        self.free(first, freer, &AtomicUsize::new(0));
+    }
+
+    /// The items of the chain from `first` that a later one has the bytes of
+    /// (`RetireList::counted_by`) freed, which gives nothing back while that
+    /// one stands, and the rest left as the chain; whether there were any.
+    #[cold]
+    #[inline(never)]
+    fn free_earlier(&self, first: &mut *mut RetireNode<T>) -> bool {
+        let mut earlier = std::ptr::null_mut();
+        let mut at: *mut *mut RetireNode<T> = first;
+        // SAFETY: the caller's chain, off the list, whose nodes are its alone;
+        // `at` is where the chain names the node looked at.
+        unsafe {
+            while let Some(node) = (*at).as_mut() {
+                let by = (self.counted_by)(&node._item);
+                let by = by.map(|(by, me)| (by.0.load(AtomicOrdering::Relaxed), me));
+                if by.is_some_and(|(by, me)| by != 0 && by != me) {
+                    let p = *at;
+                    *at = node.next;
+                    node.next = earlier;
+                    earlier = p;
+                } else {
+                    at = &mut node.next;
+                }
+            }
+        }
+        self.free(earlier, None, &AtomicUsize::new(0));
+        !earlier.is_null()
+    }
+
+    /// Whether freeing the chain from `first` is more than a sweep does
+    /// itself (`FREED_HERE`).
+    fn dear(&self, first: *mut RetireNode<T>) -> bool {
+        let (mut p, mut bytes) = (first, 0usize);
+        while !p.is_null() && bytes < FREED_HERE {
+            // SAFETY: the caller's chain, off the list.
+            let node = unsafe { &*p };
+            bytes = bytes.saturating_add((self.cost)(&node._item));
+            p = node.next;
+        }
+        bytes >= FREED_HERE
+    }
+
+    /// The chain from `first` handed over.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn hand(&self, first: *mut RetireNode<T>, freer: &Freer) {
+        let (mut last, mut n) = (first, 1);
+        // Counted before the thread can free it.
+        // SAFETY: the caller's chain, off the list, until the splice.
+        unsafe {
+            self.count_given(&(*last)._item);
+            while let Some(next) = (*last).next.as_mut() {
+                last = next;
+                self.count_given(&(*last)._item);
+                n += 1;
+            }
+        }
+        self.given_len.fetch_add(n, AtomicOrdering::Relaxed);
+        RetireList::splice_onto(&self.given, first, last);
+        freer.given(|| self.free_given());
+    }
+
+    /// What was handed over, freed.
+    pub(super) fn free_given(&self) {
+        let first = self
+            .given
+            .swap(std::ptr::null_mut(), AtomicOrdering::SeqCst);
+        let (mut p, mut n) = (first, 0);
+        while !p.is_null() {
+            // SAFETY: taken off the list by the swap, so this call's alone.
+            p = unsafe { &*p }.next;
+            n += 1;
+        }
+        self.free(first, None, &self.given_bytes);
+        // Released, so that whoever reads none left finds them let go of.
+        self.given_len.fetch_sub(n, AtomicOrdering::Release);
+    }
+
+    /// The chain from `p`, which no pin holds, freed, one after another:
+    /// what two items hold goes with the later, which has it alone by then
+    /// and hands it to `freer` where there is one (`RetireList::part`).
+    /// `of` is the count the bytes come off beside the list's.
+    fn free(&self, mut p: *mut RetireNode<T>, freer: Option<&Freer>, of: &AtomicUsize) {
+        let mut room = FREED_HERE;
+        while !p.is_null() {
+            // SAFETY: made by `push`, taken off the list by one swap, and in
+            // nobody else's hands.
+            let mut node = unsafe { Box::from_raw(p) };
+            p = node.next;
+            let bytes = self.count_off(&node._item);
+            if let Some(f) = freer {
+                (self.part)(&mut node._item, f, &mut room);
+            }
+            drop(node);
+            if bytes > 0 {
+                self.bytes.fetch_sub(bytes, AtomicOrdering::Relaxed);
+                of.fetch_sub(bytes, AtomicOrdering::Relaxed);
+            }
+        }
+    }
+
+    /// See off every item no pin of `pins` can reach (`Pins::holds`,
+    /// `see_off`), and keep the rest, each with the pin that holds it. The
+    /// list is taken
+    /// before the pins are read, never after: an item another thread retired between a read of the pins
     /// and the taking was judged against pins read before its retirement
     /// bumped the epoch, and a reader pinned at the epoch before, holding
     /// what the item is, was one those pins could miss. Taken first, every
     /// item's bump precedes the read of the pins, which is what the pin
     /// protocol (`Readers::pin`) asks of a sweep. An empty list asks
-    /// nothing, and `oldest` is where the sweep's barrier is: it is told
-    /// the lowest tag in the list, so it can answer without one when no
-    /// pin it can see is at or past that tag (`Readers::oldest_for`).
-    pub(super) fn sweep(&self, mut oldest: impl FnMut(u64) -> u64) {
-        // Nothing retired, in the list or in a sweep's hands.
-        if self.len.load(AtomicOrdering::Relaxed) == 0 {
-            return;
+    /// nothing, and so does one whose every item waits for a pin that
+    /// stands as the last sweep found it (`RetireNode::by`): under a
+    /// snapshot held, the writer's every operation ends in such a sweep.
+    /// `pins_for` is where the sweep's barrier is: it is told the lowest
+    /// tag of the items no such pin holds, so it can answer without one
+    /// when a pin with no end is below that tag (`Readers::pins_for`).
+    ///
+    /// A list whose every item one pin holds is not taken while that pin
+    /// stands (`kept_by`). Asked after this sweep is counted, as
+    /// the pins are read after it: of two leaves that each read the other's
+    /// pin standing, the one counted later reads the other's unpin.
+    pub(super) fn sweep(&self, pins: &impl PinTable) {
+        self.sweep_taking(pins, |_| false, false);
+    }
+
+    /// Whether the pin the last sweep kept everything by stands still, and
+    /// holds the list as it is now (`kept_by`).
+    #[inline]
+    pub(super) fn kept_stands(&self, pins: &impl PinTable) -> bool {
+        let by = self.kept_by.load(AtomicOrdering::Relaxed);
+        if by == KEPT_BY_NONE {
+            return false;
+        }
+        let to = self.kept_to.load(AtomicOrdering::Relaxed);
+        let (slot, at) = ((by & KEPT_LOW) as usize, by >> KEPT_BITS);
+        if to == REACHED_OPEN {
+            return pins.stands(slot, at, REACHED_OPEN);
+        }
+        pins.stands(slot, at, to >> KEPT_BITS) && to & KEPT_LOW == self.len() as u64
+    }
+
+    /// Whether `took` items, each held as the last sweep left it, are what
+    /// that sweep put back and weigh nothing: read again they say what it
+    /// said, and go back as they came. Asked where no one pin answers for
+    /// them (`kept_by`), so of what several keep between them.
+    #[inline]
+    fn kept_apart(&self, took: usize) -> bool {
+        took > 1 && self.kept_to.load(AtomicOrdering::Relaxed) == took as u64 && self.waiting() == 0
+    }
+
+    /// Whether the pin the last sweep kept everything by stands still:
+    /// nothing in the list is to be freed (`kept_by`), and what it
+    /// weighs is said as a sweep that read it would. A sweep a
+    /// test is to hold with the list taken takes it.
+    fn all_held(&self, pins: &impl PinTable) -> bool {
+        #[cfg(feature = "testing")]
+        if self.taken_hold.load(AtomicOrdering::Acquire) & TAKEN_HOLD != 0
+            && ON_UPKEEP.with(|t| t.get())
+        {
+            return false;
+        }
+        let stands = self.kept_stands(pins);
+        // What it keeps is held by others than the operation in progress but
+        // for what that one retired (`RetireList::held`).
+        let weighed = self.waiting();
+        if stands && weighed > 0 {
+            let others = match self.begun(pins) {
+                u64::MAX => weighed,
+                _ => self.before.load(AtomicOrdering::Relaxed),
+            };
+            self.held
+                .store(others.min(weighed), AtomicOrdering::Relaxed);
+        }
+        stands
+    }
+
+    /// `sweep`, and whether an item `holds` may be left: one this sweep
+    /// kept, or whatever another sweep has in its hands.
+    pub(super) fn sweep_holding(
+        &self,
+        pins: &impl PinTable,
+        holds: impl FnMut(&T) -> bool,
+    ) -> bool {
+        self.sweep_taking(pins, holds, true)
+    }
+
+    /// The bytes of what waits in the list: what a sweep handed over waits
+    /// for no pin, and is in `bytes` until the trim thread has freed it.
+    /// That is read first: freed between the two, it is in neither, and the
+    /// other way round it would be counted as a pin's.
+    pub(super) fn waiting(&self) -> usize {
+        let given = self.given_bytes.load(AtomicOrdering::Relaxed);
+        (self.bytes.load(AtomicOrdering::Relaxed)).saturating_sub(given)
+    }
+
+    /// The epoch the operation that retired last is pinned at, or
+    /// `u64::MAX` once it has ended.
+    fn begun(&self, pins: &impl PinTable) -> u64 {
+        let at = self.op_at.load(AtomicOrdering::Relaxed);
+        match self.op_slot.load(AtomicOrdering::Relaxed) {
+            usize::MAX => u64::MAX,
+            slot if pins.stands(slot, at, REACHED_OPEN) => at,
+            _ => u64::MAX,
+        }
+    }
+
+    /// The sweep, which takes the list whatever holds it where it is to be
+    /// asked of (`asked`).
+    fn sweep_taking(
+        &self,
+        pins: &impl PinTable,
+        mut holds: impl FnMut(&T) -> bool,
+        asked: bool,
+    ) -> bool {
+        // Nothing retired, in the list or in a sweep's hands: acquired, so
+        // that whoever asks for a trim on it asks past what was handed over.
+        if self.len.load(AtomicOrdering::Acquire) == 0 {
+            return false;
         }
         // Said before the list is taken, and so after the unpin this sweep
         // follows (`asks`).
         let mut said = self.asks.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        if !asked && self.all_held(pins) {
+            pins.answered();
+            return false;
+        }
         loop {
             let mut p = self.head.swap(std::ptr::null_mut(), AtomicOrdering::SeqCst);
             if p.is_null() {
@@ -2133,42 +3466,141 @@ impl<T> RetireList<T> {
                 // put back what it keeps, or being pushed by a thread
                 // that sweeps after.
                 self.found_taken.fetch_add(1, AtomicOrdering::Relaxed);
-                return;
+                return true;
             }
             let mut lowest = u64::MAX;
-            let mut q = p;
+            let (mut q, mut end, mut took) = (p, p, 0);
             while !q.is_null() {
+                #[cfg(test)]
+                SWEPT_READ.with(|n| n.set(n.get() + 1));
                 // SAFETY: taken off the list by the swap, so this sweep's
                 // alone.
-                unsafe {
-                    lowest = lowest.min((*q).epoch);
-                    q = (*q).next;
+                let n = unsafe { &mut *q };
+                n.stood = pins.stands(n.by.0, n.by.1, n.born);
+                if !n.stood {
+                    lowest = lowest.min(n.epoch);
                 }
+                (end, took) = (q, took + 1);
+                q = n.next;
             }
-            let oldest = oldest(lowest);
+            let found = (lowest != u64::MAX).then(|| pins.pins_for(lowest));
+            if found.is_none() {
+                pins.answered();
+            }
             #[cfg(feature = "testing")]
             self.taken_held();
+            if found.is_none() && !asked && self.kept_apart(took) {
+                self.splice(p, end);
+                let now = self.asks.load(AtomicOrdering::SeqCst);
+                if now == said {
+                    return false;
+                }
+                said = now;
+                continue;
+            }
             let (mut first, mut last) = (std::ptr::null_mut(), std::ptr::null_mut());
-            let mut freed = 0;
+            let (mut gone, mut freed) = (std::ptr::null_mut(), 0);
+            let (mut kept, mut held) = (0, false);
+            // The epoch the operation that retired last is pinned at while it
+            // goes on: what is tagged past it, it retired.
+            let weighed = self.waiting();
+            let begun = if weighed > 0 {
+                self.begun(pins)
+            } else {
+                u64::MAX
+            };
+            let mut others = 0;
+            // Of what is kept, the lowest tag, and the pin of the lowest
+            // epoch that has no end, with the pin asked of last.
+            let (mut low, mut open) = (u64::MAX, (usize::MAX, u64::MAX));
+            let mut asked_of = open;
+            // And how often the pin was another than the item's before, and
+            // the latest birth, and how many a pin with an end holds.
+            let (mut pins_met, mut top, mut ended) = (0, 0, 0);
             while !p.is_null() {
                 // SAFETY: taken off the list by the swap, so this sweep's
                 // alone.
-                let next = unsafe { (*p).next };
-                if unsafe { (*p).epoch } <= oldest {
-                    drop(unsafe { Box::from_raw(p) });
-                    freed += 1;
-                } else {
-                    unsafe { (*p).next = first };
-                    if first.is_null() {
-                        last = p;
+                let n = unsafe { &mut *p };
+                let next = n.next;
+                // What was found is of the items not held already: where a
+                // pin below them all answered, it names no other.
+                let by = match &found {
+                    Some(found) if !n.stood => {
+                        let by = found.holds(n.born, n.epoch);
+                        n.ended = found.ended(n.epoch);
+                        if by.is_some() && n.ended {
+                            (self.alone)(&n._item);
+                        }
+                        by
                     }
-                    first = p;
+                    _ => Some(n.by),
+                };
+                match by {
+                    None => {
+                        n.next = gone;
+                        gone = p;
+                        freed += 1;
+                    }
+                    Some(by) => {
+                        kept += 1;
+                        held |= holds(&n._item);
+                        if n.epoch <= begun {
+                            others += self.weighs(&n._item);
+                        }
+                        low = low.min(n.epoch);
+                        top = top.max(n.born);
+                        ended += usize::from(n.ended);
+                        if by != asked_of {
+                            asked_of = by;
+                            pins_met += 1;
+                            if by.1 < open.1 && pins.stands(by.0, by.1, REACHED_OPEN) {
+                                open = by;
+                            }
+                        }
+                        n.by = by;
+                        n.next = first;
+                        if first.is_null() {
+                            last = p;
+                        }
+                        first = p;
+                    }
                 }
                 p = next;
             }
-            self.len.fetch_sub(freed, AtomicOrdering::Relaxed);
+            if freed > 0 {
+                self.see_off(gone, pins);
+            }
+            // What was handed over is not kept.
+            if weighed > 0 {
+                self.held.store(others, AtomicOrdering::Relaxed);
+                if begun != u64::MAX {
+                    self.before.store(others, AtomicOrdering::Relaxed);
+                }
+            }
+            // Released, so that whoever reads the list empty and asks for a
+            // trim (`Shared::trim_swept`) asks past what was handed over.
+            // What this sweep did not take, another has in its hands or a
+            // push is about to put here.
+            held |= self.len.fetch_sub(freed, AtomicOrdering::Release) - freed > kept;
             if first.is_null() {
-                return;
+                return held;
+            }
+            // Of what this sweep took, which is the list only where no other
+            // sweep has a part of it: else no pin with no end is said, and
+            // the next one asked for reads the list. What was said of a pin
+            // with an end may stand: it is true of the list it was said of,
+            // and believed of no other (`kept_to`).
+            let alone = self.asks.load(AtomicOrdering::Relaxed) == said;
+            let says = match () {
+                () if open.1 < low && !alone => Some((KEPT_BY_NONE, REACHED_OPEN)),
+                () if open.1 < low => Some((kept_pin(open), REACHED_OPEN)),
+                () if !alone || ended == 0 => None,
+                () if pins_met > 1 => Some((KEPT_BY_NONE, kept_list(0, kept))),
+                () => Some((kept_pin(asked_of), kept_list(top, kept))),
+            };
+            if let Some((by, to)) = says {
+                self.kept_by.store(by, AtomicOrdering::Relaxed);
+                self.kept_to.store(to, AtomicOrdering::Relaxed);
             }
             self.splice(first, last);
             // Another sweep counted since this one's count found the list
@@ -2177,7 +3609,7 @@ impl<T> RetireList<T> {
             // taken.
             let now = self.asks.load(AtomicOrdering::SeqCst);
             if now == said {
-                return;
+                return held;
             }
             said = now;
         }
@@ -2186,13 +3618,15 @@ impl<T> RetireList<T> {
 
 impl<T> Drop for RetireList<T> {
     fn drop(&mut self) {
-        // A load where `&mut self` would read it plainly: the model's
+        // Loads where `&mut self` would read them plainly: the model's
         // atomics (`crate::sync`) have no `get_mut`.
-        let mut p = self.head.load(AtomicOrdering::Relaxed);
-        while !p.is_null() {
-            // SAFETY: the list's own, and no handle is left to reach it.
-            let node = unsafe { Box::from_raw(p) };
-            p = node.next;
+        for head in [&self.head, &self.given] {
+            let mut p = head.load(AtomicOrdering::Relaxed);
+            while !p.is_null() {
+                // SAFETY: the list's own, and no handle is left to reach it.
+                let node = unsafe { Box::from_raw(p) };
+                p = node.next;
+            }
         }
     }
 }
@@ -2201,10 +3635,13 @@ impl<T> Drop for RetireList<T> {
 // operations above hand from thread to thread whole; an item is touched
 // only to drop it, by the one sweep that took it.
 unsafe impl<T: Send> Send for RetireList<T> {}
+// SAFETY: as `Send`'s: no `&T` is handed out.
 unsafe impl<T: Send> Sync for RetireList<T> {}
 
 impl Drop for RetiredForm {
     fn drop(&mut self) {
+        #[cfg(test)]
+        FORMS_FREED.with(|n| n.set(n.get() + 1));
         // SAFETY: made by `Box::into_raw` at the publish, replaced in the
         // state since, and dropped only by a sweep past every reader that
         // could hold it or with the store, which no handle holds.
@@ -2231,6 +3668,11 @@ unsafe impl Send for RetiredZ {}
 
 impl Drop for Shared {
     fn drop(&mut self) {
+        #[cfg(all(test, feature = "cipher"))]
+        {
+            let on = std::thread::current().name().map(String::from);
+            *self.grace_hold.ended_on.lock().unwrap() = Some(on.unwrap_or_default());
+        }
         self.unlist();
         let p = self.state.load(AtomicOrdering::Relaxed);
         if !p.is_null() {
@@ -2249,11 +3691,37 @@ pub(super) const REFUSE_AHEAD: u8 = 4;
 /// The segment work's own thread, made as the store is (`Db::go_away`):
 /// asked for ahead of the store by `REFUSE_AT_MAKING`.
 pub(super) const REFUSE_MAINT: u8 = 8;
+pub(super) const REFUSE_NAMES: u8 = 16;
 
 #[cfg(test)]
 thread_local! {
     /// The threads refused to the stores this thread makes from here on.
     pub(super) static REFUSE_AT_MAKING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// A test's look at what is counted as a form is retired (`AT_RETIRED`).
+#[cfg(test)]
+pub(super) type AtRetired = Option<Box<dyn Fn(&Shared)>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called on this thread past each form it retires.
+    pub(super) static AT_RETIRED: std::cell::RefCell<AtRetired> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A test's look at the trim owed (`AT_TRIM_OWED`, `AT_TRIM_LOOKED`).
+#[cfg(test)]
+pub(super) type AtTrim = Option<Box<dyn Fn(&Shared)>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called on this thread as a replaced state's bytes are owed, and
+    /// between a look that found no copy and its ask.
+    pub(super) static AT_TRIM_OWED: std::cell::RefCell<AtTrim> =
+        const { std::cell::RefCell::new(None) };
+    pub(super) static AT_TRIM_LOOKED: std::cell::RefCell<AtTrim> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Where a test has a thread of the store's panic (`Shared::panics`): the
@@ -2267,6 +3735,71 @@ pub(super) const PANIC_SETTLE: u8 = 2;
 pub(super) const PANIC_AHEAD: u8 = 4;
 
 impl Shared {
+    /// The memory as the store reads it now (`StoreBytes::budget`), with
+    /// its own memory files out of the budget (`zselect::Budget::beside`).
+    pub(super) fn budget(&self, opts: &Options) -> Option<zselect::Budget> {
+        self.budget_of(opts, zfile::Usage::Left)
+    }
+
+    /// `Shared::budget`, with the group's usage where `usage` says, which
+    /// the store's room is reckoned with (`Db::room_of`).
+    pub(super) fn budget_of(&self, opts: &Options, usage: zfile::Usage) -> Option<zselect::Budget> {
+        // What is written between the two readings is in both.
+        let files = self.mem_files();
+        let b = self.table_pool.3.budget(opts, usage)?;
+        Some(files.map_or(b, |f| b.beside(f)))
+    }
+
+    /// What `st` names, for a reading of the tables' room: each table once,
+    /// a frozen one being in the look's list too where the look has not
+    /// read it. Of the tables nothing where no caller's pin stands: what the
+    /// store then counts beside them is a table a landing has just replaced,
+    /// which goes as the store's own operation ends.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn standing<'a>(&self, st: &'a State) -> Standing<'a> {
+        if !self.readers.a_caller_holds() {
+            return Standing::segs(&st.segs);
+        }
+        Standing {
+            segs: &st.segs,
+            tables: Some(Shared::named(st)),
+        }
+    }
+
+    /// What the tables `st` names hold, each once, and of that their seals'
+    /// copies.
+    pub(super) fn named(st: &State) -> (usize, usize) {
+        let kept = st.replaced();
+        let mut named: Vec<&std::sync::Arc<MemTable>> = vec![&st.mem];
+        for t in st.frozen.iter().chain(kept.iter()) {
+            if !named.iter().any(|n| std::sync::Arc::ptr_eq(n, t)) {
+                named.push(t);
+            }
+        }
+        let sum = |of: fn(&blocks::Charge) -> usize| named.iter().map(|t| of(&t.charge)).sum();
+        (sum(blocks::Charge::bytes), sum(blocks::Charge::copy_held))
+    }
+
+    /// What the store's files hold of the memory where they are memory
+    /// files, and none where they are the page cache's.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn mem_files(&self) -> Option<zselect::MemFiles> {
+        let [held, announced, coming] = self.pager.as_ref()?.mem_files();
+        Some(zselect::MemFiles {
+            held,
+            announced,
+            coming,
+        })
+    }
+
+    /// What the store holds of the memory, by owner.
+    #[inline(always)]
+    pub(super) fn own(&self) -> &StoreBytes {
+        &self.table_pool.3
+    }
+
     /// A test's (`twin_next_merge`): the id a merge output is named by,
     /// the output's own or, where the test asked for the twin, the one
     /// before it's.
@@ -2286,12 +3819,47 @@ impl Shared {
         }
     }
 
-    /// The bytes the callers' handles hold in built blocks, summed over
-    /// their slots.
-    pub(super) fn handles_bytes(&self) -> usize {
-        let n = self.slots_claimed.load(AtomicOrdering::Relaxed);
-        (ENGINE_SLOTS..n)
-            .map(|s| self.write_counts[s].built.load(AtomicOrdering::Relaxed))
+    /// Whether a caller's handle holds a snapshot: its reads are of a table
+    /// that may take no more commits, and are said once a commit, so the
+    /// writer finds none of them (`Reader::note_read`).
+    pub(super) fn snapshot_held(&self) -> bool {
+        let mut slots = self.write_counts.iter().skip(ENGINE_SLOTS);
+        slots.any(|w| w.snapshot.load(AtomicOrdering::Relaxed))
+    }
+
+    /// Whether the handles that went left enough for the segment work to
+    /// look at what is resident before it sleeps, or to be woken to.
+    pub(super) fn handles_freed_due(&self, stride: usize) -> bool {
+        stride > 0 && self.handles_freed.load(AtomicOrdering::SeqCst) >= stride.div_ceil(2)
+    }
+
+    /// The most the store has held since its last trim, what the caches
+    /// hold now counted in: asked by a handle that goes before its forms do
+    /// (`Reader::leave_forms`), by the segment work's looks and at the
+    /// close.
+    pub(super) fn own_bytes(&self) -> usize {
+        let now = self.cached_bytes();
+        self.own_most
+            .fetch_max(now, AtomicOrdering::Relaxed)
+            .max(now)
+    }
+
+    /// What the caches hold, the writer's and the handles', and the
+    /// replaced forms that wait for a pin, whose fall is most of what the
+    /// allocator is given back at once (`Trim::worth`).
+    pub(super) fn cached_bytes(&self) -> usize {
+        let own = self.own();
+        own.handles.load(AtomicOrdering::Relaxed)
+            + own.writers.load(AtomicOrdering::Relaxed)
+            + self.retired_forms.bytes.load(AtomicOrdering::Relaxed)
+    }
+
+    /// The reads the handles made of a store with pieces and no partition
+    /// (`Reader::merge_asked`), summed over their slots.
+    pub(super) fn handles_unshaped(&self) -> u64 {
+        self.write_counts
+            .iter()
+            .map(|c| c.unshaped.load(AtomicOrdering::Relaxed))
             .sum()
     }
 
@@ -2355,12 +3923,146 @@ impl Shared {
             + self.scans_merged.load(AtomicOrdering::Relaxed)
     }
 
-    /// Whether the writes have outrun the upkeep since the store was last
-    /// scanned: the thread gave its forms up
-    /// and no scan has come since.
+    /// Whether scans are near (`scans_far_at`): a scan in the store's life,
+    /// and none of the writer's seals since it has found the store two
+    /// stores' worth of writes past it.
+    pub(super) fn scans_near(&self) -> bool {
+        let life = self.scans_all();
+        life > 0 && self.scans_far_at.load(AtomicOrdering::Acquire) != life
+    }
+
+    /// Whether the thread has given its forms up since the store was last
+    /// scanned, outrun by the writes or for want of a scan.
     pub(super) fn outran(&self) -> bool {
         let at = self.outran_at.load(AtomicOrdering::Acquire);
         at != u64::MAX && at == self.scans_all()
+    }
+
+    /// What the sweeps handed over (`Freer`), freed.
+    pub(super) fn free_given(&self) {
+        self.retired_forms.free_given();
+        self.retired_z.free_given();
+        self.readers.freer.states.free_given();
+        // Past the counts it lowered, whichever thread this is.
+        self.given_wakers.wake();
+    }
+
+    /// Everything replaced before the call that no caller's pin holds let go
+    /// of: a settle's last step (`Db::settle`), outside its operation, whose
+    /// handle pins slot `own`. The engine's own operations end, and the
+    /// sweeps beside this one put back or see off what they have in hand;
+    /// what the sweeps handed over is freed by its thread (`Freer`), which
+    /// is waited for where there is one. What a reader, a snapshot or a
+    /// cursor holds stays in the lists and is not waited for.
+    pub(super) fn let_go(&self, own: Option<usize>) {
+        let (rd, lists) = (&self.readers, self.quiet_lists());
+        let below = rd.epoch.load(AtomicOrdering::SeqCst);
+        let wait = self.given_wakers.enter();
+        loop {
+            // Read before the sweep, which then finds what those pins held
+            // held by none.
+            rd.sync_pins();
+            let pinned = rd.engine_in_flight(below, own);
+            let mut whole = true;
+            for l in &lists {
+                whole &= l.sweep_whole(rd);
+            }
+            if whole && !pinned {
+                break;
+            }
+            wait.park_for(MAINT_LAND_POLL);
+        }
+        // Past the sweeps, which count what they hand over before they count
+        // it out of the list, released: the fence is for the lengths read
+        // above.
+        std::sync::atomic::fence(AtomicOrdering::Acquire);
+        // In any order: only a sweep hands over, and dropping what was handed
+        // over frees it and gives no list anything.
+        let states: &dyn QuietList = &rd.freer.states;
+        let freed = || lists.iter().chain([&states]).all(|l| l.given_gone());
+        loop {
+            wait.arm();
+            // Closed, the giver frees it, or the close does.
+            if freed() || !rd.freer.open.load(AtomicOrdering::Acquire) {
+                break;
+            }
+            wait.park();
+        }
+    }
+
+    /// A test's hold on the frees (`free_hold`), waited out: whether the
+    /// store closed meanwhile.
+    #[cfg(test)]
+    fn frees_held(&self, stop: &std::sync::atomic::AtomicBool) -> bool {
+        let [held, stands, ends] = &self.free_hold;
+        if ends.load(AtomicOrdering::Acquire) {
+            panic!("{} the trim thread", panics::ASKED.trim_end());
+        }
+        while held.load(AtomicOrdering::Acquire) {
+            if stop.load(AtomicOrdering::Acquire) {
+                return true;
+            }
+            stands.store(true, AtomicOrdering::Release);
+            std::thread::yield_now();
+        }
+        stands.store(false, AtomicOrdering::Release);
+        false
+    }
+
+    /// The trim thread told to end, and its slot closed so that nothing
+    /// starts it again; what is left of it, for whoever joins it.
+    pub(super) fn end_trimmer(&self) -> Option<Trimmer> {
+        let taken = {
+            let mut slot = self.trimmer.lock().unwrap_or_else(|e| e.into_inner());
+            slot.closed = true;
+            slot.trimmer.take()
+        }?;
+        taken.stop.store(true, AtomicOrdering::SeqCst);
+        if let Some(t) = self.trim_thread.get() {
+            t.unpark();
+        }
+        Some(taken)
+    }
+
+    /// The trim thread asked for a look at what the allocator holds free
+    /// (`Options::forms_trim_bytes`).
+    pub(super) fn ask_trim(&self) {
+        self.trim_wanted.store(true, AtomicOrdering::Release);
+        if let Some(t) = self.trim_thread.get() {
+            t.unpark();
+        }
+    }
+
+    /// `bytes` of forms given up, or held by a state replaced since: a trim
+    /// is owed for them once no copy stands (`trim_swept`).
+    pub(super) fn owe_trim(&self, bytes: usize) {
+        self.trim_owed
+            .fetch_add(bytes as u64, AtomicOrdering::Release);
+    }
+
+    /// The look for forms given up (`Reader::give_up_blocks`), asked where
+    /// nothing waits in the list that held their published copies and no
+    /// replaced state holds a copy a landing carried
+    /// (`State::carry_published`).
+    ///
+    /// Of the bytes owed before the look alone: those that come beside it
+    /// are of copies it may not have seen, and stay owed. Both counts only
+    /// grow, so that of two looks at once one asks.
+    pub(super) fn trim_swept(&self) {
+        let owed = self.trim_owed.load(AtomicOrdering::Acquire);
+        if owed > self.trim_asked.load(AtomicOrdering::Relaxed)
+            && self.retired_forms.len_quiet() == 0
+            && !self.retired.sweep_holding(&self.readers, |st| {
+                st.forms_bytes.load(AtomicOrdering::Relaxed) > 0
+            })
+        {
+            #[cfg(test)]
+            AT_TRIM_LOOKED.with_borrow(|f| f.iter().for_each(|f| f(self)));
+            if self.trim_asked.fetch_max(owed, AtomicOrdering::Relaxed) < owed {
+                self.trim_refills.store(true, AtomicOrdering::Release);
+                self.ask_trim();
+            }
+        }
     }
 
     /// `path` noted retired, before it is unlinked or renamed: a durable
@@ -2412,8 +4114,10 @@ impl Shared {
         self.z_finish_wakers.set_floor(floor);
         self.seal_wakers.set_floor(floor);
         self.room_wakers.set_floor(floor);
+        self.owed_wakers.set_floor(floor);
         self.merge_wakers.set_floor(floor);
         self.z_job_wakers.set_floor(floor);
+        self.given_wakers.set_floor(floor);
     }
 
     /// The store keeps a failure of its segment work (`Db::lost`): the
@@ -2451,6 +4155,45 @@ impl Shared {
         // for a seal's names.
         self.room_wakers.wake();
         self.seal_wakers.wake();
+        self.owed_wakers.wake();
+    }
+
+    /// The landing a drain left owed made, or never to come: the store
+    /// crashed (`Db::crash`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn landing_paid(&self) {
+        self.landing_owed.store(false, AtomicOrdering::Release);
+        self.owed_wakers.wake();
+    }
+
+    /// The landing a drain left owed (`landing_owed`) waited for, by what
+    /// reports the store's segments: a program that looks at them after a
+    /// flush finds the flush's, where the flush was answered some
+    /// milliseconds before a reader could be given them. Called before the
+    /// look is pinned, and not at all inside a read (`Reader::await_landing`).
+    #[inline]
+    pub(super) fn await_owed_landing(&self) {
+        if self.landing_owed.load(AtomicOrdering::Acquire) {
+            self.owed_landing_wait();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn owed_landing_wait(&self) {
+        let w = self.owed_wakers.enter();
+        loop {
+            w.arm();
+            // A stopped queue's landing never comes, and what is owed is
+            // left said: the wait reads the stop.
+            if !self.landing_owed.load(AtomicOrdering::Acquire)
+                || self.seal_wedged.load(AtomicOrdering::Acquire)
+            {
+                return;
+            }
+            w.park();
+        }
     }
 
     /// What waits for a reader to leave that a sweep at an operation's end
@@ -2515,6 +4258,14 @@ impl Shared {
         }
         // The writer's wait for room reads an error as its answer.
         self.room_wakers.wake();
+    }
+
+    /// A merge put off for want of room, `code` why (`no_room`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn put_off(&self, code: i32) {
+        self.merges_put_off.fetch_add(1, AtomicOrdering::Relaxed);
+        self.merge_put_off_for.store(code, AtomicOrdering::Relaxed);
     }
 
     /// The segment work's error, if one is waiting.
