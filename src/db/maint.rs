@@ -83,7 +83,10 @@ impl Maint {
             self.sweep_spares();
             self.unlink_owed();
             self.run_spare_look();
-            self.ords_look();
+            // Kept where it fails (`pay_ord`), and told by what comes next.
+            if self.ords_look().is_ok_and(|wrote| wrote) {
+                continue;
+            }
             std::thread::park_timeout(self.poll_floor());
         }
         self.sweep_spares();
@@ -189,8 +192,9 @@ impl Maint {
                 if let Err(e) = self.sync_owed_slot(true) {
                     self.post(e);
                 }
-                self.ords_due |= drained;
-                self.ords_look();
+                if drained {
+                    self.flush_answered = Some(std::time::Instant::now());
+                }
             }
             #[cfg(feature = "testing")]
             MaintJob::Pause(..) => unreachable!("taken by the loop, before a pin"),
@@ -237,8 +241,9 @@ impl Maint {
                 }
                 self.join_seal(true)?;
                 self.waited_for = self.opts.compact() && self.opts.partition_on_flush;
+                self.flush_waits = self.waited_for;
                 let out = self.drain();
-                self.waited_for = false;
+                (self.waited_for, self.flush_waits) = (false, false);
                 self.shared.drain_steps.stamp(12);
                 out
             }
@@ -579,7 +584,7 @@ impl Maint {
 
     /// Whether the seal queue is stopped, by this thread's word or by the
     /// flag another raised it with (`Shared::wedge`).
-    fn stopped(&self) -> bool {
+    pub(super) fn stopped(&self) -> bool {
         self.seals_stopped || self.shared.seal_wedged.load(AtomicOrdering::Acquire)
     }
 
@@ -1562,8 +1567,8 @@ impl Maint {
             manifest_seq,
             slot,
             slot_sync_due: None,
-            ords_due: false,
-            ords_rest: None,
+            flush_answered: None,
+            flush_waits: false,
             slot_unsynced: false,
             slot_covers: covered_seq,
             retiring_wals,
@@ -3276,9 +3281,8 @@ impl Maint {
         let claimed = live.binary_search(&fields).is_ok();
         if !claimed {
             let ord = Db::ord_name(fields.0, fields.1);
-            if self.shared.ords.forget(&ord) {
-                SealCounts::add(&self.shared.seal_counts.ords_unwritten, 1);
-            }
+            let unwritten = self.shared.ords.forget(&ord);
+            SealCounts::add(&self.shared.seal_counts.ords_unwritten, unwritten);
             self.unlink_retired(self.dir.join(ord));
         }
         // A form file is named by the same two fields and claimed by the same

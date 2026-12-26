@@ -603,11 +603,11 @@ fn a_reader_reads_on_as_the_files_take_their_copies_places() {
     common::wait_for("the files back", || db.seal_waits().copies_back == 1);
     // The reader stands and the memory is given back: it reads the files.
     assert_eq!(db.copies_watch()(), (0, 0), "charged past the swap");
+    // Its index a moment later, written behind the flush.
     #[cfg(not(supdb_emulated))]
-    assert!(
-        mapped(&d) >= 2,
-        "the segment and its index, from their files"
-    );
+    common::wait_for("the segment and its index, from their files", || {
+        mapped(&d) >= 2
+    });
     let from = reads.load(SeqCst);
     common::wait_for("reads from the file", || reads.load(SeqCst) > from + 1000);
     stop.store(true, SeqCst);

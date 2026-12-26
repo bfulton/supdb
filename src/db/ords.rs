@@ -8,10 +8,14 @@ use super::*;
 /// among them: past it an index is written at its landing.
 const ORDS_OWED_MOST: usize = 16 << 20;
 
-/// How long a store rests, nothing committed, nothing landing and nothing
-/// merging, before the indexes it owes are written with no flush to say so.
-/// Not in a load's gaps: their syncs' flushes are the commits' to wait for.
-const ORDS_REST: std::time::Duration = std::time::Duration::from_millis(100);
+/// How long behind a flush's answer the indexes owed at it are first written:
+/// not in the turn that answers, which on one processor is ahead of the
+/// caller's return.
+const ORDS_BEHIND: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The longest an index of a landed segment is owed, whatever the writer does
+/// and with no flush at all.
+const ORDS_LATE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// One index owed: the segment it is of, and its bytes, which the segment's
 /// readers read.
@@ -23,6 +27,10 @@ struct OrdOwed {
     /// Whether the store goes on where there is no room for it: one an open
     /// composed, and a merge's, whose landing no commit waits on.
     spare: bool,
+    /// When it was owed, and whether it still is: one there was no room to
+    /// write stands here for whoever opens its segment again.
+    at: std::time::Instant,
+    due: bool,
 }
 
 /// The indexes a store owes its directory, one store's own. Its lock is held
@@ -35,8 +43,12 @@ pub(crate) struct OrdsOwed {
     pool: TablePool,
     stated: Option<u64>,
     list: std::sync::Mutex<Vec<OrdOwed>>,
-    /// How many there are, for the segment work's turns.
+    /// How many stand in the list, for whoever looks for one, and how many
+    /// of them are to be written yet, for the segment work's turns.
+    kept: AtomicUsize,
     owed: AtomicUsize,
+    /// The ones written at their landing for want of room here.
+    pub(super) refused: AtomicU64,
 }
 
 impl OrdsOwed {
@@ -52,7 +64,9 @@ impl OrdsOwed {
             pool: pool.clone(),
             stated: opts.memory_budget,
             list: Default::default(),
+            kept: AtomicUsize::new(0),
             owed: AtomicUsize::new(0),
+            refused: AtomicU64::new(0),
         }
     }
 
@@ -60,6 +74,14 @@ impl OrdsOwed {
         self.list.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The counts as `list` has them now.
+    fn counted(&self, list: &[OrdOwed]) {
+        self.kept.store(list.len(), AtomicOrdering::Release);
+        let due = list.iter().filter(|o| o.due).count();
+        self.owed.store(due, AtomicOrdering::Release);
+    }
+
+    /// Whether any is to be written yet.
     pub(super) fn any(&self) -> bool {
         self.len() != 0
     }
@@ -68,9 +90,9 @@ impl OrdsOwed {
         self.owed.load(AtomicOrdering::Acquire)
     }
 
-    /// The index named `ord`, where it is owed.
+    /// The index named `ord`, where it is in memory still.
     pub(super) fn of(&self, ord: &str) -> Option<MmapBytes> {
-        if !self.any() {
+        if self.kept.load(AtomicOrdering::Acquire) == 0 {
             return None;
         }
         self.list().iter().find(|o| o.ord == ord)?.map.plain()
@@ -103,10 +125,11 @@ impl OrdsOwed {
         let of = |o: &OrdOwed| o.ord == ord;
         let before = list.iter().find(|o| of(o)).map_or(0, |o| o.map.len_whole());
         list.retain(|o| !of(o));
-        self.owed.store(list.len(), AtomicOrdering::Release);
+        self.counted(&list);
         let own = &self.pool.3;
         let held = own.ords.load(AtomicOrdering::Relaxed);
         if !self.room(bytes.len(), held.saturating_sub(before)) {
+            self.refused.fetch_add(1, AtomicOrdering::Relaxed);
             return None;
         }
         let charge = Box::new(OrdHeld::new(own, bytes.len()));
@@ -117,21 +140,45 @@ impl OrdsOwed {
             seg: seg.to_string(),
             map: std::sync::Arc::new(map),
             spare,
+            at: std::time::Instant::now(),
+            due: true,
         });
-        self.owed.store(list.len(), AtomicOrdering::Release);
+        self.counted(&list);
         Some(lent)
     }
 
-    /// The index named `ord` owed no longer. Whether it was.
-    pub(super) fn forget(&self, ord: &str) -> bool {
-        if !self.any() {
-            return false;
+    /// Those that `which` picks out of the list, their file there or their
+    /// segment gone. How many of them were to be written yet.
+    fn drop_where(&self, which: impl Fn(&OrdOwed) -> bool) -> u64 {
+        if self.kept.load(AtomicOrdering::Acquire) == 0 {
+            return 0;
         }
         let mut list = self.list();
-        let had = list.len();
-        list.retain(|o| o.ord != ord);
-        self.owed.store(list.len(), AtomicOrdering::Release);
-        list.len() < had
+        let gone = list.iter().filter(|o| o.due && which(o)).count();
+        list.retain(|o| !which(o));
+        self.counted(&list);
+        gone as u64
+    }
+
+    /// The index named `ord` kept no longer (`drop_where`).
+    pub(super) fn forget(&self, ord: &str) -> u64 {
+        self.drop_where(|o| o.ord == ord)
+    }
+
+    /// Those of the segments named by `ids`, a merge's that failed.
+    pub(super) fn forget_ids(&self, ids: &[u64]) -> u64 {
+        let of = |o: &OrdOwed| name_kind(&o.seg).and_then(|(_, id)| id);
+        self.drop_where(|o| of(o).is_some_and(|id| ids.contains(&id)))
+    }
+
+    /// The index named `ord` owed no longer and kept, there having been no
+    /// room to write it.
+    pub(super) fn let_go(&self, ord: &str) {
+        let mut list = self.list();
+        for o in list.iter_mut().filter(|o| o.ord == ord) {
+            o.due = false;
+        }
+        self.counted(&list);
     }
 }
 
@@ -227,102 +274,128 @@ impl Shared {
 }
 
 impl Maint {
-    /// The indexes owed written, where it is time: behind a drain's answer
-    /// once nothing lands and nothing merges, since a merge that takes a
-    /// segment takes its index's write with it; and with no drain once the
-    /// store has rested so for `ORDS_REST`.
+    /// One index owed written, where it is time, and the loop's next turn at
+    /// once: between two of them it reads what the writer handed it, so that
+    /// a caller waits for one at the most.
     #[inline]
-    pub(super) fn ords_look(&mut self) {
-        if self.shared.ords.any() {
-            self.ords_look_owed();
+    pub(super) fn ords_look(&mut self) -> Result<bool> {
+        if !self.shared.ords.any() {
+            return Ok(false);
+        }
+        self.ords_look_owed()
+    }
+
+    /// It is time `ORDS_BEHIND` a flush's answer for what was owed at it,
+    /// once nothing lands and nothing merges, since a merge that takes a
+    /// segment takes its index's write with it; and for any `ORDS_LATE` after
+    /// it was owed.
+    #[cold]
+    #[inline(never)]
+    fn ords_look_owed(&mut self) -> Result<bool> {
+        if self.stopped() {
+            return Ok(false);
+        }
+        let now = std::time::Instant::now();
+        let busy = self.shared.in_seal.load(AtomicOrdering::Acquire) > 0
+            || !self.sealing.is_empty()
+            || !self.compacting.is_empty();
+        let answered = self
+            .flush_answered
+            .filter(|&t| !busy && now.saturating_duration_since(t) >= ORDS_BEHIND);
+        let due = |o: &OrdOwed| {
+            answered.is_some_and(|t| o.at <= t) || now.saturating_duration_since(o.at) >= ORDS_LATE
+        };
+        if !self.shared.ords.list().iter().any(|o| o.due && due(o)) {
+            return Ok(false);
+        }
+        match self.ords_live().into_iter().find(due) {
+            Some(o) => self.pay_ord(&o).map(|()| true),
+            None => Ok(false),
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn ords_look_owed(&mut self) {
-        if !self.sealing.is_empty() || !self.compacting.is_empty() || self.seals_stopped {
-            self.ords_rest = None;
-            return;
-        }
-        let at = {
-            let _op = self.op();
-            let mem = self.mem();
-            (std::ptr::from_ref(mem) as usize, mem.log_mark())
+    /// The indexes owed of segments that are live and lent from their files:
+    /// one of a landing or a merge still under way is not yet, and one whose
+    /// segment is lent from a copy waits for the file as the copy does
+    /// (`Seg::copied`).
+    fn ords_live(&self) -> Vec<OrdOwed> {
+        let owed = self.shared.ords.list().clone();
+        let _op = self.op();
+        let of = |s: &std::sync::Arc<Seg>| {
+            (!s.blob.source().copied())
+                .then(|| Db::ord_name_for(&s.name))
+                .flatten()
         };
-        let rested = match self.ords_rest {
-            Some((since, was)) if was == at => since.elapsed() >= ORDS_REST,
-            _ => {
-                self.ords_rest = Some((std::time::Instant::now(), at));
-                false
-            }
-        };
-        if self.ords_due || rested {
-            // Kept where it fails (`pay_ords`), and told by what comes next.
-            let _ = self.pay_ords();
-        }
+        let live: std::collections::HashSet<String> = self.segs().iter().filter_map(of).collect();
+        let to_write = |o: &OrdOwed| o.due && live.contains(&o.ord);
+        owed.into_iter().filter(to_write).collect()
     }
 
-    /// Every index owed written, synced and given its name, and the file put
-    /// in the memory's place under its readers. One whose segment is not
-    /// live is of a seal or a merge whose landing never came, and is let go.
-    /// A failure is kept as a failed step of a seal's landing is, and what is
-    /// owed stays in memory, which its readers go on reading. No room for one
-    /// an open composed is no failure, as at the open (`Seg::ord_written`),
-    /// nor for a merge's, which a full device only ever put off: the memory
-    /// stands, and the next open composes it again.
-    #[cold]
-    #[inline(never)]
+    /// Every index owed of a live segment written, for a settle, a checkpoint
+    /// and the close.
     pub(super) fn pay_ords(&mut self) -> Result<()> {
-        (self.ords_due, self.ords_rest) = (false, None);
         if !self.shared.ords.any() {
             return Ok(());
         }
-        seal_hold_wait(&self.shared, SEAL_HOLD_ORDS);
-        let live: std::collections::HashSet<String> = {
-            let _op = self.op();
-            let of = |s: &std::sync::Arc<Seg>| Db::ord_name_for(&s.name);
-            self.segs().iter().filter_map(of).collect()
-        };
-        let list = self.shared.ords.list().clone();
-        let random = self.opts.read_advice != ReadAdvice::Normal;
-        for o in list {
-            if self.shared.life.dead() {
-                return Ok(());
-            }
-            if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
-                self.seals_stopped = true;
-                return Err(self.shared.kept_err());
-            }
-            if live.contains(&o.ord) {
-                let written = {
-                    let _io = self.r.unlend();
-                    match o.spare {
-                        true => Seg::ord_written(&self.dir, &o.seg, o.map.whole()),
-                        false => write_ord(&self.dir, &o.seg, o.map.whole()).map(|()| true),
-                    }
-                };
-                match written {
-                    Ok(true) => {
-                        // Where the file does not take the memory's place,
-                        // the memory stands for as long as its readers do.
-                        let _ = o.map.file_over(&self.dir.join(&o.ord), random);
-                        SealCounts::add(&self.shared.seal_counts.ords_behind, 1);
-                    }
-                    Ok(false) => {}
-                    Err(e) => {
-                        let e = vault::context(e, "an ordered index written behind its landing");
-                        self.stop_seals(&e);
-                        return Err(e);
-                    }
-                }
-            } else if self.sealing.is_empty() && self.compacting.is_empty() {
-                SealCounts::add(&self.shared.seal_counts.ords_unwritten, 1);
-            } else {
-                continue;
-            }
-            self.shared.ords.forget(&o.ord);
+        for o in self.ords_live() {
+            self.pay_ord(&o)?;
         }
         Ok(())
+    }
+
+    /// `o` written, synced and given its name, and the file put in the
+    /// memory's place under its readers. The name rests on the directory's
+    /// next sync, whoever makes it: no call promises an index, and a store
+    /// that opens without one composes it again.
+    ///
+    /// A failure is kept as a failed step of a seal's landing is, nothing is
+    /// written after it, and what is owed stays in memory, which its readers
+    /// go on reading. No room is a failure for a seal's index and a run's,
+    /// as at their landing, and none for one an open composed, as at the open
+    /// (`Seg::ord_written`), nor for a merge's, whose segment is landed and
+    /// whole: the memory stands for the segment's life, and the next open
+    /// composes the index again.
+    #[cold]
+    #[inline(never)]
+    fn pay_ord(&mut self, o: &OrdOwed) -> Result<()> {
+        // A test's hold.
+        if self.shared.seal_hold.load(AtomicOrdering::Relaxed) & SEAL_HOLD_ORDS != 0 {
+            SealCounts::add(&self.shared.seal_counts.ords_held, 1);
+            seal_hold_wait(&self.shared, SEAL_HOLD_ORDS);
+        }
+        if self.shared.life.dead() {
+            return Ok(());
+        }
+        if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
+            self.seals_stopped = true;
+            return Err(self.shared.kept_err());
+        }
+        let written = {
+            let _io = self.r.unlend();
+            match o.spare {
+                true => Seg::ord_written(&self.dir, &o.seg, o.map.whole()),
+                false => write_ord(&self.dir, &o.seg, o.map.whole()).map(|()| true),
+            }
+        };
+        match written {
+            Ok(true) => {
+                // Where the file does not take the memory's place, the
+                // memory stands for as long as its readers do.
+                let random = self.opts.read_advice != ReadAdvice::Normal;
+                let _ = o.map.file_over(&self.dir.join(&o.ord), random);
+                self.shared.ords.forget(&o.ord);
+                SealCounts::add(&self.shared.seal_counts.ords_behind, 1);
+                Ok(())
+            }
+            Ok(false) => {
+                self.shared.ords.let_go(&o.ord);
+                Ok(())
+            }
+            Err(e) => {
+                let e = vault::context(e, "an ordered index written behind its landing");
+                self.stop_seals(&e);
+                Err(e)
+            }
+        }
     }
 }

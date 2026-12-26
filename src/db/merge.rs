@@ -88,7 +88,7 @@ pub(super) struct MergePlan {
     pub(super) ahead_shares: bool,
     /// The builds at each output's finish (`Options::zpages_build_at_finish`).
     pub(super) zfinish: Option<std::sync::Arc<ZFinish>>,
-    /// Whether a call waits for the merge (`Maint::waited_for`): its
+    /// Whether a flush waits for the merge (`Maint::flush_waits`): its
     /// outputs' ordered indexes are then written behind it
     /// (`Options::ords_behind`), and at their landing where none does,
     /// since they would stand in memory for nobody.
@@ -2402,6 +2402,8 @@ pub(super) struct SealCounts {
     /// merged away first.
     pub(super) ords_behind: AtomicU64,
     pub(super) ords_unwritten: AtomicU64,
+    /// Those that met a test's hold (`Db::hold_ords_behind`).
+    pub(super) ords_held: AtomicU64,
     /// Drains that paid the sync they owed beside their seal
     /// (`Options::drain_syncs_beside`).
     pub(super) drains_beside: AtomicU64,
@@ -2490,6 +2492,8 @@ impl SealCounts {
             ords_behind: get(&self.ords_behind),
             ords_unwritten: get(&self.ords_unwritten),
             ords_owed: 0,
+            ords_refused: 0,
+            ords_held: get(&self.ords_held),
             drains_beside: get(&self.drains_beside),
             drains_owed: get(&self.drains_owed),
             flush_owed_paid: get(&self.flush_owed_paid),
@@ -2736,10 +2740,14 @@ pub struct SealWaits {
     pub copies_back: u64,
     /// Ordered indexes written behind their segments' landings, or behind
     /// the open that composed them (`Options::ords_behind`); those never
-    /// written, their segment merged away first; and those owed now.
+    /// written, their segment merged away first; those owed now; and those
+    /// written at the landing, there being no room to keep them.
     pub ords_behind: u64,
     pub ords_unwritten: u64,
     pub ords_owed: u64,
+    pub ords_refused: u64,
+    /// Those that met a test's hold (`Db::hold_ords_behind`).
+    pub ords_held: u64,
     /// Drains that paid the sync they owed beside their seal
     /// (`Options::drain_syncs_beside`).
     pub drains_beside: u64,

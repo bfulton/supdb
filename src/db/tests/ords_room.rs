@@ -39,13 +39,18 @@ fn indexes_are_owed_up_to_the_most_a_store_keeps() {
     assert!(owe(&o, &dir, 2, 8 * KIB + 1).is_none(), "one byte past");
     let b = owe(&o, &dir, 2, 8 * KIB).expect("to the byte");
     assert_eq!((o.len(), ords(&pool)), (2, most));
-    // One let go for want of room on the device stands in memory.
+    // One let go for want of room on the device stands in memory, to be
+    // found there and not to be written.
     let ord = Db::ord_name_for(&Db::seg_name(1, 1)).unwrap();
-    assert!(o.forget(&ord) && !o.forget(&ord));
-    assert_eq!((o.len(), ords(&pool)), (1, most), "its reader stands");
+    o.let_go(&ord);
+    assert_eq!((o.len(), ords(&pool)), (1, most));
+    assert!(o.of(&ord).is_some(), "whoever opens its segment again");
     assert!(owe(&o, &dir, 3, 1).is_none(), "and is of the most");
     drop(a);
+    assert_eq!(ords(&pool), most, "the store's own");
+    assert_eq!(o.forget(&ord), 0, "its segment gone, and nothing was due");
     assert_eq!(ords(&pool), 8 * KIB);
+    assert_eq!(o.refused.load(AtomicOrdering::Relaxed), 2);
     // In its own place, beside nothing.
     let c = owe(&o, &dir, 2, most).expect("the older one is not beside it");
     assert_eq!((o.len(), ords(&pool)), (1, most + 8 * KIB));
@@ -56,6 +61,20 @@ fn indexes_are_owed_up_to_the_most_a_store_keeps() {
     assert_eq!((o.len(), ords(&pool)), (0, most), "read still");
     drop(c);
     assert_eq!(ords(&pool), 0);
+}
+
+/// A merge that failed lets go the indexes of what it wrote and no other.
+#[test]
+fn a_failed_merge_lets_its_own_indexes_go() {
+    let dir = std::env::temp_dir();
+    let (o, pool) = owed(&dir, None);
+    for id in 1..=3 {
+        assert!(owe(&o, &dir, id, KIB).is_some());
+    }
+    assert_eq!((o.forget_ids(&[1, 3, 4]), o.len()), (2, 1));
+    assert_eq!(ords(&pool), KIB);
+    let left = Db::ord_name_for(&Db::seg_name(2, 2)).unwrap();
+    assert!(o.of(&left).is_some());
 }
 
 /// With the tables within reach of the top their room last gave one, an
