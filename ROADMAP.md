@@ -1020,6 +1020,16 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   limit and ten million keys written beside two threads that scan, a few scans
   take many times what the others do. The allocator's trims are not the cause.
   Done when what such a scan waits for is named by a count.
+- **Where a partition's first value lies.** Where its blocks outweigh its
+  records a merge starts them on a page, so that a value of 1,024, 2,048 or
+  4,096 bytes stays within its pages. On some machines a scan whose caller
+  copies such values into a buffer a few bytes into a page is then several times
+  slower, and why is not known. Started one line past the page they read level
+  or better for a caller that copies, slightly slower at 1,024 bytes for one
+  that reads them in place, and every 4,096-byte value takes two pages, which a
+  point read of a cold store pays for. Done when the cause is named, the cold
+  read and a buffer the allocator maps on its own are timed, and the place is
+  chosen by them.
 
 ### Performance past memory
 
