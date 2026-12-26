@@ -4871,7 +4871,6 @@ impl SegmentWriter {
                 if steps_on {
                     flt_trailer = thread_minflt() - flt0;
                 }
-                super::merge::hunt_hold();
                 self.out.write_all(&trailer)?;
                 self.pos += trailer.len() as u64;
                 debug_assert_eq!(self.pos, key_off + total as u64);

@@ -114,7 +114,8 @@ PASSES = (
 # starts with a wait for its log to be written back, the same few megabytes on
 # either side: two that open at one moment share the device, the side it serves
 # second waits for both writes, and one build against itself reads as two
-# shapes, one below level and one above.
+# shapes, one below level and one above. A load syncs: two at one moment wait
+# out each other's bytes, and the side that writes more is timed no slower.
 TURNS = ("recover", "load")
 # The suite's others (`Passes::NAMES`, src/run.rs), each with why not.
 # `threads-held` is no name of a pass: it is the threaded mixes a row runs for
@@ -227,86 +228,6 @@ def judged(q):
     return (lower(q) or bool(RATE.search(q))) and not UNPAIRED.search(q)
 
 
-# Measurement only: what each side of the last run read for itself.
-SAID = {}
-
-
-def disk():
-    """Megabytes dirty and under writeback."""
-    with open("/proc/meminfo") as f:
-        kb = {line.split(":")[0]: int(line.split()[1]) for line in f}
-    return f"dirty {kb['Dirty'] / 1024:.0f} writeback {kb['Writeback'] / 1024:.0f} MB"
-
-
-def syncs_of_the_host(times=((4096, 64), (4 << 20, 16))):
-    """The mean fdatasync of 4 KB and of 4 MB appended, ms, where the stores will lie."""
-    means = []
-    for size, n in times:
-        fd, path = tempfile.mkstemp(prefix="supdb-duet-sync-")
-        try:
-            block, spent = os.urandom(size), 0
-            for _ in range(n):
-                os.write(fd, block)
-                at = time.perf_counter()
-                os.fdatasync(fd)
-                spent += time.perf_counter() - at
-            means.append(1e3 * spent / n)
-        finally:
-            os.close(fd)
-            os.unlink(path)
-    return means
-
-
-import collections as _c, statistics as st
-NAMES="handed jobstart presynced finished ordwritten linked readable landstart landed fsynced joined published drained back readers beside".split()
-def steps(text):
-    """{phase: [(load ms, wait-to-sync ms, sync ms, {step: us})]}"""
-    out=collections.defaultdict(list); at={}; last=None; ph=None
-    for l in text.splitlines():
-        m=re.match(r"phasemark (\S+) (load\S*) (\w+) ([\d.]+)",l)
-        if m:
-            ph=m[2]; at[m[3]]=float(m[4])
-            if m[3]=="start": last=None
-            if m[3]=="end" and last and "sync" in at: out["shuffled" if "sorted" in last else "ordered"].append((1e3*(at["end"]-at["start"]),1e3*(at["sync"]-at["start"]),1e3*(at["end"]-at["sync"]),last))
-        elif l.startswith("drainsteps us") and ph:
-            w=l.split()[2:]; last={a:float(b) for a,b in zip(w[::2],w[1::2]) if b!="-"}
-    return out
-def longest(text):
-    """The loads of the ordered phase past three times its median, latest four of the longest."""
-    rows, at, last, ph, t0 = [], {}, "", None, None
-    for l in text.splitlines():
-        m = re.match(r"phasemark (\S+) (load\S*) (\w+) ([\d.]+)", l)
-        if m:
-            ph = m[2]
-            at[m[3]] = float(m[4])
-            t0 = t0 or at["start"]
-            if m[3] == "start":
-                last = ""
-        elif l.startswith("drainsteps us"):
-            last = " ".join(w for w in l.split()[2:])
-        elif l.startswith("loadphases") and ph == "load":
-            rows.append((1e3 * (at["end"] - at["start"]), at["start"] - t0, l.split(" ", 6)[6], last))
-    if not rows:
-        return
-    mid = st.median(r[0] for r in rows)
-    far = [r for r in rows if r[0] > 3 * mid]
-    yield f"of {len(rows)} loads {sum(r[0] for r in rows):.0f} ms, {len(far)} past three medians {sum(r[0] for r in far):.0f} ms"
-    for i in sorted(range(len(rows)), key=lambda i: -rows[i][0])[:3]:
-        yield "  #%d at %.3f s: %.1f ms: %s :: %s" % (i, rows[i][1], rows[i][0], rows[i][2], rows[i][3])
-
-
-def line(rows):
-    med=lambda v:st.median(v) if v else float("nan")
-    s=f"n {len(rows)} load {med([r[0] for r in rows]):.2f} ms (mean {st.mean(r[0] for r in rows):.2f}) = write {med([r[1] for r in rows]):.2f} + close {med([r[2] for r in rows]):.2f};"
-    for n in NAMES:
-        v=[r[3][n] for r in rows if n in r[3]]
-        if v: s+=f" {n} {med(v):.0f}"
-    return s
-
-
-HUNT = {"10000": 0, "10001": 1, "10002": 2, "10003": 3, "10004": 4, "10005": 5, "10006": 6, "10007": 7, "10008": 8, "10009": 9}
-
-
 def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
     """One process of each of `bins` (base, head): {quantity: [log ratio]}, or
     a `LeftOut` for one that a side says it has no value for.
@@ -317,11 +238,6 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
     """
     first, places = i % 2, (0, 1) if i // 2 % 2 else (1, 0)
     arm, passes, size = test.split(":")
-    hunt, size = HUNT[size], "10000"
-    if hunt == 9:
-        bins = [bins[0]] * 2
-    if hunt == 8:
-        bins = [bins[1]] * 2
     root = tempfile.mkdtemp(prefix="supdb-duet-")
     try:
         page = os.path.join(root, "page")
@@ -347,9 +263,6 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
                         env,
                         TMPDIR=os.path.join(d, "tmp"),
                         BENCH_DUET_RUN=str(i),
-                        SUPDB_HUNT=str(hunt),
-                        SUPDB_LAG_MARK="1",
-                        SUPDB_LOAD_PHASES="1",
                         **meets,
                     ),
                     stdout=subprocess.DEVNULL,
@@ -373,17 +286,6 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
             # The CPU of a load that only makes the test's store is another test's.
             timed = {q.split()[0] for q in of if RATE.search(q)}
             got.append({q: v for q, v in of.items() if not CPU.search(q) or q.split()[0] in timed})
-        for side in (0, 1):
-            with open(os.path.join(root, str(places[side]), "err"), errors="replace") as f:
-                err_text = f.read()
-                got_steps = steps(err_text)
-            for l in longest(err_text):
-                print(f"long {test} run {i} {('base', 'head')[side]} {'first' if side == first else 'second'}: {l}", flush=True)
-            for kind, rows in got_steps.items():
-                q = lambda k: " ".join("%.2f" % x for x in st.quantiles([r[k] for r in rows], n=4))
-                print(f"steps {kind} {test} run {i} {('base', 'head')[side]}: {line(rows)}; quarters load {q(0)} write {q(1)} close {q(2)}", flush=True)
-        SAID.clear()
-        SAID.update(first=first, place1=places.index(1), got=[dict(g) for g in got])
         # What one side's suite does not record is judged on neither, and
         # `perf` says so; what one side has no value for is no ratio.
         out = {}
@@ -750,8 +652,6 @@ def perf(a, sample=run, pause=time.sleep):
     if not a.tests:
         lately = failed_lately()
         tests = in_order(tests, lately, seed())
-    if sample is run:
-        print("host: before the first run " + disk(), flush=True)
     began = time.time()
 
     def left():
@@ -773,21 +673,8 @@ def perf(a, sample=run, pause=time.sleep):
         # Against a base slower by what the change declares. `ran` is given
         # each rate's runs in their order.
         def pairs(i):
-            at, before = time.time(), disk()
-            SAID.clear()
+            at = time.time()
             got = sample([build(a.base, i), build(a.head, i)], test, a.cpu, i)
-            if SAID:
-                side = ("base", "head")
-                cells = "; ".join(
-                    f"{q} base {statistics.fmean(SAID['got'][0][q]):.6g} head {statistics.fmean(SAID['got'][1][q]):.6g}"
-                    for q in sorted(SAID["got"][0].keys() & SAID["got"][1].keys())
-                    if re.search(r" (ops_per_s|open_ms|commit_p99_us)$", q)
-                )
-                print(
-                    f"run {i} of {test} at {at - began:.1f} s for {time.time() - at:.1f}: "
-                    f"first {side[SAID['first']]}, place 1 {side[SAID['place1']]}; {before}; {cells}",
-                    flush=True,
-                )
             lengths.ran(test, time.time() - at)
             for q, xs in got.items():
                 if isinstance(xs, LeftOut):
@@ -879,9 +766,6 @@ def perf(a, sample=run, pause=time.sleep):
     # Past the clock only while no test has failed: the verdict is in then.
     while owed and not (slower and over()):
         sit_again()
-    if sample is run:
-        # After the last test: before the first it would empty the disk's queue.
-        print("host: mean fdatasync %.3f ms of 4 KB, %.3f ms of 4 MB" % tuple(syncs_of_the_host()), flush=True)
     print(f"\nperf: {len(done)} of {len(tests)} tests in {(time.time() - began) / 60:.1f} min, {len(slower)} rates slower")
     if bare:
         print(
@@ -1173,7 +1057,7 @@ def self_test():
                     f"#!{sys.executable}\nimport json, os, sys\na = sys.argv\n"
                     "if '--print-plan' in a: print('arms lmdb,supdb\\nrungs 30000,10000'); sys.exit()\n"
                     f"if {code}: sys.exit('broke')\n"
-                    "meets = a[a.index('--passes') + 1] != 'recover'\n"
+                    f"meets = a[a.index('--passes') + 1] not in {TURNS!r}\n"
                     "assert ('BENCH_DUET' in os.environ) == meets and len(os.sched_getaffinity(0)) == 1\n"
                     f"m = [dict(arm='supdb', workload='{workload}', quantity='{quantity}', samples=[{rate}, {rate}])]\n"
                     f"if {cpu}: m += [dict(m[0], quantity='cpu_us_per_op', samples=[{cpu}, {cpu}])]\n"
@@ -1219,15 +1103,16 @@ def self_test():
         numbered = stand_in("numbered", "100 + int(os.environ['BENCH_DUET_RUN'])")
         assert run([numbered] * 2, "supdb:scan:10000", 0, 7) == {"scan entries_per_s": [0.0, 0.0]}
         assert math.isclose(run([a, numbered], "supdb:scan:10000", 0, 7)["scan entries_per_s"][0], math.log(1.07))
-        # An open's two sides run one after the other, base first and head
-        # first by turns, and those of every other pass at one moment.
+        # An open's two sides and a load's run one after the other, base first
+        # and head first by turns, and those of every other pass at one moment.
+        assert TURNS == ("recover", "load")
         seen, there = os.path.join(d, "seen"), os.path.join(d, "there")
         with open(os.path.join(d, "turned"), "w") as f:
             f.write(
                 f"#!{sys.executable}\nimport json, os, sys, time\na = sys.argv\n"
-                f"seen, there = {seen!r}, {there!r}\n"
+                f"seen, there, turns = {seen!r}, {there!r}, {TURNS!r}\n"
                 "os.makedirs(os.path.join(there, str(os.getpid())))\n"
-                "end = time.monotonic() + (0.1 if a[a.index('--passes') + 1] == 'recover' else 10)\n"
+                "end = time.monotonic() + (0.1 if a[a.index('--passes') + 1] in turns else 10)\n"
                 "while (most := len(os.listdir(there))) < 2 and time.monotonic() < end: time.sleep(0.002)\n"
                 "with open(seen, 'a') as f: f.write(f'{most}{os.environ[\"BENCH_DUET_RUN\"]} ')\n"
                 "while most > 1 and open(seen).read().count(' ') < 2: time.sleep(0.002)\n"
@@ -1241,9 +1126,9 @@ def self_test():
             open(seen, "w").close()
             ratio = run([f.name] * 2, f"supdb:{name}:10000", 0, i)["scan entries_per_s"][0]
             with open(seen) as was:
-                assert was.read() == f"{1 if name == 'recover' else 2}{i} " * 2, (name, i)
+                assert was.read() == f"{1 if name in TURNS else 2}{i} " * 2, (name, i)
             # The side that ended first read half of what the other did.
-            by = math.log(2) * (-1) ** i if name == "recover" else 0
+            by = math.log(2) * (-1) ** i if name in TURNS else 0
             assert math.isclose(ratio, by, abs_tol=1e-9), (name, i, ratio)
         # The same rate on more CPU is slower, and on less is not.
         lean, busy = stand_in("lean", 100, cpu=10.0), stand_in("busy", 100, cpu=11.0)

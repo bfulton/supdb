@@ -2287,68 +2287,12 @@ pub(super) const DRAIN_STEP_NAMES: [&str; 19] = [
     "beside",
 ];
 
-type Hold = Box<dyn FnOnce()>;
-/// Measurement only: whether the run's sync has returned, with who waits for it parked.
-pub(super) static SYNCED: (std::sync::Mutex<bool>, std::sync::Condvar) =
-    (std::sync::Mutex::new(false), std::sync::Condvar::new());
-/// Measurement only: whether the spinner beside a sync goes on.
-pub(super) static SPINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Measurement only: waits, parked, for the run's sync.
-pub(super) fn hunt_park(most: std::time::Duration) {
-    let on = SYNCED.0.lock().unwrap();
-    drop(SYNCED.1.wait_timeout_while(on, most, |on| !*on).unwrap());
-}
-
-/// Measurement only: says whether the run's sync has returned.
-pub(super) fn hunt_synced(on: bool) {
-    *SYNCED.0.lock().unwrap() = on;
-    SYNCED.1.notify_all();
-}
-
-thread_local! {
-    /// Measurement only: what this thread waits for before a trailer's first write.
-    static HOLD: std::cell::RefCell<Option<Hold>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Measurement only.
-pub(super) fn hunt_hold() {
-    if let Some(f) = HOLD.with(|h| h.borrow_mut().take()) {
-        f();
-    }
-}
-
-/// Measurement only.
-pub(super) fn hunt_hold_by(f: Hold) {
-    HOLD.with(|h| *h.borrow_mut() = Some(f));
-}
-
 impl DrainSteps {
     pub(super) fn new() -> DrainSteps {
         DrainSteps {
-            on: true,
+            on: switch!("SUPDB_DRAIN_STEPS"),
             epoch: std::time::Instant::now(),
             at: Default::default(),
-        }
-    }
-
-    /// Measurement only: the variant asked for.
-    pub(super) fn hunt() -> u32 {
-        static H: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        *H.get_or_init(|| {
-            std::env::var("SUPDB_HUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
-        })
-    }
-
-    /// Measurement only: waits until step `i` of this flush is stamped, for
-    /// twenty milliseconds at the most.
-    pub(super) fn until(&self, i: usize) {
-        let from = self.epoch.elapsed().as_nanos() as u64;
-        let t0 = self.at[0].load(AtomicOrdering::Relaxed);
-        while self.at[i].load(AtomicOrdering::Relaxed) < t0
-            && self.epoch.elapsed().as_nanos() as u64 - from < 20_000_000
-        {
-            std::thread::yield_now();
         }
     }
 
