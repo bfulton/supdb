@@ -7706,6 +7706,21 @@ fn copy_synced_at(from: &Path, to: &Path) -> Result<u64> {
     }
 }
 
+/// Whether the system takes `path` for a name at all, asked of a path a
+/// caller gives before anything is made under it: its refusal of one too
+/// long, in words. What stands there, or that nothing does, is not said.
+/// The door's own calls take a name of the engine's, which it keeps within
+/// what a directory holds (`behind`).
+pub(crate) fn takes_name(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if crate::error::raw_code(&e) == Some(libc::ENAMETOOLONG) => {
+            let words = format!("{} is too long a name for the system: {e}", path.display());
+            Err(reworded(&e, words))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// `std::fs::metadata` of a directory, answered as whether it is there:
 /// the error where it is not.
 pub(crate) fn dir_exists(dir: impl AsRef<Path>) -> Result<()> {

@@ -1889,6 +1889,7 @@ impl Db {
         // Refused before the store is drained for it: a name to be made
         // under, in a directory that is there.
         let tmp = checkpoint_tmp(dest)?;
+        vault::takes_name(&tmp)?;
         if let Some(parent) = tmp.parent().filter(|p| !p.as_os_str().is_empty()) {
             vault::dir_exists(parent).map_err(|e| {
                 let what = format!("a checkpoint to {} needs its directory", dest.display());
