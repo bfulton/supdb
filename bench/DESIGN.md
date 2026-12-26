@@ -1047,6 +1047,16 @@ one it takes from the other, and the ratio of their rates stands. The method
 is that of Bulej et al., *Duet Benchmarking* (2020), with one CPU for their
 two.
 
+An open is the one pass whose two sides run one after the other
+(`TURNS`, `scripts/duet.py`), on the same CPU, the base first in one run and
+the head in the next. It starts with a wait for its log to be written back,
+and two that open at one moment ask one device for it: the side served second
+waits for both writes, and one build against itself reads as two shapes, one
+below level and one above. By turns, what the host
+takes from one side it does not take from the other: a stall in one of the two
+stays in that run's ratio, and where many runs have one the test ends
+unsettled.
+
 Both leave their meeting alike: once both have come they sleep to one moment
 and wake by turns, one first in one round and the other in the next. The side
 that came last, were it to go straight on, would start its clock with the rest
