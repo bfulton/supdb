@@ -3164,7 +3164,7 @@ impl Wal {
             // not take and that is freed whole where the replay is done
             // (`pager::PlainBuf`); room for all of it from the start, since no
             // record opens to more than it is sealed as.
-            let mut frames = pager::PlainBuf::with(&wal_header(kind), WAL_MAGIC.len() + buf.len());
+            let mut frames = pager::PlainBuf::with(&wal_header(kind), WAL_MAGIC.len() + buf.len())?;
             // Where the walk begins, and what its first record follows: the
             // slot's place, in the file the slot was written over; and the
             // file's own first record in any other, one begun again at the

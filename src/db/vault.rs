@@ -5437,7 +5437,7 @@ impl LogCipher {
         at: usize,
         header: &[u8],
     ) -> Result<(bool, PlainBuf)> {
-        let mut plain = PlainBuf::with(header, header.len() + file.len());
+        let mut plain = PlainBuf::with(header, header.len() + file.len())?;
         let after = self.link.unwrap_or(NO_LINK);
         let stop = self.open_records(file, head, after, &mut plain)?.stop;
         Ok((stop >= at, plain))
@@ -5501,6 +5501,7 @@ impl LogCipher {
         let nonce: [u8; NONCE] = file.get(p + 4);
         let tag: [u8; TAG] = file.get(end - TAG);
         let at = plain.len();
+        plain.reserve(end - TAG - body)?;
         file.extend(body, end - TAG, &mut |b| plain.extend_from_slice(b));
         let (aad, n) = self.aad(p as u64, len, prev);
         let holds = pager::caught("decrypted", || {
@@ -11561,6 +11562,10 @@ pub(crate) mod tests {
             ends.push(file.len() as u64);
         }
         assert!(!holds(&file, b"second"));
+        // And one longer than a page, for the buffers that grow.
+        let long = vec![3u8; 3 * crate::bytes::os_page_size()];
+        log.seal_into(file.len() as u64, &long, &mut rec).unwrap();
+        let grown = [&file[..], &rec[..]].concat();
         let log = v
             .log_resume(4, 5, 4, Some([7; TAG]), wrapped.bytes())
             .unwrap()
@@ -11572,18 +11577,28 @@ pub(crate) mod tests {
             Some(4),
             "the key wrapped as of the chained kind"
         );
-        let mut plain = PlainBuf::with(b"HEAD", 0);
+        let mut plain = PlainBuf::with(b"HEAD", 0).unwrap();
         let got = log
             .open_records(&LogStream::whole(&file), 68, [7; TAG], &mut plain)
             .unwrap()
             .ends;
         assert_eq!(&*plain, b"HEADfirst batchthe second, longer batch3");
         assert_eq!(got, vec![(15, ends[0]), (39, ends[1]), (40, ends[2])]);
+        // A buffer refused as it is first mapped, and as it grows past a
+        // page: an error, and not the log's end.
+        for nth in [1, 2] {
+            let mut plain = PlainBuf::with(&[], 0).unwrap();
+            pager::REFUSE_PLAIN.set(nth);
+            let got = log.open_records(&LogStream::whole(&grown), 68, [7; TAG], &mut plain);
+            assert_eq!(pager::REFUSE_PLAIN.replace(0), 0, "the premise: a mapping");
+            let e = got.err().expect("the end of the log");
+            assert_eq!(e.kind(), ErrorKind::OutOfMemory, "{e}");
+        }
         // Any byte of the second record changed: the first alone.
         for at in ends[0] as usize..ends[1] as usize {
             let mut bad = file.clone();
             bad[at] ^= 1;
-            let mut plain = PlainBuf::with(&[], 0);
+            let mut plain = PlainBuf::with(&[], 0).unwrap();
             let got = log
                 .open_records(&LogStream::whole(&bad), 68, [7; TAG], &mut plain)
                 .unwrap()
@@ -11592,7 +11607,7 @@ pub(crate) mod tests {
         }
         // Cut anywhere: the records whole before the cut.
         for cut in 68..file.len() {
-            let mut plain = PlainBuf::with(&[], 0);
+            let mut plain = PlainBuf::with(&[], 0).unwrap();
             let got = log
                 .open_records(&LogStream::whole(&file[..cut]), 68, [7; TAG], &mut plain)
                 .unwrap()
@@ -11610,7 +11625,7 @@ pub(crate) mod tests {
                 &LogStream::whole(&moved),
                 68,
                 [7; TAG],
-                &mut PlainBuf::with(&[], 0)
+                &mut PlainBuf::with(&[], 0).unwrap()
             )
             .unwrap()
             .ends
@@ -11632,7 +11647,7 @@ pub(crate) mod tests {
                 &LogStream::whole(&file),
                 68,
                 [7; TAG],
-                &mut PlainBuf::with(&[], 0)
+                &mut PlainBuf::with(&[], 0).unwrap()
             )
             .unwrap()
             .ends
@@ -11645,7 +11660,7 @@ pub(crate) mod tests {
                 &LogStream::whole(&zeros),
                 68,
                 [7; TAG],
-                &mut PlainBuf::with(&[], 0)
+                &mut PlainBuf::with(&[], 0).unwrap()
             )
             .unwrap()
             .ends
@@ -11707,7 +11722,7 @@ pub(crate) mod tests {
             OLD_LOOK.with(|c| c.set(old));
             LOOK_TOOK.with(|t| t.borrow_mut().clear());
             let src = LogStream::whole(f);
-            let mut plain = PlainBuf::with(&[], 0);
+            let mut plain = PlainBuf::with(&[], 0).unwrap();
             let mut o = log.open_records(&src, HEAD, NO_LINK, &mut plain).unwrap();
             while log
                 .open_past(&src, &mut o, &mut |_| Ok(()), &mut plain, |_| Some(true))
@@ -11829,7 +11844,7 @@ pub(crate) mod tests {
         // What each reader opens a file's records to, and what it finds
         // past where they stop, every record found taken.
         let opened = |src: &LogStream<'_>| {
-            let mut plain = PlainBuf::with(&[], 0);
+            let mut plain = PlainBuf::with(&[], 0).unwrap();
             let mut o = log.open_records(src, HEAD, NO_LINK, &mut plain).unwrap();
             let first = (plain.to_vec(), o.ends.clone());
             let mut found = 0;
@@ -12216,7 +12231,7 @@ pub(crate) mod tests {
         let (a, b) = (life(b"one life"), life(b"another!"));
         let third = a.len() - (RECORD_HEAD + 5 + TAG);
         let opened = |file: &[u8]| {
-            let mut plain = PlainBuf::with(&[], file.len());
+            let mut plain = PlainBuf::with(&[], file.len()).unwrap();
             let o = enc
                 .open_records(&LogStream::whole(file), 0, NO_LINK, &mut plain)
                 .unwrap();

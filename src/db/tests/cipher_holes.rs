@@ -2043,3 +2043,33 @@ fn a_log_file_a_power_cut_left_empty_hands_the_place_to_the_next() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// An open whose log's plaintext the kernel gives no memory for is refused
+/// by an error that says so, whichever of the open's buffers it is, and the
+/// open after it holds every commit.
+#[test]
+fn an_open_refused_the_memory_for_its_logs_plaintext_is_an_error() {
+    let (dir, _, _) = store("hole-no-memory", 14, 40);
+    let mut refused = 0;
+    loop {
+        pager::REFUSE_PLAIN.set(refused + 1);
+        let got = Db::open(&dir, opts());
+        let met = pager::REFUSE_PLAIN.replace(0) == 0;
+        match got {
+            Err(e) => {
+                let said = e.to_string();
+                assert!(met, "{said}");
+                assert_eq!(e.raw_os_error(), Some(libc::ENOMEM), "{said}");
+                assert!(said.contains("memory for a store's plaintext"), "{said}");
+                refused += 1;
+            }
+            Ok(db) => {
+                assert!(!met, "an open answered over a buffer it was refused");
+                holds(&db, 40).unwrap();
+                db.crash();
+                break;
+            }
+        }
+    }
+    assert!(refused > 0, "the premise: the open maps a buffer");
+}

@@ -3670,10 +3670,13 @@ impl Stream {
             });
         let new = (b + 1 - if grows { r.end } else { a }) * CHUNK as u64;
         self.streamed.fetch_add(new, Ordering::Relaxed);
-        let (from, dst) = if grows {
-            (r.end, ring.take((b + 1 - r.end) as usize * CHUNK))
-        } else {
-            (a, ring.take((b + 1 - a) as usize * CHUNK))
+        let from = if grows { r.end } else { a };
+        let dst = match ring.take((b + 1 - from) as usize * CHUNK) {
+            Ok(dst) => dst,
+            Err(e) => {
+                self.pager.poison(&format!("{}: {e}", self.label));
+                return None;
+            }
         };
         let mut put = dst;
         for c in from..=b {
@@ -3761,15 +3764,16 @@ impl Ring {
     /// `n` bytes of buffer nothing lent in this stretch or the one before
     /// lies in: the rest of the buffer being written, a free one, or a new
     /// one. The buffer it is in is marked as written in this stretch.
+    /// The kernel's refusal of a new one leaves the ring as it was.
     #[cfg(feature = "cipher")]
-    fn take(&mut self, n: usize) -> *mut u8 {
+    fn take(&mut self, n: usize) -> Result<*mut u8> {
         let rest = self.rest;
         if let Some(s) = self.bufs.get_mut(self.buf) {
             if s.rest + 1 >= rest && s.used + n <= s.cap {
                 let at = s.at.wrapping_add(s.used);
                 s.used += n;
                 s.rest = rest;
-                return at;
+                return Ok(at);
             }
         }
         if let Some((i, s)) = self
@@ -3781,10 +3785,10 @@ impl Ring {
             s.used = n;
             s.rest = rest;
             self.buf = i;
-            return s.at;
+            return Ok(s.at);
         }
         let cap = n.max(STREAM_BUF);
-        let at = plain_map(cap);
+        let at = plain_map(cap)?;
         self.bufs.push(Buf {
             at,
             cap,
@@ -3792,7 +3796,7 @@ impl Ring {
             rest,
         });
         self.buf = self.bufs.len() - 1;
-        at
+        Ok(at)
     }
 }
 
@@ -4412,10 +4416,12 @@ pub(crate) mod secret {
 /// while beside its cache (a stream's ring): a private anonymous mapping,
 /// left out of a core file, and given back by `plain_unmap`, whose pages
 /// the kernel frees and zeroes before anyone has them again, so that
-/// nothing of the plaintext is left behind in the process's heap. An
-/// allocation that fails is the allocator's failure, as a `Vec`'s is.
+/// nothing of the plaintext is left behind in the process's heap. A mapping
+/// the kernel refuses is an error (`plain_refused`).
 #[cfg(feature = "cipher")]
-fn plain_map(len: usize) -> *mut u8 {
+fn plain_map(len: usize) -> Result<*mut u8> {
+    #[cfg(test)]
+    let len = refusing(len);
     // SAFETY: a new private anonymous mapping at an address the kernel
     // chooses.
     let p = unsafe {
@@ -4429,16 +4435,45 @@ fn plain_map(len: usize) -> *mut u8 {
         )
     };
     if p == libc::MAP_FAILED {
-        std::alloc::handle_alloc_error(
-            std::alloc::Layout::from_size_align(len, 1).expect("a length in range"),
-        );
+        return Err(plain_refused(len));
     }
     #[cfg(target_os = "linux")]
     // SAFETY: advice over the mapping just made.
     unsafe {
         libc::madvise(p, len, libc::MADV_DONTDUMP);
     }
-    p.cast()
+    Ok(p.cast())
+}
+
+/// The kernel's refusal of `len` bytes for plaintext, just met.
+#[cfg(feature = "cipher")]
+#[cold]
+fn plain_refused(len: usize) -> Error {
+    let e = Error::last_os_error();
+    super::vault::context(
+        e,
+        &format!("mapping {len} bytes of memory for a store's plaintext"),
+    )
+}
+
+#[cfg(all(test, feature = "cipher"))]
+thread_local! {
+    /// A test's: which of this thread's next mappings for plaintext the
+    /// kernel refuses, counted from one, none at nought.
+    pub(crate) static REFUSE_PLAIN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The length to ask the kernel for: the whole of a process's addresses,
+/// which it has no room for, where a test has this mapping refused. A longer
+/// one is an argument it refuses, and not memory.
+#[cfg(all(test, feature = "cipher"))]
+fn refusing(len: usize) -> usize {
+    let n = REFUSE_PLAIN.get();
+    REFUSE_PLAIN.set(n.saturating_sub(1));
+    match n {
+        1 => (1usize << if cfg!(target_arch = "x86_64") { 47 } else { 48 }) - page_size(),
+        _ => len,
+    }
 }
 
 /// A mapping `plain_map` made given back.
@@ -4477,15 +4512,15 @@ unsafe impl Sync for PlainBuf {}
 impl PlainBuf {
     /// A buffer holding `bytes`, with room for `cap` bytes at least.
     #[cfg(feature = "cipher")]
-    pub(crate) fn with(bytes: &[u8], cap: usize) -> PlainBuf {
+    pub(crate) fn with(bytes: &[u8], cap: usize) -> Result<PlainBuf> {
         let mut p = PlainBuf {
             at: std::ptr::null_mut(),
             cap: 0,
             len: 0,
         };
-        p.reserve(cap.max(bytes.len()));
+        p.reserve(cap.max(bytes.len()))?;
         p.extend_from_slice(bytes);
-        p
+        Ok(p)
     }
 
     #[cfg(feature = "cipher")]
@@ -4498,30 +4533,33 @@ impl PlainBuf {
         self.len = self.len.min(len);
     }
 
-    /// Room for `more` bytes past the length.
+    /// Room for `more` bytes past the length, or the kernel's refusal of it
+    /// and the buffer as it was.
     #[cfg(feature = "cipher")]
-    pub(crate) fn reserve(&mut self, more: usize) {
+    pub(crate) fn reserve(&mut self, more: usize) -> Result<()> {
         let need = self.len.checked_add(more).expect("a length in range");
         if need <= self.cap {
-            return;
+            return Ok(());
         }
         let page = page_size();
         let cap = need.max(self.cap * 2).max(page).div_ceil(page) * page;
         if self.at.is_null() {
-            self.at = plain_map(cap);
+            self.at = plain_map(cap)?;
         } else {
-            self.at = plain_remap(self.at, self.cap, cap, self.len);
+            self.at = plain_remap(self.at, self.cap, cap, self.len)?;
         }
         self.cap = cap;
+        Ok(())
     }
 
+    /// `bytes` past the length, in the room `reserve` took for them.
     #[cfg(feature = "cipher")]
     pub(crate) fn extend_from_slice(&mut self, bytes: &[u8]) {
+        assert!(bytes.len() <= self.cap - self.len, "no room was reserved");
         if bytes.is_empty() {
             return;
         }
-        self.reserve(bytes.len());
-        // SAFETY: room for `bytes` past the length, reserved above, in a
+        // SAFETY: room for `bytes` past the length, asserted above, in a
         // mapping `bytes` cannot be in while this is held mutably.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.at.add(self.len), bytes.len());
@@ -4567,32 +4605,32 @@ impl Drop for PlainBuf {
 /// The mapping of `cap` bytes at `at` grown to `to`, its first `len` bytes
 /// kept: its pages moved where the kernel can (`mremap`), and elsewhere
 /// copied into a new mapping and the old one given back, as under the
-/// thread sanitizer (`blocks::regrow`).
+/// thread sanitizer (`blocks::regrow`). Refused, the mapping is as it was.
 #[cfg(feature = "cipher")]
-fn plain_remap(at: *mut u8, cap: usize, to: usize, len: usize) -> *mut u8 {
+fn plain_remap(at: *mut u8, cap: usize, to: usize, len: usize) -> Result<*mut u8> {
+    #[cfg(test)]
+    let to = refusing(to);
     #[cfg(all(target_os = "linux", not(supdb_tsan)))]
     {
         // SAFETY: a mapping of `cap` bytes this module made, moved whole.
         let p = unsafe { libc::mremap(at.cast(), cap, to, libc::MREMAP_MAYMOVE) };
         if p == libc::MAP_FAILED {
-            std::alloc::handle_alloc_error(
-                std::alloc::Layout::from_size_align(to, 1).expect("a length in range"),
-            );
+            return Err(plain_refused(to));
         }
         // The advice is the mapping's, and moves with it.
         let _ = len;
-        p.cast()
+        Ok(p.cast())
     }
     #[cfg(not(all(target_os = "linux", not(supdb_tsan))))]
     {
-        let p = plain_map(to);
+        let p = plain_map(to)?;
         // SAFETY: `len` bytes written at `at`, into a fresh mapping of
         // `to` bytes; then the old mapping, read by nobody, given back.
         unsafe {
             std::ptr::copy_nonoverlapping(at, p, len);
             plain_unmap(at, cap);
         }
-        p
+        Ok(p)
     }
 }
 
@@ -5614,19 +5652,19 @@ mod tests {
             runs: [Run::NONE; STREAM_RUNS],
             newest: 0,
         };
-        let a = ring.take(STREAM_BUF);
-        let b = ring.take(STREAM_BUF);
+        let a = ring.take(STREAM_BUF).unwrap();
+        let b = ring.take(STREAM_BUF).unwrap();
         assert_ne!(a, b);
         ring.restart(1);
-        let c = ring.take(STREAM_BUF);
+        let c = ring.take(STREAM_BUF).unwrap();
         assert!(
             c != a && c != b,
             "a buffer of the stretch before written over"
         );
         ring.restart(2);
-        let d = ring.take(STREAM_BUF);
+        let d = ring.take(STREAM_BUF).unwrap();
         assert!(d == a || d == b, "a buffer two rests old not written again");
-        let e = ring.take(STREAM_BUF);
+        let e = ring.take(STREAM_BUF).unwrap();
         assert!(e == a || e == b, "the other one either");
         assert_ne!(d, e);
         assert_eq!(ring.bufs.len(), 3);
@@ -5721,6 +5759,32 @@ mod tests {
             "the chunk changed"
         );
         assert!(pager.check().is_err(), "the store refuses from then on");
+    }
+
+    /// A stream refused the memory of a buffer has read nothing, and the
+    /// failure is kept as one of a read is.
+    #[test]
+    fn a_stream_refused_its_buffer_is_a_read_that_failed() {
+        use crate::bytes::Bytes;
+        let dir = scratch("stream-no-memory");
+        let bytes = plain(STREAM_BUF + 2 * CHUNK, 7);
+        let path = dir.join("e");
+        envelope(&path, &bytes, 3);
+        for grown in [false, true] {
+            let pager = Pager::new(u64::MAX);
+            let hold = pager.hold();
+            let m = stream_of(&hold, &path, 3);
+            if grown {
+                assert_eq!(m.slice_at(0, 10).unwrap(), &bytes[..10]);
+            }
+            REFUSE_PLAIN.set(1);
+            // More than a buffer holds, so that the second case maps one too.
+            let read = m.slice_at(CHUNK as u64, bytes.len() - CHUNK);
+            assert_eq!(REFUSE_PLAIN.replace(0), 0, "the premise: a buffer mapped");
+            assert!(read.is_none(), "{grown}: lent what was not read");
+            let kept = pager.check().expect_err("kept").to_string();
+            assert!(kept.contains("memory for a store's plaintext"), "{kept}");
+        }
     }
 
     /// A view says what of a range is in memory, here or in the kernel's
@@ -7545,10 +7609,11 @@ mod tests {
     #[cfg(not(supdb_emulated))]
     #[test]
     fn plaintext_beside_the_cache_is_left_out_of_a_core_file() {
-        let mut p = PlainBuf::with(b"head", 0);
+        let mut p = PlainBuf::with(b"head", 0).unwrap();
         let mut want = b"head".to_vec();
         for i in 0..2000u32 {
             let piece = [i as u8; 1000];
+            p.reserve(piece.len()).unwrap();
             p.extend_from_slice(&piece);
             want.extend_from_slice(&piece);
             if i % 500 == 0 {
@@ -7559,7 +7624,7 @@ mod tests {
         p.truncate(4);
         assert_eq!(&*p, b"head");
         assert!(flags_at(p.as_ptr() as usize).iter().any(|f| f == "dd"));
-        let m = plain_map(STREAM_BUF);
+        let m = plain_map(STREAM_BUF).unwrap();
         assert!(flags_at(m as usize).iter().any(|f| f == "dd"));
         // SAFETY: the mapping just made, read by nobody.
         unsafe { plain_unmap(m, STREAM_BUF) };
