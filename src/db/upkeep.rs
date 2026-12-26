@@ -2828,8 +2828,7 @@ impl Db {
 
     /// Whether this open took one of the manifest's two slots with the
     /// other there and not taken: the other failed its check -- a write a
-    /// power cut tore, or a slot damaged -- or, the newer, was passed over
-    /// for pending segments that did not read whole.
+    /// power cut tore, or a slot damaged.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn slot_fell_back(&self) -> bool {

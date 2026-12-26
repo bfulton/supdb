@@ -399,6 +399,55 @@ fn reads_the_v010_store_under(fixture: &str, one_file: bool, check: supdb::KeyCh
     std::fs::remove_dir_all(&d).unwrap();
 }
 
+/// A store of v0.1.0's `manifest_pending`, whose newest slot marks a name
+/// pending, is refused in words with every file as it was found.
+fn refuses_a_slot_that_marks_a_name_pending(form: &str, n: u8) {
+    let from = fixture("pending").join(form);
+    let d = common::scratch(&format!("v010-pending-{form}"));
+    let files = |d: &Path| -> BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(d)
+            .unwrap()
+            .map(|f| f.unwrap())
+            .map(|f| {
+                let name = f.file_name().into_string().unwrap();
+                (name, std::fs::read(f.path()).unwrap())
+            })
+            .collect()
+    };
+    let found = files(&from);
+    let has = |n: &str| found.contains_key(n);
+    assert!(
+        has("manifest") && has("manifest.alt") && has("wal-00000001") && !has("wal-00000000"),
+        "premise: two slots and the later log: {:?}",
+        found.keys()
+    );
+    for (name, bytes) in &found {
+        std::fs::write(d.join(name), bytes).unwrap();
+    }
+    let e = Db::open(&d, options(false, n))
+        .map(drop)
+        .expect_err("a slot that marks a name pending is refused");
+    assert_eq!(e.kind(), supdb::ErrorKind::Unsupported, "{e}");
+    let e = e.to_string();
+    assert!(
+        e.contains("names a segment not yet durable") && e.contains("with 0.1.0 first"),
+        "{e}"
+    );
+    assert!(files(&d) == found, "the refused open changed the directory");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+#[test]
+fn a_v010_slot_that_marks_a_name_pending_is_refused() {
+    refuses_a_slot_that_marks_a_name_pending("clear", 0);
+}
+
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+#[test]
+fn a_v010_slot_that_marks_a_name_pending_is_refused_under_a_cipher() {
+    refuses_a_slot_that_marks_a_name_pending("cipher", 7);
+}
+
 /// The forms built over v0.1.0's partitions, whose key indexes hash by
 /// FNV-1a: each form's filter is asked by the word the source segment's
 /// index takes (`ZFilter::Fnv`), so every key reads through the forms and

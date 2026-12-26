@@ -12433,7 +12433,7 @@ fn an_open_under_a_cipher_frees_an_envelopes_temp_name_before_it_needs_room() {
 /// each file made is refused while it stands, and every open answers with
 /// every key: the copy of a log whose pages the kernel keeps, the copies the
 /// mark of a lost directory sync asks for, the slot written over one
-/// that marks a name pending, the second slot made, a run's finish, a log set
+/// of an older release, the second slot made, a run's finish, a log set
 /// aside, and an ordered index made again. The retired log file and the data file wait for
 /// the directory's own barrier, and so for the copies and the second slot.
 #[test]
@@ -12457,7 +12457,7 @@ fn an_open_has_the_room_of_every_file_of_nobodys_at_every_step() {
     let steps = [
         ("kept", "seal-held.tmp", Some("x-held.tmp")),
         ("dir-lost", "seal-held.tmp", Some("x-held.tmp")),
-        ("marked", "manifest", None),
+        ("older", "manifest", None),
         ("one-slot", "manifest.alt", Some("manifest.alt")),
         ("index", "ord-", None),
         ("run", "cov-", None),
@@ -12523,18 +12523,16 @@ fn an_open_has_the_room_of_every_file_of_nobodys_at_every_step() {
                 match step {
                     "dir-lost" => std::fs::write(d.join("dir-lost"), []).unwrap(),
                     "one-slot" => std::fs::remove_file(d.join("manifest.alt")).unwrap(),
-                    "marked" => {
+                    "older" => {
                         let slots = ["manifest", "manifest.alt"].map(|n| d.join(n));
-                        let read = |p| common::plain_slot(&std::fs::read(p).unwrap()).unwrap();
-                        let [a, b] = slots.each_ref().map(read);
-                        let (mut m, older) = match a.seq > b.seq {
+                        let [a, b] = slots.each_ref().map(|p| std::fs::read(p).unwrap());
+                        let seq = |b: &[u8]| common::plain_slot(b).unwrap().seq;
+                        let (newest, older) = match seq(&a) > seq(&b) {
                             true => (a, &slots[1]),
                             false => (b, &slots[0]),
                         };
-                        assert!(!m.names.is_empty(), "{tag}: premise: a name to mark");
-                        m.seq += 1;
-                        m.names[0].1 = true;
-                        std::fs::write(older, common::plain_slot_bytes(&m)).unwrap();
+                        let v3 = common::manifest_v3_of(&newest, seq(&newest) + 1);
+                        std::fs::write(older, v3).unwrap();
                     }
                     "index" => {
                         let index = |n: &&String| n.starts_with("ord-");
