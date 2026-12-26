@@ -24368,7 +24368,8 @@ fn an_open_removes_no_merges_input_before_its_output_has_read() {
 /// So with an output whose block table is damaged, which has no checksum of
 /// its own, by damage that leaves every checksum there is standing: zeroes over
 /// the file's end, one entry of the table, a block's lengths, how many blocks
-/// there are. A merge of one block and of several, with the blocks' checksums
+/// there are, and where one lies, which without the blocks' checksums the
+/// entry's own alone says. A merge of one block and of several, with the blocks' checksums
 /// and without.
 #[test]
 fn an_open_removes_no_merges_input_over_an_output_whose_table_is_damaged() {
@@ -24484,6 +24485,18 @@ fn a_table_answers_for_its_records_before_the_inputs_go(
     if held == 1 || sums {
         damages.push(("the last 88 bytes", vec![zeroed(end - 88, end)]));
     }
+    let places: Vec<(String, usize, i64)> =
+        [("first", 0), ("middle", held / 2), ("last", held - 1)]
+            .iter()
+            .flat_map(|&(which, i)| {
+                [1, 8, -8].map(|by| (format!("the {which} block moved by {by}"), i, by))
+            })
+            .collect();
+    for (damage, i, by) in &places {
+        let at = table + 16 + 32 * i;
+        let off = (word(at) as u64).wrapping_add_signed(*by);
+        damages.push((damage, vec![(at, off.to_le_bytes().to_vec())]));
+    }
     for (damage, edits) in damages {
         let what = format!("{what}, {damage}");
         let mut torn = merged.clone();
@@ -24507,17 +24520,35 @@ fn a_table_answers_for_its_records_before_the_inputs_go(
             "{what}: the refused open changed the store"
         );
     }
-    let mut both = merged.clone();
-    both.extend(inputs.clone());
-    lay(&both);
-    let db = Db::open(&d, opts(1000)).unwrap();
-    assert!(whole(&db), "{what}");
-    drop(db);
-    let left = files();
-    assert!(
-        inputs.keys().all(|n| !left.contains_key(n)),
-        "{what}: the inputs go once the output has read"
-    );
+    // As written, and as the release v0.1.0 wrote it, whose entries have no
+    // checksum of their own: the flag clear and the row zero.
+    let mut older = merged.clone();
+    let file = older.get_mut(out[0]).unwrap();
+    for i in 0..held {
+        let flags = table + 16 + 32 * i + 24;
+        assert_eq!(
+            file[flags] & 8 != 0,
+            !sums,
+            "premise, {what}: an entry's own"
+        );
+        if !sums {
+            file[flags] &= !8;
+            file[table + 16 + 32 * held + 64 * i..][..4].fill(0);
+        }
+    }
+    for whose in [&merged, &older] {
+        let mut both = whose.clone();
+        both.extend(inputs.clone());
+        lay(&both);
+        let db = Db::open(&d, opts(1000)).unwrap();
+        assert!(whole(&db), "{what}");
+        drop(db);
+        let left = files();
+        assert!(
+            inputs.keys().all(|n| !left.contains_key(n)),
+            "{what}: the inputs go once the output has read"
+        );
+    }
     let _ = std::fs::remove_dir_all(&d);
 }
 

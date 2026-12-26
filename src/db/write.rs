@@ -904,9 +904,10 @@ impl Db {
     /// walked, the first and last held to the range its name gives, and every
     /// value read through its block's checksum; if not, what was wrong first.
     /// `None` for one whose blocks carry none, of which that cannot be said,
-    /// where its keys read and its block table holds every run they name. A segment another release made is the error. Nothing
-    /// is written: an open asks this before it has decided, so not through
-    /// `Seg::open`, which makes a damaged ordered index again.
+    /// where its keys read and its block table holds (`Blob::reads_whole`). A
+    /// segment another release made is the error. Nothing is written: an open
+    /// asks this before it has decided, so not through `Seg::open`, which makes
+    /// a damaged ordered index again.
     pub(super) fn reads_whole(dir: &Path, name: &str) -> Result<Option<Result<()>>> {
         let opened = vault::map(dir.join(name))
             .and_then(|m| Blob::open_with(m, Default::default()).map_err(std::io::Error::from))
@@ -930,7 +931,7 @@ impl Db {
             ))));
         }
         if !blob.block_checksums() {
-            return Ok(blob.runs_lie_in_blocks().err().map(Err));
+            return Ok(blob.reads_whole(&|| ()).err().map(Err));
         }
         // The limit is a bound the walk never reaches, well under the
         // sum a rank is added to. By the piece under a cipher, whose
