@@ -82,7 +82,7 @@ import unittest.mock
 REPS = 1
 PASS_MS = 200
 # Measurement only: the bytes of a value, where the suite's own are 100.
-VALUE = 1024
+VALUE = 300
 
 
 class DidNotRun(Exception):

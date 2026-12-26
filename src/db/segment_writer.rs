@@ -3873,10 +3873,6 @@ impl SegmentWriter {
         let mut at = self.blocks.len() - std::mem::take(&mut self.pending_blocks.count);
         let mut to = self.section_at;
         let mut read = from;
-        // Measurement only: the first block starts 2,516 bytes into its page.
-        const START: usize = 2516;
-        self.out.write_all(&[0u8; START])?;
-        to += START as u64;
         loop {
             if read < ended {
                 part.resize((ended - read).min(most) as usize, 0);
