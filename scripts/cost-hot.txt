@@ -1335,3 +1335,9 @@ scan_at_probe::scans
 +load_buffered: supdb::db::Db::maint_request 0.0109
 +land_many: supdb::db::Maint::start_compact 0.0911
 +land_many: supdb::db::Maint::open_placed 0.0728 adds
+# A run of one value in a block is handed over as it is. A segment job's read
+# of a record whose value lies in it, which that does not touch, compiles to
+# two moves more, a pointer copied from one place on the stack to another,
+# and one instruction of padding fewer.
++land: supdb::blob::Blob::values_at::{closure#0} 0.25 adds
++land_many: supdb::blob::Blob::values_at::{closure#0} 0.5 adds
