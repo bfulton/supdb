@@ -615,7 +615,7 @@ struct Mapped {
     /// mapping has gone. Beside the kind and no kind of its own: a mapped
     /// part of a file is a mapped file in every answer, and a third kind
     /// was a third arm in every match a reader of a mapped file makes.
-    hold: Option<Box<dyn MapHeld>>,
+    _hold: Option<Box<dyn MapHeld>>,
 }
 
 /// What a mapping of part of a file holds on for as long as it stands
@@ -1103,7 +1103,7 @@ impl MmapBytes {
         };
         if MmapBytes::move_over(self.ptr, b).is_none() {
             own.filed.store(true, std::sync::atomic::Ordering::Release);
-            if let Some(held) = &own.hold {
+            if let Some(held) = &own._hold {
                 held.filed();
             }
         }
@@ -1191,7 +1191,7 @@ impl MmapBytes {
         MmapBytes::over(std::sync::Arc::new(Mapped {
             map,
             filed: Default::default(),
-            hold: None,
+            _hold: None,
         }))
     }
 
@@ -1219,7 +1219,7 @@ impl MmapBytes {
             ..MmapBytes::over(std::sync::Arc::new(Mapped {
                 map,
                 filed: Default::default(),
-                hold: held,
+                _hold: held,
             }))
         }
     }
@@ -1261,7 +1261,7 @@ impl MmapBytes {
         MmapBytes::over(std::sync::Arc::new(Mapped {
             map,
             filed: Default::default(),
-            hold: Some(held),
+            _hold: Some(held),
         }))
     }
 

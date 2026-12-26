@@ -1210,7 +1210,7 @@ impl Seg {
             let ord = crate::ordindex::OrdIndex::open_owed(m, blob.keys(), row)?;
             return Ok(Some((ord, true)));
         }
-        if !Seg::ord_written(home.dir, name, &bytes)? {
+        if !Seg::ord_written(home.dir, name, &bytes, |e| no_room(e).is_some())? {
             let ord = crate::ordindex::OrdIndex::open_in_memory(&bytes, blob.keys(), row)?;
             return Ok(Some((ord, true)));
         }
@@ -1223,14 +1223,20 @@ impl Seg {
         Ok(Some((ord, true)))
     }
 
-    /// An index an open composed again written under its name (`write_ord`), or
-    /// `false` where there was no room for it (`no_room`): a file the store
-    /// can do without refuses no store.
+    /// An index the store can do without written under its name
+    /// (`write_ord`), or `false`, and nothing of it left, where that fails
+    /// in a way that is `let_go`: for one an open writes, no room (`no_room`),
+    /// since a file the store can do without refuses no store.
     #[cold]
     #[inline(never)]
-    pub(super) fn ord_written(dir: &Path, name: &str, bytes: &[u8]) -> Result<bool> {
+    pub(super) fn ord_written(
+        dir: &Path,
+        name: &str,
+        bytes: &[u8],
+        let_go: impl FnOnce(&std::io::Error) -> bool,
+    ) -> Result<bool> {
         match write_ord(dir, name, bytes) {
-            Err(e) if no_room(&e).is_some() => {
+            Err(e) if let_go(&e) => {
                 // Part of one is no index, and the room it takes is the
                 // store's.
                 if let Some(o) = Db::ord_name_for(name) {
@@ -1307,7 +1313,8 @@ impl Seg {
         if home.owe(name, &ord).is_some() {
             return Ok(None);
         }
-        Ok((!Seg::ord_written(home.dir, name, &ord)?).then_some(ord))
+        let written = Seg::ord_written(home.dir, name, &ord, |e| no_room(e).is_some())?;
+        Ok((!written).then_some(ord))
     }
 
     /// The ordered index taken again from its file, as the open takes it,

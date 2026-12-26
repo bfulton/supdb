@@ -1455,6 +1455,8 @@ pub(super) struct Maint {
     /// When a flush was last answered: the ordered indexes owed then are
     /// written a while behind it (`Maint::ords_look`).
     pub(super) flush_answered: Option<std::time::Instant>,
+    /// Until when none is looked for, those due having no live segment.
+    pub(super) ords_again: Option<std::time::Instant>,
     /// Whether the newest slot written is not known durable: written and
     /// its fdatasync owed (`slot_sync_due`), failed, or not reached. Set at
     /// every slot's write and cleared where `slot` lands, so that a merge

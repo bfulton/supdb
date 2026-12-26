@@ -7,6 +7,7 @@ use std::path::Path;
 use supdb::{Db, KeyCheck, Options};
 
 mod common;
+mod cutfs;
 
 use common::{scratch, vf, wait_for};
 
@@ -227,6 +228,33 @@ fn a_job_waits_for_one_index_at_the_most() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// No index is written in the first ten milliseconds behind a flush's
+/// answer, which the caller has to itself.
+#[test]
+fn an_index_is_written_a_moment_behind_the_answer() {
+    let d = scratch("ords-moment");
+    let mut db = Db::create(&d, opts()).unwrap();
+    for n in 0..20 {
+        wait_for("nothing owed", || counts(&db).2 == 0);
+        db.append(&key(n), b"one");
+        db.commit().unwrap();
+        let before = counts(&db).0;
+        // From ahead of the flush, so that a slow machine asks nothing.
+        let asked = std::time::Instant::now();
+        db.flush().unwrap();
+        loop {
+            let now = counts(&db).0;
+            if asked.elapsed() >= std::time::Duration::from_millis(10) {
+                break;
+            }
+            assert_eq!(now, before, "flush {n}: {:?}", asked.elapsed());
+            std::thread::yield_now();
+        }
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The least that an index is owed with no flush behind its landing.
 const LATE: std::time::Duration = std::time::Duration::from_secs(1);
 
@@ -236,6 +264,9 @@ const LATE: std::time::Duration = std::time::Duration::from_secs(1);
 fn an_index_no_flush_asks_for_is_written_while_the_writer_writes() {
     let d = scratch("ords-late");
     let mut db = Db::create(&d, opts()).unwrap();
+    // A flush answered before it says nothing of an index owed since.
+    load(&mut db, KEYS, b"one");
+    wait_for("the flush's own", || counts(&db) == (1, 0, 0));
     for i in 0..KEYS {
         db.append(&key(i), b"one");
     }
@@ -243,7 +274,7 @@ fn an_index_no_flush_asks_for_is_written_while_the_writer_writes() {
     let handed = std::time::Instant::now();
     db.seal().unwrap();
     let mut i = 0;
-    while counts(&db).0 == 0 {
+    while counts(&db).0 == 1 {
         assert!(handed.elapsed().as_secs() < 60, "never written");
         db.append(b"z", b"more");
         db.commit().unwrap();
@@ -276,7 +307,12 @@ fn an_index_of_a_seal_the_segment_work_has_not_taken_is_kept() {
     let owed = std::time::Instant::now();
     wait_for("a second and more", || owed.elapsed() > LATE + LATE / 5);
     assert_eq!(counts(&db), (0, 0, 1));
+    // The first write of one comes behind the landing and not ahead of it.
+    db.hold_ords_behind(true);
     db.hold_idle_sleep(false);
+    wait_for("an index begun", || db.seal_waits().ords_held > 0);
+    assert!(!db.in_flight().0, "begun ahead of its segment's landing");
+    db.hold_ords_behind(false);
     wait_for("the index written", || counts(&db) == (1, 0, 0));
     right(&db, 0, &[b"one"], "landed");
     drop(h);
@@ -284,6 +320,84 @@ fn an_index_of_a_seal_the_segment_work_has_not_taken_is_kept() {
     let db = Db::open(&d, opts()).unwrap();
     assert_eq!(db.ord_rebuilt(), 0);
     drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A settle, a checkpoint and the close write what is owed, of a seal with no
+/// flush behind it as well, whose time has not come.
+#[test]
+fn a_settle_a_checkpoint_and_a_close_write_what_is_owed() {
+    for by in ["settle", "checkpoint", "close"] {
+        let (d, c) = (scratch("ords-ends"), common::scratch_name("ords-ends-to"));
+        let mut db = Db::create(&d, opts()).unwrap();
+        for i in 0..KEYS {
+            db.append(&key(i), b"one");
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        match by {
+            "settle" => db.settle().unwrap(),
+            "checkpoint" => {
+                db.checkpoint(&c).unwrap();
+            }
+            _ => {}
+        }
+        if by == "close" {
+            db.close().unwrap();
+        } else {
+            assert_eq!(counts(&db), (1, 0, 0), "{by}");
+            db.crash();
+        }
+        assert_eq!(ords(&d).len(), 1, "{by}: {:?}", ords(&d));
+        let db = Db::open(&d, opts()).unwrap();
+        assert_eq!(db.ord_rebuilt(), 0, "{by}");
+        right(&db, 0, &[b"one"], by);
+        drop(db);
+        for d in [&d, &c] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+/// While a merge is under way, what a flush owed waits for it, since the
+/// merge may take the segment and the write with it, but for no longer than
+/// an index is owed at all.
+#[test]
+fn an_index_waits_for_a_merge_and_no_longer_than_a_second() {
+    let d = scratch("ords-beside");
+    let opts = Options {
+        partition_on_flush: false,
+        l0_trigger: 1,
+        ..opts()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    load(&mut db, 0, b"one");
+    db.settle().unwrap();
+    let before = counts(&db);
+    db.hold_merge_start(true);
+    let flushed = std::time::Instant::now();
+    load(&mut db, 0, b"two");
+    wait_for("the landing", || !db.in_flight().0);
+    wait_for("the merge", || db.in_flight().1);
+    while flushed.elapsed() < LATE / 2 {
+        let now = counts(&db);
+        // Read first, so that a slow machine asks nothing.
+        if flushed.elapsed() < LATE {
+            assert_eq!(now, (before.0, before.1, 1), "beside the merge");
+        }
+        std::thread::yield_now();
+    }
+    wait_for("the index late", || {
+        counts(&db) == (before.0 + 1, before.1, 0)
+    });
+    assert!(db.in_flight().1, "premise: the merge stands");
+    db.hold_merge_start(false);
+    db.settle().unwrap();
+    // The merge's own was written at its landing: a settle waits for it.
+    assert_eq!(counts(&db), (before.0 + 1, before.1, 0));
+    assert_eq!(ords(&d).len(), db.levels().0 + db.levels().1);
+    right(&db, 0, &[b"one", b"two"], "merged");
+    db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -356,6 +470,85 @@ fn a_checkpoint_has_the_indexes_the_store_owed() {
     right(&db, 0, &[b"one"], "the checkpoint");
     drop(db);
     for d in [d, c] {
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A merge's index refused a step that is no sync is let go: nobody is told,
+/// commits go on, reads go through the memory, nothing of its file is left,
+/// and the next open composes it. A failed sync of it is kept, as every
+/// failed sync is.
+#[test]
+fn a_merges_index_refused_a_step_is_let_go_and_a_failed_sync_of_it_kept() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    let steps = [
+        ("create", libc::EMFILE, true),
+        ("write", libc::EIO, true),
+        ("rename", libc::EIO, true),
+        ("fsync", libc::EIO, false),
+    ];
+    for (step, code, goes) in steps {
+        let what = format!("{step} answers {code}");
+        let d = scratch("ords-spare");
+        let s = cutfs::watch(&[&d]);
+        let mk = || Options {
+            // Past what a seal alone begins: the merge is the flush's own.
+            l0_trigger: 8,
+            partition_on_flush: true,
+            sync: supdb::SyncPolicy::Always,
+            ..opts()
+        };
+        let mut db = Db::create(&d, mk()).unwrap();
+        load(&mut db, 0, b"one");
+        db.settle().unwrap();
+        db.hold_ords_behind(true);
+        load(&mut db, 0, b"two");
+        let w = db.seal_waits();
+        assert_eq!((w.ords_owed, w.merges), (1, 1), "premise, {what}: {w:?}");
+        let hits = std::sync::Arc::new(AtomicU64::new(0));
+        let hit = hits.clone();
+        s.fault(Box::new(move |w: &str, p: &Path| {
+            let of = p.file_name()?.to_str()?.starts_with("ord-");
+            (of && (w == step || step == "write" && w.contains(step) && w != "writeback")).then(
+                || {
+                    hit.fetch_add(1, SeqCst);
+                    code
+                },
+            )
+        }));
+        db.hold_ords_behind(false);
+        wait_for("the step refused", || hits.load(SeqCst) > 0);
+        if goes {
+            wait_for("the index let go", || db.seal_waits().ords_refused == 1);
+            s.fault(Box::new(|_, _| None));
+            db.append(b"later", b"on");
+            db.commit().unwrap_or_else(|e| panic!("{what}: {e}"));
+            db.sync().unwrap_or_else(|e| panic!("{what}: {e}"));
+            right(&db, 0, &[b"one", b"two"], &what);
+            let left = ords(&d);
+            assert!(
+                !left.iter().any(|n| n.ends_with(".tmp")),
+                "{what}: {left:?}"
+            );
+            db.close().unwrap_or_else(|e| panic!("{what}: {e}"));
+        } else {
+            let mut n = 0;
+            wait_for("the failure told", || {
+                n += 1;
+                db.append(&key(KEYS + n), b"late");
+                db.commit().is_err()
+            });
+            s.fault(Box::new(|_, _| None));
+            assert!(db.commit().is_err() && db.sync().is_err(), "{what}: kept");
+            assert!(db.flush().is_err(), "{what}: kept");
+            right(&db, 0, &[b"one", b"two"], &what);
+            drop(db);
+        }
+        drop(s);
+        let db = Db::open(&d, mk()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(db.ord_rebuilt() > 0, "{what}");
+        right(&db, 0, &[b"one", b"two"], &what);
+        drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
 }

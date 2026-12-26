@@ -1574,6 +1574,7 @@ impl Maint {
             slot,
             slot_sync_due: None,
             flush_answered: None,
+            ords_again: None,
             flush_waits: false,
             slot_unsynced: false,
             slot_covers: covered_seq,
