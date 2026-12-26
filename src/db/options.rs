@@ -85,12 +85,24 @@ impl std::fmt::Debug for CreateSeam {
 /// records name, its value blocks to their checksums and under a cipher the
 /// whole file to its tags, and where one does not read the store is refused
 /// with every such file standing. That open takes as long as reading those
-/// segments does. A store in the clear written or opened with
-/// `SegmentOptions::checksums` off has nothing to hold a plain block's bytes
-/// to, and such a block is not read: damage inside a value of one is found by
-/// nothing, at that open either. Under `Never` nothing is
+/// segments does. Under `AtFirstRead` an open that removes such a file holds
+/// every segment's key section to its row too. A store in the clear written
+/// or opened with `SegmentOptions::checksums` off has nothing to hold a plain
+/// block's bytes to, and such a block is not read: damage inside a value of
+/// one is found by nothing, at that open either. Under `Never` nothing is
 /// held: an open after a crash removes what a merge replaced without having
 /// read what the merge wrote.
+///
+/// The one open that takes a store an older release wrote (0.1.0's among
+/// them) writes its manifest anew, and first, under each of the three, holds
+/// every segment's key section in the clear to its row: one that fails
+/// refuses the open, with the store as it was. Under `AtOpen` and
+/// `AtFirstRead` it also reads whole, as above, each segment that the older
+/// of the manifest's two slots does not name, where that slot still leads to
+/// the store another way, by the log or by a merge's inputs, as a crash may
+/// leave it. Of a store closed in order it leads nowhere, and no segment is
+/// read whole: a damaged value block is answered at its reads. Under `Never`
+/// none is read whole.
 ///
 /// A merge verifies its inputs' sections
 /// whatever this says: damage a read passed over is refused where a merge
@@ -108,8 +120,8 @@ impl std::fmt::Debug for CreateSeam {
 /// store's damage, answered as a read's meeting it is (`Db::settle`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KeyCheck {
-    /// Every piece at the open, which so reads every segment whole: the
-    /// open's time and its reads follow the store's size.
+    /// Every piece at the open, which so reads every segment's key section
+    /// whole: the open's time and its reads follow those sections' size.
     #[default]
     AtOpen,
     /// Each piece at the first read that touches it, through the segment's

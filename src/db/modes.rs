@@ -105,39 +105,41 @@ use super::*;
 // the writer, while the run stands or once a write has left it. What a
 // reopened store holds of it is the device's to say.
 //
-// A seal that fails to make its segments durable -- a failed fsync of
-// their data or of the directory that names them, a failed envelope
-// under a cipher, a failed presync of a closing run's records -- a
-// manifest slot whose write or fdatasync fails, and any other failed sync
-// or barrier of the store's files, a merge's or a promotion's among them,
-// is never tried again and is kept, as a failed sync of the log is: the
-// seal queue stops, no seal lands and no manifest is written, nothing
-// names the failed seal's segments durable or covers their sequence, and
-// the log that holds their writes stays; a merge in flight finishes and
-// is held, and its outputs are swept at the open. From the failure on,
-// every commit, `sync`, `flush` and `settle` (and so `Db::zpages_settle`
-// under `ZPages::Always`, which settles first) answers it, of its kind
-// and in its own words after words that say the store refuses them until
-// it is reopened. A commit is refused before anything of its batch
-// reaches the log, and its batch is dropped. A commit made before the
-// failure stays as its policy made it: one whose sync returned is durable
-// in the log, which the open replays. The store keeps the first failure
-// it meets and answers that one. Every party that syncs the store's
-// directory -- the writer, the segment work, each merge -- does so
-// through a handle of its own held from before the names it covers, so a
-// failure one reports is reported to each other's next fsync, and kept by
-// whichever hears it. Reads go on. A write the store takes before the
-// commit that refuses it is dropped where it needs room in the frozen
-// tables and the stopped queue leaves none: a write that ends an ordered
-// run, whose close freezes the run's table, and the first write after a
-// `sync` handed the live table to a seal (`Options::adaptive_shape`, with
-// the segment work on a thread of its own), which freezes the handed
-// table. A failed write that is put back -- the log's, a run's, a merge's
-// whose output is dropped with its inputs standing -- is answered once,
-// by the call that met it or by the next commit. So is a rotation of the
-// log that is refused, and the step that says in the log that a run of
-// ordered ingest closed with commits no sync covered: the call that
-// answers it makes the step again, before anything is logged past the run.
+// A seal that fails to make its segments durable -- a failed fsync of their
+// data or of the directory that names them, a failed envelope under a cipher,
+// a failed presync of a closing run's records -- a manifest slot whose write
+// or fdatasync fails, and any other failed sync or barrier of the store's
+// files, a merge's or a promotion's among them, is never tried again and is
+// kept, as a failed sync of the log is: the seal queue stops, no seal lands
+// and no manifest is written, nothing names the failed seal's segments
+// durable or covers their sequence, and the log that holds their writes
+// stays; a merge in flight finishes and is held, and its outputs are swept at
+// the open. An ordered index written behind its segment's landing
+// (`Options::ords_behind`) that fails is kept too, its segment landed and
+// readable: at any step where a seal or a run made it, and of a merge's or
+// one an open composed at a failed sync alone. From the failure on, every
+// commit, `sync`, `flush` and `settle` (and so `Db::zpages_settle` under
+// `ZPages::Always`, which settles first) answers it, of its kind and in its
+// own words after words that say the store refuses them until it is reopened.
+// A commit is refused before anything of its batch reaches the log, and its
+// batch is dropped. A commit made before the failure stays as its policy made
+// it: one whose sync returned is durable in the log, which the open replays.
+// The store keeps the first failure it meets and answers that one. Every
+// party that syncs the store's directory -- the writer, the segment work,
+// each merge -- does so through a handle of its own held from before the
+// names it covers, so a failure one reports is reported to each other's next
+// fsync, and kept by whichever hears it. Reads go on. A write the store takes
+// before the commit that refuses it is dropped where it needs room in the
+// frozen tables and the stopped queue leaves none: a write that ends an
+// ordered run, whose close freezes the run's table, and the first write after
+// a `sync` handed the live table to a seal (`Options::adaptive_shape`, with
+// the segment work on a thread of its own), which freezes the handed table. A
+// failed write that is put back -- the log's, a run's, a merge's whose output
+// is dropped with its inputs standing -- is answered once, by the call that
+// met it or by the next commit. So is a rotation of the log that is refused,
+// and the step that says in the log that a run of ordered ingest closed with
+// commits no sync covered: the call that answers it makes the step again,
+// before anything is logged past the run.
 
 /// When a commit is durable: at every commit (`Always`), at every `n`th
 /// (`EveryN`), or where the program says (`Explicit`).
