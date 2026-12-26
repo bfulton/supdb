@@ -1791,7 +1791,7 @@ impl<'s> BuildCtx<'s> {
             let cut = (e.cut as usize).max(rank);
             if cut > rank && seen < limit {
                 let want = (cut - rank).min(limit - seen);
-                let got = pr.scan(rank, want, &mut f)?;
+                let got = pr.scan_run(rank, want, &mut f)?;
                 seen += got;
                 rank += got;
             }
@@ -1807,7 +1807,7 @@ impl<'s> BuildCtx<'s> {
         }
         if seen < limit && rank < hi {
             let want = (hi - rank).min(limit - seen);
-            seen += pr.scan(rank, want, &mut f)?;
+            seen += pr.scan_run(rank, want, &mut f)?;
         }
         Ok(seen)
     }
@@ -2261,9 +2261,9 @@ impl<'a> PartReader<'a> {
     /// cursor where it serves. A run that stops short of `n` is the raw
     /// form's own damage, named as the dispatch names it.
     ///
-    /// A walk beside deltas comes here once for each run between two of them,
-    /// so a partition with no form file in service goes to its records from
-    /// here, and the cursor's walk is out of line.
+    /// A partition with no form file in service goes to its records from
+    /// here, and the cursor's walk is out of line. A walk beside deltas
+    /// comes by `scan_run`.
     #[inline]
     pub(super) fn scan<F: FnMut(&[u8], &[u8])>(
         &mut self,
@@ -2274,6 +2274,23 @@ impl<'a> PartReader<'a> {
         if n == 0 {
             return Ok(0);
         }
+        if !self.on {
+            return self.rd.cache_scan(self.seg, rank, n, f);
+        }
+        self.scan_held(rank, n, f)
+    }
+
+    /// `scan` for a run between two deltas, which is not empty. Out of line,
+    /// with no frame of its own: a block whose every record is a delta has no
+    /// run, and its walk was slower with this dispatch inlined into it.
+    #[inline(never)]
+    pub(super) fn scan_run<F: FnMut(&[u8], &[u8])>(
+        &mut self,
+        rank: usize,
+        n: usize,
+        f: &mut F,
+    ) -> Result<usize> {
+        debug_assert!(n > 0, "an empty run between two deltas was walked");
         if !self.on {
             return self.rd.cache_scan(self.seg, rank, n, f);
         }
