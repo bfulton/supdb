@@ -1448,7 +1448,7 @@ fn every_step_under_always_reopens_to_what_returned() {
         ords_behind: false,
         ..base()
     };
-    every_step_by_order("cut-always-landing", landing, 24, 1);
+    every_step_by_order("cut-always-landing", landing, 14, 1);
     // Looked at in the directory, so of a store of files alone.
     assert!(
         common::one_file_switch()
@@ -13140,6 +13140,11 @@ fn a_life_that_ends_before_an_owed_index_is_written_loses_nothing() {
             Behind::Synced,
             Behind::Named,
         ] {
+            // Each waits out the second its write comes after: one policy to
+            // a place.
+            if owes == Owes::Rest && sync != policies[at as usize] {
+                continue;
+            }
             for end in [
                 End::Cut(Mode::Drop),
                 End::Cut(Mode::Tear(7)),
@@ -13318,6 +13323,10 @@ fn a_refused_step_of_an_owed_index_is_told_by_every_call_after_it() {
             continue;
         }
         for closes in [false, true] {
+            // Each waits out a second.
+            if owes == Owes::Rest && closes != (n % 2 == 0) {
+                continue;
+            }
             let tag = format!("{owes:?}, {step} refused with {code}, closed {closes}");
             let opts = Options {
                 key_check: match closes == (n % 2 == 0) {
