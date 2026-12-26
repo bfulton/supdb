@@ -3033,9 +3033,14 @@ fn an_open_after_a_failed_sync_takes_only_what_the_device_holds() {
                         armed &= !hit;
                         hit.then_some(libc::EIO)
                     }));
-                    let failed = batch(&mut db, 2)
-                        .and_then(|()| db.flush())
-                        .and_then(|()| db.settle());
+                    // The run's close syncs the file too, on the seal's
+                    // thread, and where it is first the writer's sync has
+                    // none to make: held until that one is made.
+                    db.hold_seal_landing(runs);
+                    let _release = db.release_seal_after(std::time::Duration::from_secs(30));
+                    let failed = batch(&mut db, 2);
+                    db.hold_seal_landing(false);
+                    let failed = failed.and_then(|()| db.flush()).and_then(|()| db.settle());
                     if s.faults() == 0 {
                         // Under a cipher a run's records go to the log.
                         assert!(runs && form.contains("cipher"), "{tag}: premise");
