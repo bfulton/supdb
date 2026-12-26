@@ -544,9 +544,14 @@ pub(super) struct Room {
     pub(super) copies_n: AtomicUsize,
     pub(super) copies_peak: AtomicUsize,
     pub(super) copies_n_peak: AtomicUsize,
-    /// The largest copy a seal has made: what the next seal's is taken to
-    /// be, and left out of the room ahead of it (`Options::room_top`).
-    pub(super) copy_most: AtomicUsize,
+    /// The largest share of its table's bytes a seal's copy has taken, in
+    /// `COPY_WHOLE`ths: what the copy of the live table at its top is taken
+    /// to be, and left out of the room ahead of it (`Options::room_top`). A
+    /// share and not the largest copy's bytes, which one early table of a
+    /// large top held against every top after it. A table's bytes are
+    /// whole blocks, so the share of one sealed small reads low, and the
+    /// first large one sealed raises it.
+    pub(super) copy_share: AtomicU64,
     /// The readings made; what the other owners and the kernel held at
     /// the last; and the step, the most that grew from one reading to the
     /// next.
@@ -622,7 +627,7 @@ impl Default for Room {
             copies_n: AtomicUsize::new(0),
             copies_peak: AtomicUsize::new(0),
             copies_n_peak: AtomicUsize::new(0),
-            copy_most: AtomicUsize::new(0),
+            copy_share: AtomicU64::new(0),
             reads: AtomicU64::new(0),
             held: AtomicU64::new(0),
             step: AtomicU64::new(0),
@@ -855,6 +860,9 @@ impl<'a> Standing<'a> {
     }
 }
 
+/// A table whole, in the parts `Room::copy_share` counts a copy by.
+pub(super) const COPY_WHOLE: u64 = 1 << 10;
+
 /// The seal's copy of a frozen table (`Snapshot::from_frozen`), charged to
 /// the table's `Charge` and to the store's count of copies standing from
 /// the writer's hand-off of the seal until the copy is freed with the
@@ -871,12 +879,13 @@ impl CopyCharge {
         room: &std::sync::Arc<Room>,
         bytes: usize,
     ) -> CopyCharge {
+        let share = (bytes as u64).saturating_mul(COPY_WHOLE) / (table.bytes() as u64).max(1);
+        room.copy_share.fetch_max(share, AtomicOrdering::Relaxed);
         table.add_copy(bytes);
         let now = room.copies.fetch_add(bytes, AtomicOrdering::Relaxed) + bytes;
         room.copies_peak.fetch_max(now, AtomicOrdering::Relaxed);
         let n = room.copies_n.fetch_add(1, AtomicOrdering::Relaxed) + 1;
         room.copies_n_peak.fetch_max(n, AtomicOrdering::Relaxed);
-        room.copy_most.fetch_max(bytes, AtomicOrdering::Relaxed);
         CopyCharge {
             table: table.clone(),
             room: room.clone(),

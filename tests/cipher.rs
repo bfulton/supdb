@@ -5842,22 +5842,22 @@ fn a_rewrap_writes_over_the_marker_it_read_and_no_other() {
 /// (`StoreCipher::merges_beside_cache`, `pager::Stream`) decrypts them into a
 /// buffer of its own and fills nothing of them into the cache, where the
 /// same merge through the cache fills every chunk of them; and the store
-/// reads as itself after either. Nor does one of a store whose cache has the
-/// least its room leaves it, which nothing tells to: a stated memory of the
-/// floor's own size. The settle that folds the fifth round's
+/// reads as itself after either. Nor does one of a store whose cache is given
+/// what others leave of a stated memory, which nothing tells to, where the
+/// inputs do not fit it. The settle that folds the fifth round's
 /// piece is the merge; what else it reads (the seal's landing, the
 /// indexes) is the same in both.
 #[test]
 fn a_merge_reading_its_inputs_beside_the_cache_fills_nothing_of_them() {
     let _quiet = one_at_a_time();
-    let build = |name: &str, stream: bool, floored: bool| -> (u64, u64) {
+    let build = |name: &str, stream: bool, stated: bool| -> (u64, u64) {
         let d = common::scratch_name(name);
         let c = cipher(12).merges_beside_cache(stream);
         let mut db = Db::create(
             &d,
             Options {
-                encryption: Encryption::Cipher(if floored { c } else { c.cache_bytes(1 << 20) }),
-                memory_budget: floored.then_some(16 << 20),
+                encryption: Encryption::Cipher(if stated { c } else { c.cache_bytes(1 << 20) }),
+                memory_budget: stated.then_some(16 << 20),
                 seal_bytes: 4 << 20,
                 partition_bytes: None,
                 l0_trigger: 1,
@@ -5910,11 +5910,14 @@ fn a_merge_reading_its_inputs_beside_the_cache_fills_nothing_of_them() {
     };
     let (fills_on, streamed_on) = build("mergestream-on", true, false);
     let (fills_off, streamed_off) = build("mergestream-off", false, false);
-    let (_, streamed_floored) = build("mergestream-floor", false, true);
+    let (_, streamed_stated) = build("mergestream-stated", false, true);
     eprintln!("on: fills {fills_on} streamed {streamed_on}; off: fills {fills_off} streamed {streamed_off}");
     assert_eq!(streamed_off, 0, "nothing streamed with the option off");
     assert!(streamed_on > 0, "nothing streamed with the option on");
-    assert!(streamed_floored > 0, "nothing streamed at the floor");
+    assert!(
+        streamed_stated > 0,
+        "nothing streamed past what fits a stated memory"
+    );
     assert!(
         fills_on < fills_off,
         "the merge beside the cache filled {fills_on} chunks, through it {fills_off}"

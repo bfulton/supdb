@@ -20,6 +20,20 @@ fn place_of_table(parts: &[std::sync::Arc<Seg>], p: usize, t: &BlockTable) -> Op
     is(at).then_some(at)
 }
 
+/// The partition of `st` that shares the blocks of table `t`, which stood at
+/// place `p` in the state it was last carried to: found by its last key where
+/// it stands elsewhere, and none where a merge gave its keys other blocks.
+fn place_of_layout(st: &State, p: usize, t: &BlockTable) -> Option<usize> {
+    let is = |at: usize| st.layout.get(at) == Some(&t.layout);
+    if is(p) {
+        return Some(p);
+    }
+    let at = st.segs[..st.parts]
+        .partition_point(|s| !s.below_lo(&t.last_key))
+        .checked_sub(1)?;
+    is(at).then_some(at)
+}
+
 #[cfg(test)]
 thread_local! {
     /// A test's: the blocks this thread's publishes of the forms asked for
@@ -80,7 +94,7 @@ thread_local! {
     /// A test's: this thread's next settle of a write or more given up at
     /// its first look and failed past it.
     pub(super) static SETTLE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// A test's: the cache full at its floor from this thread's next check of
+    /// A test's: the cache pressed from this thread's next check of
     /// a publish on, and the bounds of its snapshot's run the check's to walk.
     pub(super) static CHECK_PRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -342,6 +356,11 @@ impl Reader {
             .as_ref()
             .map(|(_, s)| s.clone());
 
+        // The fills' list goes with the tables it names, by what no scan has
+        // walked since, which the carry below forgets.
+        self.keep_unwalked();
+        let listed = std::mem::take(&mut *self.fs().settle_built_at.borrow_mut());
+        let mut listed_now = Vec::with_capacity(listed.len());
         let old = std::mem::take(&mut *self.fs().tables.borrow_mut());
         let tables = Db::tables_for(st.segs.len());
         // By the layout, which no two partitions of a state share.
@@ -353,11 +372,16 @@ impl Reader {
             }));
         }
         held.sort_unstable();
-        for (cell, want) in tables.iter().zip(&st.layout[..np]) {
+        for (p, (cell, want)) in tables.iter().zip(&st.layout[..np]).enumerate() {
             if let Ok(i) = held.binary_search_by_key(want, |h| h.of) {
-                *cell.borrow_mut() = old[held[i].at as usize].take();
+                let was = held[i].at;
+                *cell.borrow_mut() = old[was as usize].take();
+                let from = listed.partition_point(|e| e.0 < was);
+                let of = listed[from..].iter().take_while(|e| e.0 == was);
+                listed_now.extend(of.map(|&(_, b, tick)| (p as u32, b, tick)));
             }
         }
+        *self.fs().settle_built_at.borrow_mut() = listed_now;
         // The tables of partitions the state has rewritten.
         for cell in old {
             if let Some(t) = cell.into_inner() {
@@ -837,8 +861,8 @@ impl Reader {
     /// A look's rest inside one of the writer's own operations, in a store
     /// under a cipher: `build_rest`, while the writer has worked off what
     /// its fills have rested (`WriterRests`). Past that, with the cache
-    /// crowded still, and wherever the cache is full at the least its room
-    /// leaves it (`pager::Pager::pressed`), the forms are given up as the
+    /// crowded still, and wherever the cache is full of what others leave of
+    /// a room (`pager::Pager::pressed`), the forms are given up as the
     /// thread's pass gives its own (`abandon_forms`): the caller's commit
     /// waits for them, and the reads can do without. Whether they are. The
     /// first look of a fill comes ahead of the first block it reads.
@@ -1207,6 +1231,7 @@ impl Reader {
         self.set_cache_bytes(0);
         self.fs().fill_owed.set(false);
         self.fs().built.borrow_mut().clear();
+        self.fs().settle_built_at.borrow_mut().clear();
         self.fs().pending.borrow_mut().clear();
         self.fs().pending_frozen.borrow_mut().clear();
     }
@@ -3591,19 +3616,23 @@ impl Reader {
     /// store's blocks, which no shed could take more than one each of, so
     /// a prune leaves at most half of what calls the next.
     pub(super) fn prune_settle_built(&self) {
-        let np = self.segs().partition_point(|s| s.level > 0);
         let blocks = self.state().part_totals.blocks;
-        let mut list = self.fs().settle_built_at.borrow_mut();
-        if list.len() <= SETTLE_BUILT_LIST.max(2 * blocks) {
-            return;
+        if self.fs().settle_built_at.borrow().len() > SETTLE_BUILT_LIST.max(2 * blocks) {
+            self.keep_unwalked();
         }
+    }
+
+    /// The list (`settle_built_at`) cut to what a shed could take, by the
+    /// tables its places are of, and sorted by them.
+    pub(super) fn keep_unwalked(&self) {
+        let mut list = self.fs().settle_built_at.borrow_mut();
         let tables = self.fs().tables.borrow();
         list.retain(|&(pi, b, tick)| {
-            let (pi, b) = (pi as usize, b as usize);
-            pi < np
-                && tables[pi].borrow().as_ref().is_some_and(|t| {
-                    b < t.slots.len() && t.slots[b].is_some() && t.touched[b] <= tick
-                })
+            let table = tables[pi as usize].borrow();
+            table.as_ref().is_some_and(|t| {
+                let b = b as usize;
+                b < t.slots.len() && t.slots[b].is_some() && t.touched[b] <= tick
+            })
         });
         list.sort_unstable();
         list.dedup_by_key(|e| (e.0, e.1));
@@ -3710,20 +3739,23 @@ impl Reader {
     }
 
     /// The forms the fills built that no scan has walked since, shed: the
-    /// room they were built in has gone.
+    /// room they were built in has gone. The commit that finds it gone asks
+    /// before it reads the log, so a landing may have published a state the
+    /// tables are not carried to yet: the list's places are the tables', and
+    /// what is published of a form is withdrawn at the place its partition
+    /// has in the state now.
     pub(super) fn shed_settle_built(&self) {
+        self.keep_unwalked();
         let list = std::mem::take(&mut *self.fs().settle_built_at.borrow_mut());
-        let np = self.segs().partition_point(|s| s.level > 0);
         let tables = self.fs().tables.borrow();
-        for (pi, b, tick) in list {
+        let st = self.state();
+        for (pi, b, _) in list {
             let (pi, b) = (pi as usize, b as usize);
-            if pi >= np {
-                continue;
-            }
             let mut held = tables[pi].borrow_mut();
-            let Some(table) = held.as_mut() else { continue };
-            if b < table.slots.len() && table.slots[b].is_some() && table.touched[b] <= tick {
-                self.unlist(pi, b, table);
+            let table = held.as_mut().expect("kept with its table");
+            let now = place_of_layout(st, pi, table).unwrap_or(usize::MAX);
+            if let Some((form, _)) = self.unlist_kept(pi, b, table, false) {
+                self.let_go(now, b, &form, table);
                 self.fs().settle_shed.set(self.fs().settle_shed.get() + 1);
             }
         }
