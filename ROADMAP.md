@@ -551,31 +551,32 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   first blocks are smaller under a small statement, or a cache that grows only
   into what two such tables leave. Done when a test over every size from 24 MiB
   up counts nothing past the statement.
-- **Commits of whole seconds beside a long scan under a small stated
-  memory.** What a caller's pin holds of the tables replaced is left out
-  of the next tables' room (`Standing::replaced`), so beside a scan that
-  stands long the tables are cut at the floor of 1 MiB, the pieces pile
-  up, the scan over them is longer and holds more, and a commit waits on
-  the seals: with 128 MiB stated and no limit on the group the longest was
-  2.4 to 11.0 s over six runs, past 3 s in five
-  (`bench/examples/beside_scans.rs load 3000000 3 128 DIR`, at the commit
-  that adds this item). The term cannot simply go: under a real limit of
-  276 MiB on the group more runs of `writes 3000000 50 STATED DIR` are
-  killed without it. Killed as it is and as changed, by an earlier program
-  of the same load at `392940ff4` and, with nothing stated, `30db09af8`:
-  with the term gone, 10 and 19 of 24 with nothing stated; with the tables
-  held to a quarter of the room, 6 and 15 of 24, the longest commits 0.94
-  and 0.91 s; with it gone under a stated memory alone, 0 and 5 of 6 with
-  120 stated, 8 and 12 of 12 with 140; with it gone beside a pin that has
-  stood 100 ms, 6 and 11 of 11 with 140, though that left no commit past
-  0.24 s in the first load. The pin's age does not part the two loads:
-  near the limit the files leave the page cache, and a scan of 500 keys
-  stands 0.3 to 1 s too. What parts them is whether memory is short, which
-  a store of a stated memory does not read. With the block pool in the
-  room's sum the term is to be priced again, since the pool gives back the
-  memory the term stands for. Done when one tree has no commit past 1 s in
-  the first load and no more runs killed in the second than with the term,
-  at 140 stated and at none.
+- **Commits of whole seconds beside a long scan under a small stated memory.**
+  What a caller's pin holds of the tables replaced is left out of the next
+  tables' room (`Standing::replaced`), so beside a scan that stands long the
+  tables are cut at the floor of 1 MiB, the pieces pile up, the scan over them
+  is longer and holds more, and a commit waits on the seals: with 128 MiB stated
+  and no limit on the group the longest was 2.4 to 11.0 s over six runs, past 3
+  s in five (`bench/examples/beside_scans.rs load 3000000 3 128 DIR`, at the
+  commit that adds this item). In the second load below, with 128 stated, all
+  130 commits over 200 ms of twelve runs waited for a seal to land, the longest
+  0.73 s, by stacks sampled with a program that is not in this tree (at
+  `bab8981e4`); what the seal waits for was not sampled. The term cannot simply
+  go: under a real limit of 276 MiB on the group more runs of `writes 3000000 50
+  STATED DIR` are killed without it. Killed as it is and as changed, by an
+  earlier program of the same load at `392940ff4` and, with nothing stated,
+  `30db09af8`: with the term gone, 10 and 19 of 24 with nothing stated; with the
+  tables held to a quarter of the room, 6 and 15 of 24, the longest commits 0.94
+  and 0.91 s; with it gone under a stated memory alone, 0 and 5 of 6 with 120
+  stated, 8 and 12 of 12 with 140; with it gone beside a pin that has stood 100
+  ms, 6 and 11 of 11 with 140, though that left no commit past 0.24 s in the
+  first load. The pin's age does not part the two loads: near the limit the
+  files leave the page cache, and a scan of 500 keys stands 0.3 to 1 s too. What
+  parts them is whether memory is short, which a store of a stated memory does
+  not read. With the block pool in the room's sum the term is to be priced
+  again, since the pool gives back the memory the term stands for. Done when one
+  tree has no commit past 1 s in the first load and no more runs killed in the
+  second than with the term, at 140 stated and at none.
 - **A handle's first scan behind a writer pays for the writes before
   it.** Out of core a scan by a caller's handle may wait up to about 0.2 s for
   its settle, of the whole store's pending writes whatever range it asks for:
@@ -598,10 +599,11 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   lock, and a writer that allocates in it waits. Under `strace`, which makes
   each call longer, four runs of five at a million keys held the writer 87 to
   306 ms in a `futex`. With no tracer, by stacks sampled in the process with a
-  program that is not in this tree, the few longest commits of ten-minute runs
-  of mixed reads and writes under 3.5 GiB waited on it, and none did in the
-  shape of `bench/examples/beside_scans.rs writes 3000000 50 128 DIR` under 276
-  MiB, where the long commits wait for a seal to land. Done when no commit waits
+  program that is not in this tree, 7 commits of 8.6 million took over 200 ms in
+  nine ten-minute runs of mixed reads and writes under 3.5 GiB, the longest 411,
+  and each waited on it (at `4b7543413`). Of the 377 commits over 60 ms in
+  twelve runs of the shape of `bench/examples/beside_scans.rs writes 3000000 50
+  128 DIR` under 276 MiB none did (at `bab8981e4`). Done when no commit waits
   over 60 ms by it, counted by a program in this tree, or the price is stated in
   `bench/DESIGN.md`.
 - **The look for a landing's room waits for frees handed over before it.** The
