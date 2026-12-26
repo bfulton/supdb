@@ -726,6 +726,10 @@ mod lockfree;
 mod owed_slot;
 
 #[cfg(test)]
+#[path = "db/tests/ords_room.rs"]
+mod ords_room;
+
+#[cfg(test)]
 #[path = "db/tests/merge_runs.rs"]
 mod merge_runs;
 

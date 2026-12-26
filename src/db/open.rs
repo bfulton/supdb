@@ -803,7 +803,7 @@ impl Db {
                 snap_lean_builds: AtomicU64::new(0),
                 snap_refreshes: AtomicU64::new(0),
                 next_seg: AtomicU64::new(next_seg),
-                ords: std::sync::Arc::new(OrdsOwed::new(&opts, dir)),
+                ords: std::sync::Arc::new(OrdsOwed::new(&opts, dir, &block_pool)),
                 seal_counts: SealCounts::default(),
                 drain_steps: DrainSteps::new(),
                 in_seal: AtomicUsize::new(0),
@@ -2654,7 +2654,7 @@ impl Db {
         let advise_ord = opts.read_advice != ReadAdvice::Normal;
         // An index the open composes again is written behind it, as a
         // landing's is.
-        let ords = std::sync::Arc::new(OrdsOwed::new(&opts, dir));
+        let ords = std::sync::Arc::new(OrdsOwed::new(&opts, dir, &block_pool));
         let home = Home {
             dir,
             ords: Some(&ords),

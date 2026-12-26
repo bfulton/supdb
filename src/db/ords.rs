@@ -4,8 +4,8 @@
 
 use super::*;
 
-/// The most bytes of them a store keeps: past it an index is written at its
-/// landing.
+/// The most bytes of them a store keeps, the ones it found no room to write
+/// among them: past it an index is written at its landing.
 const ORDS_OWED_MOST: usize = 16 << 20;
 
 /// How long a store rests, nothing committed, nothing landing and nothing
@@ -30,6 +30,10 @@ struct OrdOwed {
 pub(crate) struct OrdsOwed {
     /// Whether the store writes them behind (`Options::ords_behind`).
     on: bool,
+    /// The store's memory, whose room an index is held to and which counts
+    /// it (`OrdHeld`), and the memory the caller stated.
+    pool: TablePool,
+    stated: Option<u64>,
     list: std::sync::Mutex<Vec<OrdOwed>>,
     /// How many there are, for the segment work's turns.
     owed: AtomicUsize,
@@ -37,7 +41,7 @@ pub(crate) struct OrdsOwed {
 
 impl OrdsOwed {
     /// The list of the store in `dir`, asked once, as it opens.
-    pub(super) fn new(opts: &Options, dir: &Path) -> OrdsOwed {
+    pub(super) fn new(opts: &Options, dir: &Path, pool: &TablePool) -> OrdsOwed {
         let on = cfg!(target_os = "linux")
             && opts.ords_behind
             && opts.publish_in_background
@@ -45,6 +49,8 @@ impl OrdsOwed {
             && vault::lends_copied(&dir.join(MANIFEST_SLOTS[0]));
         OrdsOwed {
             on,
+            pool: pool.clone(),
+            stated: opts.memory_budget,
             list: Default::default(),
             owed: AtomicUsize::new(0),
         }
@@ -70,22 +76,42 @@ impl OrdsOwed {
         self.list().iter().find(|o| o.ord == ord)?.map.plain()
     }
 
+    /// Whether there is room to keep an index of `bytes` in memory, `held`
+    /// of them kept: under the most a store keeps; with the tables out of
+    /// reach of the top their room last gave one (`Options::room_near`),
+    /// which is all that is read where no memory is stated; and in half of
+    /// what nobody has yet of one that is, the tables growing into the rest.
+    fn room(&self, bytes: usize, held: usize) -> bool {
+        let fits = |m: u64| {
+            let free = zselect::Budget::stated(m, self.pool.3.total()).budget;
+            bytes as u64 <= free / 2
+        };
+        held.saturating_add(bytes) <= ORDS_OWED_MOST
+            && !Options::room_near(&self.pool)
+            && self.stated.is_none_or(fits)
+    }
+
     /// `bytes`, the index of segment `seg`, owed from here, in the place of
-    /// one owed before, and lent. `None` where it is to be written now.
+    /// one owed before, and lent. `None` where it is to be written now, and
+    /// then none of the segment's is owed.
     fn owe(&self, seg: &str, bytes: &[u8], spare: bool) -> Option<MmapBytes> {
         if !self.on {
             return None;
         }
         let ord = Db::ord_name_for(seg)?;
         let mut list = self.list();
-        let held = |o: &OrdOwed| o.map.len_whole();
-        let others: usize = list.iter().filter(|o| o.ord != ord).map(held).sum();
-        if others.saturating_add(bytes.len()) > ORDS_OWED_MOST {
+        let of = |o: &OrdOwed| o.ord == ord;
+        let before = list.iter().find(|o| of(o)).map_or(0, |o| o.map.len_whole());
+        list.retain(|o| !of(o));
+        self.owed.store(list.len(), AtomicOrdering::Release);
+        let own = &self.pool.3;
+        let held = own.ords.load(AtomicOrdering::Relaxed);
+        if !self.room(bytes.len(), held.saturating_sub(before)) {
             return None;
         }
-        let map = blocks::map_of(bytes).ok()?;
+        let charge = Box::new(OrdHeld::new(own, bytes.len()));
+        let map = blocks::map_held(bytes, Some(charge)).ok()?;
         let lent = map.plain()?;
-        list.retain(|o| o.ord != ord);
         list.push(OrdOwed {
             ord,
             seg: seg.to_string(),

@@ -156,6 +156,44 @@ fn an_index_whose_segment_is_merged_away_is_never_written() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// What the store holds of indexes with no file behind them.
+fn charged(db: &Db) -> u64 {
+    let own = db.own_bytes().into_iter().find(|o| o.0 == "indexes owed");
+    own.unwrap().1
+}
+
+/// An index owed is counted in the memory the store holds, by the bytes of
+/// its file, until the file is in the memory's place, where the segment's
+/// readers go on over it.
+#[test]
+fn an_index_owed_is_counted_until_its_file_is_there() {
+    let stated = Options {
+        memory_budget: Some(64 << 20),
+        ..opts()
+    };
+    for (name, opts) in [("free", opts()), ("stated", stated)] {
+        let d = scratch("ords-charge");
+        let mut db = Db::create(&d, opts).unwrap();
+        db.hold_ords_behind(true);
+        load(&mut db, 0, b"one");
+        let held = charged(&db);
+        assert!(held > 8 * u64::from(KEYS), "{name}: {held}");
+        db.hold_ords_behind(false);
+        wait_for("the index written", || counts(&db) == (1, 0, 0));
+        assert_eq!(charged(&db), 0, "{name}: a file's pages");
+        let file = std::fs::metadata(d.join(&ords(&d)[0])).unwrap().len();
+        assert_eq!(held, file, "{name}: counted by the file's bytes");
+        right(&db, 0, &[b"one"], name);
+        db.hold_ords_behind(true);
+        load(&mut db, KEYS, b"two");
+        assert!(charged(&db) > 0, "{name}: owed");
+        db.hold_ords_behind(false);
+        db.settle().unwrap();
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A seal with no flush behind it has its index written once the store
 /// rests, on the segment work's own look.
 #[test]

@@ -135,6 +135,9 @@ pub(super) struct StoreBytes {
     /// The bytes of the forms the builder ahead has made and the writer has
     /// not taken (`FormsMade`).
     pub(super) forms_made: AtomicUsize,
+    /// The bytes of the ordered indexes in memory with no file behind them
+    /// yet (`OrdHeld`), and of the ones there was no room to write.
+    pub(super) ords: AtomicUsize,
     /// The handles' memos of decoded groups (`zfile::ZMemo`), the writer's
     /// and the store's own threads' among them, each at the most it may
     /// come to from its first group to its handle's drop (`grant_memo`);
@@ -172,6 +175,37 @@ impl FormsMade {
 impl Drop for FormsMade {
     fn drop(&mut self) {
         self.taken(self.bytes);
+    }
+}
+
+/// An ordered index in memory, in the store's count of them
+/// (`StoreBytes::ords`) until its file is put in its place or the last of
+/// its readers has gone.
+pub(super) struct OrdHeld {
+    own: std::sync::Arc<StoreBytes>,
+    bytes: AtomicUsize,
+}
+
+impl OrdHeld {
+    pub(super) fn new(own: &std::sync::Arc<StoreBytes>, bytes: usize) -> OrdHeld {
+        own.ords.fetch_add(bytes, AtomicOrdering::Relaxed);
+        OrdHeld {
+            own: own.clone(),
+            bytes: AtomicUsize::new(bytes),
+        }
+    }
+}
+
+impl crate::bytes::MapHeld for OrdHeld {
+    fn filed(&self) {
+        let held = self.bytes.swap(0, AtomicOrdering::Relaxed);
+        self.own.ords.fetch_sub(held, AtomicOrdering::Relaxed);
+    }
+}
+
+impl Drop for OrdHeld {
+    fn drop(&mut self) {
+        crate::bytes::MapHeld::filed(self);
     }
 }
 
@@ -277,7 +311,7 @@ impl StoreBytes {
     /// one of them took is in the forms' count and its cache's both, and of
     /// a memory stated a file its writer announced and reads back is in the
     /// plaintext and in what was announced: counted twice, to the safe side.
-    pub(super) fn by_owner(&self) -> [(&'static str, u64); 10] {
+    pub(super) fn by_owner(&self) -> [(&'static str, u64); 11] {
         let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed) as u64;
         let kept = |i: usize| self.pools[i].get().map_or(0, |p| p.counts().0) as u64;
         [
@@ -297,6 +331,7 @@ impl StoreBytes {
                 ld(&self.forms_kept) + ld(&self.forms_over),
             ),
             ("forms being made", ld(&self.forms_made)),
+            ("indexes owed", ld(&self.ords)),
         ]
     }
 
