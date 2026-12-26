@@ -629,7 +629,9 @@ for g in $groups; do
       # On the library built with its cipher (`cipher`): the test group runs
       # every test on the library as it ships, and this group and onefile
       # are where the tests of a store under a cipher run, each held to
-      # having run (`cipher_ran`).
+      # having run (`cipher_ran`). The library's own tests take no option
+      # from the switch: they are here for macOS, where no other group runs
+      # them on that build.
       # shellcheck disable=SC2046
       SUPDB_TEST_STRIDE=1 cargo test --profile checked --features cipher --no-fail-fast \
         --lib $(targets_but)
@@ -660,8 +662,10 @@ for g in $groups; do
       # store's directory. A group that fails leaves its stores to be read.
       one_tmp=$(mktemp -d "${TMPDIR:-/tmp}/supdb-onefile.XXXXXX")
       one_tmp=$(cd "$one_tmp" && pwd -P)
+      # The library's own tests take no option from the switch.
+      # shellcheck disable=SC2046
       TMPDIR="$one_tmp" SUPDB_TEST_ONEFILE=1 \
-        cargo test --profile checked --features cipher --no-fail-fast --lib $(targets_but)
+        cargo test --profile checked --features cipher --no-fail-fast $(targets_but)
       # The fault binary builds on a helper of its own (tests/durable.rs,
       # `base`), its one link to the switch: its count that a store it
       # builds is in one file, asked for by name, so a helper gone back to
