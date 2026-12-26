@@ -54,7 +54,7 @@ Look elsewhere, or read [the design](docs/design.md) first:
 - Where [disk space](docs/design.md#amplification) matters more than reads.
 - Where a store is several times the size of memory: point reads there are [within a tenth of LMDB's](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound), and their tail is longer.
 - For readers beside a steady writer: FASTER [reads faster](#results) in memory, and LMDB many times faster in a store of about a third of its memory limit.
-- In a container with less memory than the records take, for a writer at full speed beside scans: at four fifths of what they take [every run measured lived](docs/measurements.md#a-store-loaded-beside-scans-in-a-container), but one came within a few megabytes of the limit.
+- In a container with less memory than the records take, for a writer at full speed beside scans: at four fifths of what they take [every run measured lived](docs/measurements.md#a-store-loaded-beside-scans-in-a-container), but the memory of one came within a few megabytes of the limit.
 - Where a media error must not end the process: files are [read through mappings](docs/design.md#reading-through-a-mapping), and one arrives as `SIGBUS`.
 
 ## Results

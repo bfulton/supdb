@@ -989,30 +989,21 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   and either written or found dearer.
 - **The forms' memory from a pool of the store's own.** The forms' buffers come
   from the C library's allocator, whose free memory goes back only by a walk of
-  every arena under its lock. Beside two scanners and with no limit, a load of
-  ten million keys makes 13 to 14 such trims a run, the longest of a run 0.2 to
-  0.6 s; under a limit of 1,024 MiB, beside a scanner and a point reader, the
-  longest of a run is 0.16 s at the median and 0.2 s at worst (GAP: the
-  command). A pool of blocks of 8 to 256 KiB, with smaller buffers cut from them
-  (branch `claude/review4-reader8`), takes that to 17 ms at the median and 25 at
-  worst under the limit, and to one trim in four runs without one. At a held
-  170,000 puts a second its scans and point reads are level. It costs about a
-  quarter of the scans beside a writer at full speed (0.76, 95% range 0.65 to
-  0.90, 16 pairs), and at 276 MiB it saves no store (7 of 12 killed on either
-  side). The scans are lost in the bursts in which a scanner has caught up with
-  the forms: 13,000 a second against 18,000. Why is open, and is what to find
-  first. Tried and dropped: giving back all idle blocks at a short reading
-  (about twice the calls at the held rate), always keeping 16 MiB, the longest
-  blocks first whatever their age, buffers up to 6 KiB left to the allocator
-  (trims of 0.11 to 0.15 s again). One `process_madvise` for many ranges gives
-  6% of load time and a fifth more point reads at full speed, but no more scans;
-  it needs Linux 6.15, tells the processors once a call only from 6.16, and a
-  container's default filter refuses it. An earlier heap for the forms
-  (`src/db/formheap.rs` at the commit `git fetch origin
-  f0fdefdef3f239d2a6405aa28e818170d00f3427` gets) cost the conversions' builds
-  up to a fifth. Done when what the scanner loses in those bursts is named by a
-  count, and the pool costs no scan beside a writer at full speed, or is
-  refuted.
+  every arena under its lock, and a load beside handles that scan waits on such
+  walks. The branch `claude/review4-reader8` holds a pool of blocks with smaller
+  buffers cut from them, which gives a block back without the walk. It shortens
+  the waits and loses scans beside a writer at full speed, in the bursts in
+  which a scanner has caught up with the forms. Why is open, and is what to find
+  first. Tried there and dropped: giving back all idle blocks at a short
+  reading, always keeping some idle, the longest blocks first whatever their
+  age, and small buffers left to the allocator, whose walks came back. One
+  `process_madvise` for many ranges brought no more scans; it needs Linux 6.15,
+  tells the processors once a call only from 6.16, and a container's default
+  filter refuses it. An earlier heap for the forms (`src/db/formheap.rs` at the
+  commit `git fetch origin f0fdefdef3f239d2a6405aa28e818170d00f3427` gets) cost
+  the conversions' builds up to a fifth. Done when what the scanner loses in
+  those bursts is named by a count, and the pool costs no scan beside a writer
+  at full speed, or is refuted.
 - **A cursor that lends in place from the mapped walk.** `Reader::cursor` copies
   each value where a callback is lent it, and after an ordered load it trails
   LMDB in cells the callback wins. Done when it reads at or above LMDB in every

@@ -962,8 +962,9 @@ shared. `bench/examples/beside_scans.rs` at `4b7543413`, the two rows by turns:
 | 1,024 MiB | `passes 3000000 3 0 DIR 1000 2 0 0` | 24 | 0 | 804 (688-968) | 594 (479-698) | 8,899 (4,318-23,954) | 0.074 (0.052-0.378) |
 | 276 MiB | `writes 3000000 50 0 DIR` | 24 | 0 | 246 (219-271) | 834 (551-1,019) | 275 (240-433) | 0.387 (0.264-0.448) |
 
-None killed in 24 runs still allows a rate of up to about one in eight, and the
-highest peak of the second row stood 5 MiB under its limit.
+None killed in 24 runs still allows a rate of up to about one in eight. In the
+second row the process's own memory stood 5 MiB under the limit at its highest
+peak, the kernel's memory for it not counted.
 
 ### The block cache's budget grows into the room
 
