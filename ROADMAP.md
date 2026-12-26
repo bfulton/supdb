@@ -38,12 +38,18 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   unresolved. Without the burst before them no loss of reads is resolved
   (`--passes beside`, 1.02 and 0.99, and `--passes load,beside`, 1.04). Beside
   `lmdb-nordahead` in the same shape, in six pairs, they are 1.46 and 1.00,
-  unresolved. In the slow pairs the upkeep thread goes on making scan blocks and
-  form files through a rewrite that no scan reads, and in the level ones it does
-  not; which of the two costs the reads is not shown. The README's table still
-  has the older rows' figure, which goes out with them. Done when what costs
-  the reads is named by a count, and they and the tails are level with
-  `supdb-nocache`'s in two sittings.
+  unresolved. Most of it is the page form: one installed during the burst is
+  kept for at least a minute, and each merge meanwhile drops the records behind
+  the form it builds, so the next merge reads about 40 MB of its inputs back
+  from the device. With the form off (`supdb-nozpages`) the merges read next to
+  nothing, and the default's reads are 0.66 of that arm's. That arm still reads
+  at about 0.9 of `supdb-nocache`'s, with a quarter to a third of the pairs far
+  slower, and what those pay for is not shown (`bench ab --arms
+  supdb,supdb-nozpages --size 3000000 --bound 1073741824 --passes lag,beside
+  --reps 12`, and `--arms supdb-nozpages,supdb-nocache`, at `4b7543413`). The
+  README's table still has the older rows' figure, which goes out with them.
+  Done when what costs the rest is named by a count, and the reads and tails are
+  level with `supdb-nocache`'s in two sittings.
 - **An open that reads what it needs.** An open after a crash is slower than
   LMDB's at every size, by about a hundred times at three million keys after
   an ordered load and three hundred after a shuffled one, and slower than
