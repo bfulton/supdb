@@ -1881,6 +1881,15 @@ impl Db {
             .filter(|&&(id, _, len, note)| run_goes(id, len, note))
             .map(|&(id, ..)| id)
             .collect();
+        // The older slot an upgrade writes over may be a way of its own to the
+        // records of a segment it does not name: by the log they were sealed
+        // from, or by the files that go. One it names it has no other copy of.
+        // A promotion keeps a segment's id under its new name.
+        let older = slots.first().filter(|_| upgrade);
+        let past_older = |name: &str| {
+            let id = Db::name_id(name);
+            older.is_some_and(|o| o.names.iter().all(|n| Db::name_id(n) != id))
+        };
         let mut read_whole = 0;
         let rest = || {
             if let Some(h) = &opening {
@@ -1890,7 +1899,8 @@ impl Db {
         let runs_stand = run_files.iter().any(|&(_, _, len, _)| len > 0);
         if removes || runs_stand || upgrade {
             for name in &live {
-                let whole = going.iter().any(|n| Db::may_hold(name, n))
+                let whole = past_older(name)
+                    || going.iter().any(|n| Db::may_hold(name, n))
                     || runs_going.iter().any(|&id| Db::name_id(name) >= Some(id));
                 let (held, read) = Seg::check(dir, name, &opts, (removes, upgrade, whole), &rest)
                     .map_err(|e| match removes {

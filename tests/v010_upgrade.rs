@@ -6,8 +6,10 @@
 //! `tests/data/v0.1.0/merging` holds a store as a kill of 0.1.0 left it
 //! between a merge's manifest and the unlink of the merge's inputs
 //! (`gen.rs`): the slot `manifest` names the output, `manifest.alt` the
-//! inputs, which stand, and each reads whole. The other stores there are
-//! `tests/v010.rs`'s.
+//! inputs, which stand, and each reads whole. `sealed` holds one killed
+//! between a seal and the retirement of its log file: `manifest.alt` names the
+//! sealed pieces, `manifest` the partitions before them, and the log that
+//! stands the rest. The other stores there are `tests/v010.rs`'s.
 #![cfg(all(target_os = "linux", feature = "testing"))]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,6 +68,13 @@ fn fixture(name: &str) -> Files {
     files(&at.join(name))
 }
 
+/// Each kind of kill (`merging`, `sealed`) in each form.
+fn both_kinds() -> impl Iterator<Item = (&'static str, &'static (&'static str, bool))> {
+    ["merging", "sealed"]
+        .into_iter()
+        .flat_map(|k| forms().iter().map(move |f| (k, f)))
+}
+
 /// The files of `store`, and no other, in `d`.
 fn lay(d: &Path, store: &Files) {
     for e in std::fs::read_dir(d).unwrap() {
@@ -78,6 +87,27 @@ fn lay(d: &Path, store: &Files) {
 
 fn is_segment(n: &str) -> bool {
     (n.starts_with("x-") && !n.ends_with(".o")) || n.ends_with(".sup")
+}
+
+/// Whether the store in `d` opens and serves the forty records, by a scan and
+/// by each key's read.
+fn serves(d: &Path, opts: Options) -> bool {
+    let Ok(db) = Db::open(d, opts) else {
+        return false;
+    };
+    let mut keys = 0;
+    let scanned = db.scan(b"", usize::MAX, common::kv(&mut |_, _| keys += 1));
+    let whole = scanned.is_ok()
+        && keys == 40
+        && (0..40u8).all(|i| {
+            let mut read = Vec::new();
+            let key = format!("key{i:05}");
+            let ok = db.read_all(key.as_bytes(), vf(&mut |v| read.push(v.to_vec())));
+            let len = if i % 4 == 0 { 1000 } else { 100 };
+            ok.is_ok() && read == [vec![i; len]]
+        });
+    db.crash();
+    whole
 }
 
 /// The store in `d` opened and held to the forty records `merging` wrote.
@@ -177,6 +207,99 @@ fn a_damaged_output_is_refused_with_the_way_back_as_it_was() {
     }
 }
 
+/// A byte damaged anywhere in any segment, of a store whose records the older
+/// slot reaches by the inputs of a merge or by the log: where that slot reads
+/// the store whole, the open serves it whole or leaves every file as found.
+#[test]
+fn an_upgrade_leaves_no_store_worse_than_it_found_it() {
+    for &(form, cipher) in forms() {
+        for (kind, newest) in [("merging", "manifest"), ("sealed", "manifest.alt")] {
+            let store = fixture(&format!("{kind}/{form}"));
+            let d = scratch(&format!("v010-up-any-{kind}-{form}"));
+            let mut refused = 0;
+            for seg in store.keys().filter(|n| is_segment(n)) {
+                for at in (0..store[seg].len()).step_by(331) {
+                    let mut bad = store.clone();
+                    bad.get_mut(seg).unwrap()[at] ^= 1;
+                    let mut by_older = bad.clone();
+                    by_older.remove(newest);
+                    lay(&d, &by_older);
+                    if !serves(&d, opts(cipher, KeyCheck::AtOpen)) {
+                        continue;
+                    }
+                    for check in [KeyCheck::AtOpen, KeyCheck::AtFirstRead] {
+                        lay(&d, &bad);
+                        if serves(&d, opts(cipher, check)) {
+                            continue;
+                        }
+                        refused += 1;
+                        let after = files(&d);
+                        assert!(
+                            after == bad,
+                            "{kind}, {form}, {check:?}: a byte of {seg} at {at}: the older slot \
+                             read the store whole, and the open left another"
+                        );
+                    }
+                }
+            }
+            println!("{kind}, {form}: {refused} refused");
+            assert!(refused > 20, "premise: {kind}, {form}: {refused} refused");
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+    }
+}
+
+/// An upgrade reads whole the segments the older slot does not name and no
+/// other, and an open of a store of this version's none for that slot.
+#[test]
+fn an_upgrade_reads_whole_what_the_older_slot_does_not_name() {
+    let clear = fixture("sealed/clear");
+    let piece = clear.iter().find(|(n, _)| n.starts_with("seg-"));
+    let piece = piece.expect("premise: a sealed piece").1.len() as u64;
+    for &(form, cipher) in forms() {
+        let d = scratch("v010-up-whole");
+        lay(&d, &fixture(&format!("sealed/{form}")));
+        let db = Db::open(&d, opts(cipher, KeyCheck::AtOpen)).unwrap();
+        // The piece's ten values of 1,000 bytes, and under a cipher all of it.
+        let want = if cipher { piece } else { 10_000 };
+        assert_eq!(db.seal_waits().open_read_whole, want, "{form}: read whole");
+        db.close().unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    let d = scratch("v010-up-count");
+    lay(&d, &clear);
+    let opts = opts(false, KeyCheck::AtOpen);
+    let mut db = Db::open(&d, opts.clone()).unwrap();
+    // The same shape in this version: a sealed piece the older slot does not
+    // name, and a run, for which the open checks the segments.
+    db.put(b"key00000", &[9; 1000]);
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    for i in 0..200 {
+        db.append(format!("run{i:05}").as_bytes(), b"value");
+        db.commit().unwrap();
+    }
+    db.crash();
+    let left = files(&d);
+    let names = |slot: &str| common::plain_slot(&left[slot]).unwrap().names;
+    assert_ne!(
+        names("manifest"),
+        names("manifest.alt"),
+        "premise: a seal between"
+    );
+    let run = |n: &&String| n.starts_with("direct-") && !left[*n].is_empty();
+    assert_eq!(left.keys().filter(run).count(), 1, "premise: a run stands");
+    let db = Db::open(&d, opts).unwrap();
+    assert_eq!(
+        db.seal_waits().open_read_whole,
+        0,
+        "no slot is written over"
+    );
+    db.close().unwrap();
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 /// A damaged segment with nothing beside it to remove: refused as found, the
 /// store put right by the segment put back.
 #[test]
@@ -233,9 +356,10 @@ fn a_damaged_store_with_a_run_is_refused_as_found() {
 /// A power cut at each step of the open, the store after it whole.
 #[test]
 fn an_upgrade_cut_at_any_step_opens_whole() {
-    for &(form, cipher) in forms() {
-        let store = fixture(&format!("merging/{form}"));
-        let d = std::fs::canonicalize(scratch(&format!("v010-up-cut-{form}"))).unwrap();
+    for (kind, &(form, cipher)) in both_kinds() {
+        let store = fixture(&format!("{kind}/{form}"));
+        let form = format!("{kind}, {form}");
+        let d = std::fs::canonicalize(scratch("v010-up-cut")).unwrap();
         // The steps of an open with no cut, which removes the inputs.
         let mut steps = u64::MAX;
         let mut at = 0;
@@ -251,7 +375,8 @@ fn an_upgrade_cut_at_any_step_opens_whole() {
                     steps = s.steps();
                     let trail = s.trail().join("\n");
                     assert!(
-                        trail.contains("manifest.alt") && trail.contains("unlink"),
+                        trail.contains("manifest.alt")
+                            && (kind == "sealed" || trail.contains("unlink")),
                         "premise: the slots and the removal are steps:\n{trail}"
                     );
                 }
@@ -276,9 +401,10 @@ const CALLS: [&str; 4] = ["create", "pwrite", "fdatasync", "fsync"];
 /// next one takes the store whole.
 #[test]
 fn an_upgrade_whose_slot_is_refused_has_removed_nothing() {
-    for &(form, cipher) in forms() {
-        let store = fixture(&format!("merging/{form}"));
-        let d = std::fs::canonicalize(scratch(&format!("v010-up-fault-{form}"))).unwrap();
+    for (kind, &(form, cipher)) in both_kinds() {
+        let store = fixture(&format!("{kind}/{form}"));
+        let form = format!("{kind}, {form}");
+        let d = std::fs::canonicalize(scratch("v010-up-fault")).unwrap();
         let slot = |p: &Path| {
             let n = p.file_name().unwrap_or_default();
             n == "manifest" || n == "manifest.alt"
