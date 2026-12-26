@@ -764,6 +764,10 @@ mod wal_frames;
 mod segment_walks;
 
 #[cfg(test)]
+#[path = "db/tests/straddlers.rs"]
+mod straddlers;
+
+#[cfg(test)]
 #[path = "db/tests/dropped_forms.rs"]
 mod dropped_forms;
 

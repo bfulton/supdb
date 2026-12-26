@@ -2025,9 +2025,10 @@ impl Reader {
         Ok(answered)
     }
 
-    /// The merge over unrouted sources: one cursor walking the disjoint
-    /// partitions in order, one cursor per level-0 segment, and the
-    /// unsealed snapshot with each key's entries in hand. Every cursor's key
+    /// The merge over every source, a partition's range after another's: one
+    /// cursor walking the disjoint partitions in order, one cursor for each
+    /// piece over the range the walk is in, and the unsealed snapshot with
+    /// each key's entries in hand. Every cursor's key
     /// is resolved once per emitted key. Sources are ordered oldest to
     /// newest -- the partition, level 0 oldest first, the frozen memtables
     /// oldest first, the live one -- and a tombstone in the newest source
@@ -2054,15 +2055,18 @@ impl Reader {
             seg: &'a Seg,
             rank: usize,
             key: Option<&'a [u8]>,
+            /// The first rank past the range the walk is in: a piece cut at
+            /// other fences goes on there with the next one.
+            end: usize,
             /// The number of the least key its key was found to be this turn
             /// (`least` below), or `u32::MAX`.
             at: u32,
         }
         impl Cur<'_> {
-            /// Whether the piece has no key left: one whose record does not
-            /// read is none that is spent.
+            /// Whether the piece has no key left in the range: one whose
+            /// record does not read is none that is spent.
             fn spent(&self) -> bool {
-                self.key.is_none() && self.rank >= self.seg.blob.keys()
+                self.key.is_none() && self.rank >= self.end
             }
 
             /// The failed read of the record it stands at, its segment named.
@@ -2074,31 +2078,36 @@ impl Reader {
                 self.seg.said("segment scan read", e)
             }
         }
-        // The level-0 cursors. With every piece aligned to a partition
-        // they are the pieces over the range the walk is in, seeked to
-        // its start there and re-seeked when it crosses into the next
-        // range; a range is left once its partition and its pieces are
-        // both exhausted, since a piece can hold keys above its
-        // partition's last. Otherwise, every piece that may reach the
-        // start, seeked once, and the walk of every key over every one:
-        // what every scan did, and paid a cursor per piece in the store
-        // at the seek and a compare per piece per key.
-        let routed = self.state().l0_aligned;
+        // The level-0 cursors: the pieces over the range the walk is in,
+        // seeked to its start there and re-seeked when it crosses into the
+        // next range; a range is left once its partition and its pieces
+        // are both exhausted, since a piece can hold keys above its
+        // partition's last. A piece that reaches past the range ends in it
+        // at the range's upper fence, sought once here, which is where the
+        // next range's seek finds it. With no partition, every piece.
+        let aligned = self.state().l0_aligned;
         let seek_l0 = |pi: usize, from: &[u8]| -> Vec<Cur> {
-            let pieces = if routed {
-                self.pieces_over(np, pi)
-            } else {
-                &self.segs()[np..]
-            };
-            pieces
+            let to = parts.get(pi).and_then(|p| p.hi.as_deref());
+            let to = to.filter(|_| !aligned);
+            self.pieces_over(np, pi)
                 .iter()
                 .filter(|s| s.may_reach(from))
                 .map(|s| {
-                    let rank = s.ord.seek(s.cursor_from(from), |r| s.raw().key_at(r));
+                    let seek = |at| s.ord.seek(s.cursor_from(at), |r| s.raw().key_at(r));
+                    let rank = seek(from);
+                    let end = match to {
+                        Some(to) if s.may_reach(to) => seek(to),
+                        _ => s.blob.keys(),
+                    };
                     Cur {
                         seg: s,
                         rank,
-                        key: s.raw().key_at(rank),
+                        key: if rank < end {
+                            s.raw().key_at(rank)
+                        } else {
+                            None
+                        },
+                        end,
                         at: u32::MAX,
                     }
                 })
@@ -2113,18 +2122,10 @@ impl Reader {
         // use until that turn's end.
         let mut pi = self.first_reaching(np, from);
         let mut pw: Option<PWalk> = None;
-        while pi < np {
-            let s = &parts[pi];
+        if let Some(s) = parts.get(pi) {
             let w = self.pwalk_seek(s, s.cursor_from(from));
             w.stands()?;
-            let has = w.key().is_some();
             pw = Some(w);
-            if has || routed {
-                break;
-            }
-            self.pwalk_close(pw.take());
-            pi += 1;
-            self.scan_enter(pi);
         }
         let mut l0: Vec<Cur> = seek_l0(pi.min(np), from);
         // The cursors by the key each stands at and then by age, the least
@@ -2149,34 +2150,24 @@ impl Reader {
                 if let Some(w) = pw.as_mut() {
                     w.advance()?;
                 }
-                while !routed && pw.as_ref().is_some_and(|w| w.key().is_none()) && pi + 1 < np {
-                    pi += 1;
-                    self.scan_enter(pi);
-                    self.pwalk_close(pw.take());
-                    let w = self.pwalk_at(&parts[pi], 0);
-                    w.stands()?;
-                    pw = Some(w);
-                }
             }
-            if routed {
-                while pw.as_ref().is_none_or(|w| w.key().is_none())
-                    && l0.iter().all(Cur::spent)
-                    && pi + 1 < np
-                {
-                    pi += 1;
-                    self.scan_enter(pi);
-                    self.pwalk_close(pw.take());
-                    let w = self.pwalk_at(&parts[pi], 0);
-                    w.stands()?;
-                    pw = Some(w);
-                    l0 = seek_l0(pi, parts[pi].lo.as_slice());
-                    if STOPS {
-                        // Every cursor of the range left is spent.
-                        debug_assert!(order.is_empty());
-                        ordered = super::merge::walks_ordered(l0.len());
-                        if ordered {
-                            took = (0..l0.len()).collect();
-                        }
+            while pw.as_ref().is_none_or(|w| w.key().is_none())
+                && pi + 1 < np
+                && l0.iter().all(Cur::spent)
+            {
+                pi += 1;
+                self.scan_enter(pi);
+                self.pwalk_close(pw.take());
+                let w = self.pwalk_at(&parts[pi], 0);
+                w.stands()?;
+                pw = Some(w);
+                l0 = seek_l0(pi, parts[pi].lo.as_slice());
+                if STOPS {
+                    // Every cursor of the range left is spent.
+                    debug_assert!(order.is_empty());
+                    ordered = super::merge::walks_ordered(l0.len());
+                    if ordered {
+                        took = (0..l0.len()).collect();
                     }
                 }
             }
@@ -2357,7 +2348,10 @@ impl Reader {
                         }
                     }
                     c.rank += 1;
-                    c.key = c.seg.raw().key_at(c.rank);
+                    c.key = match c.rank < c.end {
+                        true => c.seg.raw().key_at(c.rank),
+                        false => None,
+                    };
                 }
             }
             if let Some(sk) = snap.filter(|_| in_unsealed) {

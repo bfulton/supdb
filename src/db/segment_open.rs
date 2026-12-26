@@ -1590,7 +1590,7 @@ impl Seg {
     /// (`KeyCheck::AtFirstRead`) lends by the piece too, in the clear.
     #[cold]
     #[inline(never)]
-    fn shown(&self) -> &str {
+    pub(super) fn shown(&self) -> &str {
         if !crate::bytes::Bytes::authenticated(self.blob.0.source()) {
             return &self.name;
         }

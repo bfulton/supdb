@@ -2533,6 +2533,12 @@ pub(super) struct PieceWords {
     pub(super) n: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The pieces this thread's reads were handed to ask.
+    pub(super) static PIECES_ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl PieceWords {
     /// No piece's word yet: what `ask` fills, in place. Made where the
     /// read keeps it and never moved: handed back by value from the
@@ -2552,6 +2558,8 @@ impl PieceWords {
     #[inline(always)]
     pub(super) fn ask(&mut self, l0: &[std::sync::Arc<Seg>], key: &[u8]) {
         debug_assert!(self.n == 0, "one read asks its pieces once");
+        #[cfg(test)]
+        PIECES_ASKED.with(|n| n.set(n.get() + l0.len()));
         let mut n = 0;
         for (seg, w) in l0.iter().rev().zip(self.w.iter_mut()) {
             let word = seg.word(key);

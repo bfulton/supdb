@@ -305,7 +305,7 @@ impl Reader {
         self.advise(!long);
         if long {
             let np = self.state().parts;
-            self.scan_enters(self.first_reaching(np, from), true);
+            self.scan_enters(self.first_reaching(np, from));
         }
     }
 
@@ -330,8 +330,8 @@ impl Reader {
             && self.shared.advice.load(AtomicOrdering::Relaxed) & ADVICE_FILL == 0
     }
 
-    /// Whether reads route to the pieces over their range, for a test to
-    /// know which path it is on: `false` whenever a piece spans ranges.
+    /// Whether every piece is cut at a partition's fences, for a test to
+    /// know which store it reads: `false` whenever a piece spans ranges.
     pub fn pieces_aligned(&self) -> bool {
         let _entered = self.entered();
         self.state().l0_aligned

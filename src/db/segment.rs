@@ -2262,7 +2262,8 @@ pub(super) fn age_order(a: &Seg, b: &Seg) -> Ordering {
 /// the older one, a read took the older piece's tombstone as the newest
 /// source and answered the value before the last put, and the merge that
 /// folded the two wrote it. So once a piece is unaligned the pieces sort by
-/// sequence (`age_order`): a read of such a store walks every piece anyway.
+/// sequence (`age_order`), and the publish lists each partition's in that
+/// order (`State::placed`).
 pub(super) fn sort_segs(segs: &mut [std::sync::Arc<Seg>]) -> bool {
     segs.sort_by(|a, b| seg_order(a, b));
     let aligned = Db::l0_aligned_of(segs);

@@ -214,6 +214,7 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
         parts: cur.parts,
         part_totals: cur.part_totals,
         piece_runs: cur.piece_runs.clone(),
+        placed: cur.placed.clone(),
         fence_words: cur.fence_words.clone(),
         segs_tombs: cur.segs_tombs,
         segs_bare: false,
@@ -777,6 +778,13 @@ fn a_scan_over_many_pieces_in_order_refuses_the_piece_that_does_not_read() {
     }
     db.settle().unwrap();
     assert_eq!(db.levels(), (0, ORDERED), "the premise");
+    // The pieces as a message names them.
+    let shown: Vec<String> = {
+        let _op = db.op();
+        let segs = &db.r.state().segs;
+        segs.iter().map(|s| s.shown().to_string()).collect()
+    };
+    let mut named = std::collections::BTreeSet::new();
     db.close().unwrap();
     let dir = std::env::temp_dir().join(format!("supdb-next-keys-{name}-{}", std::process::id()));
     // One piece's file, whichever: it is named by a token of its own.
@@ -816,7 +824,11 @@ fn a_scan_over_many_pieces_in_order_refuses_the_piece_that_does_not_read() {
             match &said[0] {
                 Ok(n) => assert_eq!(*n, (EACH - start) * ORDERED),
                 Err(e) => {
-                    assert!(e.starts_with("segment scan read"), "{e}");
+                    let of = e.strip_prefix("segment scan read, segment ");
+                    let of = of.unwrap_or_else(|| panic!("{e}: names no segment"));
+                    let of = of.split(':').next().unwrap().to_string();
+                    assert!(shown.contains(&of), "{e}: none of {shown:?}");
+                    named.insert(of);
                     refused += 1;
                 }
             }
@@ -825,7 +837,15 @@ fn a_scan_over_many_pieces_in_order_refuses_the_piece_that_does_not_read() {
     }
     ORDERED_HERE.set((ORDERED, 0));
     assert!(refused > 0, "the premise: a byte only a scan refuses");
+    assert_eq!(named.len(), 1, "one piece is damaged: {named:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `straddlers`' store with a key: every read of one with pieces over several
+/// partitions answers what was written.
+#[test]
+fn a_keyed_store_with_pieces_over_two_partitions_reads_what_was_written() {
+    straddlers::reads_what_was_written("keyed", of_keys(Options::default()));
 }
 
 /// A merge's walk rests at the step after its hold is asked to, between two

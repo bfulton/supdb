@@ -3044,7 +3044,7 @@ impl Maint {
             self.limit_look();
         }
         let l0_aligned = sort_segs(&mut segs);
-        let (parts, piece_runs, fence_words) = State::placing(&segs, l0_aligned);
+        let (parts, piece_runs, placed, fence_words) = State::placing(&segs, l0_aligned);
         // One fresh table for every attempt: a landing that lost the swap
         // installs the same empty table on its retry. Made by the caller
         // only where the table it retires is live, the one branch that
@@ -3152,6 +3152,7 @@ impl Maint {
                 l0_aligned,
                 parts,
                 piece_runs: piece_runs.clone(),
+                placed: placed.clone(),
                 fence_words: fence_words.clone(),
                 segs_tombs,
                 segs_bare,
