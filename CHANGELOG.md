@@ -212,7 +212,6 @@ the open, and refuses a newer one by its version.
   `FenceView::region_len`, `flatindex::is_block_section` and
   `flatindex::decode_blocks` are no longer public: read a key section through
   `Blob`, or by `FlatIndex::lookup` and `FlatIndex::with_lookup`.
-
 - Counters no program needs are no longer public: `Db::block_pool_misses`,
   `block_pool_on`, `forms_position`, `live_shared`, `mapped_resident_bytes`,
   `ord_rebuilt`, `phase_ns`, `run_remaps`, `same_blocks_asked`, `sharing`,
