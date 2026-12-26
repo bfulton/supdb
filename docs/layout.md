@@ -303,7 +303,7 @@ A file that ends in its own CRC-32C, as an ordered index does, has `head_crc` eq
 
 The open also refuses for what it finds in the log (section 5.6) and in a run (sections 7.3 to 7.5).
 
-Every named segment has an ordered index (section 8). A missing ordered index, or one that fails a check of section 8, is not damage: the open builds it again from the segment, and reads over it in memory where there is no room to write it. A form file (section 9) is optional. A missing form file, or one that fails a check of section 9, is not damage: it is not used, and reads go to the segment.
+Every named segment has an ordered index (section 8). A missing ordered index, or one that fails a check of section 8, is not damage: the open builds it again from the segment, and reads over it in memory where there is no room to write it. A slot may name a segment whose index is not written yet. An index has its name only once its own sync has returned, so whatever a crash leaves under the name is whole, and a crash between the two leaves an `ord-….oidx.tmp`, which the open removes. A form file (section 9) is optional. A missing form file, or one that fails a check of section 9, is not damage: it is not used, and reads go to the segment.
 
 ### 3.6 What a slot makes live
 
@@ -906,7 +906,7 @@ When a run closes, or an open resumes it, the file is cut at its last good marke
 
 The directory and the hash table name only records, so no reader lands on a marker. A scan walks the directory, never the record region. The checksum row covers the markers.
 
-The finished file is linked under a `seg-` name, or a `pcs-` one once the store has partitions, and gets its ordered index. In format 5 the link stays a directory file, under the `par-` name of a later promotion too. Where the filesystem refuses links, the file is copied under `seal-<id>.tmp`, synced and renamed instead, and in a store kept in one file the copy is in the data file, as a seal's output is.
+The finished file is linked under a `seg-` name, or a `pcs-` one once the store has partitions, and gets its ordered index, which in a store of files may be written after a slot names the segment (section 3.5). In format 5 the link stays a directory file, under the `par-` name of a later promotion too. Where the filesystem refuses links, the file is copied under `seal-<id>.tmp`, synced and renamed instead, and in a store kept in one file the copy is in the data file, as a seal's output is.
 
 ### 7.7 The range an open notes, `cov-<a>-<b>`
 

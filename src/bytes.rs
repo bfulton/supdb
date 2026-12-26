@@ -1081,7 +1081,9 @@ impl MmapBytes {
     /// put in the memory's place under every borrow into it and every
     /// mapping that shares it, as `file_back` puts a copy's, and advised for
     /// reads far apart where `random`: the memory stands where the file does
-    /// not open or the kernel refuses.
+    /// not open or the kernel refuses. Opened by its name, the handle it was
+    /// written through being no reader's: the name is one this store alone
+    /// gave, once, and no file a store names changes.
     #[cfg(target_os = "linux")]
     pub(crate) fn file_over(&self, path: &std::path::Path, random: bool) -> Result<()> {
         let Own::Map(own) = &self.own else {

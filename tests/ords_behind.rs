@@ -194,20 +194,96 @@ fn an_index_owed_is_counted_until_its_file_is_there() {
     }
 }
 
-/// A seal with no flush behind it has its index written once the store
-/// rests, on the segment work's own look.
+/// Between two indexes the segment work reads what it was handed: with two
+/// owed and the first on its way, a job handed meanwhile is taken before the
+/// second is begun.
 #[test]
-fn an_index_no_flush_asks_for_is_written_at_rest() {
-    let d = scratch("ords-rest");
+fn a_job_waits_for_one_index_at_the_most() {
+    let d = scratch("ords-between");
+    let mut db = Db::create(&d, opts()).unwrap();
+    db.hold_ords_behind(true);
+    for from in [0, KEYS] {
+        for i in from..from + KEYS {
+            db.append(&key(i), b"one");
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        wait_for("the landing", || !db.in_flight().0);
+    }
+    wait_for("both owed", || counts(&db) == (0, 0, 2));
+    let owed = std::time::Instant::now();
+    wait_for("both late", || owed.elapsed() > LATE);
+    wait_for("one begun", || db.seal_waits().ords_held > 0);
+    let paused = db.pause_asked().unwrap();
+    db.hold_ords_behind(false);
+    let paused = paused().unwrap();
+    assert_eq!(counts(&db), (1, 0, 1), "the job taken between the two");
+    drop(paused);
+    wait_for("the other", || counts(&db) == (2, 0, 0));
+    for from in [0, KEYS] {
+        right(&db, from, &[b"one"], "both written");
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The least that an index is owed with no flush behind its landing.
+const LATE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A seal with no flush behind it has its index written a second later, on
+/// the segment work's own look, though the writer commits all the while.
+#[test]
+fn an_index_no_flush_asks_for_is_written_while_the_writer_writes() {
+    let d = scratch("ords-late");
     let mut db = Db::create(&d, opts()).unwrap();
     for i in 0..KEYS {
         db.append(&key(i), b"one");
     }
     db.commit().unwrap();
+    let handed = std::time::Instant::now();
     db.seal().unwrap();
-    wait_for("the index written at rest", || counts(&db) == (1, 0, 0));
-    right(&db, 0, &[b"one"], "at rest");
+    let mut i = 0;
+    while counts(&db).0 == 0 {
+        assert!(handed.elapsed().as_secs() < 60, "never written");
+        db.append(b"z", b"more");
+        db.commit().unwrap();
+        i += 1;
+    }
+    assert!(handed.elapsed() >= LATE, "ahead of its time");
+    assert!(i > 1, "premise: the writer wrote on: {i}");
+    right(&db, 0, &[b"one"], "a second later");
     db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The index of a seal that is still landing is nobody's to let go: a look
+/// that runs ahead of the hand-off, with the index owed for longer than one
+/// is, leaves it to the landing, which composes nothing again.
+#[test]
+fn an_index_of_a_seal_the_segment_work_has_not_taken_is_kept() {
+    let d = scratch("ords-ahead");
+    let mut db = Db::create(&d, opts()).unwrap();
+    for i in 0..KEYS {
+        db.append(&key(i), b"one");
+    }
+    db.commit().unwrap();
+    let h = db.reader().unwrap();
+    let held = h.idle_counts().held;
+    db.hold_idle_sleep(true);
+    wait_for("the turn held", || h.idle_counts().held > held);
+    db.seal().unwrap();
+    wait_for("the index owed", || counts(&db).2 == 1);
+    let owed = std::time::Instant::now();
+    wait_for("a second and more", || owed.elapsed() > LATE + LATE / 5);
+    assert_eq!(counts(&db), (0, 0, 1));
+    db.hold_idle_sleep(false);
+    wait_for("the index written", || counts(&db) == (1, 0, 0));
+    right(&db, 0, &[b"one"], "landed");
+    drop(h);
+    db.close().unwrap();
+    let db = Db::open(&d, opts()).unwrap();
+    assert_eq!(db.ord_rebuilt(), 0);
+    drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
 

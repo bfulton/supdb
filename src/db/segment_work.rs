@@ -1452,12 +1452,9 @@ pub(super) struct Maint {
     /// (`write_slot`) and every move of `slot` follows such a write; a
     /// publish before that sync writes the same slot, over it.
     pub(super) slot_sync_due: Option<vault::File>,
-    /// The ordered indexes landed and not written yet (`OrdsOwed`): due as
-    /// soon as nothing lands, a drain having been answered; and since when
-    /// the store has been at rest, where none has, and the live table and
-    /// its length then (`Maint::ords_look`).
-    pub(super) ords_due: bool,
-    pub(super) ords_rest: Option<(std::time::Instant, (usize, usize))>,
+    /// When a flush was last answered: the ordered indexes owed then are
+    /// written a while behind it (`Maint::ords_look`).
+    pub(super) flush_answered: Option<std::time::Instant>,
     /// Whether the newest slot written is not known durable: written and
     /// its fdatasync owed (`slot_sync_due`), failed, or not reached. Set at
     /// every slot's write and cleared where `slot` lands, so that a merge
@@ -1567,6 +1564,9 @@ pub(super) struct Maint {
     /// is made again after a while (`failing`) and nobody is told: the commit
     /// that would hear of it has lost nothing and can do nothing about it.
     pub(super) waited_for: bool,
+    /// Of `waited_for`, a flush, which does not wait for the merges' ordered
+    /// indexes (`MergePlan::waited`) where a settle does.
+    pub(super) flush_waits: bool,
     /// Whether every merge joined in this turn of `collect` was one of
     /// those: what is chained from another may hold ranges that writes made
     /// due, and is asked for.
