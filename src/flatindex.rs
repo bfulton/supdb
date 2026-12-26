@@ -2453,8 +2453,15 @@ pub fn section_layout(
     })
 }
 
+/// `work` of each of `parts` in turn: the browser's build starts no thread.
+#[cfg(target_family = "wasm")]
+fn on_threads<T: Send>(parts: Vec<T>, work: impl Fn(T) + Sync) {
+    parts.into_iter().for_each(work);
+}
+
 /// `work` of each of `parts`, each on a thread of its own, or on this one
 /// where the system refuses the thread: the threads are for speed alone.
+#[cfg(not(target_family = "wasm"))]
 fn on_threads<T: Send>(parts: Vec<T>, work: impl Fn(T) + Sync) {
     let parts: Vec<_> = parts
         .into_iter()
@@ -2469,7 +2476,7 @@ fn on_threads<T: Send>(parts: Vec<T>, work: impl Fn(T) + Sync) {
     let run = &run;
     std::thread::scope(|sc| {
         for i in 0..parts.len() {
-            let builder = std::thread::Builder::new();
+            let builder = crate::db::blocks::ThreadStart::new("supdb-hash");
             #[cfg(test)]
             let builder = refused_thread::builder(builder, i);
             if builder.spawn_scoped(sc, move || run(i)).is_err() {
@@ -2489,12 +2496,15 @@ mod refused_thread {
         pub(super) static KEEP: Cell<usize> = const { Cell::new(usize::MAX) };
         pub(super) static REFUSED: Cell<usize> = const { Cell::new(0) };
     }
-    pub(super) fn builder(b: std::thread::Builder, share: usize) -> std::thread::Builder {
+    pub(super) fn builder(
+        b: crate::db::blocks::ThreadStart,
+        share: usize,
+    ) -> crate::db::blocks::ThreadStart {
         if share < KEEP.get() {
             return b;
         }
         REFUSED.set(REFUSED.get() + 1);
-        b.stack_size(1 << 50)
+        b.refused()
     }
 }
 

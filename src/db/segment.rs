@@ -649,7 +649,7 @@ impl ZFinish {
         // refuses the thread and the spawn fails as it would out of memory.
         #[cfg(test)]
         let builder = if shared.fail_finish_spawn.swap(false, AtomicOrdering::AcqRel) {
-            builder.stack_size(1 << 50)
+            builder.refused()
         } else {
             builder
         };

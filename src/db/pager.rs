@@ -1092,10 +1092,10 @@ impl Pager {
         });
         p.set_budget(limit);
         let weak = Arc::downgrade(&p);
-        let builder = std::thread::Builder::new().name("supdb-pager".into());
+        let builder = super::blocks::ThreadStart::new("supdb-pager");
         #[cfg(test)]
         let builder = match REFUSE_EVICTOR.take() {
-            true => builder.stack_size(usize::MAX / 4),
+            true => builder.refused(),
             false => builder,
         };
         match builder.spawn(move || Pager::run(weak)) {

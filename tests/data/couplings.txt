@@ -660,7 +660,7 @@ src/db.rs	Db::open_direct_table	vault (field or module word)	code	1	stays	a run'
 src/db.rs	type Lists	vault::Registered	code	1	stays	the lists a fork is held across, the vaults' register among them (forked)
 src/db.rs	before	vault::hold_registered	code	1	stays	the lists a fork is held across, the vaults' register among them (forked)
 src/db/pager.rs	Pager::is_forked	path out of the encryption modules	code	1	stays	the process's one count of its forks (db::forked)
-src/db/pager.rs	Pager::make	path out of the encryption modules	code	1	stays	the process's one count of its forks (db::forked)
+src/db/pager.rs	Pager::make	path out of the encryption modules	code	2	stays	the process's one count of its forks (db::forked); and its thread is started through blocks::ThreadStart, which asks for the mappings a start takes first
 src/db/pager.rs	a_forked_child_is_lent_nothing	path out of the encryption modules	test	1	stays	the process's one count of its forks (db::forked), started by the test
 src/db/vault.rs	const HELD	file name prefix/suffix	code	1	stays	the temp name a file whose pages an open cannot give back is copied through
 src/db/vault.rs	kept_as	passes(	code	1	stays	whether the file taken from the device is the directory's own or an envelope

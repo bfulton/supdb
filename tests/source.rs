@@ -8862,7 +8862,7 @@ fn a_seals_token_spelled_another_way_fails() {
 // that names the line and not as a run that dies one time in three.
 
 /// Each line of the library's code, unit tests included, that reads
-/// `/proc/self/maps`, or `/proc/self/smaps` in a function that qemu-user's
+/// `/proc/self/maps` or `/proc/self/smaps` in a function that qemu-user's
 /// build has (`supdb_emulated`), names `std::backtrace`'s `Backtrace` (a capture is
 /// made by naming it, an alias's `use` included) or writes `RUST_BACKTRACE`
 /// (`RUST_LIB_BACKTRACE` with it): `file:line: what`. Comments are not
@@ -8873,7 +8873,8 @@ fn maps_readers(src: &BTreeMap<String, String>) -> Vec<String> {
     for (f, text) in src {
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
         for (i, l) in lex::regions(text).iter().enumerate() {
-            if l.code.contains("/proc/self/maps") {
+            if l.code.contains("/proc/self/maps") && !stands_under(&lines, i, "not(supdb_emulated)")
+            {
                 out.push(format!("{f}:{}: reads /proc/self/maps", i + 1));
             }
             if l.code.contains("/proc/self/smaps")
@@ -11153,6 +11154,9 @@ fn an_unlisted_sleep_fails_and_a_listed_one_passes() {
 /// waits for it instead.
 const THREADS: &[(&str, &str)] = &[
     ("src/db.rs", "Life::thread"),
+    // What each of the others starts its thread through.
+    ("src/db/blocks.rs", "ThreadStart::spawn"),
+    ("src/db/blocks.rs", "ThreadStart::spawn_scoped"),
     // Joined by its writer's finish, on a counted thread.
     ("src/db.rs", "WriterHelper::spawn"),
     // Joined before the call that makes them returns.
@@ -11247,10 +11251,12 @@ fn names_check(src: &BTreeMap<String, String>) -> Result<(), String> {
         let raw: Vec<&str> = text.lines().collect();
         for (i, l) in regions(text).iter().enumerate().filter(|(_, l)| !l.test) {
             let made = l.code.contains("thread::Builder::new()");
-            let asked = l.code.contains(".store_thread(") || l.code.contains("thread_named(");
-            // The builders of the callers' names, and a scope's threads,
-            // whose panic is the panic of the thread that made them.
-            let apart = ["Shared::store_thread", "thread_named", "on_threads"].contains(&&*l.scope);
+            let asked = [".store_thread(", "thread_named(", "ThreadStart::new("]
+                .iter()
+                .any(|by| l.code.contains(by));
+            // The builders of the callers' names.
+            let apart = ["Shared::store_thread", "thread_named", "ThreadStart::new"];
+            let apart = apart.contains(&&*l.scope);
             if !(made || asked) || apart {
                 continue;
             }
@@ -11261,7 +11267,8 @@ fn names_check(src: &BTreeMap<String, String>) -> Result<(), String> {
             let prefix = format!("\"{}", common::panics::STORES);
             // A test's name for a thread that stands for a store's.
             let stands_in = near.contains(&format!("\"{}\"", common::panics::ASKING));
-            if !near.contains(&prefix) || stands_in {
+            // The standard library's builder asks for no room (`ThreadStart`).
+            if made || !near.contains(&prefix) || stands_in {
                 errs.push(format!(
                     "{f}:{}: {} makes a thread not named {}*",
                     i + 1,
@@ -11294,6 +11301,8 @@ fn a_thread_by_another_name_is_found() {
     for body in [
         "    let b = std::thread::Builder::new().name(\"other\".into());",
         "    let b = std::thread::Builder::new();",
+        "    let b = std::thread::Builder::new().name(\"supdb-seal\".into());",
+        "    let b = blocks::ThreadStart::new(\"other\");",
         "    let b = shared.store_thread(\"other\", 1);",
         "    let b = thread_named(\"other\");",
         "    let b = thread_named(\"supdb-x\");",

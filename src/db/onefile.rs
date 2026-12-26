@@ -60,7 +60,7 @@
 // store kept in one, opened, written, synced and mapped here.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use crate::bytes::{store_open, MmapBytes};
+use crate::bytes::{store_open, MmapBytes, ReadIn};
 use crate::error::said_at;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File as OsFile, OpenOptions};
@@ -2180,7 +2180,13 @@ impl Using {
     }
 
     /// The file mapped for reading, the mapping holding a use of its own.
+    /// Its bytes in memory instead where the process nears the kernel's limit
+    /// of mappings (`ReadIn`), which hold no room.
     fn map(&self) -> Result<MmapBytes> {
+        let read = |to: &mut [u8]| ExtFile::over(self.again(), false)?.read_exact_at(to, 0);
+        if let Some(read) = ReadIn::of(|| Some(self.ext.len()), read) {
+            return Ok(MmapBytes::read_in(read));
+        }
         let (m, hold, _) = self.map_raw()?;
         Ok(MmapBytes::from_map_held(m, Box::new(hold)))
     }

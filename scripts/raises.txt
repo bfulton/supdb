@@ -874,3 +874,6 @@ tests/data/hidden.txt	Reader::point_placed_reads	0	1	a count or a trace the suit
 tests/data/hidden.txt	Reader::seal_threshold	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
 tests/data/hidden.txt	Reader::zpage_counts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
 tests/data/hidden.txt	Reader::zpage_heat	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/door.txt	thread src/db/blocks.rs *	0	5	every thread the library starts is started through ThreadStart, which asks for the mappings a start takes first; four fewer in src/db.rs and one each in src/db/pager.rs and src/flatindex.rs
+tests/data/couplings.txt	src/db/pager.rs path out of the encryption modules code	2	3	the evictor is started through blocks::ThreadStart, which asks for the mappings a start takes first
+tests/data/door.txt	cfgout src/flatindex.rs on_threads	0	1	the browser's build has no ThreadStart and starts no thread: it does the work in turn, with no file

@@ -608,7 +608,7 @@ enum Own {
 /// with the last of them.
 #[cfg(not(target_family = "wasm"))]
 struct Mapped {
-    map: memmap2::Mmap,
+    map: Whole,
     /// Memory whose file has since been put in its place (`file_over`).
     filed: std::sync::atomic::AtomicBool,
     /// What a mapping of part of a file holds on for as long as it stands
@@ -617,6 +617,205 @@ struct Mapped {
     /// part of a file is a mapped file in every answer, and a third kind
     /// was a third arm in every match a reader of a mapped file makes.
     _hold: Option<Box<dyn MapHeld>>,
+}
+
+/// A file's bytes whole, at one address for as long as this stands: the
+/// file mapped, or its bytes read into memory of the allocator's where the
+/// process nears the kernel's limit of mappings (`ReadIn`).
+#[cfg(not(target_family = "wasm"))]
+enum Whole {
+    Map(memmap2::Mmap),
+    Read(ReadIn),
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Whole {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Whole::Map(m) => m,
+            Whole::Read(r) => &r.0,
+        }
+    }
+
+    /// The mapping, which alone is the kernel's to advise: memory of the
+    /// allocator's shares its pages and its mapping with what lies beside it.
+    fn map(&self) -> Option<&memmap2::Mmap> {
+        match self {
+            Whole::Map(m) => Some(m),
+            Whole::Read(_) => None,
+        }
+    }
+}
+
+/// A small file's bytes read into memory, counted among the process's
+/// (`READ_IN`) until they go: what stands in for a mapping of it where the
+/// process nears the kernel's limit of them (`maps_near_their_limit`).
+///
+/// The limit is of the process's mappings, its threads' stacks and its
+/// allocator's memory among them, so a store that went up to it would leave
+/// its host an allocation the kernel refuses, which ends the process. A
+/// flush over many ranges cuts a piece for each, some kilobytes of it, and
+/// each would take two mappings until its range is merged.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct ReadIn(Box<[u8]>);
+
+/// The bytes of every `ReadIn` of the process.
+#[cfg(not(target_family = "wasm"))]
+static READ_IN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The most `READ_IN` comes to, and the largest file read in.
+#[cfg(not(target_family = "wasm"))]
+const READ_IN_MOST: usize = 64 << 20;
+#[cfg(not(target_family = "wasm"))]
+const READ_IN_FILE: usize = 64 << 10;
+
+#[cfg(not(target_family = "wasm"))]
+impl ReadIn {
+    /// A file's bytes by `read`, where they are to be read in: `None` where
+    /// the file is to be mapped, as it is too where it is a large one, where
+    /// the allocator has no room for it and where the read fails.
+    #[inline]
+    pub(crate) fn of(
+        len: impl FnOnce() -> Option<u64>,
+        read: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Option<ReadIn> {
+        if !maps_near_their_limit() {
+            return None;
+        }
+        ReadIn::now(len(), read)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn now(len: Option<u64>, read: impl FnOnce(&mut [u8]) -> Result<()>) -> Option<ReadIn> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let len = usize::try_from(len?).ok()?;
+        let mut bytes = Vec::new();
+        if len > READ_IN_FILE || bytes.try_reserve_exact(len).is_err() {
+            return None;
+        }
+        bytes.resize(len, 0);
+        // Counted as it is taken, so that two at once do not both find room.
+        let room = READ_IN.fetch_add(len, Relaxed) + len <= READ_IN_MOST;
+        let mut held = ReadIn(bytes.into_boxed_slice());
+        (room && read(&mut held.0).is_ok()).then_some(held)
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for ReadIn {
+    fn drop(&mut self) {
+        READ_IN.fetch_sub(self.0.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The mappings of files that stand (`Mapped`), of every store of the
+/// process.
+#[cfg(not(target_family = "wasm"))]
+static FILE_MAPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the process holds three quarters of the mappings the kernel lets
+/// it (`vm.max_map_count`): asked before each file is mapped.
+///
+/// The kernel is asked for the count, a line for each in `/proc/self/maps`,
+/// once a sixteenth as many files as it last came to have been asked for, and
+/// no fewer than `LOOK_EVERY`; a process with fewer than that of a store's
+/// never asks. In between, what the last count found that was not the store's
+/// is taken to stand. Under qemu-user, which ends beside a read of that file,
+/// it is never asked.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[inline]
+fn maps_near_their_limit() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ours = FILE_MAPS.load(Relaxed);
+    if ours < LOOK_EVERY {
+        return false;
+    }
+    if LOOK_IN.fetch_sub(1, Relaxed) <= 0 {
+        look_at_the_maps(ours);
+    }
+    ours >= NEAR_AT.load(Relaxed)
+}
+#[cfg(any(
+    supdb_emulated,
+    all(not(target_os = "linux"), not(target_family = "wasm"))
+))]
+fn maps_near_their_limit() -> bool {
+    false
+}
+
+/// The fewest of a store's mappings the process's are counted at, and the
+/// fewest files between two counts.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+const LOOK_EVERY: usize = 256;
+/// The files to be mapped or read in before the next count.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+static LOOK_IN: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// `FILE_MAPS` from which the process is near its limit, by the last count:
+/// the largest where the kernel did not say.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+static NEAR_AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[cold]
+#[inline(never)]
+fn look_at_the_maps(ours: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    // First, so that no other thread counts beside this one.
+    LOOK_IN.store(LOOK_EVERY as isize, Relaxed);
+    let limit = std::fs::read_to_string("/proc/sys/vm/max_map_count").ok();
+    let limit = limit.and_then(|s| s.trim().parse::<usize>().ok());
+    let (Some(limit), Some(all)) = (limit, maps_held()) else {
+        NEAR_AT.store(usize::MAX, Relaxed);
+        return;
+    };
+    let others = all.saturating_sub(ours);
+    NEAR_AT.store((limit / 4 * 3).saturating_sub(others), Relaxed);
+    LOOK_IN.store(LOOK_EVERY.max(all / 16) as isize, Relaxed);
+}
+
+/// The process's mappings, a line for each.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+fn maps_held() -> Option<usize> {
+    use std::io::Read;
+    let mut maps = std::fs::File::open("/proc/self/maps").ok()?;
+    let mut some = [0u8; 16 << 10];
+    let mut lines = 0;
+    loop {
+        match maps.read(&mut some).ok()? {
+            0 => return Some(lines),
+            n => lines += some[..n].iter().filter(|&&b| b == b'\n').count(),
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Mapped {
+    fn new(map: Whole, held: Option<Box<dyn MapHeld>>) -> std::sync::Arc<Mapped> {
+        if matches!(map, Whole::Map(_)) {
+            FILE_MAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        std::sync::Arc::new(Mapped {
+            map,
+            filed: Default::default(),
+            _hold: held,
+        })
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        if matches!(self.map, Whole::Map(_)) {
+            FILE_MAPS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// `to` filled with the first bytes of `file`, just opened.
+#[cfg(not(target_family = "wasm"))]
+fn read_whole(mut file: &std::fs::File, to: &mut [u8]) -> Result<()> {
+    std::io::Read::read_exact(&mut file, to)
 }
 
 /// What a mapping of part of a file holds on for as long as it stands
@@ -946,16 +1145,32 @@ impl MmapBytes {
     ///
     /// Opened as every file of a store is (`store_open`).
     pub(crate) fn open_store(path: &std::path::Path) -> Result<MmapBytes> {
-        Ok(MmapBytes::from_map(MmapBytes::store_map(path)?.1))
+        let file = store_open(std::fs::OpenOptions::new().read(true), path)?;
+        let len = || {
+            file.metadata()
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+        };
+        if let Some(read) = ReadIn::of(len, |to| read_whole(&file, to)) {
+            return Ok(MmapBytes::read_in(read));
+        }
+        Ok(MmapBytes::from_map(MmapBytes::store_map(&file)?))
     }
 
-    /// A store's file opened and mapped whole.
-    fn store_map(path: &std::path::Path) -> Result<(std::fs::File, memmap2::Mmap)> {
-        let file = store_open(std::fs::OpenOptions::new().read(true), path)?;
+    /// A store's file mapped whole.
+    fn store_map(file: &std::fs::File) -> Result<memmap2::Mmap> {
         // SAFETY: the store's contract, as `open_store` has it.
-        match unsafe { memmap2::Mmap::map(&file) } {
-            Ok(map) => Ok((file, map)),
-            Err(e) => Err(crate::db::vault::unmapped(&file, e)),
+        unsafe { memmap2::Mmap::map(file) }.map_err(|e| crate::db::vault::unmapped(file, e))
+    }
+
+    /// A file's bytes read into memory, lent as a mapped file's are and
+    /// never told to drop: there is no file behind them that a touch would
+    /// bring them back from.
+    pub(crate) fn read_in(read: ReadIn) -> MmapBytes {
+        MmapBytes {
+            fileless: true,
+            ..MmapBytes::over(Mapped::new(Whole::Read(read), None))
         }
     }
 
@@ -970,7 +1185,8 @@ impl MmapBytes {
     #[cfg(target_os = "linux")]
     pub(crate) fn open_store_copied(path: &std::path::Path) -> Result<MmapBytes> {
         use std::os::unix::fs::FileExt;
-        let (file, map) = MmapBytes::store_map(path)?;
+        let file = store_open(std::fs::OpenOptions::new().read(true), path)?;
+        let map = MmapBytes::store_map(&file)?;
         let len = map.len();
         // As far past a boundary of a huge page as the file's own mapping,
         // which the kernel lays as the file's large pages lie: the file is
@@ -1090,8 +1306,11 @@ impl MmapBytes {
         let Own::Map(own) = &self.own else {
             return Ok(());
         };
-        let (file, map) = MmapBytes::store_map(path)?;
-        if !self.no_file() || map.len() != own.map.len() {
+        let file = store_open(std::fs::OpenOptions::new().read(true), path)?;
+        let map = MmapBytes::store_map(&file)?;
+        // Whole pages of a mapping's own alone: the allocator's hold more.
+        let over = own.map.map().map(|m| m.len());
+        if !self.no_file() || over != Some(map.len()) {
             return Err(std::io::Error::other("no memory of the file's length"));
         }
         if random {
@@ -1189,19 +1408,15 @@ impl MmapBytes {
     /// every page is in memory, and the asks a reader makes ahead of its
     /// reads are not made. `open` tells the two apart.
     pub fn from_map(map: memmap2::Mmap) -> MmapBytes {
-        MmapBytes::over(std::sync::Arc::new(Mapped {
-            map,
-            filed: Default::default(),
-            _hold: None,
-        }))
+        MmapBytes::over(Mapped::new(Whole::Map(map), None))
     }
 
     /// All of a mapped file, lent on the bounds check alone.
     fn over(mapped: std::sync::Arc<Mapped>) -> MmapBytes {
         MmapBytes {
-            ptr: mapped.map.as_ptr(),
-            lend: mapped.map.len() as u64,
-            len: mapped.map.len() as u64,
+            ptr: mapped.map.bytes().as_ptr(),
+            lend: mapped.map.bytes().len() as u64,
+            len: mapped.map.bytes().len() as u64,
             own: Own::Map(mapped),
             authenticated: false,
             told: true,
@@ -1217,11 +1432,7 @@ impl MmapBytes {
     pub(crate) fn from_memory(map: memmap2::Mmap, held: Option<Box<dyn MapHeld>>) -> MmapBytes {
         MmapBytes {
             fileless: true,
-            ..MmapBytes::over(std::sync::Arc::new(Mapped {
-                map,
-                filed: Default::default(),
-                _hold: held,
-            }))
+            ..MmapBytes::over(Mapped::new(Whole::Map(map), held))
         }
     }
 
@@ -1259,11 +1470,7 @@ impl MmapBytes {
     /// A mapping of part of a file, under the contract `open` takes, and
     /// `held` kept until the mapping has gone.
     pub(crate) fn from_map_held(map: memmap2::Mmap, held: Box<dyn MapHeld>) -> MmapBytes {
-        MmapBytes::over(std::sync::Arc::new(Mapped {
-            map,
-            filed: Default::default(),
-            _hold: Some(held),
-        }))
+        MmapBytes::over(Mapped::new(Whole::Map(map), Some(held)))
     }
 
     /// A mapped file lent as a paged mapping is, a range at a time, each
@@ -1275,7 +1482,7 @@ impl MmapBytes {
         map: MmapBytes,
         check: std::sync::Arc<dyn LendCheck>,
     ) -> std::result::Result<MmapBytes, MmapBytes> {
-        if map.map().is_none() || map.lend != map.len {
+        if !matches!(map.own, Own::Map(_)) || map.lend != map.len {
             return Err(map);
         }
         let mut checked = MmapBytes::paged(std::sync::Arc::new(CheckedMap { map, check }));
@@ -1422,7 +1629,10 @@ impl MmapBytes {
     /// `how` said of the mapped file `m`, or of the file whose copy it is:
     /// the file's mapping carries it to where the copy lies (`file_back`),
     /// and memory has no use for it.
-    fn advise_file(&self, m: &memmap2::Mmap, how: memmap2::Advice) {
+    fn advise_file(&self, m: &Whole, how: memmap2::Advice) {
+        let Some(m) = m.map() else {
+            return;
+        };
         #[cfg(target_os = "linux")]
         if let Some(c) = &self.copy {
             let file = c.file();
@@ -1437,11 +1647,11 @@ impl MmapBytes {
         let _ = m.advise(how);
     }
 
-    /// The mapped file, where this is one. `None` for every other kind,
+    /// The mapping, where this is one of a file or of memory. `None` for every other kind,
     /// which says nothing of what it checks (`authenticated`).
     fn map(&self) -> Option<&memmap2::Mmap> {
         match &self.own {
-            Own::Map(m) => Some(&m.map),
+            Own::Map(m) => m.map.map(),
             Own::Paged(_) => None,
         }
     }
@@ -2032,6 +2242,64 @@ mod tests {
             let want = want.0..want.0 + want.1 * P;
             assert_eq!(pages_over(start..end, P), want, "{start}..{end}");
         }
+    }
+
+    /// The tests that take of the process's one sum, one at a time.
+    static SUM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// A file is read in up to a size and a sum of them all, counted from the
+    /// taking of one to its drop; one whose read fails takes nothing.
+    #[test]
+    fn files_are_read_in_up_to_a_size_and_a_sum_of_them_all() {
+        let _sum = SUM.lock().unwrap_or_else(|e| e.into_inner());
+        let read = |to: &mut [u8]| {
+            to.fill(5);
+            Ok(())
+        };
+        let most = READ_IN_FILE as u64;
+        assert!(ReadIn::now(Some(most + 1), read).is_none(), "past the size");
+        assert!(ReadIn::now(None, read).is_none(), "of no length known");
+        let fails = |_: &mut [u8]| Err(std::io::ErrorKind::UnexpectedEof.into());
+        for _ in 0..2 * READ_IN_MOST / READ_IN_FILE {
+            assert!(ReadIn::now(Some(most), fails).is_none(), "its read failed");
+        }
+        for round in 0..2 {
+            let mut all = Vec::new();
+            while let Some(one) = ReadIn::now(Some(most), read) {
+                all.push(one);
+                assert!(all.len() <= READ_IN_MOST / READ_IN_FILE, "past the sum");
+            }
+            assert_eq!(all.len(), READ_IN_MOST / READ_IN_FILE, "round {round}");
+            assert!(all[0].0.len() == READ_IN_FILE && all[0].0.iter().all(|&b| b == 5));
+        }
+    }
+
+    /// Bytes read in are lent as a file's mapping lends them, and outlast
+    /// every advice: a drop of their pages would leave zeroes.
+    #[test]
+    fn bytes_read_in_outlast_every_advice() {
+        let _sum = SUM.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes: Vec<u8> = (0..60_000u32).map(|i| (i % 251) as u8 + 1).collect();
+        let read = |to: &mut [u8]| {
+            to.copy_from_slice(&bytes);
+            Ok(())
+        };
+        let m = MmapBytes::read_in(ReadIn::now(Some(60_000), read).unwrap());
+        m.advise_random();
+        m.advise_normal();
+        assert_eq!(m.advise_willneed(0, 60_000), 0);
+        m.populate_read(0, 60_000);
+        m.advise_dontneed_range(0, 60_000);
+        m.advise_dontneed();
+        assert_eq!(m.slice_at(0, 60_000), Some(&bytes[..]));
+        assert_eq!(m.slice_at(1, 60_000), None);
+        assert!(m.no_file() && !m.authenticated());
+        let path = crate::scratch::path("read-in");
+        std::fs::write(&path, vec![9u8; 60_000]).unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(m.file_over(&path, false).is_err(), "no mapping of its own");
+        assert_eq!(m.slice_at(0, 60_000), Some(&bytes[..]));
+        std::fs::remove_file(&path).unwrap();
     }
 
     /// Every page a byte of the range lies in counts, from the first one's

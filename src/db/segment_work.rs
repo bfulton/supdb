@@ -338,9 +338,9 @@ impl LifeJob {
 /// A thread of the store's to be made, under its name: `supdb-` and what it
 /// does, by which the door (`vault::counted`) and a test run that watches
 /// for panics (`src/db/tests/panics.rs`) know it for a store's.
-pub(super) fn thread_named(name: &str) -> std::thread::Builder {
+pub(super) fn thread_named(name: &str) -> blocks::ThreadStart {
     debug_assert!(name.starts_with("supdb-"), "a store's thread named {name}");
-    std::thread::Builder::new().name(name.into())
+    blocks::ThreadStart::new(name)
 }
 
 impl Life {
@@ -367,7 +367,7 @@ impl Life {
     /// (`tests/source.rs`).
     pub(super) fn thread<R: Send + 'static>(
         self: &std::sync::Arc<Life>,
-        builder: std::thread::Builder,
+        builder: blocks::ThreadStart,
         body: impl FnOnce() -> R + Send + 'static,
     ) -> std::io::Result<std::thread::JoinHandle<R>> {
         let live = self.job();

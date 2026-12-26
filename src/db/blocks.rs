@@ -409,6 +409,117 @@ fn injected() -> std::io::Error {
     )
 }
 
+/// A thread of the library's to be made: every one is made through here.
+///
+/// The standard library gives a new thread a signal stack in the thread
+/// itself, after the spawn has answered `Ok`, and ends the process where the
+/// kernel refuses the mapping or its guard. So the mappings a start takes are
+/// asked for here first, all at once, and given back (`room_to_start`): a
+/// thread there is no room for is refused as one past a limit on threads is.
+/// A mapping another thread makes between the two is not seen.
+pub(crate) struct ThreadStart {
+    name: String,
+    builder: std::thread::Builder,
+}
+
+/// The mappings a start is to find room for. It takes some six: its stack,
+/// its signal stack and its allocator's arena, each with a guard beside it.
+#[cfg(target_os = "linux")]
+const START_MAPS: usize = 16;
+
+/// The bytes of the thread's stack, as the standard library makes one.
+#[cfg(target_os = "linux")]
+const START_STACK: usize = 2 << 20;
+
+impl ThreadStart {
+    pub(crate) fn new(name: &str) -> ThreadStart {
+        ThreadStart {
+            name: name.into(),
+            builder: std::thread::Builder::new().name(name.into()),
+        }
+    }
+
+    /// A test's: of a stack no address space holds, the kernel refuses the
+    /// thread as it does past a limit.
+    #[cfg(test)]
+    pub(crate) fn refused(self) -> ThreadStart {
+        ThreadStart {
+            name: self.name,
+            builder: self.builder.stack_size(1 << 50),
+        }
+    }
+
+    pub(crate) fn spawn<T: Send + 'static>(
+        self,
+        body: impl FnOnce() -> T + Send + 'static,
+    ) -> std::io::Result<std::thread::JoinHandle<T>> {
+        let made = room_to_start().and_then(|()| self.builder.spawn(body));
+        made.map_err(|e| not_started(&self.name, e))
+    }
+
+    pub(crate) fn spawn_scoped<'s, T: Send + 's>(
+        self,
+        scope: &'s std::thread::Scope<'s, '_>,
+        body: impl FnOnce() -> T + Send + 's,
+    ) -> std::io::Result<std::thread::ScopedJoinHandle<'s, T>> {
+        let made = room_to_start().and_then(|()| self.builder.spawn_scoped(scope, body));
+        made.map_err(|e| not_started(&self.name, e))
+    }
+}
+
+/// A start's refusal, by the thread it was of and the limits it meets.
+#[cold]
+#[inline(never)]
+fn not_started(name: &str, e: std::io::Error) -> std::io::Error {
+    let limits = match e.kind() {
+        std::io::ErrorKind::WouldBlock => {
+            "; a thread is refused past `ulimit -u` or its cgroup's `pids.max`, and where the \
+             process has no mapping left for its stack (`vm.max_map_count`)"
+        }
+        _ => "",
+    };
+    super::vault::reworded(&e, format!("starting the thread {name}: {e}{limits}"))
+}
+
+/// Whether the kernel would make the mappings a thread's start takes, of the
+/// stack's length and `START_MAPS` of them: made in one, every other page
+/// given another protection, and unmapped.
+#[cfg(target_os = "linux")]
+fn room_to_start() -> std::io::Result<()> {
+    let page = crate::bytes::os_page_size();
+    let len = START_STACK + START_MAPS * page;
+    // SAFETY: a new mapping of no access, at no address asked for.
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut room = Ok(());
+    for i in 0..START_MAPS / 2 {
+        // SAFETY: a page inside the mapping just made, which nothing reads.
+        let rc = unsafe { libc::mprotect(p.byte_add(2 * i * page), page, libc::PROT_READ) };
+        if rc != 0 {
+            room = Err(std::io::Error::last_os_error());
+            break;
+        }
+    }
+    // SAFETY: the mapping made above, whole, which nothing holds.
+    unsafe { libc::munmap(p, len) };
+    room
+}
+#[cfg(not(target_os = "linux"))]
+fn room_to_start() -> std::io::Result<()> {
+    Ok(())
+}
+
 /// What a block is for, as a test's refusal names it (`Refusal::arm`):
 /// a table's arena, a table's slab, a table's index, a scan's snapshot,
 /// a segment's heads.
@@ -2683,6 +2794,20 @@ pub(crate) fn map_held(
 mod tests {
     use super::*;
     use crate::litmus;
+
+    /// A thread the system refuses is answered by its name and the limits
+    /// that refuse one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_thread_refused_is_named_with_the_limits_that_refuse_one() {
+        let e = ThreadStart::new("supdb-some").refused().spawn(|| ());
+        let e = e.map(|_| ()).expect_err("no address space holds its stack");
+        assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(crate::error::raw_code(&e), Some(libc::EAGAIN));
+        for word in ["supdb-some", "ulimit -u", "pids.max", "vm.max_map_count"] {
+            assert!(e.to_string().contains(word), "{word}: {e}");
+        }
+    }
 
     /// At `vm.max_map_count` the kernel refuses to unmap a block that lies
     /// between others. Its pages go back all the same and nothing counts it;
