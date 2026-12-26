@@ -1852,6 +1852,12 @@ impl Db {
     /// `dest` another checkpoint is being made at is refused with
     /// `ErrorKind::Locked`.
     ///
+    /// To restore from it, open it where it is, or copy it into a new or
+    /// emptied directory: copied over a store that still has its files, it
+    /// is not the backup, and the open may say nothing. Never write to its
+    /// files or copy them over the store they came from: a linked file is one
+    /// file under two names, so a tool that writes in place destroys both.
+    ///
     /// A checkpoint is of a store in the clear: under either encryption it
     /// is refused with `ErrorKind::Unsupported` before the store is flushed
     /// or `dest` is looked at.
