@@ -130,6 +130,7 @@ fn a_sweep_under_a_snapshot_frees_the_rest_and_walks_no_more() {
 fn fixture(name: &str, opts: Options) -> (std::path::PathBuf, Db) {
     let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    crate::db::vault::leave_unsynced(&dir);
     let db = Db::create(&dir, forms_room::room_to_build(opts)).unwrap();
     (dir, db)
 }
@@ -3558,6 +3559,7 @@ fn a_settle_waits_for_the_engines_operations() {
 /// is freed or handed over only once it is put back.
 #[test]
 fn a_settle_waits_for_a_list_in_other_hands() {
+    SECOND.set(Some(std::time::Duration::from_millis(20)));
     let (dir, mut db, seg) = store_of_much("settle-taken");
     let sh = db.shared.clone();
     let r = db.reader().unwrap();

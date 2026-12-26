@@ -5808,9 +5808,7 @@ impl Plain<'_> {
     #[inline]
     pub(crate) fn sync_data(&self) -> Result<()> {
         door_sync(self.0);
-        self.0
-            .sync_data()
-            .map_err(|e| said_of(sync_failed(e), "syncing", self.0))
+        os_sync_data(self.0).map_err(|e| said_of(sync_failed(e), "syncing", self.0))
     }
 
     /// `sync_data` of the file at `path`, whose first `covers` bytes were
@@ -5823,9 +5821,7 @@ impl Plain<'_> {
     #[inline]
     pub(crate) fn sync_data_at(&self, path: &Path, covers: u64) -> Result<()> {
         door_sync(self.0);
-        self.0
-            .sync_data()
-            .map_err(|e| said(sync_failed(e), "syncing", path))?;
+        os_sync_data(self.0).map_err(|e| said(sync_failed(e), "syncing", path))?;
         if tracing() {
             note_synced(path, covers);
         }
@@ -5835,6 +5831,10 @@ impl Plain<'_> {
     /// `File::start_writeback`.
     #[inline]
     pub(crate) fn start_writeback(&self, at: u64, len: u64) {
+        #[cfg(all(test, target_os = "linux"))]
+        if unsynced(self.0) {
+            return;
+        }
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -5985,7 +5985,7 @@ impl File {
             Kept::Ext(_) => door_waits("syncs a file"),
         }
         match self.kept() {
-            Kept::Os(f) => f.sync_data().map_err(sync_failed),
+            Kept::Os(f) => os_sync_data(f).map_err(sync_failed),
             Kept::Ext(x) => x.sync().map_err(sync_failed),
         }
         .map_err(|e| self.said(e, "syncing"))
@@ -6013,7 +6013,7 @@ impl File {
             Kept::Ext(_) => door_waits("syncs a file"),
         }
         match self.kept() {
-            Kept::Os(f) => f.sync_all().map_err(sync_failed),
+            Kept::Os(f) => os_sync_all(f).map_err(sync_failed),
             Kept::Ext(x) => x.sync().map_err(sync_failed),
         }
         .map_err(|e| self.said(e, "syncing"))
@@ -6166,6 +6166,10 @@ impl File {
     #[inline]
     pub(crate) fn sync_range(&self, at: u64, len: u64, flags: libc::c_uint) -> libc::c_int {
         door("syncs a file");
+        #[cfg(test)]
+        if matches!(self.kept(), Kept::Os(f) if unsynced(f)) {
+            return 0;
+        }
         let Some((fd, at, len)) = self.fd_range(at, len) else {
             return 0;
         };
@@ -6921,6 +6925,54 @@ pub(super) fn door(_what: &'static str) {
 pub(crate) fn door_waits(what: &'static str) {
     door(what);
     super::pager::holds_nothing(what);
+}
+
+/// `File::sync_data`, past the door.
+#[inline(always)]
+fn os_sync_data(f: &OsFile) -> Result<()> {
+    #[cfg(all(test, target_os = "linux"))]
+    if unsynced(f) {
+        return Ok(());
+    }
+    f.sync_data()
+}
+
+/// `File::sync_all`, past the door.
+#[inline(always)]
+fn os_sync_all(f: &OsFile) -> Result<()> {
+    #[cfg(all(test, target_os = "linux"))]
+    if unsynced(f) {
+        return Ok(());
+    }
+    f.sync_all()
+}
+
+/// The directories whose files and names no test looks for on the device
+/// (`leave_unsynced`).
+#[cfg(all(test, target_os = "linux"))]
+static UNSYNCED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+#[cfg(all(test, target_os = "linux"))]
+static UNSYNCED_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A test's, of the store it is to make in `dir`: every sync there answers
+/// `Ok` and asks the device for nothing. For a test that counts what a read
+/// or a merge does, over a store of many small files; never for one of what
+/// a crash leaves.
+#[cfg(test)]
+pub(crate) fn leave_unsynced(dir: &Path) {
+    #[cfg(target_os = "linux")]
+    {
+        lock(&UNSYNCED).push(dir.to_path_buf());
+        UNSYNCED_ANY.store(true, Ordering::Release);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = dir;
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn unsynced(f: &OsFile) -> bool {
+    UNSYNCED_ANY.load(Ordering::Acquire)
+        && path_of(f).is_some_and(|p| lock(&UNSYNCED).iter().any(|d| p.starts_with(d)))
 }
 
 /// `door` before `_f` is synced: a wait on the device where the file has a
@@ -8413,9 +8465,8 @@ pub(crate) fn sync_dir_alone(dir: impl AsRef<Path>) -> Result<()> {
     door_waits("syncs a directory");
     let dir = dir.as_ref();
     let at = under(dir).map_or(dir.to_path_buf(), |v| v.real().to_path_buf());
-    named(OsFile::open(&at), "opening", &at)?
-        .sync_all()
-        .map_err(|e| said(dir_sync_failed(e), "syncing", &at))?;
+    let d = named(OsFile::open(&at), "opening", &at)?;
+    os_sync_all(&d).map_err(|e| said(dir_sync_failed(e), "syncing", &at))?;
     if IO_SEAMS.load(Ordering::Relaxed) & SEAM_TRACE != 0 {
         io_trace("sync_dir", dir);
     }
@@ -8526,9 +8577,7 @@ impl HeldDir {
                 .sync_seamed(seams)
                 .map_err(|e| said(sync_failed(e), "syncing", &self.dir));
         }
-        self.os
-            .sync_all()
-            .map_err(|e| said(dir_sync_failed(e), "syncing", &self.dir))
+        os_sync_all(&self.os).map_err(|e| said(dir_sync_failed(e), "syncing", &self.dir))
     }
 
     /// A test's: this party's `sync` of the directory failed in a real

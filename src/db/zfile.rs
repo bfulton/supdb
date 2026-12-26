@@ -21404,9 +21404,7 @@ mod tests {
                     "{name}: the owner of {key:?}"
                 );
                 for (lo, hi) in [(0usize, n), (0, 1), (n / 3, 2 * n / 3), (n - 1, n), (n, n)] {
-                    let r = (lo..hi)
-                        .find(|&i| sorted[i] >= key.as_slice())
-                        .unwrap_or(hi);
+                    let r = lo + sorted[lo..hi].partition_point(|k| *k < key.as_slice());
                     let a = if r < hi && sorted[r] == key.as_slice() {
                         KeyOrder::Equal
                     } else {
@@ -21423,14 +21421,38 @@ mod tests {
                     );
                 }
             }
+            // What a walk of the raw form folds to from every rank to the
+            // run's end, out of one walk of it: `fold` is a polynomial, so a
+            // walk's is the longer one's less what went before it, moved up
+            // by the keys between.
+            let mut upto = vec![0u64];
+            let whole = fx.blob.scan_at(0, n, |k, v| {
+                let mut h = upto[upto.len() - 1];
+                fold(&mut h, k, v);
+                upto.push(h);
+            });
+            assert_eq!(whole.unwrap(), n, "{name}");
+            let up = 0x100_0000_01b3u64.wrapping_pow(4);
+            let to_end = |from: usize| {
+                let before =
+                    upto[from.min(n)].wrapping_mul(up.wrapping_pow((n - from.min(n)) as u32));
+                upto[n].wrapping_sub(before)
+            };
             // The walk from every rank, past the end too.
             for from in 0..=n + 1 {
                 for limit in [0, 1, 63, 64, 65, n] {
                     let (mut want, mut got) = (0u64, 0u64);
-                    let raw_seen = fx
-                        .blob
-                        .scan_at(from, limit, |k, v| fold(&mut want, k, v))
-                        .unwrap();
+                    let raw_seen = if limit < n || from % 97 == 0 {
+                        fx.blob
+                            .scan_at(from, limit, |k, v| fold(&mut want, k, v))
+                            .unwrap()
+                    } else {
+                        want = to_end(from);
+                        n.saturating_sub(from)
+                    };
+                    if limit >= n {
+                        assert_eq!(want, to_end(from), "{name}: from {from}");
+                    }
                     let z = zfile
                         .scan_at(
                             &fx.memo,

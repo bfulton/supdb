@@ -709,6 +709,7 @@ mod merge_join_tests {
         let dir =
             std::env::temp_dir().join(format!("supdb-next-merge-joins-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        crate::db::vault::leave_unsynced(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut shapes = [0usize; 4];
         let mut handed = [0usize; 3];

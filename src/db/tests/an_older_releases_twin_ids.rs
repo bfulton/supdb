@@ -53,12 +53,16 @@ fn twins(dir: &Path) -> Vec<String> {
 }
 
 fn reads(db: &Db, want: &BTreeMap<Vec<u8>, u64>, when: &str) {
-    let mut got: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+    let mut model = want.iter().flat_map(|(k, &n)| (0..n).map(move |_| k));
     db.scan(b"", usize::MAX, |k: &[u8], _: &[u8]| {
-        *got.entry(k.to_vec()).or_default() += 1;
+        assert_eq!(
+            Some(k),
+            model.next().map(|k| k.as_slice()),
+            "{when}: the scan against the model"
+        );
     })
     .unwrap();
-    assert!(got == *want, "{when}: the scan against the model");
+    assert_eq!(model.next(), None, "{when}: past the scan's end");
     for (k, n) in want.iter().step_by(97) {
         assert_eq!(
             db.read_all(k, |_: &[u8]| {}).unwrap(),

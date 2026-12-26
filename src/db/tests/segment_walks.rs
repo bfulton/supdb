@@ -32,6 +32,7 @@ fn partitioned(name: &str, least: usize, opts: Options) -> (Db, std::path::PathB
 fn empty(name: &str, opts: Options) -> (Db, std::path::PathBuf) {
     let d = std::env::temp_dir().join(format!("supdb-next-walks-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
+    crate::db::vault::leave_unsynced(&d);
     let opts = Options {
         partition_bytes: Some(4 << 10),
         ..opts

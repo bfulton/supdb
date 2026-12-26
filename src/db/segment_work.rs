@@ -735,6 +735,15 @@ pub(super) const IDLE_FOREVER: std::time::Duration = std::time::Duration::from_s
 /// through the read that finds it asleep, and not once a read.
 pub(super) const SHORT_LOOK_PERIOD: std::time::Duration = std::time::Duration::from_secs(1);
 
+#[cfg(test)]
+thread_local! {
+    /// A test's: how long the seconds of the segment work's clock are --
+    /// its looks', an open's before its first plan, the first wait of an
+    /// unlink that failed -- in every store this thread opens from here on.
+    pub(super) static SECOND: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The longest the segment work sleeps while the controller watches the
 /// store (`Maint::fall_asleep`): how late a store at rest may take the
 /// first reading that finds it no longer short, the readings that confirm
