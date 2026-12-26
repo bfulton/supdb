@@ -252,8 +252,11 @@ found. Each row is held by the tests it names, of `tests/cipher.rs`,
 
 Where an error names a file whose name ends in `.o`, that file is an ordered
 index and holds no record of its own: with the store closed, move it aside, and
-the next open makes it again from the segment. The same name without `.o` is the
-segment, the records themselves, and is never to be moved.
+the next open makes it again from the segment, as each open does until a flush of
+new writes puts its file back
+(`a_damaged_index_moved_aside_is_made_again_and_a_segment_never`). The same name
+without `.o` is the segment, the records themselves, and is never to be moved:
+without it the `open` is refused.
 
 A log header the store wrote for another file, which a crash at a rotation
 leaves, reads as a log with nothing in it
