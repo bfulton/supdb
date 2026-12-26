@@ -32,9 +32,7 @@
 # one wake a sleep, 94 instructions in the point read's probe, a sleep at
 # most every second quiet look -- fell inside a probe's toggle or outside
 # it by the wall clock against valgrind's, so one tree counted twice moved
-# (cost-red's step S). And its forms' looks at the memory, one a tenth of a
-# second at most, are made at every ask, which the work alone sets. The suite
-# reads the switch and opens its stores with
+# (cost-red's step S). The suite reads the switch and opens its stores with
 # `Options::idle_sleep` off, and under it each probe prints
 # `supdb-idle off=1 sleeps=0` on stderr at its end (an engine from before
 # the option read the switch itself and printed it at each store's close),
@@ -183,7 +181,7 @@ if [ -n "${COST_TARGET:-}${COST_BASE_TARGET:-}${COST_HEAD_TARGET:-}" ]; then
     echo "cost: COST_TARGET, COST_BASE_TARGET and COST_HEAD_TARGET are gone: both sides build in $T, at a fixed path, since a target's path is in the binaries; nothing built"
     exit 2
 fi
-PROBES=${*:-read read_z read_s scan scan_long scan_z scan_long_z scan_s scan_long_s load_durable load_buffered commit_durable commit_buffered work merge land land_many seal scan_at shared_read shared_read_mixed shared_update shared_update_mixed shared_rmw shared_rmw_resized shared_rmw_appended shared_read_scanned}
+PROBES=${*:-read read_z read_s scan scan_long scan_z scan_long_z scan_s scan_long_s load_durable load_buffered commit_durable commit_buffered work merge land land_many seal scan_at shared_read shared_read_mixed shared_update shared_update_mixed shared_rmw shared_rmw_resized shared_rmw_appended}
 WHOLE=0
 [ $# -ne 0 ] || WHOLE=1
 GET='<supdb_bench::engines::Supdb as supdb_bench::engines::Engine>::get'
@@ -265,9 +263,6 @@ probe() { # name -> "ops|toggle|binary|args"; the toggle one argument, spaces an
     shared_rmw) echo "20000|shared_copy::rmws|shared_copy|20000 fixed random wide 1" ;;
     shared_rmw_resized) echo "20000|shared_copy::rmws_resized|shared_copy|20000 fixed random wide 1" ;;
     shared_rmw_appended) echo "20000|shared_copy::rmws_appended|shared_copy|20000 fixed random wide 1" ;;
-    # A handle's point read once it has scanned and keeps its list of the
-    # unsealed keys, which its reads' ends look at (Reader::lists_stand).
-    shared_read_scanned) echo "20000|shared_copy::reads_scanned|shared_copy|20000 fixed random wide 1" ;;
     *) echo "cost: no probe $1" >&2; return 2 ;;
     esac
 }

@@ -153,81 +153,6 @@ fn a_count_the_stores_first_put_overtakes_counts_the_put_alone() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A live table handles write is asked for tombstones from its making, before
-/// any put lays one, and once it is closed for those its writers laid alone:
-/// a table of appends sends no read on the pass a tombstone needs.
-#[test]
-fn a_shared_table_is_asked_for_tombstones_until_it_is_settled() {
-    let d = std::env::temp_dir().join(format!("supdb-next-tombasked-{}", std::process::id()));
-    for (put, tombs, by_scan) in [
-        (false, false, false),
-        (true, true, false),
-        (false, false, true),
-    ] {
-        let _ = std::fs::remove_dir_all(&d);
-        let mut db = super::Db::create(
-            &d,
-            super::Options {
-                sync: super::SyncPolicy::Explicit,
-                held_frames: false,
-                shared_writers: true,
-                scan_block_cache: false,
-                direct_ingest: false,
-                upkeep: super::Upkeep::Inline,
-                ..super::Options::default()
-            },
-        )
-        .unwrap();
-        db.append(b"k", b"one");
-        db.commit().unwrap();
-        db.seal().unwrap();
-        {
-            let _e = db.entered();
-            assert!(db.mem().records, "premise: a shared table of records");
-            assert!(db.state().has_tombstones(), "as it is made");
-        }
-        let w = db.reader().unwrap();
-        assert!(w.append(b"k", b"two").unwrap());
-        if put {
-            assert!(w.put(b"k", b"three").unwrap());
-        }
-        if by_scan {
-            // As a scan that finds no handle writing closes and settles it
-            // (`leave_idle`).
-            let r = db.reader().unwrap();
-            let st = r.shared.clone();
-            let tag = {
-                let _e = r.entered();
-                super::close_to_writes(&r.mem().closed, &st.readers)
-            };
-            let _e = r.entered();
-            r.settle_idle(r.mem(), r.mem().shared.as_deref().unwrap(), tag);
-            assert_eq!(
-                db.shared.share_idle[1].load(super::AtomicOrdering::Relaxed),
-                1,
-                "premise"
-            );
-        }
-        for again in [false, true] {
-            let _e = db.entered();
-            db.close_shared(db.mem());
-            if again {
-                db.mem().mark_settled();
-            }
-            assert_eq!(db.state().has_tombstones(), tombs, "closed, a put: {put}");
-        }
-        if by_scan {
-            let r = db.reader().unwrap();
-            let _e = r.entered();
-            r.settle_idle(r.mem(), r.mem().shared.as_deref().unwrap(), 0);
-            let settled = &db.shared.share_idle[1];
-            assert_eq!(settled.load(super::AtomicOrdering::Relaxed), 1, "once");
-        }
-        drop((w, db));
-    }
-    let _ = std::fs::remove_dir_all(&d);
-}
-
 thread_local! {
     /// A test's: run once by this thread's next shared insert between
     /// claiming its slot and making room for what it lays down
@@ -355,42 +280,10 @@ fn chain_len(m: &MemTable, k: &[u8]) -> usize {
     n
 }
 
-/// A shared table's replaced ranges are written again under a snapshot
-/// taken before the table was made, which cannot reach them, and wait for
-/// one taken after.
-#[test]
-fn a_table_reuses_its_ranges_under_a_snapshot_older_than_it() {
-    for older in [true, false] {
-        let rd = Readers::new(false);
-        let s = rd.claim().unwrap();
-        rd.pin(s);
-        let end = rd.close_at(&rd.slots[s]);
-        let mut m = shaped(64 << 20, true);
-        m.born = end + u64::from(older);
-        rd.bump();
-        let mut l = TableLocal::default();
-        const PUTS: u64 = 20_000;
-        for n in 0..PUTS {
-            let v = [n as u8; 100];
-            let k = key(n % 8);
-            assert!(m
-                .write_shared(&mut l, Some(&rd), m.hash(&k), &k, SharedWrite::Put(&v))
-                .unwrap());
-        }
-        let used = m.vals.shared_used();
-        if older {
-            assert!(used < 1 << 20, "{used} bytes for eight keys");
-        } else {
-            assert!(used as u64 > PUTS * 100, "{used} bytes, some reused");
-        }
-        rd.release(s);
-    }
-}
-
 /// A pin in a chunk past the reader table's first array is found by
-/// every sweep's walk: the epochs' alone (`oldest_reaching`, which the
+/// every sweep's walk: the epochs' alone (`oldest_pinned`, which the
 /// tables' retired indexes and recycled ranges wait out), the walk that
-/// remembers its slot (`pins_for`), and the cipher's (`oldest_lent`);
+/// remembers its slot (`oldest_for`), and the cipher's (`oldest_lent`);
 /// and once it unpins, by none. The other slots are given back first,
 /// so that the pin is the only one.
 #[test]
@@ -412,13 +305,13 @@ fn a_pin_past_the_tables_first_array_holds_every_sweep() {
     let e = rd.epoch.load(Acquire);
     rd.bump();
     rd.bump();
-    assert_eq!(rd.oldest_reaching(0), e);
-    let found = rd.pins_for(u64::MAX);
-    assert_eq!((found.oldest, found.at), (e, past));
+    assert_eq!(rd.oldest_pinned(), e);
+    assert_eq!(rd.walk_pins_at(), (e, past));
+    assert_eq!(rd.oldest_for(u64::MAX), e);
     assert_eq!(rd.oldest_lent(), e);
     rd.unpin(past);
-    assert_eq!(rd.oldest_reaching(0), u64::MAX);
-    assert_eq!(rd.pins_for(u64::MAX).oldest, u64::MAX);
+    assert_eq!(rd.oldest_pinned(), u64::MAX);
+    assert_eq!(rd.oldest_for(u64::MAX), u64::MAX);
     rd.release(past);
 }
 
@@ -994,7 +887,6 @@ fn a_shared_index_has_the_slots_it_was_asked_for_and_fills_at_half() {
 /// each may load the other's head unwritten and stop, the length one
 /// short with both written, and the next round's inserts carry it on,
 /// so it is read at every round's end.
-///
 /// The rounds of `rounds` whose length was short at their end, the
 /// writers' `advance_shared` fenced or bare (`ADVANCE_BARE`).
 fn advance_rounds(rounds: u64, bare: bool) -> u64 {
@@ -1596,7 +1488,7 @@ fn a_writers_ranges_for_reuse_follow_the_lengths_it_writes() {
     let mut off = 0;
     let mut retire = |l: &mut TableLocal, len: usize, n: usize| {
         for _ in 0..n {
-            l.retire(off, len, &rd, 0);
+            l.retire(off, len, &rd);
             off += len;
         }
     };
@@ -2639,33 +2531,6 @@ fn whole(cap: usize, huge: bool, made: bool) -> MemTable {
     m
 }
 
-/// A table made ahead of its writers is made whole only where its top has
-/// room for that beside what it holds already. Where it has not, it is
-/// blocks of the arena in half of what is left, and no entry: made to its
-/// top, or past it, a table is one its first commit seals.
-#[test]
-fn a_table_is_made_ahead_in_half_of_a_room_that_does_not_hold_it() {
-    let fresh = || whole(24 << 20, false, false);
-    let all = fresh().populate_shared().unwrap();
-    let block = fresh().vals.block_len();
-    for (left, want) in [
-        (all, all),
-        (all - 1, (all - 1) / 2 / block * block),
-        (5 * block, 2 * block),
-        (block, 0),
-        (0, 0),
-    ] {
-        let m = fresh();
-        let had = m.charge.bytes();
-        assert!(had > 0, "its index is the table's already");
-        m.charge.set_room(had + left, 0);
-        assert_eq!(m.populate_shared().unwrap(), want, "{left} left");
-        assert_eq!(m.charge.bytes(), had + want);
-        assert_eq!(m.vals.made_ahead.load(Acquire), want.min(24 << 20) / block);
-        assert_eq!(m.entries.blocks[0].load(Acquire).is_null(), want < all);
-    }
-}
-
 /// A table made whole (`MemTable::populate_shared`) has every block of
 /// its value arena up to its cap, each a block's bytes, and the slab's
 /// blocks for the entries its index takes at half load, made and every
@@ -2893,167 +2758,5 @@ fn an_insert_leaves_the_length_to_its_readers_where_the_table_says() {
         assert_eq!(carried, if lazy { 0 } else { 100 }, "lazy {lazy}");
         assert_eq!(m.len(), 100, "lazy {lazy}: a read carries it");
         assert_eq!(m.entries.len(), 100, "lazy {lazy}: and leaves it carried");
-    }
-}
-
-/// The range a read-modify-write replaces (`MemTable::rmw_shared`) is
-/// written again under a snapshot taken before its table was made, and
-/// waits for one taken after.
-#[test]
-fn a_range_a_read_modify_write_replaced_waits_for_the_snapshots_that_hold_its_table() {
-    for older in [true, false] {
-        let rd = Readers::new(false);
-        let s = rd.claim().unwrap();
-        rd.pin(s);
-        let end = rd.close_at(&rd.slots[s]);
-        let mut m = shaped(64 << 20, true);
-        m.born = end + u64::from(older);
-        rd.bump();
-        let mut l = TableLocal::default();
-        const WRITES: u64 = 20_000;
-        for n in 0..WRITES {
-            let v = [n as u8; 100];
-            let k = key(n % 8);
-            let h = m.hash(&k);
-            if n < 8 {
-                assert!(m
-                    .write_shared(&mut l, Some(&rd), h, &k, SharedWrite::Put(&v))
-                    .unwrap());
-                continue;
-            }
-            let mut old = super::OldValues::new();
-            let done = m.rmw_shared(&mut l, Some(&rd), h, &k, &v, &mut old);
-            assert!(matches!(done, SharedRmw::Whole(true)));
-        }
-        let used = m.vals.shared_used();
-        if older {
-            assert!(used < 1 << 20, "{used} bytes for eight keys");
-        } else {
-            assert!(used as u64 > WRITES * 100, "{used} bytes, some reused");
-        }
-        rd.release(s);
-    }
-}
-
-/// A read that waits at a held stripe as its thread ends, by a local that
-/// outlived the count of such waits, goes on: a panic in the drop of a
-/// thread's local ends the process.
-#[test]
-fn a_wait_at_a_stripe_at_its_threads_end_goes_on() {
-    /// The count found gone, and the wait returned.
-    type Said = std::sync::Arc<std::sync::Mutex<Option<(bool, bool)>>>;
-    struct Last(Said);
-    impl Drop for Last {
-        fn drop(&mut self) {
-            let gone = super::STRIPE_WAITS.try_with(|_| ()).is_err();
-            let went_on = std::panic::catch_unwind(super::stripe_waited).is_ok();
-            *self.0.lock().unwrap() = Some((gone, went_on));
-        }
-    }
-    thread_local! {
-        static LAST: std::cell::RefCell<Option<Last>> = const { std::cell::RefCell::new(None) };
-    }
-    let said = Said::default();
-    let to = said.clone();
-    // The thread's last local made first, and so dropped last.
-    std::thread::spawn(move || {
-        LAST.with(|l| *l.borrow_mut() = Some(Last(to)));
-        super::STRIPE_WAITS.with(|w| *w.borrow_mut() = Some(Default::default()));
-        super::stripe_waited();
-    })
-    .join()
-    .unwrap();
-    assert_eq!(*said.lock().unwrap(), Some((true, true)));
-}
-
-/// A key asked for whose tag is a shorter key's, the shorter one's record the
-/// last of its block: a lookup of the longer reads no further than the record
-/// goes, and finds none of its own.
-///
-/// The longer key is of four thousand bytes, past the block's end from where
-/// the record stands, and its tag is the shorter's by a search over both.
-#[test]
-fn a_long_key_of_a_short_records_tag_is_asked_for_at_a_blocks_end() {
-    use crate::db::{Db, Options, SyncPolicy, Upkeep};
-    let d = std::env::temp_dir().join(format!("supdb-next-long-tag-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    let mut db = Db::create(
-        &d,
-        Options {
-            sync: SyncPolicy::Explicit,
-            held_frames: false,
-            shared_writers: true,
-            shared_table_bytes: 64 << 20,
-            scan_block_cache: false,
-            direct_ingest: false,
-            upkeep: Upkeep::Inline,
-            ..Options::default()
-        },
-    )
-    .unwrap();
-    let r = db.writer().unwrap();
-    let tag = |k: &[u8]| (r.mem().hash(k) >> 32) as u32;
-    let long_key = |i: u32| {
-        let mut k = vec![b'x'; 4000];
-        k[..4].copy_from_slice(&i.to_le_bytes());
-        k
-    };
-    let longs: std::collections::HashMap<u32, u32> =
-        (0..20_000).map(|i| (tag(&long_key(i)), i)).collect();
-    let (short, long) = (0u64..)
-        .map(u64::to_le_bytes)
-        .find_map(|k| longs.get(&tag(&k)).map(|&i| (k, long_key(i))))
-        .unwrap();
-    let block = r.mem().vals.block_len();
-    let left = || {
-        let (at, end) = r.shared_local.borrow().vals;
-        (end % block == 0).then(|| end - at)
-    };
-    for n in 0.. {
-        assert!(r
-            .put(format!("filler{n:010}").as_bytes(), &[7; 40])
-            .unwrap());
-        if left().is_some_and(|l| (200..2000).contains(&l)) {
-            break;
-        }
-    }
-    assert!(r.put(&short, b"short").unwrap());
-    assert!(
-        left().is_some_and(|l| l < 2000),
-        "premise: the block's last"
-    );
-    assert_eq!(tag(&short), tag(&long), "premise: one tag");
-    let value = |k: &[u8]| {
-        let mut got = Vec::new();
-        r.read_all(k, |v| got.push(v.to_vec())).unwrap();
-        got
-    };
-    assert_eq!(value(&long), Vec::<Vec<u8>>::new(), "a read");
-    assert!(r.put(&long, b"long").unwrap(), "a put");
-    assert_eq!(value(&long), [b"long".to_vec()]);
-    assert_eq!(value(&short), [b"short".to_vec()]);
-    drop(r);
-    drop(db);
-    std::fs::remove_dir_all(&d).unwrap();
-}
-
-/// A record's lock word counts its overwrites and goes round at its end: the
-/// overwrite there lands, and the key is read and overwritten after it.
-#[test]
-fn a_lock_word_at_its_end_goes_round() {
-    let m = rewriting(1 << 20);
-    let mut l = TableLocal::default();
-    let k = key(1);
-    let h = m.hash(&k);
-    assert!(m
-        .write_shared(&mut l, None, h, &k, SharedWrite::Put(b"a"))
-        .unwrap());
-    let (r, p) = m.lean_find(h, &k, true).unwrap().unwrap();
-    let word = m.lean_words(r, p).0;
-    word.store(u32::MAX - 1, Relaxed);
-    for (v, after) in [(b"b", 0), (b"c", 2)] {
-        assert_eq!(m.lean_overwrite(&mut l, h, &k, v, None), LeanWrite::Done);
-        assert_eq!(word.load(Relaxed), after, "even, and the next");
-        assert_eq!(copied(&m, &k), Some((vec![v.to_vec()], true)));
     }
 }

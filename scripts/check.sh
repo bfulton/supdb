@@ -92,19 +92,6 @@
 #            segment on its checks. The stride group's binaries. Its
 #            own group for the stride group's reason: a switch only a
 #            hand ran holds nothing between two hand runs
-#   firstread
-#            on the library built with its cipher, as stride is: the tests
-#            again with their stores' key sections checked as they are read
-#            (`KeyCheck::AtFirstRead`): every test that takes its options
-#            from tests/common, under SUPDB_TEST_FIRST_READ, but the tests
-#            of a check made at the open, which say so; held to a count that
-#            a store of tests/db.rs's and one of tests/durable.rs's opened on
-#            its checks; and bounded seed ranges of the differential fuzz
-#            with the `z` store checked so (ZFUZZ_KEYCHECK), in the block
-#            form, in the stride form and as the shapes are drawn, each
-#            failing a range whose reopens left no segment on its checks or
-#            returned none to the plain mapping. The test group's binaries. Not in the
-#            default set: it runs after a merge
 #   lint     clippy at -D warnings, for this host and for the macOS target,
 #            each with the cipher and without, for the library over musl, and
 #            for the library as it ships, without the tests' seams and
@@ -343,14 +330,6 @@
 #            and stores are kept under target/fuzz and the group is red. Not
 #            in the default set: it runs for as long as it is given.
 #            .github/workflows/fuzz.yml runs it after a merge and by hand, a job a set
-#   guided   the coverage-guided fuzzers of the readers (scripts/guided.sh,
-#            fuzz/targets), over a build in which every checksum matches:
-#            GUIDED_TARGET, or every one in turn, for GUIDED_MINUTES each,
-#            its red inputs (a copy of the tree with a check gone) first.
-#            Not in the default set: it runs for as long as it is given and
-#            needs the tsan group's nightly and cargo-fuzz (`sh
-#            scripts/deps.sh guided`). .github/workflows/guided.yml runs it
-#            after a merge and by hand, a job a target
 #
 # A check that compares the tree with the commit the change is made on (the
 # lists, the cost) takes that commit from scripts/base.sh alone, which
@@ -368,7 +347,7 @@ DEV="unit perf=5m"
 UNIT_SECONDS=60
 UNIT_BUT="--skip db::quiet_litmus:: --skip db::room_order::"
 CI="unit lint wasm ships lists test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-figures bench-test-lib bench-test-runs perf=20m"
-MAIN="build test stride onefile firstread cipher lint wasm ships bench lists loom tsan asan miri msrv cost perf"
+MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan asan miri msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
   shift 3
@@ -689,35 +668,6 @@ for g in $groups; do
       cipher_ran onefile "TMPDIR=$one_tmp SUPDB_TEST_ONEFILE=1"
       rm -rf "$one_tmp"
       ;;
-    firstread)
-      say "firstread"
-      # On the library built with its cipher, as the stride group is.
-      # The library's own tests take no option from the switch.
-      # shellcheck disable=SC2046
-      SUPDB_TEST_FIRST_READ=1 cargo test --profile checked --features cipher --no-fail-fast \
-        $(targets_but fuzz)
-      # The count that the switch reached the two helpers the tests build
-      # their stores on (tests/common, and tests/durable.rs's `base`), asked
-      # for by name, so a helper gone back to the default fails here and not
-      # by holding nothing.
-      out=$(SUPDB_TEST_FIRST_READ=1 cargo test --profile checked --features cipher \
-        --test db --test durable the_stores_here_are_checked_as_they_are_read_under_the_switch \
-        -- --exact 2>&1) || {
-        printf '%s\n' "$out"
-        exit 1
-      }
-      [ "$(printf '%s\n' "$out" |
-        grep -c "^test the_stores_here_are_checked_as_they_are_read_under_the_switch \.\.\. ok")" = 2 ] || {
-        echo "firstread: the two counts of stores opened on their checks did not run" >&2
-        exit 1
-      }
-      fuzz_seeds fuzz_range cipher ZFUZZ_KEYCHECK=1 ZFUZZ_FROM=0 ZFUZZ_TO=24
-      fuzz_seeds fuzz_range cipher ZFUZZ_KEYCHECK=1 ZFUZZ_ZPAGES=1 \
-        ZFUZZ_FROM=0 ZFUZZ_TO=24
-      fuzz_seeds fuzz_range cipher ZFUZZ_KEYCHECK=1 ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 \
-        ZFUZZ_FROM=0 ZFUZZ_TO=24
-      cipher_ran firstread SUPDB_TEST_FIRST_READ=1
-      ;;
     lint)
       say "lint"
       cargo clippy --release --all-targets -- -D warnings
@@ -740,26 +690,6 @@ for g in $groups; do
       say "lint: supdev/"
       cargo clippy --release --all-targets --manifest-path supdev/Cargo.toml \
         --target-dir target/supdev -- -D warnings
-      # The library as the coverage-guided fuzzers build it (fuzz/, the
-      # guided group): a cfg no other build sets. And their three targets
-      # type-checked over it, which nothing else before main's tier builds.
-      say "lint: the fuzzers' build"
-      RUSTFLAGS="${RUSTFLAGS:-} --cfg supdb_guided" cargo clippy --release --lib \
-        --features testing,cipher --target-dir target/guided/lint -- -D warnings
-      (cd fuzz && RUSTFLAGS="${RUSTFLAGS:-} --cfg supdb_guided" cargo check --locked \
-        --target-dir ../target/guided/lint)
-      # A target the engine does not run on is refused by its words, asked
-      # of this host's compiler with the target's own cfg set.
-      say "lint: the targets refused"
-      mkdir -p target
-      for t in 'target_endian="big"' 'target_pointer_width="32"'; do
-        rustc --edition 2021 --crate-type lib --emit metadata -o target/refused.rmeta \
-          -A explicit_builtin_cfgs_in_flags --cfg "$t" src/lib.rs 2>&1 |
-          grep -q "^error: supdb's engine runs on" || {
-          echo "lint: a build for $t is not refused" >&2
-          exit 1
-        }
-      done
       # The macOS side of the tree's cfg guards, type-checked: every target
       # -- the library, its binaries, its unit and integration tests, its
       # examples -- as the macOS leg of CI lints them, which no Linux lint
@@ -828,12 +758,6 @@ for g in $groups; do
       # sizes; the check is that the module still links, and builds clean.
       # Its red input first: a build that leaves no artifact fails it.
       sh web/build-red.sh || exit 1
-      # The module whose checksums all match, for web/forged.test.mjs below,
-      # in a target directory of its own; and then the one that ships, which
-      # takes its place at web/supdb.wasm.
-      CARGO_TARGET_DIR="$PWD/target/guided/web" \
-        RUSTFLAGS="${RUSTFLAGS:-} --cfg supdb_guided" sh web/build.sh || exit 1
-      mv web/supdb.wasm target/guided/web/guided.wasm || exit 1
       sh web/build.sh
       # The envelope's layout is written down in src/crypt.rs and again in
       # web/crypt.mjs; tests/data/crypt-v2.bin is what holds the two to one
@@ -855,8 +779,6 @@ for g in $groups; do
       }
       node web/hostile.test.mjs web/supdb.wasm "$hd" || exit 1
       rm -rf "$hd"
-      # And to files whose bytes were changed and whose checksums match.
-      node web/forged.test.mjs target/guided/web/guided.wasm fuzz/corpus/segment || exit 1
       # The browser reader held to the stores of this release's formats
       # checked in under tests/data/v4: every segment of a store of files
       # read against the list the engine's reader made of it.
@@ -1038,10 +960,6 @@ for g in $groups; do
       say "fuzz"
       sh scripts/fuzz.sh || exit 1
       ;;
-    guided)
-      say "guided"
-      sh scripts/guided.sh || exit 1
-      ;;
     cipher)
       say "cipher"
       # Every test on the library built with its cipher (`cipher`): the
@@ -1186,7 +1104,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-figures bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan miri loom machine enc cover fuzz guided msrv cipher" >&2
+      echo "groups: $ALL (the default), unit test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-figures bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan miri loom machine enc cover fuzz msrv cipher" >&2
       exit 2
       ;;
   esac

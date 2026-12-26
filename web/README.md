@@ -19,7 +19,6 @@ sh web/build.sh        # build the module and the floor, print their sizes
 | `fixture.test.mjs` | holds the reader to the segments of the stores under `tests/data/v4`, as the engine's reader lists them; runs under Node |
 | `reader.test.mjs` | holds `supdb.mjs` and `worker.mjs` to what they make of a caller's arguments, a full cache and a failure; runs under Node |
 | `hostile.test.mjs` | holds every open to the damaged segments `tests/hostile.rs` builds: refused, read as written, or an error thrown, never a trap; runs under Node |
-| `forged.test.mjs` | holds every open to segments whose bytes were changed and whose checksums match, over a module built for it: no trap, no read past the object, one answer whole and by range; runs under Node |
 | `cache.time.mjs` | times a plan's fill and a reloaded session's first reads, and counts their flushes; runs under Node |
 | `build.sh` | builds the module and the floor, and prints their sizes |
 | `build-red.sh` | holds `build.sh` to failing where a build left no module |
@@ -85,8 +84,7 @@ A key is a string, taken as UTF-8, or a `Uint8Array`.
 | `openCached(wasm, cache)` | read by range through a `CachedBytes`; in a worker |
 | `openSparse(wasm, cache, { probe, directory })` | the same, its key index by range too |
 
-`wasm` is the module's bytes, as an `ArrayBuffer` or a `Uint8Array`, a
-compiled `WebAssembly.Module`, or the `Response` that carries the module.
+`wasm` is the module's bytes, or the `Response` that carries them.
 
 | `SupdbReader`, of the first three | answers |
 |---|---|
@@ -111,13 +109,12 @@ Both have `keys`, `indexBytes`, `generation` and `close()`. A generation past
 2^53, which a number does not hold, is an error.
 
 A failure throws an `Error`. One of the module's has a `kind`, the library's
-(`supdb::ErrorKind`): `Damaged` for bytes that fail a check, `Unsupported` for
-a segment of a format this module does not read, as a newer release writes
-one, `Refused` for a wrong call, `Io` for a read the source refused or an answer longer than the
+(`supdb::ErrorKind`): `Damaged` for bytes that fail a check, `Refused` for a
+wrong call, `Io` for a read the source refused or an answer longer than the
 module has memory for, after which the reader answers on. The rest tell themselves
 apart by `name`: `SupdbCacheMiss` is a read `ensure` did not cover,
 `SupdbCacheBudget` a plan larger than the cache, `SupdbCacheStale` an object
-replaced under it, `SupdbInUse` a name open already, and `SupdbEncrypted` an encrypted object that does not
+replaced under it, and `SupdbEncrypted` an encrypted object that does not
 open or check.
 
 ## The one decision everything else follows from
@@ -131,26 +128,6 @@ once into the Origin Private File System (OPFS), and every read after goes
 through `FileSystemSyncAccessHandle.read(buf, {at})`, which is synchronous.
 Sync access handles exist only inside a Web Worker, so the reader runs in
 `worker.mjs`.
-
-A message to it is `{ id, op, args }` and its answer `{ id, ok }`, or
-`{ id, error, name, message, kind }` for a failure. The fields of `open`:
-
-| field | is |
-|---|---|
-| `wasmUrl`, `indexUrl` | the module and the object |
-| `source` | `"memory"`, `"cached"`, `"sparse"`, or a download into OPFS where it is another |
-| `name` | what OPFS keeps the object under: a string, asked for by every source but `"memory"` |
-| `budgetBytes` | the cache's budget, for `"cached"` and `"sparse"` |
-| `pageSize` | the cache's page, 65536 where it is left out |
-| `probeBytes`, `directory` | `openSparse`'s `probe` and `directory` |
-| `key`, `context` | of an encrypted object (below) |
-| `versions` | `httpRangeFetcher`'s |
-| `integrity` | the module's hash |
-
-The other operations are the calls above by their names, with their arguments
-by name; `remove` takes a `name` out of the origin's storage. A row of a
-listing has its key's bytes as `keyBytes`: look a key up by those, since `key`
-is its text, which for a key that is not UTF-8 is not the key.
 
 The worker's `open` message takes an `integrity`, a Subresource Integrity
 string such as `sha384-…`, and the platform then refuses a module at
@@ -205,10 +182,8 @@ KiB by default, the engine's default block size, so one page usually holds
 one block. A range request costs by count, not by size, and `ensure` joins
 adjacent missing pages into one request and has up to six in flight. One
 `ensure` runs at a time, in the order asked, and what it fetched stays until
-the next one starts, in a later task: read what a caller ensured before
-awaiting anything else, since a later `ensure` may evict it. A page on the
-other side of a `postMessage` cannot, so each read of `worker.mjs` ensures and
-reads in one message. A plan that needs more pages at
+the next one starts: read what a caller ensured before awaiting anything
+else, since a later `ensure` may evict it. A plan that needs more pages at
 once than the budget holds throws `SupdbCacheBudget`.
 
 The fetcher is a parameter, `(offset, length) -> {bytes, total}`.
@@ -223,37 +198,13 @@ request by CORS: `Access-Control-Allow-Origin` for the page,
 `authorization` and the `x-amz-*` headers, and
 `Access-Control-Expose-Headers: Content-Range`, without which the page cannot
 read the object's length and the first fetch throws. With `ETag` exposed too,
-a cache sees an object replaced by one of the same length at its next fetch,
-and throws `SupdbCacheStale`. It fetches only what it does not hold: one
-resumed under a reused name answers from the old object's pages until then, so
-name a cache after the object's own address and version, kept short, since the
-name escaped is a file's name and a browser may limit its length. A presigned
-URL is no such name: its signature is another at every signing, so nothing is
-resumed and the caches before it stay. An object republished under its name
-is met by that error once, in a session that is reading it, and by none at the
-next open; the worker's `open` that meets it opens again by itself. Servers that
-give the same bytes several `ETag`s, as nginx does for copies written at
-several times, need the fetcher's `versions: false`
+a cache sees an object replaced by one of the same length, and throws
+`SupdbCacheStale`. Servers that give the same bytes several `ETag`s, as nginx
+does for copies written at several times, need the fetcher's `versions: false`
 (`httpRangeFetcher(url, init, { versions: false })`): the bytes are then held
 to the object's own checksums alone, and one whole object replaced by another
 of its length between two reads is not told as replaced. For a bucket these are
 its CORS rule's `AllowedOrigins`, `AllowedHeaders` and `ExposeHeaders`.
-
-A cache holds its two files open until `cache.close()`, which closing the
-reader over it does not call, and the platform gives a file's handle once. So a
-name is open once in an origin at a time, over all its tabs and workers:
-another open of it throws `SupdbInUse`. A page that may stand in two tabs gives
-each a name of its own, or reads in one of them. `fetchIntoOpfs` is the same,
-until the `close()` of the handle it answers.
-
-What a name keeps stays in the visitor's storage, up to the budget for a cache
-and the whole object for a download, until the page takes it out. A page whose
-objects have versions removes the one before:
-
-```js
-await CachedBytes.remove("https://bucket.example/day-0411.sup"); // whether there was one
-await removeFromOpfs(name);             // the same of `fetchIntoOpfs`, from supdb.mjs
-```
 
 A segment read over ranged HTTP, from a Web Worker:
 
@@ -262,9 +213,9 @@ import { openCached } from "./supdb.mjs";
 import { CachedBytes, httpRangeFetcher } from "./cache.mjs";
 
 const wasm = await (await fetch("supdb.wasm")).arrayBuffer();
-const url = "https://bucket.example/day-0412.sup";
+const url = "https://bucket.example/day.sup";
 const cache = await CachedBytes.open({
-  name: url,                            // sparse pages persist in OPFS under this name
+  name: "day",                          // sparse pages persist in OPFS under this name
   fetcher: httpRangeFetcher(url),
   budgetBytes: 32 << 20,
 });
@@ -272,8 +223,6 @@ const reader = await openCached(wasm, cache);
 const key = new TextEncoder().encode("term");
 await reader.ensure([key]);             // fetch the ranges the read will touch
 const values = reader.lookup(key);      // then read synchronously, with no miss
-reader.close();
-cache.close();                          // the name may be opened again
 ```
 
 Some reads need no data at all. Every extent carries its record count, so
@@ -327,7 +276,7 @@ different answer, even over a partial fetch. `tests/dict.rs` holds a walk's
 reads equal to its plans. A section that names no row is refused as damaged.
 
 A sparse reader's plans are a few kilobytes and its pages are where its
-bytes go, so the worker's `open` takes a `pageSize`. At 16 KiB a
+bytes go, so the worker's `sparse` source takes a `pageSize`. At 16 KiB a
 cache page is a checksum piece, and the host fetches exactly the pieces it
 verifies. `ensure` joins adjacent pages into one request, so a block read
 costs the same number of requests at either page size.
@@ -343,7 +292,7 @@ AES-GCM, as a wrapper around the fetcher:
 import { decryptingFetcher, importKey } from "./crypt.mjs";
 
 const cache = await CachedBytes.open({
-  name: url,
+  name: "day",
   fetcher: decryptingFetcher(httpRangeFetcher(url), await importKey(rawAesKey)),
   budgetBytes: 32 << 20,
 });
@@ -364,11 +313,10 @@ path, its URL) opens only when the reader names the same one,
 under the same key, served at this one's URL, is refused at its first chunk.
 Without a context, any envelope under the key reads as the object.
 
-At the default 4 KiB chunk it adds no round trip to an open. The header rides
-in the first request, which starts at the object's first byte and runs through
-what the open's first fetch wanted, and every later fetch is one request for one
-contiguous span. A session that resumes a cache opens without a request, and
-its first missing page costs one for the header before its own. A chunk holds 4,080 bytes of plaintext, so a fetched 64
+At the default 4 KiB chunk it adds no round trip. The header rides in the
+first request, which starts at the object's first byte and runs through what
+the open's first fetch wanted, and every later fetch is one request for one
+contiguous span. A chunk holds 4,080 bytes of plaintext, so a fetched 64
 KiB page lies in seventeen or eighteen chunks, 68 or 72 KiB stored. An
 object of larger chunks costs one more request at open.
 
@@ -400,8 +348,7 @@ WebCrypto. A page that embeds it trusts:
    in the worker, with the origin's private storage and its `fetch`, which
    sends cookies to same-origin URLs.
 2. **Whoever serves `supdb.wasm`.** `worker.mjs` fetches the module from
-   `wasmUrl`, and checks it against nothing unless its `open` message gives
-   an `integrity`. The module can run
+   `wasmUrl` and instantiates it with no integrity check. The module can run
    no JavaScript (its only imports are `supdb_host_len` and
    `supdb_host_read`), but every answer is the module's, so a module replaced
    on the server answers wrongly without saying so. `supdb.wasm` is not in

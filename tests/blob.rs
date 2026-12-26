@@ -570,9 +570,9 @@ fn a_section_verified_at_first_read_answers_the_same() {
 }
 
 /// A section's checks say every piece is verified (`PieceChecks::all`) at
-/// the verification of its last piece and not one piece before: what the
-/// segment work asks before it returns a segment to the plain mapping
-/// (`Maint::key_check_step`), so a piece left over would be read
+/// the verification of its last piece and not one piece before: what a
+/// promotion asks before it opens a segment's new name unchecked
+/// (`db::Seg::key_checks_pending`), so a piece left over would be read
 /// unchecked after it. Each piece verified on its own, in order, the count
 /// rising one a piece.
 #[test]
@@ -2980,39 +2980,6 @@ fn a_read_inside_a_read_leaves_every_later_read_right() {
     }
 }
 
-/// A read made as its thread ends, by a local that outlived the reader's
-/// buffers, decodes into buffers of its own and answers.
-#[test]
-fn a_read_at_its_threads_end_answers() {
-    common::a_read_at_the_threads_end("a_read_at_its_threads_end_answers", || {
-        let path = common::scratch("at-exit").join("segment.supdb");
-        let want = build_chunked(&path, 40);
-        let bytes = std::fs::read(&path).unwrap();
-        let mapped = Blob::open(unsafe { MmapBytes::open(&path) }.expect("map")).expect("open");
-        let copying = Blob::open(common::Copying(bytes)).expect("open");
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
-        // Of its chunks alone, so that a read past the first begins its
-        // buffer there.
-        let past = want.iter().any(|(k, _)| {
-            let (exts, _) = mapped.lookup_full(k).expect("the key");
-            exts.iter().any(|e| !e.is_inline() && e.off >= 4096)
-        });
-        assert!(past, "premise: a value past its block's first chunk");
-        Box::new(move || {
-            want.iter().all(|(k, v)| {
-                let (mut a, mut b) = (Vec::new(), Vec::new());
-                mapped
-                    .read_all(k, common::vf(&mut |x| a.push(x.to_vec())))
-                    .unwrap();
-                copying
-                    .read_all(k, common::vf(&mut |x| b.push(x.to_vec())))
-                    .unwrap();
-                a == [v.clone()] && a == b
-            })
-        })
-    });
-}
-
 /// Where each compressed block of the file lies and how long it is stored,
 /// which for a block compressed in chunks is where its chunk directory
 /// begins: the stored bytes a read of each key's run fetches.
@@ -3729,143 +3696,5 @@ fn a_superblock_naming_a_chunk_size_is_believed_or_refused() {
                 r.name()
             );
         }
-    }
-}
-
-/// A key whose slot of the hash table a source by the piece declines is
-/// damage to a read of it, and not a key that is not there.
-#[test]
-fn a_slot_that_is_not_lent_is_damage_and_not_no_key() {
-    let path = common::scratch("slot-unlent").join("segment.supdb");
-    let want = build_opts(&path, 300, false, 256, false);
-    let bytes = std::fs::read(&path).unwrap();
-    let whole = Blob::open(VecBytes(bytes.clone())).expect("open whole");
-    let key_off = whole.index_offset() as usize;
-    let hdr = supdb::flatindex::Header::parse(&bytes[key_off..]).expect("the header");
-    let (key, _) = &want[200];
-    let h = whole.key_hash().expect("a key index").hash(key);
-    // The slot that names the key's record.
-    let dir = key_off + hdr.dir_off + 200 * 4;
-    let rec = u64::from(u32::from_le_bytes(bytes[dir..dir + 4].try_into().unwrap()));
-    let slots = bytes[key_off + hdr.hash_off..][..hdr.hash_cap * 8]
-        .as_chunks::<8>()
-        .0;
-    let slot = slots
-        .iter()
-        .position(|s| {
-            let s = u64::from_le_bytes(*s);
-            s != 0 && s >> 56 == ((h.bits() >> 56) | 1) && (s & ((1 << 56) - 1)) == rec
-        })
-        .expect("the key's slot");
-    let opts = BlobOptions {
-        verify_index: false,
-        ..BlobOptions::default()
-    };
-    let at = (key_off + hdr.hash_off + slot * 8) as u64;
-    let blob = Blob::open_with(Piecewise::refusing(bytes, 64, at), opts).expect("open");
-    for e in [
-        blob.read_all(key, |_| panic!("a value")),
-        blob.count(key),
-        blob.count_hashed(key, h),
-    ] {
-        let e = e.expect_err("a slot not lent answers no key");
-        assert!(e.to_string().contains("does not read"), "{e}");
-    }
-}
-
-/// A scan from any rank past the last key hands out nothing, over a source
-/// that lends whole, one that copies and one by the piece.
-#[test]
-fn a_scan_from_the_most_a_rank_can_be_is_empty() {
-    let path = common::scratch("rank-most").join("segment.supdb");
-    build(&path, 300, false);
-    let bytes = std::fs::read(&path).unwrap();
-    fn none<B: Bytes>(blob: &Blob<B>) {
-        for rank in [300, usize::MAX / 4 + 1, usize::MAX] {
-            for limit in [1, usize::MAX] {
-                assert_eq!(
-                    blob.scan_at(rank, limit, |_, _| panic!("a key")).unwrap(),
-                    0
-                );
-            }
-        }
-    }
-    none(&Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).unwrap());
-    none(&Blob::open(Copying(bytes.clone())).unwrap());
-    none(&Blob::open(Piecewise::new(bytes, 4080)).unwrap());
-}
-
-/// A key section whose header places its checksum row past its end is refused
-/// in those words by every reader, and names no piece.
-#[test]
-fn a_row_outside_its_section_is_named_and_not_a_piece() {
-    let path = common::scratch("row-outside").join("segment.supdb");
-    build(&path, 300, false);
-    let mut bytes = std::fs::read(&path).unwrap();
-    let key_off = Blob::open(VecBytes(bytes.clone())).unwrap().index_offset() as usize;
-    bytes[key_off + 160] ^= 1;
-    for said in [
-        refusal(Blob::open(VecBytes(bytes.clone()))),
-        refusal(Blob::open(Copying(bytes.clone()))),
-        refusal(Blob::open(Piecewise::new(bytes.clone(), 4080))),
-    ] {
-        let said = said.expect("opened");
-        assert!(
-            said.contains("a checksum row outside its section"),
-            "{said}"
-        );
-    }
-}
-
-/// A file from before seeds and one written now, each read through the word
-/// its own `Blob::key_hash` gives: every key answers what the read that hashes
-/// for itself does. The other file's hash is another word and finds none.
-#[test]
-fn the_word_of_a_files_own_hash_finds_its_keys() {
-    use supdb::flatindex::KeyHash;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data");
-    for (store, seeded) in [("v0.1.0/files-clear", false), ("v4/files-clean", true)] {
-        let mut keys = 0;
-        for f in std::fs::read_dir(root.join(store).join("store")).unwrap() {
-            let path = f.unwrap().path();
-            if path.extension().is_none_or(|e| e != "sup") {
-                continue;
-            }
-            let blob = Blob::open(VecBytes(std::fs::read(&path).unwrap())).unwrap();
-            let own = blob.key_hash().expect("a key index");
-            assert_eq!(own.seed().is_some(), seeded, "{}", path.display());
-            let other = match own {
-                KeyHash::Fnv => KeyHash::Seeded(supdb::flatindex::Seed::from_words([1, 2])),
-                KeyHash::Seeded(_) => KeyHash::Fnv,
-            };
-            let mut all = Vec::new();
-            blob.scan_counts(b"", usize::MAX, |k, _| {
-                all.push(k.to_vec());
-                true
-            })
-            .unwrap();
-            for k in &all {
-                let (mut want, mut got) = (Vec::new(), Vec::new());
-                let n = blob
-                    .read_all(k, common::vf(&mut |v| want.push(v.to_vec())))
-                    .unwrap();
-                let h = own.hash(k);
-                assert_eq!(
-                    blob.read_all_hashed(k, h, common::vf(&mut |v| got.push(v.to_vec())))
-                        .unwrap(),
-                    n
-                );
-                assert_eq!(got, want);
-                assert_eq!(
-                    blob.read_all_fixed_hashed(k, h, &mut |_: &[u8]| {})
-                        .unwrap(),
-                    n
-                );
-                assert_eq!(blob.count_hashed(k, h).unwrap(), n);
-                assert_eq!(blob.count_hashed(k, other.hash(k)).unwrap(), 0);
-                keys += usize::from(n > 0);
-            }
-        }
-        assert!(keys > 100, "the premise, {store}'s keys: {keys}");
     }
 }

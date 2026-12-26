@@ -19,8 +19,6 @@ others'. Every build carries Rust's standard library, MIT or Apache-2.0.
 
 `ring` (Apache-2.0 and ISC) is the cipher the tests and the examples hand the
 store. `loom` (MIT) is linked under `--cfg loom` alone.
-The fuzzers under `fuzz/`, a workspace of their own, link `libfuzzer-sys` (MIT
-or Apache-2.0, and NCSA for the libFuzzer it carries).
 
 ## In the benchmark suite
 
