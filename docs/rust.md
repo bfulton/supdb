@@ -161,10 +161,11 @@ nothing staged after, and keeps what a rollback drops while it is under way.
   `open`, with the directory as found, and so is a log cut short of a commit that
   a page it kept names. Damage among the commits of the last sync reads as the
   log's end, as a torn write does.
-- Damage that takes a commit together with everything written after it, such as a
-  file cut short or its end zeroed, reads as the end as well: the open answers
-  `Ok` without those commits, acknowledged ones among them, since nothing left on
-  the disk says they were there.
+- Damage that takes a commit together with everything written after it, such as
+  a file cut short, its end zeroed, or one sector lost that the last two commits
+  share, reads as the end as well: the open answers `Ok` without those commits,
+  acknowledged ones among them, since nothing left on the disk that can be
+  checked says they were there.
 - Both hold for the log and for the file an ordered load writes.
 - The manifest's second slot is there for a slot torn by a crash, and is no
   second copy against damage. Where the newer slot is damaged later, the open

@@ -658,9 +658,13 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   whole.** A kill between a landing's slot and the retirement of its log file
   leaves the file, and the next life removes it at its first landing. Where a
   value block of the segment was damaged since, the file held the other copy.
-  The open would have to know the file's first sequence before the replay. Done
-  when such a file goes only once the segments that cover it have been read
-  whole, held by a test that damages a block between the two lives.
+  The older manifest slot, with the log behind it, is a second way to the newest
+  seal's records as well, until that same landing writes over the slot. The
+  segment's sync has returned by then, so what is at stake is damage after it,
+  which the read that meets it answers as an error. The open would have to know
+  the file's first sequence before the replay. Done when such a file goes only
+  once the segments that cover it have been read whole, held by a test that
+  damages a block between the two lives, or it is chosen to leave it.
 - **One walk of the log at an open over a run.** An open with a run of ordered
   ingest beside a log walks the log three times: to decide which runs are the
   store's, to place them, and to replay. Beside a noted range alone, or with
@@ -706,6 +710,14 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   first held, which is a new format, or a second block written with each
   acknowledged append. Done when one is built and priced, or the owner takes the
   loss as stated in [the guide](docs/rust.md#damage).
+- **A run's last two commits under one lost sector.** In a run of ordered ingest
+  a commit's marker says which commits before it a sync had covered, under one
+  checksum with the commit's own records. So a sector lost across the end of the
+  last commit but one and the start of the last leaves a marker that no longer
+  checks, and both read as the end, the acknowledged one with them. A checksum
+  of the marker's own words would tell that a commit is missing, and is a new
+  format. Done when it is built and priced, or the owner takes the loss as
+  stated in [the guide](docs/rust.md#damage).
 - **A partition that holds a record with no value, under a slot that says none
   does.** A forged file can hold one, and `Reader::scan` then counts a key it
   handed nothing for. Done when it answers no count above the keys it handed
