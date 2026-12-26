@@ -592,7 +592,7 @@ fn main() {
         }
     }
     let decoder = lz4_decoder();
-    if decoder != Lz4Decoder::Unsafe {
+    if decoder != Lz4Decoder::Safe {
         eprintln!("the engine's decoder in this build is {decoder:?}, not the one it ships");
         std::process::exit(3);
     }

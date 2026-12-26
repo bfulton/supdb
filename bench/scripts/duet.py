@@ -132,7 +132,7 @@ LOADS_CPU = re.compile(r"^load(-shuffled|-put)? cpu_us_per_op$")
 # it between them.
 # So is the CPU of a burst, and of readers and writers an operation of both.
 UNPAIRED = re.compile(
-    r"^scan-lag updates_per_s|^(beside-rewrite|multi) reads_per_s(_1t)?$|^(lag-burst|beside-rewrite|multi) cpu_"
+    r"^scan-lag updates_per_s|^beside-rewrite reads_per_s(_1t)?$|^(lag-burst|beside-rewrite|multi) cpu_"
 )
 # Read off the store and the calls it made. One build's runs agree on each to
 # within the hundredth that `verdict` lets pass, but for one that follows time:
@@ -219,36 +219,6 @@ def judged(q):
     return (lower(q) or bool(RATE.search(q))) and not UNPAIRED.search(q)
 
 
-# Measurement only: what each side of the last run read for itself.
-SAID = {}
-
-
-def disk():
-    """Megabytes dirty and under writeback."""
-    with open("/proc/meminfo") as f:
-        kb = {line.split(":")[0]: int(line.split()[1]) for line in f}
-    return f"dirty {kb['Dirty'] / 1024:.0f} writeback {kb['Writeback'] / 1024:.0f} MB"
-
-
-def syncs_of_the_host(times=((4096, 64), (4 << 20, 16))):
-    """The mean fdatasync of 4 KB and of 4 MB appended, ms, where the stores will lie."""
-    means = []
-    for size, n in times:
-        fd, path = tempfile.mkstemp(prefix="supdb-duet-sync-")
-        try:
-            block, spent = os.urandom(size), 0
-            for _ in range(n):
-                os.write(fd, block)
-                at = time.perf_counter()
-                os.fdatasync(fd)
-                spent += time.perf_counter() - at
-            means.append(1e3 * spent / n)
-        finally:
-            os.close(fd)
-            os.unlink(path)
-    return means
-
-
 def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
     """One process of each of `bins` (base, head): {quantity: [log ratio]}, or
     a `LeftOut` for one that a side says it has no value for.
@@ -303,8 +273,6 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
             # The CPU of a load that only makes the test's store is another test's.
             timed = {q.split()[0] for q in of if RATE.search(q)}
             got.append({q: v for q, v in of.items() if not CPU.search(q) or q.split()[0] in timed})
-        SAID.clear()
-        SAID.update(first=first, place1=places.index(1), got=[dict(g) for g in got])
         # What one side's suite does not record is judged on neither, and
         # `perf` says so; what one side has no value for is no ratio.
         out = {}
@@ -671,9 +639,6 @@ def perf(a, sample=run, pause=time.sleep):
     if not a.tests:
         lately = failed_lately()
         tests = in_order(tests, lately, seed())
-    if sample is run:
-        print("host: before the first run " + disk(), flush=True)
-        print("host: mean fdatasync %.3f ms of 4 KB, %.3f ms of 4 MB" % tuple(syncs_of_the_host()), flush=True)
     began = time.time()
 
     def left():
@@ -695,21 +660,8 @@ def perf(a, sample=run, pause=time.sleep):
         # Against a base slower by what the change declares. `ran` is given
         # each rate's runs in their order.
         def pairs(i):
-            at, before = time.time(), disk()
-            SAID.clear()
+            at = time.time()
             got = sample([build(a.base, i), build(a.head, i)], test, a.cpu, i)
-            if SAID:
-                side = ("base", "head")
-                cells = "; ".join(
-                    f"{q} base {statistics.fmean(SAID['got'][0][q]):.6g} head {statistics.fmean(SAID['got'][1][q]):.6g}"
-                    for q in sorted(SAID["got"][0].keys() & SAID["got"][1].keys())
-                    if re.search(r" (ops_per_s|open_ms|commit_p99_us)$", q)
-                )
-                print(
-                    f"run {i} of {test} at {at - began:.1f} s for {time.time() - at:.1f}: "
-                    f"first {side[SAID['first']]}, place 1 {side[SAID['place1']]}; {before}; {cells}",
-                    flush=True,
-                )
             lengths.ran(test, time.time() - at)
             for q, xs in got.items():
                 if isinstance(xs, LeftOut):

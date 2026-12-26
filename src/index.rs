@@ -90,6 +90,30 @@ impl Ext {
         self.block == Ext::INLINE
     }
 
+    /// The run of this one's newest value alone, where this one says it
+    /// lies: `None` for a run of no value. `Err` names the damage.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn newest(&self) -> Result<Option<Ext>, &'static str> {
+        let n = self.records();
+        if n < 2 {
+            return Ok((n == 1).then_some(*self));
+        }
+        let at = if self.is_fixed() {
+            let w = self.fixed_width();
+            self.len - w.ok_or("fixed run's length is not a multiple of its count")? as u32
+        } else {
+            self.last
+        };
+        let len = self.len.checked_sub(at).filter(|&len| len > 0);
+        Ok(Some(Ext {
+            off: self.off.checked_add(at).ok_or("extent overflows")?,
+            len: len.ok_or("a run's newest value lies past its end")?,
+            last: 0,
+            count: self.count & (Ext::TOMBSTONE | Ext::FIXED) | 1,
+            ..*self
+        }))
+    }
+
     /// Records in the run, without the flag.
     #[inline]
     pub fn records(&self) -> u32 {
@@ -204,6 +228,14 @@ pub fn get_uvarint(buf: &[u8], pos: &mut usize) -> u64 {
     v
 }
 
+/// `get_uvarint` of a length: one past what a `usize` holds, as the browser's
+/// holds less, is the longest there is, which every caller refuses, and never
+/// a shorter one.
+#[inline]
+pub fn get_uvarint_len(buf: &[u8], pos: &mut usize) -> usize {
+    usize::try_from(get_uvarint(buf, pos)).unwrap_or(usize::MAX)
+}
+
 // FxHash was tried for the store's internal maps and made the write path ten
 // times slower: 411,000 puts per second became 38,000. The keys were decimal
 // strings of fixed width, nearly identical except in their last few digits,
@@ -217,6 +249,8 @@ pub fn get_uvarint(buf: &[u8], pos: &mut usize) -> u64 {
 /// [bytes]` repeated. The one decoder every reader shares, so the two
 /// encodings cannot drift apart between them. `Err` names the damage.
 pub fn each_value(run: &[u8], e: &Ext, f: &mut dyn FnMut(&[u8])) -> Result<u64, &'static str> {
+    #[cfg(test)]
+    tests::VALUES.with(|n| n.set(n.get() + u64::from(e.records())));
     if e.is_fixed() {
         let Some(w) = e.fixed_width() else {
             return Err("fixed run's length is not a multiple of its count");
@@ -234,7 +268,7 @@ pub fn each_value(run: &[u8], e: &Ext, f: &mut dyn FnMut(&[u8])) -> Result<u64, 
     let mut p = 0usize;
     let mut n = 0u64;
     while p < run.len() {
-        let len = get_uvarint(run, &mut p) as usize;
+        let len = get_uvarint_len(run, &mut p);
         let end = p.checked_add(len).ok_or("record length overflows")?;
         if end > run.len() {
             return Err("record runs past the end of its extent");
@@ -242,6 +276,9 @@ pub fn each_value(run: &[u8], e: &Ext, f: &mut dyn FnMut(&[u8])) -> Result<u64, 
         f(&run[p..end]);
         n += 1;
         p = end;
+    }
+    if n != u64::from(e.records()) {
+        return Err("a run holds other values than its extent counts");
     }
     Ok(n)
 }
@@ -269,7 +306,12 @@ pub fn encode_run(values: &[u8], lens: &[u32], out: &mut Vec<u8>) -> (u32, u32) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    thread_local! {
+        /// The values of the runs decoded, this thread's (`each_value`).
+        pub(crate) static VALUES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
     use super::Ext;
 
     fn fixed(len: u32, records: u32) -> Ext {
