@@ -39,7 +39,7 @@ supdb::db::Reader::enter
 supdb::db::Reader::leave
 supdb::db::Reader::leave_looked
 supdb::db::Reader::advise
-supdb::db::State::pieces_placed
+supdb::db::State::pieces_over
 supdb::db::Seg::may_hold_lazy
 supdb::db::PieceWords::held
 supdb::flatindex::Seed::hash

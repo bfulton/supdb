@@ -2252,7 +2252,7 @@ pub(super) fn age_order(a: &Seg, b: &Seg) -> Ordering {
 /// value order all rest on, since each takes the pieces in this order as
 /// oldest to newest. While every piece is aligned the pieces sort by fence
 /// and then by sequence (`seg_order`): the pieces over one range are one run
-/// two searches bracket, oldest first, and pieces over other ranges do
+/// `pieces_over` can bracket, oldest first, and pieces over other ranges do
 /// not meet. A piece cut at fences a merge replaced before it landed is
 /// read beside the pieces cut at the new ones, and a fence order is an age
 /// order there only while the new fences cut the old ranges finer: a merge

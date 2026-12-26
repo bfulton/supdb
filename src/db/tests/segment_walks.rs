@@ -146,6 +146,7 @@ pub(super) fn found_right(st: &State) {
         };
         let over = names(over.iter().map(|&j| &l0[j]).collect());
         assert_eq!(names(st.pieces_placed(at).iter().collect()), over);
+        assert_eq!(names(st.pieces_over(st.parts, at).iter().collect()), over);
         assert_eq!(st.place_of(p), Some(at));
     }
     assert_eq!(st.place_of(&l0[0]), None, "a piece is no partition");

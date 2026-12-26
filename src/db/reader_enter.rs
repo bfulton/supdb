@@ -2077,7 +2077,7 @@ impl Reader {
             return;
         }
         let np = self.state().parts;
-        let pieces = self.state().pieces_placed(pi);
+        let pieces = self.pieces_over(np, pi);
         let part = self.segs()[..np].get(pi);
         // Left it already, by this scan's word or another's: no lock. One
         // being put back meanwhile is so for a phase that has ended, and the
@@ -2451,6 +2451,12 @@ impl Reader {
         let end = step.min(np);
         lo + parts[lo..end].partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= from))
     }
+
+    /// The level-0 pieces a read of a key in partition `at` consults
+    /// (`State::pieces_over`).
+    pub(super) fn pieces_over(&self, np: usize, at: usize) -> &[std::sync::Arc<Seg>] {
+        self.state().pieces_over(np, at)
+    }
 }
 
 impl State {
@@ -2603,6 +2609,28 @@ impl State {
         self.segs.last().is_some_and(|s| s.is_piece())
     }
 
+    /// The level-0 pieces a read of a key in partition `at` consults,
+    /// oldest first: those whose range meets the partition's, and every
+    /// piece where no partition stands. When every piece is aligned to a
+    /// partition the pieces sort by lower fence and then by sequence, so one
+    /// range's are consecutive, and two binary searches bound them.
+    /// Otherwise the publish found them (`placed`), and one of them may
+    /// reach past the partition's range on either side.
+    #[inline]
+    pub(super) fn pieces_over(&self, np: usize, at: usize) -> &[std::sync::Arc<Seg>] {
+        let l0 = &self.segs[np..];
+        // No piece at all is the store a drain left, and every read of
+        // one paid the call and the two searches below to learn it: 49
+        // instructions of a point read's 959, by callgrind.
+        if l0.is_empty() || at >= np {
+            return l0;
+        }
+        if !self.l0_aligned {
+            return self.pieces_placed(at);
+        }
+        self.pieces_aligned_over(l0, at)
+    }
+
     /// The place of the partition `seg` is, if this state holds it as one.
     pub(super) fn place_of(&self, seg: &Seg) -> Option<usize> {
         let parts = &self.segs[..self.parts];
@@ -2622,10 +2650,20 @@ impl State {
         run.filter(move |&j| fences_met(parts, &l0[j].lo, &l0[j].hi).contains(&at))
     }
 
+    /// `pieces_over` for a store whose pieces are aligned to its
+    /// partitions: the run of them over partition `at`.
+    pub(super) fn pieces_aligned_over<'a>(
+        &'a self,
+        l0: &'a [std::sync::Arc<Seg>],
+        at: usize,
+    ) -> &'a [std::sync::Arc<Seg>] {
+        let (from, to) = State::aligned_run(self.segs[at].lo.as_slice(), l0);
+        &l0[from..to]
+    }
+
     /// The run of `l0`, pieces each aligned to a partition, over the
-    /// partition whose lower fence is `lo`: the pieces sort by lower fence
-    /// and then by sequence, so one range's are consecutive and oldest
-    /// first, and two binary searches bound them.
+    /// partition whose lower fence is `lo`: the one definition, which
+    /// `pieces_aligned_over` asks at a read and `placing` at a publish.
     pub(super) fn aligned_run(lo: &[u8], l0: &[std::sync::Arc<Seg>]) -> (usize, usize) {
         // The first partition's lower fence is empty, and so is that of
         // every piece aligned to it; see `below_lo` for why an empty fence
@@ -2709,11 +2747,8 @@ impl State {
         self.segs[self.part_of(key)].said("segment read", e)
     }
 
-    /// The level-0 pieces a read of a key in partition `at` consults,
-    /// oldest first, by the runs the publish took (`piece_runs`): those
-    /// whose range meets the partition's, and every piece where no partition
-    /// stands. Where a piece is aligned to none, one of them may reach past
-    /// the partition's range on either side.
+    /// `pieces_over(self.parts, at)` by the runs the publish took
+    /// (`piece_runs`): a load where that is two searches of the pieces.
     #[inline(always)]
     pub(super) fn pieces_placed(&self, at: usize) -> &[std::sync::Arc<Seg>] {
         let l0 = &self.segs[self.parts..];
