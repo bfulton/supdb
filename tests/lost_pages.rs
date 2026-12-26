@@ -15,7 +15,7 @@ use supdb::{Db, Options, Reader, SyncPolicy};
 mod common;
 mod cutfs;
 
-use common::{scratch, vf};
+use common::{scratch, vf, Go};
 
 const KEYS: u64 = 400;
 
@@ -404,24 +404,6 @@ fn names_a_segment(d: &Path, p: &Path) -> bool {
         && !common::seg_names(d).is_empty()
 }
 
-/// What lifts a hold of the layer's, by its drop too: a test that fails with
-/// the hold standing lets go of the thread it parked, whose wait would else
-/// run out inside the layer, where a panic ends the whole binary.
-#[derive(Default)]
-struct Go(Arc<AtomicBool>);
-
-impl Go {
-    fn lift(&self) {
-        self.0.store(true, SeqCst);
-    }
-}
-
-impl Drop for Go {
-    fn drop(&mut self) {
-        self.lift();
-    }
-}
-
 /// The copies standing once the seal's own of the frozen table has gone
 /// with the table, which a landing retires and a look behind the last pin
 /// frees: what is left is the segments'. Read again behind the count, whose
@@ -658,6 +640,8 @@ fn a_reader_reads_on_as_the_files_take_their_copies_places() {
     // The reader stands and the memory is given back: it reads the files.
     let copies = db.copies_watch();
     assert_eq!(segments_copies(&copies), 0, "charged past the swap");
+    // The index's file is written behind the landing.
+    common::wait_for("the index's file", || db.seal_waits().ords_owed == 0);
     #[cfg(not(supdb_emulated))]
     assert!(
         mapped(&d) >= 2,

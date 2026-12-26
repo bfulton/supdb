@@ -12837,3 +12837,489 @@ fn a_run_cut_before_at_and_past_its_last_syncs_end_is_read_to_its_last_marker() 
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+// -- ordered indexes written behind their landings --------------------------
+
+/// Where the write of an index owed (`Options::ords_behind`) stands as a
+/// life ends: none of it made; its bytes under the temp name and not synced;
+/// synced under that name; and under its own, which no sync of the directory
+/// has covered.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Behind {
+    Unwritten,
+    Written,
+    Synced,
+    Named,
+}
+
+/// What the index owed is of: a table's seal, an ordered run's, a merge's
+/// output over the seal's, which is never written then, and a seal no flush
+/// asked for, whose index the store writes once it rests.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Owes {
+    Table,
+    Run,
+    Merge,
+    Rest,
+}
+
+const OWES: [Owes; 4] = [Owes::Table, Owes::Run, Owes::Merge, Owes::Rest];
+
+impl Owes {
+    fn opts(self, sync: SyncPolicy) -> Options {
+        Options {
+            sync,
+            direct_puts: self == Owes::Run,
+            direct_ingest: self == Owes::Run,
+            compact: self == Owes::Merge,
+            seal_bytes: 64 << 10,
+            partition_bytes: Some(64 << 10),
+            // Past what a seal alone begins, so that the merge is the
+            // flush's own, which it waits for.
+            l0_trigger: 8,
+            ..common::files(base())
+        }
+    }
+
+    /// A store of `RUN` commits whose last landing owes its index, asked for
+    /// once `ahead` has set what the write behind it is to meet.
+    fn store(self, d: &Path, opts: &Options, ahead: impl FnOnce(&Db)) -> Db {
+        let mut db = Db::create(d, opts.clone()).unwrap();
+        // The merge's: a partition, with its index, whose range the rest
+        // reaches into by a delete of a key that never was.
+        let from = match self {
+            Owes::Merge => {
+                ordered_commits(&mut db, 0, RUN / 2).unwrap();
+                db.flush().unwrap();
+                db.settle().unwrap();
+                db.delete(b"o00000!");
+                RUN / 2
+            }
+            _ => 0,
+        };
+        assert_eq!(db.seal_waits().ords_owed, 0, "{self:?}: premise");
+        ordered_commits(&mut db, from, RUN).unwrap();
+        ahead(&db);
+        match self {
+            Owes::Rest => db.seal().unwrap(),
+            _ => db.flush().unwrap(),
+        }
+        db
+    }
+}
+
+/// The store at `d`, left with an index short, opened: every whole commit it
+/// holds read and scanned to from every key, before and after the index is
+/// written, and by the open after that, which composes none. How many
+/// commits, and the indexes the first open composed.
+fn owed_and_reopened(d: &Path, opts: &Options, most: usize, tag: &str) -> (usize, u64) {
+    let mut db = Db::open(d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+    let rebuilt = db.ord_rebuilt();
+    let all = |db: &Db, when: &str| -> usize {
+        let key = |i: usize| format!("o{i:05}").into_bytes();
+        let mut held = 0;
+        while held < most * 3 && read_vec(db, &key(held)) == [val(held)] {
+            held += 1;
+        }
+        assert_eq!(held % 3, 0, "{tag}: {when}: a commit in part: {held} keys");
+        for i in 0..most * 3 {
+            let mut got = Vec::new();
+            let mut take = |k: &[u8], v: &[u8]| got.push((k.to_vec(), v.to_vec()));
+            db.scan(&key(i), usize::MAX, common::kv(&mut take)).unwrap();
+            let want: Vec<_> = (i..held).map(|i| (key(i), val(i))).collect();
+            assert!(got == want, "{tag}: {when}: the scan from key {i}");
+        }
+        held / 3
+    };
+    let held = all(&db, "reopened");
+    db.settle().unwrap_or_else(|e| panic!("{tag}: {e}"));
+    assert_eq!(db.seal_waits().ords_owed, 0, "{tag}: settled");
+    assert_eq!(all(&db, "its index written"), held, "{tag}");
+    db.close().unwrap_or_else(|e| panic!("{tag}: {e}"));
+    let db = Db::open(d, opts.clone()).unwrap_or_else(|e| panic!("{tag}: {e}"));
+    assert_eq!(db.ord_rebuilt(), 0, "{tag}: composed twice");
+    assert_eq!(all(&db, "reopened again"), held, "{tag}");
+    drop(db);
+    (held, rebuilt)
+}
+
+/// Whether a slot synced since the last segment took its name says so.
+fn slot_behind_the_segment(s: &cutfs::Session) -> bool {
+    let trail = s.trail();
+    let last = |f: &dyn Fn(&str) -> bool| trail.iter().rposition(|l| f(l));
+    // A run's file takes the name by a link beside its own.
+    let names = |l: &str| l.contains(" rename ") || l.contains(" link ");
+    let named = last(&|l| names(l) && l.ends_with(".sup"));
+    let slot = last(&|l| l.contains("sync ") && l.contains("/manifest"));
+    named.is_some() && slot > named
+}
+
+/// The write of an index owed parked at `at`, and the wait until it stands
+/// there with the segment named by a slot on the device.
+fn parked(s: &cutfs::Session, db: &Db, at: Behind) -> (common::Go, impl Fn(&Db, &cutfs::Session)) {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let go = common::Go::default();
+    let there = std::sync::Arc::new(AtomicBool::new(false));
+    let was = db.seal_waits().ords_behind;
+    let index = |w: &str, p: &Path| w == "fsync" && named(p, "ord-");
+    let (g, t) = (go.0.clone(), there.clone());
+    let park = move || {
+        t.store(true, SeqCst);
+        common::wait_for("the hold lifted", || g.load(SeqCst));
+    };
+    match at {
+        Behind::Unwritten => db.hold_ords_behind(true),
+        Behind::Written => s.before_sync(std::sync::Arc::new(move |w: &str, p: &Path| {
+            if index(w, p) {
+                park();
+            }
+        })),
+        Behind::Synced => s.after_sync(std::sync::Arc::new(move |w: &str, p: &Path, _, _| {
+            if index(w, p) {
+                park();
+            }
+        })),
+        Behind::Named => {}
+    }
+    let wait = move |db: &Db, s: &cutfs::Session| {
+        common::wait_for("the index's write to stand there", || match at {
+            Behind::Unwritten => db.seal_waits().ords_owed == 1,
+            Behind::Named => db.seal_waits().ords_behind > was,
+            _ => there.load(SeqCst),
+        });
+        common::wait_for_with(
+            || slot_behind_the_segment(s),
+            || format!("the slot behind the segment, {at:?}: {:#?}", s.trail()),
+        );
+    };
+    (go, wait)
+}
+
+/// A power cut, and the process's death, at each place the write of an
+/// ordered index behind its landing can stand, commits taken since: every
+/// commit a call promised is there, the open composes the index the device
+/// has not, and the one after it composes none.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_life_that_ends_before_an_owed_index_is_written_loses_nothing() {
+    let policies = [
+        SyncPolicy::Always,
+        SyncPolicy::EveryN(5),
+        SyncPolicy::EveryN(u32::MAX),
+        SyncPolicy::Explicit,
+    ];
+    for (owes, sync) in OWES.iter().flat_map(|o| policies.map(|p| (*o, p))) {
+        for at in [
+            Behind::Unwritten,
+            Behind::Written,
+            Behind::Synced,
+            Behind::Named,
+        ] {
+            for end in [
+                End::Cut(Mode::Drop),
+                End::Cut(Mode::Tear(7)),
+                End::Cut(Mode::Tear(8)),
+                End::Kill,
+            ] {
+                let tag = format!("{owes:?}, {sync:?}, {at:?}, {end:?}");
+                let opts = owes.opts(sync);
+                let d = scratch("ords-owed-ends");
+                let s = cutfs::watch(&[&d]);
+                let (mut hold, mut before) = (None, Vec::new());
+                let mut db = owes.store(&d, &opts, |db| {
+                    hold = Some(parked(&s, db, at));
+                    before = names(&d);
+                });
+                let (go, wait) = hold.unwrap();
+                wait(&db, &s);
+                if owes == Owes::Merge {
+                    assert_eq!(db.seal_waits().ords_unwritten, 1, "{tag}: premise");
+                }
+                ordered_commits(&mut db, RUN, RUN + 3).unwrap();
+                s.cut_now();
+                go.lift();
+                db.hold_ords_behind(false);
+                gone(db, &opts);
+                match end {
+                    End::Cut(mode) => drop(s.restore(mode)),
+                    End::Kill => s.kill(),
+                }
+                // The index owed, and none a cut brought back the name of.
+                let named = names(&d)
+                    .iter()
+                    .any(|n| n.ends_with(".oidx") && !before.contains(n));
+                let promised = match (sync, end) {
+                    (SyncPolicy::Always, _) => RUN + 3,
+                    // Its frames are in the process until a sync.
+                    (SyncPolicy::Explicit, _) | (_, End::Cut(_)) => RUN,
+                    (_, End::Kill) => RUN + 3,
+                };
+                let (held, rebuilt) = owed_and_reopened(&d, &opts, RUN + 3, &tag);
+                assert!(held >= promised, "{tag}: {held} of {promised} promised");
+                assert_eq!(rebuilt, u64::from(!named), "{tag}: composed");
+                if at != Behind::Named {
+                    assert!(!named, "{tag}: premise: named ahead of its sync");
+                } else if end == End::Kill {
+                    assert!(named, "{tag}: premise: named");
+                }
+                drop(s);
+                let _ = std::fs::remove_dir_all(&d);
+            }
+        }
+    }
+}
+
+/// A file under an index's own name that is no index -- short, zeroed, or
+/// empty, as a device or an older release may leave one -- is read by no
+/// open, and stands until the one the open composed takes its name: a life
+/// that ends before that leaves it for the next, which does the same.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_damaged_index_is_composed_again_by_each_open_until_one_is_written() {
+    use supdb::KeyCheck::{AtFirstRead, AtOpen};
+    let spoil: [(&str, fn(&mut Vec<u8>)); 4] = [
+        ("empty", |b| b.clear()),
+        ("short", |b| b.truncate(b.len() / 2)),
+        ("zeroed", |b| b.fill(0)),
+        ("zeroed behind its head", |b| b[64..].fill(0)),
+    ];
+    for (what, spoil) in spoil {
+        for (key_check, at) in [AtOpen, AtFirstRead]
+            .into_iter()
+            .flat_map(|k| [Behind::Written, Behind::Synced].map(|a| (k, a)))
+        {
+            let tag = format!("{what}, {key_check:?}, {at:?}");
+            let opts = Options {
+                key_check,
+                ..Owes::Table.opts(SyncPolicy::Always)
+            };
+            let d = scratch("ords-owed-spoilt");
+            let s = cutfs::watch(&[&d]);
+            Owes::Table.store(&d, &opts, |_| ()).close().unwrap();
+            let ords = common::ord_names(&d);
+            assert_eq!(ords.len(), 1, "{tag}: premise: {ords:?}");
+            let mut bytes = std::fs::read(d.join(&ords[0])).unwrap();
+            spoil(&mut bytes);
+            std::fs::write(d.join(&ords[0]), &bytes).unwrap();
+            for life in 0..2 {
+                let there = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let go = common::Go::default();
+                let park = {
+                    let (there, go) = (there.clone(), go.0.clone());
+                    move |w: &str, p: &Path| {
+                        if w == "fsync" && named(p, "ord-") {
+                            there.store(true, std::sync::atomic::Ordering::SeqCst);
+                            common::wait_for("the hold lifted", || {
+                                go.load(std::sync::atomic::Ordering::SeqCst)
+                            });
+                        }
+                    }
+                };
+                match at {
+                    Behind::Written => s.before_sync(std::sync::Arc::new(park)),
+                    _ => s.after_sync(std::sync::Arc::new(move |w: &str, p: &Path, _, _| {
+                        park(w, p)
+                    })),
+                }
+                let db = Db::open(&d, opts.clone()).unwrap();
+                assert_eq!(db.ord_rebuilt(), 1, "{tag}, life {life}: composed");
+                common::wait_for("the index's write", || {
+                    there.load(std::sync::atomic::Ordering::SeqCst)
+                });
+                for i in 0..RUN * 3 {
+                    let k = format!("o{i:05}");
+                    assert_eq!(read_vec(&db, k.as_bytes()), [val(i)], "{tag}: {k}");
+                }
+                s.cut_now();
+                go.lift();
+                gone(db, &opts);
+                s.kill();
+                let left = std::fs::read(d.join(&ords[0])).unwrap();
+                assert!(left == bytes, "{tag}, life {life}: the file it was");
+            }
+            s.before_sync(std::sync::Arc::new(|_: &str, _: &Path| ()));
+            s.after_sync(std::sync::Arc::new(|_: &str, _: &Path, _, _| ()));
+            let (held, rebuilt) = owed_and_reopened(&d, &opts, RUN, &tag);
+            assert_eq!((held, rebuilt), (RUN, 1), "{tag}");
+            drop(s);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// Each step of the write behind a landing refused -- the file's making, its
+/// bytes, their sync and the name -- whatever the index is of, a full device
+/// among them for a seal's: the calls that had answered `Ok` stand, every one
+/// after the failure says what failed, reads go on from memory, nothing is
+/// written past it, by the close either, and the next open holds every
+/// commit and composes the index.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_refused_step_of_an_owed_index_is_told_by_every_call_after_it() {
+    type Call = (&'static str, fn(&mut Db) -> supdb::Result<()>);
+    let calls: [Call; 6] = [
+        ("commit", |db| {
+            db.append(b"p", b"p");
+            db.commit()
+        }),
+        ("sync", |db| db.sync()),
+        ("flush", |db| db.flush()),
+        ("settle", |db| db.settle()),
+        ("seal", |db| db.seal()),
+        ("checkpoint", |db| {
+            db.checkpoint(common::scratch_name("ords-refused-to"))
+        }),
+    ];
+    let steps = [
+        ("create", libc::EMFILE),
+        ("write", libc::EIO),
+        ("write", libc::ENOSPC),
+        ("fsync", libc::EIO),
+        ("fsync", libc::ENOSPC),
+        ("rename", libc::EIO),
+    ];
+    for (n, (owes, (step, code))) in OWES.iter().flat_map(|o| steps.map(|s| (*o, s))).enumerate() {
+        // The merge's, let go (`a_full_device_at_a_merges_write_...`).
+        if owes == Owes::Merge && (step, code) == ("write", libc::ENOSPC) {
+            continue;
+        }
+        for closes in [false, true] {
+            let tag = format!("{owes:?}, {step} refused with {code}, closed {closes}");
+            let opts = owes.opts(SyncPolicy::Always);
+            let d = scratch("ords-owed-refused");
+            let s = cutfs::watch(&[&d]);
+            let mut db = owes.store(&d, &opts, |db| {
+                db.hold_ords_behind(true);
+                s.fault(Box::new(move |w, p| {
+                    let it = match step {
+                        "write" => writes_to(w),
+                        _ => w == step,
+                    };
+                    (it && named(p, "ord-")).then_some(code)
+                }));
+            });
+            ordered_commits(&mut db, RUN, RUN + 1).unwrap();
+            db.hold_ords_behind(false);
+            common::wait_for("the failure kept", || db.seals_wedged());
+            assert_eq!(s.faults(), 1, "{tag}: premise: one refused, once");
+            s.fault(Box::new(|_, _| None));
+            let from = s.trail().len();
+            let says = |what: &str, r: supdb::Result<()>| {
+                let e = r
+                    .err()
+                    .unwrap_or_else(|| panic!("{tag}: {what} answers Ok"));
+                let e = e.to_string();
+                assert!(e.contains("until it is reopened"), "{tag}: {what}: {e}");
+                assert!(e.contains("an ordered index"), "{tag}: {what}: {e}");
+                assert!(!common::scratch_name("ords-refused-to").exists(), "{tag}");
+            };
+            for (what, call) in calls.iter().cycle().skip(n % calls.len()).take(calls.len()) {
+                says(what, call(&mut db));
+            }
+            assert_eq!(db.seal_waits().ords_owed, 1, "{tag}: in memory still");
+            for i in 0..(RUN + 1) * 3 {
+                let k = format!("o{i:05}");
+                assert_eq!(read_vec(&db, k.as_bytes()), [val(i)], "{tag}: {k}");
+                let mut first = None;
+                let mut take = |k: &[u8], _: &[u8]| first = Some(k.to_vec());
+                db.scan(k.as_bytes(), 1, common::kv(&mut take)).unwrap();
+                assert_eq!(first, Some(k.clone().into_bytes()), "{tag}: the scan");
+            }
+            if closes {
+                says("close", db.close());
+            } else {
+                s.cut_now();
+                gone(db, &opts);
+            }
+            let past: Vec<String> = s
+                .trail()
+                .split_off(from)
+                .into_iter()
+                .filter(|l| l.contains("/ord-") || l.contains("/manifest"))
+                .collect();
+            assert!(past.is_empty(), "{tag}: past the failure: {past:#?}");
+            s.restore(Mode::Drop);
+            let (held, rebuilt) = owed_and_reopened(&d, &opts, RUN + 1, &tag);
+            assert_eq!((held, rebuilt), (RUN + 1, 1), "{tag}");
+            drop(s);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// A power cut before each step from a seal on: the landing, the flush and
+/// what it merges, a checkpoint, which has every index written first, the
+/// commits after it and the settle. Every commit a call promised is there,
+/// and the checkpoint of a history nothing cut composes no index.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_cut_at_each_step_of_a_checkpoint_over_owed_indexes_loses_nothing() {
+    for (owes, sync) in [
+        (Owes::Table, SyncPolicy::Always),
+        (Owes::Run, SyncPolicy::EveryN(5)),
+        (Owes::Merge, SyncPolicy::Explicit),
+        (Owes::Merge, SyncPolicy::Always),
+    ] {
+        let tag = format!("{owes:?}, {sync:?}");
+        let opts = owes.opts(sync);
+        let always = matches!(sync, SyncPolicy::Always);
+        let d = scratch("ords-owed-ckpt");
+        let to = common::scratch_name("ords-owed-ckpt-to");
+        let s = cutfs::watch(&[&d]);
+        let run = |at: Option<u64>| -> (usize, u64) {
+            clear(&d);
+            let _ = std::fs::remove_dir_all(&to);
+            s.restore(Mode::Drop);
+            if let Some(at) = at {
+                s.cut_at(at);
+            }
+            let mut acked = 0;
+            let mut from = 0;
+            let mut told = |c: usize| {
+                if !s.taken() {
+                    acked = c;
+                }
+            };
+            let mut db = owes.store(&d, &opts, |_| from = s.steps());
+            told(RUN);
+            ordered_commits(&mut db, RUN, RUN + 2).unwrap();
+            if always {
+                told(RUN + 2);
+            }
+            db.checkpoint(&to).unwrap();
+            told(RUN + 2);
+            ordered_commits(&mut db, RUN + 2, RUN + 4).unwrap();
+            if always {
+                told(RUN + 4);
+            }
+            db.flush().unwrap();
+            told(RUN + 4);
+            db.settle().unwrap();
+            s.cut_now();
+            gone(db, &opts);
+            (acked, from)
+        };
+        let (_, from) = run(None);
+        let total = s.steps();
+        s.restore(Mode::Drop);
+        let (held, rebuilt) = owed_and_reopened(&to, &opts, RUN + 2, &tag);
+        assert_eq!((held, rebuilt), (RUN + 2, 0), "{tag}: the checkpoint");
+        assert!(total > from + 20, "{tag}: premise: {from} to {total}");
+        let mut composed = 0;
+        for at in from..=total + 1 {
+            for mode in [Mode::Drop, Mode::Tear(at * 131)] {
+                let (acked, _) = run(Some(at));
+                let tag = format!("{tag}, cut before step {at}, {mode:?}");
+                s.restore(mode);
+                let (held, rebuilt) = owed_and_reopened(&d, &opts, RUN + 4, &tag);
+                assert!(held >= acked, "{tag}: {held} of {acked} promised");
+                composed += rebuilt;
+            }
+        }
+        assert!(composed > 0, "{tag}: premise: an index a cut came before");
+        drop(s);
+        for d in [&d, &to] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
