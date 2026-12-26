@@ -642,6 +642,39 @@ fn a_tear_lays_a_file_whole_by_pages_and_by_sectors() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Seeds side by side are two tears of a cut, whichever of them is even,
+/// and a slot no sync covered is torn under every seed that asks for it
+/// (`Mode::TearSlot`), where a plain tear lays some of them whole.
+#[test]
+fn seeds_side_by_side_tear_apart_and_a_slot_asked_for_is_torn() {
+    let d = scratch("cut-layer-seeds");
+    let s = cutfs::watch(&[&d]);
+    let laid = |mode: Mode| {
+        let f = std::fs::File::create(d.join("manifest")).unwrap();
+        f.sync_all().unwrap();
+        sync_dir(&d);
+        std::fs::write(d.join("manifest"), [2u8; 8 * 512]).unwrap();
+        s.restore(mode);
+        (std::fs::read(d.join("manifest")).unwrap(), s.torn().len())
+    };
+    let plain: Vec<_> = (0..65).map(|n| laid(Mode::Tear(n))).collect();
+    for even in [0, 1] {
+        let apart = (even..64).step_by(2).filter(|&n| plain[n] != plain[n + 1]);
+        let apart = apart.count();
+        assert!(apart > 16, "from {even}: {apart} of 32 pairs apart");
+    }
+    assert!(
+        plain.iter().any(|(_, torn)| *torn == 0),
+        "premise: a plain tear lays a slot whole"
+    );
+    for n in 0..64 {
+        let (bytes, torn) = laid(Mode::TearSlot(n));
+        assert_eq!(torn, 1, "seed {n} left the slot whole: {bytes:?}");
+    }
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A sector written twice since its sync is laid in some tear as the first
 /// write left it, and a file unlinked or renamed over with no barrier
 /// behind it as it stood when its name went.
@@ -1151,10 +1184,9 @@ fn every_step(name: &str, opts: Options, n: usize, tears: u64) {
     every_step_but(name, opts, n, tears, None);
     // What the matrix is for, each held to having happened in it: a cut
     // that lost a commit, and where each cut is torn twice, one that tore a
-    // slot. Whether a tear meets a slot's write in flight is the threads'
-    // timing: a matrix torn once tore one slot in its first runs and none
-    // under a loaded machine, and each runs beside one torn twice in its
-    // test, which holds the premise there.
+    // slot: its second tears tear every slot no sync has covered at their
+    // cut (`Mode::TearSlot`), since a matrix whose draws alone tore one
+    // tore none where the machine was slow.
     let now = CUT_COUNTS.with(|c| c.get());
     let (torn, lost) = (now[0] - at[0], now[1] - at[1]);
     eprintln!("{name}: cuts with a slot torn {torn}, reopened short of the commits made {lost}");
@@ -1193,8 +1225,12 @@ fn every_step_but(
     let mut fails = Vec::new();
     let most = most_fails();
     for at in from..=total + 1 {
-        for mode in std::iter::once(Mode::Drop).chain((0..tears).map(|t| Mode::Tear(at * 131 + t)))
-        {
+        // The second tear is the one held to a slot's (`every_step`).
+        let tear = |t: u64| match t {
+            1 => Mode::TearSlot(at * 131 + t),
+            _ => Mode::Tear(at * 131 + t),
+        };
+        for mode in std::iter::once(Mode::Drop).chain((0..tears).map(tear)) {
             clear(&d);
             s.restore(Mode::Drop);
             if let Some(f) = skip {
@@ -10787,7 +10823,11 @@ fn a_slot_torn_inside_a_drain_beside_a_merge_reopens_to_every_acknowledged_write
         let (mut torn, mut cuts) = (0u64, 0u64);
         let mut fails = Vec::new();
         for at in from + 1..=total + 1 {
-            for mode in [Mode::Drop, Mode::Tear(at * 131), Mode::Tear(at * 131 + 1)] {
+            for mode in [
+                Mode::Drop,
+                Mode::Tear(at * 131),
+                Mode::TearSlot(at * 131 + 1),
+            ] {
                 clear(&d);
                 s.restore(Mode::Drop);
                 s.cut_at(at);
