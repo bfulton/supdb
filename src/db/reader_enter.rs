@@ -287,7 +287,10 @@ impl Reader {
     /// plain store's read three instructions for a branch it never takes.
     #[inline(never)]
     pub(super) fn end_slow<T>(&self, r: Result<T>) -> Result<T> {
-        if self.outermost()
+        // By the depth, cursors and all, and not by `outermost`: beside a
+        // cursor the count open and the lists are the cursor's, which its
+        // own end looks to, and the slot's word is `RESTED`'s to put back.
+        if self.depth_plain() == 1
             && (self.page_snap.get() || self.attn_open.get() & (ATTN_COUNTING | ATTN_LISTS) != 0)
         {
             self.leave_slow();
@@ -1810,45 +1813,23 @@ impl Reader {
     }
 
     /// Whether a range is so far behind its merges that a landing plans the
-    /// next whatever the store is doing: one that holds `deep` pieces, one
-    /// due by its deletes, or one under a piece that holds deletes and is
-    /// cut at no live range's fences, which any plan takes (`merge_due_in`).
-    /// A store of no partition is one range (`whole_dead`). Out of line of
-    /// the landings, which ask it only where nothing else has them plan.
+    /// next whatever the store is doing: one that holds `deep` pieces, or
+    /// one due by its deletes. Out of line of the landings, which ask it
+    /// only where nothing else has them plan.
     #[cold]
     #[inline(never)]
     pub(super) fn range_behind(&self, deep: usize) -> bool {
-        if self.whole_dead() {
-            return true;
-        }
         let mut behind = false;
-        let loose = self.each_range(|p, pieces, dels| {
+        self.each_range(|p, pieces, dels| {
             behind |= pieces >= deep || dead_due(dels, p.blob.keys());
         });
-        behind || loose
-    }
-
-    /// Whether a store of no partition is due a merge by its deletes, as a
-    /// partition is by those over it (`dead_due`): their count against the
-    /// keys the pieces hold a value of. One piece alone holds none that is
-    /// of a value beside it.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn whole_dead(&self) -> bool {
-        let segs = self.segs();
-        if segs.len() < 2 || segs.iter().any(|s| s.level > 0) {
-            return false;
-        }
-        let dels = segs.iter().map(|s| s.dels).sum();
-        let keys: usize = segs.iter().map(|s| s.blob.keys()).sum();
-        dead_due(dels, keys.saturating_sub(dels))
+        behind
     }
 
     /// `f` of each partition, with the count of the pieces cut at its
     /// fences and of the deletes they hold: one walk of the segments, each
-    /// piece found among the partitions by its lower fence. Whether a piece
-    /// that holds deletes is cut at the fences of none, where there is any.
-    fn each_range(&self, mut f: impl FnMut(&Seg, usize, usize)) -> bool {
+    /// piece found among the partitions by its lower fence.
+    fn each_range(&self, mut f: impl FnMut(&Seg, usize, usize)) {
         let mut parts: Vec<(&Seg, usize, usize)> = self
             .segs()
             .iter()
@@ -1856,21 +1837,17 @@ impl Reader {
             .map(|s| (&**s, 0, 0))
             .collect();
         debug_assert!(parts.windows(2).all(|w| w[0].0.lo < w[1].0.lo));
-        let mut loose = false;
         for s in self.segs().iter().filter(|s| s.level == 0) {
-            let at = parts.binary_search_by(|p| p.0.lo.cmp(&s.lo));
-            match at.ok().filter(|&i| parts[i].0.hi == s.hi) {
-                Some(i) => {
+            if let Ok(i) = parts.binary_search_by(|p| p.0.lo.cmp(&s.lo)) {
+                if parts[i].0.hi == s.hi {
                     parts[i].1 += 1;
                     parts[i].2 += s.dels;
                 }
-                None => loose |= s.dels > 0 && !parts.is_empty(),
             }
         }
         for (p, pieces, dels) in parts {
             f(p, pieces, dels);
         }
-        loose
     }
 
     /// The first of the partitions `segs[..np]` that may hold a key at or

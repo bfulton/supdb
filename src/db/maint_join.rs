@@ -216,7 +216,7 @@ impl Maint {
                 .unzip();
             match self.start_compact(Some(fences), true) {
                 Err(e) if vault::is_sync_failure(&e) => return Err(e),
-                Err(_) => self.not_yet_again(names, true),
+                Err(_) => self.not_yet_again(names),
                 Ok(()) => {}
             }
             // A thread the system refused is asked for at a later landing.
@@ -282,14 +282,9 @@ impl Maint {
             .into_iter()
             .map(|(i, a, b)| (i, (segs[a].lo.clone(), segs[b].hi.clone())))
             .collect();
-        let fold = segs[gone[0]].name.clone();
         let due = self.promotion_due.take();
         let made = self.promote(renames, &gone, (0, 0));
         self.promotion_due = due;
-        // One that failed is no settle's to make again.
-        for f in self.failing.iter_mut().filter(|f| f.inputs.contains(&fold)) {
-            f.join = true;
-        }
         Ok(matches!(made?, Promotion::Made))
     }
 
@@ -857,7 +852,6 @@ impl Maint {
         &mut self,
         mut inputs: Vec<String>,
         taken: &std::sync::Mutex<Vec<u64>>,
-        join: bool,
         e: std::io::Error,
     ) -> std::io::Error {
         {
@@ -870,14 +864,14 @@ impl Maint {
             inputs.sort_unstable();
             self.merges_refused.push(inputs);
         } else if InputDamage::of(&e).is_none() && !vault::is_sync_failure(&e) {
-            self.not_yet_again(inputs, join);
+            self.not_yet_again(inputs);
         }
         self.keep_refused(e)
     }
 
     /// `inputs`, whose merge or promotion failed for what may pass, kept
     /// out of the plans for a while (`failing`).
-    pub(super) fn not_yet_again(&mut self, inputs: Vec<String>, join: bool) {
+    pub(super) fn not_yet_again(&mut self, inputs: Vec<String>) {
         let mut span = MERGE_RETRY_FIRST;
         self.failing.retain(|f| {
             let met = f.inputs.iter().any(|n| inputs.contains(n));
@@ -888,7 +882,6 @@ impl Maint {
         });
         self.failing.push(FailedMerge {
             inputs,
-            join,
             until: std::time::Instant::now() + span,
             span,
         });
@@ -898,10 +891,8 @@ impl Maint {
     /// they are kept out of the plans as a failed merge's are, a damaged
     /// one for good (`refused`), whose refusal the plans answer, and the
     /// rest for a while (`failing`), the failure answered once
-    /// (`promotion_due`), or where it wanted room counted and told to who
-    /// waits, as a merge's is (`join_merge`): an error here ends the plan
-    /// that meets it, with the ranges beside not merged. A failed sync is
-    /// one.
+    /// (`promotion_due`): an error here ends the plan that meets it, with
+    /// the ranges beside not merged. A failed sync is one.
     #[cold]
     #[inline(never)]
     pub(super) fn promotion_failed(
@@ -916,14 +907,8 @@ impl Maint {
             self.keep_refused(e);
             return Ok(());
         }
-        self.not_yet_again(inputs, false);
-        let no_room = no_room(&e);
-        if let Some(code) = no_room {
-            self.shared.put_off(code);
-        }
-        if no_room.is_none() || self.waited_for {
-            self.promotion_due.get_or_insert(e);
-        }
+        self.not_yet_again(inputs);
+        self.promotion_due.get_or_insert(e);
         Ok(())
     }
 
@@ -1112,8 +1097,7 @@ impl Maint {
             unasked,
             ..
         } = self.compacting.remove(i);
-        // A join, which is nobody's, says nothing of who asked.
-        self.landed_unasked &= unasked || join;
+        self.landed_unasked &= unasked;
         self.z_cancel_inputs(&inputs);
         // The plan this landing is owed, marked before the merge is
         // counted out: a writer that waits on the merges for the pieces
@@ -1140,7 +1124,7 @@ impl Maint {
                     self.shared.put_off(code);
                 }
                 let quiet = join || unasked || (no_room.is_some() && !self.waited_for);
-                let e = self.merge_failed(inputs, &taken, join, e);
+                let e = self.merge_failed(inputs, &taken, e);
                 // A merge nobody asked for answers nobody: a join
                 // (`join_ranges`), one an open began (`unasked`), or one
                 // no call waits for that wanted room (`waited_for`).

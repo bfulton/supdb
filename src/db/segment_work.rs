@@ -1253,21 +1253,12 @@ pub(super) enum Promotion {
 /// a promotion's the partition and the pieces it renames, none planned
 /// again before `until`, and the span that was waited, doubled at each
 /// failure that meets one of them (`Maint::merge_failed`). A flush, which
-/// is asked for the merge, waits for none, nor does a settle.
+/// is asked for the merge, waits for none.
 pub(super) struct FailedMerge {
     pub(super) inputs: Vec<String>,
-    /// A join of small partitions, or a fold of empty ones: optional work,
-    /// which no settle makes again (`Maint::settle_failed`).
-    pub(super) join: bool,
     pub(super) until: std::time::Instant,
     pub(super) span: std::time::Duration,
 }
-
-/// How long a store has been open before the merges it was opened with are
-/// begun (`Maint::plan_at_open`). A store dropped with no `close` throws its
-/// merges in flight away, so one that is opened for a moment, again and
-/// again, wrote the same merges at each of its lives and landed none.
-pub(super) const OPEN_PLAN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The wait before a merge that failed is planned again, at its first
 /// failure and at most.
@@ -1546,9 +1537,6 @@ pub(super) struct Maint {
     /// When the store's shortness of memory was last looked at
     /// (`Maint::short_look`).
     pub(super) short_last: Option<std::time::Instant>,
-    /// When the merges the store was opened with are begun, until they are
-    /// (`Maint::plan_at_open`).
-    pub(super) open_plan: Option<std::time::Instant>,
     /// How many of the loop's looks at itself in a row have found nothing
     /// in flight and nothing owed (`Maint::second_look`).
     pub(super) quiet_looks: u32,
