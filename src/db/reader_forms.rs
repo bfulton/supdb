@@ -2221,6 +2221,7 @@ impl Reader {
             rent_keys: 0,
             heavy: false,
             short: false,
+            counted_by: CountedBy::new(),
         }));
         // A mark is every reader's to build at any position, so its own
         // position is no reader's business.

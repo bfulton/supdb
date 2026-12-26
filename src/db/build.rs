@@ -326,6 +326,7 @@ impl<'s> BuildCtx<'s> {
             rent_keys: 0,
             heavy,
             short: false,
+            counted_by: CountedBy::new(),
         })
     }
     /// Whether the runs the overlay's keys hold in the level-0 pieces are
@@ -1644,6 +1645,7 @@ impl<'s> BuildCtx<'s> {
             ents: Vec::with_capacity(ov.over.len()),
             vals: Vec::with_capacity(ov.over.len() * 128),
             refused: None,
+            counted_by: CountedBy::new(),
         };
         let mut rank = ranks.start;
         let mut fits = true;
