@@ -1478,6 +1478,7 @@ fn an_index_written_behind_has_its_name_from_the_directorys_next_sync() {
         ordered_commits(&mut db, 0, RUN).unwrap();
         db.flush().unwrap();
         common::wait_for("the index written", || db.seal_waits().ords_behind == 1);
+        slot_waited(&s);
         let first = common::ord_names(&d);
         assert_eq!(first.len(), 1, "premise: {first:?}");
         if later {
@@ -1485,6 +1486,11 @@ fn an_index_written_behind_has_its_name_from_the_directorys_next_sync() {
             db.delete(b"o00000!");
             ordered_commits(&mut db, RUN, RUN + 1).unwrap();
             db.flush().unwrap();
+            // The flush is answered ahead of the slot that names its segment,
+            // without which the open has the commit from the log and no index
+            // to compose.
+            common::wait_for("the index's write", || db.seal_waits().ords_held > 0);
+            slot_waited(&s);
         }
         s.cut_now();
         db.hold_ords_behind(false);
@@ -13081,7 +13087,9 @@ fn owed_and_reopened(d: &Path, opts: &Options, most: usize, tag: &str) -> (usize
     (held, rebuilt)
 }
 
-/// Whether a slot synced since the last segment took its name says so.
+/// Whether a slot's sync, begun since the last segment took its name, says
+/// so. It has returned once the thread that makes it, the segment work's, is
+/// seen past it: at the write of an index, which is behind it.
 fn slot_behind_the_segment(s: &cutfs::Session) -> bool {
     let trail = s.trail();
     let last = |f: &dyn Fn(&str) -> bool| trail.iter().rposition(|l| f(l));
@@ -13092,13 +13100,21 @@ fn slot_behind_the_segment(s: &cutfs::Session) -> bool {
     named.is_some() && slot > named
 }
 
+/// The wait until `slot_behind_the_segment`.
+fn slot_waited(s: &cutfs::Session) {
+    common::wait_for_with(
+        || slot_behind_the_segment(s),
+        || format!("the slot behind the segment: {:#?}", s.trail()),
+    );
+}
+
 /// The write of an index owed parked at `at`, and the wait until it stands
 /// there with the segment named by a slot on the device.
 fn parked(s: &cutfs::Session, db: &Db, at: Behind) -> (common::Go, impl Fn(&Db, &cutfs::Session)) {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     let go = common::Go::default();
     let there = std::sync::Arc::new(AtomicBool::new(false));
-    let was = db.seal_waits().ords_behind;
+    let was = db.seal_waits();
     let index = |w: &str, p: &Path| w == "fsync" && named(p, "ord-");
     let (g, t) = (go.0.clone(), there.clone());
     let park = move || {
@@ -13121,14 +13137,11 @@ fn parked(s: &cutfs::Session, db: &Db, at: Behind) -> (common::Go, impl Fn(&Db, 
     }
     let wait = move |db: &Db, s: &cutfs::Session| {
         common::wait_for("the index's write to stand there", || match at {
-            Behind::Unwritten => db.seal_waits().ords_owed == 1,
-            Behind::Named => db.seal_waits().ords_behind > was,
+            Behind::Unwritten => db.seal_waits().ords_held > was.ords_held,
+            Behind::Named => db.seal_waits().ords_behind > was.ords_behind,
             _ => there.load(SeqCst),
         });
-        common::wait_for_with(
-            || slot_behind_the_segment(s),
-            || format!("the slot behind the segment, {at:?}: {:#?}", s.trail()),
-        );
+        slot_waited(s);
     };
     (go, wait)
 }
