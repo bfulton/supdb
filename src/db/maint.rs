@@ -1379,7 +1379,7 @@ impl Maint {
         self.join_finishes();
         let _ = self.sync_owed_slot(true);
         // Kept where it fails, which the close answers (`Db::close_ended`).
-        let _ = self.pay_ords();
+        // For a measurement alone: what is owed at the close is not written.
         self.one_look(true);
     }
 
