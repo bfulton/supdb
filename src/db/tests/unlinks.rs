@@ -107,6 +107,11 @@ fn every_kind_of_retired_file_whose_unlink_fails_is_removed_later() {
         let what = format!("{word}, on a thread {background}");
         let d = scratch(&format!("{word}{background}"));
         let mut model = BTreeMap::new();
+        if !background {
+            // The next try is this test's to make due, and no landing's
+            // before it, however long the rounds take.
+            SECOND.set(Some(std::time::Duration::from_secs(3600)));
+        }
         let mut db = Db::create(&d, opts(background)).unwrap();
         fail(&d, word, 1);
         // A run of ordered ingest first, whose temp name its landing
