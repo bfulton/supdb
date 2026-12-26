@@ -45,10 +45,7 @@ impl Maint {
     pub(super) fn run(&mut self, rx: &std::sync::mpsc::Receiver<MaintJob>) -> bool {
         self.wake = Some(std::thread::current());
         let _ = self.shared.maint_thread.set(std::thread::current());
-        // A store opened with pieces and no partition is shaped now, and
-        // what is due by its deletes once it has been open for a while.
-        self.shape_if_read(true);
-        self.open_plan = Some(std::time::Instant::now() + self.shared.second(OPEN_PLAN_AFTER));
+        self.opened();
         loop {
             self.shared
                 .maint_cpu_ns
@@ -109,6 +106,19 @@ impl Maint {
             .store(thread_cpu_ns(), AtomicOrdering::Relaxed);
         self.stop();
         false
+    }
+
+    /// What an open owes its store: one of pieces and no partition is shaped
+    /// now, and what is due by its deletes is merged once it has been open
+    /// for a while (`open_plan`). Where nothing is due nothing is owed: a
+    /// store is not at rest while a plan is (`idle_now`).
+    pub(super) fn opened(&mut self) {
+        self.shape_if_read(true);
+        let op = self.op();
+        let due = self.opts.compact() && self.opts.merge_chains() && self.range_behind(usize::MAX);
+        drop(op);
+        self.open_plan =
+            due.then(|| std::time::Instant::now() + self.shared.second(OPEN_PLAN_AFTER));
     }
 
     /// The segment work past a panic of its own thread: nothing is landed,
