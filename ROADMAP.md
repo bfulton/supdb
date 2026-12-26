@@ -835,6 +835,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   have to be told that a chunk of it failed. Until then [a caller moves the file
   aside](docs/encryption.md#what-a-change-to-the-directory-does). Done when the
   open after such a failure makes the index again, held by a test.
+- **An index made again under a cipher gets its file at the next flush alone.**
+  The open makes a missing ordered index in memory, and its file is written with
+  the next manifest, so a store that is only read makes it again at every open,
+  reading every key of that segment. Done when such a store's second open makes
+  none (`Db::ord_rebuilt`), and `an_envelope_of_an_index_made_again_is_never_left_torn`
+  still passes.
 - **`crypt::encrypt` on every platform.** It is compiled on Unix alone. Done
   when it compiles and is tested off it.
 - **A breath that runs out.** A builder waits for the cache twenty milliseconds
