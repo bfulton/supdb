@@ -2043,8 +2043,7 @@ mod tests {
     fn residency_counts_every_page_a_range_touches_and_none_past_the_end() {
         let page = os_page_size();
         let len = 3 * page + 100;
-        let path =
-            std::env::temp_dir().join(format!("supdb-next-resident-pages-{}", std::process::id()));
+        let path = crate::scratch::path("resident-pages");
         std::fs::write(&path, vec![7u8; len]).unwrap();
         let m = MmapBytes::open_store(&path).unwrap();
         let sum: u64 = (0..len)
@@ -2095,8 +2094,7 @@ mod tests {
         let page = os_page_size();
         let pages = 512;
         let len = pages * page + 100;
-        let path =
-            std::env::temp_dir().join(format!("supdb-next-populate-pages-{}", std::process::id()));
+        let path = crate::scratch::path("populate-pages");
         let mut f = std::fs::File::create(&path).unwrap();
         for _ in 0..pages {
             f.write_all(&vec![9u8; page]).unwrap();
@@ -2149,8 +2147,7 @@ mod tests {
         struct Nothing;
         impl MapHeld for Nothing {}
         let page = os_page_size();
-        let name = format!("supdb-next-inside-a-page-{}", std::process::id());
-        let path = std::env::temp_dir().join(name);
+        let path = crate::scratch::path("inside-a-page");
         std::fs::write(&path, vec![7u8; 4 * page + 100]).unwrap();
         let f = std::fs::File::open(&path).unwrap();
         // SAFETY: the test's own file, written once above.
@@ -2208,7 +2205,7 @@ mod tests {
                 body[i * page + at] = 100;
             }
         }
-        let path = std::env::temp_dir().join(format!("supdb-next-touch-{}", std::process::id()));
+        let path = crate::scratch::path("touch");
         std::fs::write(&path, &body).unwrap();
         let m = MmapBytes::open_store(&path).unwrap();
         assert_eq!(m.touch(0, len), 22, "every page, the short last one too");

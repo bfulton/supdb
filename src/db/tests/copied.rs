@@ -7,7 +7,7 @@ use std::os::fd::AsRawFd;
 /// block past what keeps a checksum a chunk (`block::chunk_crcs`), settled:
 /// the directory and the segment's name.
 fn a_segment(tag: &str) -> (PathBuf, String) {
-    let dir = std::env::temp_dir().join(format!("supdb-next-copied-{tag}-{}", std::process::id()));
+    let dir = crate::scratch::path(&format!("copied-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         one_file: false,
@@ -44,7 +44,7 @@ fn values(k: u32) -> impl Iterator<Item = Vec<u8>> {
 /// `a_segment` with no checksums of its blocks, and what its writer says of
 /// them.
 fn a_segment_unsummed(tag: &str) -> (PathBuf, String, u32) {
-    let dir = std::env::temp_dir().join(format!("supdb-next-copied-{tag}-{}", std::process::id()));
+    let dir = crate::scratch::path(&format!("copied-{tag}"));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut opts = Options::default();
@@ -283,7 +283,7 @@ fn damaged(dir: PathBuf, name: String, sum: Option<u32>) {
 #[cfg(not(supdb_emulated))]
 #[test]
 fn a_copy_lies_where_the_files_huge_pages_do() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-copied-huge-{}", std::process::id()));
+    let dir = crate::scratch::path("copied-huge");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     for len in [5_000_123, 2 << 20, 300_000] {
@@ -384,10 +384,7 @@ fn a_refused_move(hole: bool) {
 #[test]
 fn a_names_syncs_failure_is_told_to_all_it_concerns() {
     for refused in [false, true] {
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-copied-names-{refused}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("copied-names-{refused}"));
         let _ = std::fs::remove_dir_all(&dir);
         let opts = Options {
             publish_in_background: false,
@@ -434,7 +431,7 @@ fn a_names_syncs_failure_is_told_to_all_it_concerns() {
 /// work, which would else find the ask at the end of its poll.
 #[test]
 fn an_ask_for_a_copy_wakes_the_segment_work() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-copied-wakes-{}", std::process::id()));
+    let dir = crate::scratch::path("copied-wakes");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         publish_in_background: false,
@@ -489,7 +486,7 @@ fn a_landings_copy_is_counted_as_a_copy_until_it_goes() {
 /// ask: each of its turns leaves theirs as it found it.
 #[test]
 fn an_ask_for_a_copy_leaves_the_options_asks() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-copied-byte-{}", std::process::id()));
+    let dir = crate::scratch::path("copied-byte");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         publish_in_background: false,
