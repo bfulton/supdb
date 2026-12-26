@@ -1273,7 +1273,7 @@ const MARKER_TRIES: usize = 4;
 /// for as long as it takes to write one small file: it is waited for that
 /// long many times over, and not for good.
 fn marker_excl(dir: &Path) -> Result<OsFile> {
-    let until = std::time::Instant::now() + MARKER_WAIT;
+    let until = std::time::Instant::now() + DIR_WAIT;
     loop {
         if let Some(d) = marker_excl_now(dir)? {
             return Ok(d);
@@ -1288,12 +1288,19 @@ fn marker_excl(dir: &Path) -> Result<OsFile> {
                 ),
             ));
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        dir_looked();
     }
 }
 
-/// How long `marker_excl` waits for its turn.
-const MARKER_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+/// How long an exclusive `flock` that another holds on a store's directory is
+/// waited for: by the writers of its marker (`marker_excl`), and by an open
+/// (`lock_dir`).
+const DIR_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The wait of one that found it held for its next look.
+fn dir_looked() {
+    std::thread::sleep(std::time::Duration::from_millis(5));
+}
 
 /// `marker_excl` where it is to be had at once, `None` where another holds
 /// it.
@@ -7274,30 +7281,29 @@ pub(crate) fn open_lock(path: impl AsRef<Path>) -> Result<File> {
 /// is held; or none where its filesystem locks no directory. Not held where
 /// another program holds it shared, as no store does: the store's `LOCK`,
 /// which its taker holds, then excludes alone until the lock is had
-/// (`StoreLock::ask_dir`). One another holds exclusive is the refusal: a
-/// store's whose `LOCK` was removed, or a program's, which nothing here
-/// tells apart.
+/// (`StoreLock::ask_dir`). One another holds exclusive is waited for
+/// (`DIR_WAIT`), since a program that sweeps old files away holds each
+/// directory so for as long as it reads it, as `systemd-tmpfiles` does under
+/// `/tmp`; and then it is the refusal: a store's whose `LOCK` was removed, or
+/// a program's, which nothing here tells apart.
 pub(crate) fn lock_dir(dir: &Path) -> Result<Option<(File, bool)>> {
+    use std::fs::TryLockError::{Error as Refused, WouldBlock};
     door("opens a directory");
     // A directory this process may write and not read is one it cannot open.
     let Ok(d) = OsFile::open(dir) else {
         return Ok(None);
     };
-    match d.try_lock() {
-        Ok(()) => Ok(Some((File::os(d), true))),
-        Err(std::fs::TryLockError::Error(_)) => Ok(None),
+    let until = std::time::Instant::now() + DIR_WAIT;
+    loop {
+        match d.try_lock() {
+            Ok(()) => return Ok(Some((File::os(d), true))),
+            Err(Refused(_)) => return Ok(None),
+            Err(WouldBlock) => {}
+        }
         // Given up at once: a store that kept it shared would keep a second
         // one from being told from a program.
-        Err(std::fs::TryLockError::WouldBlock) => match d.try_lock_shared() {
-            Err(std::fs::TryLockError::WouldBlock) => Err(Error::new(
-                ErrorKind::WouldBlock,
-                format!(
-                    "the directory of the store at {} is locked (flock): by another open of \
-                     the store, whose `LOCK` file was removed, or by another program",
-                    dir.display()
-                ),
-            )),
-            Err(std::fs::TryLockError::Error(_)) => Ok(None),
+        match d.try_lock_shared() {
+            Err(Refused(_)) => return Ok(None),
             // Asked once more, for an exclusive one given up in between.
             // Linux gives the shared one up where that is refused, and no
             // other system says so.
@@ -7306,9 +7312,23 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<Option<(File, bool)>> {
                 if !held {
                     let _ = d.unlock();
                 }
-                Ok(Some((File::os(d), held)))
+                return Ok(Some((File::os(d), held)));
             }
-        },
+            Err(WouldBlock) if std::time::Instant::now() >= until => {
+                return Err(Error::new(
+                    ErrorKind::WouldBlock,
+                    format!(
+                        "the directory of the store at {} is locked (flock): by another open of \
+                         the store, whose `LOCK` file was removed, or by another program",
+                        dir.display()
+                    ),
+                ));
+            }
+            Err(WouldBlock) => {}
+        }
+        #[cfg(test)]
+        tests::dir_found_locked(dir);
+        dir_looked();
     }
 }
 
@@ -9669,6 +9689,40 @@ pub(crate) mod tests {
             let (from, to) = m.swap_remove(i);
             std::fs::rename(from, to).unwrap();
         }
+    }
+
+    /// Locks other descriptions hold on a directory, each given up as soon as
+    /// an open of a store there has found it held (`lock_dir`).
+    static DIR_LOCKS: Mutex<Vec<(PathBuf, OsFile)>> = Mutex::new(Vec::new());
+
+    pub(super) fn dir_found_locked(dir: &Path) {
+        let mut l = DIR_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = l.iter().position(|(d, _)| d == dir) {
+            l.swap_remove(i).1.unlock().unwrap();
+        }
+    }
+
+    /// An exclusive lock on the store's directory that is given up while an
+    /// open waits for it, as a program that sweeps `/tmp` gives it up,
+    /// refuses no open: the lock is had, and it is the store's from there on.
+    #[test]
+    fn an_open_waits_for_a_directory_another_program_reads_locked() {
+        let d = dir("dir-swept");
+        std::fs::create_dir_all(&d).unwrap();
+        let sweeps = OsFile::open(&d).unwrap();
+        sweeps.lock().unwrap();
+        DIR_LOCKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((d.clone(), sweeps));
+        let (_held, exclusive) = lock_dir(&d).unwrap().expect("a filesystem that locks it");
+        assert!(exclusive, "taken for a shared one");
+        let met = |(at, _): &(PathBuf, OsFile)| *at == d;
+        let left = DIR_LOCKS.lock().unwrap().iter().any(met);
+        assert!(!left, "premise: the open met the lock");
+        let other = OsFile::open(&d).unwrap();
+        assert!(other.try_lock().is_err(), "the lock is not the store's");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// The sync of a marker's name goes through an open of the directory
@@ -12183,6 +12237,10 @@ pub(crate) mod tests {
     #[cfg(feature = "cipher")]
     fn a_forked_child_follows_no_cache_its_parent_left_under_a_handle() {
         let real = dir("left-forked");
+        // A `fork` is watched for from the first that asks: an open in a
+        // process that keeps stores, and here, where none may have been, a
+        // run of nonces.
+        drop(Nonces::new().unwrap());
         let held = Vault::create(&real, &cipher(1)).unwrap();
         assert!(held.vault().follows(), "the premise: it follows the room");
         let p = held.vault().pager().clone();
