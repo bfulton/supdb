@@ -53,12 +53,16 @@ fn twins(dir: &Path) -> Vec<String> {
 }
 
 fn reads(db: &Db, want: &BTreeMap<Vec<u8>, u64>, when: &str) {
-    let mut got: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
+    let mut model = want.iter().flat_map(|(k, &n)| (0..n).map(move |_| k));
     db.scan(b"", usize::MAX, |k: &[u8], _: &[u8]| {
-        *got.entry(k.to_vec()).or_default() += 1;
+        assert_eq!(
+            Some(k),
+            model.next().map(|k| k.as_slice()),
+            "{when}: the scan against the model"
+        );
     })
     .unwrap();
-    assert!(got == *want, "{when}: the scan against the model");
+    assert_eq!(model.next(), None, "{when}: past the scan's end");
     for (k, n) in want.iter().step_by(97) {
         assert_eq!(
             db.read_all(k, |_: &[u8]| {}).unwrap(),
@@ -79,7 +83,7 @@ fn reads(db: &Db, want: &BTreeMap<Vec<u8>, u64>, when: &str) {
 /// after it none.
 #[test]
 fn a_pair_of_one_id_opens_reads_and_stops_costing_once_one_retires() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-twin-ids-{}", std::process::id()));
+    let dir = crate::scratch::path("twin-ids");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut db = Db::create(&dir, opts()).unwrap();

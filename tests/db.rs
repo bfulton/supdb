@@ -3093,6 +3093,9 @@ fn a_runs_piece_carries_its_facts_wherever_it_is_finished() {
         Options {
             partition_on_flush: false,
             promote: false,
+            // At its landing, the merge held keeping one owed from its file
+            // (`tests/ords_behind.rs` has the crash before it).
+            ords_behind: false,
             ..opts.clone()
         },
     )
@@ -3327,6 +3330,8 @@ fn a_segment_whose_ordered_index_is_missing_or_damaged_rebuilds_it_at_open() {
     }
     db.commit().unwrap();
     db.flush().unwrap();
+    // The indexes are written behind the flush (`Options::ords_behind`).
+    db.settle().unwrap();
     let segs = seg_names(&d);
     let ords = ord_names(&d);
     assert_eq!(
@@ -3436,6 +3441,8 @@ fn a_blocks_first_segments_ordered_index_is_bound_to_the_row_it_wrote() {
     }
     db.commit().unwrap();
     db.flush().unwrap();
+    // The indexes are written behind the flushes (`Options::ords_behind`).
+    db.settle().unwrap();
     let (segs, ords) = (seg_names(&d), ord_names(&d));
     assert!(ords.len() >= 2, "premise: a piece beside the run: {segs:?}");
     assert!(
@@ -23836,8 +23843,8 @@ fn merge_holds_off_under_the_parked_writer(
 /// the pieces standing cost more than one table's share, the live table's
 /// top, the writer pays each seal the time its pieces take the merges, and
 /// past what two merges more give back it waits for them before it hands
-/// another (`Db::pieces_over`), and is woken by a landing; with no merge in
-/// flight nothing would retire a piece, and it goes on.
+/// another (`Db::pieces_over`), and is woken by a landing; with none in
+/// flight and none due nothing would retire a piece, and it goes on.
 ///
 /// With a piece at a time no wait sees out, at the allowance; with a piece
 /// that takes nothing, at what two merges give back past it, and there
@@ -24127,16 +24134,20 @@ fn the_writer_waits_through_the_plan_a_landing_is_owed() {
     piece(&mut db).unwrap();
     until("the fourth seal's plan", &|| db.merge_plan_waits());
     behind(&mut db, "after a seal's landing");
+    db.flush().unwrap();
     db.settle().unwrap();
 
-    // A merge's landing. The store is partitions now, and a seal leaves a
-    // piece in each: three seals' stand under the trigger, the fourth
-    // makes every range due, and the merge of the first is held in flight
-    // until the plan after it is held too.
+    // A merge's landing. The store is partitions now, with no piece over
+    // them, and a seal leaves one in each: three seals' stand under the
+    // trigger, the fourth makes every range due, and the merge of the first
+    // is held in flight until the plan after it is held too. A merge due
+    // before the fourth is one its writer asks for and waits on.
     for _ in 0..3 {
         piece(&mut db).unwrap();
         db.settle().unwrap();
     }
+    let (parts, pieces) = db.levels();
+    assert!(pieces <= 3 * parts, "the premise: {pieces} over {parts}");
     db.hold_merge_landing(true);
     piece(&mut db).unwrap();
     until("the first range's merge", &|| {
@@ -24200,16 +24211,21 @@ fn a_state_retired_while_the_writer_is_parked_is_freed_while_it_is_parked() {
         db.seal()
     };
     let until = |what: &str, f: &dyn Fn() -> bool| wait_for(what, f);
-    // Partitions, then three seals' pieces under the trigger and a fourth
-    // that makes every range due: the first range's merge held in flight.
+    // Partitions with no piece over them, then three seals' pieces under the
+    // trigger and a fourth that makes every range due: the first range's merge
+    // held in flight. A merge due before the fourth is one its writer asks for
+    // and waits on, which nobody here would let go.
     for _ in 0..5 {
         piece(&mut db).unwrap();
         db.settle().unwrap();
     }
+    db.flush().unwrap();
     for _ in 0..3 {
         piece(&mut db).unwrap();
         db.settle().unwrap();
     }
+    let (parts, pieces) = db.levels();
+    assert!(pieces <= 3 * parts, "the premise: {pieces} over {parts}");
     db.hold_merge_landing(true);
     piece(&mut db).unwrap();
     until("the first range's merge", &|| {
@@ -32543,7 +32559,11 @@ fn a_seal_handed_on_the_way_to_a_sleep_is_landed() {
     // state a look is owed for (`Maint::one_look`), so the loop is not at
     // rest where the hold lets it go and takes the seal at its next turn,
     // never past the flag.
-    let opts = common::files(common::options());
+    let opts = Options {
+        // An index owed keeps the loop from the sleep as a file's look does.
+        ords_behind: false,
+        ..common::files(common::options())
+    };
     // A sleep with no deadline is the controller's (`an_idle_store_sleeps_until_woken`):
     // elsewhere the loop keeps the memory look's clock, and a job read over
     // waits for the clock's next look, which the premise below would not

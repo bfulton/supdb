@@ -1,12 +1,6 @@
 //! The key index.
 //!
-//! Uppend spent 402 bytes per key to record ten 30-bit file offsets, against
-//! an information-theoretic floor of 3.75 bytes -- 107x, and the single
-//! largest reason it lost the space axis on shallow keys. The cause was
-//! structural: every key was handed a minimum block of eight position slots
-//! plus a 24-byte header whether it held ten positions or one.
-//!
-//! So the common case is inlined. A key whose values fit in one sealed extent
+//! The common case is inlined. A key whose values fit in one sealed extent
 //! -- which is every key in a shallow workload -- carries that extent inline
 //! and allocates nothing else. Only a key that outgrows one extent gets a
 //! spilled vector.
@@ -19,13 +13,15 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Ext {
+    /// The block's place in the file's table, or `INLINE`.
     pub block: u32,
+    /// Where in the block the run begins.
     pub off: u32,
+    /// The run's bytes.
     pub len: u32,
     /// Offset of the last record inside this extent. Without it, reading the
-    /// newest value means walking every record in the run -- 267 of them in
-    /// the deep shape, which is why read_last measured 105k/s against
-    /// Uppend's 363k. Four bytes buys an O(1) answer.
+    /// newest value means walking every record in the run. Four bytes buy an
+    /// O(1) answer.
     pub last: u32,
     /// How many records the run holds, with the top bit reserved as the
     /// tombstone flag (`Ext::TOMBSTONE`). Four more bytes per extent buy an
@@ -47,6 +43,7 @@ impl Ext {
     /// run as prefixed.
     pub const FIXED: u32 = 1 << 30;
 
+    /// Whether the run's values share one width (`FIXED`).
     #[inline]
     pub fn is_fixed(&self) -> bool {
         self.count & Ext::FIXED != 0
@@ -77,14 +74,13 @@ impl Ext {
 
     /// A `block` of this value means the run is INLINE: its bytes sit in the
     /// index record itself, after the extents, at `off` within that tail.
-    /// A read of such a run never consults the block table or a block --
-    /// two cache misses fewer per lookup at a million keys, which is what
-    /// the read lead needed past the arrangement ceiling.
-    /// Only the segment writer produces them; `Store` never does, and a
-    /// reader from before this extension errors on the block id rather
+    /// A read of such a run never consults the block table or a block, and
+    /// is spared their misses. Only the segment writer produces them, and a
+    /// reader that does not know the value errors on the block id rather
     /// than answering wrongly.
     pub const INLINE: u32 = u32::MAX;
 
+    /// Whether the run lies in its record (`INLINE`).
     #[inline]
     pub fn is_inline(&self) -> bool {
         self.block == Ext::INLINE
@@ -120,6 +116,8 @@ impl Ext {
         self.count & !(Ext::TOMBSTONE | Ext::FIXED)
     }
 
+    /// Whether the run supersedes every older value of its key
+    /// (`TOMBSTONE`).
     #[inline]
     pub fn is_tombstone(&self) -> bool {
         self.count & Ext::TOMBSTONE != 0
@@ -132,7 +130,9 @@ impl Ext {
 /// Either reads as `[Ext]`.
 #[derive(Clone, Copy, Debug)]
 pub enum Exts<'a> {
+    /// The record's extents, where they lie in the file.
     Borrowed(&'a [Ext]),
+    /// A compact record's one extent, rebuilt.
     One(Ext),
 }
 
@@ -162,13 +162,17 @@ impl PartialEq<&[Ext]> for Exts<'_> {
 /// Extents of a single key. Inline until the key needs more than one.
 #[derive(Clone, Debug, Default)]
 pub enum Extents {
+    /// No extent.
     #[default]
     None,
+    /// One, inline.
     One(Ext),
+    /// Two or more.
     Many(Vec<Ext>),
 }
 
 impl Extents {
+    /// Add an extent after those there.
     pub fn push(&mut self, e: Ext) {
         match self {
             Extents::None => *self = Extents::One(e),
@@ -177,6 +181,7 @@ impl Extents {
         }
     }
 
+    /// The extents, in the order they were added.
     pub fn as_slice(&self) -> &[Ext] {
         match self {
             Extents::None => &[],

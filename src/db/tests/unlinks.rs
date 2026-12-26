@@ -6,7 +6,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-unlinks-{name}-{}", std::process::id()));
+    let d = crate::scratch::path(&format!("unlinks-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -107,6 +107,11 @@ fn every_kind_of_retired_file_whose_unlink_fails_is_removed_later() {
         let what = format!("{word}, on a thread {background}");
         let d = scratch(&format!("{word}{background}"));
         let mut model = BTreeMap::new();
+        if !background {
+            // The next try is this test's to make due, and no landing's
+            // before it, however long the rounds take.
+            SECOND.set(Some(std::time::Duration::from_secs(3600)));
+        }
         let mut db = Db::create(&d, opts(background)).unwrap();
         fail(&d, word, 1);
         // A run of ordered ingest first, whose temp name its landing
@@ -263,6 +268,7 @@ fn owed_unlinks_are_few_a_turn_wait_longer_and_never_take_a_live_name() {
 fn a_store_asleep_wakes_for_the_unlink_it_owes() {
     let d = scratch("asleep");
     let mut model = BTreeMap::new();
+    SECOND.set(Some(std::time::Duration::from_millis(200)));
     let mut db = Db::create(
         &d,
         Options {

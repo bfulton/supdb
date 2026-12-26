@@ -135,7 +135,7 @@ pub struct Cut {
     /// ones.
     data: HashMap<Id, (Vec<u8>, Option<Vec<u8>>)>,
     /// The sectors written over since each file's last sync (`Over`).
-    over: HashMap<Id, Vec<Over>>,
+    over: HashMap<Id, Overs>,
     /// Where each directory stands, by identity: one renamed since its
     /// parent's sync is laid under its old name with what its syncs covered.
     at: HashMap<Id, PathBuf>,
@@ -155,7 +155,31 @@ pub enum Mode {
     Drop,
     /// What a sync covered, and of the rest what the seed's draws keep.
     Tear(u64),
+    /// `Tear`, with a manifest slot whose bytes no sync has covered drawn
+    /// again until it is torn (`tears_slot`): a matrix that is for a torn
+    /// slot meets one at every such cut, and not where a draw falls so.
+    TearSlot(u64),
 }
+
+impl Mode {
+    /// The draws of a tear: each seed's its own. A seed with its low bit
+    /// set, as this once was, is its neighbour's, so that two tears of a
+    /// cut under seeds side by side were one tear made twice.
+    fn draws(self) -> Option<Rng> {
+        match self {
+            Mode::Drop => None,
+            Mode::Tear(seed) | Mode::TearSlot(seed) => Some(Rng(seed << 1 | 1)),
+        }
+    }
+
+    fn tears_slot(self) -> bool {
+        matches!(self, Mode::TearSlot(_))
+    }
+}
+
+/// The draws of one slot under `Mode::TearSlot`. A slot whose change is
+/// inside one sector has no torn state, and is laid as the last drew it.
+const SLOT_DRAWS: usize = 64;
 
 /// A sync the layer is to take as not made, for a control: the call's
 /// name and path, and the count of such calls before it in the session.
@@ -267,8 +291,14 @@ pub type Hook = Arc<dyn Fn(&str, &Path) + Send + Sync>;
 pub type AfterHook = Arc<dyn Fn(&str, &Path, Option<i32>, c_int) + Send + Sync>;
 
 /// A sector as it stood before a write went over it: the session's ticket
-/// then, the sector's number and its bytes.
-type Over = (u64, usize, Vec<u8>);
+/// then and its bytes.
+type Over = (u64, Vec<u8>);
+
+/// A file's sectors written over since its last sync, by the sector's
+/// number, each one's states in the order they were kept. By sector, since
+/// a write looks its own sectors up under the layer's one lock: over one
+/// list of a file's, a test that wrote many held every other test up.
+type Overs = HashMap<usize, Vec<Over>>;
 
 /// The states of one sector kept between two syncs of its file.
 const KEPT_OVER: usize = 4;
@@ -281,7 +311,7 @@ struct Sess {
     /// kept while a cut may still lay a name of it.
     gone: HashMap<Id, Vec<u8>>,
     /// The sectors written over since each file's last sync.
-    over: HashMap<Id, Vec<Over>>,
+    over: HashMap<Id, Overs>,
     steps: u64,
     cut_at: Option<u64>,
     cut: Option<Cut>,
@@ -864,14 +894,17 @@ fn keep_over(fd: c_int, at: Option<i64>, n: usize) {
             let n = o.len().min(SECTOR);
             old[..n].copy_from_slice(&o[..n]);
         }
-        if b == old || kept.iter().any(|o| o.1 == sector && o.2 == b) {
+        if b == old {
             continue;
         }
-        if kept.iter().filter(|o| o.1 == sector).count() >= KEPT_OVER {
-            let first = kept.iter().position(|o| o.1 == sector).unwrap();
-            kept.remove(first);
+        let states = kept.entry(sector).or_default();
+        if states.iter().any(|o| o.1 == b) {
+            continue;
         }
-        kept.push((t, sector, b));
+        if states.len() >= KEPT_OVER {
+            states.remove(0);
+        }
+        states.push((t, b));
     }
 }
 
@@ -1448,7 +1481,10 @@ fn on_sync_answered(fd: c_int, what: &str, real: impl FnOnce() -> c_long) -> c_l
                     s.ticks.insert(Key::File(id), ticket);
                     s.images.insert(id, bytes);
                     if let Some(v) = s.over.get_mut(&id) {
-                        v.retain(|o| o.0 > ticket);
+                        v.retain(|_, states| {
+                            states.retain(|o| o.0 > ticket);
+                            !states.is_empty()
+                        });
                     }
                 }
             }
@@ -2718,16 +2754,13 @@ impl Session {
             assert_eq!(s.roots.len(), 1, "one root to lay");
             (s.cut.take().expect("a cut was taken"), s.roots[0].clone())
         });
-        let mut rng = match mode {
-            Mode::Drop => None,
-            Mode::Tear(seed) => Some(Rng(seed | 1)),
-        };
+        let mut rng = mode.draws();
         enter(|| {
             lay_at(
                 &cut,
                 &root,
                 to,
-                &mut rng,
+                (&mut rng, mode.tears_slot()),
                 &mut HashMap::new(),
                 &mut Vec::new(),
             )
@@ -2822,16 +2855,14 @@ impl Session {
             let mut st = state();
             let s = st.sessions[self.sid].as_mut().expect("the session is open");
             let cut = s.cut.take().expect("a cut was taken");
-            let mut rng = match mode {
-                Mode::Drop => None,
-                Mode::Tear(seed) => Some(Rng(seed | 1)),
-            };
+            let mut rng = mode.draws();
             let mut lost = Vec::new();
             let mut torn = Vec::new();
             for r in s.roots.clone() {
                 clear(&r);
                 let mut done: HashMap<Id, PathBuf> = HashMap::new();
-                lay_at(&cut, &r, &r, &mut rng, &mut done, &mut torn);
+                let draws = (&mut rng, mode.tears_slot());
+                lay_at(&cut, &r, &r, draws, &mut done, &mut torn);
                 // The names the cut found that the laid state lacks.
                 if let Some(present) = cut.dirs.get(&r).and_then(|v| v.last()) {
                     let laid = list(&r);
@@ -2919,12 +2950,13 @@ fn clear(d: &Path) {
     }
 }
 
-/// The state of the watched directory `d` laid at `to`.
+/// The state of the watched directory `d` laid at `to`, by the draws of a
+/// tear and whether it tears a slot (`Mode::TearSlot`).
 fn lay_at(
     cut: &Cut,
     d: &Path,
     to: &Path,
-    rng: &mut Option<Rng>,
+    (rng, slot): (&mut Option<Rng>, bool),
     done: &mut HashMap<Id, PathBuf>,
     torn: &mut Vec<String>,
 ) {
@@ -2944,7 +2976,7 @@ fn lay_at(
                 cut,
                 &stood.unwrap_or_else(|| d.join(name)),
                 &p,
-                rng,
+                (rng, slot),
                 done,
                 torn,
             );
@@ -2957,9 +2989,19 @@ fn lay_at(
         let (synced, present) = cut.data.get(&e.id).cloned().unwrap_or_default();
         let bytes = match (rng.as_mut(), present) {
             (Some(r), Some(present)) if present != synced => {
-                let over = cut.over.get(&e.id).map_or(&[][..], |v| v);
-                let b = tear(&synced, &present, over, r);
-                if b != synced && b != present {
+                let none = Overs::new();
+                let over = cut.over.get(&e.id).unwrap_or(&none);
+                let mut b = tear(&synced, &present, over, r);
+                let whole = |b: &[u8]| b == synced || b == present;
+                if slot && (name == "manifest" || name == "manifest.alt") {
+                    for _ in 1..SLOT_DRAWS {
+                        if !whole(&b) {
+                            break;
+                        }
+                        b = tear(&synced, &present, over, r);
+                    }
+                }
+                if !whole(&b) {
                     torn.push(name.to_string_lossy().into_owned());
                 }
                 b
@@ -3031,7 +3073,7 @@ impl Given {
 }
 
 /// One state of a file between its synced bytes and its present ones.
-fn tear(synced: &[u8], present: &[u8], over: &[Over], r: &mut Rng) -> Vec<u8> {
+fn tear(synced: &[u8], present: &[u8], over: &Overs, r: &mut Rng) -> Vec<u8> {
     let (given, whole) = Given::drawn(synced, present, r);
     let len = match whole.unwrap_or_else(|| r.below(2) == 0) {
         true => present.len(),
@@ -3050,10 +3092,10 @@ fn tear(synced: &[u8], present: &[u8], over: &[Over], r: &mut Rng) -> Vec<u8> {
     while i < len {
         let a = at(synced, i);
         let b = at(present, i);
-        let between: Vec<&Over> = over.iter().filter(|o| o.1 == i / SECTOR).collect();
+        let between = over.get(&(i / SECTOR)).map_or(&[][..], |v| v);
         let by_sector = matches!(given, Given::Sectors);
         let pick = if by_sector && !between.is_empty() && r.below(3) == 0 {
-            between[r.below(between.len())].2.clone()
+            between[r.below(between.len())].1.clone()
         } else if a == b {
             a
         } else if given.gives(i / SECTOR, r) {

@@ -1,7 +1,7 @@
 //! Where a reader's bytes come from.
 //!
-//! The read path used to take `&Mmap` and hand back `&[Ext]` borrowed straight
-//! out of it. That borrow is the entire point of `flatindex` -- an index that
+//! Over a mapping the read path hands back `&[Ext]` borrowed straight out of
+//! the file. That borrow is the entire point of `flatindex` -- an index that
 //! is *addressed* where it lies rather than decoded -- and it is the thing a
 //! byte-source abstraction is most likely to destroy, because the obvious
 //! trait ("give me these bytes in this buffer") forces a copy on every path
@@ -128,6 +128,7 @@ pub trait Bytes {
     /// Total length of the object.
     fn len(&self) -> u64;
 
+    /// Whether the object holds no byte.
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -608,6 +609,8 @@ enum Own {
 #[cfg(not(target_family = "wasm"))]
 struct Mapped {
     map: memmap2::Mmap,
+    /// Memory whose file has since been put in its place (`file_over`).
+    filed: std::sync::atomic::AtomicBool,
     /// What a mapping of part of a file holds on for as long as it stands
     /// (`MmapBytes::from_map_held`), behind `map` and so dropped once the
     /// mapping has gone. Beside the kind and no kind of its own: a mapped
@@ -621,7 +624,11 @@ struct Mapped {
 /// store kept in one file holds a file's room by it, so the room is not
 /// given to another file under a reader (`db::onefile`).
 #[cfg(not(target_family = "wasm"))]
-pub(crate) trait MapHeld: Send + Sync {}
+pub(crate) trait MapHeld: Send + Sync {
+    /// The memory mapped is a file's pages from here (`MmapBytes::file_over`),
+    /// asked once, while its readers stand.
+    fn filed(&self) {}
+}
 
 // SAFETY: the pointer is into a mapping `own` keeps for the value's life,
 // read-only through this type; a mapped file is `Send + Sync` and so is a
@@ -1011,6 +1018,24 @@ impl MmapBytes {
         false
     }
 
+    /// Whether what is lent is memory with no file behind it (`from_memory`).
+    pub(crate) fn no_file(&self) -> bool {
+        let filed = |m: &Mapped| m.filed.load(std::sync::atomic::Ordering::Acquire);
+        self.fileless && !matches!(&self.own, Own::Map(m) if filed(m))
+    }
+
+    /// A mapping's bytes whole, of memory with no file behind it.
+    pub(crate) fn whole(&self) -> &[u8] {
+        debug_assert!(self.fileless, "memory of the store's own");
+        // SAFETY: `ptr` and `lend` are the mapping `own` keeps, which nothing
+        // writes.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.lend as usize) }
+    }
+
+    pub(crate) fn len_whole(&self) -> usize {
+        self.lend as usize
+    }
+
     /// `charge` kept for as long as the copy stands, where one does.
     pub(crate) fn charge_copy(&self, charge: &std::sync::Arc<dyn MapHeld>) {
         #[cfg(target_os = "linux")]
@@ -1049,8 +1074,54 @@ impl MmapBytes {
             let Some(b) = file.take() else {
                 return;
             };
+            *file = MmapBytes::move_over(self.ptr, b);
+        }
+    }
+
+    /// The file at `path`, which holds what this memory does and is synced,
+    /// put in the memory's place under every borrow into it and every
+    /// mapping that shares it, as `file_back` puts a copy's, and advised for
+    /// reads far apart where `random`: the memory stands where the file does
+    /// not open or the kernel refuses. Opened by its name, the handle it was
+    /// written through being no reader's: the name is one this store alone
+    /// gave, once, and no file a store names changes.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn file_over(&self, path: &std::path::Path, random: bool) -> Result<()> {
+        let Own::Map(own) = &self.own else {
+            return Ok(());
+        };
+        let (file, map) = MmapBytes::store_map(path)?;
+        if !self.no_file() || map.len() != own.map.len() {
+            return Err(std::io::Error::other("no memory of the file's length"));
+        }
+        if random {
+            let _ = map.advise(memmap2::Advice::Random);
+        }
+        let b = Behind {
+            file,
+            map,
+            charge: None,
+        };
+        if MmapBytes::move_over(self.ptr, b).is_none() {
+            own.filed.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(held) = &own._hold {
+                held.filed();
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn file_over(&self, _: &std::path::Path, _: bool) -> Result<()> {
+        Ok(())
+    }
+
+    /// `b`'s mapping moved to `ptr`, over as many bytes of memory that hold
+    /// what it does (`file_back`); handed back where the memory stands.
+    #[cfg(target_os = "linux")]
+    fn move_over(ptr: *const u8, b: Behind) -> Option<Behind> {
+        {
             let (from, len) = (b.map.as_ptr() as *mut libc::c_void, b.map.len());
-            let to = self.ptr as *mut libc::c_void;
+            let to = ptr as *mut libc::c_void;
             #[cfg(test)]
             let refused = MOVE_REFUSED.take();
             #[cfg(not(test))]
@@ -1082,13 +1153,12 @@ impl MmapBytes {
             };
             if at != libc::MAP_FAILED {
                 std::mem::forget(b.map);
-                return;
+                return None;
             }
             // SAFETY: a question of the range, which writes nothing: `ENOMEM`
             // where part of it is mapped by nothing.
             if unsafe { libc::msync(to, len, libc::MS_ASYNC) } == 0 {
-                *file = Some(b);
-                return;
+                return Some(b);
             }
             use std::os::fd::AsRawFd;
             // SAFETY: never over a mapping that stands there: the range is
@@ -1110,6 +1180,7 @@ impl MmapBytes {
                 );
                 std::process::abort();
             }
+            None
         }
     }
 
@@ -1118,7 +1189,11 @@ impl MmapBytes {
     /// every page is in memory, and the asks a reader makes ahead of its
     /// reads are not made. `open` tells the two apart.
     pub fn from_map(map: memmap2::Mmap) -> MmapBytes {
-        MmapBytes::over(std::sync::Arc::new(Mapped { map, _hold: None }))
+        MmapBytes::over(std::sync::Arc::new(Mapped {
+            map,
+            filed: Default::default(),
+            _hold: None,
+        }))
     }
 
     /// All of a mapped file, lent on the bounds check alone.
@@ -1137,11 +1212,16 @@ impl MmapBytes {
     }
 
     /// Memory no file is behind, read as a mapped file is, and never told
-    /// to drop its pages: they are the only copy there is.
-    pub(crate) fn from_memory(map: memmap2::Mmap) -> MmapBytes {
+    /// to drop its pages: they are the only copy there is. With `held`, where
+    /// it is given, kept until the mapping has gone.
+    pub(crate) fn from_memory(map: memmap2::Mmap, held: Option<Box<dyn MapHeld>>) -> MmapBytes {
         MmapBytes {
             fileless: true,
-            ..MmapBytes::from_map(map)
+            ..MmapBytes::over(std::sync::Arc::new(Mapped {
+                map,
+                filed: Default::default(),
+                _hold: held,
+            }))
         }
     }
 
@@ -1181,6 +1261,7 @@ impl MmapBytes {
     pub(crate) fn from_map_held(map: memmap2::Mmap, held: Box<dyn MapHeld>) -> MmapBytes {
         MmapBytes::over(std::sync::Arc::new(Mapped {
             map,
+            filed: Default::default(),
             _hold: Some(held),
         }))
     }
@@ -1418,6 +1499,80 @@ impl MmapBytes {
     }
 }
 
+/// What the kernel's count (`mincore`) may say of the `len` mapped bytes at
+/// `p` once the bytes of `touched`, offsets in them, have been written and no
+/// others: no fewer than the pages touched, and no more than the kernel may
+/// have mapped with them. A kernel that hands out larger pages unasked maps a
+/// whole one, at a multiple of its size, at the touch of a byte in it: around
+/// the bytes touched here, and over an end of the block that lies inside one,
+/// which a touch of the mapping beside it brings. Where the kernel is not
+/// asked every byte is taken as there.
+#[cfg(test)]
+pub(crate) fn may_be_resident(
+    p: *const u8,
+    len: usize,
+    touched: std::ops::Range<usize>,
+) -> std::ops::RangeInclusive<usize> {
+    if !cfg!(target_os = "linux") {
+        return len..=len;
+    }
+    let page = os_page_size();
+    may_come(p as usize, len, touched, page, large_page(page))
+}
+
+/// `may_be_resident` of pages of `page` bytes under a kernel whose largest
+/// page unasked is `large`.
+#[cfg(test)]
+fn may_come(
+    p: usize,
+    len: usize,
+    touched: std::ops::Range<usize>,
+    page: usize,
+    large: usize,
+) -> std::ops::RangeInclusive<usize> {
+    let (from, to) = (p + touched.start, p + touched.end);
+    let (mut least, mut most) = (0, 0);
+    for at in (p..p + len).step_by(page) {
+        let there = |a: usize, n: usize| from < to && a < to && from < a + n;
+        let whole = at / large * large;
+        least += usize::from(there(at, page));
+        most += usize::from(there(whole, large) || whole < p || whole + large > p + len);
+    }
+    least * page..=most * page
+}
+
+/// The largest page this kernel may map at a touch of memory nobody advised:
+/// of the sizes it lists, the largest that is `always`, or that is `inherit`
+/// where the setting for all is; and `page` where none is.
+#[cfg(test)]
+fn large_page(page: usize) -> usize {
+    let at = std::path::Path::new("/sys/kernel/mm/transparent_hugepage");
+    let is = |f: std::path::PathBuf, what: &str| {
+        std::fs::read_to_string(f).is_ok_and(|s| s.contains(&format!("[{what}]")))
+    };
+    let all = is(at.join("enabled"), "always");
+    let mut sizes: Vec<usize> = Vec::new();
+    let mut listed = false;
+    for e in std::fs::read_dir(at).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let kb = name.to_str().and_then(|n| {
+            let kb = n.strip_prefix("hugepages-")?.strip_suffix("kB")?;
+            kb.parse::<usize>().ok()
+        });
+        let Some(kb) = kb else { continue };
+        listed = true;
+        let enabled = || e.path().join("enabled");
+        if is(enabled(), "always") || all && is(enabled(), "inherit") {
+            sizes.push(kb << 10);
+        }
+    }
+    // A kernel from before the list has the one size, and the one setting.
+    if !listed && all {
+        sizes.push(2 << 20);
+    }
+    sizes.into_iter().max().unwrap_or(page).max(page)
+}
+
 /// The system's page size.
 #[cfg(not(target_family = "wasm"))]
 pub fn os_page_size() -> usize {
@@ -1577,7 +1732,7 @@ impl Bytes for MmapBytes {
             p.forget(off, len);
             return;
         }
-        if self.fileless {
+        if self.no_file() {
             return;
         }
         // A copy's pages are the only ones there are until the file is in
@@ -1683,7 +1838,7 @@ impl Bytes for MmapBytes {
         Some(pages.iter().filter(|&&p| p).count() as f64 / pages.len() as f64)
     }
     fn advise_dontneed(&self) {
-        if self.fileless {
+        if self.no_file() {
             return;
         }
         // As `advise_dontneed_range`.
@@ -1807,6 +1962,35 @@ pub(crate) fn wait_for(what: &str, done: impl FnMut() -> bool) {
 mod tests {
     use super::*;
 
+    /// What may be resident is the run touched, out to the ends of the large
+    /// pages it lies in, and the large pages over the block's own ends, never
+    /// past the block; with no large page, the pages touched.
+    #[test]
+    fn what_may_be_resident_is_the_large_pages_that_meet_a_touch_or_an_end() {
+        const P: usize = 4096;
+        let at = |first: usize, pages: usize, touched: std::ops::Range<usize>, large: usize| {
+            let may = may_come(
+                (64 + first) * P,
+                pages * P,
+                touched.start * P..touched.end * P,
+                P,
+                large * P,
+            );
+            (may.start() / P, may.end() / P)
+        };
+        assert_eq!(at(0, 45, 0..3, 1), (3, 3), "small pages alone");
+        assert_eq!(at(1, 45, 0..0, 1), (0, 0));
+        assert_eq!(at(0, 48, 0..0, 4), (0, 0), "no end inside one");
+        assert_eq!(at(0, 48, 0..3, 4), (3, 4), "out to its end");
+        assert_eq!(at(0, 48, 5..6, 4), (1, 4));
+        assert_eq!(at(0, 48, 3..5, 4), (2, 8), "a run over two");
+        assert_eq!(at(1, 47, 0..0, 4), (0, 3), "the first end");
+        assert_eq!(at(0, 45, 0..0, 4), (0, 1), "and the last");
+        assert_eq!(at(2, 45, 0..3, 4), (3, 9), "a touch and both ends");
+        assert_eq!(at(0, 48, 0..1, 512), (1, 48), "never past the block");
+        assert_eq!(at(0, 48, 0..48, 4), (48, 48));
+    }
+
     /// The pages an advice covers begin and end at pages of the address
     /// space, whatever the mapping's bytes begin at: with pages of 64 KiB,
     /// a part of a file that begins 4096 bytes into one.
@@ -1859,8 +2043,7 @@ mod tests {
     fn residency_counts_every_page_a_range_touches_and_none_past_the_end() {
         let page = os_page_size();
         let len = 3 * page + 100;
-        let path =
-            std::env::temp_dir().join(format!("supdb-next-resident-pages-{}", std::process::id()));
+        let path = crate::scratch::path("resident-pages");
         std::fs::write(&path, vec![7u8; len]).unwrap();
         let m = MmapBytes::open_store(&path).unwrap();
         let sum: u64 = (0..len)
@@ -1911,8 +2094,7 @@ mod tests {
         let page = os_page_size();
         let pages = 512;
         let len = pages * page + 100;
-        let path =
-            std::env::temp_dir().join(format!("supdb-next-populate-pages-{}", std::process::id()));
+        let path = crate::scratch::path("populate-pages");
         let mut f = std::fs::File::create(&path).unwrap();
         for _ in 0..pages {
             f.write_all(&vec![9u8; page]).unwrap();
@@ -1965,8 +2147,7 @@ mod tests {
         struct Nothing;
         impl MapHeld for Nothing {}
         let page = os_page_size();
-        let name = format!("supdb-next-inside-a-page-{}", std::process::id());
-        let path = std::env::temp_dir().join(name);
+        let path = crate::scratch::path("inside-a-page");
         std::fs::write(&path, vec![7u8; 4 * page + 100]).unwrap();
         let f = std::fs::File::open(&path).unwrap();
         // SAFETY: the test's own file, written once above.
@@ -2024,7 +2205,7 @@ mod tests {
                 body[i * page + at] = 100;
             }
         }
-        let path = std::env::temp_dir().join(format!("supdb-next-touch-{}", std::process::id()));
+        let path = crate::scratch::path("touch");
         std::fs::write(&path, &body).unwrap();
         let m = MmapBytes::open_store(&path).unwrap();
         assert_eq!(m.touch(0, len), 22, "every page, the short last one too");

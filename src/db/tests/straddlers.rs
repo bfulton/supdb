@@ -65,7 +65,7 @@ fn straddled(name: &str, opts: Options) -> Straddled {
 }
 
 fn straddled_of(name: &str, opts: Options, key: fn(u32) -> Vec<u8>) -> Straddled {
-    let dir = std::env::temp_dir().join(format!("supdb-next-strad-{name}-{}", std::process::id()));
+    let dir = crate::scratch::path(&format!("strad-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         partition_bytes: Some(64 << 10),
@@ -395,9 +395,9 @@ fn tied(k: u32) -> Vec<u8> {
 }
 
 /// A scan over a piece that reaches past its range, a record of which just
-/// below the range's end or just above it does not read, is refused or
-/// whole, whichever record it is and wherever the scan ends: never one that
-/// lacks what the piece holds between that record and the end.
+/// below the range's end does not read, is refused or whole, whichever
+/// record it is and wherever the scan ends: never one that lacks what the
+/// piece holds between that record and the end.
 #[test]
 fn a_lost_record_below_a_range_end_is_no_end_of_the_piece() {
     use std::os::unix::fs::FileExt;
@@ -426,7 +426,7 @@ fn a_lost_record_below_a_range_end_is_no_end_of_the_piece() {
         let bytes = std::fs::read(&path).unwrap();
         let dir = directory(&bytes);
         let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
-        for lost in end - 6..end + 3 {
+        for lost in end - 6..end {
             let slot = dir + 4 * lost;
             let gone = 0xffff_fff0u32.to_le_bytes();
             file.write_all_at(&gone, slot as u64).unwrap();

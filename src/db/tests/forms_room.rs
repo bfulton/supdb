@@ -17,10 +17,7 @@ pub(super) fn room_to_build(mut opts: Options) -> Options {
 }
 
 fn store(name: &str) -> (PathBuf, Db) {
-    let d = std::env::temp_dir().join(format!(
-        "supdb-next-forms-room-{name}-{}",
-        std::process::id()
-    ));
+    let d = crate::scratch::path(&format!("forms-room-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     let mut db = Db::create(
         &d,

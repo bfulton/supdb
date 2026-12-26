@@ -152,14 +152,13 @@ impl Reader {
         (e.at <= bound && !matches!(*e.form, Cached::Wide(_))).then(|| e.form.clone())
     }
 
-    /// PROTOTYPE: the scan over partitions and everything above them,
-    /// block by block: a cached copy is walked, a clean block is walked in
-    /// the partition, a sparse one with its deltas, and a block not yet
-    /// seen is built first.
-    /// A walk stops short of its limit at the store's end, or at a window
-    /// cut short of its sources (`Overlay::cut`), where it says so
-    /// (`FormsState::walk_cut`) and the scan goes on above the window's
-    /// last key (`scan_blocks_resumed`).
+    /// The scan over partitions and everything above them, block by block: a
+    /// cached copy is walked, a clean block is walked in the partition, a
+    /// sparse one with its deltas, and a block not yet seen is built first. A
+    /// walk stops short of its limit at the store's end, or at a window cut
+    /// short of its sources (`Overlay::cut`), where it says so
+    /// (`FormsState::walk_cut`) and the scan goes on above the window's last
+    /// key (`scan_blocks_resumed`).
     pub(super) fn scan_blocks<F: FnMut(&[u8], &[u8])>(
         &self,
         from: &[u8],
@@ -931,8 +930,8 @@ impl Reader {
         }
     }
 
-    /// PROTOTYPE: the cache's blocks by kind, for a measurement: clean,
-    /// sparse, copies, wide.
+    /// The cache's blocks by kind, for a measurement: clean, sparse, copies,
+    /// wide.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_kinds(&self) -> (usize, usize, usize, usize) {
@@ -1014,8 +1013,8 @@ impl Reader {
         drop(op);
     }
 
-    /// PROTOTYPE: the cache's size, for a measurement: blocks held and
-    /// bytes of keys and values in them.
+    /// The cache's size, for a measurement: blocks held and bytes of keys and
+    /// values in them.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_size(&self) -> (usize, usize) {
@@ -1143,6 +1142,7 @@ impl Reader {
 
     /// The bytes this handle's block cache holds in the blocks it has built,
     /// which its budget (`Options::scan_cache_bytes`) is of.
+    #[doc(hidden)]
     pub fn block_cache_bytes(&self) -> usize {
         let _e = self.entered_home();
         self.fs().cache_bytes.get()
@@ -1158,8 +1158,8 @@ impl Reader {
         self.cache_binds()
     }
 
-    /// PROTOTYPE: the most bytes any one built block holds, the slack a
-    /// budget allows since the block in hand is never shed.
+    /// The most bytes any one built block holds, the slack a budget allows
+    /// since the block in hand is never shed.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_largest(&self) -> usize {
@@ -1186,8 +1186,8 @@ impl Reader {
         )
     }
 
-    /// PROTOTYPE: how many blocks the cache holds as wide, for a test to
-    /// hold the count that makes one to its definition.
+    /// How many blocks the cache holds as wide, for a test to hold the count
+    /// that makes one to its definition.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn block_cache_wide(&self) -> usize {
@@ -1208,6 +1208,7 @@ impl Reader {
     /// owner reached, so `census_cap` is a figure to hold against the
     /// allocator's bytes in use; what it leaves out is the segment work's
     /// own, the threads' stacks and every handle but this one.
+    #[doc(hidden)]
     pub fn memory_census(&self) -> Vec<(String, u64)> {
         self.memory_census_with(&[])
     }
@@ -1221,6 +1222,7 @@ impl Reader {
     /// and of its ordered index resident. It takes the writer's upkeep home
     /// as the census does, so it is read where a pass is not timed, or
     /// where the pass it precedes is a probe's.
+    #[doc(hidden)]
     pub fn forms_by_partition(&self) -> Vec<String> {
         self.await_landing();
         let _e = self.entered_home();
@@ -1431,6 +1433,11 @@ impl Reader {
                 room.merged_pieces.load(AtomicOrdering::Relaxed),
             );
             put(&mut out, "room_piece_took_ns_n", room.piece_ns());
+            put(
+                &mut out,
+                "room_piece_asks_n",
+                room.plan_asks.load(AtomicOrdering::Relaxed),
+            );
             put(&mut out, "room_piece_bytes_n", room.piece_estimate());
             put(&mut out, "room_piece_const_n", room.piece_bytes);
             put(&mut out, "room_pieces_n", pieces_standing(&st.segs) as u64);
@@ -2028,11 +2035,11 @@ impl Reader {
     /// The merge over every source, a partition's range after another's: one
     /// cursor walking the disjoint partitions in order, one cursor for each
     /// piece over the range the walk is in, and the unsealed snapshot with
-    /// each key's entries in hand. Every cursor's key
-    /// is resolved once per emitted key. Sources are ordered oldest to
-    /// newest -- the partition, level 0 oldest first, the frozen memtables
-    /// oldest first, the live one -- and a tombstone in the newest source
-    /// that holds the key cuts everything older, as in `read_all`.
+    /// each key's entries in hand. Every cursor's key is resolved once per
+    /// emitted key. Sources are ordered oldest to newest -- the partition,
+    /// level 0 oldest first, the frozen memtables oldest first, the live one
+    /// -- and a tombstone in the newest source that holds the key cuts
+    /// everything older, as in `read_all`.
     ///
     /// Under `STOPS`, which a walk of a store under a cipher asks for, it
     /// ends at a key as well once it has passed `SCAN_REST_BYTES` of
@@ -2676,7 +2683,8 @@ impl Reader {
 
     /// A test's: the seals waiting now at a hold of `Db::hold_seal_landing`,
     /// each having written nothing, or of `Db::hold_seal_sync`, each with its
-    /// segments in place and unsynced. A handle's, and so the writer's: a test
+    /// segments in place and unsynced, and the segment work at one of
+    /// `Db::hold_ords_behind`. A handle's, and so the writer's: a test
     /// whose writer closes a run at the hold reads it from a thread beside
     /// it.
     #[cfg(feature = "testing")]

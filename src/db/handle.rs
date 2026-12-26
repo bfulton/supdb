@@ -699,10 +699,10 @@ impl<const N: usize> Counts<N> {
 pub(super) type NestedOf = (u64, usize, usize);
 
 pub(super) struct FormsState {
-    /// PROTOTYPE: the block cache's table for each segment, by position
-    /// in `segs`, made on first use and dropped whenever the segments
-    /// change. One load finds a block; nothing is hashed. This handle's
-    /// own: a reader handle has tables of its own over the same segments.
+    /// The block cache's table for each segment, by position in `segs`, made
+    /// on first use and dropped whenever the segments change. One load finds
+    /// a block; nothing is hashed. This handle's own: a reader handle has
+    /// tables of its own over the same segments.
     pub(super) tables: std::cell::RefCell<Vec<std::cell::RefCell<Option<BlockTable>>>>,
     /// Sorted keys of the unsealed sources (memtable + frozen), built lazily
     /// by `scan` and reused until a write or a seal changes what is
@@ -724,10 +724,10 @@ pub(super) struct FormsState {
     /// with `scan_keys` left empty for it: what the read that finds the
     /// cache empty answers.
     pub(super) snap_refused: std::cell::Cell<Option<std::io::Error>>,
-    /// PROTOTYPE: whether any partition holds a cached block, so a write
-    /// with nothing cached skips the lookup that would drop one.
+    /// Whether any partition holds a cached block, so a write with nothing
+    /// cached skips the lookup that would drop one.
     pub(super) cache_used: std::cell::Cell<bool>,
-    /// PROTOTYPE: bytes the built blocks hold, kept exact at every build,
+    /// Bytes the built blocks hold, kept exact at every build,
     /// eviction and drop, for the budget.
     pub(super) cache_bytes: std::cell::Cell<usize>,
     /// The bytes this cache was last granted to hold, zero for none past the
@@ -739,18 +739,18 @@ pub(super) struct FormsState {
     /// thread was last asked to look at the allocator
     /// (`Options::forms_trim_bytes`).
     pub(super) freed: std::cell::Cell<usize>,
-    /// PROTOTYPE: counts scans on the block path; a block records the
-    /// count when walked, and the budget sheds the block with the oldest.
+    /// Counts scans on the block path; a block records the count when walked,
+    /// and the budget sheds the block with the oldest.
     pub(super) scan_tick: std::cell::Cell<u32>,
-    /// PROTOTYPE: the state of the sampler that picks blocks to shed.
+    /// The state of the sampler that picks blocks to shed.
     pub(super) shed_seed: std::cell::Cell<u64>,
-    /// PROTOTYPE: keys written since the last scan on the block path, as
-    /// (key offset, key length, created) in the live memtable's arena,
-    /// with a run of writes to one key recorded once. A write used to seek
-    /// the key in its partition to drop the block it lands in; the suite's
-    /// ycsb-A, which follows a scan phase, paid that seek twice an update
-    /// and lost a fifth. The next scan drops and files the distinct keys
-    /// at once, and a mix that never scans never pays.
+    /// Keys written since the last scan on the block path, as (key offset,
+    /// key length, created) in the live memtable's arena, with a run of
+    /// writes to one key recorded once. A write used to seek the key in its
+    /// partition to drop the block it lands in; the suite's ycsb-A, which
+    /// follows a scan phase, paid that seek twice an update and lost a fifth.
+    /// The next scan drops and files the distinct keys at once, and a mix
+    /// that never scans never pays.
     pub(super) pending: std::cell::RefCell<Vec<(u32, u32, bool, u32)>>,
     /// Writes read from a table's log, as `pending` holds them, that the
     /// table has been frozen since: each list with its table, whose arena
@@ -989,24 +989,23 @@ pub(super) struct FormsState {
     pub(super) settle_room: std::cell::Cell<SettleRoom>,
     pub(super) settle_built_at: std::cell::RefCell<Vec<(u32, u32, u32)>>,
     pub(super) settle_shed: std::cell::Cell<u64>,
-    /// PROTOTYPE: every built block holding bytes, as (partition index,
-    /// block), so the sampler draws from blocks and never from empty
-    /// slots. Sampling slots was tried: with a tenth of them built, a
-    /// round of eight misses ended the shedding and one large block left
-    /// the cache twice its budget.
+    /// Every built block holding bytes, as (partition index, block), so the
+    /// sampler draws from blocks and never from empty slots. Sampling slots
+    /// was tried: with a tenth of them built, a round of eight misses ended
+    /// the shedding and one large block left the cache twice its budget.
     pub(super) built: std::cell::RefCell<Vec<(u32, u32)>>,
-    /// PROTOTYPE: the live memtable rehashed since the snapshot was built,
-    /// so its slot indices are stale and the next scan rebuilds.
-    /// PROTOTYPE: counts the snapshot's rebuilds, so a table can tell
-    /// whether its bounds were walked over the snapshot that stands.
+    /// The live memtable rehashed since the snapshot was built, so its slot
+    /// indices are stale and the next scan rebuilds. Counts the snapshot's
+    /// rebuilds, so a table can tell whether its bounds were walked over the
+    /// snapshot that stands.
     pub(super) snap_gen: std::cell::Cell<u64>,
-    /// PROTOTYPE: slots of the keys the live memtable gained since the
-    /// scan snapshot was built, sorted by key, so a commit does not force
-    /// a rebuild: materialization merges these with the snapshot's keys.
+    /// Slots of the keys the live memtable gained since the scan snapshot was
+    /// built, sorted by key, so a commit does not force a rebuild:
+    /// materialization merges these with the snapshot's keys.
     pub(super) snap_added: std::cell::RefCell<Vec<u32>>,
-    /// PROTOTYPE: live slots written since the scan snapshot's runs were
-    /// copied, by the write log from the snapshot's `log_at`: a key here
-    /// is read from its chain, not its run. See `Snapshot::vals`.
+    /// Live slots written since the scan snapshot's runs were copied, by the
+    /// write log from the snapshot's `log_at`: a key here is read from its
+    /// chain, not its run. See `Snapshot::vals`.
     pub(super) snap_stale: std::cell::RefCell<SlotSet>,
     /// How far into the memtable's write log this handle has looked, and
     /// the generation it looked in: a new generation is a new memtable
@@ -1017,8 +1016,8 @@ pub(super) struct FormsState {
     /// a key the log says was created at a number below it is in the
     /// snapshot already, not a key to file.
     pub(super) snap_entries: std::cell::Cell<usize>,
-    /// PROTOTYPE: the builder ahead of the reader, while one is running
-    /// or has forms still to install. The writer's handle alone has one.
+    /// The builder ahead of the reader, while one is running or has forms
+    /// still to install. The writer's handle alone has one.
     pub(super) ahead: std::cell::RefCell<Option<Ahead>>,
     /// The memtables of the state this handle's log position and
     /// snapshot are of (`log_gen`), by identity: what a state published
@@ -1198,6 +1197,14 @@ pub(super) struct LooseWal {
 
 /// A store, open for writing: the one writer, which also reads
 /// (`Db::reader` makes a handle for another thread).
+/// A store open for reading and writing, by one owner.
+///
+/// `Db::create` makes one and `Db::open` opens one. A write is staged until
+/// `commit`, and `Options::sync` says when a commit is durable. A `Db`
+/// dereferences to a `Reader` for its own reads, which see everything it has
+/// written, what is staged included; `Db::reader` gives a handle for another
+/// thread. One `Db` has a store open at a time. `close` makes every commit
+/// durable; a `Db` dropped without it drops what was staged.
 pub struct Db {
     pub(super) r: Reader,
     /// The store's writer as a value, lent to every write of its tables'
@@ -1732,8 +1739,7 @@ mod store_lock_tests {
     /// refused, as one open of a store refuses another.
     #[test]
     fn a_lock_taken_on_a_file_unlinked_before_its_flock_is_taken_again() {
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-lock-unlinked-{}", std::process::id()));
+        let dir = crate::scratch::path("lock-unlinked");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let (opened, at_seam) = std::sync::mpsc::channel::<()>();
@@ -1794,8 +1800,7 @@ mod store_lock_tests {
     #[test]
     fn a_put_back_leaves_a_directory_another_creation_is_in() {
         use crate::db::{put_back, Found};
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-lock-another-{}", std::process::id()));
+        let dir = crate::scratch::path("lock-another");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let made = Found {
@@ -1819,8 +1824,7 @@ mod store_lock_tests {
     #[test]
     fn a_put_back_leaves_a_file_another_program_made_meanwhile() {
         use crate::db::{put_back, Found};
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-lock-beside-{}", std::process::id()));
+        let dir = crate::scratch::path("lock-beside");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let made = Found {
@@ -1845,8 +1849,7 @@ mod store_lock_tests {
     #[test]
     fn a_put_back_that_leaves_a_slot_marks_the_directory() {
         use crate::db::{put_back, Found};
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-lock-marked-{}", std::process::id()));
+        let dir = crate::scratch::path("lock-marked");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let made = Found {
@@ -1871,8 +1874,7 @@ mod store_lock_tests {
     #[cfg(unix)]
     #[test]
     fn a_forked_childs_drop_leaves_its_parents_lock() {
-        let dir =
-            std::env::temp_dir().join(format!("supdb-next-lock-child-{}", std::process::id()));
+        let dir = crate::scratch::path("lock-child");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let lock = StoreLock::take(&dir).unwrap();

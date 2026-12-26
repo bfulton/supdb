@@ -86,8 +86,10 @@ struct Applied {
     bytes: Vec<u8>,
 }
 
-fn frames_of(buf: &[u8], paged: bool, id: u64) -> Frames {
-    let mut got = Applied::default();
+/// Into `got`, whose room it takes: a log is walked thousands of times.
+fn frames_of(buf: &[u8], paged: bool, id: u64, mut got: Applied) -> Frames {
+    got.records.clear();
+    got.bytes.clear();
     let r = Wal::replay_frames(
         buf,
         paged,
@@ -108,8 +110,8 @@ fn frames_of(buf: &[u8], paged: bool, id: u64) -> Frames {
 
 /// The walk of a paged file's stream, copied out whole (`wal_unlay`),
 /// its length answered in the file's bytes.
-fn frames_as_stream(stream: &[u8], head: usize, id: u64) -> Frames {
-    let (r, got) = frames_of(stream, false, id);
+fn frames_as_stream(stream: &[u8], head: usize, id: u64, got: Applied) -> Frames {
+    let (r, got) = frames_of(stream, false, id, got);
     (
         r.map(|(next, valid, ended)| (next, wal_file_end(valid, head as u64), ended)),
         got,
@@ -215,7 +217,7 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
         );
 
         GATHERED.with(|g| g.set(0));
-        let whole = frames_of(&file, true, id);
+        let whole = frames_of(&file, true, id, Applied::default());
         assert_eq!(
             GATHERED.with(|g| g.get()),
             to_gather,
@@ -223,7 +225,7 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
         );
         assert_eq!(
             whole,
-            frames_as_stream(&stream, head, id),
+            frames_as_stream(&stream, head, id, Applied::default()),
             "the whole log, batches {batches:?}"
         );
         assert_eq!(
@@ -237,6 +239,7 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
         // the rest.
         let last = file.len().saturating_sub(2 * WAL_PAGE as usize);
         let step = if file.len() > 100_000 { 331 } else { 97 };
+        let (mut lies, mut out) = (Applied::default(), Applied::default());
         for cut in (0..last).step_by(step).chain(last..file.len()) {
             let f = &file[..cut];
             let stream = wal_unlay(f, head);
@@ -252,28 +255,34 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
             if cut < head {
                 continue;
             }
+            let got = frames_of(f, true, id, lies);
+            let want = frames_as_stream(&stream, head, id, out);
             assert_eq!(
-                frames_of(f, true, id),
-                frames_as_stream(&stream, head, id),
+                got,
+                want,
                 "cut at {cut} of {}, batches {batches:?}",
                 file.len()
             );
+            (lies, out) = (got.1, want.1);
             cuts += 1;
         }
         // A bit changed: in a frame, a length, a page header.
         for _ in 0..400 {
             let at = head + draw((file.len() - head) as u64) as usize;
-            let mut bad = file.clone();
-            bad[at] ^= 1 << draw(8);
-            let got = frames_of(&bad, true, id);
+            let bit = 1 << draw(8);
+            file[at] ^= bit;
+            let got = frames_of(&file, true, id, lies);
+            let want = frames_as_stream(&wal_unlay(&file, head), head, id, out);
             assert_eq!(
                 got,
-                frames_as_stream(&wal_unlay(&bad, head), head, id),
+                want,
                 "a bit of byte {at} of {} changed, batches {batches:?}",
                 file.len()
             );
             damaged += usize::from(got != whole);
             refused += usize::from(got.0.is_err());
+            file[at] ^= bit;
+            (lies, out) = (got.1, want.1);
         }
     }
     assert!(
@@ -318,7 +327,7 @@ fn a_log_header_the_device_refuses_is_an_error_and_a_short_one_is_not() {
 /// closed before it.
 #[test]
 fn a_loose_file_chained_names_the_commits_it_named() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-chain-named-{}", std::process::id()));
+    let dir = crate::scratch::path("chain-named");
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(
         &dir,
@@ -354,7 +363,7 @@ fn a_loose_file_chained_names_the_commits_it_named() {
 /// last life's header stands under no log file's name.
 #[test]
 fn a_recycled_file_is_headed_before_it_is_named() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-walhead-{}", std::process::id()));
+    let dir = crate::scratch::path("walhead");
     let _ = std::fs::remove_dir_all(&dir);
     let (spare, path) = (dir.join("spare-00000001"), dir.join("wal-00000007"));
     // A directory under the log's name: the rename onto it fails.
@@ -379,10 +388,7 @@ fn a_recycled_file_is_headed_before_it_is_named() {
 /// takes the older file's tail leaves a gap before the new one.
 #[test]
 fn a_file_begun_past_an_older_loose_one_is_loose() {
-    let dir = std::env::temp_dir().join(format!(
-        "supdb-next-loose-past-empty-{}",
-        std::process::id()
-    ));
+    let dir = crate::scratch::path("loose-past-empty");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         sync: SyncPolicy::EveryN(u32::MAX),
@@ -407,7 +413,7 @@ fn a_file_begun_past_an_older_loose_one_is_loose() {
 /// A buffered store that seals nothing by itself, for the tests of what a
 /// rotation leaves loose.
 fn loose_store(name: &str, opts: Options) -> (PathBuf, Db) {
-    let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let dir = crate::scratch::path(name);
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         sync: SyncPolicy::EveryN(u32::MAX),
@@ -647,7 +653,7 @@ fn a_flush_lets_go_of_the_log_files_left_loose() {
 #[test]
 #[cfg(all(target_os = "linux", feature = "cipher"))]
 fn an_open_under_a_cipher_cuts_its_frames_only_where_a_record_may_stand_past() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-walcut-{}", std::process::id()));
+    let dir = crate::scratch::path("walcut");
     let opts = || Options {
         encryption: Encryption::Cipher(vault::tests::cipher(3)),
         direct_ingest: false,
@@ -785,7 +791,7 @@ fn a_record_written_in_one_reservation_is_the_frame_grown() {
 }
 
 fn held_log(name: &str) -> (PathBuf, Wal) {
-    let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let dir = crate::scratch::path(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("wal-00000007");
@@ -828,7 +834,7 @@ fn replayed(path: &Path, from: u64) -> Result<Vec<String>> {
 /// Each kind after the ones this release writes, paged or not.
 #[test]
 fn a_log_of_a_kind_this_release_does_not_read_is_refused_as_maybe_a_newer_releases() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-wal-unread-{}", std::process::id()));
+    let dir = crate::scratch::path("wal-unread");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("wal-00000007");
@@ -910,7 +916,7 @@ fn log_of(path: &Path, batches: &[&[Frame]]) -> Vec<u8> {
 /// is the log's end, as any byte there is.
 #[test]
 fn a_frame_of_a_kind_this_release_does_not_read_is_judged_by_its_batch() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-wal-kind-{}", std::process::id()));
+    let dir = crate::scratch::path("wal-kind");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("wal-00000007");
@@ -1102,7 +1108,7 @@ fn a_word_of_what_is_covered_that_fails_is_laid_again() {
 /// of any of it is then refused and not read as the log's end.
 #[test]
 fn an_open_knows_durable_what_it_replayed() {
-    let d = std::env::temp_dir().join(format!("supdb-next-wal-replayed-{}", std::process::id()));
+    let d = crate::scratch::path("wal-replayed");
     let _ = std::fs::remove_dir_all(&d);
     let opts = || Options {
         sync: SyncPolicy::EveryN(1000),
@@ -1245,7 +1251,7 @@ fn a_holding_log_moves_what_it_holds_behind_a_larger_drop() {
 /// the run follow it.
 #[test]
 fn a_run_with_no_seed_and_no_note_is_placed_by_its_piece_before_chained_frames() {
-    let d = std::env::temp_dir().join(format!("supdb-next-unseeded-{}", std::process::id()));
+    let d = crate::scratch::path("unseeded");
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         sync: SyncPolicy::Always,
