@@ -395,8 +395,6 @@ mod tests {
     #[test]
     fn a_number_out_of_its_bounds_is_refused_by_its_name() {
         check(&mut Options::default()).unwrap();
-        let row = b("a row", 1, 2, |o| Number::Usize(&mut o.seal_bytes));
-        assert_eq!((row.name, row.least, row.most), ("a row", 1, 2));
         for b in BOUNDS {
             let at = |to: u64| {
                 let mut o = Options::default();

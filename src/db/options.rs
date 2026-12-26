@@ -106,9 +106,7 @@ pub enum KeyCheck {
     /// checks out is opened verified, as `AtOpen` opens it. The ordered
     /// indexes are checked at the open under every setting.
     AtFirstRead,
-    /// Never, but by an open that has to compose a segment's ordered index
-    /// again, which verifies the section it takes the keys from: what it
-    /// holds is read unchecked by any other open and by
+    /// Never: what the section holds is read unchecked by the open and by
     /// every read after it -- its keys, each record's extents and every
     /// value held inline in a record -- so damage there is answered as the
     /// store's, a key or a value that was not written, a scan that ends
@@ -309,14 +307,10 @@ pub struct Options {
     /// writing a store grows faster than the store. It sizes what the store
     /// keeps and is no ceiling on what the process takes.
     ///
-    /// Under a cipher the segments a seal or a merge writes stand in memory
-    /// until their envelopes are written, over the cache's bound where it is
-    /// smaller than they are: after a flush answered before that
-    /// (`Db::flush`) for a moment longer than the call. A merge writes files
-    /// of up to `partition_bytes`, whatever is stated here, and the cache is
-    /// given all of a budget of 64 MiB or less, beside the tables and those
-    /// files. A caller who has to hold near a small budget states
-    /// `partition_bytes` and `StoreCipher::cache_bytes` as shares of it.
+    /// Under a cipher the segments a seal writes stand in memory until their
+    /// envelopes are written, over the cache's bound where it is smaller
+    /// than they are: after a flush answered before that (`Db::flush`) for a
+    /// moment longer than the call.
     pub memory_budget: Option<u64>,
     /// How many overlapping level-0 segments a range takes before a
     /// partitioning merge, 4 by default. Fewer are merged where the deletes
@@ -2090,14 +2084,13 @@ pub struct Options {
     /// The store's, chosen where it is made: a store opens the way its
     /// manifest says it is kept, whatever this says, and a store of files
     /// is not rewritten. A checkpoint of a store kept so is a store of
-    /// files: what the data file holds is copied out, and a run's segment,
-    /// a file of the directory's, is linked as a store of files links it. Under `Encryption::Cipher` the files kept
+    /// files, each copied out. Under `Encryption::Cipher` the files kept
     /// there are the store's envelopes, a segment's, its ordered index's
     /// and its form file's, each an extent under the name it had in the
     /// directory, and the manifest that lists their places is sealed as a
     /// slot is (`vault::Vault::one`); `supdb-cipheronefile` and
     /// `supdb-ingestcipherautoonefile` are those arms. Refused beside the manifest's shape that
-    /// names a segment before its seal is done (`manifest_pending`), which the
+    /// names a segment before its sync (`manifest_pending`), which the
     /// room's reuse rests on. Off; `supdb-onefile` is the arm.
     #[doc(hidden)]
     pub one_file: bool,
@@ -2303,15 +2296,13 @@ pub struct Options {
     /// at the full rewrite of ten million keys under 1.25 GiB, seventeen a
     /// range, a page of each in every block's build, with one merge in
     /// flight and nothing to start the next. A write-only stretch keeps
-    /// its seals' plans until a range holds twice the trigger's pieces or is
-    /// due by its deletes (`Reader::range_behind`): chained through a burst as well, the merges ran
+    /// its seals' plans: chained through a burst as well, the merges ran
     /// beside the burst's writes and the burst paid a seventh. The chain
     /// plans at the base trigger (`l0_trigger`) and not the one reads
     /// lower, which paces the seals' plans and gave a chain no pace: it
     /// rewrote partitions to fold a piece or two each while the
     /// ten-percent pass read, a quarter slower for it. Off, a test's: a
-    /// landing plans nothing, and neither an open nor a settle merges what
-    /// is due by its deletes.
+    /// landing plans nothing.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub merge_chains: bool,
@@ -3294,6 +3285,19 @@ impl Options {
     /// the builds at a merge's output finish -- so that no site restates
     /// the option. A conversion's plan asks for the form its partition is
     /// not served in (`Maint::z_start`).
+    /// Whether a build whose file rides the data file's sync
+    /// (`BuildPlan::rides`) syncs it once named all the same
+    /// (`BuildPlan::sync`): a build that drops its output, whose pages are
+    /// written back as it goes, and every build where the partition's raw
+    /// pages are dropped behind the form (`zpages_drop_raw`). A page of the
+    /// data file still dirty at a drop is left in the cache by the advice,
+    /// and at the drop a second on too where nothing has synced the file
+    /// between (`zpages_drop_again`): the build's sync, before the attach
+    /// whose drop it is, is the one the drops stand on.
+    pub(super) fn z_build_syncs(&self, drop_output: bool) -> bool {
+        drop_output || self.zpages_drop_raw
+    }
+
     pub(super) fn z_stride_ask(&self) -> zfile::StrideAsk {
         match self.zpages_stride {
             ZStride::Off | ZStride::Chosen => zfile::StrideAsk::No,
@@ -3629,6 +3633,8 @@ impl Options {
             && !self.adaptive_shape
     }
 
+    /// How a table's blocks are made, for `MemTable::new`.
+    /// How the store's tables make their blocks, from `pool`, the store's.
     /// The cap a fresh shared live table's values take: `shared_table_bytes`
     /// where it is set, and otherwise the seal's `threshold`.
     pub(super) fn shared_cap(&self, threshold: usize) -> usize {
@@ -4186,7 +4192,6 @@ impl Options {
         }
     }
 
-    /// How the store's tables make their blocks, from `pool`, the store's.
     pub(super) fn block_shape(&self, pool: &TablePool) -> BlockShape {
         BlockShape {
             index_populated: self.index_populated,

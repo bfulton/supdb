@@ -265,42 +265,6 @@ impl CachedBlock {
             None => self.each_value(&self.ents[i], f),
         }
     }
-    /// The entries from `i` on handed to `f`, a key with each of its values,
-    /// until `most` keys were: how many there were.
-    ///
-    /// Never inlined, so that the loop has the registers to itself: in the
-    /// scan over blocks, whose frame holds all that a turn of it may need,
-    /// the bound and the caller's own pointers were read back from the stack
-    /// at every record.
-    #[inline(never)]
-    pub(super) fn walk<F: FnMut(&[u8], &[u8])>(&self, i: usize, most: usize, f: &mut F) -> usize {
-        let mut seen = 0;
-        if let Some((klen, vlen)) = self.fixed {
-            // One stream of records, key then value: no entry to decode and
-            // no length to read.
-            let (klen, len) = (klen as usize, (klen + vlen) as usize);
-            debug_assert!(len > 0, "a packed copy of records with no byte to them");
-            let left = &self.vals[i * len..];
-            let mut left = &left[..left.len().min(most.saturating_mul(len))];
-            while let Some((r, rest)) = left.split_at_checked(len) {
-                f(&r[..klen], &r[klen..]);
-                seen += 1;
-                left = rest;
-            }
-            return seen;
-        }
-        for e in &self.ents[i..] {
-            if seen >= most {
-                break;
-            }
-            let k = self.key(e);
-            self.each_value(e, |v| f(k, v));
-            // An entry whose values a delete took is kept for the copy's
-            // ranks, and is no key of the scan's.
-            seen += usize::from(e[3] != 0);
-        }
-        seen
-    }
     /// The one stream made the three buffers again, for a write the
     /// stream cannot take in place.
     pub(super) fn unpack(&mut self) {
@@ -658,6 +622,15 @@ pub(crate) fn select_lower_bound(n: usize, below: impl Fn(usize) -> bool) -> usi
     lo + usize::from(len == 1 && below(lo))
 }
 
+/// PROTOTYPE: the lines a walk of block `b` from rank `from` for `n`
+/// entries touches first, by the block's form: a copy's or a sparse
+/// block's buffers, and the partition's records a sparse or clean walk
+/// streams. Nothing is waited for, and a block not yet built has nothing
+/// to fetch.
+/// PROTOTYPE: a form's own buffers pulled toward the core, without the
+/// partition's records a walk would also want: what a splice needs,
+/// whose lower bound over the entries and the keys is six dependent
+/// misses into two cold allocations.
 /// The wide form in a slot, for writing, and `None` for any other form or
 /// an empty slot. The slot is looked at through a shared borrow first:
 /// `Arc::make_mut` proves its uniqueness with a locked exchange on the
@@ -672,10 +645,6 @@ pub(super) fn wide_mut(slot: &mut Option<std::sync::Arc<Cached>>) -> Option<&mut
     }
 }
 
-/// PROTOTYPE: a form's own buffers pulled toward the core, without the
-/// partition's records a walk would also want: what a splice needs,
-/// whose lower bound over the entries and the keys is six dependent
-/// misses into two cold allocations.
 pub(super) fn prefetch_form(form: &Cached) {
     match form {
         Cached::Block(blk) => blk.prefetch(),
@@ -684,6 +653,10 @@ pub(super) fn prefetch_form(form: &Cached) {
     }
 }
 
+/// A copy's claim to be its block's records answers for the key sequence of
+/// the partition its build read and no other (`KeySeq`): the walk's start takes the entry by its rank on
+/// that answer alone (`Reader::splice_run`'s compare covers the patch, so no
+/// store state the tests build tells the two apart there).
 /// A scan that ends at a key walks a page at a time and stops in the page
 /// its end is in: what it walks past the end is counted, since its answer is
 /// the same however far it goes on.

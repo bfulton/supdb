@@ -263,7 +263,7 @@ impl BlockedBloom {
     /// there: `BLOOM_SIG` moves with any edit to it, and `zpages` pins the
     /// words.
     pub(super) fn hash(kh: &flatindex::KeyHash, key: &[u8]) -> u64 {
-        BlockedBloom::finalize(kh.hash(key).bits())
+        BlockedBloom::finalize(kh.hash(key))
     }
 
     /// The filter a walk of a segment's keys would build, from the keys'
@@ -326,6 +326,9 @@ impl BlockedBloom {
         self.maybe_contains_hash(BlockedBloom::hash(kh, key))
     }
 
+    /// `maybe_contains` for a key whose hash (`BlockedBloom::hash`) the
+    /// caller has: a point read through a form file hashes its key once
+    /// for the key table and for this.
     /// `maybe_contains` for a key whose word in the segment's key index
     /// (`Seg::word`) the caller has.
     #[inline]
@@ -341,9 +344,6 @@ impl BlockedBloom {
         prefetch_lines(self.blocks[bi].0.as_ptr() as *const u8, 64);
     }
 
-    /// `maybe_contains` for a key whose hash (`BlockedBloom::hash`) the
-    /// caller has: a point read through a form file hashes its key once
-    /// for the key table and for this.
     #[inline]
     pub(super) fn maybe_contains_hash(&self, h: u64) -> bool {
         let (bi, probes) = self.slots_of(h);
@@ -719,6 +719,8 @@ pub(super) fn out_of_core(opts: &Options, gate: u8) -> bool {
     }
 }
 
+/// `name` no longer being built at its merge's output finish: one entry
+/// taken out, since an output is built once.
 /// A build's end at a merge's finish, returned or unwound, said where it
 /// is dropped: its name taken off the builds in flight, its slot given
 /// back, then whoever waits for a slot or for every build woken
@@ -744,8 +746,6 @@ impl Drop for ZFinishEnd {
     }
 }
 
-/// `name` no longer being built at its merge's output finish: one entry
-/// taken out, since an output is built once.
 pub(super) fn z_finish_release(shared: &Shared, name: &str) {
     let mut names = shared
         .z_finish_names
@@ -792,6 +792,7 @@ pub(super) struct ZReading {
     pub(super) attach_per_file: f64,
 }
 
+/// Waits for every build at a merge's output finish to end.
 /// The form file builder's job, a build or a warm, said ended on its
 /// thread: counted first, so that a turn the wake brings finds it ended
 /// (`ZCounts::job_ends`), then the second form's settle woken
@@ -815,8 +816,6 @@ pub(super) fn spent<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Waits for every build at a merge's output finish to end.
-///
 /// Inline, the look alone where nothing builds; the wait out of line,
 /// woken at each build's end (`Shared::z_finish_wakers`).
 #[inline]
@@ -854,15 +853,11 @@ impl ZJob {
         }
     }
 
-    /// Joined, with the failure of a build that had one.
-    pub(super) fn join(self) -> Option<std::io::Error> {
-        match self {
-            ZJob::Build(h) => thread_joined("joins a build of a form", h).ok()?.err(),
-            ZJob::Warm(h) => {
-                let _ = thread_joined("joins a build of a form", h);
-                None
-            }
-        }
+    pub(super) fn join(self) {
+        let _ = match self {
+            ZJob::Build(h) => h.join().map(|_| ()),
+            ZJob::Warm(h) => h.join().map(|_| ()),
+        };
     }
 }
 
@@ -1062,15 +1057,6 @@ impl SegLazy {
             build_checks: Default::default(),
         }
     }
-
-    /// What a segment its open verified whole keeps, under
-    /// `KeyCheck::AtFirstRead`.
-    pub(super) fn verified() -> SegLazy {
-        SegLazy {
-            unverified: false,
-            ..SegLazy::unverified()
-        }
-    }
 }
 
 /// What an open of a segment knows of the bytes it opens.
@@ -1078,15 +1064,8 @@ impl SegLazy {
 pub(super) enum KeyRow {
     /// Nothing: the key index's checksum row is read back.
     Verify,
-    /// That this process has just verified them, or written them.
+    /// That this process has just read them, or written them.
     Known,
-    /// Nothing, and nothing is asked of them: an ordered index is composed
-    /// from no key of theirs.
-    Unread,
-    /// As `Unread`, of a file this process reads under another name: its
-    /// ordered index was held to its keys as that name was opened, and keys
-    /// damaged since are their reads' to answer.
-    Reopened,
     /// That this process has just written them and their sync has not
     /// answered: the ordered index may stand under its temp name
     /// (`sync_landing`).
@@ -2085,9 +2064,6 @@ pub(super) const RUN_FAULT_SHORT: u8 = 5;
 /// tail behind its whole pieces, fails having written nothing.
 #[cfg(all(test, feature = "testing"))]
 pub(super) const RUN_FAULT_TAIL: u8 = 6;
-/// The copy of a run's note is refused, the note written
-/// (`SegmentWriter::set_run_start`).
-pub(super) const RUN_FAULT_NOTE: u8 = 7;
 /// The bits of `AlignedWriter::fault` a test's seam sets.
 pub(super) const RUN_FAULT_SEAM: u8 = 0x07;
 /// A test's writeback error is set on the writer (`HelperFault`): every

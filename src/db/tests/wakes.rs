@@ -108,15 +108,15 @@ fn a_wake_reaches_a_waiter_whose_condition_it_changed() {
 /// The pair without its fences (`Waiting::arm_in`, `Wakers::wake_in`): the
 /// name and the condition are plain stores, which the loads after them may
 /// pass on x86-64 and aarch64 both. Rounds until some show it
-/// (`litmus::missed_of`); under qemu-user and the cover and tsan groups'
+/// (`litmus::missed_of`); under qemu-user and the cover group's
 /// instrumentation the outcome is not asked for (`supdb_emulated`,
-/// `supdb_cover`, `supdb_tsan`), and the rounds still run.
+/// `supdb_cover`), and the rounds still run.
 #[test]
 fn a_wake_and_a_waiter_without_the_fences_can_miss_each_other() {
     let _alone = litmus::alone();
     let (ran, missed) = litmus::missed_of(20_000_000, |n| wake_rounds::<false>(n).1);
     litmus::line(&format!("wake bare: {ran} rounds, {missed} missed"));
-    #[cfg(not(any(supdb_emulated, supdb_cover, supdb_tsan)))]
+    #[cfg(not(any(supdb_emulated, supdb_cover)))]
     assert!(missed > 0, "the processors never showed the pair's outcome");
 }
 

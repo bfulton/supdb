@@ -28,7 +28,7 @@ fn heap() -> blocks::Source {
 /// records pass the stream's.
 #[test]
 fn a_batch_past_what_a_table_addresses_is_refused_at_its_commit() {
-    // Two blocks: eight megabytes of a table's arena, four of a run's.
+    // Two blocks: eight megabytes of a table's arena, two of a run's.
     ARENA_TOP.with(|t| t.set(2));
     let big = vec![7u8; 3 << 20];
     let small = vec![7u8; 200];
@@ -115,11 +115,6 @@ fn a_tables_ends_refuse_and_take_nothing() {
     assert_eq!(hashed.vals.top, ARENA_BLOCKS);
     let run = MemTable::new_ordered(shape(), false);
     assert_eq!(run.keys.top << run.keys.shift, KEYS_BIAS as usize);
-    assert_eq!(run.vals.top, flatindex::MAX_RECS >> run.vals.shift);
-    assert!(
-        run.vals.top < ARENA_BLOCKS,
-        "the stream ends before its blocks do"
-    );
     // SAFETY: the structures below are this test's own, written on its
     // thread, a proof at a time.
     let writing = || unsafe { Writing::for_test() };
@@ -346,14 +341,14 @@ fn logs_of_more_than_a_table_replay_into_several() {
         (2, 6, 5, 2, 1),
         (1, 7, 3, 6, 1),
     ] {
-        // And where a seal rotates the log it ends at.
-        for (seal_rotates_wal, name) in [(false, ""), (true, "-rotates")] {
-            let of = Options {
-                seal_rotates_wal,
-                ..Options::default()
-            };
-            replayed_into_several(of, name, (first, n, top), filled, live, |_| ());
-        }
+        replayed_into_several(
+            Options::default(),
+            "",
+            (first, n, top),
+            filled,
+            live,
+            |_| (),
+        );
     }
 }
 

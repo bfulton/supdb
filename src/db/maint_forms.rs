@@ -119,7 +119,7 @@ impl Maint {
                 }
                 // The mapping's pages are no seek's now: out of this
                 // process's tables, and out of the cache where it lets
-                // them go. An index in memory with no file keeps its own.
+                // them go.
                 seg.ord.advise_dontneed();
                 if let Some(name) = Db::ord_name_for(&seg.name) {
                     if let Ok(f) = vault::open(self.dir.join(&name)) {
@@ -211,9 +211,8 @@ impl Maint {
     /// The segments `ready`, every piece of each verified, opened again
     /// on the plain mapping with what their open found (the Bloom and the
     /// tombstone flags, a partition's record with no value) and published
-    /// in their places. A segment whose open fails, or whose directory does
-    /// not ascend, which the checked reads refuse a window at a time
-    /// (`Blob::scan_pieces`), keeps its checks for the open's life (`SegLazy::no_return`), and so does every one of a
+    /// in their places. A segment whose open fails keeps its checks for
+    /// the open's life (`SegLazy::no_return`), and so does every one of a
     /// return whose rank before the publish fails: a failure is kept, and
     /// a return tried again at every turn reopens its segments each time
     /// for a rank that fails again. Each is found in the list
@@ -248,7 +247,7 @@ impl Maint {
                 self.opts.segment.checksums,
                 facts,
             ) {
-                Ok(mut seg) if seg.blob.0.directory_ascends() => {
+                Ok(mut seg) => {
                     seg.learned_from(old);
                     seg.ord_rebuilt = old.ord_rebuilt;
                     // The fences the open gave it and not its name's again:
@@ -281,7 +280,7 @@ impl Maint {
                     segs[si] = std::sync::Arc::new(seg);
                     returned += 1;
                 }
-                _ => {
+                Err(_) => {
                     if let Some(l) = old.lazy.as_deref() {
                         l.no_return.store(true, AtomicOrdering::Relaxed);
                     }
@@ -1986,8 +1985,7 @@ impl Maint {
         };
         let ((mut last, mut back), mut stalls) = (look(&maps), 0u32);
         while !back && t.elapsed() < ASK_JOIN_CAP && stalls < ASK_JOIN_STALLS {
-            self.r
-                .unlent(|| slept("waits for a raw form's pages", ASK_JOIN_POLL));
+            std::thread::sleep(ASK_JOIN_POLL);
             let (now, all) = look(&maps);
             stalls = if now > last { 0 } else { stalls + 1 };
             (last, back) = (now, all);
@@ -2038,6 +2036,14 @@ impl Maint {
         zfile::ZEvents::add(&self.shared.z.raw_map_ms, ms);
         if self.z_trace {
             eprintln!("zrawmap segments {n} ms {ms}");
+        }
+    }
+
+    /// The rewarm's thread joined, where a settle
+    /// asks that nothing the segment work started is still running.
+    pub(super) fn z_rewarm_join(&mut self) {
+        if let Some(h) = self.z_rewarm.take() {
+            let _ = h.join();
         }
     }
 
@@ -2148,8 +2154,7 @@ impl Maint {
                     break;
                 }
             }
-            self.r
-                .unlent(|| slept("waits for the pages it asked for", ASK_JOIN_POLL));
+            std::thread::sleep(ASK_JOIN_POLL);
             now = resident();
             polls += 1;
         }
@@ -3951,7 +3956,9 @@ impl Maint {
             self.opts.zpages_min_bytes(),
             self.opts.zpages_drop_behind && past,
         );
+        plan.rides = self.opts.one_file;
         plan.drop_output = !past;
+        plan.sync = self.opts.z_build_syncs(plan.drop_output);
         (plan.stride_sparse, plan.stride_sparse_later) = self.z_sparse_now();
         plan.ahead = ZBUILD_AHEAD;
         plan.group_bytes = zpages::ZGROUP_BYTES;
@@ -4814,7 +4821,7 @@ impl Maint {
                     if vault::rename(self.dir.join(&name), &dead).is_ok() {
                         self.spares.push(dead);
                     } else {
-                        self.unlink_retired(self.dir.join(&name));
+                        let _ = vault::remove_file(self.dir.join(&name));
                     }
                     zfile::ZEvents::add(&ev.ahead_recoded, 1);
                 }
@@ -4905,14 +4912,6 @@ impl Maint {
                 return;
             }
         };
-        // One builder of a form file at a time: its temporary name, and under
-        // a cipher its envelope's, are made of the file's name alone.
-        debug_assert!(
-            !(self.z_builder_holds(&seg.name)
-                || self.z_ahead_holds(&seg.name)
-                || self.z_finishing(&seg.name)),
-            "a second build of a form file"
-        );
         let out = self.dir.join(zfile::zpg_name(id, end));
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         // A build ahead leaves the raw form's cache as it found it while
@@ -4934,6 +4933,7 @@ impl Maint {
             self.opts.zpages_min_bytes(),
             self.opts.zpages_drop_behind && (!dormant || past),
         );
+        plan.rides = self.opts.one_file;
         plan.verify = seg.build_verify(&self.shared.store_checks);
         // A conversion's file goes the same way where the option says
         // (`Options::zpages_convert_drops_output`), and is asked back
@@ -4949,6 +4949,13 @@ impl Maint {
         } else {
             self.z_sparse_now()
         };
+        // Where the file rides (`BuildPlan::rides`), only a file written
+        // back as it was built: its pages are on the device and its sync
+        // asks for the flush alone; one kept dirty for the install wrote
+        // its pages in its sync, 50-160 ms each at five million keys on the
+        // thread racing the eviction front. And every build where the raw
+        // pages are dropped behind the form (`Options::z_build_syncs`).
+        plan.sync = self.opts.z_build_syncs(plan.drop_output);
         plan.ahead = ZBUILD_AHEAD;
         plan.group_bytes = zpages::ZGROUP_BYTES;
         // The coding: the selector's pick where it chooses one, taken
@@ -4979,6 +4986,14 @@ impl Maint {
         plan.own_decode = true;
         // A partition's own build -- its first, a retry, a rebuild, a build
         // ahead -- asks what the options ask of the stride form.
+        // A conversion's file is kept, serves at once and was written whole
+        // into the page cache beside the mixes it is bought under: where it
+        // rides, synced here, on the builder's thread, or its pages reach
+        // the device at the kernel's choosing and their flush is the next
+        // commit's to pay.
+        if convert {
+            plan.sync = true;
+        }
         // A conversion asks for the form its partition is not served in:
         // the stride form alone of a block file's, so that a partition the
         // form declines serves on as it was, and nothing of a stride file's.
@@ -5081,7 +5096,7 @@ impl Maint {
             ZJob::Warm(h) => {
                 // A warm that could not open its file -- retired meanwhile
                 // -- warmed nothing, and is nobody's failure.
-                if let Ok(Ok(w)) = self.r.unlent(|| thread_joined("joins a warm", h)) {
+                if let Ok(Ok(w)) = h.join() {
                     ev.warmed(&w);
                 }
                 zfile::ZEvents::add(&ev.warm_collected, 1);
@@ -5107,7 +5122,7 @@ impl Maint {
         // evictor of a store under a cipher for as long.
         let outcome = self
             .r
-            .unlent(|| thread_joined("joins a form's build", handle))
+            .unlent(|| handle.join())
             .unwrap_or_else(|_| Err(err("the form file's build panicked")));
         // A build's own wall, CPU and major faults beside the time from its
         // spawn to this collect, and the time since the last collect: what
@@ -5379,7 +5394,7 @@ impl Maint {
                     if vault::rename(&out, &dead).is_ok() {
                         self.spares.push(dead);
                     } else {
-                        self.unlink_retired(out);
+                        let _ = vault::remove_file(&out);
                     }
                     zfile::ZEvents::add(&ev.build_orphaned, 1);
                 }

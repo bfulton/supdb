@@ -40,14 +40,6 @@ impl<T> IdCache<T> {
         }
     }
 
-    /// A test's: nothing cached from here on. What was is leaked, for a
-    /// reader that has it.
-    #[cfg(all(test, target_os = "linux", feature = "cipher", feature = "testing"))]
-    pub(super) fn forget(&self) {
-        self.head
-            .store(std::ptr::null_mut(), AtomicOrdering::Release);
-    }
-
     pub(super) fn get(&self, id: u64) -> Option<std::sync::Arc<T>> {
         let mut p = self.head.load(AtomicOrdering::Acquire);
         while !p.is_null() {
@@ -108,7 +100,7 @@ unsafe impl<T: Send + Sync> Sync for IdCache<T> {}
 /// PROTOTYPE: a snapshot's main run against one partition: where the
 /// run's positions fall against the partition's block boundaries, and
 /// where each key of the run cuts the partition's walk, encoded as
-/// `Reader::cache_owner_of` encodes a cut. Both are functions of the run and the
+/// `owner_of` encodes a cut. Both are functions of the run and the
 /// partition, kept with the snapshot under the partition's blob id. The
 /// cuts were searched for at every build instead, a binary search over
 /// the block's heads per snapshot key, six mispredicted branches a key
@@ -423,6 +415,15 @@ pub(super) struct AtCommit {
 }
 
 impl Reader {
+    /// PROTOTYPE: the builder ahead of the reader, on a handle of its
+    /// own: the state of generation `gen` held under the last commit's
+    /// watermark `wm`, a snapshot of the `live_len` entries that commit
+    /// covers, and every block a piece or an unsealed key overlays built
+    /// from the partitions, the pieces and the memtables, each form sent
+    /// back as it is built. Stops when told, when the state has moved on
+    /// before it held it, or when the store has dropped the channel's
+    /// other end. A block with no overlay is clean and needs no form;
+    /// one past the wide bound is the store's to walk.
     /// Whether the builder ahead builds a partition's blocks: the share of
     /// the pages a build reads -- the form file's where one serves, else
     /// the record region's -- that the page cache holds is at least
@@ -440,15 +441,6 @@ impl Reader {
         share * 100.0 >= f64::from(pct)
     }
 
-    /// PROTOTYPE: the builder ahead of the reader, on a handle of its
-    /// own: the state of generation `gen` held under the last commit's
-    /// watermark `wm`, a snapshot of the `live_len` entries that commit
-    /// covers, and every block a piece or an unsealed key overlays built
-    /// from the partitions, the pieces and the memtables, each form sent
-    /// back as it is built. Stops when told, when the state has moved on
-    /// before it held it, or when the store has dropped the channel's
-    /// other end. A block with no overlay is clean and needs no form;
-    /// one past the wide bound is the store's to walk.
     pub(super) fn build_ahead_job(
         &self,
         at: AtCommit,

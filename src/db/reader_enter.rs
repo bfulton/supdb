@@ -75,30 +75,6 @@ impl Reader {
         self.enter_by(1, true)
     }
 
-    /// This handle's slot pinned at the epoch as it stands.
-    #[inline(always)]
-    fn pin_own(&self) {
-        self.lent_by_pin(true);
-        self.shared.readers.pin_at(self.own());
-    }
-
-    /// `pin_own`'s pin given up.
-    #[inline(always)]
-    fn unpin_own(&self) {
-        self.lent_by_pin(false);
-        self.shared.readers.unpin_at(self.own());
-    }
-
-    /// A pin of the store's own, in a store under a cipher, counted for the
-    /// checked build's question of its waits (`pager::holds_nothing`).
-    #[inline(always)]
-    fn lent_by_pin(&self, _taken: bool) {
-        #[cfg(debug_assertions)]
-        if self.pin_slot.is_some() && self.shared.pager.is_some() {
-            pager::debug_lent(_taken);
-        }
-    }
-
     /// `entered` for one of the writer's own operations (`Db::op`):
     /// deeper by `WRITER_OP`, which is how the handle knows it is in one,
     /// at the cost of the constant it adds and nothing counted beside it.
@@ -136,7 +112,7 @@ impl Reader {
         if self.pin_slot.is_some() {
             // The writer's own: pinned and held, and read as its latest,
             // with no watermark and no log bound.
-            self.pin_own();
+            self.shared.readers.pin_at(self.own());
             let p = self.shared.state.load(AtomicOrdering::Acquire);
             self.held.store(p, AtomicOrdering::Relaxed);
         }
@@ -149,7 +125,7 @@ impl Reader {
                 // and its end, out of line (`paged_begin`, `end_slow`).
                 Isolation::Snapshot => {}
                 Isolation::Latest => {
-                    self.pin_own();
+                    self.shared.readers.pin_at(self.own());
                     let p = self.shared.state.load(AtomicOrdering::Acquire);
                     self.held.store(p, AtomicOrdering::Relaxed);
                     // SAFETY: pinned above, so not freed under this handle.
@@ -198,20 +174,7 @@ impl Reader {
     /// The one mark that can stand then is a forgotten cursor's
     /// (`enter_writer`), which nobody steps: the slot goes on holding from
     /// this operation's start, until the next moves it on.
-    ///
-    /// No ask to give the forms up stands past it (`Reader::abandon_forms`):
-    /// a settle that met one stops short and answers `Ok`, for the pass it
-    /// is in to drop what it left unfiled, and in a scan of the writer's
-    /// nobody does. Asked where the upkeep is home: one that is lent is the
-    /// pass's that has it.
     pub(super) fn leave_writer(&self) {
-        debug_assert!(
-            self.depth_plain() != 1 + WRITER_OP
-                || !self.fs_home()
-                || !self.abandon_pending()
-                || std::thread::panicking(),
-            "forms given up in an operation of the writer's, and not dropped at its end"
-        );
         self.leave_by(1 + WRITER_OP, true, false);
     }
 
@@ -243,7 +206,7 @@ impl Reader {
         if self.pin_slot.is_some() {
             self.held
                 .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
-            self.unpin_own();
+            self.shared.readers.unpin_at(self.own());
             // The states this operation replaced waited for its own pin;
             // swept now rather than at the next publish, which a writer
             // gone quiet may never make, and which left the frozen
@@ -293,7 +256,7 @@ impl Reader {
             if self.isolation.get() != Isolation::Snapshot {
                 self.held
                     .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
-                self.unpin_own();
+                self.shared.readers.unpin_at(self.own());
             } else if self.snap_owed.get() {
                 // A snapshot taken inside this operation: from here its
                 // pin is the snapshot's alone.
@@ -324,10 +287,7 @@ impl Reader {
     /// plain store's read three instructions for a branch it never takes.
     #[inline(never)]
     pub(super) fn end_slow<T>(&self, r: Result<T>) -> Result<T> {
-        // By the depth, cursors and all, and not by `outermost`: beside a
-        // cursor the count open and the lists are the cursor's, which its
-        // own end looks to, and the slot's word is `RESTED`'s to put back.
-        if self.depth_plain() == 1
+        if self.outermost()
             && (self.page_snap.get() || self.attn_open.get() & (ATTN_COUNTING | ATTN_LISTS) != 0)
         {
             self.leave_slow();
@@ -1180,7 +1140,7 @@ impl Reader {
     #[cold]
     #[inline(never)]
     fn enter_dirty(&self) -> Entered<'_> {
-        self.pin_own();
+        self.shared.readers.pin_at(self.own());
         let (p, (log, len, wm)) = self.dirty_at();
         self.held.store(p, AtomicOrdering::Relaxed);
         self.log_bound.set(log);
@@ -1417,7 +1377,7 @@ impl Reader {
         if self.depth.get() > 0 {
             return self.move_to(Isolation::Snapshot);
         }
-        self.pin_own();
+        self.shared.readers.pin_at(self.own());
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         self.held.store(p, AtomicOrdering::Relaxed);
         // SAFETY: pinned above, so not freed under this handle.
@@ -1447,10 +1407,6 @@ impl Reader {
         if attn_paged(self.attn.get()) {
             self.page_snap.set(true);
             self.shared.readers.page_idle_at(self.own());
-        } else {
-            // The handle's from here and no thread's: a handle may be let
-            // go on another thread than the one that pinned it.
-            pager::debug_pinned(false);
         }
     }
 
@@ -1464,11 +1420,11 @@ impl Reader {
         if self.isolation.get() == Isolation::Snapshot {
             self.release();
         }
-        self.pin_own();
+        self.shared.readers.pin_at(self.own());
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         // SAFETY: pinned above, so not freed under this handle.
         if unsafe { &*p }.gen != gen {
-            self.unpin_own();
+            self.shared.readers.unpin_at(self.own());
             return false;
         }
         self.held.store(p, AtomicOrdering::Relaxed);
@@ -1508,14 +1464,6 @@ impl Reader {
         let snap = attn_paged(self.attn.get()) && self.page_snap.replace(false);
         if snap && self.shared.readers.page_is_idle_at(self.own()) {
             // The count the idle took back, for the unpin to take.
-            self.shared.readers.held(self.own(), true);
-        }
-        #[cfg(debug_assertions)]
-        if !attn_paged(self.attn.get())
-            && self.shared.write_counts[slot]
-                .snapshot
-                .load(AtomicOrdering::Relaxed)
-        {
             pager::debug_pinned(true);
         }
         // Before the unpin: from here the slot's pin is an operation's.
@@ -1814,11 +1762,10 @@ impl Reader {
     ) -> Vec<Fence> {
         let segs = self.segs();
         let l0 = &segs[segs.partition_point(|s| s.level > 0)..];
-        // The pieces aligned to each partition and the deletes they hold,
-        // and the partitions under the pieces aligned to none. Where
-        // `parts` are all of them, which tile the keys, such a piece is
-        // over one at least; of fewer, a piece aligned to one left out is
-        // over none.
+        // The pieces aligned to each partition and the deletes in them, and
+        // the partitions under the pieces aligned to none. Where `parts` are all of them, which
+        // tile the keys, such a piece is over one at least; of fewer, a
+        // piece aligned to one left out is over none.
         let mut held = vec![(0usize, 0usize); parts.len()];
         let mut wide: Vec<std::ops::Range<usize>> = Vec::new();
         for s in l0 {
@@ -1863,45 +1810,23 @@ impl Reader {
     }
 
     /// Whether a range is so far behind its merges that a landing plans the
-    /// next whatever the store is doing: one that holds `deep` pieces, one
-    /// due by its deletes, or one under a piece that holds deletes and is
-    /// cut at no live range's fences, which any plan takes (`merge_due_in`).
-    /// A store of no partition is one range (`whole_dead`). Out of line of
-    /// the landings, which ask it only where nothing else has them plan.
+    /// next whatever the store is doing: one that holds `deep` pieces, or
+    /// one due by its deletes. Out of line of the landings, which ask it
+    /// only where nothing else has them plan.
     #[cold]
     #[inline(never)]
     pub(super) fn range_behind(&self, deep: usize) -> bool {
-        if self.whole_dead() {
-            return true;
-        }
         let mut behind = false;
-        let loose = self.each_range(|p, pieces, dels| {
+        self.each_range(|p, pieces, dels| {
             behind |= pieces >= deep || dead_due(dels, p.blob.keys());
         });
-        behind || loose
-    }
-
-    /// Whether a store of no partition is due a merge by its deletes, as a
-    /// partition is by those over it (`dead_due`): their count against the
-    /// keys the pieces hold a value of. One piece alone holds none that is
-    /// of a value beside it.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn whole_dead(&self) -> bool {
-        let segs = self.segs();
-        if segs.len() < 2 || segs.iter().any(|s| s.level > 0) {
-            return false;
-        }
-        let dels = segs.iter().map(|s| s.dels).sum();
-        let keys: usize = segs.iter().map(|s| s.blob.keys()).sum();
-        dead_due(dels, keys.saturating_sub(dels))
+        behind
     }
 
     /// `f` of each partition, with the count of the pieces cut at its
     /// fences and of the deletes they hold: one walk of the segments, each
-    /// piece found among the partitions by its lower fence. Whether a piece
-    /// that holds deletes is cut at the fences of none, where there is any.
-    fn each_range(&self, mut f: impl FnMut(&Seg, usize, usize)) -> bool {
+    /// piece found among the partitions by its lower fence.
+    fn each_range(&self, mut f: impl FnMut(&Seg, usize, usize)) {
         let mut parts: Vec<(&Seg, usize, usize)> = self
             .segs()
             .iter()
@@ -1909,21 +1834,17 @@ impl Reader {
             .map(|s| (&**s, 0, 0))
             .collect();
         debug_assert!(parts.windows(2).all(|w| w[0].0.lo < w[1].0.lo));
-        let mut loose = false;
         for s in self.segs().iter().filter(|s| s.level == 0) {
-            let at = parts.binary_search_by(|p| p.0.lo.cmp(&s.lo));
-            match at.ok().filter(|&i| parts[i].0.hi == s.hi) {
-                Some(i) => {
+            if let Ok(i) = parts.binary_search_by(|p| p.0.lo.cmp(&s.lo)) {
+                if parts[i].0.hi == s.hi {
                     parts[i].1 += 1;
                     parts[i].2 += s.dels;
                 }
-                None => loose |= s.dels > 0 && !parts.is_empty(),
             }
         }
         for (p, pieces, dels) in parts {
             f(p, pieces, dels);
         }
-        loose
     }
 
     /// The first of the partitions `segs[..np]` that may hold a key at or

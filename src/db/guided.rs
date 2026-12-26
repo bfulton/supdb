@@ -191,9 +191,9 @@ pub fn page(d: &[u8]) {
     // A page every check has passed: each way to find a key answers as the
     // records say.
     let view = zpages::view_trusted(&page).expect("a verified page has a view");
-    for (j, whole) in groups.iter().enumerate().take(view.groups()) {
+    for j in 0..view.groups() {
         let g = view.group(j).unwrap();
-        let whole = whole.as_ref().expect("a verified group decodes");
+        let whole = groups[j].as_ref().expect("a verified group decodes");
         let recs = records(whole, usize::from(g.count)).expect("a verified group's records");
         let mut probes: Vec<Vec<u8>> = vec![Vec::new(), vec![0xff; 40]];
         for (k, _, _) in recs.iter().take(24) {
@@ -327,7 +327,7 @@ pub fn ordindex(d: &[u8], path: &std::path::Path) {
     }
     let mut b = Vec::new();
     for r in (0..n + 2).step_by(1 + n / 40) {
-        let _ = ix.whole_key_at(r, &mut b);
+        let _ = ix.top_key_at(r, &mut b);
         let _ = ix.whole_key_at(r, &mut b);
         let (mut lo, mut hi) = (Vec::new(), Vec::new());
         let _ = ix.head_bracket(r, &mut lo, &mut hi);

@@ -103,7 +103,7 @@ const CUT_RUN: usize = 1 << 30;
 /// included; and one cut by its values holds `CUT_RUN` less one of them.
 fn extents(run: usize) -> usize {
     let run = run as u64;
-    (run.saturating_mul(4) / u64::from(u32::MAX) + run / (CUT_RUN as u64 - 1) + 1) as usize
+    (4 * run / u64::from(u32::MAX) + run / (CUT_RUN as u64 - 1) + 1) as usize
 }
 
 /// Whether a writer writes compact records unless told otherwise:
@@ -465,16 +465,6 @@ mod tests {
         assert_eq!(run_len(&[]), 0);
         // Past 127 the varint takes a second byte.
         assert_eq!(run_len(&[200, 1]), 2 + 200 + 1 + 1);
-    }
-
-    /// Runs no memory holds are a sum that does not fit, not a panic.
-    #[test]
-    fn a_run_past_every_file_sizes_nothing() {
-        for run in [1usize << 62, usize::MAX, usize::MAX / 4 + 1] {
-            let mut p = Planner::new(65_536, 256);
-            p.push(16, run);
-            assert_eq!(p.finish(), None, "{run}");
-        }
     }
 
     #[test]
