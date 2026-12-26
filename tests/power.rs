@@ -11000,6 +11000,12 @@ fn long_commit(db: &mut Db, n: &mut usize, keys: usize) -> supdb::Result<()> {
         db.append(&long_key(i), &[7; 200]);
     }
     db.commit()?;
+    // A store that takes no run fills its memory for as long as a wait for
+    // what a run does lasts.
+    assert!(
+        *n > 0 || db.run_written_and_held().is_some(),
+        "premise: the commits go to a run"
+    );
     *n += keys;
     Ok(())
 }
