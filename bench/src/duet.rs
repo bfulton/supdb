@@ -91,6 +91,36 @@ impl Duet {
     }
 }
 
+/// The number of this run, which both sides are given alike: none where the
+/// process is given none.
+fn run_number() -> Option<u32> {
+    let run = std::env::var("BENCH_DUET_RUN").ok()?;
+    Some(run.parse().expect("BENCH_DUET_RUN is a run's number"))
+}
+
+/// Where in its page the buffer starts that a pass copies a long value into
+/// (`sink`), on every thread: a multiple of sixteen bytes, as an allocator
+/// gives. The multiples of the fraction of two's square root fill a page
+/// evenly, as those of `scatter`'s do, so values straddle a page's end in the
+/// share of the runs that their length is of a page. They are not in step with
+/// `scatter`'s: a buffer at one distance from the blocks in every run would be
+/// one place again.
+fn sink_place(run: u32) -> usize {
+    let place = (f64::from(run) * std::f64::consts::SQRT_2).fract() * 256.0;
+    place as usize * 16
+}
+
+/// Puts that buffer where the run's number says, which both sides are given
+/// alike, or in no numbered run where the rep's says, which every arm is. With
+/// `SUPDB_SCAN_OPS` a line gives the place.
+pub(crate) fn place_sink(arm: &str, rep: usize) {
+    let run = run_number().unwrap_or(rep as u32);
+    crate::sink::start_at(sink_place(run));
+    if std::env::var_os("SUPDB_SCAN_OPS").is_some() {
+        eprintln!("sinkplace {arm} {rep} {}", crate::sink::start());
+    }
+}
+
 /// How many heaps `scatter` moves beside the first: as many as threads may
 /// allocate at once in an engine of one store.
 const HEAPS: usize = 8;
@@ -106,10 +136,9 @@ const HEAPS: usize = 8;
 /// page in any run. The multiples of the golden ratio's fraction fill a page
 /// evenly after any count of runs.
 pub fn scatter() {
-    let Ok(run) = std::env::var("BENCH_DUET_RUN") else {
+    let Some(run) = run_number() else {
         return;
     };
-    let run: u32 = run.parse().expect("BENCH_DUET_RUN is a run's number");
     let place = (f64::from(run) * 0.618_033_988_749_895).fract() * 256.0;
     // Past a page, since a smaller block may be one that was given back, which
     // moves nothing.
@@ -411,6 +440,22 @@ pub(crate) mod tests {
                 first.iter().zip(&other).all(|(a, b)| a != b),
                 "{first:?} {other:?}"
             );
+        }
+    }
+
+    /// Forty runs' places are in every eighth of the page alike, and so past
+    /// the last place a value ends in its page from, in its length's share.
+    #[test]
+    fn the_places_of_a_long_value_fill_the_page() {
+        let runs: Vec<usize> = (0..40).map(sink_place).collect();
+        assert!(runs.iter().all(|p| p % 16 == 0 && *p < 4096), "{runs:?}");
+        for eighth in 0..8 {
+            let there = runs.iter().filter(|p| **p / 512 == eighth).count();
+            assert!((3..=7).contains(&there), "{eighth}: {there} of {runs:?}");
+        }
+        for (len, share) in [(300, 2..=4), (1024, 9..=11)] {
+            let over = runs.iter().filter(|p| **p + len > 4096).count();
+            assert!(share.contains(&over), "{len} bytes: {over} of {runs:?}");
         }
     }
 
