@@ -23877,7 +23877,7 @@ fn the_writer_waits_on_the_merges_once_the_pieces_cost_more_than_a_tables_share(
         };
         let d = scratch(name);
         let inject = std::sync::Arc::new(supdb::ZInject::new());
-        inject.set_room(mb(60), mb(18), mb(6));
+        inject.set_room(mb(68), mb(18), mb(6));
         inject.set_room_piece(mb(4));
         if let Some(ns) = piece {
             inject.set_piece_ns(ns);
@@ -24577,7 +24577,7 @@ fn a_landing_asks_a_trim_only_where_the_room_is_short() {
     // Of a limit whose eighth, held back for what the others may take, is
     // past the reserve for the merges the load comes to, which grows with
     // the store.
-    let short = Some(Some((mb(120), mb(86), mb(4))));
+    let short = Some(Some((mb(140), mb(86), mb(4))));
     let (steady, _, landings) = room_trim_asks("room-trim-steady", short, None);
     assert!(landings >= 4, "the fixture lands {landings} times");
     assert_eq!(steady, 0, "a top that never fell asked {steady} trims");
@@ -24585,7 +24585,7 @@ fn a_landing_asks_a_trim_only_where_the_room_is_short() {
     // landing that reads them there finds the top lower and asks, and the
     // trim thread trims for the ask, under any stride.
     let (short, trims, landings) =
-        room_trim_asks("room-trim-short", short, Some((mb(120), mb(98), mb(4))));
+        room_trim_asks("room-trim-short", short, Some((mb(140), mb(98), mb(4))));
     assert!(short >= 1, "a room that fell short asked {short} trims");
     // The trim is glibc's (`malloc_trim`): where the allocator is another,
     // the ask is made and nothing trims for it.
@@ -24708,7 +24708,7 @@ fn a_room_with_space_leaves_the_seals_the_threshold_makes() {
 #[test]
 fn a_small_room_seals_a_table_at_its_top_and_no_sooner_than_the_floor() {
     let mb = |x: u64| x << 20;
-    // A threshold of 256 MiB no table of this load reaches; a top of 24
+    // A threshold of 256 MiB no table of this load reaches; a top of 18
     // MiB each table's blocks pass.
     let (seals, room, _) = room_load(
         "room-small",
