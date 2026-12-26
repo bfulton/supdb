@@ -789,6 +789,7 @@ pub struct ReaderStats {
 /// decodes took where the form file times them (`Options::z_times_decodes`),
 /// and whether it is the record coding's.
 #[derive(Clone, Debug)]
+#[doc(hidden)]
 pub struct ZHeat {
     /// The partition's lower fence.
     pub lo: Vec<u8>,
