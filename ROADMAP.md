@@ -881,13 +881,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   tell it from its own plaintext. It needs a count of its own memory files,
   those being written included. Done when a neighbour that takes shared
   memory lowers the room of such a store by as much.
-- **A commit that once filled a full cache.**
-  `a_commit_fills_nothing_into_a_rooms_cache_that_is_full` failed once, the
-  committing thread having put about 1 MB into a cache under a cipher that was
-  full before it, and the cause is not known. Done when it is named by what a
-  red run prints: the chunks read, the looks that found the cache not full, and
-  at the last of them the budget, what was held and what could be given back; or
-  when no run beside a load can make it.
 - **A whole scan over many pieces that hold the same keys.** Under a cipher a
   scan that merges sixteen pieces or more keeps them in the order of their next
   keys (`scan_merged`). That is the faster walk where the pieces hold different
