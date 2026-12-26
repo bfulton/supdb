@@ -232,7 +232,7 @@ Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands), which 
 - **Damage:** a segment [altered with its checksums recomputed](tests/forged.rs) must make no segment reader panic or hang. Each file of [a set built to mislead](tests/hostile.rs) must be read right or refused by each of them. A checksum finds damage, not a hand that makes it anew: records altered on purpose [can be read without an error](docs/layout.md#66-records), but for a store under [a cipher you supply](docs/encryption.md#what-a-change-to-the-directory-does).
 - **Concurrency:** the [thread](scripts/tsan.sh) and [address](scripts/asan.sh) sanitizers run over most of the tests, the [loom](src/db/loom_models.rs) model checker over the pins, the publish, the retire lists, a shared table's stripes and a close, and the whole suite on ARM, whose memory order is weaker.
 - **Unsafe code:** reading through `mmap` and sharing memory between threads without locks take a lot of it. The address sanitizer sees the heap and not what is mapped, and [Miri](scripts/miri.sh) checks the key index, the block decoder and a segment's reads.
-- **Format:** a [second reader](scripts/layout.py) in Python, written from the [layout document](docs/layout.md) alone, reads every checked-in store in the clear, those 0.1.0 wrote among them, and must find in each the keys and values that were written.
+- **Format:** a [second reader](scripts/layout.py) in Python, written from the [layout document](docs/layout.md) alone, reads checked-in stores in the clear, some of them 0.1.0's, and must find in each the keys and values that were written.
 
 ## Prior work
 

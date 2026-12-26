@@ -193,6 +193,12 @@ so v0.1.0 then refuses the store: keep a copy if you may go back. A store of any
 other version, older or newer, is refused at the open with an error that names
 its version and the versions this release reads, before anything in its
 directory is swept, replayed or written.
+
+That open checks every key index before it writes. Where a kill had left the
+older slot a second way to the records of a segment, by the log or by a merge's
+inputs, it reads that segment whole as well, except under `KeyCheck::Never`. A
+segment that fails either check refuses the open, with every file as it was.
+
 Each file also carries a magic that moves whenever an older reader would
 misread it, so a reader refuses the file rather than serving wrong bytes.
 

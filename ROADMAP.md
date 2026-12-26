@@ -661,10 +661,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   The older manifest slot, with the log behind it, is a second way to the newest
   seal's records as well, until that same landing writes over the slot. The
   segment's sync has returned by then, so what is at stake is damage after it,
-  which the read that meets it answers as an error. The open would have to know
-  the file's first sequence before the replay. Done when such a file goes only
-  once the segments that cover it have been read whole, held by a test that
-  damages a block between the two lives, or it is chosen to leave it.
+  which the read that meets it answers as an error. The open that takes an older
+  version's store does read them whole where the older slot leads to the store.
+  Any other open would have to know the file's first sequence before the replay.
+  Done when such a file goes only once the segments that cover it have been read
+  whole, held by a test that damages a block between the two lives, or it is
+  chosen to leave it.
 - **One walk of the log at an open over a run.** An open with a run of ordered
   ingest beside a log walks the log three times: to decide which runs are the
   store's, to place them, and to replay. Beside a noted range alone, or with

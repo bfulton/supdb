@@ -175,6 +175,9 @@ the open, and refuses a newer one by its version.
   sync policy. An open after a killed buffered store takes longer by that write.
 - The first open of a store 0.1.0 wrote makes every ordered index again, about 8
   bytes a key, and goes on without one where the disk has no room.
+- That open also checks every key index before it writes, and after a kill reads
+  whole each segment whose records it is about to drop another copy of. One that
+  is damaged refuses the open, with every file as it was.
 - A store in the clear holds a `flock` on its directory beside its `LOCK`. While
   another program holds an exclusive one there, as `flock DIR program` does, the
   store does not open; beside a shared one it does.
