@@ -348,3 +348,42 @@ fn a_log_the_copy_cannot_read_is_the_opens_answer() {
     assert_eq!(crate::error::raw_code(&e), Some(libc::EISDIR), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The asks ahead of a scan over a segment whose keys are out of their
+/// order, which a store under `KeyCheck::Never` opens: the key the scan is
+/// to end at stands before the one it begins at, and nothing is asked for.
+#[test]
+fn the_asks_ahead_of_a_scan_over_keys_out_of_order_end() {
+    let (dir, opts, seg) = of_one_segment("asks-unordered");
+    let path = dir.join(&seg);
+    let mut file = std::fs::read(&path).unwrap();
+    let blob = Blob::open(crate::SliceBytes(&file)).unwrap();
+    let base = blob.z_source_facts().expect("a row").key_off as usize;
+    let hdr = crate::flatindex::Header::parse(&file[base..]).unwrap();
+    // The key 100 past the scan's first is said to be the segment's first.
+    let entry = |rank: usize| base + hdr.dir_off + rank * 4;
+    let (first, at) = (entry(0), entry(605));
+    file.copy_within(first..first + 4, at);
+    std::fs::write(&path, &file).unwrap();
+    let db = Db::open(
+        &dir,
+        Options {
+            key_check: crate::KeyCheck::Never,
+            ..opts
+        },
+    )
+    .unwrap();
+    let op = db.op();
+    let from = 505u32.to_be_bytes();
+    let ends_at = db.segs()[0].raw().key_at(605).map(<[u8]>::to_vec);
+    assert_eq!(
+        ends_at.as_deref(),
+        Some(&[0; 4][..]),
+        "premise: a key before the scan's first"
+    );
+    assert_eq!(db.prefetch_walk(&from, 100), 0);
+    assert!(db.prefetch_walk(&from, 50) > 0, "premise: it asks");
+    drop(op);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

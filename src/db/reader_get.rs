@@ -3813,7 +3813,11 @@ impl Reader {
             #[cfg(debug_assertions)]
             self.fs().asked_segs.set(self.fs().asked_segs.get() + 1);
             let raw = seg.raw();
-            let n = end.map_or(seg.blob.keys(), |e| raw.seek(e)) - raw.seek(from);
+            // `end` is no key before `from` in a file as it was written. One
+            // whose keys are out of their order, which a store under
+            // `KeyCheck::Never` does not find, asks for nothing.
+            let to = end.map_or(seg.blob.keys(), |e| raw.seek(e));
+            let n = to.saturating_sub(raw.seek(from));
             if n > 0 {
                 asked += raw.prefetch_scan(from, n).unwrap_or(0);
             }
