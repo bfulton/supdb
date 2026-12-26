@@ -23410,14 +23410,20 @@ fn room_load(
     (w.joins, w.room_seals, tops)
 }
 
+/// What the tables' room is read from under a group's `limit` of 512 MiB or
+/// less: an eighth of it is left out (`zselect::tables_limit`).
+fn tables_limit(limit: u64) -> u64 {
+    limit - limit / 8
+}
+
 /// A fresh table's top is the room read as it is made, over the tables
-/// that may stand (`Options::room_top`): the limit less the process's
-/// other owners and the kernel's charge, over three, whatever the store's
-/// own tables hold at the time -- the seam reads them into the group's
-/// anonymous bytes as the platform does, so a rule that left them in would
-/// read a top that falls as tables are made. Each of the three moved both
-/// ways moves the top by its share, and every table of a load of several
-/// is made with the same one.
+/// that may stand (`Options::room_top`): the limit, an eighth of it left
+/// out, less the process's other owners and the kernel's charge, over three,
+/// whatever the store's own tables hold at the time -- the seam reads them
+/// into the group's anonymous bytes as the platform does, so a rule that left
+/// them in would read a top that falls as tables are made. Each of the three
+/// moved both ways moves the top by its share, and every table of a load of
+/// several is made with the same one.
 #[test]
 fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
     let mb = |x: u64| x << 20;
@@ -23429,6 +23435,7 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
         let (seals, _, tops) = room_load(name, Some((l, o, k)), 1 << 20, 20_000, value);
         assert!(seals >= 3, "{name}: the load seals {seals} tables");
         assert!(!tops.is_empty(), "{name}: no table read a top");
+        let l = tables_limit(l);
         for &(t, r) in &tops {
             // The others never grow here, so no step is measured, and the
             // room holds back what they hold, an eighth of the limit at
@@ -23473,7 +23480,8 @@ fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
         "a reserve of {most} bytes"
     );
     let base = at("room-top-base", limit, others, kernel);
-    assert_eq!(base, (mb(36) - limit / 8) / 3);
+    let read = tables_limit(limit);
+    assert_eq!(base, (read - mb(24) - read / 8) / 3);
     assert!(at("room-top-limit-up", limit + mb(3), others, kernel) > base);
     assert!(at("room-top-limit-down", limit - mb(3), others, kernel) < base);
     assert!(at("room-top-others-up", limit, others + mb(3), kernel) < base);
@@ -23491,7 +23499,7 @@ fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
     let mb = |x: u64| x << 20;
     // A room the tables stand in reach of: out of reach a landing reads
     // nothing (`a_landing_out_of_reach_of_the_room_reads_nothing`).
-    let (limit, kernel) = (mb(60), mb(6));
+    let (limit, kernel) = (mb(72), mb(6));
     let d = scratch("room-landing");
     let inject = std::sync::Arc::new(supdb::ZInject::new());
     inject.set_room(limit, mb(18), kernel);
@@ -23531,9 +23539,10 @@ fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
         assert!(k < 20_000, "no seal in {k} keys");
     }
     let (before, r0) = room(&db);
+    let read = tables_limit(limit);
     assert_eq!(
         before,
-        (limit - mb(18) - kernel - r0.max((mb(18) + kernel).min(limit / 8))) / 3,
+        (read - mb(18) - kernel - r0.max((mb(18) + kernel).min(read / 8))) / 3,
         "the fresh table's top"
     );
     inject.set_room(limit, mb(33), kernel);
@@ -23549,7 +23558,7 @@ fn a_landing_reads_the_room_again_and_shrinks_the_live_tables_top() {
         after,
         // The others grew by 15 MiB between the two readings, which the
         // room holds back from here, past the reserve.
-        (limit - mb(33) - kernel - r1.max(mb(15))) / 3,
+        (read - mb(33) - kernel - r1.max(mb(15))) / 3,
         "the landing's top"
     );
     assert!(
@@ -23709,7 +23718,8 @@ fn a_seals_copy_is_charged_and_out_of_the_room_as_it_is_made() {
         "premise: {bytes} bytes copied of {frozen} charged"
     );
     let reserve = get(&db, "room_reserve");
-    let room = limit - others - kernel - reserve.max((others + kernel).min(limit / 8)) - bytes;
+    let read = tables_limit(limit);
+    let room = read - others - kernel - reserve.max((others + kernel).min(read / 8)) - bytes;
     assert_eq!(
         get(&db, "room_top"),
         // Three tables, and the next seal's copy at its share of one.
@@ -24349,7 +24359,7 @@ fn a_second_table_is_frozen_once_the_first_has_landed_where_the_room_is_in_reach
 #[test]
 fn the_room_holds_back_the_others_largest_step_between_two_readings() {
     let mb = |x: u64| x << 20;
-    let (limit, kernel) = (mb(60), mb(6));
+    let (limit, kernel) = (mb(72), mb(6));
     let d = scratch("room-step");
     let inject = std::sync::Arc::new(supdb::ZInject::new());
     inject.set_room(limit, mb(18), kernel);
@@ -24393,8 +24403,9 @@ fn the_room_holds_back_the_others_largest_step_between_two_readings() {
     let before = get(&db, "room_top");
     // With no step measured the room holds back what the others hold, an
     // eighth of the limit at most.
-    let back = (mb(18) + kernel).min(limit / 8);
-    assert_eq!(before, (limit - mb(18) - kernel - back) / 3);
+    let read = tables_limit(limit);
+    let back = (mb(18) + kernel).min(read / 8);
+    assert_eq!(before, (read - mb(18) - kernel - back) / 3);
     // The others grown by ten megabytes while the seal runs.
     inject.set_room(limit, mb(28), kernel);
     db.hold_readable_landing(false);
@@ -24407,7 +24418,7 @@ fn the_room_holds_back_the_others_largest_step_between_two_readings() {
     // A merge's keys are a few hundred kilobytes here: the step is the
     // larger, and is what the room leaves out.
     assert!(get(&db, "room_reserve") < mb(10));
-    let stepped = (limit - mb(28) - kernel - mb(10)) / 3;
+    let stepped = (read - mb(28) - kernel - mb(10)) / 3;
     assert_eq!(
         get(&db, "room_top"),
         stepped,
@@ -24444,7 +24455,7 @@ fn the_room_holds_back_the_others_largest_step_between_two_readings() {
     );
     assert_eq!(
         get(&db, "room_top"),
-        (limit - mb(28) - kernel - mb(12) - mb(12)) / 3
+        (read - mb(28) - kernel - mb(12) - mb(12)) / 3
     );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);

@@ -2797,6 +2797,9 @@ pub struct Budget {
     /// The budget with its margin: what the limit and the machine leave,
     /// less the anonymous memory and `apart` (`cold_room`).
     pub cold: u64,
+    /// Whether the limit is a group's, under which the kernel kills, and
+    /// not the machine's memory or a caller's statement (`tables_limit`).
+    pub grouped: bool,
 }
 
 /// The least room a fill is begun for (`fill_begins`).
@@ -2880,6 +2883,21 @@ pub fn margin(limit: u64) -> u64 {
     (limit / 20).max((64 << 20).min(limit / 10))
 }
 
+/// The limit the tables' room is read from (`Options::room_top`) under a
+/// group's: an eighth of it left out, `TABLES_KEPT_OUT` at most, for what a
+/// store takes between two readings that no step has shown yet -- tables
+/// that landed behind a pin, a seal's copy, a merge's buffers and the freed
+/// pages the allocator keeps, which come at once where handles scan. Those
+/// are the store's and not the limit's in size: a part of a large limit
+/// would take the whole room of a store beside a program that fills most
+/// of it.
+pub fn tables_limit(limit: u64) -> u64 {
+    limit - (limit / 8).min(TABLES_KEPT_OUT)
+}
+
+/// The most `tables_limit` leaves out.
+pub const TABLES_KEPT_OUT: u64 = 64 << 20;
+
 /// What a store's own files hold of the memory where they are memory files,
 /// whose pages the kernel cannot take back: none for a store whose files are
 /// the page cache's.
@@ -2955,6 +2973,7 @@ impl Budget {
             gives: 0,
             apart: 0,
             cold: limit.saturating_sub(anon),
+            grouped: false,
         }
     }
 
