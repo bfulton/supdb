@@ -2655,9 +2655,22 @@ pub(crate) fn machine_memory() -> Option<(u64, u64)> {
 #[cold]
 #[inline(never)]
 pub(crate) fn map_of(bytes: &[u8]) -> std::io::Result<crate::bytes::MmapBytes> {
+    map_held(bytes, None)
+}
+
+/// `map_of`, and `held` kept until the mapping has gone.
+#[cold]
+#[inline(never)]
+pub(crate) fn map_held(
+    bytes: &[u8],
+    held: Option<Box<dyn crate::bytes::MapHeld>>,
+) -> std::io::Result<crate::bytes::MmapBytes> {
     let mut m = memmap2::MmapMut::map_anon(bytes.len())?;
     m.copy_from_slice(bytes);
-    Ok(crate::bytes::MmapBytes::from_memory(m.make_read_only()?))
+    Ok(crate::bytes::MmapBytes::from_memory(
+        m.make_read_only()?,
+        held,
+    ))
 }
 
 #[cfg(test)]

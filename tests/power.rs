@@ -1022,6 +1022,7 @@ fn holds_a_prefix(
     at_least: usize,
     at_most: usize,
 ) -> Result<usize, String> {
+    let before = indexes_of(d);
     let db = match Db::open(d, opts.clone()) {
         Ok(db) => db,
         // A cut inside the creation, which never returned: no store, said
@@ -1050,7 +1051,14 @@ fn holds_a_prefix(
         return Err(e);
     }
     let pin = read_vec(&db, b"pin");
-    ORD_READ.with(|c| c.set(c.get() + indexes_of(d).saturating_sub(db.ord_rebuilt())));
+    // Not one the open's own merge wrote. A store of one file is asked once
+    // it is open.
+    let one = !Db::one_names(d).is_empty();
+    let stood = indexes_of(d)
+        .iter()
+        .filter(|&n| one || before.contains(n))
+        .count() as u64;
+    ORD_READ.with(|c| c.set(c.get() + stood.saturating_sub(db.ord_rebuilt())));
     if db.ord_rebuilt() > 0 {
         let at = LAID.with(|l| l.get());
         ORD_REBUILT.with(|c| {
@@ -1105,6 +1113,9 @@ thread_local! {
     static ORD_REBUILT: std::cell::Cell<[u64; 2]> = const { std::cell::Cell::new([0; 2]) };
     /// The indexes a cut left under their own names, each whole.
     static ORD_WHOLE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The indexes whose names a sync covered before a cut
+    /// (`covered_indexes`).
+    static ORD_COVERED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The indexes the reopens of this thread took as a cut left them.
     static ORD_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// How the cut being read was laid, an index into `ORD_REBUILT`.
@@ -1193,6 +1204,7 @@ fn every_step_but(
             let (acked, done) = history(&d, &opts, &s, n);
             let cut = s.cut_step();
             let trail = s.trail();
+            let to_the_cut = s.cut_trail().expect("a cut");
             LAID.with(|l| l.set(usize::from(mode != Mode::Drop)));
             let lost = s.restore(mode);
             LOST_RUNS.with(|c| {
@@ -1209,6 +1221,15 @@ fn every_step_but(
             let kept = scratch(&format!("{name}-laid"));
             for n in names(&d) {
                 std::fs::copy(d.join(&n), kept.join(&n)).unwrap();
+            }
+            // A name the directory's sync covered is there after any cut.
+            if skip.is_none() {
+                let covered = covered_indexes(&d, &to_the_cut);
+                ORD_COVERED.with(|c| c.set(c.get() + covered.len() as u64));
+                for n in covered {
+                    let l = format!("cut before step {at}, {mode:?}: {n} lost");
+                    assert!(names(&kept).contains(&n), "{l}\n  {}", trail.join("\n  "));
+                }
             }
             let slot_torn = s
                 .torn()
@@ -1264,12 +1285,48 @@ fn every_step_but(
     fails
 }
 
-/// The ordered indexes of the store open at `d`, by their names: in the
+/// The ordered indexes of the store at `d`, by their names: in the
 /// directory or in its data file, plain or under a cipher.
-fn indexes_of(d: &Path) -> u64 {
-    let named = |n: &String| n.starts_with("ord-") || (n.starts_with("x-") && n.ends_with(".o"));
+fn indexes_of(d: &Path) -> Vec<String> {
+    let named = |n: &String| {
+        (n.starts_with("ord-") && n.ends_with(".oidx"))
+            || (n.starts_with("x-") && n.ends_with(".o"))
+    };
     let all = names(d).into_iter().chain(Db::one_names(d));
-    all.filter(named).count() as u64
+    all.filter(named).collect()
+}
+
+/// The indexes whose names a sync of the store's directory covered before
+/// the cut, by the `trail` of its steps, each step's thread seen past it:
+/// renamed, the directory synced after, and unlinked by nobody since.
+fn covered_indexes(d: &Path, trail: &[String]) -> Vec<String> {
+    let steps: Vec<(&str, &str, &str)> = trail
+        .iter()
+        .filter_map(|l| {
+            let mut w = l.splitn(4, ' ').skip(1);
+            Some((w.next()?, w.next()?, w.next()?))
+        })
+        .collect();
+    // The place in the trail where the call of step `at` had returned.
+    let past = |at: usize| (at + 1..steps.len()).find(|&i| steps[i].0 == steps[at].0);
+    let dir = d.to_string_lossy();
+    let mut out = Vec::new();
+    for (i, &(_, what, path)) in steps.iter().enumerate() {
+        let name = Path::new(path)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        if what != "rename" || !(name.starts_with("ord-") && name.ends_with(".oidx")) {
+            continue;
+        }
+        let Some(named) = past(i) else { continue };
+        let synced = |j: usize| steps[j].1 == "fsync" && steps[j].2 == dir && past(j).is_some();
+        let gone = steps[i..].iter().any(|s| s.1 == "unlink" && s.2 == path);
+        if !gone && (named..steps.len()).any(synced) {
+            out.push(name.into_owned());
+        }
+    }
+    out
 }
 
 /// `every_step`, whose reopens took an ordered index as a cut left it, and
@@ -1373,7 +1430,7 @@ fn held() -> Options {
 #[test]
 fn every_step_under_always_reopens_to_what_returned() {
     let at = ORD_REBUILT.with(|c| c.get());
-    every_step_by_order("cut-always", base(), 24, 2);
+    every_step("cut-always", base(), 24, 2);
     // An ordered index has its name once it is synced, and the name waits
     // for the directory's next sync: reopens whose open rebuilt one, from a
     // cut dropped and from one torn by sector, are among those that
@@ -1383,11 +1440,68 @@ fn every_step_under_always_reopens_to_what_returned() {
         now[0] > at[0] && now[1] > at[1],
         "premise: an index rebuilt after a dropped cut and after a torn one: {at:?} to {now:?}"
     );
+    // This history's indexes are merged away before they are written behind
+    // their landings, or are written after its last sync of the directory
+    // (`an_index_written_behind_has_its_name_from_the_directorys_next_sync`).
+    // Written at them, their names are among what the cuts leave.
+    let landing = Options {
+        ords_behind: false,
+        ..base()
+    };
+    every_step_by_order("cut-always-landing", landing, 24, 1);
     // Looked at in the directory, so of a store of files alone.
     assert!(
-        common::one_file_switch() || ORD_WHOLE.with(|c| c.get()) > 0,
+        common::one_file_switch()
+            || (ORD_WHOLE.with(|c| c.get()) > 0 && ORD_COVERED.with(|c| c.get()) > 0),
         "premise: an index under its name after a cut"
     );
+}
+
+/// An index written behind its landing promises nobody its name: a cut
+/// after its rename leaves it out, and the open composes it; and the
+/// directory's next sync, a later seal's, makes it durable, and the open
+/// then reads it.
+#[test]
+#[cfg(target_os = "linux")]
+fn an_index_written_behind_has_its_name_from_the_directorys_next_sync() {
+    let opts = Options {
+        // No merge takes the first index's segment.
+        l0_trigger: 8,
+        partition_on_flush: false,
+        ..Owes::Table.opts(SyncPolicy::Always)
+    };
+    for later in [false, true] {
+        let d = scratch("ords-owed-name");
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        db.delete(b"o00000!");
+        ordered_commits(&mut db, 0, RUN).unwrap();
+        db.flush().unwrap();
+        common::wait_for("the index written", || db.seal_waits().ords_behind == 1);
+        let first = common::ord_names(&d);
+        assert_eq!(first.len(), 1, "premise: {first:?}");
+        if later {
+            db.hold_ords_behind(true);
+            db.delete(b"o00000!");
+            ordered_commits(&mut db, RUN, RUN + 1).unwrap();
+            db.flush().unwrap();
+        }
+        s.cut_now();
+        db.hold_ords_behind(false);
+        drop(db);
+        assert_eq!(
+            covered_indexes(&d, &s.cut_trail().unwrap()).len(),
+            usize::from(later)
+        );
+        s.restore(Mode::Drop);
+        drop(s);
+        let laid = names(&d);
+        assert_eq!(laid.contains(&first[0]), later, "{later}: {laid:?}");
+        let n = RUN + usize::from(later);
+        let (held, rebuilt) = owed_and_reopened(&d, &opts, n, "the name");
+        assert_eq!((held, rebuilt), (n, 1), "{later}: the one not named");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 #[test]
@@ -5708,7 +5822,12 @@ fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
             }
         }
         match partition_on_flush {
-            true => told("a flush", db.flush()),
+            true => {
+                told("a flush", db.flush());
+                common::wait_for("the index behind the flush", || {
+                    db.seal_waits().ords_owed == 0
+                });
+            }
             // Who waits for the merges here.
             false => {
                 db.flush()
@@ -13008,7 +13127,13 @@ fn a_life_that_ends_before_an_owed_index_is_written_loses_nothing() {
         SyncPolicy::EveryN(u32::MAX),
         SyncPolicy::Explicit,
     ];
-    for (owes, sync) in OWES.iter().flat_map(|o| policies.map(|p| (*o, p))) {
+    let ways = OWES.iter().flat_map(|o| policies.map(|p| (*o, p)));
+    use supdb::KeyCheck::{AtFirstRead, AtOpen};
+    for ((owes, sync), key_check) in ways.flat_map(|w| [AtOpen, AtFirstRead].map(|k| (w, k))) {
+        // How an open checks its keys, for the output whose inputs are gone.
+        if key_check == AtFirstRead && owes != Owes::Merge {
+            continue;
+        }
         for at in [
             Behind::Unwritten,
             Behind::Written,
@@ -13021,8 +13146,11 @@ fn a_life_that_ends_before_an_owed_index_is_written_loses_nothing() {
                 End::Cut(Mode::Tear(8)),
                 End::Kill,
             ] {
-                let tag = format!("{owes:?}, {sync:?}, {at:?}, {end:?}");
-                let opts = owes.opts(sync);
+                let tag = format!("{owes:?}, {sync:?}, {key_check:?}, {at:?}, {end:?}");
+                let opts = Options {
+                    key_check,
+                    ..owes.opts(sync)
+                };
                 let d = scratch("ords-owed-ends");
                 let s = cutfs::watch(&[&d]);
                 let (mut hold, mut before) = (None, Vec::new());
@@ -13034,6 +13162,11 @@ fn a_life_that_ends_before_an_owed_index_is_written_loses_nothing() {
                 wait(&db, &s);
                 if owes == Owes::Merge {
                     assert_eq!(db.seal_waits().ords_unwritten, 1, "{tag}: premise");
+                    // The segments merged, which the slot no longer names.
+                    let input = |n: &String| {
+                        n.ends_with(".sup") && (n.starts_with("pcs-") || before.contains(n))
+                    };
+                    common::wait_for("the inputs gone", || !names(&d).iter().any(input));
                 }
                 ordered_commits(&mut db, RUN, RUN + 3).unwrap();
                 s.cut_now();
@@ -13186,7 +13319,13 @@ fn a_refused_step_of_an_owed_index_is_told_by_every_call_after_it() {
         }
         for closes in [false, true] {
             let tag = format!("{owes:?}, {step} refused with {code}, closed {closes}");
-            let opts = owes.opts(SyncPolicy::Always);
+            let opts = Options {
+                key_check: match closes == (n % 2 == 0) {
+                    true => supdb::KeyCheck::AtOpen,
+                    false => supdb::KeyCheck::AtFirstRead,
+                },
+                ..owes.opts(SyncPolicy::Always)
+            };
             let d = scratch("ords-owed-refused");
             let s = cutfs::watch(&[&d]);
             let mut db = owes.store(&d, &opts, |db| {

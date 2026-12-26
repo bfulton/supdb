@@ -615,7 +615,7 @@ struct Mapped {
     /// mapping has gone. Beside the kind and no kind of its own: a mapped
     /// part of a file is a mapped file in every answer, and a third kind
     /// was a third arm in every match a reader of a mapped file makes.
-    _hold: Option<Box<dyn MapHeld>>,
+    hold: Option<Box<dyn MapHeld>>,
 }
 
 /// What a mapping of part of a file holds on for as long as it stands
@@ -623,7 +623,11 @@ struct Mapped {
 /// store kept in one file holds a file's room by it, so the room is not
 /// given to another file under a reader (`db::onefile`).
 #[cfg(not(target_family = "wasm"))]
-pub(crate) trait MapHeld: Send + Sync {}
+pub(crate) trait MapHeld: Send + Sync {
+    /// The memory mapped is a file's pages from here (`MmapBytes::file_over`),
+    /// asked once, while its readers stand.
+    fn filed(&self) {}
+}
 
 // SAFETY: the pointer is into a mapping `own` keeps for the value's life,
 // read-only through this type; a mapped file is `Send + Sync` and so is a
@@ -1077,7 +1081,9 @@ impl MmapBytes {
     /// put in the memory's place under every borrow into it and every
     /// mapping that shares it, as `file_back` puts a copy's, and advised for
     /// reads far apart where `random`: the memory stands where the file does
-    /// not open or the kernel refuses.
+    /// not open or the kernel refuses. Opened by its name, the handle it was
+    /// written through being no reader's: the name is one this store alone
+    /// gave, once, and no file a store names changes.
     #[cfg(target_os = "linux")]
     pub(crate) fn file_over(&self, path: &std::path::Path, random: bool) -> Result<()> {
         let Own::Map(own) = &self.own else {
@@ -1097,6 +1103,9 @@ impl MmapBytes {
         };
         if MmapBytes::move_over(self.ptr, b).is_none() {
             own.filed.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(held) = &own.hold {
+                held.filed();
+            }
         }
         Ok(())
     }
@@ -1182,7 +1191,7 @@ impl MmapBytes {
         MmapBytes::over(std::sync::Arc::new(Mapped {
             map,
             filed: Default::default(),
-            _hold: None,
+            hold: None,
         }))
     }
 
@@ -1202,11 +1211,16 @@ impl MmapBytes {
     }
 
     /// Memory no file is behind, read as a mapped file is, and never told
-    /// to drop its pages: they are the only copy there is.
-    pub(crate) fn from_memory(map: memmap2::Mmap) -> MmapBytes {
+    /// to drop its pages: they are the only copy there is. With `held`, where
+    /// it is given, kept until the mapping has gone.
+    pub(crate) fn from_memory(map: memmap2::Mmap, held: Option<Box<dyn MapHeld>>) -> MmapBytes {
         MmapBytes {
             fileless: true,
-            ..MmapBytes::from_map(map)
+            ..MmapBytes::over(std::sync::Arc::new(Mapped {
+                map,
+                filed: Default::default(),
+                hold: held,
+            }))
         }
     }
 
@@ -1247,7 +1261,7 @@ impl MmapBytes {
         MmapBytes::over(std::sync::Arc::new(Mapped {
             map,
             filed: Default::default(),
-            _hold: Some(held),
+            hold: Some(held),
         }))
     }
 

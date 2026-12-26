@@ -1416,6 +1416,7 @@ impl Db {
     pub fn seal_waits(&self) -> SealWaits {
         SealWaits {
             ords_owed: self.shared.ords.len() as u64,
+            ords_refused: self.shared.ords.refused.load(AtomicOrdering::Relaxed),
             ..self.shared.seal_counts.waits()
         }
     }
@@ -2496,6 +2497,14 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn pause_segment_work(&self) -> Option<SegmentWorkPaused> {
+        self.pause_asked()?()
+    }
+
+    /// A test's: `pause_segment_work` asked for, in the segment work's
+    /// queue as this returns, and what waits until it is taken.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn pause_asked(&self) -> Option<impl FnOnce() -> Option<SegmentWorkPaused>> {
         let MaintHome::Away(a) = &self.maint else {
             return None;
         };
@@ -2506,8 +2515,10 @@ impl Db {
         if let Some(t) = &a.thread {
             t.unpark();
         }
-        here.recv().ok()?;
-        Some(SegmentWorkPaused { _until: until })
+        Some(move || {
+            here.recv().ok()?;
+            Some(SegmentWorkPaused { _until: until })
+        })
     }
 
     /// A test's: while `on`, a delete above the greatest key leaves the
