@@ -24365,6 +24365,162 @@ fn an_open_removes_no_merges_input_before_its_output_has_read() {
     }
 }
 
+/// So with an output whose block table is damaged, which has no checksum of
+/// its own, by damage that leaves every checksum there is standing: zeroes over
+/// the file's end, one entry of the table, a block's lengths, how many blocks
+/// there are. A merge of one block and of several, with the blocks' checksums
+/// and without.
+#[test]
+fn an_open_removes_no_merges_input_over_an_output_whose_table_is_damaged() {
+    for (n, blocks) in [(16u32, 1..2), (140, 6..8)] {
+        for sums in [true, false] {
+            for check in [supdb::KeyCheck::AtOpen, supdb::KeyCheck::AtFirstRead] {
+                a_table_answers_for_its_records_before_the_inputs_go(n, &blocks, sums, check);
+            }
+        }
+    }
+}
+
+fn a_table_answers_for_its_records_before_the_inputs_go(
+    n: u32,
+    blocks: &std::ops::Range<usize>,
+    sums: bool,
+    check: supdb::KeyCheck,
+) {
+    type Files = std::collections::BTreeMap<String, Vec<u8>>;
+    let d = scratch("dur-inputs-table");
+    let opts = |l0_trigger: usize| {
+        let mut o = Options {
+            l0_trigger,
+            publish_in_background: false,
+            key_check: check,
+            ..common::files(base())
+        };
+        o.segment.checksums = sums;
+        o
+    };
+    let files = || -> Files {
+        std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap())
+            .map(|e| {
+                (
+                    e.file_name().to_string_lossy().into_owned(),
+                    std::fs::read(e.path()).unwrap(),
+                )
+            })
+            .collect()
+    };
+    let lay = |to: &Files| {
+        for n in files().keys() {
+            std::fs::remove_file(d.join(n)).unwrap();
+        }
+        for (n, b) in to {
+            std::fs::write(d.join(n), b).unwrap();
+        }
+    };
+    let whole = |db: &Db| {
+        (0..n).all(|i| {
+            let mut read = Vec::new();
+            db.read_all(key(i).as_bytes(), |v| read.push(v.to_vec()))
+                .is_ok()
+                && read == [vec![i as u8; 3000]]
+        })
+    };
+    let mut db = Db::create(&d, opts(1000)).unwrap();
+    for part in 0..2 {
+        for i in (0..n / 2).rev() {
+            let i = i * 2 + part;
+            db.put(key(i).as_bytes(), &[i as u8; 3000]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+    }
+    let mut inputs = files();
+    inputs.retain(|n, _| n.ends_with(".sup") || n.ends_with(".oidx"));
+    db.close().unwrap();
+    let mut db = Db::open(&d, opts(1)).unwrap();
+    db.put(key(0).as_bytes(), &[0; 3000]);
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.close().unwrap();
+    let merged = files();
+    let what = format!("{n} records, checksums {sums}, {check:?}");
+    let out: Vec<&String> = merged.keys().filter(|n| n.ends_with(".sup")).collect();
+    assert!(
+        !inputs.is_empty() && inputs.keys().all(|n| !merged.contains_key(n)) && out.len() == 1,
+        "premise, {what}: the inputs merged into one: {out:?}"
+    );
+    let file = &merged[out[0]];
+    let word = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().unwrap()) as usize;
+    let table = word(48);
+    let held = word(table + 8);
+    assert!(blocks.contains(&held), "premise, {what}: {held} blocks");
+    assert_eq!(
+        table + 16 + 96 * held,
+        file.len(),
+        "premise, {what}: at the end"
+    );
+    let entry = table + 16 + 32 * (held / 2);
+    let cut = 4096u32.to_le_bytes();
+    let zeroed = |a: usize, b: usize| (a, vec![0; b - a]);
+    let end = file.len();
+    let mut damages = vec![
+        ("the last sector", vec![zeroed(end - 512, end)]),
+        ("the entry in the middle", vec![zeroed(entry, entry + 32)]),
+        (
+            "both its lengths",
+            vec![(entry + 8, cut.to_vec()), (entry + 12, cut.to_vec())],
+        ),
+        (
+            "one block fewer",
+            vec![(table + 8, (held as u64 - 1).to_le_bytes().to_vec())],
+        ),
+        ("no block", vec![zeroed(table + 8, table + 16)]),
+    ];
+    // Where the blocks are several these are rows of checksums alone, which
+    // a store without them does not have.
+    if held == 1 || sums {
+        damages.push(("the last 88 bytes", vec![zeroed(end - 88, end)]));
+    }
+    for (damage, edits) in damages {
+        let what = format!("{what}, {damage}");
+        let mut torn = merged.clone();
+        let file = torn.get_mut(out[0]).unwrap();
+        for (at, bytes) in edits {
+            file[at..at + bytes.len()].copy_from_slice(&bytes);
+        }
+        lay(&torn);
+        if let Ok(db) = Db::open(&d, opts(1000)) {
+            assert!(!whole(&db), "premise, {what}: a record the damage takes");
+        }
+        torn.extend(inputs.clone());
+        lay(&torn);
+        let e = match Db::open(&d, opts(1000)) {
+            Ok(db) => panic!("{what}: opened, every record there: {}", whole(&db)),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("were not removed"), "{what}: {e}");
+        assert!(
+            files() == torn,
+            "{what}: the refused open changed the store"
+        );
+    }
+    let mut both = merged.clone();
+    both.extend(inputs.clone());
+    lay(&both);
+    let db = Db::open(&d, opts(1000)).unwrap();
+    assert!(whole(&db), "{what}");
+    drop(db);
+    let left = files();
+    assert!(
+        inputs.keys().all(|n| !left.contains_key(n)),
+        "{what}: the inputs go once the output has read"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The segments an open reads before it removes a merge's inputs are that
 /// merge's outputs: the partitions beside them, written before or after, hold
 /// none of the inputs' keys, and one of theirs that is damaged neither refuses

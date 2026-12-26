@@ -200,3 +200,38 @@ fn a_segment_may_hold_what_an_older_one_over_its_keys_held() {
         assert_eq!(Db::may_hold(&live, &old), may, "{what}: {live} of {old}");
     }
 }
+
+/// A segment whose blocks carry no checksums is not said to read whole
+/// (`Db::reads_whole`), and is said not to where its block table answers for
+/// less than its records name.
+#[test]
+fn a_segment_without_block_checksums_is_held_to_its_table() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-no-sums-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut opts = Options {
+        one_file: false,
+        ..Options::default()
+    };
+    opts.segment.checksums = false;
+    let mut db = Db::create(&dir, opts).unwrap();
+    for i in 0..100u32 {
+        db.put(&i.to_be_bytes(), &[7; 3000]);
+    }
+    db.flush().unwrap();
+    db.close().unwrap();
+    let files = std::fs::read_dir(&dir).unwrap();
+    let names = files.map(|e| e.unwrap().file_name().into_string().unwrap());
+    let segs: Vec<String> = names.filter(|n| n.ends_with(".sup")).collect();
+    let [name] = &segs[..] else {
+        panic!("premise: one segment: {segs:?}");
+    };
+    assert!(matches!(Db::reads_whole(&dir, name), Ok(None)));
+    let mut file = std::fs::read(dir.join(name)).unwrap();
+    let table = u64::from_le_bytes(file[48..56].try_into().unwrap()) as usize;
+    file[table + 16 + 32..][..32].fill(0);
+    std::fs::write(dir.join(name), file).unwrap();
+    let said = Db::reads_whole(&dir, name).unwrap();
+    let said = said.expect("the damage said").unwrap_err().to_string();
+    assert!(said.contains("past its block"), "{said}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
