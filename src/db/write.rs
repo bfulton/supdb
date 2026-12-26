@@ -903,44 +903,31 @@ impl Db {
     }
 
     /// Whether the segment `name` reads whole, everything its own checksums
-    /// cover: opened with its key section's checksum row read, every key
-    /// walked, the first and last held to the range its name gives, and every
-    /// value read through its block's checksum; if not, what was wrong first.
-    /// `None` for one that opens and whose blocks carry none, of which that
-    /// cannot be said. A segment another release made is the error. Nothing
-    /// is written: an open asks this before it has decided, so not through
-    /// `Seg::open`, which makes a damaged ordered index again.
+    /// cover: opened, and every value read through its block's checksum; if
+    /// not, what was wrong first. `None` for one that opens and whose blocks
+    /// carry none, of which that cannot be said. A segment another release
+    /// made is the error.
     fn reads_whole(dir: &Path, name: &str) -> Result<Option<Result<()>>> {
-        let opened = vault::map(dir.join(name))
-            .and_then(|m| Blob::open_with(m, Default::default()).map_err(std::io::Error::from))
-            .map_err(|e| Seg::refused(dir, name, e));
-        let blob = match opened {
+        let seg = match Seg::open(
+            dir,
+            name,
+            false,
+            false,
+            true,
+            KeyCheck::AtOpen,
+            &Default::default(),
+        ) {
             Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return Err(e),
             Err(e) => return Ok(Some(Err(e))),
-            Ok(blob) => blob,
+            Ok(seg) if !seg.raw().block_checksums() => return Ok(None),
+            Ok(seg) => seg,
         };
-        let keys = key_row_crc(&blob).and_then(|_| blob.for_each_record_key(|_| {}));
-        if keys.is_err() {
-            return Ok(Some(keys.map(|_| ())));
-        }
-        // A place a power cut left with what it held before may be another
-        // segment, whole.
-        if !Db::holds_keys_of(dir, name, Db::name_fits) {
-            return Ok(Some(Err(Seg::refused(
-                dir,
-                name,
-                err(segment_open::OUT_OF_RANGE),
-            ))));
-        }
-        if !blob.block_checksums() {
-            return Ok(None);
-        }
         // The limit is a bound the walk never reaches, well under the
         // sum a rank is added to. By the piece under a cipher, whose
         // segments the whole walk refuses: refused, every pending slot
         // read as torn and the slot before it, whose log the pending
         // slot's landing had retired, taken for the store.
-        let walk = blob.scan_either(0, u32::MAX as usize, &mut |_, _| {});
+        let walk = seg.raw().scan_either(0, u32::MAX as usize, &mut |_, _| {});
         Ok(Some(walk.map(|_| ())))
     }
 
@@ -2770,7 +2757,7 @@ impl Db {
     ///
     /// A step of this that fails is kept by the caller (`Db::lost`): a
     /// file that lacks a record a commit made, which no path leaves; a sync
-    /// of the old writer's or its helper's that failed; the cut and its sync; the
+    /// of the old writer's helper that had failed; the cut and its sync; the
     /// writer over the file; a frozen list with no
     /// room behind a seal queue that stopped; and the close.
     #[cold]
@@ -2827,12 +2814,11 @@ impl Db {
             let mut opts = Db::segment_opts(&self.opts);
             self.shared.job_buffers(&mut opts);
             // Refused, the run is left as it stood, its table read on. The
-            // writer is retired first, its file synced: a writeback that
-            // failed may have lost earlier commits, and the open the run
-            // goes on through is told nothing of it.
+            // helper is joined first: a failed sync of its may have lost
+            // earlier commits, and no later open of the file reports it.
             let made =
                 d.w.0
-                    .retire()
+                    .retire_helper()
                     .and_then(|()| SegmentWriter::cut_run(&d.tmp, n))
                     .and_then(|run| PieceWriter::resume_run(&d.tmp, None, &opts, &run, run_start));
             let w = match made {
@@ -3784,10 +3770,9 @@ impl Db {
     pub(super) fn close_run(&mut self, d: Direct, table: std::sync::Arc<MemTable>) -> Result<()> {
         debug_assert_eq!(table.len(), d.committed, "a run closes between batches");
         // The landings' notes of the runs before this one: a store fed by
-        // runs alone rotates no log, which is the other place they are taken,
-        // and kept a name for each run of its life. This run is handed over
-        // after, so no note of its own is taken here.
-        self.forget_retired();
+        // runs alone rotates no log, which is the other place they are cut,
+        // and kept a name for each run of its life.
+        self.prune_retired();
         // Loose where a commit of the run is unsynced, and where its temp
         // name is behind no barrier, which after a sync of the file is a
         // barrier that failed: either way a machine's crash may take the
@@ -4135,27 +4120,22 @@ impl Db {
     /// policy syncs (`sync_wal`), and the log made to say that what
     /// follows stands past such a run (`wal_after_loose_run`).
     pub(super) fn note_loose_run(&mut self, run: LooseRun) -> Result<()> {
-        let tmp = run.tmp.clone();
-        self.loose_runs.push(run);
-        self.forget_retired();
-        if self.loose_runs.last().is_none_or(|r| r.tmp != tmp) {
-            // Landed already: durable, and nothing's to sync.
-            return Ok(());
-        }
-        if !vault::exists(&tmp) {
-            self.loose_runs.pop();
-            // A name the landing did not retire is one lost.
-            if self.shared.covered_retired(&tmp) {
+        self.loose_runs.retain(|r| vault::exists(&r.tmp));
+        if !vault::exists(&run.tmp) {
+            // Landed and named already: durable, and nothing's to sync. A
+            // name the landing did not retire is one lost.
+            if self.shared.covered_retired(&run.tmp) {
                 return Ok(());
             }
             return Err(self.keep_lost(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!(
                     "{}: a run's temp name gone that no landing retired",
-                    tmp.display()
+                    run.tmp.display()
                 ),
             )));
         }
+        self.loose_runs.push(run);
         self.say_loose_run();
         Ok(())
     }

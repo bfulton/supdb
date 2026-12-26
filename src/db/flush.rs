@@ -1705,10 +1705,8 @@ impl Db {
             // segments in place and nothing owed a sync, no run loose among it
             // (`Options::drain_answers_readable`): no run is loose, and a
             // handle kept on one would keep its file's blocks past the
-            // merge that retires it. Nor is a log file, whose handle
-            // would keep its blocks past the landing that retired it.
+            // merge that retires it.
             self.loose_runs.clear();
-            self.loose_wals.clear();
             // And every commit is durable. A drain that failed leaves the
             // count of those no sync covered as it stood, for the commit
             // `SyncPolicy::EveryN` syncs at.
