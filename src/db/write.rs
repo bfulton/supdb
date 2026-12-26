@@ -766,7 +766,7 @@ impl Db {
             let mut file = None;
             let (head, from) = if run || Db::log_id(name).is_some() {
                 let p = dir.join(on_disk);
-                let f = vault::open_rw(&p).map_err(|e| not_taken(on_disk, &e))?;
+                let f = vault::open(&p).map_err(|e| not_taken(on_disk, &e))?;
                 let from = match run && name == on_disk {
                     true => RunWalk::doubted(&p)?,
                     false => 0,
@@ -787,7 +787,10 @@ impl Db {
                 Some(f) if heard.len() >= HEARD_MAX => {
                     f.sync_data().map_err(|e| not_taken(on_disk, &e))?;
                 }
-                Some(f) => heard.push((name.to_string(), f)),
+                Some(_) => heard.push((
+                    name.to_string(),
+                    vault::open_rw(&dir.join(on_disk)).map_err(|e| not_taken(on_disk, &e))?,
+                )),
                 None => {}
             }
         }
