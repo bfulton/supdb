@@ -23335,20 +23335,20 @@ fn room_load(
     (w.joins, w.room_seals, tops)
 }
 
-/// What the tables' room is read from under a group's `limit`: an eighth
-/// of it is left out (`zselect::tables_limit`).
+/// What the tables' room is read from under a group's `limit` of 512 MiB or
+/// less: an eighth of it is left out (`zselect::tables_limit`).
 fn tables_limit(limit: u64) -> u64 {
     limit - limit / 8
 }
 
 /// A fresh table's top is the room read as it is made, over the tables
 /// that may stand (`Options::room_top`): the limit, an eighth of it left
-/// out, less the process's other owners and the kernel's charge, over three, whatever the store's
-/// own tables hold at the time -- the seam reads them into the group's
-/// anonymous bytes as the platform does, so a rule that left them in would
-/// read a top that falls as tables are made. Each of the three moved both
-/// ways moves the top by its share, and every table of a load of several
-/// is made with the same one.
+/// out, less the process's other owners and the kernel's charge, over three,
+/// whatever the store's own tables hold at the time -- the seam reads them
+/// into the group's anonymous bytes as the platform does, so a rule that left
+/// them in would read a top that falls as tables are made. Each of the three
+/// moved both ways moves the top by its share, and every table of a load of
+/// several is made with the same one.
 #[test]
 fn a_tables_top_is_the_room_over_the_tables_that_may_stand() {
     let mb = |x: u64| x << 20;

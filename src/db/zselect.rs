@@ -2884,13 +2884,19 @@ pub fn margin(limit: u64) -> u64 {
 }
 
 /// The limit the tables' room is read from (`Options::room_top`) under a
-/// group's: an eighth of it left out, for what a store takes between two
-/// readings that no step has shown yet -- tables that landed behind a pin,
-/// a seal's copy, a merge's buffers and the freed pages the allocator
-/// keeps, which come at once where handles scan.
+/// group's: an eighth of it left out, `TABLES_KEPT_OUT` at most, for what a
+/// store takes between two readings that no step has shown yet -- tables
+/// that landed behind a pin, a seal's copy, a merge's buffers and the freed
+/// pages the allocator keeps, which come at once where handles scan. Those
+/// are the store's and not the limit's in size: a part of a large limit
+/// would take the whole room of a store beside a program that fills most
+/// of it.
 pub fn tables_limit(limit: u64) -> u64 {
-    limit - limit / 8
+    limit - (limit / 8).min(TABLES_KEPT_OUT)
 }
+
+/// The most `tables_limit` leaves out.
+pub const TABLES_KEPT_OUT: u64 = 64 << 20;
 
 /// What a store's own files hold of the memory where they are memory files,
 /// whose pages the kernel cannot take back: none for a store whose files are
