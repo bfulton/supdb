@@ -895,6 +895,17 @@ thread_local! {
         const { std::cell::Cell::new((ORDERED, 0)) };
 }
 
+/// Whether a walk over `n` keeps them in order, noted for a test.
+pub(super) fn walks_ordered(n: usize) -> bool {
+    let ordered = n >= ordered_from();
+    #[cfg(test)]
+    ORDERED_HERE.set((
+        ORDERED_HERE.get().0,
+        ORDERED_HERE.get().1 + usize::from(ordered),
+    ));
+    ordered
+}
+
 /// `ORDERED`, or a test's own.
 fn ordered_from() -> usize {
     #[cfg(test)]

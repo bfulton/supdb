@@ -2029,6 +2029,9 @@ impl Reader {
     /// ends at a key as well once it has passed `SCAN_REST_BYTES` of
     /// records, a deleted key's among them, and leaves the least key above
     /// the last it passed where the walk goes on (`FormsState::stopped`).
+    /// From `merge::ORDERED` level-0 cursors on it keeps them in the order of
+    /// their keys, as a merge of as many does, and compares at a key the ones
+    /// that advanced and not all of them.
     pub(super) fn scan_merged<F: FnMut(&[u8], &[u8]), const STOPS: bool>(
         &self,
         from: &[u8],
@@ -2116,6 +2119,14 @@ impl Reader {
             self.scan_enter(pi);
         }
         let mut l0: Vec<Cur> = seek_l0(pi.min(np), from);
+        // The cursors by the key each stands at and then by age, the least
+        // last, and those the turn took from there, oldest first: every one
+        // of them at a seek. Both empty where the turn compares them all.
+        let (mut order, mut took): (Vec<usize>, Vec<usize>) = Default::default();
+        let mut ordered = STOPS && super::merge::walks_ordered(l0.len());
+        if ordered {
+            took.extend(0..l0.len());
+        }
         let tombs = self.cuts();
         let mut scratch: Vec<usize> = Vec::new();
         let mut seen = 0usize;
@@ -2151,6 +2162,15 @@ impl Reader {
                     w.stands()?;
                     pw = Some(w);
                     l0 = seek_l0(pi, parts[pi].lo.as_slice());
+                    if STOPS {
+                        // Every cursor of the range left is spent.
+                        debug_assert!(order.is_empty());
+                        took.clear();
+                        ordered = super::merge::walks_ordered(l0.len());
+                        if ordered {
+                            took.extend(0..l0.len());
+                        }
+                    }
                 }
             }
             let nc = l0.len();
@@ -2160,7 +2180,42 @@ impl Reader {
             // number hold the turn's key. The partition's is number 0.
             let mut next: Option<&[u8]> = pkey;
             let mut least = 0u32;
-            for c in &mut l0 {
+            if ordered {
+                for i in took.drain(..) {
+                    l0[i].at = u32::MAX;
+                    let c = &l0[i];
+                    if c.key.is_some() {
+                        let before = |&j: &usize| l0[j].key.cmp(&c.key).then(j.cmp(&i)).is_gt();
+                        order.insert(order.partition_point(before), i);
+                    } else if !c.spent() {
+                        lost_at(c.seg, c.rank)?;
+                    }
+                }
+                let first = order.last().and_then(|&i| l0[i].key);
+                if let Some(k) = first.filter(|k| next.is_none_or(|n| *k <= n)) {
+                    least = u32::from(next != Some(k));
+                    next = first;
+                    while let Some(i) = order.pop_if(|i| l0[*i].key == first) {
+                        l0[i].at = least;
+                        took.push(i);
+                    }
+                }
+            }
+            // The cursors that may stand at the turn's key, `lo..hi`: from the
+            // oldest it took to the newest, or all of them, which a walk not
+            // under `STOPS` names without a bound to check.
+            let (lo, hi) = match (took.first(), took.last()) {
+                _ if !STOPS => (0, 0),
+                _ if !ordered => (0, nc),
+                (Some(&lo), Some(&hi)) => (lo, hi + 1),
+                _ => (0, 0),
+            };
+            let every = if STOPS && ordered {
+                &mut []
+            } else {
+                &mut l0[..]
+            };
+            for c in every {
                 let Some(k) = c.key else {
                     c.at = u32::MAX;
                     if !c.spent() {
@@ -2229,7 +2284,9 @@ impl Reader {
                     }
                 }
                 if start == 0 {
-                    for (j, c) in l0.iter().enumerate().rev() {
+                    let held = if STOPS { &l0[lo..hi] } else { &l0[..] };
+                    for (j, c) in held.iter().enumerate().rev() {
+                        let j = lo + j;
                         if c.seg.tombs && c.at == least {
                             if let Some((values, cuts)) = c.seg.raw().read_once(c.rank) {
                                 read = Some((j, values));
@@ -2270,7 +2327,9 @@ impl Reader {
                 }
                 padv = true;
             }
-            for (j, c) in l0.iter_mut().enumerate() {
+            let held = if STOPS { &mut l0[lo..hi] } else { &mut l0[..] };
+            for (j, c) in held.iter_mut().enumerate() {
+                let j = lo + j;
                 if c.at == least {
                     if STOPS {
                         over += 1;
