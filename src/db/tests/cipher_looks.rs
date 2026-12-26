@@ -601,6 +601,67 @@ fn a_scan_is_sized_by_two_records_whatever_the_store_holds_deleted() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A whole scan over many standing pieces searches their indexes fewer times
+/// than it hands over keys, where every count of a stretch searches each of
+/// them: after a failed one it goes over to the walk that counts what it
+/// passes. That walk ends once a rest's bytes have passed, and a short scan
+/// is counted whatever stands.
+#[test]
+fn a_scan_over_many_pieces_searches_them_less_than_once_a_key() {
+    const KEYS: usize = 1_500;
+    const VALUE: usize = 8_000;
+    for pieces in [300, 100] {
+        let name = format!("pieces-{pieces}");
+        let opts = Options {
+            compact: false,
+            ..Options::default()
+        };
+        let mut db = store_of_keys_with(&name, 0, opts);
+        // Each piece's keys lie through the whole store's.
+        for p in 0..pieces {
+            for i in (p..KEYS).step_by(pieces) {
+                db.put(&rest_key(i as u32), &[b'v'; VALUE]);
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+        }
+        db.settle().unwrap();
+        assert_eq!(db.levels(), (0, pieces), "the premise: pieces that stand");
+        let h = db.reader().unwrap();
+        crate::ordindex::SEARCHED.with(|n| n.set(0));
+        let mut n = 0;
+        h.scan(b"", usize::MAX, |k, _| {
+            assert_eq!(k, rest_key(n as u32));
+            n += 1;
+        })
+        .unwrap();
+        assert_eq!(n, KEYS);
+        let searched = crate::ordindex::SEARCHED.with(|n| n.get());
+        println!("{pieces} pieces: {searched} searches for {KEYS} keys");
+        assert!(
+            searched >= pieces && searched < KEYS,
+            "{pieces} pieces: {searched} searches for {KEYS} keys"
+        );
+        let _in = h.entered();
+        assert_eq!(h.rest_keys(b"", usize::MAX), None, "{pieces} pieces");
+        assert_eq!(h.rest_keys(b"", 1), Some(1), "{pieces} pieces");
+        let mut bytes = 0;
+        let (handed, next) = h
+            .scan_walk(b"", (KEYS, KEYS), KEYS, |k, v| bytes += k.len() + v.len())
+            .unwrap();
+        let most = SCAN_REST_BYTES as usize;
+        assert!(
+            (most / 2..most + VALUE + 100).contains(&bytes) && next.is_some(),
+            "{pieces} pieces: a walk of {handed} keys and {bytes} bytes"
+        );
+        drop(_in);
+        drop(h);
+        drop(db);
+        let dir = format!("supdb-next-keys-{name}-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(dir));
+    }
+}
+
 /// A merge's walk rests at the step after its hold is asked to, between two
 /// of the rests it counts keys to.
 #[test]
