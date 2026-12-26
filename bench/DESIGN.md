@@ -1128,6 +1128,19 @@ reads so there, and what is the engine's reads so on each.
   the suite's own among them: its buffer is a fixed one whose place is the
   build's, clear of a page's end in the three builds looked at. To sample a layout as one samples a rate is
   Curtsinger and Berger's, *Stabilizer* (2013).
+- **One heap** for every thread of both sides in a pass that opens store after
+  store in one process (`ONE_HEAP`, `scripts/duet.py`: `multi`), by
+  `MALLOC_ARENA_MAX=1`. glibc gives a new thread a heap that an ended thread
+  left, and which one hangs on the order the last store's threads ended in. One
+  whose pages went back to the kernel has the seal fault them in again: 140
+  faults in one store's seal and 280 in another's, by nothing the store being
+  timed does, and 240 in every one's in one heap (`perf record -e page-faults
+  -c 1 bench run --scale quick --reps 1 --min-pass-ms 300 --arms supdb --top
+  10000 --bottom 10000 --passes multi` at `78a6f2aee`, without the variable and
+  with it). A change that has a store's threads end in another order moves how
+  often each comes, and read slower for that alone. Every other pass has the
+  heaps a user's program has: with one lock for every thread it would be
+  another program.
 - **The verdict** is read after 8, 12, 18, 27 and 40 runs, by Student's t over
   the runs' log ratios. *Slower* is by two in a hundred at least, at a chance
   of one in a hundred thousand, and has to hold by the runs' signs as well,
@@ -1187,7 +1200,9 @@ reads so there, and what is the engine's reads so on each.
   judged as if the base were that much slower, so a change that loses more
   than it declared still fails. The line is spent once the base has it.
 - **What it cannot see**: threads that contend across cores, since they share
-  one; the rate of readers beside a writer, which on one CPU is the kernel's
+  one; which heap a new thread is given where a process opens store after
+  store, about a tenth of a millisecond a store; the rate of readers beside a
+  writer, which on one CPU is the kernel's
   division of it, and the tails there; a cold read, a cold open and the first
   read after an open, which are the device's answer; the tail of a read; a
   burst of updates too short to share; a write made by a call of its own

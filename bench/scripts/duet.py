@@ -117,6 +117,11 @@ PASSES = (
 # shapes, one below level and one above. A load syncs: two at one moment wait
 # out each other's bytes, and the side that writes more is timed no slower.
 TURNS = ("recover", "load")
+# Those that open store after store in one process, whose two sides keep every
+# thread's blocks in one heap: which of its heaps an allocator gives a new
+# thread hangs on the order the last store's threads ended in, and one whose
+# pages went back to the kernel reads slower for that alone.
+ONE_HEAP = ("multi",)
 # The suite's others (`Passes::NAMES`, src/run.rs), each with why not.
 # `threads-held` is no name of a pass: it is the threaded mixes a row runs for
 # FASTER's guarantee alone, whose arms no build of a duet has.
@@ -243,7 +248,7 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
         page = os.path.join(root, "page")
         with open(page, "wb") as f:
             f.write(bytes(4096))
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("SUPDB_", "BENCH_DUET"))}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("SUPDB_", "BENCH_DUET", "MALLOC_"))}
         procs = [None, None]
         for side in (first, 1 - first):
             d = os.path.join(root, str(places[side]))
@@ -256,6 +261,7 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
             args += ["--min-pass-ms", str(pass_ms), "--arms", arm, "--top", size]
             args += ["--bottom", size, "--passes", passes, "--out", d]
             meets = {} if passes in TURNS else {"BENCH_DUET": f"{page}:{places[side]}"}
+            heaps = {"MALLOC_ARENA_MAX": "1"} if passes in ONE_HEAP else {}
             with open(os.path.join(d, "err"), "wb") as err:
                 procs[side] = subprocess.Popen(
                     ["taskset", "-c", str(cpu)] + args,
@@ -264,6 +270,7 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
                         TMPDIR=os.path.join(d, "tmp"),
                         BENCH_DUET_RUN=str(i),
                         **meets,
+                        **heaps,
                     ),
                     stdout=subprocess.DEVNULL,
                     stderr=err,
@@ -1103,6 +1110,17 @@ def self_test():
         numbered = stand_in("numbered", "100 + int(os.environ['BENCH_DUET_RUN'])")
         assert run([numbered] * 2, "supdb:scan:10000", 0, 7) == {"scan entries_per_s": [0.0, 0.0]}
         assert math.isclose(run([a, numbered], "supdb:scan:10000", 0, 7)["scan entries_per_s"][0], math.log(1.07))
+        # Both sides of a pass that opens store after store have one heap, and
+        # those of every other as many as a user's program, whatever this
+        # process was told.
+        assert ONE_HEAP == ("multi",)
+        heaps = stand_in("heaps", "100 + int(os.environ.get('MALLOC_ARENA_MAX', '0'))")
+        with unittest.mock.patch.dict(os.environ, MALLOC_ARENA_MAX="9"):
+            for name in PASSES:
+                by = math.log(1.01) if name in ONE_HEAP else 0
+                for bins, sign in ((a, heaps), 1), ((heaps, a), -1):
+                    ratio = run(bins, f"supdb:{name}:10000", 0, 0)["scan entries_per_s"][0]
+                    assert math.isclose(ratio, sign * by, abs_tol=1e-9), (name, sign, ratio)
         # An open's two sides and a load's run one after the other, base first
         # and head first by turns, and those of every other pass at one moment.
         assert TURNS == ("recover", "load")
