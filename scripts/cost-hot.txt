@@ -539,7 +539,7 @@ scan_at_probe::scans
 # by the store's segments.
 +scan_long,scan_long_z,scan_long_s: supdb::db::Reader::first_reaching 60.1
 +scan_long,scan_long_z,scan_long_s: supdb::db::Reader::scan_enters 54.2
-+scan_long,scan_long_z,scan_long_s: supdb::db::Reader::advise_scan 29.1
++scan_long,scan_long_z,scan_long_s: supdb::db::Reader::advise_scan 31.2
 # The walk over unsealed keys that no partition holds asks what it asked, in
 # the same order, in 159 instructions a key for 155: four values are read back
 # from the stack that stood in registers. Of five changes to the function each

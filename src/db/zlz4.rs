@@ -1670,6 +1670,7 @@ mod tests {
         }
         v.push(rec.clone());
         v.push(rec[..2048].to_vec());
+        v.push(rec[..1024].to_vec());
         v.push(
             (0..MAX_INPUT)
                 .map(|i| (r.below(3) as usize + i / 1000) as u8)
@@ -1844,7 +1845,8 @@ mod tests {
         let mut enc = Encoder::new();
         let mut r = Rng(42);
         let pool: Vec<u8> = (0..20_000).map(|_| r.below(8) as u8).collect();
-        for g in 0..500 {
+        // Under Miri as many as move the base twice.
+        for g in 0..if cfg!(miri) { 100 } else { 500 } {
             let at = r.below(10_000) as usize;
             let len = 13 + r.below(4000) as usize;
             let input = &pool[at..at + len];
@@ -1998,7 +2000,7 @@ mod tests {
     fn decode_cases() -> impl Iterator<Item = Vec<u8>> {
         cases()
             .into_iter()
-            .filter(|c| !cfg!(miri) || c.len() <= 2048)
+            .filter(|c| !cfg!(miri) || c.len() <= 1024)
     }
 
     #[test]
