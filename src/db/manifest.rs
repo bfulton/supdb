@@ -3453,6 +3453,84 @@ mod store_format {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// The partitions a slot names tile the key space, each beginning where
+    /// the one below it ends, and a read goes by that to the one that holds
+    /// its key. A slot whose partitions leave a key to none, or to two, under
+    /// a checksum made for it, is refused with the directory as found; one
+    /// whose partitions tile, in whatever order it names them and with
+    /// pieces beside them, is not refused for that.
+    #[test]
+    fn a_slot_whose_partitions_do_not_tile_is_refused_and_left_as_found() {
+        type Range<'a> = (u8, &'a str, Option<&'a str>);
+        let par = |lo, hi| (NAME_PAR, lo, hi);
+        let pcs = |lo, hi| (NAME_PCS, lo, hi);
+        let open = |ranges: &[Range<'_>]| -> String {
+            let (d, m) = a_store("manifest-tiles");
+            let names: Vec<String> = (900u64..)
+                .zip(ranges)
+                .map(|(id, (kind, lo, hi))| {
+                    fenced_name(*kind, id, m.covered, lo.as_bytes(), hi.map(str::as_bytes))
+                })
+                .collect();
+            for n in &names {
+                std::fs::write(d.join(n), b"").unwrap();
+            }
+            let (format, says) = (Some(m.format), m.says());
+            let forged =
+                manifest_encode_with(m.seq + 2, m.covered, &names, format, m.needs_log, says);
+            for s in MANIFEST_SLOTS {
+                std::fs::write(d.join(s), &forged).unwrap();
+            }
+            let before = the_directory(&d);
+            let e = Db::open(&d, Options::default());
+            let e = e.err().expect("no file of them is a segment");
+            assert_eq!(e.kind(), crate::ErrorKind::Damaged, "{ranges:?}: {e}");
+            let e = e.to_string();
+            if e.contains("nothing was removed") {
+                assert_eq!(the_directory(&d), before, "{ranges:?}: left as found");
+            }
+            let _ = std::fs::remove_dir_all(&d);
+            e
+        };
+        let words = "partitions that leave a key to none or to two";
+        let bad: [&[Range<'_>]; 9] = [
+            // The low fence of the second lost: the two overlap.
+            &[par("", Some("k")), par("", None)],
+            &[par("", Some("m")), par("k", None)],
+            &[par("", Some("k")), par("m", None)],
+            &[par("k", None)],
+            &[par("", Some("k"))],
+            &[par("", None), par("", None)],
+            &[par("", None), par("k", None)],
+            // One of no width, and one that ends below where it begins.
+            &[
+                par("", Some("k")),
+                par("k", Some("k")),
+                par("k", Some("m")),
+                par("m", None),
+            ],
+            &[par("", Some("m")), par("m", Some("k")), par("k", None)],
+        ];
+        for ranges in bad {
+            let e = open(ranges);
+            assert!(
+                e.contains(words) && e.contains("nothing was removed"),
+                "{ranges:?}: {e}"
+            );
+        }
+        let good: [&[Range<'_>]; 5] = [
+            &[par("", None)],
+            &[par("", Some("k")), par("k", Some("k0")), par("k0", None)],
+            &[par("m", None), par("", Some("k")), par("k", Some("m"))],
+            &[par("", Some("k")), par("k", None), pcs("a", Some("z"))],
+            &[pcs("k", None)],
+        ];
+        for ranges in good {
+            let e = open(ranges);
+            assert!(!e.contains(words), "{ranges:?}: {e}");
+        }
+    }
+
     /// A slot written before versions were recorded -- a body without the
     /// word -- reads as version 1, which the open refuses
     /// (`a_store_of_version_1_is_refused_by_its_version_and_left_as_found`);
