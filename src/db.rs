@@ -163,6 +163,90 @@ pub use segment_work::{
 #[cfg(feature = "testing")]
 pub use wal::PartitionRange;
 
+/// The ordered indexes composed and not yet written: held in memory, where
+/// the segment's readers have them, until the store rests.
+///
+/// A prototype, whose list is the process's and not the store's.
+pub(crate) mod owed {
+    use super::{blocks, vault, write_ord, Db, Path, PathBuf};
+    use crate::bytes::MmapBytes;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// What the indexes owed may come to; one past it is written and synced
+    /// at its landing.
+    const MOST: usize = 16 << 20;
+
+    struct Owed {
+        path: PathBuf,
+        seg: String,
+        map: MmapBytes,
+    }
+
+    static LIST: Mutex<Vec<Owed>> = Mutex::new(Vec::new());
+
+    fn list() -> MutexGuard<'static, Vec<Owed>> {
+        LIST.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether the index of segment `seg` was taken to be written later: in
+    /// a store of files in the clear, with room for it.
+    pub(super) fn take(dir: &Path, seg: &str, bytes: &[u8]) -> bool {
+        let Some(name) = Db::ord_name_for(seg) else {
+            return false;
+        };
+        let path = dir.join(name);
+        if !cfg!(target_os = "linux") || !vault::lends_copied(&path) {
+            return false;
+        }
+        let mut l = list();
+        let held: usize = l.iter().map(|o| o.map.len_whole()).sum();
+        if held + bytes.len() > MOST {
+            return false;
+        }
+        let Ok(map) = blocks::map_of(bytes) else {
+            return false;
+        };
+        let seg = seg.to_string();
+        l.push(Owed { path, seg, map });
+        true
+    }
+
+    /// The index owed at `path`, read where its other readers read it.
+    pub(crate) fn at(path: &Path) -> Option<MmapBytes> {
+        list().iter().find(|o| o.path == path)?.map.plain()
+    }
+
+    pub(super) fn len(path: &Path) -> Option<u64> {
+        let l = list();
+        let o = l.iter().find(|o| o.path == path)?;
+        Some(o.map.len_whole() as u64)
+    }
+
+    /// The index at `path` is of a segment merged away: never written.
+    pub(super) fn drop_at(path: &Path) {
+        list().retain(|o| o.path != path);
+    }
+
+    /// Every index owed in `dir` written, synced and named. One that cannot
+    /// be is left to the next open, which composes it again: no commit rests
+    /// on it.
+    pub(super) fn pay(dir: &Path) {
+        loop {
+            let next = list()
+                .iter()
+                .find(|o| o.path.parent() == Some(dir))
+                .and_then(|o| Some((o.path.clone(), o.seg.clone(), o.map.plain()?)));
+            let Some((path, seg, map)) = next else {
+                return;
+            };
+            if write_ord(dir, &seg, map.whole()).is_err() {
+                let _ = vault::remove_file(path.with_extension("oidx.tmp"));
+            }
+            drop_at(&path);
+        }
+    }
+}
+
 /// Write a segment's ordered index, synced, under its name.
 ///
 /// The sync has answered `Ok` before the index has its name, so that what an
@@ -199,10 +283,14 @@ struct OrdAhead {
 /// The ordered index of a segment about to be synced, its bytes on their way
 /// to the device: `sync_landing` syncs the two and gives the index its name.
 ///
-/// `None` for a store under a cipher, whose index is a memory file until its
+/// `None` too where the bytes were taken to be written later (`owed`), and
+/// for a store under a cipher, whose index is a memory file until its
 /// envelope is written beside its segment's (`vault::persist`), and has its
 /// name now.
 fn write_ord_ahead(dir: &Path, seg_name: &str, bytes: &[u8]) -> Result<Option<OrdAhead>> {
+    if owed::take(dir, seg_name, bytes) {
+        return Ok(None);
+    }
     let (file, tmp, name) = write_ord_tmp(dir, seg_name, bytes)?;
     let name = dir.join(name);
     if vault::under(dir).is_some() {

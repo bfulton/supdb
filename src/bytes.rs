@@ -1011,6 +1011,23 @@ impl MmapBytes {
         false
     }
 
+    /// Whether what is lent is memory with no file behind it (`from_memory`).
+    pub(crate) fn no_file(&self) -> bool {
+        self.fileless
+    }
+
+    /// A mapping's bytes whole, of memory with no file behind it.
+    pub(crate) fn whole(&self) -> &[u8] {
+        debug_assert!(self.fileless, "memory of the store's own");
+        // SAFETY: `ptr` and `lend` are the mapping `own` keeps, which nothing
+        // writes.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.lend as usize) }
+    }
+
+    pub(crate) fn len_whole(&self) -> usize {
+        self.lend as usize
+    }
+
     /// `charge` kept for as long as the copy stands, where one does.
     pub(crate) fn charge_copy(&self, charge: &std::sync::Arc<dyn MapHeld>) {
         #[cfg(target_os = "linux")]

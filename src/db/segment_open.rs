@@ -511,7 +511,8 @@ impl Seg {
     /// Whether the segment and its ordered index are both lent from memory
     /// still: nothing a reader is handed of it then rests on a sync.
     pub(super) fn copied(&self) -> bool {
-        self.blob.source().copied() && self.ord.source().copied()
+        let ord = self.ord.source();
+        self.blob.source().copied() && (ord.copied() || ord.no_file())
     }
 
     /// `charge`, of both copies, kept for as long as the segment's stands:

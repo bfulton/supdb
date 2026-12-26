@@ -255,7 +255,9 @@ impl Maint {
                 self.join_z_finishes();
                 self.z_join_asks();
                 self.z_raw_settle();
-                self.sync_owed_slot(true)
+                self.sync_owed_slot(true)?;
+                owed::pay(&self.dir);
+                Ok(())
             }
             MaintAsk::Checkpoint(dest) => {
                 // Every seal landed and durable, and the slot a drain left
@@ -263,6 +265,7 @@ impl Maint {
                 // nothing lands while this thread links it.
                 self.join_seal(false)?;
                 self.sync_owed_slot(true)?;
+                owed::pay(&self.dir);
                 // The checkpoint's own syncs are of the caller's directory:
                 // a failed one lost nothing of the store's and is the
                 // checkpoint's answer, once (`vault::unmarked`), where a
@@ -1026,9 +1029,13 @@ impl Maint {
             let seg = self.dir.join(name);
             let ord = Db::ord_name_for(name)?;
             // Under its temp name until its sync has answered.
-            let tmp = vault::len(self.dir.join(format!("{ord}.tmp")));
-            bytes +=
-                vault::len(seg).ok()? + tmp.or_else(|_| vault::len(self.dir.join(ord))).ok()?;
+            let ord = match owed::len(&self.dir.join(&ord)) {
+                Some(n) => n,
+                None => vault::len(self.dir.join(format!("{ord}.tmp")))
+                    .or_else(|_| vault::len(self.dir.join(ord)))
+                    .ok()?,
+            };
+            bytes += vault::len(seg).ok()? + ord;
         }
         let bytes = usize::try_from(bytes).ok()?;
         if bytes > self.opts.seal_bytes {
@@ -1357,6 +1364,7 @@ impl Maint {
         }
         self.join_finishes();
         let _ = self.sync_owed_slot(true);
+        owed::pay(&self.dir);
         self.one_look(true);
     }
 
@@ -3258,7 +3266,9 @@ impl Maint {
         };
         let claimed = live.binary_search(&fields).is_ok();
         if !claimed {
-            self.unlink_retired(self.dir.join(Db::ord_name(fields.0, fields.1)));
+            let ord = self.dir.join(Db::ord_name(fields.0, fields.1));
+            owed::drop_at(&ord);
+            self.unlink_retired(ord);
         }
         // A form file is named by the same two fields and claimed by the same
         // test: a promotion keeps them, so the retired name and the live one

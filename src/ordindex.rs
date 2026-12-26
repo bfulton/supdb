@@ -727,6 +727,9 @@ impl OrdIndex {
     /// writes or cuts it while it is, which a caller's own path does not
     /// carry (`MmapBytes::open`).
     pub(crate) fn open_bound(path: &Path, keys: usize, row_crc: u32) -> crate::Result<OrdIndex> {
+        if let Some(map) = crate::db::owed::at(path) {
+            return Self::over(map, keys, Some(row_crc)).map_err(crate::Error::from);
+        }
         Self::over(crate::db::vault::map(path)?, keys, Some(row_crc)).map_err(crate::Error::from)
     }
 
@@ -736,6 +739,9 @@ impl OrdIndex {
     #[cold]
     #[inline(never)]
     pub(crate) fn open_copied(path: &Path, keys: usize, row_crc: u32) -> crate::Result<OrdIndex> {
+        if let Some(map) = crate::db::owed::at(path) {
+            return Self::over(map, keys, Some(row_crc)).map_err(crate::Error::from);
+        }
         Self::over(crate::db::vault::map_copied(path)?, keys, Some(row_crc))
             .map_err(crate::Error::from)
     }
