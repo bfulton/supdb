@@ -9,7 +9,9 @@
 //! inputs, which stand, and each reads whole. `sealed` holds one killed
 //! between a seal and the retirement of its log file: `manifest.alt` names the
 //! sealed pieces, `manifest` the partitions before them, and the log that
-//! stands the rest. The other stores there are `tests/v010.rs`'s.
+//! stands the rest. `merged` holds one in one file closed behind a merge:
+//! `manifest` names the output, and `manifest.alt` the inputs, whose bytes are
+//! still at the places it lists. The other stores there are `tests/v010.rs`'s.
 #![cfg(all(target_os = "linux", feature = "testing"))]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,6 +85,35 @@ fn lay(d: &Path, store: &Files) {
     for (n, b) in store {
         std::fs::write(d.join(n), b).unwrap();
     }
+}
+
+/// Where in the data file of a store in one file a page begins that holds
+/// anything, behind the file's head.
+fn pages(store: &Files) -> Vec<usize> {
+    let data = &store["store.one"];
+    let held = |at: &usize| data[*at..].iter().take(4096).any(|b| *b != 0);
+    (4096..data.len()).step_by(4096).filter(held).collect()
+}
+
+/// The pages the inputs of the merge of `merged` begin at: those whose loss
+/// an open by the older slot alone names a segment for.
+fn inputs_begin(store: &Files, cipher: bool) -> Vec<usize> {
+    let d = scratch("v010-up-begin");
+    let mut by_older = store.clone();
+    by_older
+        .remove("manifest")
+        .expect("premise: the newer slot");
+    let begins = |at: &usize| {
+        let mut bad = by_older.clone();
+        bad.get_mut("store.one").unwrap()[at + 64] ^= 1;
+        lay(&d, &bad);
+        let open = Db::open(&d, opts(cipher, KeyCheck::AtOpen)).map(Db::crash);
+        open.is_err_and(|e| e.to_string().contains("which"))
+    };
+    let at: Vec<usize> = pages(store).into_iter().filter(begins).collect();
+    std::fs::remove_dir_all(&d).unwrap();
+    assert_eq!(at.len(), 4, "premise: two partitions and two pieces");
+    at
 }
 
 fn is_segment(n: &str) -> bool {
@@ -212,13 +243,29 @@ fn a_damaged_output_is_refused_with_the_way_back_as_it_was() {
 /// the store whole, the open serves it whole or leaves every file as found.
 #[test]
 fn an_upgrade_leaves_no_store_worse_than_it_found_it() {
+    let kinds = [
+        ("merging", "manifest"),
+        ("sealed", "manifest.alt"),
+        ("merged", "manifest"),
+    ];
     for &(form, cipher) in forms() {
-        for (kind, newest) in [("merging", "manifest"), ("sealed", "manifest.alt")] {
+        for (kind, newest) in kinds {
             let store = fixture(&format!("{kind}/{form}"));
             let d = scratch(&format!("v010-up-any-{kind}-{form}"));
             let mut refused = 0;
-            for seg in store.keys().filter(|n| is_segment(n)) {
-                for at in (0..store[seg].len()).step_by(331) {
+            let segs = match kind {
+                "merged" => pages(&store)
+                    .into_iter()
+                    .map(|at| ("store.one".to_string(), at..at + 4096))
+                    .collect(),
+                _ => store
+                    .iter()
+                    .filter(|(n, _)| is_segment(n))
+                    .map(|(n, b)| (n.clone(), 0..b.len()))
+                    .collect::<Vec<_>>(),
+            };
+            for (seg, bytes) in &segs {
+                for at in bytes.clone().step_by(331) {
                     let mut bad = store.clone();
                     bad.get_mut(seg).unwrap()[at] ^= 1;
                     let mut by_older = bad.clone();
@@ -263,6 +310,17 @@ fn an_upgrade_reads_whole_what_the_older_slot_does_not_name() {
         // The piece's ten values of 1,000 bytes, and under a cipher all of it.
         let want = if cipher { piece } else { 10_000 };
         assert_eq!(db.seal_waits().open_read_whole, want, "{form}: read whole");
+        db.close().unwrap();
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    // In one file by the inputs' bytes, still at their places.
+    for &(form, cipher) in forms() {
+        let d = scratch("v010-up-room");
+        let store = fixture(&format!("merged/{form}"));
+        lay(&d, &store);
+        let db = Db::open(&d, opts(cipher, KeyCheck::AtOpen)).unwrap();
+        let read = db.seal_waits().open_read_whole;
+        assert!(read == 10_000 || cipher && read > 10_000, "{form}: {read}");
         db.close().unwrap();
         std::fs::remove_dir_all(&d).unwrap();
     }
@@ -316,7 +374,7 @@ fn with_no_older_way(kind: &str, form: &str, cipher: bool) -> Files {
 }
 
 /// Where the older slot leads nowhere, an upgrade reads no segment whole: the
-/// inputs of a merge gone, the log retired or begun past where that slot
+/// inputs of a merge gone or in one file their room given away, the log retired or begun past where that slot
 /// covers, the slot missing, or torn.
 #[test]
 fn an_upgrade_reads_none_whole_where_the_older_slot_leads_nowhere() {
@@ -342,6 +400,15 @@ fn an_upgrade_reads_none_whole_where_the_older_slot_leads_nowhere() {
         read(&store, cipher, &format!("{form}, the older slot torn"));
         store.remove("manifest");
         read(&store, cipher, &format!("{form}, one slot"));
+    }
+    // One file, and another's bytes at the place of any one input.
+    for &(form, cipher) in forms() {
+        let store = fixture(&format!("merged/{form}"));
+        for at in inputs_begin(&store, cipher) {
+            let mut gone = store.clone();
+            gone.get_mut("store.one").unwrap()[at + 64] ^= 1;
+            read(&gone, cipher, &format!("{form}, the room at {at} given"));
+        }
     }
     // A log that begins past where the older slot covers: that slot's covered
     // sequence, first of its body, taken below the log's first frame.

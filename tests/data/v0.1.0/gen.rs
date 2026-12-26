@@ -25,6 +25,10 @@
 //!
 //! `gen.rs <out> sealed <clear|cipher>` makes one as a kill leaves it behind a
 //! seal and ahead of its log file's retirement (`sealed`), of the same records.
+//!
+//! `gen.rs <out> merged <clear|cipher>` makes a store in one file closed in
+//! order after a merge (`merged`), of the same records: the older slot names
+//! the inputs, whose room in the data file still holds them.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -468,6 +472,29 @@ fn sealed(dir: &Path, out: &Path, cipher_on: bool) {
     whole_by_either_slot(dir, out, cipher_on);
 }
 
+/// A partition, a flush that seals a piece beside it and merges the two, and
+/// a close: one file, whose bytes at the inputs' places nothing wrote over.
+fn merged(dir: &Path, out: &Path, cipher_on: bool) {
+    let mut db = Db::create(dir, options(true, cipher_on, 1 << 20)).unwrap();
+    for part in [0, 1] {
+        for i in (part..40).step_by(2) {
+            let (k, v) = merging_record(i);
+            db.put(&k, &v);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+    }
+    db.close().unwrap();
+    std::fs::create_dir_all(out).unwrap();
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let n = e.file_name().into_string().unwrap();
+        if n != "LOCK" && !n.starts_with("direct-") {
+            std::fs::copy(e.path(), out.join(n)).unwrap();
+        }
+    }
+    whole_by_either_slot(dir, out, cipher_on);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let out = PathBuf::from(&args[1]);
@@ -485,6 +512,11 @@ fn main() {
         let _ = std::fs::remove_dir_all(&out);
         std::fs::create_dir_all(&out).unwrap();
         return sealed(&out.join("live"), &out.join("store"), args[3] == "cipher");
+    }
+    if args[2] == "merged" {
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        return merged(&out.join("live"), &out.join("store"), args[3] == "cipher");
     }
     let one_file = match args[2].as_str() {
         "files" => false,
