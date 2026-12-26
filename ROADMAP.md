@@ -881,6 +881,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   tell it from its own plaintext. It needs a count of its own memory files,
   those being written included. Done when a neighbour that takes shared
   memory lowers the room of such a store by as much.
+- **A whole scan over many pieces that hold the same keys.** Under a cipher a
+  scan that merges sixteen pieces or more keeps them in the order of their next
+  keys (`scan_merged`). That is the faster walk where the pieces hold different
+  keys, and costs more a value than comparing them all where they hold the same
+  ones. Done when the order costs nothing there, read by the clock over both
+  shapes.
 
 ### Performance in memory
 
@@ -1010,6 +1016,10 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   `base`. Next is the same pair one process at a time on GitHub's machines,
   which tells a loss of the engine's from one of the duet's. Done when the
   empty wakes are gone with the appends level, or what they buy is named.
+- **A slow scan beside a writer, with nothing said to hold it.** With no memory
+  limit and ten million keys written beside two threads that scan, a few scans
+  take many times what the others do. The allocator's trims are not the cause.
+  Done when what such a scan waits for is named by a count.
 
 ### Performance past memory
 
@@ -1139,6 +1149,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **A sample's costs follow the values.** The compact form's costs are of
   the last sample, and a store is sampled again only when it suspects: values
   that turn cheaper to decode keep the dearer line until then.
+- **An ask ahead for bytes the scan does not read.** Under
+  `ReadAdvice::Prefetch`, which is not the default, a scan plans over the
+  records and asks the kernel for their value bytes (`Reader::prefetch_walk`),
+  also where a compact form or a plain array answers it. Past memory those are
+  read from the device for nothing. Done when the ask is for what the walk
+  reads, held by a count of the pages.
 
 ### Evidence
 
