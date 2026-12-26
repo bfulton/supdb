@@ -315,7 +315,7 @@ impl Reader {
                     }
                 })
                 .filter(|s| s.bases.len() == before.len())
-                .and_then(|s| self.carry_snapshot(s, &read_from[0], before, st, false));
+                .and_then(|s| self.carry_snapshot(s, &read_from[0], before, st));
             match carried {
                 Some(s) => {
                     self.fs().snap_entries.set(s.live_len);

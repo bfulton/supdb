@@ -688,21 +688,18 @@ pub(super) fn thread_cpu_ns() -> u64 {
 }
 
 impl Reader {
-    /// PROTOTYPE: the keeper's snapshot, over the memtables `k` names,
-    /// carried into the state `st`: unchanged where the memtables are
-    /// the same, which is a merge; at a freeze, brought current to the
-    /// old live table's end -- a frozen table is complete -- and made the
-    /// table's own, the run's order and so its bounds the same, under a
-    /// live run of nothing; when the seal lands, its base dropped and the
-    /// live runs kept, the base's arena and the values it copied going
-    /// with the frozen table. Nothing else carries.
+    /// The snapshot `s`, over the live table `live` and the frozen ones
+    /// `frozen`, carried into the state `st`: unchanged where the memtables
+    /// are the same; at a freeze, brought current to the old live table's
+    /// end -- a frozen table is complete -- and made the table's own, the
+    /// run's order and so its bounds the same, under a live run of nothing.
+    /// Nothing else carries.
     pub(super) fn carry_snapshot(
         &self,
         s: std::sync::Arc<Snapshot>,
         live: &std::sync::Arc<MemTable>,
         frozen: &[std::sync::Arc<MemTable>],
         st: &State,
-        landing: bool,
     ) -> Option<std::sync::Arc<Snapshot>> {
         let same_mem = std::sync::Arc::ptr_eq(&st.mem, live);
         let same_frozen = st.frozen.len() == frozen.len()
@@ -715,24 +712,6 @@ impl Reader {
             return Some(s);
         }
         debug_assert_eq!(s.bases.len(), frozen.len(), "a base a frozen table");
-        // The live runs hold the live table's entries alone, so a landing
-        // that keeps the live table keeps them and their bounds, and drops
-        // the bases that named the tables it sealed: the oldest, since
-        // seals land in the order they were handed.
-        let retired = frozen.len().wrapping_sub(st.frozen.len());
-        if landing
-            && same_mem
-            && st.frozen.len() < frozen.len()
-            && st
-                .frozen
-                .iter()
-                .zip(&frozen[retired..])
-                .all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
-        {
-            return Some(std::sync::Arc::new(
-                s.with_bases(s.bases[retired..].to_vec()),
-            ));
-        }
         let froze = st.frozen.len() == frozen.len() + 1
             && std::sync::Arc::ptr_eq(&st.frozen[frozen.len()], live)
             && st
