@@ -211,7 +211,9 @@ fn write_ord_ahead(dir: &Path, seg_name: &str, bytes: &[u8]) -> Result<Option<Or
     }
     // In a store kept in one file the segment's sync is one of the data
     // file, which holds the index too.
-    let _ = file.ride();
+    if !file.ride() {
+        file.start_writeback(0, 0);
+    }
     Ok(Some(OrdAhead { file, tmp, name }))
 }
 
@@ -227,9 +229,16 @@ fn sync_landing(
     made: Vec<(vault::File, Option<OrdAhead>)>,
     mut synced: impl FnMut(),
 ) -> Result<()> {
+    let own = |o: &&OrdAhead| !o.file.rides();
+    for o in made.iter().filter_map(|(_, o)| o.as_ref()).filter(own) {
+        o.file.written_back(0, 0)?;
+    }
     for (seg, _) in &made {
         seg.sync_all()?;
         synced();
+    }
+    for o in made.iter().filter_map(|(_, o)| o.as_ref()).filter(own) {
+        o.file.sync_all()?;
     }
     for (_, o) in made {
         if let Some(OrdAhead { file, tmp, name }) = o {
