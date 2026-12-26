@@ -655,9 +655,10 @@ pub(super) struct SealJob {
     /// thread's return, as a strict drain's is.
     pub(super) early_hint: bool,
     /// The seal of a drain that is to be answered ahead of the segments'
-    /// syncs (`Db::answers_unsynced`), said at the hand-over: the drain asks
-    /// for its answer only once it has synced what it owes the log, and on
-    /// a device slow to that the loop has opened the segments before.
+    /// syncs (`Db::answers_unsynced`), a table's and never a run's, said at
+    /// the hand-over: the drain asks for its answer only once it has synced
+    /// what it owes the log, and on a device slow to that the loop has opened
+    /// the segments before.
     pub(super) early_due: bool,
     /// The log held frames not yet synced when the seal was handed over:
     /// a drain of such a seal is answered only behind a durable slot,

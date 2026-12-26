@@ -1271,7 +1271,6 @@ impl Db {
             Ok(h) => h,
             Err(e) => return Err(self.seal_unstarted(&e)),
         };
-        let early_hint = std::mem::take(&mut self.hand_early);
         let job = SealJob {
             handle,
             readable,
@@ -1284,8 +1283,8 @@ impl Db {
             draining,
             awaits_writer,
             early: false,
-            early_hint,
-            early_due: draining && (early_hint || self.answers_unsynced()),
+            early_hint: std::mem::take(&mut self.hand_early),
+            early_due: draining && self.answers_unsynced(),
             wal_unsynced: self.log_unsynced() || !self.loose_wals.is_empty(),
         };
         // Counted before it is sent, so the count never reads zero with a
