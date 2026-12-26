@@ -94,11 +94,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   nothing.
 - **The log read back at the reopening of a store that synced.** Under
   `SyncPolicy::Always` an open after a process's death writes back, drops and
-  reads again a log that process had synced (`vault::from_device`): nothing tells
-  the open so, and a cached page may hide a writeback that failed. Done when
-  `supdb:recover` at 10,000 and 30,000 keys, in both orders, reads no slower than
-  an open that takes the log from the page cache, with every refused writeback of
-  `tests/power.rs` still found by the open.
+  reads again a log that process had synced (`vault::from_device`): nothing
+  tells the open so, and a cached page may hide a writeback that failed.
+  `bench/examples/open_killed.rs` times one such open, with the megabytes it
+  reads again. Done when `supdb:recover` at 10,000 and 30,000 keys, in both
+  orders, reads no slower than an open that takes the log from the page cache,
+  with every refused writeback of `tests/power.rs` still found by the open.
 - **The forms stood down through point operations.** On one thread FASTER leads
   mixes A and F with adjacent hot keys and scrambled mix D at every size in
   memory, and the smaller sizes of most others, because the scans' forms are
@@ -1267,11 +1268,11 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **The free lists count against a stated memory.** Beside handles that scan, a
   store of a stated memory holds up to its half again and more in the
   allocator's free lists between two trims: 250 MiB resident for 128 stated, 78
-  of it tables and 57 other bytes in use. In a group of 276 MiB 3 of 24 runs
-  with 128 stated are killed (`bench/examples/beside_scans.rs writes 3000000 50
-  128 DIR` at `bab8981e4`), and whether by these lists is not known. Done when
-  it is, and the free lists are drawn from the stated memory or stay under a
-  tenth of it.
+  of it tables and 57 other bytes in use. In a group of 276 MiB runs are [killed
+  as often](docs/measurements.md#a-store-loaded-beside-scans-in-a-container)
+  with 128 stated as with nothing, 5 and 4 of 24, and whether by these lists is
+  not known. Done when it is, and the free lists are drawn from the stated
+  memory or stay under a tenth of it.
 - **A sample's costs follow the values.** The compact form's costs are of
   the last sample, and a store is sampled again only when it suspects: values
   that turn cheaper to decode keep the dearer line until then.

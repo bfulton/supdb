@@ -213,6 +213,7 @@ pub enum SyncPolicy {
 /// What a log that holds its commits in the process is holding, and what
 /// its holding has come to (`Db::wal_held`, `SyncPolicy::Explicit`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
 pub struct WalHeld {
     /// Bytes of committed batches in the process now, in no file.
     pub held: u64,

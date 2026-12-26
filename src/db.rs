@@ -47,6 +47,7 @@ use crate::Blob;
 // never be able to reach it. A plain comment and not a doc comment, because
 // the module's documentation is its file's.
 #[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
 pub mod zselect;
 
 // The z form's layout: a derived form file holding a partition's records in

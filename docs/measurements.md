@@ -956,21 +956,20 @@ two handles that rest a millisecond between scans. So the first row is not to be
 compared with the others. The first two state nothing
 (`Options::memory_budget`), and the third states 128 MiB. Medians, with the
 range, over the runs that finished; the peak is of the process's own memory,
-anonymous and shared. `bench/examples/beside_scans.rs`, the first two rows by
-turns at `4b7543413` and the third in a sitting of its own at `bab8981e4`:
+anonymous and shared. `bench/examples/beside_scans.rs`, the first row at
+`4b7543413`, and the other two by turns at `bab8981e4`:
 
 | Group | Options | Runs | Killed | Peak, MiB | Commits/s | Scans/s | Longest commit, s |
 |---|---|---|---|---|---|---|---|
 | 1,024 MiB | `passes 3000000 3 0 DIR 1000 2 0 0` | 24 | 0 | 804 (688-968) | 594 (479-698) | 8,899 (4,318-23,954) | 0.074 (0.052-0.378) |
-| 276 MiB | `writes 3000000 50 0 DIR` | 24 | 0 | 246 (219-271) | 834 (551-1,019) | 275 (240-433) | 0.387 (0.264-0.448) |
-| 276 MiB | `writes 3000000 50 128 DIR` | 24 | 3 | 261 (192-266) | 1,070 (890-1,140) | 95 (79-230) | 0.46 (0.11-0.66) |
+| 276 MiB | `writes 3000000 50 0 DIR` | 24 | 4 | 247 (216-270) | 612 (381-768) | 215 (173-451) | 0.50 (0.43-0.74) |
+| 276 MiB | `writes 3000000 50 128 DIR` | 24 | 5 | 258 (188-269) | 1,010 (863-1,165) | 90 (79-185) | 0.44 (0.10-0.57) |
 
-None killed in 24 runs still allows a rate of up to about one in eight. In the
-second row the process's own memory stood 5 MiB under the limit at its highest
-peak, the kernel's memory for it not counted.
-Three killed in 24 allow a rate of 3 in a hundred to a third, so the third row
-does not show more kills than the second. Taken in separate sittings, the two do
-not show either that a statement gives up scans for commits.
+None killed in 24 runs still allows a rate of up to about one in eight. Under
+276 MiB a statement is not shown to change how often a run is killed: earlier
+sittings of 24 runs lost none with nothing stated, at `4b7543413`, and three
+with 128 MiB, at `bab8981e4`. It does move the work: the writer commits 1.65
+times as fast, and the scans run at 0.42 of the rate.
 
 ### The block cache's budget grows into the room
 
