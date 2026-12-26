@@ -4911,13 +4911,13 @@ mod tests {
         }
     }
 
-    /// A segment whose block table answers for less than its records name does
-    /// not read whole (`Blob::reads_whole`), with the blocks' checksums and
-    /// without: an entry of no bytes, one cut at a chunk's end, a block that is
-    /// not there. The table has no checksum of its own, and each of these leaves
-    /// every checksum there is standing. One whose records with no value name
-    /// the block past the last, and every segment kept from the release v0.1.0
-    /// and of version 4, does.
+    /// A segment whose block table answers for less than its records name
+    /// does not read whole (`Blob::reads_whole`), with the blocks' checksums
+    /// and without: an entry of no bytes, one cut at a chunk's end, a block
+    /// that is not there. The table has no checksum of its own, and each of
+    /// these leaves every checksum there is standing. One whose records with
+    /// no value name the block past the last, and every segment kept from the
+    /// release v0.1.0 and of version 4, does.
     #[test]
     fn a_segment_reads_whole_only_where_its_table_holds_every_run() {
         let dir = std::env::temp_dir().join(format!("supdb-next-table-{}", std::process::id()));
@@ -6285,14 +6285,15 @@ impl Blob<crate::bytes::MmapBytes> {
     }
 
     /// Every byte a read could need read here, in the order it stands: over a
-    /// source that checks what it lends (`Bytes::authenticated`) the file from
-    /// its first byte to its last, and otherwise every run of the records held
-    /// to the block table (`runs_lie_in_blocks`) and then each value block, held
-    /// to its checksums, where the reader was opened to verify them and the file
-    /// has them, and to its decode. How many bytes of blocks were read: one whose
-    /// bytes nothing could find damaged is not, and its entry in the table is held
-    /// to the checksum it has (`entry_sum`) and to a place in the file.
-    /// `rest` is called between the reads, where nothing lent is held.
+    /// source that checks what it lends (`Bytes::authenticated`) the file
+    /// from its first byte to its last, and otherwise every run of the
+    /// records held to the block table (`runs_lie_in_blocks`) and then each
+    /// value block, held to its checksums, where the reader was opened to
+    /// verify them and the file has them, and to its decode. How many bytes
+    /// of blocks were read: one whose bytes nothing could find damaged is
+    /// not, and its entry in the table is held to the checksum it has
+    /// (`entry_sum`) and to a place in the file. `rest` is called between the
+    /// reads, where nothing lent is held.
     ///
     /// The file whole, and not the parts a reader asks for, since a reader
     /// takes a part that is not lent for one that is not there wherever a file

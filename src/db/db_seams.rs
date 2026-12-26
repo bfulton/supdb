@@ -1122,22 +1122,21 @@ impl Db {
 
     /// Whether the level-0 pieces standing unmerged are more than the room
     /// allows them (`Room::pieces`) while a merge is in flight: the second
-    /// condition of the writer's wait for room, in reach only. A seal
-    /// adds a piece to every partition and a merge retires one
-    /// partition's, and a piece standing is a file the kernel holds and a
-    /// segment the heap holds, which no top makes room for: a writer that
-    /// outran its merges twenty to one took the room's whole step in
-    /// pieces and the tops to the floor. So past the allowance the writer
-    /// waits before each seal for as long as the merges take over the pieces
-    /// a seal adds, and goes at their pace: a merge gives back the pieces of
-    /// many seals at its landing alone, and waited for there it was all of
-    /// it the one commit's. That is by the clock, and what bounds the pieces
-    /// is not: past what two merges more give back, the writer waits until
-    /// the merges have taken as many as its seal adds, and the pieces
-    /// standing rise no further however many the partitions (`PiecesOwed`).
-    /// Not where no merge is in flight or due (`pieces_past`): pieces under
-    /// every partition's trigger are retired by nobody, and the writer goes
-    /// on. One load and a compare where the
+    /// condition of the writer's wait for room, in reach only. A seal adds a
+    /// piece to every partition and a merge retires one partition's, and a
+    /// piece standing is a file the kernel holds and a segment the heap
+    /// holds, which no top makes room for: a writer that outran its merges
+    /// twenty to one took the room's whole step in pieces and the tops to the
+    /// floor. So past the allowance the writer waits before each seal for as
+    /// long as the merges take over the pieces a seal adds, and goes at their
+    /// pace: a merge gives back the pieces of many seals at its landing
+    /// alone, and waited for there it was all of it the one commit's. That is
+    /// by the clock, and what bounds the pieces is not: past what two merges
+    /// more give back, the writer waits until the merges have taken as many
+    /// as its seal adds, and the pieces standing rise no further however many
+    /// the partitions (`PiecesOwed`). Not where no merge is in flight or due
+    /// (`pieces_past`): pieces under every partition's trigger are retired by
+    /// nobody, and the writer goes on. One load and a compare where the
     /// store's segments, pieces and partitions together, are within the
     /// allowance, which is every store out of reach of its room.
     #[inline]

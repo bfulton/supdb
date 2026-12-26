@@ -374,8 +374,8 @@ fn with_no_older_way(kind: &str, form: &str, cipher: bool) -> Files {
 }
 
 /// Where the older slot leads nowhere, an upgrade reads no segment whole: the
-/// inputs of a merge gone or in one file their room given away, the log retired or begun past where that slot
-/// covers, the slot missing, or torn.
+/// inputs of a merge gone, or in one file their room given away, the log
+/// retired or begun past where that slot covers, the slot missing, or torn.
 #[test]
 fn an_upgrade_reads_none_whole_where_the_older_slot_leads_nowhere() {
     let d = scratch("v010-up-nowhere");

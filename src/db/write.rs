@@ -1477,13 +1477,13 @@ impl Db {
     /// file went, or the inputs of a merge.
     ///
     /// The log is walked with nothing applied, and that ends at the first
-    /// frame of a log that begins past where `older` covers. What is not told
-    /// counts as leading there: a run or a range held that begins where the
-    /// frames leave a gap (`starts`, `None` where a run's start is not known)
-    /// is taken to fill it, one that begins before the gap is not, as in the
-    /// open's own walk (`cov_at`), and a file may fail to be read. Damage does
-    /// not, which refuses an open by that slot too. A sequence two files hold
-    /// is passed over here.
+    /// frame of a log that begins past where `older` covers. A run, or a range
+    /// held, that begins just where the frames leave a gap (`starts`) is taken
+    /// to fill it, and one that begins before the gap is not, as in the open's
+    /// own walk (`cov_at`). What cannot be told counts as reaching: a run
+    /// whose start is not known (`starts` is `None`), a file that fails to be
+    /// read. Damage does not, which refuses an open by that slot too. A
+    /// sequence two files hold is passed over here.
     #[cold]
     #[inline(never)]
     pub(super) fn older_log_reaches(

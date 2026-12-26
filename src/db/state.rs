@@ -3102,8 +3102,8 @@ impl<T> RetireList<T> {
 
     /// An item's bytes counted (`RetireList::weight`), ahead of its push:
     /// with it from here on where an item before it that keeps the same thing
-    /// has them counted already (`RetireList::counted_by`), and as waiting for a
-    /// pin again where that one was handed over.
+    /// has them counted already (`RetireList::counted_by`), and as waiting
+    /// for a pin again where that one was handed over.
     #[inline]
     fn weigh(&self, item: &T) {
         let bytes = (self.weight)(item);
@@ -3288,8 +3288,8 @@ impl<T> RetireList<T> {
     #[inline(never)]
     pub(super) fn hand(&self, first: *mut RetireNode<T>, freer: &Freer) {
         let (mut last, mut n) = (first, 1);
-        // Counted before the thread can free it.
-        // SAFETY: the caller's chain, off the list, until the splice.
+        // Counted before the thread can free it. SAFETY: the caller's chain,
+        // off the list, until the splice.
         unsafe {
             self.count_given(&(*last)._item);
             while let Some(next) = (*last).next.as_mut() {
