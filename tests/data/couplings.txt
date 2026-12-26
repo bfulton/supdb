@@ -812,3 +812,6 @@ src/db.rs	places_forged	sealed log/manifest	test	2	stays	cipher_holes: a slot's 
 src/db.rs	places_forged	vault::under	test	1	stays	cipher_holes: a slot's place that no log has, or that its file ends short of, sealed under the store's key by hand
 src/db.rs	type LogPlace	vault::Place	test	1	stays	cipher_holes: a slot's place that no log has, or that its file ends short of, sealed under the store's key by hand
 src/db.rs	wal_place_may_be	sealed log/manifest	code	1	S6	a place a slot says is held to the sealed header's length before a walk of the log takes it
+src/db.rs	a_walk_that_joins_inputs_at_their_first_key_is_the_walk_over_every_input	vault::leave_unsynced	test	1	stays	the test counts reads, forms or a walk's order over hundreds of small files and reads nothing a crash leaves: it names its store's directory to the door, whose syncs there answer Ok
+src/db.rs	empty	vault::leave_unsynced	test	1	stays	the test counts reads, forms or a walk's order over hundreds of small files and reads nothing a crash leaves: it names its store's directory to the door, whose syncs there answer Ok
+src/db.rs	fixture	vault::leave_unsynced	test	1	stays	the test counts reads, forms or a walk's order over hundreds of small files and reads nothing a crash leaves: it names its store's directory to the door, whose syncs there answer Ok
