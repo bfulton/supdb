@@ -1651,7 +1651,7 @@ fn an_index_outgrown_waits_for_the_snapshots_that_hold_its_table() {
 /// replaces in place, and leaves the snapshot's end where it was.
 #[test]
 fn a_census_of_a_snapshots_handle_leaves_its_end() {
-    let (dir, mut db) = fixture("snapshot-ends-census", inline());
+    let (dir, mut db) = fixture("snapshot-ends-census-handle", inline());
     fill(&mut db, 1);
     sees(&db, 1);
     db.put(&5u32.to_be_bytes(), &[1; 100]);
