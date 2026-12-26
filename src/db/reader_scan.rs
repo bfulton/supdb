@@ -2099,7 +2099,8 @@ impl Reader {
         let seek_l0 = |pi: usize, from: &[u8]| -> Vec<Cur> {
             let to = parts.get(pi).and_then(|p| p.hi.as_deref());
             let to = to.filter(|_| !aligned);
-            self.pieces_over(np, pi)
+            self.state()
+                .pieces_placed(pi)
                 .iter()
                 .filter(|s| s.may_reach(from))
                 .map(|s| {
@@ -2437,7 +2438,7 @@ impl Reader {
                 .count_hashed(key, s.bits(w))
                 .map_err(|e| vault::context(std::io::Error::from(e), "segment count"))
         };
-        let l0 = st.pieces_over(np, at);
+        let l0 = st.pieces_placed(at);
         let part_z = self.opts.zpages != ZPages::Off && self.z_on();
         let tombs = st.has_tombstones() || (!mem_empty && self.unbounded());
         #[cfg(test)]

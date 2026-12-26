@@ -349,7 +349,7 @@ fn each_read_over_pieces_answers_as_the_model() {
     {
         let _e = db.entered();
         let st = db.state();
-        let l0 = st.pieces_over(st.parts, 0);
+        let l0 = st.pieces_placed(0);
         assert_eq!((st.parts, l0.len()), (1, 5));
         let one = key(700);
         let mut seen: Vec<u64> = l0.iter().map(|s| s.key_hash.hash(&one).bits()).collect();

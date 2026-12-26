@@ -2053,7 +2053,7 @@ impl Reader {
                 .newest_hashed(key, seg.bits(w), out)
                 .map_err(|e| vault::context(std::io::Error::from(e), "segment read"))
         };
-        let l0 = st.pieces_over(np, at);
+        let l0 = st.pieces_placed(at);
         let mut words = PieceWords::unasked();
         words.ask_all(l0, key);
         for (j, seg) in l0.iter().rev().enumerate() {
@@ -2706,7 +2706,7 @@ impl Reader {
             return None;
         }
         let at = st.part_of(key);
-        let l0 = st.pieces_over(np, at);
+        let l0 = st.pieces_placed(at);
         if l0.len() > LAYERS_PIECES {
             return None;
         }
@@ -2905,7 +2905,10 @@ impl Reader {
         let (segs, np) = (&st.segs, st.parts);
         let l0 = st.pieces_placed(at);
         debug_assert!(
-            std::ptr::eq(l0, st.pieces_over(np, at)),
+            !st.l0_aligned || at >= np || {
+                let (from, to) = State::aligned_run(&segs[at].lo, &segs[np..]);
+                std::ptr::eq(l0, &segs[np..][from..to])
+            },
             "the pieces a publish placed over a partition are the ones a search finds"
         );
         // The partition's slot first: it is the read's longest wait where
@@ -2960,7 +2963,7 @@ impl Reader {
         let part = segs[..np]
             .get(at)
             .filter(|s| s.may_hold_lazy(key, &mut part_word));
-        let l0 = st.pieces_over(np, at);
+        let l0 = st.pieces_placed(at);
         // The form's dispatch under either option that may serve the
         // partition, and only with the gate at the form (below).
         let part_z = self.opts.zpages != ZPages::Off && self.z_on();
