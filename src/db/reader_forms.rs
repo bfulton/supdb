@@ -1207,6 +1207,9 @@ impl Reader {
     pub(super) fn drop_blocks(&self) {
         self.shared.forms_events[0].fetch_add(1, AtomicOrdering::Relaxed);
         self.note_freed(self.fs().cache_bytes.get());
+        // Before what others keep of them is counted as theirs, so that no
+        // form is in both (`StoreBytes::unfilled`).
+        self.set_cache_bytes(0);
         for (p, t) in self.fs().tables.borrow().iter().enumerate() {
             let held = t.borrow_mut().take();
             if let (Some(t), None) = (&held, self.slot) {
@@ -1228,7 +1231,6 @@ impl Reader {
         self.fs().dirty_blocks.borrow_mut().clear();
         self.fs().tables_complete.set(false);
         self.fs().cache_used.set(false);
-        self.set_cache_bytes(0);
         self.fs().fill_owed.set(false);
         self.fs().built.borrow_mut().clear();
         self.fs().settle_built_at.borrow_mut().clear();
@@ -2221,6 +2223,7 @@ impl Reader {
             rent_keys: 0,
             heavy: false,
             short: false,
+            counted_by: CountedBy::new(),
         }));
         // A mark is every reader's to build at any position, so its own
         // position is no reader's business.
@@ -2437,6 +2440,8 @@ impl Reader {
             REACHED_OPEN,
             RetiredForm(old),
         );
+        #[cfg(test)]
+        AT_RETIRED.with_borrow(|f| f.iter().for_each(|f| f(&self.shared)));
         self.shared.owe();
     }
 
