@@ -705,10 +705,8 @@ impl AlignedWriter {
         // sync, woken for work and at no landing between: a wake gives the
         // writer's processor away where the two share one, for a turn that
         // finds nothing to do. Behind any other writer woken at every
-        // landing, though most find nothing owed: without those the reads
-        // after a load are no slower, ordered loads are faster, and appends
-        // to keys of several values were slower, and why is not
-        // known (`ROADMAP.md`, *The wakes of a segment's helper*).
+        // landing: the reads after a load whose helper was not were slower
+        // on some processors, and why is not known.
         if self.back == 0 || h.shared.owes(self.written) {
             #[cfg(test)]
             {

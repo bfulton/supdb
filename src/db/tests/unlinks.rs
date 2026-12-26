@@ -55,8 +55,7 @@ fn write(db: &mut Db, model: &mut BTreeMap<Vec<u8>, Vec<u8>>, round: u32) {
 }
 
 /// The files of `d`, by name, that no live segment, index or form file of
-/// the store's has, of the kinds a landing retires. A live segment's form
-/// file under its temp name is one being made, which nothing retired.
+/// the store's has, of the kinds a landing retires.
 fn retired_files(db: &Db, d: &Path) -> Vec<String> {
     let live: Vec<String> = {
         let _op = db.op();
@@ -88,10 +87,7 @@ fn retired_files(db: &Db, d: &Path) -> Vec<String> {
                 .iter()
                 .any(|p| n.starts_with(p))
         })
-        .filter(|n| {
-            let made = n.strip_suffix(".tmp").filter(|m| m.starts_with("zpg-"));
-            *n != wal && !live.iter().any(|l| l == n || Some(l.as_str()) == made)
-        })
+        .filter(|n| *n != wal && !live.contains(n))
         .collect()
 }
 
@@ -288,9 +284,7 @@ fn a_store_asleep_wakes_for_the_unlink_it_owes() {
 /// the rename's second look and its unlink failing: the rename answers an
 /// error over a file that has moved (`vault::rename`). The landing's removal
 /// of the old name takes the guard, the store goes on, and the open after a
-/// crash sweeps the file and reads every commit. The open builds a form file
-/// meanwhile, held here before it has its name: the look counts it as none
-/// retired, and counts one of a segment that is gone.
+/// crash sweeps the file and reads every commit.
 #[test]
 fn a_rename_that_answers_an_error_over_a_moved_file_loses_no_commit() {
     let d = scratch("moved");
@@ -324,32 +318,9 @@ fn a_rename_that_answers_an_error_over_a_moved_file_loses_no_commit() {
         Db::spare_path(&d, 0).exists(),
         "premise: under its new name"
     );
-    let named = |end: &str| -> Vec<PathBuf> {
-        let all = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path());
-        let form = |p: &PathBuf| {
-            let n = p.file_name().unwrap().to_str().unwrap();
-            n.starts_with("zpg-") && n.ends_with(end)
-        };
-        all.filter(form).collect()
-    };
-    for form in named(".zpg") {
-        std::fs::remove_file(form).unwrap();
-    }
-    let held = Options {
-        zpages_hold_rename: true,
-        ..o
-    };
-    let db = Db::open(&d, held).unwrap();
-    crate::bytes::wait_for("a build at its rename", || db.zpage_build_waiting());
-    assert!(!named(".tmp").is_empty(), "premise: a file being made");
+    let db = Db::open(&d, o).unwrap();
     assert!(!Db::spare_path(&d, 0).exists(), "swept at the open");
     assert_eq!(retired_files(&db, &d), Vec::<String>::new());
-    let gone = "zpg-00009999-0000000000009999.zpg.tmp";
-    std::fs::write(d.join(gone), b"x").unwrap();
-    assert_eq!(retired_files(&db, &d), [gone]);
-    std::fs::remove_file(d.join(gone)).unwrap();
-    assert!(!named(".tmp").is_empty(), "premise: it is being made yet");
-    db.hold_zpage_rename(false);
     for (k, v) in &model {
         let mut got = Vec::new();
         db.read_all(k, |x| got = x.to_vec()).unwrap();

@@ -1293,18 +1293,6 @@ impl Pager {
         self.held.load(Ordering::Relaxed)
     }
 
-    /// The files `held` is of and what each holds, bytes, for the words of a
-    /// test's failed wait.
-    #[cfg(all(test, target_os = "linux", feature = "cipher"))]
-    pub(crate) fn held_by(&self) -> Vec<(String, u64)> {
-        let files: Vec<Arc<Paged>> = lock(&self.files).iter().filter_map(Weak::upgrade).collect();
-        files
-            .iter()
-            .map(|f| (f.label.clone(), f.held_bytes()))
-            .filter(|&(_, bytes)| bytes > 0)
-            .collect()
-    }
-
     /// Of `held`, the bytes of files with no envelope yet, which nothing
     /// can give back (`could_give`).
     #[cfg(feature = "cipher")]

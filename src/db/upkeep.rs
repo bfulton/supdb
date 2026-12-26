@@ -2270,6 +2270,18 @@ impl Db {
         self.mem().ordered
     }
 
+    /// A test's: the pending segments the open read back whole before it
+    /// took the slot naming them (`Options::manifest_pending`), and of
+    /// those the ones it opened under its own check (`Options::key_check`)
+    /// after -- hashed again at the open, left to the reads, or left to a
+    /// form file's build -- which verify again what the read back had.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn pending_checks(&self) -> (u64, u64) {
+        let [read, again] = self.shared.pending_checks;
+        (read, again)
+    }
+
     /// Partitions' ordered-index heads copied into anonymous memory over
     /// the store's life, copies given back, and the bytes of the copies
     /// the live segments hold now (`Options::heads_owned`).

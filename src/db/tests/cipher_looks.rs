@@ -1488,15 +1488,12 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
             db.segs().to_vec()
         };
         let pager = db.shared.pager.as_ref().unwrap();
-        let emptied = || {
+        crate::bytes::wait_for("the cache emptied", || {
             for s in &segs {
                 s.ord.advise_dontneed();
                 s.raw().advise_dontneed();
             }
             pager.held() == 0
-        };
-        crate::bytes::wait_for_with(emptied, || {
-            format!("the cache emptied, which holds {:?}", pager.held_by())
         });
         let _op = db.op();
         assert_eq!(

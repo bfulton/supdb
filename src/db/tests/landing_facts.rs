@@ -250,6 +250,48 @@ fn the_block_a_hash_names_is_the_remainder_a_divide_gives() {
     }
 }
 
+/// A pending slot's syncs are made and answered where the system refuses
+/// the thread they are for (`SyncHelper::spawn_by`): by the caller, with
+/// the slot's failure and the directory's told as the thread tells them,
+/// each once, and nothing left counted for a crash to wait on.
+#[test]
+fn a_slots_syncs_are_the_callers_where_their_thread_is_refused() {
+    let dir = std::env::temp_dir().join(format!("supdb-next-sync-here-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for refuse in [true, false] {
+        let life = Life::new();
+        let held = vault::hold_dir(&dir).unwrap();
+        let helper = SyncHelper::spawn_by(held, |body| {
+            if refuse {
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+            std::thread::Builder::new().spawn(body)
+        });
+        assert_eq!(helper.thread.is_none(), refuse, "the premise");
+        let start = |fail| {
+            let slot = vault::create(dir.join("manifest")).unwrap();
+            helper.start(slot, fail, life.job()).unwrap();
+            helper.wait()
+        };
+        start(false).unwrap();
+        assert!(start(true).is_err(), "refused {refuse}: a slot's failure");
+        #[cfg(all(feature = "cipher", target_os = "linux"))]
+        {
+            vault::mark_failed_dir(&dir);
+            assert!(start(false).is_err(), "refused {refuse}: a directory's");
+        }
+        start(false).unwrap();
+        drop(helper);
+        assert_eq!(
+            life.jobs.load(AtomicOrdering::SeqCst),
+            0,
+            "refused {refuse}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The barrier before the first slot to say that a log stands is made
 /// through the segment work's own description of the directory: a sync of
 /// it that another party's description reported as failed is heard here,

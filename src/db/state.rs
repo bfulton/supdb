@@ -694,6 +694,11 @@ pub(super) struct Shared {
     /// ones that held one (`Seg::walk_bare`); see `Db::bare_walks`.
     #[cfg(feature = "testing")]
     pub(super) bare_walks: [AtomicU64; 2],
+    /// The pending segments the open read back whole before it took their
+    /// slot (`Db::pending_whole`), and of those the ones it opened under
+    /// its own check after; see `Db::pending_checks`.
+    #[cfg(feature = "testing")]
+    pub(super) pending_checks: [u64; 2],
     /// The pieces the open found below the fence their names give and
     /// widened (`Db::widen_below_fence`); see `Db::pieces_widened`.
     #[cfg(feature = "testing")]
@@ -2285,6 +2290,7 @@ pub(super) const REFUSE_AHEAD: u8 = 4;
 /// The segment work's own thread, made as the store is (`Db::go_away`):
 /// asked for ahead of the store by `REFUSE_AT_MAKING`.
 pub(super) const REFUSE_MAINT: u8 = 8;
+pub(super) const REFUSE_MANIFEST: u8 = 16;
 
 #[cfg(test)]
 thread_local! {
