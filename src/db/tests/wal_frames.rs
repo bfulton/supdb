@@ -75,15 +75,19 @@ fn a_stream_laid_in_pages_reads_back_and_maps_both_ways() {
     }
 }
 
-/// What a walk of a log applied, record by record, and what it
-/// answered.
-type Frames = (
-    std::result::Result<(u64, u64, bool), String>,
-    Vec<(u8, u64, Vec<u8>, Vec<u8>)>,
-);
+/// What a walk of a log applied, and what it answered.
+type Frames = (std::result::Result<(u64, u64, bool), String>, Applied);
+
+/// Records applied, in their order: each one's kind, sequence number and
+/// lengths, and the bytes of their keys and values, one after another.
+#[derive(Debug, Default, PartialEq)]
+struct Applied {
+    records: Vec<(u8, u64, usize, usize)>,
+    bytes: Vec<u8>,
+}
 
 fn frames_of(buf: &[u8], paged: bool, id: u64) -> Frames {
-    let mut got = Vec::new();
+    let mut got = Applied::default();
     let r = Wal::replay_frames(
         buf,
         paged,
@@ -92,16 +96,20 @@ fn frames_of(buf: &[u8], paged: bool, id: u64) -> Frames {
         0,
         true,
         &Default::default(),
-        |k, q, key, v| got.push((k, q, key.to_vec(), v.to_vec())),
+        |k, q, key, v| {
+            got.records.push((k, q, key.len(), v.len()));
+            got.bytes.extend_from_slice(key);
+            got.bytes.extend_from_slice(v);
+        },
         |a, _| Ok(a),
     );
     (r.map_err(|e| e.to_string()), got)
 }
 
-/// The walk of a paged file's stream copied out whole (`wal_unlay`),
+/// The walk of a paged file's stream, copied out whole (`wal_unlay`),
 /// its length answered in the file's bytes.
-fn frames_as_stream(file: &[u8], head: usize, id: u64) -> Frames {
-    let (r, got) = frames_of(&wal_unlay(file, head), false, id);
+fn frames_as_stream(stream: &[u8], head: usize, id: u64) -> Frames {
+    let (r, got) = frames_of(stream, false, id);
     (
         r.map(|(next, valid, ended)| (next, wal_file_end(valid, head as u64), ended)),
         got,
@@ -215,7 +223,7 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
         );
         assert_eq!(
             whole,
-            frames_as_stream(&file, head, id),
+            frames_as_stream(&stream, head, id),
             "the whole log, batches {batches:?}"
         );
         assert_eq!(
@@ -223,7 +231,7 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
             Ok((seq, file.len() as u64, false)),
             "premise: every batch applies"
         );
-        applied += whole.1.len();
+        applied += whole.1.records.len();
 
         // Cut: every length of the last two pages, and lengths across
         // the rest.
@@ -231,13 +239,14 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
         let step = if file.len() > 100_000 { 331 } else { 97 };
         for cut in (0..last).step_by(step).chain(last..file.len()) {
             let f = &file[..cut];
+            let stream = wal_unlay(f, head);
             let at = Laid {
                 buf: f,
                 paged: true,
             };
             assert_eq!(
                 at.left(head + WAL_PAGE_HEAD),
-                wal_unlay(f, head).len().saturating_sub(head),
+                stream.len().saturating_sub(head),
                 "cut at {cut}: the stream left behind the headers"
             );
             if cut < head {
@@ -245,7 +254,7 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
             }
             assert_eq!(
                 frames_of(f, true, id),
-                frames_as_stream(f, head, id),
+                frames_as_stream(&stream, head, id),
                 "cut at {cut} of {}, batches {batches:?}",
                 file.len()
             );
@@ -259,7 +268,7 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
             let got = frames_of(&bad, true, id);
             assert_eq!(
                 got,
-                frames_as_stream(&bad, head, id),
+                frames_as_stream(&wal_unlay(&bad, head), head, id),
                 "a bit of byte {at} of {} changed, batches {batches:?}",
                 file.len()
             );
