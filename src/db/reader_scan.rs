@@ -11,10 +11,16 @@ impl Reader {
     /// until one ends at its limit or the store's end. A walk stops short
     /// only at a window cut short of its sources (`Overlay::cut`), whose
     /// last key it has handed over, so each walk starts above the one
-    /// before it. The walk is the scan's own, unchanged: what it counts a
-    /// scan -- its tick, and the scan it says happened -- is taken back
-    /// here before each walk, so that the scan going on counts nothing
-    /// twice.
+    /// before it. What a walk counts a scan -- its tick, and the scan it
+    /// says happened -- is taken back here before each walk, so that the
+    /// scan going on counts nothing twice.
+    ///
+    /// Once a walk has handed over less than half of a window, each walk's
+    /// first window is twice the one before it, up to `WIDE_WINDOW`, whatever
+    /// is left to hand over: with a window of what is left, a scan of one
+    /// key made a walk for each dead key it met. Such a walk is a copy of
+    /// its own (`scan_blocks`), one for every caller's callback; a scan of
+    /// living keys longer than `WIDE_WINDOW` goes on in the walk it began.
     #[cold]
     #[inline(never)]
     pub(super) fn scan_blocks_resumed<F: FnMut(&[u8], &[u8])>(
@@ -25,7 +31,15 @@ impl Reader {
         f: &mut F,
     ) -> Result<usize> {
         let mut from = Vec::new();
+        // What the walk before had left to hand over and what it did, and
+        // the next window's floor: zero until a walk met mostly dead keys.
+        let (mut left, mut got, mut width) = (limit, seen, 0usize);
         loop {
+            let asked = left.min(WIDE_WINDOW);
+            if width > 0 || got < asked.div_ceil(2) {
+                width = (width.max(asked) * 2).min(WIDE_WINDOW);
+            }
+            left -= got;
             {
                 let mut k = self.fs().resume_key.borrow_mut();
                 debug_assert!(k.as_slice() > from.as_slice(), "a resumed walk moves on");
@@ -43,11 +57,18 @@ impl Reader {
             if let Some(was) = moved {
                 self.state().forms_at.store(was, AtomicOrdering::Release);
             }
-            let walked = self.scan_blocks(&from, limit - seen, unsealed, f);
+            let walked = if width > left {
+                self.fs().window_least.set(width);
+                let mut f: &mut dyn FnMut(&[u8], &[u8]) = &mut *f;
+                self.scan_blocks::<_, true>(&from, left, unsealed, &mut f)
+            } else {
+                self.scan_blocks::<F, false>(&from, left, unsealed, f)
+            };
             let again = match &walked {
                 Ok(n) => {
                     self.note_walked(*n);
-                    seen += n & !WALK_CUT;
+                    got = n & !WALK_CUT;
+                    seen += got;
                     n & WALK_CUT != 0
                 }
                 Err(_) => false,
@@ -159,7 +180,14 @@ impl Reader {
     /// short of its sources (`Overlay::cut`), where it says so
     /// (`FormsState::walk_cut`) and the scan goes on above the window's last
     /// key (`scan_blocks_resumed`).
-    pub(super) fn scan_blocks<F: FnMut(&[u8], &[u8])>(
+    ///
+    /// `WIDE` is such a walk whose window is wider than the keys it may still
+    /// hand over (`Reader::window_least_or`). A copy of its own, so that no
+    /// other scan is asked about it: as a test in the window's assembly it
+    /// was five to nine instructions a scan, by the registers it took. Out
+    /// of line, so that a scan's walk is the same code wherever it is called.
+    #[inline(never)]
+    pub(super) fn scan_blocks<F: FnMut(&[u8], &[u8]), const WIDE: bool>(
         &self,
         from: &[u8],
         limit: usize,
@@ -655,7 +683,10 @@ impl Reader {
                         // A hot wide block's walk pays the keys it merged
                         // toward the copy (`Reader::wide_copy_pays`).
                         let priced = self.opts.forms_copy_hot_wide() && !w.covered;
-                        let window = (from_key, limit - seen);
+                        let window = match WIDE {
+                            true => (from_key, self.window_least_or(limit - seen)),
+                            false => (from_key, limit - seen),
+                        };
                         let ov = ctx.overlay_window(src, table, b, unsealed, w, window)?;
                         seen += ctx
                             .walk_block(src, pr, start..hi, &ov, limit - seen, |_k| {}, &mut *f)?
