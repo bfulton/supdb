@@ -687,6 +687,9 @@ pub struct PagerCounts {
     /// times the budget was lowered between two readings for memory the
     /// process had claimed since (`StoreCipher::cache_bytes` unset).
     pub rooms: u64,
+    /// Readings of the platform those were drawn from, of every store of the
+    /// process together: one serves every cache that is due while it is young.
+    pub platform_rooms: u64,
     /// Times the budget was lowered between two readings for memory the
     /// process had claimed since.
     pub gave_way: u64,
@@ -719,14 +722,14 @@ pub struct PagerCounts {
 /// process grows.
 #[cfg(feature = "cipher")]
 pub(crate) trait Room: Send + Sync {
-    /// The bytes this cache's plaintext may hold now, `held` being what it
-    /// holds: the limit in effect less the process's own memory, less
-    /// what it has mapped and not yet touched, less a margin, and where
-    /// several stores of the process follow the room, this one's share.
-    /// `None` where the platform does not say, which leaves the budget as
-    /// it stands.
+    /// The bytes the plaintext of the cache `who` may hold: the limit in
+    /// effect less the process's own memory, less what it has mapped and
+    /// not yet touched, less a margin, and where several stores of the
+    /// process follow the room, this one's share; from a reading less than
+    /// `within` old. `None` where the platform does not say, which leaves
+    /// the budget as it stands.
     #[cfg(feature = "cipher")]
-    fn read(&self, held: u64) -> Option<u64>;
+    fn read(&self, who: &Pager, within: Duration) -> Option<Seen>;
     /// The least the cache is given, whatever the room: under it a store
     /// reads at the rate of its misses however little there is.
     #[cfg(feature = "cipher")]
@@ -737,6 +740,18 @@ pub(crate) trait Room: Send + Sync {
     /// last reading comes off the budget at once.
     #[cfg(feature = "cipher")]
     fn claimed(&self) -> u64;
+}
+
+/// A room as a reading of it left it for one cache.
+#[cfg(feature = "cipher")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Seen {
+    pub(crate) room: u64,
+    /// When the reading was taken, which another cache may have asked for,
+    /// and what was `claimed` then: a cache's next reading is due by the
+    /// one, and what it gives way to meanwhile is counted from the other.
+    pub(crate) at: std::time::Instant,
+    pub(crate) claimed: u64,
 }
 
 /// How often a following cache reads the room while it is within a line
@@ -1259,12 +1274,12 @@ impl Pager {
         };
         let first = at.read.is_none();
         if at.read.is_none_or(|t| now.duration_since(t) >= every) {
-            if let Some(room) = f.room.read(self.held()) {
-                at.read = Some(now);
-                at.claimed = claimed;
+            if let Some(seen) = f.room.read(self, every) {
+                at.read = Some(seen.at);
+                at.claimed = seen.claimed;
                 Counts::bump(&self.counts.rooms);
                 self.counts.spared.store(spare, Ordering::Relaxed);
-                let (was, now) = (self.budget(), room.saturating_sub(spare).max(floor));
+                let (was, now) = (self.budget(), seen.room.saturating_sub(spare).max(floor));
                 // The first reading replaces the budget the cache was made
                 // with, which is a placeholder and not a budget anything was
                 // held to: its fall is no debt. Booked as one, it stood
@@ -1277,10 +1292,10 @@ impl Pager {
                     at.debt += was.saturating_sub(now);
                 }
                 self.set_budget(now);
-                return;
             }
-            // The platform said nothing: the budget stands, less what has
-            // been claimed since it last spoke.
+            // Where the platform said nothing the budget stands. Either way,
+            // less what has been claimed since it last spoke: the reading
+            // may be another cache's, of a while ago.
         }
         if claimed > at.claimed {
             let more = claimed - at.claimed;
@@ -1442,6 +1457,7 @@ impl Pager {
             behind: r(&c.behind),
             together: r(&c.together),
             rooms: r(&c.rooms),
+            platform_rooms: super::vault::platform_rooms(),
             gave_way: r(&c.gave_way),
             spared: r(&c.spared),
             streamed: r(&c.streamed),
@@ -6599,8 +6615,12 @@ mod tests {
     }
 
     impl Room for TestRoom {
-        fn read(&self, _held: u64) -> Option<u64> {
-            (!self.quiet.load(Ordering::SeqCst)).then(|| self.room.load(Ordering::SeqCst))
+        fn read(&self, _: &Pager, _: Duration) -> Option<Seen> {
+            (!self.quiet.load(Ordering::SeqCst)).then(|| Seen {
+                at: std::time::Instant::now(),
+                claimed: self.claimed(),
+                room: self.room.load(Ordering::SeqCst),
+            })
         }
         fn floor(&self) -> u64 {
             0
@@ -6815,6 +6835,37 @@ mod tests {
         drop(p);
         pager.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reading another cache asked for is as old as it is: the cache's
+    /// next is due by when it was taken, and what the process has claimed
+    /// since then comes off the budget with it.
+    #[test]
+    fn a_reading_taken_before_the_cache_came_for_it_is_of_its_own_time() {
+        struct Old;
+        impl Room for Old {
+            fn read(&self, _: &Pager, _: Duration) -> Option<Seen> {
+                Some(Seen {
+                    room: 100 << 20,
+                    at: std::time::Instant::now() - Duration::from_secs(3600),
+                    claimed: 10 << 20,
+                })
+            }
+            fn floor(&self) -> u64 {
+                0
+            }
+            fn claimed(&self) -> u64 {
+                40 << 20
+            }
+        }
+        let pager = Pager::following_held(Box::new(Old));
+        for look in 1..=3 {
+            let c = pager.counts();
+            assert_eq!((c.rooms, c.budget), (look, 70 << 20), "{c:?}");
+            pager.follow_room();
+        }
+        pager.release_looks();
+        pager.stop();
     }
 
     /// Whether the live mapping of `path` this process holds is advised

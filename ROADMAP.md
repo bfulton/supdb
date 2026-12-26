@@ -343,6 +343,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   reach the cache's room unannounced, and a run of the lag sweep was killed
   once at ten million keys under 1.25 GiB. Done when ten sittings of the sweep
   and the mixes kill nothing at three and ten million keys under both bounds.
+- **A store under a cipher at rest.** The thread behind its cache wakes fifty
+  times a second and looks at the memory in five of them, whether or not the
+  store is used, so a process's idle time grows with the stores it keeps open.
+  Done when a store at rest costs none, and its cache still gives way within a
+  fiftieth of a second to memory the process takes elsewhere, and to its own
+  fills.
 - **A scan under a cipher beside an unmerged piece that holds a deleted key.**
   Where such a piece holds more records than a scan may pass between two rests,
   every scan goes through the merge that counts what it passes
