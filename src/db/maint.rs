@@ -45,10 +45,7 @@ impl Maint {
     pub(super) fn run(&mut self, rx: &std::sync::mpsc::Receiver<MaintJob>) -> bool {
         self.wake = Some(std::thread::current());
         let _ = self.shared.maint_thread.set(std::thread::current());
-        // A store opened with pieces and no partition is shaped now, and
-        // what is due by its deletes once it has been open for a while.
-        self.shape_if_read(true);
-        self.open_plan = Some(std::time::Instant::now() + self.shared.second(OPEN_PLAN_AFTER));
+        self.opened();
         loop {
             self.shared
                 .maint_cpu_ns
@@ -110,6 +107,19 @@ impl Maint {
             .store(thread_cpu_ns(), AtomicOrdering::Relaxed);
         self.stop();
         false
+    }
+
+    /// What an open owes its store: one of pieces and no partition is shaped
+    /// now, and what is due by its deletes is merged once it has been open
+    /// for a while (`open_plan`). Where nothing is due nothing is owed: a
+    /// store is not at rest while a plan is (`idle_now`).
+    pub(super) fn opened(&mut self) {
+        self.shape_if_read(true);
+        let op = self.op();
+        let due = self.opts.compact() && self.opts.merge_chains() && self.range_behind(usize::MAX);
+        drop(op);
+        self.open_plan =
+            due.then(|| std::time::Instant::now() + self.shared.second(OPEN_PLAN_AFTER));
     }
 
     /// The segment work past a panic of its own thread: nothing is landed,
@@ -970,16 +980,16 @@ impl Maint {
         done.map_err(|e| self.front_failed(e))
     }
 
-    /// Everything of the front seal's readable landing that shows nothing
-    /// to a reader, made once its segments are in place and beside their
-    /// syncs: the segments opened, over pages the kernel still holds, and
-    /// their names in the directory synced. Where a table's flush is answered
-    /// ahead of that the names' sync goes to a thread (`names_begin`), so that
-    /// a read which asks for the segments from memory (`Reader::ask_copy`) does not
-    /// wait for the device: they are then opened again, copied
-    /// (`landing_copy`), and published ahead of it.
-    /// Dropped where a sync of the segments fails before they are
-    /// published, and the table answers for good.
+    /// Everything of the front seal's readable landing that shows nothing to
+    /// a reader, made once its segments are in place and beside their syncs:
+    /// the segments opened, over pages the kernel still holds, and their
+    /// names in the directory synced. Where a table's flush is answered ahead
+    /// of that the names' sync goes to a thread (`names_begin`), so that a
+    /// read which asks for the segments from memory (`Reader::ask_copy`) does
+    /// not wait for the device: they are then opened again, copied
+    /// (`landing_copy`), and published ahead of it. Dropped where a sync of
+    /// the segments fails before they are published, and the table answers
+    /// for good.
     fn open_front(&mut self) -> Result<()> {
         let Some(front) = self.sealing.front() else {
             return Ok(());

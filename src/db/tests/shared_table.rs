@@ -120,7 +120,7 @@ pub(super) fn count_asked() {
 /// value, with none of the older ones it replaced beside it.
 #[test]
 fn a_count_the_stores_first_put_overtakes_counts_the_put_alone() {
-    let d = std::env::temp_dir().join(format!("supdb-next-countonce-{}", std::process::id()));
+    let d = crate::scratch::path("countonce");
     let _ = std::fs::remove_dir_all(&d);
     let mut db = super::Db::create(
         &d,
@@ -158,7 +158,7 @@ fn a_count_the_stores_first_put_overtakes_counts_the_put_alone() {
 /// a table of appends sends no read on the pass a tombstone needs.
 #[test]
 fn a_shared_table_is_asked_for_tombstones_until_it_is_settled() {
-    let d = std::env::temp_dir().join(format!("supdb-next-tombasked-{}", std::process::id()));
+    let d = crate::scratch::path("tombasked");
     for (put, tombs, by_scan) in [
         (false, false, false),
         (true, true, false),
@@ -1207,8 +1207,7 @@ fn a_later_scan_holds_the_handles_own_put_beside_another_handles_claim() {
 }
 
 fn own_put_beside_a_claim(name: &str, scanned: bool) {
-    let dir =
-        std::env::temp_dir().join(format!("supdb-next-own-put-{name}-{}", std::process::id()));
+    let dir = crate::scratch::path(&format!("own-put-{name}"));
     let _ = std::fs::remove_dir_all(&dir);
     let db = crate::db::Db::create(
         &dir,
@@ -1274,10 +1273,7 @@ fn own_put_beside_a_claim(name: &str, scanned: bool) {
 #[test]
 fn a_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
     for (run, staged) in [(false, true), (false, false), (true, true), (true, false)] {
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-look-failure-{run}-{staged}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("look-failure-{run}-{staged}"));
         let _ = std::fs::remove_dir_all(&dir);
         let mut db = crate::db::Db::create(
             &dir,
@@ -1324,10 +1320,7 @@ fn a_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
 fn a_kept_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
     for (run, staged) in [(true, true), (true, false), (false, true), (false, false)] {
         let what = format!("run {run}, staged {staged}");
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-look-kept-{run}-{staged}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("look-kept-{run}-{staged}"));
         let _ = std::fs::remove_dir_all(&dir);
         let mut db = crate::db::Db::create(
             &dir,
@@ -2975,7 +2968,7 @@ fn a_wait_at_a_stripe_at_its_threads_end_goes_on() {
 #[test]
 fn a_long_key_of_a_short_records_tag_is_asked_for_at_a_blocks_end() {
     use crate::db::{Db, Options, SyncPolicy, Upkeep};
-    let d = std::env::temp_dir().join(format!("supdb-next-long-tag-{}", std::process::id()));
+    let d = crate::scratch::path("long-tag");
     let _ = std::fs::remove_dir_all(&d);
     let mut db = Db::create(
         &d,

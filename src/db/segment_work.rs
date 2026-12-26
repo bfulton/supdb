@@ -1444,10 +1444,9 @@ pub(super) struct Maint {
     /// it; the open reads it from the manifest it took and hands it here
     /// with the manifests it wrote itself counted.
     pub(super) manifest_seq: u64,
-    /// The store's table of the files it keeps in its data file, where it
-    /// is kept in one (`Options::one_file`): told each manifest the device
-    /// holds (`slot_durable`), which is what frees the room no manifest
-    /// from it on lists.
+    /// The store's table of the files it keeps in its data file, where it is
+    /// kept in one (`Options::one_file`): told each manifest the device
+    /// holds, which is what frees the room no manifest from it on lists.
     pub(super) one: Option<std::sync::Arc<onefile::One>>,
     /// What the last look that found nothing left to do had read
     /// (`one_look`): the table's count of what could give it a file to
@@ -1604,7 +1603,7 @@ pub(super) struct Maint {
     /// (`Maint::short_look`).
     pub(super) short_last: Option<std::time::Instant>,
     /// When the merges the store was opened with are begun, until they are
-    /// (`Maint::plan_at_open`).
+    /// (`Maint::plan_at_open`): `None` in a store opened with none due.
     pub(super) open_plan: Option<std::time::Instant>,
     /// How many of the loop's looks at itself in a row have found nothing
     /// in flight and nothing owed (`Maint::second_look`).

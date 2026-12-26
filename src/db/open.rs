@@ -656,6 +656,7 @@ impl Db {
                 fill_deferred: AtomicU64::new(0),
                 fill_owed_due: AtomicU64::new(0),
                 ahead_cold: AtomicU64::new(0),
+                #[cfg(feature = "testing")]
                 ord_rebuilt: AtomicU64::new(0),
                 ord_rebuilt_at_install: AtomicU64::new(0),
                 key_returns: Default::default(),
@@ -1428,14 +1429,13 @@ impl Db {
             return Err(Db::no_slot_refusal(dir, named, held.is_some())?.into());
         }
         let manifest: Manifest = slots.remove(0);
-        // The slot taken is the newest that checks: the other only where
-        // the newest did not check -- the write a power cut tore, which is
-        // the newer, since a publish writes the slot an open did not take
-        // and the open syncs both before it writes anything. So the
-        // sequence the walk of the log takes as covered, and the place it
-        // begins at, never fall behind what an earlier open took but by
-        // damage to a synced slot.
-        // A fall back past the other slot is counted (`Db::slot_fell_back`).
+        // The slot taken is the newest that checks: the other only where the
+        // newest did not check -- the write a power cut tore, which is the
+        // newer, since a publish writes the slot an open did not take and the
+        // open syncs both before it writes anything. So the sequence the walk
+        // of the log takes as covered, and the place it begins at, never fall
+        // behind what an earlier open took but by damage to a synced slot. A
+        // fall back past the other slot is counted (`Db::slot_fell_back`).
         debug_assert!(
             slots.first().is_none_or(|o| o.seq <= manifest.seq),
             "the slot taken is the newest that checks"
@@ -1472,9 +1472,8 @@ impl Db {
             // The slot taken, and the other whatever it read as -- torn or
             // older -- since a power cut would otherwise hand the next open
             // what the device holds of it, which may be a state this open
-            // passed over, naming what it sweeps.
-            // Each through the descriptor its read opened; a slot file that is
-            // not there is not made.
+            // passed over, naming what it sweeps. Each through the descriptor
+            // its read opened; a slot file that is not there is not made.
             for (s, fail, what) in [
                 (m.slot, opts.fail_open_slot_sync(), "its manifest slot"),
                 (
@@ -1813,12 +1812,13 @@ impl Db {
         // The last refusal ahead of what the open removes and writes: the
         // segments the slot names held to what they are, before a slot of an
         // older version is written over, a temp name, a retired log file or a
-        // segment goes, or a run is taken into a piece. So an open refused for
-        // one of them leaves the store as it found it: the inputs of a merge
-        // whose output is damaged are the one whole copy of its records, and
-        // the older slot may be all that names them. An upgrade writes over that
-        // slot, so it holds every key section, as the indexes it composes again
-        // would behind it. What is verified here is not verified again where it is opened.
+        // segment goes, or a run is taken into a piece. So an open refused
+        // for one of them leaves the store as it found it: the inputs of a
+        // merge whose output is damaged are the one whole copy of its
+        // records, and the older slot may be all that names them. An upgrade
+        // writes over that slot, so it holds every key section, as the
+        // indexes it composes again would behind it. What is verified here is
+        // not verified again where it is opened.
         //
         // A run whose records a segment holds is removed below, and where the
         // system refuses hard links that segment is a copy of it: it counts
@@ -1881,6 +1881,42 @@ impl Db {
             .filter(|&&(id, _, len, note)| run_goes(id, len, note))
             .map(|&(id, ..)| id)
             .collect();
+        // The segments an upgrade reads whole ahead of its slots: those the
+        // older slot does not name, where that slot leads to their records
+        // another way, its own segments in place: by the log they were sealed
+        // from (`Db::older_log_reaches`), or by the files that go. One it
+        // names has no other copy, and a slot that is gone or does not parse
+        // is none. A promotion keeps a segment's id under its new name.
+        let mut past_older: Vec<&String> = Vec::new();
+        if let Some(o) = slots.first().filter(|_| upgrade) {
+            let same = |a: &str, b: &str| Db::name_id(a) == Db::name_id(b);
+            let named = |n: &String| o.names.iter().any(|m| same(m, n));
+            past_older.extend(live.iter().filter(|n| !named(n)));
+            let runs = run_files.iter().filter(|&&(_, _, len, _)| len > 0);
+            let starts: Option<Vec<u64>> = runs.map(|r| r.3.map(|(start, _)| start)).collect();
+            let covs = listed.iter().filter_map(|n| Db::cov_range(n));
+            let starts = starts.map(|s| {
+                s.into_iter()
+                    .chain(covs.map(|(a, _)| a))
+                    .collect::<Vec<_>>()
+            });
+            // In one file the table is of the slot taken, and the older one's
+            // segments are asked for at the places that slot lists.
+            let slot = MANIFEST_SLOTS[o.slot];
+            let there = || match o.extents.is_empty() {
+                true => {
+                    Db::open_refusals(dir, slot, &o.names, &listed, held.is_some(), None, false)
+                        .is_ok()
+                }
+                false => vault::rows_stand(dir, &o.names, &o.extents),
+            };
+            if past_older.is_empty()
+                || !there()
+                || !Db::older_log_reaches(dir, o, &listed, sealed, starts.as_deref())
+            {
+                past_older.clear();
+            }
+        }
         let mut read_whole = 0;
         let rest = || {
             if let Some(h) = &opening {
@@ -1890,7 +1926,8 @@ impl Db {
         let runs_stand = run_files.iter().any(|&(_, _, len, _)| len > 0);
         if removes || runs_stand || upgrade {
             for name in &live {
-                let whole = going.iter().any(|n| Db::may_hold(name, n))
+                let whole = past_older.contains(&name)
+                    || going.iter().any(|n| Db::may_hold(name, n))
                     || runs_going.iter().any(|&id| Db::name_id(name) >= Some(id));
                 let (held, read) = Seg::check(dir, name, &opts, (removes, upgrade, whole), &rest)
                     .map_err(|e| match removes {
@@ -2799,6 +2836,7 @@ impl Db {
                 }
             }
         }
+        #[cfg(feature = "testing")]
         let ord_rebuilt = segs.iter().filter(|s| s.ord_rebuilt).count() as u64;
         let seg_ids: Vec<(u64, u64)> = live
             .iter()
@@ -3025,6 +3063,7 @@ impl Db {
             fill_deferred: AtomicU64::new(0),
             fill_owed_due: AtomicU64::new(0),
             ahead_cold: AtomicU64::new(0),
+            #[cfg(feature = "testing")]
             ord_rebuilt: AtomicU64::new(ord_rebuilt),
             ord_rebuilt_at_install: AtomicU64::new(0),
             key_returns: Default::default(),

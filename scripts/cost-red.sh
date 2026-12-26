@@ -476,6 +476,16 @@ row 4,000,000 'supdb::db::Reader::read_all' >"$R/fx/base"
     fail "A: a closure called through its trait past its + line's gain was not red"
 [ "$(diffs a52 toggle "$OWN")" = 1 ] && grep -q 'HOT GAINED: .*closure#2.*call_once' "$R/fx/a52.out" ||
     fail "A: a + line naming one closure allowed another its gain"
+# So has a method of a slice of tuples.
+c='<[(u32, u32, u32)]>::partition_point::<<supdb::db::Reader>::rebase_tables::{closure#0}>'
+printf '%s\n' 'supdb::db::Reader::read_all' \
+    '+a53,a54: <[(u32, u32, u32)]>::partition_point (over the engine) 2' >"$hot"
+{ cat "$R/fx/base"; row 200,000 "$c" "$STD"; } >"$R/fx/a53"
+{ cat "$R/fx/base"; row 300,000 "$c" "$STD"; } >"$R/fx/a54"
+[ "$(diffs a53 toggle "$OWN")" = 0 ] ||
+    fail "A: a slice's method was not allowed the gain its + line declares: $(cat "$R/fx/a53.out")"
+[ "$(diffs a54 toggle "$OWN")" = 1 ] && grep -q 'HOT GAINED: .*partition_point' "$R/fx/a54.out" ||
+    fail "A: a slice's method past its + line's gain was not red"
 # A `+` line: a gain of five an operation, in the probe that names it.
 of='supdb::db::KeyWord::of'
 { row 4,000,000 'supdb::db::Reader::read_all'; row 1,000,000 "$of"; row 2,000,000 '__memcmp_avx2_movbe' "$LIBC"; } >"$R/fx/base"

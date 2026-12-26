@@ -816,6 +816,7 @@ pub(super) struct Shared {
     pub(super) ahead_cold: AtomicU64,
     /// Ordered indexes the open rebuilt from their segments
     /// (`Seg::open_ord`); see `Db::ord_rebuilt`.
+    #[cfg(feature = "testing")]
     pub(super) ord_rebuilt: AtomicU64,
     /// Ordered indexes a live store rebuilt as it installed a segment it
     /// wrote, a seal's, a merge's or a promotion's; see
@@ -1061,7 +1062,7 @@ pub(super) struct Shared {
     /// measurement cannot make that mistake.
     pub(super) form_takes: AtomicU64,
     /// Partitions whose forms were carried across a merge that rewrote
-    /// them over the same keys; see `carry_forms`.
+    /// them over the same keys.
     pub(super) forms_rebased: AtomicU64,
     /// Sparse forms kept across such a rewrite with their deltas' cuts
     /// resolved again, and the deltas resolved
@@ -1179,8 +1180,9 @@ pub(super) struct Shared {
     /// waits out (`Reader::settle_idle`); `usize::MAX` until the open has
     /// claimed it.
     pub(super) writer_pin: AtomicUsize,
-    /// The closes scans began over a shared live table no handle wrote,
-    /// and those settled (`Reader::leave_idle`): `Db::share_idle_counts`.
+    /// The closes scans began over a shared live table no handle wrote, and
+    /// those settled (`Reader::leave_idle`): `Stats::share_closed` and
+    /// `Stats::share_settled`.
     pub(super) share_idle: [AtomicU64; 2],
     /// Whether the store shares its live table on demand
     /// (`Options::shares`), resolved at the open.
@@ -3100,8 +3102,8 @@ impl<T> RetireList<T> {
 
     /// An item's bytes counted (`RetireList::weight`), ahead of its push:
     /// with it from here on where an item before it that keeps the same thing
-    /// has them counted already (`RetireList::counted_by`), and as waiting for a
-    /// pin again where that one was handed over.
+    /// has them counted already (`RetireList::counted_by`), and as waiting
+    /// for a pin again where that one was handed over.
     #[inline]
     fn weigh(&self, item: &T) {
         let bytes = (self.weight)(item);
@@ -4123,6 +4125,13 @@ impl Shared {
             let spare = unsafe { Box::from_raw(p) };
             let _ = vault::remove_file(*spare);
         }
+    }
+
+    /// Whether the store last advised its segment mappings for reads far
+    /// apart (`Reader::advise`).
+    #[inline(always)]
+    pub(super) fn advised_far(&self) -> bool {
+        self.advice.load(AtomicOrdering::Relaxed) & ADVICE_FAR != 0
     }
 
     /// Every wait's floor (`Reader::set_wait_floor`).

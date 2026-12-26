@@ -1,7 +1,7 @@
 use super::*;
 
 fn fresh(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let dir = crate::scratch::path(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -600,10 +600,7 @@ pub(super) fn a_failed_commit_gives_up_no_block(arm: Options, sealed: bool) {
     let key = |i: u32| format!("key-{i:06}").into_bytes();
     for before in [false, true] {
         let what = format!("sealed {sealed}, a commit before {before}");
-        let dir = std::env::temp_dir().join(format!(
-            "supdb-next-run-blocks-{sealed}-{before}-{}",
-            std::process::id()
-        ));
+        let dir = crate::scratch::path(&format!("run-blocks-{sealed}-{before}"));
         let _ = std::fs::remove_dir_all(&dir);
         let opts = Options {
             seal_bytes: 64 << 20,

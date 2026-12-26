@@ -5297,6 +5297,66 @@ fn damage_to_the_last_syncs_commits_reads_as_a_torn_tail() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// What one sector lost from a run's file under `SyncPolicy::Always` may
+/// take, held at every sector of its last commits. Each marker names what
+/// the sync before it covered, and is believed only where its commit reads
+/// whole. So a sector of an acknowledged commit with a whole one behind it
+/// is refused, the directory as found; one of the last commit alone reads
+/// as the file's end; and the one the last two share takes both, since the
+/// marker that names the first of them is in the commit lost with it. The
+/// store then opens with every commit before them, and serves no value
+/// nobody wrote.
+#[test]
+fn a_lost_sector_the_last_two_commits_share_takes_both_and_an_earlier_one_is_refused() {
+    const SECTOR: usize = 512;
+    let d = scratch("run-lost-sector");
+    let opts = torn(Options {
+        sync: SyncPolicy::Always,
+        ..common::options()
+    });
+    let (commits, per) = (6u64, 20u64);
+    let (run, file) = a_run_left(&d, &opts, commits, per);
+    // Where each commit ends, its marker's last byte in it.
+    let ends: Vec<usize> = marks_of(&file).iter().map(|q| q + MARK_LEN).collect();
+    assert_eq!(ends.len() as u64, commits, "premise: a marker a commit");
+    let n = ends.len();
+    let commit_at = |p: usize| ends.partition_point(|&e| e <= p);
+    let (mut seams, mut shared, mut last) = (0, 0, 0);
+    for from in (ends[0] / SECTOR * SECTOR..ends[n - 1]).step_by(SECTOR) {
+        let to = (from + SECTOR).min(ends[n - 1]);
+        let (first, past) = (commit_at(from), commit_at(to - 1));
+        assert!(past - first <= 1, "premise: a sector meets two commits");
+        let mut bad = file.clone();
+        bad[from..to].fill(0);
+        assert_ne!(bad, file, "premise: the sector at {from} held something");
+        let what = format!("the sector at {from}, of commits {first} to {past}");
+        if past < n - 1 {
+            seams += u32::from(first < past);
+            std::fs::write(&run, &bad).unwrap();
+            refused_as_named(&d, &opts, &what);
+            continue;
+        }
+        shared += u32::from(first < past);
+        last += u32::from(first == past);
+        let c = copy_of(&d, "last");
+        std::fs::write(c.join(run.file_name().unwrap()), &bad).unwrap();
+        let db = Db::open(&c, opts.clone()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(commits_held(&db, commits, per), first as u64, "{what}");
+        db.crash();
+        let _ = std::fs::remove_dir_all(&c);
+    }
+    assert!(
+        seams > 0 && shared == 1 && last > 0,
+        "premise: sectors over an earlier seam ({seams}), over the last ({shared}) and in the last commit ({last})"
+    );
+    // And the file as the writer left it holds every commit.
+    std::fs::write(&run, &file).unwrap();
+    let db = Db::open(&d, opts).unwrap();
+    assert_eq!(commits_held(&db, commits, per), commits);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A batch dropped from a log that builds no frames (`Options::held_frames`
 /// off) gives back the sequence numbers its records took, as one dropped
 /// from a log with frames does (`Wal::unstage`): a run of ordered ingest
