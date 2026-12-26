@@ -3552,14 +3552,6 @@ impl FlatIndex {
         None
     }
 
-    /// The word that publishes a directory: which buffer, and how many keys.
-    pub fn dir_state(at: usize, nkeys: usize) -> u64 {
-        ((at as u64) << 32) | nkeys as u64
-    }
-
-    /// Byte offset of the publish word within the section.
-    pub const DIR_STATE_AT: usize = 152;
-
     /// The record at `rank` in key order, for a caller that asks the extents
     /// alone.
     pub fn at<'a, S: Sect<'a>>(&self, sec: S, rank: usize) -> Option<(&'a [u8], Exts<'a>)> {
@@ -3892,9 +3884,6 @@ impl FlatIndex {
         self.bump = end;
         Some((at, rel))
     }
-
-    /// The header word holding the bump cursor, so the writer can publish it.
-    pub const BUMP_AT: usize = 112;
 
     /// The fence key at entry `i`, borrowed from the blob.
     fn fence_key<'a, S: Sect<'a>>(&self, sec: S, i: usize) -> Option<&'a [u8]> {
