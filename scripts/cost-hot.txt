@@ -1343,3 +1343,9 @@ scan_at_probe::scans
 +land_many: supdb::db::Shared::budget_of 0.0098 adds
 +land: supdb::db::blocks::free 0.004
 +land_many: supdb::db::blocks::free 0.0075
+# A walk of a partition's bounds asks whether it is an upkeep pass's, which
+# looks as it goes (`build::BoundsLook`): once a walk.
++land_many: supdb::db::BlockTable::snap_at 0.22 adds
++land_many: supdb::db::BuildCtx::snap_bounds 0.44 adds
++land_many: supdb::db::BuildCtx::table_bounds 0.11 adds
++land_many: supdb::db::Reader::make_table 0.037 adds
