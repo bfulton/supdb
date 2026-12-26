@@ -1047,24 +1047,16 @@ one it takes from the other, and the ratio of their rates stands. The method
 is that of Bulej et al., *Duet Benchmarking* (2020), with one CPU for their
 two.
 
-An open and a load are the passes whose two sides run one after the other
+An open is the one pass whose two sides run one after the other
 (`TURNS`, `scripts/duet.py`), on the same CPU, the base first in one run and
-the head in the next, because what they wait for is the device. An open starts
-with a wait for its log to be written back, and two that open at one moment ask
-one device for it: the side served second waits for both writes, and one build
-against itself reads as two shapes, one below level and one above. A load
-syncs: beside another it waits out the other's bytes with its own, so the two
-end together whichever of them wrote more, and what the head writes more than
-the base is in neither's time. The load written as puts (`load-put`) meets its
-other side as every other pass does.
-
-By turns, what the host takes from one side it does not take from the other,
-and a stall in one of the two stays in that run's ratio. So on a host whose
-disk stalls one side alone in more than a tenth of the runs, a loss of a fifth
-mostly ends unsettled, which fails nothing. A load by turns finds next to
-nothing on a machine whose disk swings from run to run, and on a steady one
-seldom a loss under three in a hundred. Neither reads slower for it: one build
-against itself is not taken for a loss.
+the head in the next. It starts with a wait for its log to be written back,
+and two that open at one moment ask one device for it: the side served second
+waits for both writes, and one build against itself reads as two shapes, one
+below level and one above. By turns, what the host
+takes from one side it does not take from the other, and a stall in one of the
+two stays in that run's ratio. So on a host whose disk stalls one side alone
+in more than a tenth of the runs, a loss of a fifth mostly ends unsettled,
+which fails nothing.
 
 Both leave their meeting alike: once both have come they sleep to one moment
 and wake by turns, one first in one round and the other in the next. The side
@@ -1082,13 +1074,12 @@ cheaper load. A duet's rate of point reads is thus of a store in use: what a
 load leaves the first reads after it, it does not see. A row's pass follows its
 load at once.
 
-A load, each of its commits and an open last a few turns or less, so where the
-two sides meet the clock of each leaves out what its thread waited for the CPU,
-able to run, by the kernel's own count (`/proc/thread-self/schedstat`). By the
-wall, one part in twenty more of work can read as twice the time. What the
-thread waits for the device or for another thread stays in. A pass of two
-hundred milliseconds or more has the turns of both in it and is timed by the
-wall.
+A load, each of its commits and an open last a few turns or less, so the clock
+of each leaves out what its thread waited for the CPU, able to run, by the
+kernel's own count (`/proc/thread-self/schedstat`). By the wall, one part in
+twenty more of work can read as twice the time. What the thread waits for the
+device or for another thread stays in. A pass of two hundred milliseconds or
+more has the turns of both in it and is timed by the wall.
 
 A rate found slower is printed run by run, and `pair.yml` makes named tests
 again on machines of their own (`duets`, `machines`): what is one processor's

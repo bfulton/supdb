@@ -2481,7 +2481,6 @@ impl Db {
             let lent = if background {
                 self.finish_hand()
             } else {
-                self.forms_back_for_handles();
                 self.maintain_forms();
                 false
             };
@@ -4062,8 +4061,7 @@ impl Db {
         // either thread could take it from the other. A logged run's file
         // is a memory file, with no watch and nothing a sync makes
         // durable: it has no presync.
-        let presync = (self.draining && !inline_readable && !logged && DrainSteps::hunt() != 6)
-            .then(|| w.file_written());
+        let presync = (self.draining && !inline_readable && !logged).then(|| w.file_written());
         // Whether that sync, with the barrier the run's name may owe, is all
         // that keeps the drain from its early answer: the seal's phases are
         // then the ask's to take (`SealJob::early_hint`). What the log may
@@ -4072,8 +4070,7 @@ impl Db {
         // segment in the store waits for its landings: it owes a merge or
         // a promotion past them, which an early answer would leave undone.
         let answers =
-            presync.is_some() && self.drain_early && first_partition && self.pays_beside()
-                && DrainSteps::hunt() != 1;
+            presync.is_some() && self.drain_early && first_partition && self.pays_beside();
         let limit = self.partition_limit();
         // A seal the close can name the store's first partition before
         // its finish, by an upper bound on the finished file's length,
@@ -4266,35 +4263,9 @@ impl Db {
         // files a size rotation closed as a seal's does.
         let wals = std::mem::take(&mut self.closed_wals);
         let handed = {
-            let hunt = if presync.is_some() { DrainSteps::hunt() } else { 0 };
-            let synced_first = hunt == 3;
-            if hunt == 7 {
-                super::merge::hunt_synced(false);
-            }
-            if hunt == 2 {
-                super::merge::SPINS.store(true, AtomicOrdering::Release);
-                let _ = std::thread::Builder::new().spawn(|| {
-                    while super::merge::SPINS.load(AtomicOrdering::Acquire) {
-                        std::thread::yield_now();
-                    }
-                });
-            }
             let job = move |readable: &SealReadable| -> Result<Vec<String>> {
                 seal_hold_wait(&shared, SEAL_HOLD_LANDING);
-                if synced_first {
-                    shared.drain_steps.until(14);
-                }
-                if hunt == 4 {
-                    let shared = shared.clone();
-                    super::merge::hunt_hold_by(Box::new(move || shared.drain_steps.until(14)));
-                }
-                if hunt == 7 {
-                    super::merge::hunt_hold_by(Box::new(super::merge::hunt_park));
-                }
                 let done = finish(w, &keys);
-                if hunt == 5 {
-                    shared.drain_steps.until(14);
-                }
                 after(readable, done)
             };
             self.hand_early = answers;
@@ -4329,12 +4300,6 @@ impl Db {
                     f.sync_data()
                 };
                 self.shared.drain_steps.stamp(14);
-                if DrainSteps::hunt() == 7 {
-                    super::merge::hunt_synced(true);
-                }
-                if DrainSteps::hunt() == 2 {
-                    super::merge::SPINS.store(false, AtomicOrdering::Release);
-                }
                 let r = r.and_then(|()| match answers {
                     true => self.drain_run_covered(),
                     false => Ok(()),

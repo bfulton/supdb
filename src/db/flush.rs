@@ -749,7 +749,7 @@ impl Db {
     /// (`Options::drain_syncs_beside`). Asked by the drain for that sync,
     /// and before it by the seal, which then has no helper to wait for
     /// (`PieceWriter::helperless`).
-    pub(super) fn answers_unsynced(&self) -> bool {
+    fn answers_unsynced(&self) -> bool {
         self.drain_first && self.drain_early && (self.pays_beside() || !self.owes_sync())
     }
 
@@ -812,9 +812,6 @@ impl Db {
         let dir = self.dir.clone();
         let mut opts = Db::segment_opts(&self.opts);
         self.shared.job_buffers(&mut opts);
-        let copied_unsummed = cfg!(target_os = "linux")
-            && self.opts.drain_lands_copied
-            && !self.opts.segment.checksums;
         // The pieces a batch past the key section's limit takes over its
         // ranges' one each (`cut_ranges`), numbered here with the rest: any
         // two that a cut parts hold over the limit between them.
@@ -1138,11 +1135,6 @@ impl Db {
                         .map_err(|e| vault::context(e, "seal create"))?;
                     if whole && answered_unsynced {
                         w.helperless();
-                        // What the segment is held to when it is published
-                        // from a copy in memory (`Seg::map_copied`).
-                        if copied_unsummed {
-                            w.sum_blocks(&readable.blocks_sum);
-                        }
                     }
                     if said != 0 {
                         let keys = (at - start) as u64;
@@ -1323,8 +1315,7 @@ impl Db {
             seal_placed(&shared, readable, &names, facts);
             settle(&names, files)?;
             // Until here, and for good where a sync fails, the table
-            // answers, or the copies in memory an early flush's segments
-            // were published from (`Options::drain_lands_copied`).
+            // answers.
             seal_readable(&shared, readable);
             SealCounts::add(&counts.seal_thread_ns, t_job.elapsed().as_nanos() as u64);
             // The directory's entries are made durable by the segment work,

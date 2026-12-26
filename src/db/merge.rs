@@ -2267,70 +2267,12 @@ pub(super) const DRAIN_STEP_NAMES: [&str; 19] = [
     "beside",
 ];
 
-type Hold = Box<dyn FnOnce()>;
-/// Measurement only: whether the run's sync has returned, with who waits for it parked.
-pub(super) static SYNCED: (std::sync::Mutex<bool>, std::sync::Condvar) =
-    (std::sync::Mutex::new(false), std::sync::Condvar::new());
-/// Measurement only: whether the spinner beside a sync goes on.
-pub(super) static SPINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Measurement only: waits, parked, for the run's sync.
-pub(super) fn hunt_park() {
-    let mut on = SYNCED.0.lock().unwrap();
-    while !*on {
-        on = SYNCED.1.wait(on).unwrap();
-    }
-}
-
-/// Measurement only: says whether the run's sync has returned.
-pub(super) fn hunt_synced(on: bool) {
-    *SYNCED.0.lock().unwrap() = on;
-    SYNCED.1.notify_all();
-}
-
-thread_local! {
-    /// Measurement only: what this thread waits for before a trailer's first write.
-    static HOLD: std::cell::RefCell<Option<Hold>> = const { std::cell::RefCell::new(None) };
-}
-
-/// Measurement only.
-pub(super) fn hunt_hold() {
-    if let Some(f) = HOLD.with(|h| h.borrow_mut().take()) {
-        f();
-    }
-}
-
-/// Measurement only.
-pub(super) fn hunt_hold_by(f: Hold) {
-    HOLD.with(|h| *h.borrow_mut() = Some(f));
-}
-
 impl DrainSteps {
     pub(super) fn new() -> DrainSteps {
         DrainSteps {
-            on: true,
+            on: switch!("SUPDB_DRAIN_STEPS"),
             epoch: std::time::Instant::now(),
             at: Default::default(),
-        }
-    }
-
-    /// Measurement only: the variant asked for.
-    pub(super) fn hunt() -> u32 {
-        static H: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        *H.get_or_init(|| {
-            std::env::var("SUPDB_HUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(0)
-        })
-    }
-
-    /// Measurement only: waits until step `i` of this flush is stamped, for
-    /// twenty milliseconds at the most.
-    pub(super) fn until(&self, i: usize) {
-        let from = self.epoch.elapsed().as_nanos() as u64;
-        let t0 = self.at[0].load(AtomicOrdering::Relaxed);
-        while self.at[i].load(AtomicOrdering::Relaxed) < t0
-            && self.epoch.elapsed().as_nanos() as u64 - from < 20_000_000
-        {
-            std::thread::yield_now();
         }
     }
 
@@ -2441,11 +2383,6 @@ pub(super) struct SealCounts {
     /// its manifest left to the segment work's loop
     /// (`Options::drain_answers_readable`).
     pub(super) drains_early: AtomicU64,
-    /// Seals published from copies of their segments in memory, their syncs
-    /// owed (`Options::drain_lands_copied`), and those whose files took the
-    /// copies' places.
-    pub(super) landings_copied: AtomicU64,
-    pub(super) copies_back: AtomicU64,
     /// Drains that paid the sync they owed beside their seal
     /// (`Options::drain_syncs_beside`).
     pub(super) drains_beside: AtomicU64,
@@ -2529,8 +2466,6 @@ impl SealCounts {
             remakes_put_off: get(&self.remakes_put_off),
             max_key_counts: get(&self.max_key_counts),
             drains_early: get(&self.drains_early),
-            landings_copied: get(&self.landings_copied),
-            copies_back: get(&self.copies_back),
             drains_beside: get(&self.drains_beside),
             drains_owed: get(&self.drains_owed),
             flush_owed_paid: get(&self.flush_owed_paid),
@@ -2770,11 +2705,6 @@ pub struct SealWaits {
     /// Drains answered once their seal was readable
     /// (`Options::drain_answers_readable`).
     pub drains_early: u64,
-    /// Seals published from copies of their segments in memory ahead of
-    /// their syncs (`Options::drain_lands_copied`), and those whose files
-    /// took the copies' places once synced.
-    pub landings_copied: u64,
-    pub copies_back: u64,
     /// Drains that paid the sync they owed beside their seal
     /// (`Options::drain_syncs_beside`).
     pub drains_beside: u64,

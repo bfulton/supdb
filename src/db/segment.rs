@@ -1060,11 +1060,6 @@ impl SegBlob {
         self.0.keys()
     }
 
-    /// The mapping the segment is read through.
-    pub(super) fn source(&self) -> &MmapBytes {
-        self.0.source()
-    }
-
     /// The bytes of the segment's record region.
     pub(super) fn record_region_bytes(&self) -> usize {
         self.0.record_region_bytes()
@@ -1197,10 +1192,6 @@ pub(super) enum KeyRow {
     /// answered: the ordered index may stand under its temp name
     /// (`sync_landing`).
     Landing,
-    /// `Landing`, the segment and its index read back into memory and lent
-    /// from there until their syncs have answered (`Seg::open_copied`), with
-    /// the writer's checksum of the blocks where the file has none.
-    Copied(Option<u32>),
 }
 
 /// A segment's reader lies at the segment's start, so that a read hands it

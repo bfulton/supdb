@@ -4904,7 +4904,7 @@ mod tests {
 // ------------------------------------------------------------ block table --
 
 /// "SBLK", little-endian.
-pub(crate) const BLK_MAGIC: u32 = 0x4B4C_4253;
+const BLK_MAGIC: u32 = 0x4B4C_4253;
 /// Header, padded so the first entry lands 8-aligned.
 const BLK_HEADER: usize = 16;
 
@@ -5152,17 +5152,6 @@ impl MappedBlocks {
             || self.chunk_crc(sec, i, 0) == Some(crate::block::crc32(entry))
     }
 
-    /// `entry_holds`, of an entry that says it has a checksum: what is asked
-    /// of one this release wrote, whose every entry has its own or its
-    /// chunks'.
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn entry_vouched<'a, S: Sect<'a>>(&self, sec: S, i: usize) -> bool {
-        let flags = sec
-            .range(0, sec.size())
-            .and_then(|s| s.get(self.off + i * BLK_ENTRY + FLAGS_AT));
-        flags.is_some_and(|f| f & ENTRY_SUM != 0) && self.entry_holds(sec, i)
-    }
-
     /// The entry at `i`, read out of `sec`.
     ///
     /// Bounds are re-checked against the slice rather than trusted from
@@ -5270,24 +5259,6 @@ mod block_tests {
             );
         }
         assert!(m.get(&sec[..], blocks.len()).is_none());
-    }
-
-    /// An entry is vouched for by its own checksum and by nothing less: one
-    /// that no longer says it has one holds, as an older release's does, and
-    /// is not vouched for.
-    #[test]
-    fn an_entry_that_lost_its_flag_is_not_vouched_for() {
-        let blocks = corpus(4);
-        let mut sec = as_in_file(&encode_blocks(&blocks, &crc_rows(4))).to_vec();
-        let m = MappedBlocks::parse(&sec).expect("parse");
-        assert!(!blocks[1].chunk_crc, "premise: a checksum of its own");
-        assert!(m.entry_vouched(&sec[..], 1));
-        sec[BLK_HEADER + BLK_ENTRY + FLAGS_AT] &= !ENTRY_SUM;
-        assert!(m.entry_holds(&sec[..], 1) && !m.entry_vouched(&sec[..], 1));
-        sec[BLK_HEADER + BLK_ENTRY + FLAGS_AT] |= ENTRY_SUM;
-        sec[BLK_HEADER + BLK_ENTRY] ^= 1;
-        assert!(!m.entry_vouched(&sec[..], 1), "its bytes changed");
-        assert!(!m.entry_vouched(&sec[..], 4), "past the table");
     }
 
     /// Why `BlockRec` exists rather than mapping `BlockLoc` directly: a damaged

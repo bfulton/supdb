@@ -246,8 +246,7 @@ The symbols of the [cost tables](design.md#amplification):
   *sealed* means encrypted and authenticated (`WAL_HEAD_SEALED`).
 - **landing.** Installing the output of a seal or a merge in the state. A
   seal lands twice: *readable*, when its segments are published, their syncs
-  returned or their bytes copied in memory (`Options::drain_lands_copied`),
-  and *durable*, when a manifest names them. Seals
+  returned, and *durable*, when a manifest names them. Seals
   land in the order they were handed (`Maint::step_front`,
   `Db::land_seal`).
 - **the segment work.** The background thread that changes the set of

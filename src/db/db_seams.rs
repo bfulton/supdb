@@ -74,6 +74,7 @@ impl Reader {
         Ok(Reader {
             shared: self.shared.clone(),
             counted: false,
+            merge_asks: self.shared.merge_asks,
             understudy: false,
             looks: LOOKS_NONE,
             scan_ns: std::cell::Cell::new([0; 6]),
@@ -86,7 +87,6 @@ impl Reader {
             fall_asks: std::cell::Cell::new(0),
             rmw_below: std::cell::Cell::new(0),
             placed_live_probes: std::cell::Cell::new(0),
-            copy_reads: std::cell::Cell::new(0),
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
@@ -147,6 +147,7 @@ impl Reader {
             Reader {
                 shared: self.shared.clone(),
                 counted: false,
+                merge_asks: self.shared.merge_asks,
                 understudy: false,
                 looks: LOOKS_NONE,
                 scan_ns: std::cell::Cell::new([0; 6]),
@@ -159,7 +160,6 @@ impl Reader {
                 fall_asks: std::cell::Cell::new(0),
                 rmw_below: std::cell::Cell::new(0),
                 placed_live_probes: std::cell::Cell::new(0),
-                copy_reads: std::cell::Cell::new(0),
                 layer_reads: std::cell::Cell::new(0),
                 placed_reads: std::cell::Cell::new(0),
                 live_ended: std::cell::Cell::new(0),
@@ -288,6 +288,7 @@ impl Reader {
         let r = Reader {
             shared: self.shared.clone(),
             counted,
+            merge_asks: self.shared.merge_asks,
             understudy: false,
             looks: if rests {
                 LOOKS_READER_RESTS
@@ -304,7 +305,6 @@ impl Reader {
             fall_asks: std::cell::Cell::new(0),
             rmw_below: std::cell::Cell::new(0),
             placed_live_probes: std::cell::Cell::new(0),
-            copy_reads: std::cell::Cell::new(0),
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
@@ -1251,7 +1251,6 @@ impl Db {
         let readable = std::sync::Arc::new(SealReadable {
             names: std::sync::OnceLock::new(),
             facts: std::sync::OnceLock::new(),
-            blocks_sum: Default::default(),
             synced: std::sync::atomic::AtomicBool::new(false),
             wake,
             ended: std::sync::atomic::AtomicBool::new(false),
@@ -1271,12 +1270,10 @@ impl Db {
             Ok(h) => h,
             Err(e) => return Err(self.seal_unstarted(&e)),
         };
-        let early_hint = std::mem::take(&mut self.hand_early);
         let job = SealJob {
             handle,
             readable,
             opened: None,
-            copied: Vec::new(),
             landed: false,
             table: Some(table),
             wal,
@@ -1284,8 +1281,7 @@ impl Db {
             draining,
             awaits_writer,
             early: false,
-            early_hint,
-            early_due: draining && (early_hint || self.answers_unsynced()),
+            early_hint: std::mem::take(&mut self.hand_early),
             wal_unsynced: self.log_unsynced() || !self.loose_wals.is_empty(),
         };
         // Counted before it is sent, so the count never reads zero with a
@@ -1791,8 +1787,7 @@ impl Db {
             .map_or(0, |p| p.refusal.refused())
     }
 
-    /// A test's: a reading of the seals' copies standing, their bytes with
-    /// an early flush's segments' (`LandingCopy`) and
+    /// A test's: a reading of the seals' copies standing, their bytes and
     /// their count (`CopyCharge`), that outlives the store: zero and zero
     /// once every table that held a copy is freed, the store's close
     /// included.
@@ -1808,14 +1803,6 @@ impl Db {
                 )
             })
         })
-    }
-
-    /// A test's: whether a read may ask, or has asked, for the segments of a
-    /// flush answered early (`Reader::ask_copy`).
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn copy_ask_open(&self) -> bool {
-        self.shared.read_asks.load(AtomicOrdering::Acquire) & COPY_BITS != COPY_SHUT
     }
 
     /// A test's: the next seal's directory fsync for its names

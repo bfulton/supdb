@@ -130,7 +130,7 @@ fn a_sweep_under_a_snapshot_frees_the_rest_and_walks_no_more() {
 fn fixture(name: &str, opts: Options) -> (std::path::PathBuf, Db) {
     let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let db = Db::create(&dir, forms_room::room_to_build(opts)).unwrap();
+    let db = Db::create(&dir, opts).unwrap();
     (dir, db)
 }
 
@@ -1651,7 +1651,7 @@ fn an_index_outgrown_waits_for_the_snapshots_that_hold_its_table() {
 /// replaces in place, and leaves the snapshot's end where it was.
 #[test]
 fn a_census_of_a_snapshots_handle_leaves_its_end() {
-    let (dir, mut db) = fixture("snapshot-ends-census-handle", inline());
+    let (dir, mut db) = fixture("snapshot-ends-census", inline());
     fill(&mut db, 1);
     sees(&db, 1);
     db.put(&5u32.to_be_bytes(), &[1; 100]);

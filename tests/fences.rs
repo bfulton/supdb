@@ -810,25 +810,19 @@ fn a_merges_landing_plans_the_next_and_a_cap_lands_a_range_at_a_time() {
     }
 }
 
-/// Those of `names` that are pieces cut at the fences `lo` and `hi`.
-fn pieces_at(names: &[String], (lo, hi): &(Vec<u8>, Option<Vec<u8>>)) -> Vec<String> {
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
-    let hi = hi.as_deref().map(hex).unwrap_or_default();
-    let tail = format!("-{}-{hi}.sup", hex(lo));
-    let cut = |n: &&String| n.starts_with("pcs-") && n.ends_with(&tail);
-    names.iter().filter(cut).cloned().collect()
-}
-
 /// The pieces on disk cut at range `r`'s fences, by their names.
 fn pieces_of(d: &std::path::Path, fences: &Fences, r: usize) -> usize {
-    pieces_at(&seg_names(d), &fences[r]).len()
-}
-
-/// The pieces of the range that holds the most, by one listing.
-fn deepest_pieces(d: &std::path::Path, fences: &Fences) -> Vec<String> {
-    let names = seg_names(d);
-    let each = fences.iter().map(|f| pieces_at(&names, f));
-    each.max_by_key(Vec::len).unwrap()
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let (lo, hi) = &fences[r];
+    let tail = format!(
+        "-{}-{}.sup",
+        hex(lo),
+        hi.as_deref().map(hex).unwrap_or_default()
+    );
+    seg_names(d)
+        .iter()
+        .filter(|n| n.starts_with("pcs-") && n.ends_with(&tail))
+        .count()
 }
 
 /// A store that nobody scans holds its ranges to a bounded depth. A seal
@@ -869,37 +863,32 @@ fn a_store_only_written_holds_every_range_to_a_bounded_depth() {
         .collect();
     let merges0 = db.seal_waits().merges;
     let mut most = 0;
-    for round in 0..3 * fences.len() {
+    for _ in 0..3 * fences.len() {
         for k in &first {
             db.put(k, b"n");
         }
         db.commit().unwrap();
         let plans = db.seal_waits().plans;
         db.seal().unwrap();
-        // This round's own seal landed: a merge's landing plans too, after
-        // it is counted out of flight, and a round that took that plan for
-        // its seal's could end with the seal still to land its pieces in
-        // the next.
-        until_planned(&db, plans, 1);
+        wait_past("the seal's plan", plans, || db.seal_waits().plans);
         // Every range comes back under twice the trigger with no further
         // write, by the merges the seal's plan and their landings start.
-        let deep = deepest_pieces(&d, &fences);
-        assert!(
-            deep.len() <= 8,
-            "round {round}: a range held {} pieces: {deep:?}; the store's own {} in all, of {} names; a seal and a merge in flight {:?}; plans {} since {plans}",
-            deep.len(),
-            db.levels().1,
-            seg_names(&d).iter().filter(|n| n.starts_with("pcs-")).count(),
-            db.in_flight(),
-            db.seal_waits().plans,
-        );
-        most = most.max(deep.len());
+        let deepest = || {
+            (0..fences.len())
+                .map(|r| pieces_of(&d, &fences, r))
+                .max()
+                .unwrap()
+        };
+        most = most.max(deepest());
         until("every range merged to under eight pieces", &|| {
-            deepest_pieces(&d, &fences).len() < 8 && db.stats().merges_in_flight == 0
+            deepest() < 8 && db.stats().merges_in_flight == 0
         });
     }
     assert!(db.seal_waits().merges > merges0, "merges ran");
-    assert!(most >= 4, "premise: the deepest range held {most} pieces");
+    assert!(
+        (4..=8).contains(&most),
+        "the deepest range held {most} pieces"
+    );
     hold_to(&db, &keys);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);

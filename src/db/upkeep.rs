@@ -1527,6 +1527,7 @@ impl Reader {
         Reader {
             shared: self.shared.clone(),
             counted: false,
+            merge_asks: self.shared.merge_asks,
             understudy: true,
             looks: LOOKS_UNDERSTUDY,
             scan_ns: std::cell::Cell::new([0; 6]),
@@ -1539,7 +1540,6 @@ impl Reader {
             fall_asks: std::cell::Cell::new(0),
             rmw_below: std::cell::Cell::new(0),
             placed_live_probes: std::cell::Cell::new(0),
-            copy_reads: std::cell::Cell::new(0),
             layer_reads: std::cell::Cell::new(0),
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
@@ -2136,25 +2136,20 @@ impl Db {
         true
     }
 
-    /// The forms taken back by a writer that gave them up, where a handle
-    /// that keeps block tables may scan what the writer publishes: at its
-    /// next commit, as it would at its next scan, since it may make none
-    /// while the handles read (`Options::scan_forms_off_unreused`). Asked
-    /// by every commit, whoever does its upkeep.
-    pub(super) fn forms_back_for_handles(&self) {
+    /// The upkeep handed to the thread, or the thread told of a later
+    /// commit while it has it, and woken for a batch worth waking it for;
+    /// and what the commit does after its barrier decided: see `Hand`.
+    pub(super) fn hand_over_upkeep(&mut self, syncs: bool) {
+        // A handle that keeps block tables may scan the forms the writer
+        // publishes: the writer that gave its forms up takes them back at its next
+        // commit, as it would at its next scan, since it may make none
+        // while the handles read (`Options::scan_forms_off_unreused`).
         if self.forms_off_now.get()
             && self.shared.table_handles.load(AtomicOrdering::Relaxed) > 0
             && !self.opts.scan_forms_off_flip()
         {
             self.forms_off_leave();
         }
-    }
-
-    /// The upkeep handed to the thread, or the thread told of a later
-    /// commit while it has it, and woken for a batch worth waking it for;
-    /// and what the commit does after its barrier decided: see `Hand`.
-    pub(super) fn hand_over_upkeep(&mut self, syncs: bool) {
-        self.forms_back_for_handles();
         let Upkeep::Background(level) = self.opts.upkeep else {
             return;
         };

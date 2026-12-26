@@ -2057,46 +2057,6 @@ impl<B: Bytes> Blob<B> {
         self.blocks.len()
     }
 
-    /// Whether every block of the file is as this release wrote it: its row
-    /// and its bytes held to their checksums, whatever this reader verifies.
-    /// A file that keeps none is held to `aside`, what its writer took
-    /// of them as it wrote (`SegmentWriter::blocks_sum`), and is false
-    /// without. With the key section's row verified
-    /// (`BlobOptions::verify_index`) that is every byte a read is handed:
-    /// what a segment read back ahead of its sync is held to
-    /// (`Seg::map_copied`).
-    #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn blocks_hold(&self, aside: Option<u32>) -> bool {
-        let Ok(sec) = self.blk_sec() else {
-            return false;
-        };
-        let n = self.blocks.len();
-        let holds = |i: usize| {
-            let loc = self.blocks.get(sec, i)?;
-            let raw = self.src.slice_at(loc.off, loc.stored as usize)?;
-            let vouched = if loc.chunk_crc {
-                (raw.chunks(block::CHUNK).enumerate())
-                    .all(|(j, c)| self.blocks.chunk_crc(sec, i, j) == Some(block::crc32(c)))
-            } else {
-                self.blocks.entry_vouched(sec, i)
-            };
-            Some(vouched && block::crc32(raw) == loc.crc)
-        };
-        if sec.len() != flatindex::block_table_len(n) {
-            return false;
-        }
-        if n == 0 || self.block_sums {
-            return (0..n).all(|i| holds(i) == Some(true));
-        }
-        let blocks = (0..n).try_fold(0, |sum, i| {
-            let loc = self.blocks.get(sec, i)?;
-            let raw = self.src.slice_at(loc.off, loc.stored as usize)?;
-            Some(block::sum_in_quarters(sum, raw))
-        });
-        let sum = blocks.map(|sum| block::sum_in_quarters(sum, sec));
-        aside.is_some() && sum == aside
-    }
-
     /// The file's bytes outside its key section, the most its blocks take;
     /// zero for a file with none.
     #[cfg(not(target_family = "wasm"))]

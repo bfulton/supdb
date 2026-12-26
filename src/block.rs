@@ -330,19 +330,6 @@ pub fn crc32_x4(data: [&[u8]; 4]) -> [u32; 4] {
     data.map(crc32)
 }
 
-/// `prev` with every byte of `data` taken into it, its quarters hashed four at
-/// once (`crc32_x4`): for a sum held in memory by the process that took it,
-/// since no file keeps one.
-#[cfg(not(target_family = "wasm"))]
-pub(crate) fn sum_in_quarters(prev: u32, data: &[u8]) -> u32 {
-    let (front, back) = data.split_at(data.len() / 2);
-    let (a, b) = front.split_at(front.len() / 2);
-    let (c, d) = back.split_at(back.len() / 2);
-    crc32_x4([a, b, c, d])
-        .iter()
-        .fold(prev, |sum, q| crc32_resume(sum, &q.to_le_bytes()))
-}
-
 /// `crc32_x4` on the instruction: the words the four inputs have in common
 /// hashed a word of each a round, and what each has past the shortest
 /// hashed on alone, from where its chain stood.
