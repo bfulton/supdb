@@ -1053,9 +1053,10 @@ the head in the next. It starts with a wait for its log to be written back,
 and two that open at one moment ask one device for it: the side served second
 waits for both writes, and one build against itself reads as two shapes, one
 below level and one above. By turns, what the host
-takes from one side it does not take from the other: a stall in one of the two
-stays in that run's ratio, and where many runs have one the test ends
-unsettled.
+takes from one side it does not take from the other, and a stall in one of the
+two stays in that run's ratio. So on a host whose disk stalls one side alone
+in more than a tenth of the runs, a loss of a fifth mostly ends unsettled,
+which fails nothing.
 
 Both leave their meeting alike: once both have come they sleep to one moment
 and wake by turns, one first in one round and the other in the next. The side
