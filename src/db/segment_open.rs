@@ -585,8 +585,8 @@ impl Seg {
     /// indexes are composed again, which verifies the row behind the slots.
     ///
     /// `whole`, of a segment that may hold the records of a file about to go
-    /// (`Db::may_hold`) or that an older version's slot about to be written
-    /// over does not name, every byte a read could need is read, and how many is
+    /// (`Db::may_hold`), or that an older version's slot about to be written
+    /// over leads to another way (`Db::older_leads`), every byte a read could need is read, and how many is
     /// the answer beside: its value blocks, and under a cipher the whole file,
     /// whose check is its chunks' tags and is left to the reads otherwise
     /// (`Bytes::authenticated`). `rest` is called between the reads for the
