@@ -3730,7 +3730,11 @@ fn an_ordered_index_the_device_refuses_fails_its_landing_and_is_read_by_nobody()
             };
             // The kernel takes the store's pages back, as it may at any time.
             for n in names(&d) {
-                let f = std::fs::File::open(d.join(n)).unwrap();
+                // One a thread of the store's took away since has none.
+                let f = match std::fs::File::open(d.join(&n)) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    f => f.unwrap_or_else(|e| panic!("{tag}: {n}: {e}")),
+                };
                 // SAFETY: an advice on an open file.
                 unsafe {
                     use std::os::fd::AsRawFd;
@@ -9184,9 +9188,10 @@ fn an_ordered_index_in_memory_outlives_the_drop_of_the_raw_pages() {
 /// store: the open reads over the index in memory, leaves nothing of the file,
 /// and the next one, with room, writes it. With the segments' keys checked at
 /// the open and at their first read, whose open writes a piece's facts as
-/// well. Any other failure of the write refuses the open that writes it, and
-/// is kept, and told by the next commit, where it is written behind the open
-/// (`Options::ords_behind`).
+/// well. Any other failure of the write refuses the open that writes it.
+/// Where it is written behind the open (`Options::ords_behind`) it is let go
+/// as no room is, the commits going on, and only its failed sync is kept, and
+/// told by the next commit.
 #[test]
 fn an_open_with_no_room_for_an_ordered_index_reads_over_one_in_memory() {
     use supdb::KeyCheck::{AtFirstRead, AtOpen};
@@ -9222,12 +9227,28 @@ fn an_open_with_no_room_for_an_ordered_index_reads_over_one_in_memory() {
             std::fs::remove_file(d.join(n)).unwrap();
         }
         let s = cutfs::watch(&[&d]);
-        let refuse = |e: i32| {
+        let refuse_at = |step: &'static str, e: i32| {
             s.fault(Box::new(move |w, p| {
-                (w.contains("write") && named(p, "ord-")).then_some(e)
+                (w.contains(step) && named(p, "ord-")).then_some(e)
             }));
         };
-        refuse(libc::EIO);
+        let refuse = |e: i32| refuse_at("write", e);
+        let mut n = 12;
+        if behind {
+            refuse(libc::EIO);
+            let mut db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            common::wait_for("none owed", || db.seal_waits().ords_owed == 0);
+            assert!(s.faults() > 0, "{name}: premise: a write refused");
+            assert!(!db.seals_wedged(), "{name}: kept");
+            scans_from_every_key(&db, n, name);
+            write(&mut db, n);
+            db.commit().unwrap_or_else(|e| panic!("{name}: {e}"));
+            n += 1;
+            gone(db, &opts);
+            assert_eq!(ords(&d), Vec::<String>::new(), "{name}: left of it");
+        }
+        refuse_at(if behind { "fsync" } else { "write" }, libc::EIO);
+        let faults = s.faults();
         let e = match Db::open(&d, opts.clone()) {
             Err(e) => {
                 assert!(!behind, "{name}: the open answers {e}");
@@ -9237,14 +9258,14 @@ fn an_open_with_no_room_for_an_ordered_index_reads_over_one_in_memory() {
                 assert!(behind, "{name}: the open answers its own write");
                 common::wait_for("the failure kept", || db.seals_wedged());
                 assert_eq!(db.seal_waits().ords_owed, stood.len() as u64, "{name}");
-                scans_from_every_key(&db, 12, name);
-                write(&mut db, 12);
+                scans_from_every_key(&db, n, name);
+                write(&mut db, n);
                 let e = db.commit().expect_err("a commit past it");
                 gone(db, &opts);
                 e
             }
         };
-        assert!(s.faults() > 0, "{name}: premise: {e}");
+        assert!(s.faults() > faults, "{name}: premise: {e}");
         refuse(libc::ENOSPC);
         let before = s.faults();
         let db = Db::open(&d, opts.clone()).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -9257,11 +9278,11 @@ fn an_open_with_no_room_for_an_ordered_index_reads_over_one_in_memory() {
             Vec::<String>::new(),
             "{name}: nothing is left of it"
         );
-        scans_from_every_key(&db, 12, name);
+        scans_from_every_key(&db, n, name);
         gone(db, &opts);
-        holds_a_prefix(&d, &opts, 12, 12).unwrap_or_else(|e| panic!("{name}: {e}"));
+        holds_a_prefix(&d, &opts, n, n).unwrap_or_else(|e| panic!("{name}: {e}"));
         s.fault(Box::new(|_, _| None));
-        holds_a_prefix(&d, &opts, 12, 12).unwrap_or_else(|e| panic!("{name}: {e}"));
+        holds_a_prefix(&d, &opts, n, n).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(ords(&d), stood, "{name}: written once there is room");
         drop(s);
         let _ = std::fs::remove_dir_all(&d);
@@ -13289,7 +13310,9 @@ fn a_damaged_index_is_composed_again_by_each_open_until_one_is_written() {
 /// among them for a seal's: the calls that had answered `Ok` stand, every one
 /// after the failure says what failed, reads go on from memory, nothing is
 /// written past it, by the close either, and the next open holds every
-/// commit and composes the index.
+/// commit and composes the index. A merge's is one the store can do without:
+/// only its failed sync is kept, and any other step leaves it in memory with
+/// nobody told, the commits going on.
 #[test]
 #[cfg(target_os = "linux")]
 fn a_refused_step_of_an_owed_index_is_told_by_every_call_after_it() {
@@ -13316,10 +13339,7 @@ fn a_refused_step_of_an_owed_index_is_told_by_every_call_after_it() {
         ("rename", libc::EIO),
     ];
     for (n, (owes, (step, code))) in OWES.iter().flat_map(|o| steps.map(|s| (*o, s))).enumerate() {
-        // The merge's, let go (`a_full_device_at_a_merges_write_...`).
-        if owes == Owes::Merge && (step, code) == ("write", libc::ENOSPC) {
-            continue;
-        }
+        let let_go = owes == Owes::Merge && step != "fsync";
         for closes in [false, true] {
             // Each waits out a second.
             if owes == Owes::Rest && closes != (n % 2 == 0) {
@@ -13347,6 +13367,42 @@ fn a_refused_step_of_an_owed_index_is_told_by_every_call_after_it() {
             });
             ordered_commits(&mut db, RUN, RUN + 1).unwrap();
             db.hold_ords_behind(false);
+            let reads = |db: &Db| {
+                for i in 0..(RUN + 1) * 3 {
+                    let k = format!("o{i:05}");
+                    assert_eq!(read_vec(db, k.as_bytes()), [val(i)], "{tag}: {k}");
+                    let mut first = None;
+                    let mut take = |k: &[u8], _: &[u8]| first = Some(k.to_vec());
+                    db.scan(k.as_bytes(), 1, common::kv(&mut take)).unwrap();
+                    assert_eq!(first, Some(k.clone().into_bytes()), "{tag}: the scan");
+                }
+            };
+            if let_go {
+                common::wait_for("the index let go", || db.seal_waits().ords_owed == 0);
+                assert_eq!(s.faults(), 1, "{tag}: premise: one refused, once");
+                assert!(!db.seals_wedged(), "{tag}: kept");
+                assert_eq!(db.stats().merges_put_off, 0, "{tag}: put off");
+                s.fault(Box::new(|_, _| None));
+                reads(&db);
+                ordered_commits(&mut db, RUN + 1, RUN + 2).unwrap();
+                db.sync().unwrap_or_else(|e| panic!("{tag}: {e}"));
+                if closes {
+                    // What the close wrote stands: its own index's name
+                    // waits for a sync of the directory.
+                    db.close().unwrap_or_else(|e| panic!("{tag}: {e}"));
+                    s.cut_now();
+                    s.kill();
+                } else {
+                    s.cut_now();
+                    gone(db, &opts);
+                    s.restore(Mode::Drop);
+                }
+                let (held, rebuilt) = owed_and_reopened(&d, &opts, RUN + 2, &tag);
+                assert_eq!((held, rebuilt), (RUN + 2, 1), "{tag}");
+                drop(s);
+                let _ = std::fs::remove_dir_all(&d);
+                continue;
+            }
             common::wait_for("the failure kept", || db.seals_wedged());
             assert_eq!(s.faults(), 1, "{tag}: premise: one refused, once");
             s.fault(Box::new(|_, _| None));
@@ -13364,14 +13420,7 @@ fn a_refused_step_of_an_owed_index_is_told_by_every_call_after_it() {
                 says(what, call(&mut db));
             }
             assert_eq!(db.seal_waits().ords_owed, 1, "{tag}: in memory still");
-            for i in 0..(RUN + 1) * 3 {
-                let k = format!("o{i:05}");
-                assert_eq!(read_vec(&db, k.as_bytes()), [val(i)], "{tag}: {k}");
-                let mut first = None;
-                let mut take = |k: &[u8], _: &[u8]| first = Some(k.to_vec());
-                db.scan(k.as_bytes(), 1, common::kv(&mut take)).unwrap();
-                assert_eq!(first, Some(k.clone().into_bytes()), "{tag}: the scan");
-            }
+            reads(&db);
             if closes {
                 says("close", db.close());
             } else {
@@ -13490,11 +13539,14 @@ fn a_checkpoint_beside_a_merge_has_every_index_owed() {
     for from in [0, RUN / 2] {
         db.delete(b"o00000!");
         ordered_commits(&mut db, from, from + RUN / 2).unwrap();
+        // The second's is owed until the checkpoint, however long this takes.
+        db.hold_ords_behind(from > 0);
         db.flush().unwrap();
     }
     common::wait_for("the merge begun", || db.in_flight().1);
     let owed = db.seal_waits().ords_owed;
     assert!(owed > 0, "premise: an index owed beside the merge");
+    db.hold_ords_behind(false);
     db.checkpoint(&to).unwrap();
     assert!(db.in_flight().1, "premise: the merge held through it");
     db.hold_merge_start(false);
