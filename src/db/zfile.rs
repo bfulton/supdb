@@ -17119,6 +17119,27 @@ mod tests {
             .collect()
     }
 
+    /// What a read handed over, one after another, and where each ends.
+    #[derive(Default)]
+    struct Handed {
+        bytes: Vec<u8>,
+        ends: Vec<usize>,
+    }
+
+    impl Handed {
+        fn push(&mut self, it: &[u8]) {
+            self.bytes.extend_from_slice(it);
+            self.ends.push(self.bytes.len());
+        }
+
+        /// Whether they are `want`, in its order and no more.
+        fn are<'a>(&self, want: impl IntoIterator<Item = &'a Vec<u8>>) -> bool {
+            let starts = std::iter::once(0).chain(self.ends.iter().copied());
+            let got = starts.zip(&self.ends).map(|(a, &b)| &self.bytes[a..b]);
+            got.eq(want.into_iter().map(|w| &w[..]))
+        }
+    }
+
     /// Read `read` of nine at the record `rank`, the segment's where the form
     /// answers that it cannot, as the reader above it has it: whether it gave
     /// what the segment gives, `model` from the page's first record, or the damage of a page out of service.
@@ -17128,34 +17149,38 @@ mod tests {
         let one = &model[rank - c.first];
         // A record's values handed over one by one, and the records of a walk,
         // a key with no value counted by the walk alone.
-        let mut vals: Vec<Vec<u8>> = Vec::new();
-        let mut kvs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let flat = |got: &[(Vec<u8>, Vec<u8>)], from: usize, n: usize| {
-            (model[from - c.first..][..n].iter())
-                .flat_map(|(k, vals)| vals.iter().map(move |v| (k, v)))
-                .eq(got.iter().map(|(k, v)| (k, v)))
+        let mut vals = Handed::default();
+        let mut kvs = Handed::default();
+        let flat = |got: &Handed, from: usize, n: usize| {
+            got.are(
+                (model[from - c.first..][..n].iter())
+                    .flat_map(|(k, vals)| vals.iter().flat_map(move |v| [k, v])),
+            )
         };
         let long = c.count + 2;
         Ok(match read {
             0 | 1 => {
                 let r = if read == 0 {
-                    zfile.read_all(memo, raw, key, &mut |v: &[u8]| vals.push(v.to_vec()))?
+                    zfile.read_all(memo, raw, key, &mut |v: &[u8]| vals.push(v))?
                 } else {
-                    zfile.values_at(memo, raw, rank, &mut |v: &[u8]| vals.push(v.to_vec()))?
+                    zfile.values_at(memo, raw, rank, &mut |v: &[u8]| vals.push(v))?
                 };
                 match r {
                     ZRead::Served { n, .. } => {
-                        assert_eq!(n as usize, vals.len(), "the count of a read");
-                        vals == one.1
+                        assert_eq!(n as usize, vals.ends.len(), "the count of a read");
+                        vals.are(&one.1)
                     }
                     _ => {
-                        assert!(vals.is_empty(), "a value before a fallback");
+                        assert!(vals.ends.is_empty(), "a value before a fallback");
                         true
                     }
                 }
             }
             2 => {
-                let mut kv = |k: &[u8], v: &[u8]| kvs.push((k.to_vec(), v.to_vec()));
+                let mut kv = |k: &[u8], v: &[u8]| {
+                    kvs.push(k);
+                    kvs.push(v);
+                };
                 let out = zfile.scan_at(memo, raw, rank, long, &mut kv)?;
                 assert!(out.seen == long || out.end != ScanEnd::Served);
                 flat(&kvs, rank, out.seen)
@@ -17181,16 +17206,20 @@ mod tests {
                 let mut same = true;
                 for want in &model[rank - c.first..][..6] {
                     same &= cur.key() == Some(&want.0[..]);
-                    vals.clear();
-                    let n = cur.values(&mut |v: &[u8]| vals.push(v.to_vec()))?;
-                    assert_eq!(n as usize, vals.len(), "the count of a cursor");
-                    same &= vals == want.1;
+                    vals.ends.clear();
+                    vals.bytes.clear();
+                    let n = cur.values(&mut |v: &[u8]| vals.push(v))?;
+                    assert_eq!(n as usize, vals.ends.len(), "the count of a cursor");
+                    same &= vals.are(&want.1);
                     cur.advance();
                 }
                 same
             }
             5..=7 => {
-                let mut kv = |k: &[u8], v: &[u8]| kvs.push((k.to_vec(), v.to_vec()));
+                let mut kv = |k: &[u8], v: &[u8]| {
+                    kvs.push(k);
+                    kvs.push(v);
+                };
                 let (from, n, until) = match read {
                     5 => (c.first, rank - c.first, Some(key)),
                     6 => (rank, 4, None),
@@ -17268,10 +17297,12 @@ mod tests {
                         c.set(at, c.good(at) ^ flip);
                         for read in 0..9 {
                             for rank in [first, first + count / 3, first + count - 1] {
-                                let what = format!(
-                                    "{name} {store}: byte {at} ^ {flip:#x}, read {read}, {}",
-                                    rank - first
-                                );
+                                let what = || {
+                                    let r = rank - first;
+                                    format!(
+                                        "{name} {store}: byte {at} ^ {flip:#x}, read {read}, {r}"
+                                    )
+                                };
                                 match holds(&c, &model, memo, rank, read) {
                                     Ok(true) => {}
                                     Ok(false) => {
@@ -17279,7 +17310,7 @@ mod tests {
                                             && at >= crate::db::zpages::ZHDR
                                             && (at - crate::db::zpages::ZHDR) % 8 < 2
                                             && read != 0;
-                                        assert!(at >= head || moved, "{what}");
+                                        assert!(at >= head || moved, "{}", what());
                                     }
                                     // An error is the damage of a page out of service.
                                     Err(e) => {
@@ -17287,9 +17318,10 @@ mod tests {
                                         assert_eq!(
                                             e.kind(),
                                             crate::ErrorKind::Damaged,
-                                            "{what}: {e}"
+                                            "{}: {e}",
+                                            what()
                                         );
-                                        assert!(c.zfile.damaged(), "{what}: {e}");
+                                        assert!(c.zfile.damaged(), "{}: {e}", what());
                                     }
                                 }
                                 if c.zfile.damaged() {
