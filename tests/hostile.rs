@@ -2064,6 +2064,76 @@ fn a_head_reserves_copy_that_is_not_the_sections_is_refused() {
     }
 }
 
+/// What one reader alone holds of a head reserve refuses the file to that one
+/// alone: a copy's checksum to the reader by ranges that takes the copy, and
+/// the section's own row to the whole reader. The others answer what the file
+/// was written with, values and all.
+#[test]
+fn a_side_of_a_head_reserve_is_refused_by_the_reader_that_reads_it() {
+    let m: Model = (0..400u32)
+        .map(|i| {
+            let vs = (0..i % 4).map(|v| vec![v as u8 + 1; 5 + i as usize % 90]);
+            (format!("key-{i:04}").into_bytes(), vs.collect())
+        })
+        .collect();
+    let good = written("hostile-reserve-side", &m, 0, |w| {
+        w.set_head_reserve(64 << 10)
+    });
+    let word = |w: usize| u64::from_le_bytes(good[1024 + w * 8..][..8].try_into().unwrap());
+    for w in [12, 15, 16] {
+        assert_ne!(word(w), 0, "premise: the copy word {w} places");
+    }
+    // A reader's answer, held to the model, or its refusal's words.
+    let whole = |b: &[u8]| -> Result<(), String> {
+        for v in [
+            blob_verdict(Blob::open(SliceBytes(b)), &m),
+            blob_verdict(Blob::open(Copying(b.to_vec())), &m),
+        ] {
+            assert!(!matches!(v, Verdict::Misread(_)), "{v:?}");
+        }
+        let r = Blob::open(SliceBytes(b));
+        let copied = Blob::open(Copying(b.to_vec()));
+        assert_eq!(r.is_ok(), copied.is_ok());
+        r.map(|_| ()).map_err(|e| e.to_string())
+    };
+    let ranged = |b: &[u8], resident_directory: bool| -> Result<(), String> {
+        let o = supdb::BlobOptions {
+            resident_directory,
+            ..Default::default()
+        };
+        let s = SparseBlob::open_with(SliceBytes(b), o).map_err(|e| e.to_string())?;
+        let mut got = Model::new();
+        s.dictionary_walk(b"", None, |k: &[u8], e: &[supdb::index::Ext], t: &[u8]| {
+            let mut vs = Vec::new();
+            s.read_exts(e, t, vf(&mut |v: &[u8]| vs.push(v.to_vec())))
+                .unwrap();
+            got.insert(k.to_vec(), vs);
+            true
+        })
+        .map_err(|e| e.to_string())?;
+        assert_eq!(got, m, "with its directory: {resident_directory}");
+        Ok(())
+    };
+    let all = |b: &[u8]| [whole(b), ranged(b, false), ranged(b, true)];
+    assert_eq!(all(&good), [Ok(()), Ok(()), Ok(())], "premise: sound");
+
+    let copy = |what: &str| {
+        Err(format!(
+            "supdb: the {what} copy in the head reserve does not match its checksum"
+        ))
+    };
+    let mut b = good.clone();
+    forge_ext_word(&mut b, 14, word(14) ^ 1);
+    assert_eq!(all(&b), [Ok(()), copy("fence"), copy("fence")]);
+    let mut b = good.clone();
+    forge_ext_word(&mut b, 17, word(17) ^ 1);
+    assert_eq!(all(&b), [Ok(()), Ok(()), copy("directory")]);
+    let mut b = good.clone();
+    b[word(8) as usize] ^= 1;
+    let row = Err("supdb: key index checksum mismatch in piece 0".to_string());
+    assert_eq!(all(&b), [row, Ok(()), Ok(())]);
+}
+
 /// Every reader refuses `b` at its open or errs over its whole dictionary, and
 /// the opens of every kind of a whole reader refuse it.
 fn hold_refused(b: &[u8], m: &Model, what: &str) {

@@ -3699,6 +3699,12 @@ impl<B: Bytes> Blob<B> {
     #[inline(never)]
     fn read_block_run<F: FnMut(&[u8])>(&self, e: &Ext, f: &mut F) -> Result<u64> {
         self.with_extent(*e, |run| {
+            // A run of one value of its own width is that value, handed over
+            // without the divides that cut a run of several.
+            if e.count & !Ext::TOMBSTONE == Ext::FIXED | 1 && !run.is_empty() {
+                f(run);
+                return Ok(1);
+            }
             crate::index::each_value(run, e, &mut |v| f(v)).map_err(corrupt)
         })
     }
@@ -4779,6 +4785,79 @@ mod tests {
             one.walked(5, &run(0)).unwrap();
             assert!(one.walked(6, &run(9)).is_err(), "with none between");
         }
+    }
+
+    /// A run in a block handed out by `read_block_run` is the run with every
+    /// value of it decoded, in what is handed out, in the count answered and
+    /// in what it is refused for: whatever block it names, stored as it is or
+    /// compressed, wherever it begins and ends, and however it says its
+    /// values are laid.
+    #[test]
+    fn a_run_of_one_value_is_the_value_every_run_is_read_for() {
+        let dir = std::env::temp_dir().join(format!("supdb-next-one-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let path = dir.join("segment.supdb");
+        let opts = crate::SegmentOptions::default();
+        let mut w = crate::SegmentWriter::create(&path, &opts).expect("create");
+        w.set_compress(true);
+        w.set_inline_max(0);
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let noise = std::iter::repeat_with(|| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            // Small bytes too, which a run that is not fixed reads as lengths.
+            (x >> 32) as u8 >> (x >> 61)
+        });
+        let noise: Vec<u8> = noise.take(60_000).collect();
+        for (key, value) in [("a", noise), ("b", vec![5; 60_000])] {
+            w.begin(key.as_bytes()).expect("begin");
+            w.value(&value);
+            w.end().expect("end");
+        }
+        w.finish(1).expect("finish");
+        let blob = Blob::open(VecBytes(std::fs::read(&path).unwrap())).expect("open");
+        let _ = std::fs::remove_dir_all(&dir);
+        let plain = |i| blob.loc_of(i).expect("a block").is_plain();
+        assert!(plain(0) && !plain(1), "premise: a block of each kind");
+
+        let mut seen = [0; 3];
+        let runs = [0, 1, 2, Ext::INLINE].into_iter().flat_map(|block| {
+            let offs = [0, 1, 4095, 8000, 59_990, 59_999, 60_000, u32::MAX].into_iter();
+            offs.flat_map(move |off| [0, 1, 2, 6, 10, 300, 9000].map(|len| (block, off, len)))
+        });
+        for (block, off, len) in runs {
+            for n in 0..4 {
+                for says in [0, Ext::FIXED, Ext::TOMBSTONE, Ext::FIXED | Ext::TOMBSTONE] {
+                    let e = Ext {
+                        block,
+                        off,
+                        len,
+                        last: 0,
+                        count: n | says,
+                    };
+                    let (mut got, mut want) = (Vec::new(), Vec::new());
+                    let read = blob.read_block_run(&e, &mut |v: &[u8]| got.push(v.to_vec()));
+                    let whole = blob.with_extent(e, |run| {
+                        crate::index::each_value(run, &e, &mut |v| want.push(v.to_vec()))
+                            .map_err(corrupt)
+                    });
+                    let said = |r: Result<u64>| r.map_err(|e| e.to_string());
+                    let (read, whole) = (said(read), said(whole));
+                    assert_eq!((&read, &got), (&whole, &want), "{e:?}");
+                    seen[match read {
+                        Err(_) => 0,
+                        Ok(_) if e.is_fixed() && n == 1 => 1,
+                        Ok(_) => 2,
+                    }] += 1;
+                }
+            }
+        }
+        assert!(
+            seen.iter().all(|&n| n > 40),
+            "premise: runs refused, of one fixed value, and of others: {seen:?}"
+        );
     }
 
     /// A source that lends its key section from one buffer and every other

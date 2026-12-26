@@ -1215,9 +1215,11 @@ fn a_copys_room_follows_the_table_it_is_of() {
     let pool: TablePool = (None, Some(own.tables.clone()), opts.room(1), own);
     let kept = pool.2.as_ref().unwrap();
     // The room for the tables and the copies, and the top it gives, a
-    // megabyte each side for the parts a share is counted in.
+    // megabyte each side for the parts a share is counted in. The limit is
+    // that and what is left out of it: a reserve of a gigabyte, and the most
+    // a group's limit leaves out.
     let at = |room: u64| {
-        inject.set_room(room + (1 << 30), 0, 0);
+        inject.set_room(room + (1 << 30) + zselect::TABLES_KEPT_OUT, 0, 0);
         let standing = Standing::segs(&[]);
         opts.room_top(&pool, 1 << 30, 0, standing, Platform::Unread(&pool.3)) as u64
     };
@@ -1372,6 +1374,68 @@ fn the_stores_room_and_its_tables_are_of_one_reading() {
     assert_eq!(top as u64, (LIMIT - held - LIMIT / 8) / 3);
 }
 
+/// Under a group's limit of 512 MiB the tables' room leaves an eighth of it out
+/// (`zselect::tables_limit`), and the store's own room does not; of the
+/// machine's memory, which no kill waits at, and of a stated one neither
+/// leaves anything.
+#[test]
+fn the_tables_room_leaves_an_eighth_of_a_groups_limit() {
+    const LIMIT: u64 = 512 << 20;
+    let top = |opts: &Options, b: zselect::Budget| {
+        let own = std::sync::Arc::new(StoreBytes::default());
+        let pool: TablePool = (None, Some(own.tables.clone()), opts.room(1), own);
+        let read = Some(b);
+        let top = opts.room_top(&pool, 0, 0, Standing::segs(&[]), Platform::Read(&read));
+        (top as u64, Db::room_of(opts, 0, read.as_ref()))
+    };
+    let of = |b: zselect::Budget| {
+        b.with_shmem(Some(0))
+            .with_cache(Some(0))
+            .with_usage(Some(150 << 20))
+    };
+    let machine = of(zselect::Budget::of(LIMIT, 150 << 20, None));
+    assert!(!machine.grouped, "the premise");
+    let group = zselect::Budget {
+        grouped: true,
+        ..machine
+    };
+    let opts = Options::default();
+    let left = LIMIT - (150 << 20);
+    // No step is measured, and a store holding this much keeps back an
+    // eighth of the limit it reads.
+    let (kept, limit) = (LIMIT / 8, LIMIT - LIMIT / 8);
+    assert_eq!(top(&opts, machine), ((left - kept) / 3, Some(left)));
+    assert_eq!(
+        top(&opts, group),
+        ((limit - (150 << 20) - limit / 8) / 3, Some(left))
+    );
+    let stated = zselect::Budget::stated(LIMIT, 150 << 20);
+    assert!(!stated.grouped, "a statement is no group's limit");
+}
+
+/// What a group's limit leaves out of the tables' room stops at 64 MiB: a
+/// store beside a program that holds most of a large limit keeps a room of
+/// several tables, where an eighth of that limit would leave it none.
+#[test]
+fn a_large_groups_limit_leaves_a_store_beside_a_large_program_its_tables() {
+    let opts = Options::default();
+    let top = |grouped: bool| {
+        let own = std::sync::Arc::new(StoreBytes::default());
+        let pool: TablePool = (None, Some(own.tables.clone()), opts.room(1), own);
+        let b = zselect::Budget::of(8 << 30, 6349 << 20, None)
+            .with_shmem(Some(0))
+            .with_cache(Some(0))
+            .with_usage(Some(6349 << 20));
+        let read = Some(zselect::Budget { grouped, ..b });
+        opts.room_top(&pool, 0, 0, Standing::segs(&[]), Platform::Read(&read)) as u64
+    };
+    let (group, machine) = (top(true), top(false));
+    // The room keeps back an eighth of the limit it reads, so of the 64 MiB
+    // seven eighths come out of it, over three tables, each top rounded down.
+    assert!((machine - group).abs_diff((56 << 20) / 3) <= 1);
+    assert!(group > 128 << 20, "a top of {group} bytes");
+}
+
 /// A table marked under one limit reads the room no more once the limit is
 /// gone: its top goes with its mark, and a commit is a commit again.
 #[test]
@@ -1466,6 +1530,12 @@ fn a_table_reads_the_room_eight_times_at_most() {
 /// among them, and it is sealed ahead of a doubling that has no room.
 #[test]
 fn a_table_of_deletes_seals_ahead_of_the_doubling_it_has_no_room_for() {
+    let keys: Vec<[u8; 20]> = (0..600_000u64)
+        .map(|i| {
+            let key = format!("key-{:016}", i * 7919 % 600_000);
+            key.into_bytes().try_into().unwrap()
+        })
+        .collect();
     let mut ahead = 0;
     for room in (130u64..=250).step_by(10) {
         let dir = fresh(&format!("deletes-{room}"));
@@ -1477,6 +1547,8 @@ fn a_table_of_deletes_seals_ahead_of_the_doubling_it_has_no_room_for() {
             seal_bytes: 64 << 20,
             seal_max_pct: 0,
             seal_idle: false,
+            sync: SyncPolicy::EveryN(u32::MAX),
+            l0_trigger: 1 << 20,
             ..Options::default()
         };
         let mut db = Db::create(&dir, opts).unwrap();
@@ -1484,8 +1556,8 @@ fn a_table_of_deletes_seals_ahead_of_the_doubling_it_has_no_room_for() {
         db.flush().unwrap();
         db.settle().unwrap();
         let (mut was, mut slots) = (0, 0);
-        for i in 0..600_000u64 {
-            db.delete(format!("key-{:016}", i * 7919 % 600_000).as_bytes());
+        for (i, key) in keys.iter().enumerate() {
+            db.delete(key);
             if i % 50 != 49 {
                 continue;
             }
@@ -1512,7 +1584,7 @@ fn a_table_of_deletes_seals_ahead_of_the_doubling_it_has_no_room_for() {
                 db.commit().unwrap();
             }
         }
-        db.close().unwrap();
+        db.crash();
         let _ = std::fs::remove_dir_all(&dir);
     }
     assert!(ahead > 0, "a seal ahead of a doubling");

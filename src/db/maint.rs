@@ -949,9 +949,9 @@ impl Maint {
     /// Everything of the front seal's readable landing that shows nothing
     /// to a reader, made once its segments are in place and beside their
     /// syncs: the segments opened, over pages the kernel still holds, and
-    /// their names in the directory synced. Where a flush is answered ahead of
-    /// that the names' sync goes to a thread (`names_begin`), so that a read
-    /// which asks for the segments from memory (`Reader::ask_copy`) does not
+    /// their names in the directory synced. Where a table's flush is answered
+    /// ahead of that the names' sync goes to a thread (`names_begin`), so that
+    /// a read which asks for the segments from memory (`Reader::ask_copy`) does not
     /// wait for the device: they are then opened again, copied
     /// (`landing_copy`), and published ahead of it.
     /// Dropped where a sync of the segments fails before they are
