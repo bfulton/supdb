@@ -83,6 +83,17 @@ fn a_landing_beside_the_open_reads_no_platform() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store whose memory limit is moved by this thread alone: the segment
+/// work's thread reads the platform once a second and sizes the store by it
+/// (`Maint::limit_note`), over whatever limit a test had set.
+fn nobody_else_looks() -> Options {
+    Options {
+        publish_in_background: false,
+        upkeep: Upkeep::Inline,
+        ..Options::default()
+    }
+}
+
 /// Every quantity a store takes from the memory limit is taken again from
 /// one that has moved (`Db::limit_moved`): the kept tables' bytes, the
 /// frozen tables', the block cache's own budget, the two pools' caps, what a
@@ -90,7 +101,7 @@ fn a_landing_beside_the_open_reads_no_platform() {
 #[test]
 fn a_moved_limit_moves_all_that_was_sized_by_it() {
     let d = fresh("limit-moved-all");
-    let opts = Options::default();
+    let opts = nobody_else_looks();
     let db = Db::create(&d, opts.clone()).unwrap();
     let s = &db.shared;
     let sized = || {
@@ -139,7 +150,7 @@ fn a_moved_limit_moves_all_that_was_sized_by_it() {
 fn the_others_step_goes_with_the_memory_they_give_back() {
     const MB: u64 = 1 << 20;
     let d = fresh("step-back");
-    let opts = Options::default();
+    let opts = nobody_else_looks();
     let db = Db::create(&d, opts.clone()).unwrap();
     let step = &db.shared.table_pool.2.as_ref().unwrap().step;
     Db::limit_moved(&opts, &db.shared, 1000 * MB);

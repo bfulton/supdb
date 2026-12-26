@@ -2128,6 +2128,7 @@ fn a_bound_budgets_look_puts_the_grown_ones_off_by_nothing() {
     let _ = std::fs::remove_dir_all(&d);
     let opts = Options {
         upkeep: Upkeep::Inline,
+        publish_in_background: false,
         scan_cache_ahead: false,
         ..Options::default()
     };
