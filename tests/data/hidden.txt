@@ -208,5 +208,7 @@ db::WalHeld	internal	the type of Db::wal_held, which the suite reads
 db::idle_process_sleeps	internal	a count the suite's probes hold to zero
 db::STORE_FORMAT_ONE	internal	the version of a store in one file, which no documented option makes
 db::zselect	internal	the selector's module, whose types the suite and the tests name
+db::ZHeat	internal	the type of Reader::zpage_heat, which the suite reads
+db::MERGE_AHEAD_WINDOW	internal	the default of Options::merge_read_ahead_cipher, an arm's
 db::zlz4	internal	the compact form's codec, which the suite's probes call
 db::zpages	internal	the compact form's module, whose types the suite and the tests name

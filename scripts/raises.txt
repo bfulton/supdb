@@ -881,3 +881,5 @@ tests/data/hidden.txt	db::WalHeld	0	1	a type whose counts are read by methods th
 tests/data/hidden.txt	db::idle_process_sleeps	0	1	public before and on the page, and of no use to a program: it leaves the page and stays public
 tests/data/hidden.txt	db::STORE_FORMAT_ONE	0	1	public before and on the page, and of no use to a program: it leaves the page and stays public
 tests/data/hidden.txt	db::zselect	0	1	public before and on the page, and of no use to a program: it leaves the page and stays public
+tests/data/hidden.txt	db::ZHeat	0	1	public before and on the page, and handed out by nothing the page shows: it leaves the page and stays public
+tests/data/hidden.txt	db::MERGE_AHEAD_WINDOW	0	1	public before and on the page, and handed out by nothing the page shows: it leaves the page and stays public

@@ -218,8 +218,8 @@ the open, and refuses a newer one by its version.
   `snapshot_lean_builds`, `stream_recycled`, `sweep_walks` and `wal_durable`, and
   `Reader::advice_random`, `block_state` and `ords_advised`. Others that the
   benchmark suite reads are off the docs' page. `Db::stats` and `Reader::stats`
-  have the counts a program reads. The types of those counts, `db::zselect` and
-  `db::STORE_FORMAT_ONE` are off the page as well.
+  have the counts a program reads. The types of those counts, `db::zselect`,
+  `STORE_FORMAT_ONE` and `MERGE_AHEAD_WINDOW` are off the page as well.
 - `flatindex` takes the seed a file is hashed under, and its calls for a section
   with room to grow are gone.
 

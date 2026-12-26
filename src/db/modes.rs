@@ -233,6 +233,7 @@ pub struct WalHeld {
 /// (`Options::merge_read_ahead_cipher`): four mebibytes, the
 /// device's largest request here and the window the controller's build asks
 /// ahead of its walk (`ZBUILD_AHEAD`).
+#[doc(hidden)]
 pub const MERGE_AHEAD_WINDOW: usize = 4 << 20;
 
 /// The bytes of a partition's raw records a build asks the kernel for
