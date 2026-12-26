@@ -38,7 +38,7 @@ for c in clear cipher; do
     mv "$tmp/store" "$out"
     rm -rf "$tmp"
 done
-for s in merging sealed; do
+for s in merging sealed merged; do
     for c in clear cipher; do
         out="$here/$s/$c"
         tmp="${TMPDIR:-/tmp}/supdb-v010-$s-$c-$$"
