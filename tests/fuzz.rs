@@ -6733,21 +6733,19 @@ fn concurrent_range() {
 /// The small stores an early seed makes, one after another.
 const EARLY_STORES: usize = 8;
 
-/// The reads made beside a first flush before the hold on its syncs is given
-/// up: a flush answered early is answered within a few.
-const EARLY_READS_MOST: u64 = 200_000;
-
 /// What an early seed's stores came to. `due` flushes are those the policy
 /// and the load let be answered ahead of their segments' syncs: `shuffled` of
 /// them over a load in no order, `policies` of them under `Always`,
-/// `EveryN` and `Explicit`, and `held` of them with the segments' syncs kept
-/// from the device until the segments had been read from memory.
+/// `EveryN` and `Explicit`, `held` of them with the segments' syncs kept
+/// from the device past the flush's answer, and `copied` of those until the
+/// segments had been read from memory.
 #[derive(Clone, Copy, Debug, Default)]
 struct Early {
     due: u64,
     shuffled: u64,
     policies: [u64; 3],
     held: u64,
+    copied: u64,
     drains_early: u64,
     landings_copied: u64,
     copies_back: u64,
@@ -6761,6 +6759,7 @@ impl Early {
         self.due += o.due;
         self.shuffled += o.shuffled;
         self.held += o.held;
+        self.copied += o.copied;
         self.drains_early += o.drains_early;
         self.landings_copied += o.landings_copied;
         self.copies_back += o.copies_back;
@@ -6792,12 +6791,14 @@ impl Shown {
     }
 }
 
-/// A hold the seal's syncs wait at until it is lifted, with no bound of its
-/// own: whoever waits on the store has one, and lifts it (`Reading`).
+/// A hold the seal's syncs wait at until it is lifted (`Reading`), or until
+/// the bound of every wait here has gone (`common::WAIT`): a flush that waits
+/// for the syncs it was due to leave behind is a failure then and no hang.
 #[derive(Default)]
 struct Hold {
     lifted: std::sync::Mutex<bool>,
     told: std::sync::Condvar,
+    outwaited: std::sync::atomic::AtomicBool,
 }
 
 impl Hold {
@@ -6809,7 +6810,10 @@ impl Hold {
     #[cfg(target_os = "linux")]
     fn wait(&self) {
         let l = self.lifted.lock().unwrap();
-        drop(self.told.wait_while(l, |l| !*l).unwrap());
+        let wait = self.told.wait_timeout_while(l, common::WAIT, |l| !*l);
+        if wait.unwrap().1.timed_out() {
+            self.outwaited.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -7047,6 +7051,9 @@ fn early_cfg(seed: u64, n: usize, want_cache: bool) -> (Cfg, Rng) {
         cfg.flush_partitions = true;
         cfg.partition_bytes = None;
         cfg.more.budget = None;
+        if n < 2 && one_file_on() {
+            cfg.more.sync_every = 0;
+        }
     }
     if share_mode() != 2 {
         match n {
@@ -7127,9 +7134,13 @@ fn early_store(
 
     // Whether the flush is due its early answer, and its segments their copy:
     // the load's seal is the store's first, where a run the load began in
-    // order and broke has none ahead of it.
+    // order and broke has none ahead of it. A run under a cipher is in the
+    // log until its envelope is written, so one with commits unsynced is
+    // answered behind its landing.
     let first = !db.in_flight().0 && db.levels() == (0, 0);
+    let logged = under_cipher() && db.runs_unsynced().0 == Some(true);
     let due = first
+        && !logged
         && !mixed
         && cfg.bg
         && cfg.compact
@@ -7142,7 +7153,11 @@ fn early_store(
         && !under_cipher()
         && !one_file_on()
         && cfg.more.budget.is_none();
-    let held = lends && (n < 2 || rng.chance(75));
+    // The first two of a seed are always held where they are due, so that no
+    // seed's count of early answers is a race with the device.
+    let held = due && cfg!(target_os = "linux") && (n < 2 || rng.chance(75));
+    // A data file synced as its segment is written says no segment's end.
+    let held = held && !(one_file_on() && cfg.more.sync_every != 0);
     let hold = Arc::new(Hold::default());
     if !held {
         hold.lift();
@@ -7155,9 +7170,14 @@ fn early_store(
             if std::thread::current().id() == writer {
                 return;
             }
+            let thread = std::thread::current();
             let segment = p.extension().is_some_and(|e| e == "sup" || e == "tmp");
-            let names = names_too && std::thread::current().name() == Some("supdb-names");
-            if (segment && w == "fsync") || names {
+            // The segment is an envelope under a cipher, and in the data file
+            // of a store in one file.
+            let one = one_file_on() && w == "fdatasync";
+            let seal = thread.name() == Some("supdb-seal") && (one || w == "fsync");
+            let names = names_too && thread.name() == Some("supdb-names");
+            if (segment && w == "fsync") || seal || names {
                 hold.wait();
             }
         })
@@ -7208,15 +7228,11 @@ fn early_store(
     let mut cursor = Held::new(open, &from, [usize::MAX, 20][rng.below(2)], &model);
     cursor.read(rng.below(4), fails)?;
 
-    // A flush that waits for the syncs it was due to leave behind is a
-    // failure below and no hang: the threads' reads lift the hold under it.
-    let past = reading.reads.load(Ordering::SeqCst) + EARLY_READS_MOST;
-    reading.go_at.store(past, Ordering::SeqCst);
     db.flush().map_err(|e| err("the first flush", e))?;
-    note_event("flush", &db, &db);
     let answered = db.seal_waits().drains_early;
     if due {
         out.due = 1;
+        out.held = u64::from(held);
         out.shuffled = u64::from(!ordered);
         out.policies[match cfg.sync {
             SyncPolicy::Always => 0,
@@ -7224,7 +7240,7 @@ fn early_store(
             SyncPolicy::Explicit => 2,
         }] = 1;
         // Unheld, its syncs may have answered ahead of the flush's ask.
-        if held && answered != 1 {
+        if held && (answered != 1 || hold.outwaited.load(Ordering::SeqCst)) {
             fail(
                 fails,
                 format!("{answered} early answers of a flush due one"),
@@ -7234,7 +7250,7 @@ fn early_store(
     let fresh = db.reader().map_err(|e| err("a handle", e))?;
     // The hold lifted once every read below has been made over the copies, or
     // by the threads' own count, wherever the writer is by then.
-    let whole = held && (n < 2 || rng.chance(50));
+    let whole = held && lends && (n < 2 || rng.chance(50));
     let lift = match whole {
         true => u64::MAX,
         false => reading.reads.load(Ordering::SeqCst) + rng.below(300) as u64,
@@ -7256,9 +7272,11 @@ fn early_store(
             fails,
         );
     }
+    // Behind the reads at once: the counts it takes wait for the landing.
+    note_event("flush", &db, &db);
     let mut copy = None;
     if whole {
-        out.held = 1;
+        out.copied = 1;
         common::wait_for("the segments read from memory", || {
             let k = &keys[rng.below(keys.len())];
             check_keys(
@@ -7437,16 +7455,14 @@ fn run_early(seed: u64, want_cache: bool) -> Result<Early, String> {
         }
     }
     // Stores in one file and under a cipher lend no copy, and a log held
-    // with no frames answers no flush early.
-    let answers = share_mode() != 2;
-    let lends = answers
-        && cfg!(all(target_os = "linux", not(supdb_emulated)))
-        && !under_cipher()
-        && !one_file_on();
+    // with no frames answers no flush early. Asked of a seed where its syncs
+    // are held: elsewhere they may answer ahead of a flush's ask.
+    let answers = cfg!(target_os = "linux") && share_mode() != 2;
+    let lends = answers && cfg!(not(supdb_emulated)) && !under_cipher() && !one_file_on();
     let least = |on: bool| u64::from(on);
     if sum.drains_early < sum.held.max(least(answers))
-        || sum.landings_copied < sum.held.max(least(lends))
-        || sum.copies_back < sum.held.max(least(lends))
+        || sum.landings_copied < sum.copied.max(least(lends))
+        || sum.copies_back < sum.copied.max(least(lends))
     {
         return Err(format!("the seed met too few early answers: {sum:?}"));
     }
