@@ -2481,6 +2481,7 @@ impl Db {
             let lent = if background {
                 self.finish_hand()
             } else {
+                self.forms_back_for_handles();
                 self.maintain_forms();
                 false
             };

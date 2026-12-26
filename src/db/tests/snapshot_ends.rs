@@ -130,7 +130,7 @@ fn a_sweep_under_a_snapshot_frees_the_rest_and_walks_no_more() {
 fn fixture(name: &str, opts: Options) -> (std::path::PathBuf, Db) {
     let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let db = Db::create(&dir, opts).unwrap();
+    let db = Db::create(&dir, forms_room::room_to_build(opts)).unwrap();
     (dir, db)
 }
 

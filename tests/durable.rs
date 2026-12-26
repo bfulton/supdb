@@ -21538,7 +21538,9 @@ fn a_table_made_again_is_kept_for_no_look() {
 /// Where what dropped batches left outweighs the table, one table is made
 /// again and no other while a read in progress keeps the one it replaced,
 /// and would keep the next. A snapshot, and a cursor that stands, keep what
-/// they were made over and none after.
+/// they were made over and none after: beside one a table is put off by a
+/// thread of the store's own alone, for as long as that thread's operation
+/// is, and is made while the snapshot or the cursor still stands.
 #[test]
 fn a_read_in_progress_keeps_one_table_made_again_at_the_most() {
     for (name, opts) in std::iter::once(("clear", base())).chain(cipher_arm()) {
@@ -21554,11 +21556,22 @@ fn keeps_one_table_made_again(name: &str, opts: Options) {
     db.commit().unwrap();
     let held = db.reader().unwrap();
     let want = whole(&held);
-    let tries = |db: &mut Db| {
+    let dropped = |db: &mut Db, i: u32| {
+        db.put(format!("z-{i}").as_bytes(), &[b'x'; 100]);
+        db.rollback().unwrap();
+    };
+    // `lasts`: whether what puts a table off is there to the end.
+    let tries = |db: &mut Db, lasts: bool| {
         let from = db.seal_waits();
         for i in 0..100u32 {
-            db.put(format!("z-{i}").as_bytes(), &[b'x'; 100]);
-            db.rollback().unwrap();
+            let was = db.seal_waits();
+            dropped(db, i);
+            if !lasts && db.seal_waits().remakes_put_off > was.remakes_put_off {
+                common::wait_for("a table put off to be made", || {
+                    dropped(db, i);
+                    db.seal_waits().tables_remade > was.tables_remade
+                });
+            }
         }
         assert_eq!(whole(db), want);
         let now = db.seal_waits();
@@ -21572,7 +21585,7 @@ fn keeps_one_table_made_again(name: &str, opts: Options) {
         b"",
         10,
         kv(&mut |_, _| {
-            inside.get_or_insert_with(|| tries(&mut db));
+            inside.get_or_insert_with(|| tries(&mut db, true));
         }),
     )
     .unwrap();
@@ -21580,9 +21593,8 @@ fn keeps_one_table_made_again(name: &str, opts: Options) {
     assert_eq!(made, 1, "{name}: inside a scan");
     assert!(put_off > 10, "each due after it put off: {put_off}");
     let mut cursor = held.cursor(b"", 10);
-    let (made, put_off) = tries(&mut db);
+    let (made, _) = tries(&mut db, false);
     assert!(made > 10, "{name}: while a cursor stands: {made}");
-    assert_eq!(put_off, 0, "while a cursor stands");
     let mut read = BTreeMap::new();
     while let Some((k, v)) = cursor.next_value().unwrap() {
         read.insert(k.to_vec(), vec![v.to_vec()]);
@@ -21591,9 +21603,8 @@ fn keeps_one_table_made_again(name: &str, opts: Options) {
     drop(cursor);
     held.snapshot();
     for when in ["while a snapshot is held", "once it is let go"] {
-        let (made, put_off) = tries(&mut db);
+        let (made, _) = tries(&mut db, false);
         assert!(made > 10, "{when}: {made}");
-        assert_eq!(put_off, 0, "{when}");
         assert_eq!(whole(&held), want, "{when}");
         held.release();
     }

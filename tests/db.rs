@@ -13317,7 +13317,7 @@ fn a_copy_refused_for_its_bytes_is_not_asked_for_again_until_the_block_changes()
         scan_block_cache: true,
         // A light form converts only while the gate is at the raw form.
         zpages: supdb::ZPages::Auto,
-        ..common::options()
+        ..common::room_to_build(common::options())
     };
     let mut db = Db::create(&d, opts).unwrap();
     let key = |k: u32| format!("key-{k:05}");
@@ -13423,7 +13423,7 @@ fn a_light_form_converts_on_the_upkeep_thread_and_not_over_a_burst() {
             // only while the gate is at the raw form, and the forced
             // form's is not.
             zpages: supdb::ZPages::Auto,
-            ..common::options()
+            ..common::room_to_build(common::options())
         };
         let mut db = Db::create(&d, opts).unwrap();
         let mut m = ScanModel::default();
@@ -13495,7 +13495,7 @@ fn a_light_form_over_more_than_a_form_holds_stays_deltas() {
         scan_block_cache: true,
         // A light form converts only while the gate is at the raw form.
         zpages: supdb::ZPages::Auto,
-        ..common::options()
+        ..common::room_to_build(common::options())
     };
     let mut db = Db::create(&d, opts).unwrap();
     let mut m = ScanModel::default();
@@ -13553,7 +13553,7 @@ fn a_settles_conversion_leaves_the_fill_its_walk() {
             // In memory, the controller's FITS: a light form converts
             // only while the gate is at the raw form.
             zpages: supdb::ZPages::Auto,
-            ..common::options()
+            ..common::room_to_build(common::options())
         };
         let mut db = Db::create(&d, opts).unwrap();
         let mut m = ScanModel::default();
@@ -14523,7 +14523,7 @@ fn long_run_store(name: &str, long: &[u32], bytes: usize, each: usize) -> (Db, S
         scan_cache_ahead: false,
         forms_settle_backlog_pct: 0,
         upkeep: supdb::Upkeep::Inline,
-        ..common::options()
+        ..common::room_to_build(common::options())
     };
     let mut db = Db::create(scratch(name), opts).unwrap();
     let mut m = ScanModel::default();
@@ -26455,7 +26455,7 @@ fn the_next_look_carries_the_forms_across_a_freeze_with(
         freeze_settles: false,
         snapshot_carry,
         upkeep,
-        ..common::options()
+        ..common::room_to_build(common::options())
     };
     let mut db = Db::create(&d, opts).unwrap();
     let mut m = ScanModel::default();
@@ -28403,9 +28403,30 @@ fn a_scan_inside_a_scans_callback_moves_no_forms() {
 /// lives; back in core they are taken back at the next scan. Every scan
 /// answers as the model through every switch, with writes committed
 /// between the scans, through the writer and through a handle.
+/// Under an upkeep on the thread and one at the commit alike, and at a
+/// commit that leaves the thread nothing since a shared table stands
+/// (`shares`): there the forms are taken back, and stand down with the
+/// block cache.
 #[test]
 fn scans_that_meet_their_blocks_once_out_of_core_keep_no_forms() {
-    let d = scratch("forms-off-unreused");
+    use supdb::Upkeep::{Background, Inline};
+    for (upkeep, shares) in [
+        (Background(1), false),
+        (Inline, false),
+        (Background(1), true),
+    ] {
+        scans_that_meet_their_blocks_once_keep_no_forms_under(upkeep, shares);
+    }
+}
+
+fn scans_that_meet_their_blocks_once_keep_no_forms_under(upkeep: supdb::Upkeep, shares: bool) {
+    let d = scratch(&format!("forms-off-unreused-{upkeep:?}-{shares}"));
+    let mut own = common::options();
+    if shares {
+        own.sync = supdb::SyncPolicy::Explicit;
+        own.held_frames = false;
+        own.share_on_write = true;
+    }
     let mut db = Db::create(
         &d,
         Options {
@@ -28413,8 +28434,9 @@ fn scans_that_meet_their_blocks_once_out_of_core_keep_no_forms() {
             scan_forms_off_window: 32,
             scan_forms_off_ghost_bits: 6,
             zpages: supdb::ZPages::Off,
+            upkeep,
             partition_bytes: Some(256 << 10),
-            ..common::options()
+            ..own
         },
     )
     .unwrap();
@@ -28507,14 +28529,26 @@ fn scans_that_meet_their_blocks_once_out_of_core_keep_no_forms() {
     // A handle claimed: the writer's next commit takes the forms back, and
     // neither the writer nor the handle gives them up while it lives.
     let h = db.reader().unwrap();
+    if shares {
+        // Refused, and asks the next commit for a shared table.
+        assert!(!h.put(&key(1), b"never").unwrap());
+    }
     let before = db.forms_off_counts();
     write(&mut db, &mut want, &mut next);
     let after = db.forms_off_counts();
+    assert_eq!(db.sharing(), shares, "premise");
     assert_eq!(
         after[1],
         before[1] + 1,
-        "taken back for the handle: {after:?}"
+        "{upkeep:?}, shares {shares}: taken back for the handle: {after:?}"
     );
+    if shares {
+        check(&h, &want, 2_000, "beside a shared table, the handle");
+        check(&db, &want, 2_000, "beside a shared table, the writer");
+        drop(h);
+        db.close().unwrap();
+        return;
+    }
     for i in 0..128 {
         check(
             &db,
@@ -32960,7 +32994,7 @@ mod empty_slots {
                 // The keys past the store's last are a run of their own, and
                 // the block they make wide is first met frozen.
                 direct_puts: true,
-                ..common::options()
+                ..common::room_to_build(common::options())
             },
         )
         .unwrap();
