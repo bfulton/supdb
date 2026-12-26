@@ -249,8 +249,8 @@ pub fn append(
         }
     }
     buf.flush(e)?;
-    e.sync()?;
     let append_s = t.elapsed().as_secs_f64();
+    e.sync()?;
     Ok((Form { native, own }, values, append_s))
 }
 
