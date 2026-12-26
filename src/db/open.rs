@@ -1658,6 +1658,7 @@ impl Db {
             slot_fell_back,
         )?;
         Db::number_refusal(&live, &listed)?;
+        Db::fences_refusal(taken, &live)?;
         let said = (told, manifest.has_log);
         Db::log_refusal(dir, taken, said, needs_log, place, &listed)?;
         if !told && needs_log == 0 {
