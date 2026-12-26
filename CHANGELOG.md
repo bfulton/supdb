@@ -146,6 +146,10 @@ the open, and refuses a newer one by its version.
   the page, and a range that does not fit is not kept.
 - A program that depends on the crate no longer builds a shared library beside
   it.
+- What a store takes for its tables and caches is sized by the memory limit less
+  what else the process holds, and follows a limit that moves while the store
+  runs. The machine's memory is read on macOS too.
+- Compressed blocks are decoded with no unsafe code.
 - Browser: 0.1.0's module does not read a segment this release writes. Deploy the
   new `supdb.wasm` before publishing one. A segment of a version the module does
   not know is `Unsupported`, where it was `Damaged`.
@@ -206,6 +210,9 @@ the open, and refuses a newer one by its version.
 
 - An open passes over a log file that a power cut left empty, where it refused
   the store.
+- A container's memory limit is found where the container sees its group at
+  another path than the machine does. The store took the machine's memory for it.
+- A read made while its thread ends answers, where it ended the process.
 - An error at the limit of open files or of memory mappings names the limit and
   what raises it.
 - A scan through a reader handle beside a writer sees every committed key and its

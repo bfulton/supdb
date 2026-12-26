@@ -230,6 +230,9 @@ umask leaves, as any program does: under the usual one, 022, every user of
 the machine can read them, a store under the kernel's key among them while
 the kernel holds the key. Where others use the machine, make the directory
 first with mode 0700 and create the store in it, or set the umask to 077.
+Whoever can read the directory or its `LOCK` can also [keep the store from
+opening](#one-open-at-a-time), by an exclusive `flock` on either, or on `LOCK`
+alone where the store is under a cipher; the same mode prevents it.
 
 ### A store's files
 
@@ -253,8 +256,11 @@ default. At rest each takes two of the process's memory mappings, four under a
 cipher, and one more while it has a second layout. A flush whose keys fall in
 every partition holds about eight a partition at its peak, or twelve under a
 cipher. So by arithmetic Linux's default of 65,530 a process
-(`vm.max_map_count`) stops such a flush near 500 GiB, or 340 GiB under a cipher,
-and a store at rest between one and two TiB. Past it a `flush` or a `close`
+(`vm.max_map_count`) stops such a flush near 500 GiB, or 340 GiB under a cipher.
+A store at rest reaches it near 2 TiB where its partitions are full, and from 0.9
+TiB where they are half full, past which small ones are joined; under a cipher at
+half of those or less, and in the clear with second layouts at two thirds or
+less. Past it a `flush` or a `close`
 answers an error, and nothing committed is lost. Raise the setting, or the
 partitions' size, before that.
 

@@ -54,7 +54,7 @@ Look elsewhere, or read [the design](docs/design.md) first:
 - Where [disk space](docs/design.md#amplification) matters more than reads.
 - Where a store is several times the size of memory: point reads there are [within a tenth of LMDB's](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound), and their tail is longer.
 - For readers beside a steady writer: FASTER [reads faster](#results) in memory, and LMDB many times faster in a store of about a third of its memory limit.
-- In a container whose memory is a small fraction of the store: at ten times its limit a mixed load [has been killed](ROADMAP.md#evidence).
+- In a container with less memory than the records take: a writer at full speed beside scans [is often killed there](docs/measurements.md#a-store-loaded-beside-scans-in-a-container), and lived in every run with about three times what they take.
 - Where a media error must not end the process: files are [read through mappings](docs/design.md#reading-through-a-mapping), and one arrives as `SIGBUS`.
 
 ## Results
@@ -229,7 +229,7 @@ Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands), which 
 
 - **Crashes:** a writer is [killed](tests/kill.rs) mid-commit, and [power is cut](tests/power.rs) at every step of a store's history, with whatever no sync covered lost or torn. Every commit its sync policy had made durable must be there after, and none in part.
 - **Answers:** a [differential fuzz](tests/fuzz.rs) drives random operations over random configurations against a model.
-- **Damage:** a segment [altered with its checksums recomputed](tests/forged.rs) must make no segment reader panic or hang. [Files built to mislead](tests/hostile.rs) must be read right or refused, by each of them.
+- **Damage:** a segment [altered with its checksums recomputed](tests/forged.rs) must make no segment reader panic or hang. Each file of [a set built to mislead](tests/hostile.rs) must be read right or refused by each of them. A checksum finds damage, not a hand that makes it anew: records altered on purpose [can be read without an error](docs/layout.md#66-records), but for a store under [a cipher you supply](docs/encryption.md#what-a-change-to-the-directory-does).
 - **Concurrency:** the [thread](scripts/tsan.sh) and [address](scripts/asan.sh) sanitizers run over most of the tests, the [loom](src/db/loom_models.rs) model checker over the pins, the publish, the retire lists, a shared table's stripes and a close, and the whole suite on ARM, whose memory order is weaker.
 - **Unsafe code:** reading through `mmap` and sharing memory between threads without locks take a lot of it. The address sanitizer sees the heap and not what is mapped, and [Miri](scripts/miri.sh) checks the key index, the block decoder and a segment's reads.
 - **Format:** a [second reader](scripts/layout.py) in Python, written from the [layout document](docs/layout.md) alone, reads every checked-in store in the clear, those 0.1.0 wrote among them, and must find in each the keys and values that were written.

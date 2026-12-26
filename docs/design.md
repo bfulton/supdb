@@ -55,13 +55,12 @@ It departs from a textbook LSM-tree in five ways, each known from elsewhere.
 | **Segments are hash-indexed, and read where they lie.** A segment (an SSTable) carries a hash table over its keys, and small values inside its records, which are in key order for scans. A lookup is arithmetic on mapped bytes, and nothing is decoded at open. | RocksDB's [PlainTable](https://github.com/facebook/rocksdb/wiki/PlainTable-Format) |
 | **Two levels, the second read without a filter.** The memtable grows with the store in place of more levels. | the two-component [LSM-tree](https://doi.org/10.1007/s002360050048) (O'Neil et al., 1996); RocksDB's [optimize_filters_for_hits](https://github.com/facebook/rocksdb/blob/main/include/rocksdb/advanced_options.h) keeps no filter for the last level |
 | **Ascending keys are not rewritten.** A commit of small values above every key in the store is appended to a segment, which becomes a partition by rename. | RocksDB's trivial move and file ingestion, LMDB's `MDB_APPEND` |
-| **A partition can have a second layout.** The engine builds a compressed layout, or a plain array of values, beside a partition's own file, and switches back when it does not pay ([Forms](#forms)). | [fractured mirrors](https://www.vldb.org/conf/2002/S12P03.pdf), which keep a table in two layouts |
+| **A partition can have a second layout.** The engine builds a compressed layout, or a plain array of values, beside a partition's own file, and switches back when it does not pay ([Forms](#forms)). | [fractured mirrors](https://www.vldb.org/conf/2002/S12P03.pdf) |
 | **The page cache is the buffer pool, and readers use epochs.** Files are read through `mmap` ([the objections](#reading-through-a-mapping)). A read pins an epoch and follows one pointer to an immutable version, with no lock and no reference count. | LMDB; [epoch-based reclamation](https://www.cl.cam.ac.uk/techreports/UCAM-CL-TR-579.html) (Fraser, 2004) |
 
 This engine adds the choice of its partitions' layout while it runs, from the
 faults it measures, keeping the original beside the second layout, and
-pricing the switch by [ski rental](https://arxiv.org/abs/2002.05808). The
-nearest work is under [Related systems](#related-systems).
+pricing the switch by [ski rental](https://arxiv.org/abs/2002.05808).
 
 The store pays in bytes on disk.
 [`bench/DESIGN.md`](../bench/DESIGN.md#acceptable-losses) gives every quantity
@@ -172,8 +171,7 @@ records or `Options::inline_bytes` is 0:
   holding the key and either its values or where they lie; every n-th key
   copied out, to start a search; a directory of the records' offsets; the hash
   table; and a row of checksums;
-- the **blocks**, which hold the values too large for a record, and come before
-  the key section where they outweigh it. A block packs the runs of many keys
+- the **blocks**, which hold the values too large for a record. A block packs the runs of many keys
   and is checksummed by the chunk;
 - the **block table**, which says where each block lies.
 
@@ -316,7 +314,7 @@ seal threshold, in the unit of *D*. For the others, *L* levels grow by a ratio
 | open | every key section, then the log | two pages | the log | the log |
 
 Supdb's column is derived below. LMDB's is read from the source the suite
-builds: a write copies the path to its leaf, and an open reads two meta pages.
+builds.
 The LSM columns are Table 1 of [Luo and Carey's
 survey](https://arxiv.org/abs/1812.07527), worst cases for whole levels. FASTER
 is a hash index over a log: no ordered scan, one read where the record is on
@@ -353,7 +351,7 @@ every 64th entry is in memory, the directory and the records.
 | above that, to about 9 GiB | 8.75% of *D* | the estimated file size over 4 × `Options::l0_trigger` |
 | past it | about 0.8 GiB | a table's records at a quarter of the index's limit, 1 GiB (`MemTable::recs_bound`), 32 bytes of each overhead |
 
-This is a model, and no committed row measures it yet. Take new keys drawn
+No committed row measures this model yet. Take new keys drawn
 uniformly, and merges that keep up: each takes four pieces beside a partition
 and writes both.
 
@@ -415,15 +413,15 @@ or stride, and where memory is left the costliest partitions are served raw.
 A form file carries its segment's identity, mixed into every page's checksum.
 A page is checked once, before its first decode: LZ4 decodes damaged input
 into plausible bytes. If it fails, the file leaves service and the raw form
-answers. One that changes later can answer a wrong value, or a present key
-as absent.
+answers. One that changes later and no longer reads is answered from the segment,
+or refused once where it gave out a wrong value; one that still reads can answer
+wrongly.
 
 ### How a form is chosen
 
-A controller (`ZSelect` in `src/db/zselect.rs`) sets the gate under
+A controller (`ZSelect` in `src/db/zselect.rs`; [measured](measurements.md#forms)) sets the gate under
 `ZPages::Auto`, the default. It weighs decoding against page faults, and
 is handed the time and its inputs, so a test feeds it a trace.
-[Its measurements](measurements.md#forms) are under the same name.
 
 | input | where it comes from |
 |---|---|

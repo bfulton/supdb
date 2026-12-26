@@ -250,6 +250,11 @@ found. Each row is held by the tests it names, of `tests/cipher.rs`,
 | the empty file `dir-lost` put there, which is in the clear with no tag and says a sync of the directory failed | the next `open` makes the names of the logs, the runs, the slots and the segments a slot does not know durable anew, syncs the directory, and answers as it would have | `a_directory_sync_whose_failure_was_kept_is_made_by_the_next_open` |
 | with [a mark you hold](#a-mark-you-hold): the store replaced by another under the same key, or taken back to before the mark, or its log cut before it | the `open` is refused | `a_store_behind_the_mark_or_another_store_is_refused` |
 
+Where an error names a file whose name ends in `.o`, that file is an ordered
+index and holds no record of its own: with the store closed, move it aside, and
+the next open makes it again from the segment. The same name without `.o` is the
+segment, the records themselves, and is never to be moved.
+
 A log header the store wrote for another file, which a crash at a rotation
 leaves, reads as a log with nothing in it
 (`a_loose_log_chained_in_place_opens_either_side_of_the_write`).

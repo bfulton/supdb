@@ -945,6 +945,18 @@ not resolve.
 `bench ab --arms supdb,supdb-fitshort --size 10000000 --bound 1342177280 --passes
 load,mixes --ops-div 1 --reps 2`, at `6658da4`.
 
+### A store loaded beside scans in a container
+
+Three million keys of 100-byte values, some 350 MB of records, written three
+times over at full speed beside handles that scan, with nothing stated
+(`Options::memory_budget`), in a memory group of the size named. A run counts as
+killed where the kernel ended it. At GAP, by `bench/examples/beside_scans.rs`:
+
+| Group | Load | Runs | Killed |
+|---|---|---|---|
+| 1,024 MiB | GAP: `passes 3000000 3 0 DIR BATCH SCANNERS GETTERS 0` | 24 | GAP |
+| 276 MiB | GAP: `writes 3000000 50 0 DIR` | 24 | GAP |
+
 ### The block cache's budget grows into the room
 
 The block cache, which holds merged results of scans, takes an eighth of the

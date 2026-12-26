@@ -30,9 +30,18 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   read level or ahead of `rocksdb-tuned` in both orders, with the reader no
   slower.
 - **The reader beside a writer under a bound.** At three million keys under 1
-  GiB the default's point reads beside a rewrite run at a fiftieth of LMDB's
-  and a seventieth of `supdb-nocache`'s, and under 1.25 GiB they do in some
-  reps. Done when they read level with `supdb-nocache` in every rep.
+  GiB the default trails its own arm without the block cache in updates, 0.87 of
+  `supdb-nocache`'s in both of two sittings, and its commits' tails are longer:
+  the p99 1.09 and 1.17 times, the p99.9 1.53 and 1.28. Why is not known. Its
+  reads are 1.02 and 0.75 of that arm's, unresolved (`bench ab --arms
+  supdb,supdb-nocache --size 3000000 --bound 1073741824 --passes load,lag,beside
+  --reps 3` at `aa413301c`). Beside `lmdb-nordahead` in the same shape it makes
+  36 and 29 times the updates, and its reads are 1.57 and 0.93, unresolved too.
+  Its own reads ran from 0.76 to 1.43 million a second over the four sittings,
+  where both other arms repeat within about two in a hundred. The README's table
+  still has the older rows' figure, which goes out with them. Done when what
+  separates the default's sittings is named, and its updates, tails and reads
+  are level with `supdb-nocache`'s in two sittings.
 - **An open that reads what it needs.** An open after a crash is slower than
   LMDB's at every size, by about a hundred times at three million keys after
   an ordered load and three hundred after a shuffled one, and slower than
@@ -341,6 +350,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   caller's key and not the store's, so an old key and an old copy of the
   marker read the store from then on. Done when a rotated store opens under
   the new keys alone, with each step's crash window tested.
+- **A mark that names a history.** `Db::cipher_mark` names a store and a
+  sequence, so a copy of a history the store left, past the mark, [opens under
+  it](docs/encryption.md#what-is-not-detected). Done when each open that writes
+  draws a value, kept in the slot under the store's tag and named by the mark,
+  and an open refuses a copy of another history; and until then a test holds
+  that such a copy opens.
 - **An envelope that commits to its key.** AES-GCM's tag does not say which key
   sealed a chunk, so one file can be built to open under two keys, to
   different bytes. Wanted: a keyed hash of the header, from a vetted crate, in
@@ -465,19 +480,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   overwrite of a batch, where the first is all a rollback needs, and the
   commit's bound charges such a put 4 bytes. Done when a batch keeps the first
   copy of a key alone, or its bound counts every copy.
-- **The first second of a pass beside a writer, past memory.** Once
-  the store reads as one nobody scans, the forms are given up at the pass's
-  start, and the default still trails the arm that keeps none by more than a
-  tenth in reads and in updates
-  (`bench ab --arms supdb,supdb-nocache --size 3000000 --bound 1073741824 --passes load,lag,beside --reps 3`
-  at `6ecd69dac`, two sittings). All of it is in the pass's first second:
-  after it both arms run at one rate, and the writer waits for the upkeep at
-  no commit of the pass. The forms' memory is freed through the allocator,
-  swept and then trimmed, and the group's anonymous memory stands meanwhile,
-  so the reader faults on the device; then the refill reads the records back
-  and the reader waits for its pages. Done when the forms' buffers go back
-  to the kernel as they are freed, with no trim, and the pairing above reads
-  within a tenth in two sittings.
 - **A scan every few hundred commits.** A store that scans once in three
   hundred commits of a hundred writes updates at about half to four fifths
   the rate of one with no cache where a handle or the writer scans under
@@ -519,8 +521,9 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   suspected, not shown. To try: the hold spread over the commits, as the pace's
   is (`PaceLeft`). Done when no commit of that load waits 400 ms for a merge.
 - **The bounded rewrite's pace moves two and a half times between runs.** The
-  room left for tables is computed from two maxima that only rise
-  (`room_step`, `Room::copy_most`), so one early peak slows the whole run.
+  room left for tables is computed from a maximum that only rises
+  (`Room::stepped`), so one early peak slows the whole run. The pace was read
+  with a second such maximum in, which `475a904d8` took out, and not since.
   Done when ten runs of ten read the fast pace and none is killed. Letting the
   step go after 32 to 64 landings was tried (`fd6b28137`) and taken out: three
   million keys under 276 MiB beside two scanning threads were killed four times
@@ -590,6 +593,10 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   306 ms in a `futex`; how long it waits with no tracer is not measured. Done
   when it is, and either no commit waits over 60 ms by it or the price is
   stated in `bench/DESIGN.md`.
+- **The look for a landing's room waits for frees handed over before it.** The
+  trim thread frees what it was given, unlinked files among it, and then looks
+  (`trim_loop`). Done when the ask and the look are stamped at a landing under a
+  limit, and the forms go first if the wait is worth it.
 - **Scans beside a writer that never pauses lose about a twelfth to the pace.**
   With the forms published before the fill the writer commits 44% more and the
   scans run 8% slower, one run a side. Done when it is read by three runs a
@@ -639,6 +646,13 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 
 ### Correctness and durability
 
+- **A log file a slot covers goes without the segments that cover it read
+  whole.** A kill between a landing's slot and the retirement of its log file
+  leaves the file, and the next life removes it at its first landing. Where a
+  value block of the segment was damaged since, the file held the other copy.
+  The open would have to know the file's first sequence before the replay. Done
+  when such a file goes only once the segments that cover it have been read
+  whole, held by a test that damages a block between the two lives.
 - **One walk of the log at an open over a run.** An open with a run of ordered
   ingest beside a log walks the log three times: to decide which runs are the
   store's, to place them, and to replay. Beside a noted range alone, or with
@@ -655,11 +669,16 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   file is checked page by page instead of trusted. Done when every read a build
   makes is bounded to its extent, and the one-file arm's builds are priced with
   it.
-- **The checked LZ4 decoder on the path an untrusted blob reaches.** Blocks of
-  a file the reader did not write are decoded by `lz4_flex`'s unchecked
-  decoder. Done when the checked one is priced and taken on that path, or
-  forged blocks hold the unchecked one (*The read-only parsers fuzzed behind a
-  valid checksum*, below).
+- **A merge's inputs in one file go at the open with their output unread.** In a
+  store of files an open after a crash reads a merge's output whole before it
+  removes the inputs; in one file their room is given back first, and a damaged
+  output then has no other copy. Done when both read it first, held by one test
+  over both.
+- **A store in one file asks once more for room before it refuses.** The ranges
+  of a merge's inputs come back when the trim thread drops them, and an ask that
+  finds none meanwhile is kept as a failure. The ask is made under the table's
+  lock, which the frees take too, so the second ask belongs to its callers. Done
+  when a seal that fits what waits to be freed is not refused.
 - **No key or value can panic or stall the store, as a contract.** Done when
   the crate docs promise it and the fuzz draws from the whole of the key and
   value space under it.
@@ -809,9 +828,13 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **Defaults inherited unpriced under a cipher.** `bounds_by_heads` and
   `land_bounds_read` were chosen on plain stores. Done when each is paired
   under a cipher in memory and under a bound.
-- **A damaged ordered index under a cipher, rebuilt.** Every read and write
-  after a failed tag on one answers the error, where a store in the clear
-  rebuilds the index. Done when both rebuild it, held by a test.
+- **A damaged ordered index under a cipher, rebuilt.** It refuses the scans, and
+  every read and write after them, though the store could make it again from its
+  segment as it does in the clear. The open reads only the index's header, and
+  reading the whole is eight bytes a key at every open, so the next open would
+  have to be told that a chunk of it failed. Until then [a caller moves the file
+  aside](docs/encryption.md#what-a-change-to-the-directory-does). Done when the
+  open after such a failure makes the index again, held by a test.
 - **`crypt::encrypt` on every platform.** It is compiled on Unix alone. Done
   when it compiles and is tested off it.
 - **A breath that runs out.** A builder waits for the cache twenty milliseconds
@@ -898,12 +921,32 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   run made straight into its block would hold one fewer, and touches every key
   whose values have one width. Done when that is counted (`sh scripts/cost.sh`)
   and either written or found dearer.
-- **The forms in the store's own memory.** Forms live in the host's allocator. A
-  heap of the store's own, on no branch now (`src/db/formheap.rs` at the commit
-  `git fetch origin f0fdefdef3f239d2a6405aa28e818170d00f3427` gets), met the bar
-  on faults and peak memory and cost the conversions' builds up to a fifth
-  before its last change, which is unpriced. Done when that is priced, and one
-  of the two is chosen.
+- **The forms' memory from a pool of the store's own.** The forms' buffers come
+  from the C library's allocator, whose free memory goes back only by a walk of
+  every arena under its lock. Beside two scanners and with no limit, a load of
+  ten million keys makes 13 to 14 such trims a run, the longest of a run 0.2 to
+  0.6 s; under a limit of 1,024 MiB, beside a scanner and a point reader, the
+  longest of a run is 0.16 s at the median and 0.2 s at worst (GAP: the
+  command). A pool of blocks of 8 to 256 KiB, with smaller buffers cut from them
+  (branch `claude/review4-reader8`), takes that to 17 ms at the median and 25 at
+  worst under the limit, and to one trim in four runs without one. At a held
+  170,000 puts a second its scans and point reads are level. It costs about a
+  quarter of the scans beside a writer at full speed (0.76, 95% range 0.65 to
+  0.90, 16 pairs), and at 276 MiB it saves no store (7 of 12 killed on either
+  side). The scans are lost in the bursts in which a scanner has caught up with
+  the forms: 13,000 a second against 18,000. Why is open, and is what to find
+  first. Tried and dropped: giving back all idle blocks at a short reading
+  (about twice the calls at the held rate), always keeping 16 MiB, the longest
+  blocks first whatever their age, buffers up to 6 KiB left to the allocator
+  (trims of 0.11 to 0.15 s again). One `process_madvise` for many ranges gives
+  6% of load time and a fifth more point reads at full speed, but no more scans;
+  it needs Linux 6.15, tells the processors once a call only from 6.16, and a
+  container's default filter refuses it. An earlier heap for the forms
+  (`src/db/formheap.rs` at the commit `git fetch origin
+  f0fdefdef3f239d2a6405aa28e818170d00f3427` gets) cost the conversions' builds
+  up to a fifth. Done when what the scanner loses in those bursts is named by a
+  count, and the pool costs no scan beside a writer at full speed, or is
+  refuted.
 - **A cursor that lends in place from the mapped walk.** `Reader::cursor` copies
   each value where a callback is lent it, and after an ordered load it trails
   LMDB in cells the callback wins. Done when it reads at or above LMDB in every
@@ -986,13 +1029,15 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   of its own, so a store meets the kernel's limit on mappings at half the
   segments it could hold. Done when a segment and its index take one mapping, or
   a store of 65,000 segments takes writes.
+- **The controller's step goes over every partition.** Ten times a second, under
+  `ZPages::Auto`, `Maint::z_tick` walks the partitions several times
+  (`z_generation`, `z_report_take`, `z_footprint`), though at rest the answers
+  move only with the store's generation and a form's attach. Done when they are
+  kept by those two, and a step at rest costs the same at any number of
+  partitions, held by a count.
 - **The writer's reads in the census.** No arm differs from the default in
   `zpages_writer_census` alone. Done when one does and the A and F mixes are
   priced with it.
-- **A scan's length in the census.** Nothing adds to the count the controller
-  prices a scan by (`ZWindow::skeys`), so every scan is priced as one group and
-  one fault. Done when scans add their keys, held by a test, and the scan cells
-  are read with it.
 - **A fault's own CPU in its price.** The kernel's work for a fault is counted
   into the cost of a read that hit, 17 µs where the read costs 2. Done when
   that cost is taken from operations with no fault, on a store under a bound.
@@ -1033,6 +1078,10 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   to write an index keeps it in memory, about 8 bytes a key, as long as the
   segment lives, and no line of the store's memory counts it. Done when the
   budget and the census have it by owner.
+- **The arrays of a first partitioning.** The merge that first partitions a
+  store holds a cut of every key written so far (`Slicer`), some tens of bytes a
+  key, which no owner of a stated memory counts. Done when cuts drawn from a
+  thinned list bound it.
 - **The trim under a bound.** Done when `forms_to_fit`'s trim is priced under a
   bound and made the default there, or refuted.
 - **The block cache given back under pressure.** Two targets, as bytes or a
@@ -1249,6 +1298,9 @@ Work on what holds the engine, not on the engine itself.
   directory sync, a full shared table's seal behind a stopped queue, a second
   failure of the publish at a merge's start, or a merge's sync of its outputs'
   names. Done when each is fixed or failed.
+- **A trim thread that cannot be started has no test.** The sweep frees what it
+  found itself and the next asks for the thread again. Done when a seam refuses
+  the start.
 - **Formal checks beyond the loom models.** Done when Kani harnesses hold that no
   decode panics or reads out of range and no flipped byte is an answer, and a
   model of the commit, the seal and the manifest runs over the kernel's crash
