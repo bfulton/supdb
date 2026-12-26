@@ -39,7 +39,7 @@ fn indexes_are_owed_up_to_the_most_a_store_keeps() {
     assert!(owe(&o, &dir, 2, 8 * KIB + 1).is_none(), "one byte past");
     let b = owe(&o, &dir, 2, 8 * KIB).expect("to the byte");
     assert_eq!((o.len(), ords(&pool)), (2, most));
-    // One let go for want of room on the device stands in memory, to be
+    // One let go, a step of its write refused, stands in memory, to be
     // found there and not to be written.
     let ord = Db::ord_name_for(&Db::seg_name(1, 1)).unwrap();
     o.let_go(&ord);
@@ -50,7 +50,8 @@ fn indexes_are_owed_up_to_the_most_a_store_keeps() {
     assert_eq!(ords(&pool), most, "the store's own");
     assert_eq!(o.forget(&ord), 0, "its segment gone, and nothing was due");
     assert_eq!(ords(&pool), 8 * KIB);
-    assert_eq!(o.refused.load(AtomicOrdering::Relaxed), 2);
+    // Two for want of room and the one let go.
+    assert_eq!(o.refused.load(AtomicOrdering::Relaxed), 3);
     // In its own place, beside nothing.
     let c = owe(&o, &dir, 2, most).expect("the older one is not beside it");
     assert_eq!((o.len(), ords(&pool)), (1, most + 8 * KIB));

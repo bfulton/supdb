@@ -2741,7 +2741,8 @@ pub struct SealWaits {
     /// Ordered indexes written behind their segments' landings, or behind
     /// the open that composed them (`Options::ords_behind`); those never
     /// written, their segment merged away first; those owed now; and those
-    /// written at the landing, there being no room to keep them.
+    /// written at the landing, there being no room to keep them, or let go,
+    /// refused a step of their write.
     pub ords_behind: u64,
     pub ords_unwritten: u64,
     pub ords_owed: u64,

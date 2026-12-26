@@ -17,6 +17,10 @@ const ORDS_BEHIND: std::time::Duration = std::time::Duration::from_millis(10);
 /// and with no flush at all.
 const ORDS_LATE: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// How long the look leaves indexes alone whose time has come and whose
+/// segments no landing has published.
+const ORDS_AGAIN: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// One index owed: the segment it is of, and its bytes, which the segment's
 /// readers read.
 #[derive(Clone)]
@@ -171,12 +175,13 @@ impl OrdsOwed {
         self.drop_where(|o| of(o).is_some_and(|id| ids.contains(&id)))
     }
 
-    /// The index named `ord` owed no longer and kept, there having been no
-    /// room to write it.
+    /// The index named `ord` owed no longer and kept, a step of its write
+    /// having been refused.
     pub(super) fn let_go(&self, ord: &str) {
         let mut list = self.list();
         for o in list.iter_mut().filter(|o| o.ord == ord) {
             o.due = false;
+            self.refused.fetch_add(1, AtomicOrdering::Relaxed);
         }
         self.counted(&list);
     }
@@ -296,6 +301,10 @@ impl Maint {
             return Ok(false);
         }
         let now = std::time::Instant::now();
+        if self.ords_again.is_some_and(|t| now < t) {
+            return Ok(false);
+        }
+        self.ords_again = None;
         let busy = self.shared.in_seal.load(AtomicOrdering::Acquire) > 0
             || !self.sealing.is_empty()
             || !self.compacting.is_empty();
@@ -310,7 +319,10 @@ impl Maint {
         }
         match self.ords_live().into_iter().find(due) {
             Some(o) => self.pay_ord(&o).map(|()| true),
-            None => Ok(false),
+            None => {
+                self.ords_again = Some(now + ORDS_AGAIN);
+                Ok(false)
+            }
         }
     }
 
@@ -350,11 +362,11 @@ impl Maint {
     ///
     /// A failure is kept as a failed step of a seal's landing is, nothing is
     /// written after it, and what is owed stays in memory, which its readers
-    /// go on reading. No room is a failure for a seal's index and a run's,
-    /// as at their landing, and none for one an open composed, as at the open
-    /// (`Seg::ord_written`), nor for a merge's, whose segment is landed and
-    /// whole: the memory stands for the segment's life, and the next open
-    /// composes the index again.
+    /// go on reading. So for every step of a seal's index and a run's. Of one
+    /// an open composed or a merge made (`OrdOwed::spare`), whose segment is
+    /// landed and whole, a failed sync alone is kept: refused any other step,
+    /// it is let go (`Seg::ord_written`), the memory stands for the segment's
+    /// life, and the next open composes the index again.
     #[cold]
     #[inline(never)]
     fn pay_ord(&mut self, o: &OrdOwed) -> Result<()> {
@@ -373,7 +385,10 @@ impl Maint {
         let written = {
             let _io = self.r.unlend();
             match o.spare {
-                true => Seg::ord_written(&self.dir, &o.seg, o.map.whole()),
+                true => {
+                    let let_go = |e: &std::io::Error| !vault::is_sync_failure(e);
+                    Seg::ord_written(&self.dir, &o.seg, o.map.whole(), let_go)
+                }
                 false => write_ord(&self.dir, &o.seg, o.map.whole()).map(|()| true),
             }
         };
