@@ -118,6 +118,38 @@ fn a_commit_and_a_scan_do_not_add_up_the_partitions() {
     }
 }
 
+/// A freeze, the undo of one and a live table replaced walk the partitions
+/// once each, for the empty table of forms their state is made with
+/// (`Reader::forms_for`): what the partitions come to is the state's before.
+#[test]
+fn a_state_with_another_live_table_does_not_add_up_the_partitions() {
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        ..Options::default()
+    };
+    let (mut db, d, keys) = partitioned("tables", 16, opts);
+    let op = db.op();
+    let mut table = None;
+    let freeze = keys_asked(|| table = Some(db.freeze().unwrap()));
+    let table = table.unwrap();
+    assert_eq!(in_op(&db, |st| st.frozen.len()), 1, "premise: a freeze");
+    let undone = keys_asked(|| db.unfreeze(&table));
+    assert_eq!(in_op(&db, |st| st.frozen.len()), 0, "premise: undone");
+    let fresh = std::sync::Arc::new(db.fresh_table().unwrap());
+    let replaced = keys_asked(|| db.set_mem_with(fresh.clone(), false));
+    drop(op);
+    let once = in_op(&db, |st| {
+        assert!(std::sync::Arc::ptr_eq(&st.mem, &fresh), "premise: replaced");
+        assert_eq!(st.part_totals.keys, keys as usize);
+        let once = keys_asked(|| drop(Reader::forms_for(&st.segs)));
+        assert!(once >= st.parts as u64, "premise: a walk asks each");
+        once
+    });
+    assert_eq!([freeze, undone, replaced], [once; 3]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// What the state says of its partitions and their pieces, and the walks
 /// that find a partition's pieces, against every pair of the two asked.
 pub(super) fn found_right(st: &State) {
@@ -1079,4 +1111,88 @@ fn a_shed_goes_by_the_tables_there_are_and_not_by_the_partitions() {
     drop(h);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A handle that scanned over two frozen tables of different keys answers
+/// what the store holds once the older one landed: its snapshot goes on
+/// without the landed table's keys, and with those of the one that stands.
+#[test]
+fn a_handles_snapshot_loses_the_table_that_landed_and_no_other() {
+    type Values = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
+    let held = |h: &Reader, model: &Values, what: &str| {
+        let mut got = Vec::new();
+        h.scan(b"", usize::MAX, |k, v| got.push((k.to_vec(), v.to_vec())))
+            .unwrap();
+        let want = model
+            .iter()
+            .flat_map(|(k, vs)| vs.iter().map(|v| (k.clone(), v.clone())));
+        let at = got
+            .iter()
+            .cloned()
+            .zip(want.clone())
+            .position(|(g, w)| g != w);
+        assert_eq!(at, None, "{what}: the first value that differs");
+        assert_eq!(got.len(), want.count(), "{what}: the values");
+    };
+    for (forms, cache) in [(false, 0), (false, 64 << 10), (true, 0), (true, 1 << 10)] {
+        let opts = Options {
+            upkeep: Upkeep::Background(1),
+            l0_trigger: 1000,
+            zpages: ZPages::Off,
+            commit_forms: forms,
+            scan_cache_bytes: cache,
+            ..Options::default()
+        };
+        let what = format!("forms {forms}, cache {cache}");
+        let (mut db, d, keys) = partitioned(&format!("landed-{forms}-{cache}"), 4, opts);
+        let mut model: Values = (0..keys)
+            .map(|k| (key(k), vec![b"value-of-a-few-bytes".to_vec()]))
+            .collect();
+        // Keys the partitions hold and keys between them, no key in two of
+        // the tables: the first `n` of every eleven from `at`. The table
+        // that lands is the larger, so that a place in the other's keys is
+        // one in its own.
+        let write = |db: &mut Db, model: &mut Values, at: u32, n: u32| {
+            for k in (0..keys).step_by(11).flat_map(|k| k + at..k + at + n) {
+                let mut name = key(k);
+                if k % 2 == 0 {
+                    name.push(b'+');
+                }
+                let v = format!("{at}-{k}").into_bytes();
+                db.append(&name, &v);
+                model.entry(name).or_default().push(v);
+            }
+            db.commit().unwrap();
+        };
+        let h = db.reader().unwrap();
+        held(&h, &model, &what);
+        // The older lands for readers alone once it may write, and a seal
+        // behind it no sooner than it is durable.
+        db.hold_seal_landing(true);
+        db.hold_seal_durable(true);
+        write(&mut db, &mut model, 0, 3);
+        db.seal().unwrap();
+        write(&mut db, &mut model, 3, 2);
+        db.seal().unwrap();
+        write(&mut db, &mut model, 7, 1);
+        assert_eq!(in_op(&db, |st| st.frozen.len()), 2, "premise: two frozen");
+        held(&h, &model, &format!("{what}, over both"));
+        let stood = db.shared.snap_stood.load(AtomicOrdering::Relaxed);
+        db.hold_seal_landing(false);
+        let frozen = || in_op(&db, |st| st.frozen.len());
+        crate::bytes::wait_for("the older table's landing", || frozen() < 2);
+        assert_eq!(frozen(), 1, "premise: one landed");
+        held(&h, &model, &format!("{what}, the older landed"));
+        let now = db.shared.snap_stood.load(AtomicOrdering::Relaxed);
+        assert!(now > stood, "premise: {what}: the snapshot was carried");
+        write(&mut db, &mut model, 9, 1);
+        held(&h, &model, &format!("{what}, after a commit"));
+        assert_eq!(in_op(&db, |st| st.frozen.len()), 1, "premise: one stands");
+        db.hold_seal_durable(false);
+        db.settle().unwrap();
+        held(&h, &model, &format!("{what}, both landed"));
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
