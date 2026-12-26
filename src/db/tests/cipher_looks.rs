@@ -662,6 +662,172 @@ fn a_scan_over_many_pieces_searches_them_less_than_once_a_key() {
     }
 }
 
+/// The walk that counts what it passes keeps its pieces in the order of
+/// their keys from `merge::ORDERED` of them on, and hands over what the walk
+/// that compares them all does, in every order of the pieces' ages: over
+/// partitions and pieces that overlap, keys several pieces hold, pieces that
+/// delete, a table and keys the partitions alone hold, from anywhere and to
+/// any limit.
+#[test]
+fn a_scan_over_many_pieces_in_order_hands_over_what_one_comparing_all_does() {
+    use crate::db::merge::{ORDERED, ORDERED_HERE};
+    const KEYS: u32 = 3_000;
+    let pieces = 2 * ORDERED;
+    for parted in [false, true] {
+        let name = format!("ordered-{parted}");
+        let opts = |compact| Options {
+            compact,
+            partition_bytes: Some(1 << 20),
+            ..Options::default()
+        };
+        let mut db = store_of_keys_with(&name, 0, opts(true));
+        let mut model = std::collections::BTreeMap::<Vec<u8>, Vec<Vec<u8>>>::new();
+        if parted {
+            for i in (0..KEYS).step_by(2) {
+                let v = [&b"part"[..], &[0; 1500]].concat();
+                db.put(&rest_key(i), &v);
+                model.insert(rest_key(i), vec![v]);
+            }
+            db.flush().unwrap();
+            db.settle().unwrap();
+        }
+        db.close().unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("supdb-next-keys-{name}-{}", std::process::id()));
+        let mut db = Db::open(&dir, of_keys(opts(false))).unwrap();
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        // The last round is the table's.
+        for p in 0..=pieces {
+            for _ in 0..200 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                // Half of them among a few keys, which many pieces hold.
+                let within = if x & 1 == 0 { KEYS } else { 40 };
+                let k = rest_key((x >> 8) as u32 % within);
+                if x >> 40 & 7 == 0 {
+                    db.delete(&k);
+                    model.remove(&k);
+                } else {
+                    let v = format!("{p}-{x}").into_bytes();
+                    db.append(&k, &v);
+                    model.entry(k).or_default().push(v);
+                }
+            }
+            db.commit().unwrap();
+            if p < pieces {
+                db.seal().unwrap();
+            }
+        }
+        db.settle().unwrap();
+        let (parts, stand) = db.levels();
+        // A seal cuts its piece where the partitions' ranges meet.
+        assert_eq!(parts > 1, parted, "the premise");
+        assert_eq!(stand, pieces * parts.max(1), "the premise");
+        let h = db.reader().unwrap();
+        for from in [ORDERED, usize::MAX, 1] {
+            ORDERED_HERE.set((from, 0));
+            for (at, limit) in [(0, usize::MAX), (0, 1), (17, 7), (1_501, 900), (2_990, 50)] {
+                let at = rest_key(at);
+                let mut got = Vec::<(Vec<u8>, Vec<u8>)>::new();
+                let _in = h.entered();
+                h.scan_body::<_, true>(&at, limit, limit, |k, v| {
+                    got.push((k.to_vec(), v.to_vec()));
+                })
+                .unwrap();
+                let want = model.range(at.clone()..).take(limit);
+                let want: Vec<_> = want
+                    .flat_map(|(k, vs)| vs.iter().map(|v| (k.clone(), v.clone())))
+                    .collect();
+                assert!(got == want, "{parted} {from} {at:?} {limit}");
+            }
+            let walks = ORDERED_HERE.get().1;
+            assert_eq!(walks > 0, from != usize::MAX, "{parted}: {walks} in order");
+        }
+        ORDERED_HERE.set((ORDERED, 0));
+        drop(h);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A piece whose key does not read ends the walk that keeps its pieces in
+/// order with a failure, as it ends the one that compares them all, and
+/// never as a piece that has no key left: each byte tried of one piece's
+/// file is refused by both or by neither.
+#[test]
+fn a_scan_over_many_pieces_in_order_refuses_the_piece_that_does_not_read() {
+    use crate::db::merge::{ORDERED, ORDERED_HERE};
+    // Fewer than one rest's bytes in all, so that one walk is over them.
+    const EACH: usize = 700;
+    let opts = || Options {
+        compact: false,
+        key_check: KeyCheck::AtFirstRead,
+        one_file: false,
+        ..Options::default()
+    };
+    let name = "ordered-damaged";
+    let mut db = store_of_keys_with(name, 0, opts());
+    for p in 0..ORDERED {
+        for i in 0..EACH {
+            db.put(&rest_key((i * ORDERED + p) as u32), &[p as u8; 60]);
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+    }
+    db.settle().unwrap();
+    assert_eq!(db.levels(), (0, ORDERED), "the premise");
+    db.close().unwrap();
+    let dir = std::env::temp_dir().join(format!("supdb-next-keys-{name}-{}", std::process::id()));
+    // One piece's file, whichever: it is named by a token of its own.
+    let path = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            let name = p.file_name().unwrap().to_str().unwrap();
+            name.starts_with("x-") && !name.contains('.')
+        })
+        .expect("a piece's file");
+    let pristine = std::fs::read(&path).unwrap();
+    let mut refused = 0;
+    for at in (pristine.len() / 40..pristine.len()).step_by(pristine.len() / 20) {
+        let mut bytes = pristine.clone();
+        bytes[at] ^= 0x5a;
+        std::fs::write(&path, &bytes).unwrap();
+        let Ok(db) = Db::open(&dir, of_keys(opts())) else {
+            continue;
+        };
+        // From the first key, where the damage is met at a record whose key
+        // read, and from keys past it, where no key of the piece does.
+        for start in [0, EACH / 4, EACH / 2] {
+            let first = rest_key((start * ORDERED) as u32);
+            let said = [1, usize::MAX].map(|from| {
+                ORDERED_HERE.set((from, 0));
+                let h = db.reader().unwrap();
+                let entered = h.entered();
+                let mut n = 0;
+                let all = usize::MAX;
+                let r = h.scan_body::<_, true>(&first, all, all, |_, _| n += 1);
+                drop(entered);
+                assert_eq!(ORDERED_HERE.get().1 > 0, from == 1, "the premise");
+                r.map(|_| n).map_err(|e| e.to_string())
+            });
+            assert_eq!(said[0], said[1], "byte {at} from {start}");
+            match &said[0] {
+                Ok(n) => assert_eq!(*n, (EACH - start) * ORDERED),
+                Err(e) => {
+                    assert!(e.starts_with("segment scan read"), "{e}");
+                    refused += 1;
+                }
+            }
+        }
+        db.crash();
+    }
+    ORDERED_HERE.set((ORDERED, 0));
+    assert!(refused > 0, "the premise: a byte only a scan refuses");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A merge's walk rests at the step after its hold is asked to, between two
 /// of the rests it counts keys to.
 #[test]
@@ -1753,17 +1919,18 @@ fn store_of_keys_sealed_at(name: &str, n: u32, seal_bytes: usize) -> Db {
     store_of_keys_with(name, n, opts)
 }
 
+/// `opts` under the cipher those stores are made with.
+fn of_keys(opts: Options) -> Options {
+    Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(7)),
+        ..opts
+    }
+}
+
 fn store_of_keys_with(name: &str, n: u32, opts: Options) -> Db {
     let dir = std::env::temp_dir().join(format!("supdb-next-keys-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let mut db = Db::create(
-        &dir,
-        Options {
-            encryption: Encryption::Cipher(vault::tests::cipher(7)),
-            ..opts
-        },
-    )
-    .unwrap();
+    let mut db = Db::create(&dir, of_keys(opts)).unwrap();
     for i in 0..n {
         db.put(&rest_key(i), &i.to_le_bytes());
     }
