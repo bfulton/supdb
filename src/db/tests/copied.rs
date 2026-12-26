@@ -324,32 +324,56 @@ fn a_copy_lies_where_the_files_huge_pages_do() {
 
 /// A move of the file's mapping that the kernel refuses leaves every byte
 /// where it was read: over the copy, where the range stands, and over the
-/// file mapped again, where the kernel had taken it down.
+/// file mapped again, where the kernel had taken it down. The second in a
+/// process of its own: another test's thread could be given the range while
+/// nothing is mapped there, and the process would end as it is written to.
+/// Not under emulation, where a test starts no process of its own binary.
 #[test]
 fn a_refused_move_leaves_the_bytes_where_they_were() {
-    for hole in [false, true] {
-        let (dir, name) = a_segment(if hole { "hole" } else { "refused" });
-        let seg = open(&dir, &name).unwrap();
-        let want = whole(&seg.blob.0).unwrap();
-        let at = seg.blob.source().slice_at(0, 1).unwrap().as_ptr() as usize;
-        crate::bytes::MOVE_REFUSED.set(Some(hole));
-        seg.blob.source().file_back();
-        assert_eq!(crate::bytes::MOVE_REFUSED.take(), None, "premise");
-        assert_eq!(seg.blob.source().copied(), !hole);
-        assert_eq!(
-            seg.blob.source().slice_at(0, 1).unwrap().as_ptr() as usize,
-            at
-        );
-        assert_eq!(whole(&seg.blob.0).unwrap(), want);
-        // The next answer puts it back where the copy stood on.
-        seg.file_back();
-        assert!(!seg.copied() && !seg.blob.source().copied());
-        #[cfg(not(supdb_emulated))]
-        assert!(lies_in(at as *const u8, &dir));
-        assert_eq!(whole(&seg.blob.0).unwrap(), want);
-        drop(seg);
-        let _ = std::fs::remove_dir_all(&dir);
+    const ALONE: &str = "SUPDB_TEST_REFUSED_ALONE";
+    if std::env::var_os(ALONE).is_some() {
+        return a_refused_move(true);
     }
+    a_refused_move(false);
+    if cfg!(supdb_emulated) {
+        return;
+    }
+    let name = "db::copied::a_refused_move_leaves_the_bytes_where_they_were";
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads=1", "--nocapture"])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && text.contains("1 passed"),
+        "in a process of its own: {}: {text}",
+        out.status
+    );
+}
+
+fn a_refused_move(hole: bool) {
+    let (dir, name) = a_segment(if hole { "hole" } else { "refused" });
+    let seg = open(&dir, &name).unwrap();
+    let want = whole(&seg.blob.0).unwrap();
+    let at = seg.blob.source().slice_at(0, 1).unwrap().as_ptr() as usize;
+    crate::bytes::MOVE_REFUSED.set(Some(hole));
+    seg.blob.source().file_back();
+    assert_eq!(crate::bytes::MOVE_REFUSED.take(), None, "premise");
+    assert_eq!(seg.blob.source().copied(), !hole);
+    assert_eq!(
+        seg.blob.source().slice_at(0, 1).unwrap().as_ptr() as usize,
+        at
+    );
+    assert_eq!(whole(&seg.blob.0).unwrap(), want);
+    // The next answer puts it back where the copy stood on.
+    seg.file_back();
+    assert!(!seg.copied() && !seg.blob.source().copied());
+    #[cfg(not(supdb_emulated))]
+    assert!(lies_in(at as *const u8, &dir));
+    assert_eq!(whole(&seg.blob.0).unwrap(), want);
+    drop(seg);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The sync of a seal's names, on its own thread or, where the system
