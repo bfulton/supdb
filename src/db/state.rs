@@ -3102,8 +3102,8 @@ impl<T> RetireList<T> {
 
     /// An item's bytes counted (`RetireList::weight`), ahead of its push:
     /// with it from here on where an item before it that keeps the same thing
-    /// has them counted already (`RetireList::counted_by`), and as waiting for a
-    /// pin again where that one was handed over.
+    /// has them counted already (`RetireList::counted_by`), and as waiting
+    /// for a pin again where that one was handed over.
     #[inline]
     fn weigh(&self, item: &T) {
         let bytes = (self.weight)(item);

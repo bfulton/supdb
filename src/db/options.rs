@@ -99,10 +99,11 @@ impl std::fmt::Debug for CreateSeam {
 /// refuses the open, with the store as it was. Under `AtOpen` and
 /// `AtFirstRead` it also reads whole, as above, each segment that the older
 /// of the manifest's two slots does not name, where that slot still leads to
-/// the store another way, by the log or by a merge's inputs, as a crash may
-/// leave it. Of a store closed in order it leads nowhere, and no segment is
-/// read whole: a damaged value block is answered at its reads. Under `Never`
-/// none is read whole.
+/// the store another way, as a crash may leave it: by the log, or by a
+/// merge's inputs, in one file their bytes still at the places it lists. Of a
+/// store closed in order it leads nowhere, and no segment is read whole: a
+/// damaged value block is answered at its reads. Under `Never` none is read
+/// whole.
 ///
 /// A merge verifies its inputs' sections
 /// whatever this says: damage a read passed over is refused where a merge
@@ -125,18 +126,19 @@ pub enum KeyCheck {
     #[default]
     AtOpen,
     /// Each piece at the first read that touches it, through the segment's
-    /// reader (`blob::Blob::check_as_read`), and the pieces the open
-    /// itself reads at the open: a segment's header, its first key and its
-    /// last. A segment whose first or last key lies in a piece that fails
-    /// its word refuses the open. A read that meets a piece that fails its
-    /// word is answered with the damage, and so is every read of the store
-    /// after it until the store is opened again, since a piece that failed
-    /// stays failed; the read does not answer from the damaged bytes, nor
-    /// take them for an absent key. A level-0 piece's Bloom is taken from its ordered index, where
-    /// a store that checks so writes it; one whose index carries none that
-    /// checks out is opened verified, as `AtOpen` opens it. So is every
-    /// segment by the one open that takes a store of an older version and
-    /// writes its manifest anew. The ordered indexes are checked at the open under every setting.
+    /// reader (`blob::Blob::check_as_read`), and the pieces the open itself
+    /// reads at the open: a segment's header, its first key and its last. A
+    /// segment whose first or last key lies in a piece that fails its word
+    /// refuses the open. A read that meets a piece that fails its word is
+    /// answered with the damage, and so is every read of the store after it
+    /// until the store is opened again, since a piece that failed stays
+    /// failed; the read does not answer from the damaged bytes, nor take them
+    /// for an absent key. A level-0 piece's Bloom is taken from its ordered
+    /// index, where a store that checks so writes it; one whose index carries
+    /// none that checks out is opened verified, as `AtOpen` opens it. So is
+    /// every segment by the one open that takes a store of an older version
+    /// and writes its manifest anew. The ordered indexes are checked at the
+    /// open under every setting.
     AtFirstRead,
     /// Never, but by an open that has to compose a segment's ordered index
     /// again, which verifies the section it takes the keys from, as the one

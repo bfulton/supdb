@@ -2995,8 +2995,8 @@ mod store_format {
     }
 
     /// Where the newest slot marks a name pending the open is refused in
-    /// words and leaves every file, whether the other marks none, marks one too or
-    /// is empty.
+    /// words and leaves every file, whether the other marks none, marks one
+    /// too or is empty.
     #[test]
     fn a_newest_slot_that_marks_a_name_pending_is_refused() {
         let (d, m) = a_store("format-pending");
