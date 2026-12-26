@@ -42,7 +42,7 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   form files through a rewrite that no scan reads, and in the level ones it does
   not; which of the two costs the reads is not shown. The README's table still
   has the older rows' figure, which goes out with them. Done when what costs
-  them is named by a count, and the reads and tails are level with
+  the reads is named by a count, and they and the tails are level with
   `supdb-nocache`'s in two sittings.
 - **An open that reads what it needs.** An open after a crash is slower than
   LMDB's at every size, by about a hundred times at three million keys after
