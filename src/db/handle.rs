@@ -1276,7 +1276,9 @@ pub struct Db {
     pub(super) mem_handed: Option<std::sync::Arc<MemTable>>,
     /// When the writer last came out of its look for room before a freeze:
     /// what the time a seal's pieces take the merges is counted from
-    /// (`PiecesOwed`).
+    /// (`PiecesOwed`). A handed tail's freeze (`take_fresh_mem`) leaves it, so
+    /// the seal after one is counted from the look before and owes less time;
+    /// the count of pieces it stops at is the same.
     pub(super) seal_handed: Option<std::time::Instant>,
     /// The reads the writer last counted, scans and point reads, and
     /// whether none came between that look and the one before: a stretch

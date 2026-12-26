@@ -2520,14 +2520,20 @@ fn a_commit_fills_nothing_into_a_rooms_cache_that_is_full() {
     for i in (0..N).step_by(50) {
         db.put(&rest_key(i), &val(i, 1));
     }
-    let (was, put) = (counts(), pager::put_here());
+    let here = || (pager::put_here(), pager::reads_here());
+    let (was, (put, (read, (looks, _)))) = (counts(), here());
     db.commit().unwrap();
+    let (put_now, (read_now, (n, at))) = here();
     let now = counts();
     assert!(pager.pressed(), "premise: full through the commit");
     assert_eq!(
-        pager::put_here(),
+        put_now,
         put,
-        "bytes this thread read for a form's sake"
+        "bytes this thread put there for a form's sake, {} chunks read and \
+         the rest files written; looks that found the cache not full: {}, the \
+         last [budget, held, could be given back] {at:?}",
+        read_now - read,
+        n - looks
     );
     assert_eq!(now.breaths, was.breaths, "waits");
     assert_eq!(now.given_up, was.given_up + 1);
