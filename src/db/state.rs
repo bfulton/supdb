@@ -3659,6 +3659,17 @@ thread_local! {
     pub(super) static REFUSE_AT_MAKING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
+/// A test's look at what is counted as a form is retired (`AT_RETIRED`).
+#[cfg(test)]
+pub(super) type AtRetired = Option<Box<dyn Fn(&Shared)>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Called on this thread past each form it retires.
+    pub(super) static AT_RETIRED: std::cell::RefCell<AtRetired> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// A test's look at the trim owed (`AT_TRIM_OWED`, `AT_TRIM_LOOKED`).
 #[cfg(test)]
 pub(super) type AtTrim = Option<Box<dyn Fn(&Shared)>>;

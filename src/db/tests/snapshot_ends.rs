@@ -3773,3 +3773,43 @@ fn a_form_retired_twice_is_counted_until_the_last_is_freed() {
     drop(sh);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The writer's cache given up is out of its count before what a state or a
+/// reader keeps of it is counted as that: whoever sums the store's bytes
+/// meanwhile, on another thread, finds no form in both.
+#[test]
+fn a_cache_given_up_is_never_counted_beside_what_is_kept_of_it() {
+    let (dir, mut db) = published("snapshot-ends-given-up", inline());
+    let r = db.reader().unwrap();
+    sees_all(&r);
+    for i in (0..4000u32).step_by(7) {
+        db.put(&i.to_be_bytes(), &[2; 100]);
+    }
+    db.commit().unwrap();
+    db.sweep_retired_forms();
+    let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed);
+    let op = db.op();
+    let before = ld(&db.shared.own().writers);
+    assert!(
+        before > 0 && ld(&db.shared.own().forms_kept) == 0,
+        "premise"
+    );
+    let most = std::rc::Rc::new(std::cell::Cell::new((0, 0)));
+    AT_RETIRED.set(Some(Box::new({
+        let most = most.clone();
+        move |sh: &Shared| {
+            let own = sh.own();
+            let (n, was) = most.get();
+            most.set((n + 1, was.max(ld(&own.writers) + ld(&own.forms_kept))));
+        }
+    })));
+    db.drop_blocks();
+    AT_RETIRED.set(None);
+    let (n, most) = most.get();
+    assert!(n > 0 && most > 0, "premise: published, and retired");
+    assert!(most <= before, "{most} bytes counted of {before}");
+    drop(op);
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
