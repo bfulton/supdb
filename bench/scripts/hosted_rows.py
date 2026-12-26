@@ -59,7 +59,7 @@ REPO = "bfulton/supdb"
 # The second is the name under `ci`, before `main.yml`.
 ARTIFACTS = ("perf-record-", "quick-row-")
 ROW = re.compile(r"quick/(\d{8}T\d{6}Z-[0-9a-f]{7}\.json)")
-# A quick row is under a megabyte; a member far past that is no row.
+# A member past this is no row, refused before it is read into memory.
 LARGEST = 64 << 20
 # The requests read for one that the series holds a row of.
 REQUESTS = 30

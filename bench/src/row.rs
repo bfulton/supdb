@@ -335,6 +335,89 @@ pub const KILLED_DIR: &str = "killed";
 /// (`bench run --passes`), beside `<scale>/` too.
 pub const PASSES_DIR: &str = "passes";
 
+/// JSON with a line for each field of the outermost object and for each entry
+/// of a list that is such a field, and no space within one.
+#[derive(Default)]
+struct Lines {
+    /// The lists and objects open.
+    depth: usize,
+    /// Whether the innermost one open holds anything yet.
+    held: bool,
+}
+
+impl Lines {
+    fn open<W: ?Sized + io::Write>(&mut self, to: &mut W, with: &[u8]) -> io::Result<()> {
+        self.depth += 1;
+        self.held = false;
+        to.write_all(with)
+    }
+
+    fn entry<W: ?Sized + io::Write>(
+        &self,
+        to: &mut W,
+        first: bool,
+        lines: usize,
+    ) -> io::Result<()> {
+        if !first {
+            to.write_all(b",")?;
+        }
+        if self.depth <= lines {
+            to.write_all(b"\n")?;
+        }
+        Ok(())
+    }
+
+    fn close<W: ?Sized + io::Write>(
+        &mut self,
+        to: &mut W,
+        with: &[u8],
+        lines: usize,
+    ) -> io::Result<()> {
+        if self.held && self.depth <= lines {
+            to.write_all(b"\n")?;
+        }
+        self.depth -= 1;
+        to.write_all(with)
+    }
+}
+
+impl serde_json::ser::Formatter for Lines {
+    fn begin_array<W: ?Sized + io::Write>(&mut self, to: &mut W) -> io::Result<()> {
+        self.open(to, b"[")
+    }
+    fn begin_array_value<W: ?Sized + io::Write>(
+        &mut self,
+        to: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        self.entry(to, first, 2)
+    }
+    fn end_array_value<W: ?Sized + io::Write>(&mut self, _: &mut W) -> io::Result<()> {
+        self.held = true;
+        Ok(())
+    }
+    fn end_array<W: ?Sized + io::Write>(&mut self, to: &mut W) -> io::Result<()> {
+        self.close(to, b"]", 2)
+    }
+    fn begin_object<W: ?Sized + io::Write>(&mut self, to: &mut W) -> io::Result<()> {
+        self.open(to, b"{")
+    }
+    fn begin_object_key<W: ?Sized + io::Write>(
+        &mut self,
+        to: &mut W,
+        first: bool,
+    ) -> io::Result<()> {
+        self.entry(to, first, 1)
+    }
+    fn end_object_value<W: ?Sized + io::Write>(&mut self, _: &mut W) -> io::Result<()> {
+        self.held = true;
+        Ok(())
+    }
+    fn end_object<W: ?Sized + io::Write>(&mut self, to: &mut W) -> io::Result<()> {
+        self.close(to, b"}", 1)
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Row {
     /// When the run started, `YYYYMMDDThhmmssZ`.
@@ -495,8 +578,7 @@ impl Row {
         };
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(self.file_name());
-        let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
-        std::fs::write(&path, text + "\n")?;
+        std::fs::write(&path, self.text()?)?;
         for other in [series, killed, some] {
             if other == dir {
                 continue;
@@ -508,6 +590,17 @@ impl Row {
             }
         }
         Ok(path)
+    }
+
+    /// The row as its file holds it: a line a field, and in a list a line an
+    /// entry, so that two rows differ by measurement and a sample costs no
+    /// line of its own (`Lines`).
+    fn text(&self) -> io::Result<Vec<u8>> {
+        let mut text = Vec::new();
+        let mut to = serde_json::Serializer::with_formatter(&mut text, Lines::default());
+        self.serialize(&mut to)?;
+        text.push(b'\n');
+        Ok(text)
     }
 
     pub fn read(path: &Path) -> io::Result<Row> {
@@ -827,6 +920,43 @@ mod tests {
             "x86_64/intel-r-xeon-r-processor-2.80ghz/4c/16g/firecracker"
         );
         assert_eq!(back.machine.read_ahead_kb, Some(128));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A row's file holds a line a measurement, whatever its samples, and a
+    /// line a field, and reads back as the row; one written with a line a
+    /// sample, as rows before were, reads back as the same.
+    #[test]
+    fn a_rows_file_holds_a_line_a_measurement() {
+        let mut row = bare();
+        let mut next = row.measurements[0].clone();
+        next.quantity = "a \"quoted\", [listed] {name}".into();
+        next.samples = (0..40).map(|i| f64::from(i) / 7.0).collect();
+        row.measurements.push(next);
+        row.left_out = vec![("lmdb".into(), "why\nnot".into())];
+        let dir = std::env::temp_dir().join(format!("supdb-bench-lines-{}", std::process::id()));
+        for measured in [2, 0] {
+            row.measurements.truncate(measured);
+            let path = row.write(&dir).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let lines: Vec<&str> = text.lines().map(|l| l.trim_end_matches(',')).collect();
+            for m in &row.measurements {
+                let line = serde_json::to_string(m).unwrap();
+                assert_eq!(lines.iter().filter(|l| **l == line).count(), 1, "{text}");
+            }
+            let whole = serde_json::to_value(&row).unwrap();
+            // The object's two lines, a line a field, and of the two lists
+            // one an entry and one for the end of each that holds any.
+            let entries = measured + usize::from(measured > 0) + 2;
+            assert_eq!(lines.len(), 2 + whole.as_object().unwrap().len() + entries);
+            assert!(text.ends_with("\n}\n") && !text.contains("\n "), "{text}");
+            let same = || serde_json::to_value(Row::read(&path).unwrap()).unwrap() == whole;
+            assert!(same(), "{text}");
+            let before = serde_json::to_string_pretty(&row).unwrap();
+            assert!(before.lines().count() > lines.len());
+            std::fs::write(&path, before).unwrap();
+            assert!(same(), "the form with a line a sample");
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
