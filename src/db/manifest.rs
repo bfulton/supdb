@@ -590,8 +590,8 @@ pub(super) fn manifest_of_version_1(dir: &Path, buf: &[u8]) -> Result<()> {
 }
 /// A bit of the flag byte behind each name in a version-3 body: the segment
 /// was named before it was durable, as an option of 0.1.0's, off there, had
-/// it. No slot this release writes marks a name, and an open passes over one
-/// that does (`Manifest::pending`).
+/// it. No slot this release writes marks a name, and an open refuses where the
+/// newest one does (`Manifest::pending`).
 pub(super) const MANIFEST_PENDING: u8 = 1;
 /// The two slot files a publish writes in place. Which one a publish
 /// writes is chosen by durability, not by its sequence: never the slot
@@ -2983,24 +2983,18 @@ mod store_format {
         let _ = std::fs::remove_dir_all(&c);
     }
 
-    /// A slot that marks a name pending is no store: the open takes the one
-    /// before it, with the log that slot still needed, and writes over the
-    /// one it passed; and where the slot before it marks one too, or there
-    /// is none, the open is refused in words and leaves every file.
+    /// Where the newest slot marks a name pending the open is refused in
+    /// words and leaves every file, whether the other marks none, marks one too or
+    /// is empty.
     #[test]
-    fn a_slot_that_marks_a_name_pending_is_passed_over() {
+    fn a_newest_slot_that_marks_a_name_pending_is_refused() {
         let (d, m) = a_store("format-pending");
         let mut db = Db::open(&d, Options::default()).unwrap();
         db.append(b"in the log", b"v");
         db.commit().unwrap();
         db.crash();
-        let m = manifest_read_all(&d)
-            .unwrap()
-            .0
-            .swap_remove(0)
-            .seq
-            .max(m.seq);
         let slots = manifest_read_all(&d).unwrap().0;
+        assert!(slots[0].seq >= m.seq, "premise: the newest");
         let taken = &slots[0];
         assert!(
             !taken.names.is_empty(),
@@ -3018,30 +3012,17 @@ mod store_format {
                 &names,
             ))
         };
-        let other = d.join(MANIFEST_SLOTS[1 - taken.slot]);
-        std::fs::write(&other, image(m + 1)).unwrap();
-        let read = manifest_read_all(&d).unwrap().0;
-        assert!(
-            read[0].pending && read[0].seq == m + 1,
-            "premise: the newest marks one"
-        );
-        let db = Db::open(&d, Options::default()).unwrap();
-        assert_eq!(db.count(b"in the log").unwrap(), 1);
-        assert_eq!(db.count(b"k00999").unwrap(), 1);
-        db.crash();
-        let read = manifest_read_all(&d).unwrap().0;
-        assert!(
-            read.iter().all(|m| !m.pending),
-            "the slot passed over stands"
-        );
-        let newest = read[0].seq;
-        for (slot, seq) in [(0, newest + 1), (1, newest + 2)] {
-            std::fs::write(d.join(MANIFEST_SLOTS[slot]), image(seq)).unwrap();
-        }
-        for alone in [false, true] {
-            if alone {
-                std::fs::write(d.join(MANIFEST_SLOTS[0]), b"").unwrap();
+        let [this, other] = [taken.slot, 1 - taken.slot].map(|s| d.join(MANIFEST_SLOTS[s]));
+        std::fs::write(&other, image(taken.seq + 1)).unwrap();
+        for older in [None, Some(image(taken.seq)), Some(Vec::new())] {
+            if let Some(b) = older {
+                std::fs::write(&this, b).unwrap();
             }
+            let read = manifest_read_all(&d).unwrap().0;
+            assert!(
+                read[0].pending && read[0].seq == taken.seq + 1,
+                "premise: the newest marks one"
+            );
             let before = the_directory(&d);
             let e = Db::open(&d, Options::default()).err().expect("refused");
             assert_eq!(e.kind(), crate::ErrorKind::Unsupported, "{e}");
@@ -3058,12 +3039,12 @@ mod store_format {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// An open that would pass over a marked slot, and write over it, walks
-    /// the log first: a log it cannot take is refused with that slot and
-    /// every other file as found.
+    /// An open that would write over a slot of an older version walks the
+    /// log first: a log it cannot take is refused with that slot and every
+    /// other file as found.
     #[test]
-    fn a_log_no_open_can_take_is_refused_with_the_marked_slot_left() {
-        let (d, _) = a_store("format-pending-log");
+    fn a_log_no_open_can_take_is_refused_with_an_older_versions_slot_left() {
+        let (d, _) = a_store("format-older-log");
         let mut db = Db::open(&d, Options::default()).unwrap();
         for i in 0..100u32 {
             db.append(format!("in the log {i}").as_bytes(), &[7; 200]);
@@ -3071,15 +3052,7 @@ mod store_format {
         }
         db.crash();
         let taken = manifest_read_all(&d).unwrap().0.swap_remove(0);
-        let mut names = taken.names.clone();
-        names.push("seg-00009999-0000000000009999.sup".to_string());
-        let slot = marked(manifest_encode(
-            taken.seq + 1,
-            taken.covered + 1,
-            taken.needs_log,
-            taken.says(),
-            &names,
-        ));
+        let slot = manifest_encode_as(taken.seq + 1, taken.covered, &taken.names, Some(2));
         std::fs::write(d.join(MANIFEST_SLOTS[1 - taken.slot]), slot).unwrap();
         // The first page of frames, whose commits the later pages' headers
         // name.
