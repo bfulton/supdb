@@ -2735,6 +2735,7 @@ pub fn run(
                 let outcome = if plan.fresh_process {
                     pass_in_child(arm, &dir, size, rep, map_gb, plan)?
                 } else {
+                    crate::duet::place_sink(arm, rep);
                     PassOutcome::Done(Box::new(one_pass(
                         arm, &dir, size, map_gb, plan, &payload, None,
                     )?))
@@ -5519,6 +5520,7 @@ pub fn one_pass_child(spec_path: &Path) -> Result<(), String> {
     };
     let room = spec.plan.bound.as_ref().and_then(|b| b.room_above());
     blocks_watch(&spec.arm, spec.rep);
+    crate::duet::place_sink(&spec.arm, spec.rep);
     let payload = Payload::new(spec.plan.value_size, spec.plan.compress, 0xE1);
     let seam = std::env::var(KILL_AFTER).ok();
     let trace = PhaseTrace::new(&spec.dir, &spec.arm, spec.rep, seam.as_deref());
@@ -8218,6 +8220,7 @@ pub fn ab(
             let outcome = if plan.fresh_process {
                 pass_in_child(arm, &dir, size, rep, map_gb, plan)?
             } else {
+                crate::duet::place_sink(arm, rep);
                 PassOutcome::Done(Box::new(one_pass(
                     arm, &dir, size, map_gb, plan, &payload, None,
                 )?))
