@@ -1035,6 +1035,7 @@ fn a_form_is_taken_by_the_words_that_vouch_for_it() {
         rent_keys: 0,
         heavy: false,
         short: false,
+        counted_by: CountedBy::new(),
     }));
     // The table's position, whether it is complete, the block's form and
     // the form's position; and whether it is taken.
@@ -2039,12 +2040,16 @@ fn a_form_the_writer_lets_go_of_is_retired_once() {
         db.convert_settled(0, 2, t);
         assert!(matches!(t.slots[2].as_deref(), Some(Cached::Block(_))));
         assert_eq!(sh.own().forms_over.load(AtomicOrdering::Relaxed), bytes);
-        // One the state publishes no more, held by a reader's walk.
+        // One the state publishes no more, held by a reader's walk: retired
+        // by the mark that replaced it, and again as the writer lets go of
+        // it, and counted once.
         let walked = t.slots[3].clone().unwrap();
+        let (before, len) = (kept(), sh.retired_forms.len());
         db.publish_marker(0, 3);
-        let before = kept();
+        assert_eq!(kept(), before + db.fbytes(&walked), "marked");
         db.unlist(0, 3, t);
         assert_eq!(kept(), before + db.fbytes(&walked), "unlisted");
+        assert_eq!(sh.retired_forms.len(), len + 2, "premise: twice");
     }
     db.drop_blocks();
     assert_eq!(sh.own().forms_over.load(AtomicOrdering::Relaxed), 0);
@@ -3010,6 +3015,7 @@ fn form_retired(sh: &Shared, bytes: usize) {
         rent_keys: 0,
         heavy: false,
         short: false,
+        counted_by: CountedBy::new(),
     }));
     let form = Box::into_raw(Box::new(CanonicalForm { form, bytes, at: 0 }));
     let list = &sh.retired_forms;
@@ -3627,4 +3633,183 @@ fn what_is_handed_over_is_counted_past_its_free() {
     let out = OUT.take();
     assert!(out.len() == 3 && out.iter().all(|n| *n > 0), "{out:?}");
     assert_eq!(list.given_len.load(AtomicOrdering::Relaxed), 0);
+}
+
+/// Forms given up while the state their pass reads is replaced by one that
+/// carries them are retired from both, and are counted once: what the first
+/// retirement added is all the second leaves, and it comes off once.
+#[test]
+fn a_form_two_states_publish_is_counted_once_given_up() {
+    let (dir, mut db) = published("snapshot-ends-carried", inline());
+    let r = db.reader().unwrap();
+    sees_all(&r);
+    for i in (0..4000u32).step_by(7) {
+        db.put(&i.to_be_bytes(), &[2; 100]);
+    }
+    db.commit().unwrap();
+    sees_all(&db);
+    db.put(&5u32.to_be_bytes(), &[2; 100]);
+    db.commit().unwrap();
+    let sh = db.shared.clone();
+    let kept = || sh.retired_forms.bytes.load(AtomicOrdering::Relaxed);
+    db.sweep_retired_forms();
+    assert_eq!(kept(), 0, "premise: nothing waits");
+    let op = db.op();
+    let first = sh.state.load(AtomicOrdering::Acquire);
+    // SAFETY: pinned.
+    let mem = unsafe { &*first }.mem.clone();
+    db.set_mem_with(mem, true);
+    let second = sh.state.load(AtomicOrdering::Acquire);
+    // SAFETY: both pinned, by the operation.
+    let bytes = |p: *mut State| unsafe { &*p }.forms_bytes.load(AtomicOrdering::Relaxed);
+    let stood = bytes(first);
+    assert!(first != second && stood > 0, "premise: a second state");
+    assert_eq!(bytes(second), stood, "premise: which carries the forms");
+    db.r.held.store(first, AtomicOrdering::Relaxed);
+    db.drop_blocks();
+    assert_eq!((bytes(first), kept()), (0, stood));
+    db.r.held.store(second, AtomicOrdering::Relaxed);
+    db.retract_published();
+    assert_eq!((bytes(second), kept()), (0, stood), "the same forms");
+    drop(op);
+    drop(r);
+    swept(&sh, &sh.retired_forms);
+    assert_eq!(kept(), 0, "and off as often as on");
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A form retired twice is counted until the last retirement of it is freed,
+/// whether the first is held as the second comes, waits for the trim thread
+/// or is gone; and what a pin is said to hold of it is its bytes once.
+#[test]
+fn a_form_retired_twice_is_counted_until_the_last_is_freed() {
+    let (dir, db) = fixture("snapshot-ends-twice", threaded());
+    let sh = db.shared.clone();
+    let list = &sh.retired_forms;
+    let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed);
+    let counts = || (ld(&list.bytes), ld(&list.held), ld(&list.given_bytes));
+    let bytes = FREED_HERE;
+    let retire = |form: &std::sync::Arc<Cached>| {
+        let form = form.clone();
+        let form = Box::into_raw(Box::new(CanonicalForm { form, bytes, at: 0 }));
+        list.push(REACHED_OPEN, sh.readers.bump(), RetiredForm(form));
+    };
+    let pinned = || {
+        let slot = sh.readers.claim().unwrap();
+        sh.readers.pin(slot);
+        slot
+    };
+    let unpinned = |slot| {
+        sh.readers.unpin(slot);
+        sh.readers.release(slot);
+    };
+    let forms = || {
+        [
+            Cached::Block(CachedBlock::default()),
+            Cached::Sparse(SparseBlock::default()),
+            Cached::Wide(WideBlock::default()),
+        ]
+    };
+    // A form the thread is handed, for it to stand at the hold.
+    form_swept(&sh, FREED_HERE);
+    crate::bytes::wait_for("the first", || counts() == (0, 0, 0));
+    for (i, form) in forms().into_iter().enumerate() {
+        // Both held by one pin, and then by none.
+        let form = std::sync::Arc::new(form);
+        let slot = pinned();
+        retire(&form);
+        retire(&form);
+        list.sweep(&sh.readers);
+        assert_eq!(counts(), (bytes, bytes, 0), "form {i}: held");
+        // A copy of it is another form.
+        let copy = std::sync::Arc::new((*form).clone());
+        retire(&copy);
+        list.sweep(&sh.readers);
+        assert_eq!(counts(), (2 * bytes, 2 * bytes, 0), "form {i}: a copy");
+        unpinned(slot);
+        swept(&sh, list);
+        crate::bytes::wait_for("the frees", || counts() == (0, 0, 0));
+
+        // The first freed, the second held by a pin that came between them.
+        let early = pinned();
+        retire(&form);
+        let late = pinned();
+        retire(&form);
+        unpinned(early);
+        crate::bytes::wait_for("the first gone", || {
+            list.sweep(&sh.readers);
+            list.len() == 1 && list.given_len.load(AtomicOrdering::Relaxed) == 0
+        });
+        assert_eq!(counts(), (bytes, bytes, 0), "form {i}: the second's");
+        unpinned(late);
+        swept(&sh, list);
+        crate::bytes::wait_for("the second", || counts() == (0, 0, 0));
+
+        // Two handed over together as a third comes, with another form that
+        // makes them dear enough to be.
+        hold_frees(&sh, true);
+        retire(&form);
+        retire(&form);
+        retire(&copy);
+        drop(copy);
+        swept(&sh, list);
+        assert_eq!(counts(), (2 * bytes, 0, 2 * bytes), "form {i}: handed");
+        let slot = pinned();
+        retire(&form);
+        list.sweep(&sh.readers);
+        assert_eq!(
+            counts(),
+            (2 * bytes, bytes, bytes),
+            "form {i}: a pin's again"
+        );
+        hold_frees(&sh, false);
+        crate::bytes::wait_for("the thread's", || counts() == (bytes, bytes, 0));
+        unpinned(slot);
+        swept(&sh, list);
+        crate::bytes::wait_for("all of it", || counts() == (0, 0, 0));
+    }
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The writer's cache given up is out of its count before what a state or a
+/// reader keeps of it is counted as that: whoever sums the store's bytes
+/// meanwhile, on another thread, finds no form in both.
+#[test]
+fn a_cache_given_up_is_never_counted_beside_what_is_kept_of_it() {
+    let (dir, mut db) = published("snapshot-ends-given-up", inline());
+    let r = db.reader().unwrap();
+    sees_all(&r);
+    for i in (0..4000u32).step_by(7) {
+        db.put(&i.to_be_bytes(), &[2; 100]);
+    }
+    db.commit().unwrap();
+    db.sweep_retired_forms();
+    let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed);
+    let op = db.op();
+    let before = ld(&db.shared.own().writers);
+    assert!(
+        before > 0 && ld(&db.shared.own().forms_kept) == 0,
+        "premise"
+    );
+    let most = std::rc::Rc::new(std::cell::Cell::new((0, 0)));
+    AT_RETIRED.set(Some(Box::new({
+        let most = most.clone();
+        move |sh: &Shared| {
+            let own = sh.own();
+            let (n, was) = most.get();
+            most.set((n + 1, was.max(ld(&own.writers) + ld(&own.forms_kept))));
+        }
+    })));
+    db.drop_blocks();
+    AT_RETIRED.set(None);
+    let (n, most) = most.get();
+    assert!(n > 0 && most > 0, "premise: published, and retired");
+    assert!(most <= before, "{most} bytes counted of {before}");
+    drop(op);
+    drop(r);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
