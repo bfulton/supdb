@@ -799,7 +799,7 @@ A reader that addresses every region by its offset also reads these shapes. A st
 | Shape | Layout |
 |---|---|
 | Blocks first | Superblock page, blocks, zero pad to 8, block table, zero pad to 8, key section. The key section is then header, hash table, directory, fence, records, row. |
-| Head reserve | Bytes `[4096, key_off)` hold the block table at 4096 (then `blk_off` is 4096; extension words 10 and 11), then, each at the next multiple of 8, copies of the checksum row (word 15), the fence span (words 12 to 14) and the directory (words 16 and 17). Section 6.2 gives each word. A copy that does not fit is left out, and its words are 0. |
+| Head reserve | Bytes `[4096, key_off)` hold the block table at 4096 (then `blk_off` is 4096; extension words 10 and 11), then, each at the next multiple of 8, copies of the checksum row (word 15), the fence span (words 12 to 14) and the directory (words 16 and 17). Section 6.2 gives each word. A copy that does not fit is left out, and its words are 0. A reader that holds the section whole holds each copy to the section and does not read the copy's checksum; one that fetches by range holds a copy to its checksum, where it has one, and does not read what the copy stands for. |
 | Double directory | `dir_cap` ≠ 0: two directories of `dir_cap` words at `dir_off` and `dir_off + 4·dir_cap`. `dir_state`'s high 32 bits name the live one's offset, and its low 32 bits the live key count. |
 
 ### 6.14 Worked example

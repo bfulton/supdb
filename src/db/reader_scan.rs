@@ -1423,6 +1423,14 @@ impl Reader {
             if allow != usize::MAX {
                 put(&mut out, "room_piece_allow_n", allow as u64);
             }
+            // What two merges give back, about, and what a piece takes them
+            // (`Room::merged`).
+            put(
+                &mut out,
+                "room_piece_gives_n",
+                room.merged_pieces.load(AtomicOrdering::Relaxed),
+            );
+            put(&mut out, "room_piece_took_ns_n", room.piece_ns());
             put(&mut out, "room_piece_bytes_n", room.piece_estimate());
             put(&mut out, "room_piece_const_n", room.piece_bytes);
             put(&mut out, "room_pieces_n", pieces_standing(&st.segs) as u64);
