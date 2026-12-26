@@ -1490,6 +1490,13 @@ Work on what holds the engine, not on the engine itself.
   other build inlined a function, on loop-head padding, and on a renamed type.
   Done when declared groups are held to their net and padding is left out, each
   with a red input, and a tree that pays nothing reads green.
+- **A change to the suite's own code on a counted path has no way through.**
+  `scripts/cost.sh` counts nothing where the suite's per-operation code (its
+  list `ITEMS`) differs between the base and the head, since the count would be
+  the suite's and the engine's together. On `main` the base is the last commit
+  that passed and does not move while the count is red, so a real change of that
+  code stays red for good. Done when such a change has a way through that still
+  counts the engine, with a red input for an engine that got dearer beside it.
 - **A count that moves with its source unchanged.** `Reader::patch_block`
   counts one instruction a call more in `land` with its source and its
   callees' the same. Done when a bisect of the branch against `283d193e` names
