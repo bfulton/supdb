@@ -265,8 +265,8 @@ fn a_pass_asked_leaves_its_walks(name: &str, opts: Options) {
             .collect::<Vec<_>>()
     };
     let in_piece: Vec<Vec<u8>> = (0..piece.blob.keys()).map(|r| read_key(piece, r)).collect();
-    type Walk<'a> = &'a dyn Fn(&Reader) -> Result<Vec<u32>>;
-    let walks: [(&str, Walk, Vec<u32>); 2] = [
+    type BoundsWalk<'a> = &'a dyn Fn(&Reader) -> Result<Vec<u32>>;
+    let walks: [(&str, BoundsWalk, Vec<u32>); 2] = [
         (
             "piece",
             &of_piece,

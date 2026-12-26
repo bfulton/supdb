@@ -4261,6 +4261,9 @@ mod tests {
         on_disk: bool,
         log: Vec<Rec>,
         checker: Checker,
+        /// What `model_raw` last said, and of what: a cell stands still for
+        /// hours of steps, and the model is a search.
+        raw_said: std::cell::Cell<Option<([u64; 3], f64)>>,
     }
 
     impl Sim {
@@ -4299,7 +4302,18 @@ mod tests {
                 on_disk: false,
                 log: Vec::new(),
                 checker: Checker::default(),
+                raw_said: Default::default(),
             }
+        }
+
+        fn model_raw(&self, budget: u64, hash: u64, records: u64) -> f64 {
+            let of = [budget, hash, records];
+            if let Some((_, said)) = self.raw_said.get().filter(|was| was.0 == of) {
+                return said;
+            }
+            let said = model_raw(budget, hash, records);
+            self.raw_said.set(Some((of, said)));
+            said
         }
 
         fn model(&self) -> Model {
@@ -4309,7 +4323,7 @@ mod tests {
             Model {
                 phi_raw: self
                     .phi_raw_override
-                    .unwrap_or_else(|| model_raw(b, c.hash, c.records)),
+                    .unwrap_or_else(|| self.model_raw(b, c.hash, c.records)),
                 phi_z,
                 phi_z_scan: phi_z.map(|z| z * c.scan_pages),
                 refault_rate: c.neighbours + self.own_refaults as f64 / S1_PERIOD.as_secs_f64(),

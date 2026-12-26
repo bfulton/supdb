@@ -58,6 +58,8 @@ use std::io::{ErrorKind, Result, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
 
 /// The token the stride form's two borrows of a mapping take, made in this
 /// module alone (its constructor is `pub(in crate::db::zfile)`), so that
@@ -11016,6 +11018,9 @@ pub struct ZInject {
     /// room's reading: the reading fed back with what the store's own
     /// seals make (`set_room_piece`).
     pub room_piece: AtomicU64,
+    /// What a piece takes the merges, nanoseconds, in the writer's waits;
+    /// `u64::MAX` as measured (`set_piece_ns`).
+    pub piece_ns: AtomicU64,
     /// The margin of the budget set (`set_margin`).
     pub margin: AtomicU64,
 }
@@ -11048,6 +11053,7 @@ impl Default for ZInject {
             room_others: AtomicU64::new(0),
             room_kernel: AtomicU64::new(0),
             room_piece: AtomicU64::new(0),
+            piece_ns: AtomicU64::new(u64::MAX),
             margin: AtomicU64::new(0),
         }
     }
@@ -11105,6 +11111,17 @@ impl ZInject {
     /// and the heap's bytes, as they do, fed back through the seam.
     pub fn set_room_piece(&self, bytes: u64) {
         self.room_piece.store(bytes, Ordering::Release);
+    }
+
+    /// What a level-0 piece is taken to take the merges, in the waits of a
+    /// writer past the pieces its room allows: a second and more has it wait
+    /// for the merges' landings, and nothing for them only past its stop.
+    pub fn set_piece_ns(&self, ns: u64) {
+        self.piece_ns.store(ns, Ordering::Release);
+    }
+
+    pub(crate) fn piece_ns(&self) -> Option<u64> {
+        Some(self.piece_ns.load(Ordering::Acquire)).filter(|&ns| ns != u64::MAX)
     }
 
     /// What the reading holds more a piece standing (`set_room_piece`).
@@ -11968,7 +11985,52 @@ pub fn read_budget(usage: Usage) -> Option<Budget> {
     budget_from(
         &|p: &Path| std::fs::read_to_string(p).ok(),
         usage == Usage::Read,
+        &GROUP_AT,
     )
+}
+
+/// Where the process's memory group was last found (`budget_from`).
+#[cfg(target_os = "linux")]
+static GROUP_AT: Mutex<Option<Arc<GroupAt>>> = Mutex::new(None);
+
+/// Where the group that a `/proc/self/cgroup` names stands, v1's memory
+/// controller's and the unified hierarchy's: the hierarchy's mount and the
+/// group's directory at or under it (`parse_mount`). The mounts are the
+/// longest text a reading takes and the one that says the same each time.
+#[cfg(target_os = "linux")]
+struct GroupAt {
+    /// The text it was found for, which names another group once the process
+    /// is moved to one.
+    of: String,
+    v1: Option<(String, String)>,
+    v2: Option<(String, String)>,
+}
+
+#[cfg(target_os = "linux")]
+impl GroupAt {
+    /// By the mounts `/proc/self/mountinfo` lists.
+    fn find(of: String, mounts: &str) -> GroupAt {
+        let under = |kind, path: Option<String>| parse_mount(mounts, kind, &path?);
+        GroupAt {
+            v1: under("cgroup", parse_cgroup_v1_path(&of)),
+            v2: under("cgroup2", parse_cgroup_v2_path(&of)),
+            of,
+        }
+    }
+
+    /// The group's reading, `None` where neither hierarchy gives one.
+    fn budget(
+        &self,
+        read: &dyn Fn(&Path) -> Option<String>,
+        usage: bool,
+        total: u64,
+    ) -> Option<Budget> {
+        let by = |at: &Option<(String, String)>, v1| {
+            let (mount, dir) = at.as_ref()?;
+            group_budget(read, Path::new(mount), Path::new(dir), v1, usage, total)
+        };
+        by(&self.v1, true).or_else(|| by(&self.v2, false))
+    }
 }
 
 /// Whether a reading of the platform (`read_budget`) takes the group's
@@ -12095,32 +12157,34 @@ fn group_budget(
 
 /// `read_budget` over the files `read` gives, so a test can hand it a
 /// machine this host is not; the group's usage read where `usage` is.
+///
+/// The mounts are read where `kept` does not have the group's place: at the
+/// first reading, once the process is in another group, and where nothing
+/// of the group can be read there any more. A reading waits for no other: one
+/// that finds `kept` taken reads the mounts itself.
 #[cfg(target_os = "linux")]
-fn budget_from(read: &dyn Fn(&Path) -> Option<String>, usage: bool) -> Option<Budget> {
+fn budget_from(
+    read: &dyn Fn(&Path) -> Option<String>,
+    usage: bool,
+    kept: &Mutex<Option<Arc<GroupAt>>>,
+) -> Option<Budget> {
     #[cfg(test)]
     BUDGET_READS.with(|n| n.set(n.get() + 1));
     let meminfo = read(Path::new("/proc/meminfo"))?;
     let total = parse_meminfo_total(&meminfo)?;
     let available = parse_meminfo_available(&meminfo);
     let cg = read(Path::new("/proc/self/cgroup")).unwrap_or_default();
-    let mounts = read(Path::new("/proc/self/mountinfo")).unwrap_or_default();
-    let v1 = parse_cgroup_v1_path(&cg)
-        .and_then(|path| parse_mount(&mounts, "cgroup", &path))
-        .and_then(|(mount, dir)| {
-            group_budget(read, Path::new(&mount), Path::new(&dir), true, usage, total)
-        });
-    let group = v1.or_else(|| {
-        let path = parse_cgroup_v2_path(&cg)?;
-        let (mount, dir) = parse_mount(&mounts, "cgroup2", &path)?;
-        group_budget(
-            read,
-            Path::new(&mount),
-            Path::new(&dir),
-            false,
-            usage,
-            total,
-        )
-    });
+    let known = kept.try_lock().ok().and_then(|k| k.clone());
+    let known = known.filter(|k| k.of == cg);
+    let mut group = known.and_then(|k| k.budget(read, usage, total));
+    if group.is_none() {
+        let mounts = read(Path::new("/proc/self/mountinfo")).unwrap_or_default();
+        let at = GroupAt::find(cg, &mounts);
+        group = at.budget(read, usage, total);
+        if let (Some(_), Ok(mut kept)) = (&group, kept.try_lock()) {
+            *kept = Some(Arc::new(at));
+        }
+    }
     if let Some(b) = group {
         return Some(b.within_available(available));
     }
@@ -12222,6 +12286,88 @@ mod tests {
         assert_eq!(tight.budget, 30 * MIB);
         assert_eq!(mib(slack_of(&tight, 0, 0)), 30);
         assert_eq!(mib(slack_of(&tight, 0, 40 * MIB)), -10);
+    }
+
+    /// A reading that nothing was kept for.
+    #[cfg(target_os = "linux")]
+    fn budget_from(read: &dyn Fn(&Path) -> Option<String>, usage: bool) -> Option<Budget> {
+        super::budget_from(read, usage, &Mutex::new(None))
+    }
+
+    /// The mounts are read once for the group a process stays in, and again
+    /// where it is moved to another, where nothing is read of the group
+    /// where it was found, and beside a reading that has the place in hand;
+    /// and every reading is of the group as it is, its limit the one it has
+    /// now.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_mounts_are_read_once_for_the_group_a_process_stays_in() {
+        use std::collections::BTreeMap;
+        let mib = 1u64 << 20;
+        for v1 in [true, false] {
+            let files = RefCell::new(BTreeMap::<String, String>::new());
+            let set = |path: &str, text: String| files.borrow_mut().insert(path.into(), text);
+            let asked = Cell::new(0);
+            let read = |p: &Path| {
+                asked.set(asked.get() + usize::from(p == Path::new("/proc/self/mountinfo")));
+                files.borrow().get(p.to_str()?).cloned()
+            };
+            let limit = |dir: &str, limit: u64| match v1 {
+                true => {
+                    let text = format!("rss {mib}\nhierarchical_memory_limit {}\n", limit * mib);
+                    set(&format!("{dir}/memory.stat"), text);
+                }
+                false => {
+                    set(&format!("{dir}/memory.stat"), format!("anon {mib}\n"));
+                    set(&format!("{dir}/memory.max"), format!("{}\n", limit * mib));
+                }
+            };
+            let member = |path: &str| match v1 {
+                true => set("/proc/self/cgroup", format!("4:memory:{path}\n0::/\n")),
+                false => set("/proc/self/cgroup", format!("0::{path}\n")),
+            };
+            let mounted = |at: &str| {
+                let fs = match v1 {
+                    true => "cgroup cgroup rw,memory",
+                    false => "cgroup2 cgroup2 rw",
+                };
+                set(
+                    "/proc/self/mountinfo",
+                    format!("45 41 0:33 / {at} rw - {fs}\n"),
+                );
+            };
+            set("/proc/meminfo", format!("MemTotal: {} kB\n", 16u64 << 20));
+            let kept = Mutex::new(None);
+            // The limit read, in MiB, and the times the mounts were.
+            let reading = || {
+                let b = super::budget_from(&read, false, &kept).unwrap();
+                (b.limit / mib, asked.replace(0))
+            };
+            // In no group: the machine, and nothing kept to look past.
+            assert_eq!(reading(), (16 << 10, 1), "v1 {v1}");
+            assert_eq!(reading(), (16 << 10, 1), "v1 {v1}");
+            mounted("/cg");
+            member("/a");
+            limit("/cg/a", 512);
+            limit("/cg/b", 256);
+            assert_eq!(reading(), (512, 1), "v1 {v1}: found");
+            assert_eq!(reading(), (512, 0), "v1 {v1}: kept");
+            limit("/cg/a", 300);
+            assert_eq!(reading(), (300, 0), "v1 {v1}: another limit");
+            member("/b");
+            assert_eq!(reading(), (256, 1), "v1 {v1}: moved");
+            assert_eq!(reading(), (256, 0), "v1 {v1}: kept");
+            // Mounted elsewhere, with nothing left where it was.
+            files.borrow_mut().retain(|p, _| !p.starts_with("/cg/"));
+            mounted("/other");
+            limit("/other/b", 128);
+            assert_eq!(reading(), (128, 1), "v1 {v1}: mounted elsewhere");
+            assert_eq!(reading(), (128, 0), "v1 {v1}: kept");
+            let held = kept.lock().unwrap();
+            assert_eq!(reading(), (128, 1), "v1 {v1}: taken");
+            drop(held);
+            assert_eq!(reading(), (128, 0), "v1 {v1}: as it was");
+        }
     }
 
     /// A machine of 16 GiB with `available` free of it, the process in a
@@ -17120,6 +17266,27 @@ mod tests {
             .collect()
     }
 
+    /// What a read handed over, one after another, and where each ends.
+    #[derive(Default)]
+    struct Handed {
+        bytes: Vec<u8>,
+        ends: Vec<usize>,
+    }
+
+    impl Handed {
+        fn push(&mut self, it: &[u8]) {
+            self.bytes.extend_from_slice(it);
+            self.ends.push(self.bytes.len());
+        }
+
+        /// Whether they are `want`, in its order and no more.
+        fn are<'a>(&self, want: impl IntoIterator<Item = &'a Vec<u8>>) -> bool {
+            let starts = std::iter::once(0).chain(self.ends.iter().copied());
+            let got = starts.zip(&self.ends).map(|(a, &b)| &self.bytes[a..b]);
+            got.eq(want.into_iter().map(|w| &w[..]))
+        }
+    }
+
     /// Read `read` of nine at the record `rank`, the segment's where the form
     /// answers that it cannot, as the reader above it has it: whether it gave
     /// what the segment gives, `model` from the page's first record, or the damage of a page out of service.
@@ -17129,34 +17296,38 @@ mod tests {
         let one = &model[rank - c.first];
         // A record's values handed over one by one, and the records of a walk,
         // a key with no value counted by the walk alone.
-        let mut vals: Vec<Vec<u8>> = Vec::new();
-        let mut kvs: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let flat = |got: &[(Vec<u8>, Vec<u8>)], from: usize, n: usize| {
-            (model[from - c.first..][..n].iter())
-                .flat_map(|(k, vals)| vals.iter().map(move |v| (k, v)))
-                .eq(got.iter().map(|(k, v)| (k, v)))
+        let mut vals = Handed::default();
+        let mut kvs = Handed::default();
+        let flat = |got: &Handed, from: usize, n: usize| {
+            got.are(
+                (model[from - c.first..][..n].iter())
+                    .flat_map(|(k, vals)| vals.iter().flat_map(move |v| [k, v])),
+            )
         };
         let long = c.count + 2;
         Ok(match read {
             0 | 1 => {
                 let r = if read == 0 {
-                    zfile.read_all(memo, raw, key, &mut |v: &[u8]| vals.push(v.to_vec()))?
+                    zfile.read_all(memo, raw, key, &mut |v: &[u8]| vals.push(v))?
                 } else {
-                    zfile.values_at(memo, raw, rank, &mut |v: &[u8]| vals.push(v.to_vec()))?
+                    zfile.values_at(memo, raw, rank, &mut |v: &[u8]| vals.push(v))?
                 };
                 match r {
                     ZRead::Served { n, .. } => {
-                        assert_eq!(n as usize, vals.len(), "the count of a read");
-                        vals == one.1
+                        assert_eq!(n as usize, vals.ends.len(), "the count of a read");
+                        vals.are(&one.1)
                     }
                     _ => {
-                        assert!(vals.is_empty(), "a value before a fallback");
+                        assert!(vals.ends.is_empty(), "a value before a fallback");
                         true
                     }
                 }
             }
             2 => {
-                let mut kv = |k: &[u8], v: &[u8]| kvs.push((k.to_vec(), v.to_vec()));
+                let mut kv = |k: &[u8], v: &[u8]| {
+                    kvs.push(k);
+                    kvs.push(v);
+                };
                 let out = zfile.scan_at(memo, raw, rank, long, &mut kv)?;
                 assert!(out.seen == long || out.end != ScanEnd::Served);
                 flat(&kvs, rank, out.seen)
@@ -17182,16 +17353,20 @@ mod tests {
                 let mut same = true;
                 for want in &model[rank - c.first..][..6] {
                     same &= cur.key() == Some(&want.0[..]);
-                    vals.clear();
-                    let n = cur.values(&mut |v: &[u8]| vals.push(v.to_vec()))?;
-                    assert_eq!(n as usize, vals.len(), "the count of a cursor");
-                    same &= vals == want.1;
+                    vals.ends.clear();
+                    vals.bytes.clear();
+                    let n = cur.values(&mut |v: &[u8]| vals.push(v))?;
+                    assert_eq!(n as usize, vals.ends.len(), "the count of a cursor");
+                    same &= vals.are(&want.1);
                     cur.advance();
                 }
                 same
             }
             5..=7 => {
-                let mut kv = |k: &[u8], v: &[u8]| kvs.push((k.to_vec(), v.to_vec()));
+                let mut kv = |k: &[u8], v: &[u8]| {
+                    kvs.push(k);
+                    kvs.push(v);
+                };
                 let (from, n, until) = match read {
                     5 => (c.first, rank - c.first, Some(key)),
                     6 => (rank, 4, None),
@@ -17269,10 +17444,12 @@ mod tests {
                         c.set(at, c.good(at) ^ flip);
                         for read in 0..9 {
                             for rank in [first, first + count / 3, first + count - 1] {
-                                let what = format!(
-                                    "{name} {store}: byte {at} ^ {flip:#x}, read {read}, {}",
-                                    rank - first
-                                );
+                                let what = || {
+                                    let r = rank - first;
+                                    format!(
+                                        "{name} {store}: byte {at} ^ {flip:#x}, read {read}, {r}"
+                                    )
+                                };
                                 match holds(&c, &model, memo, rank, read) {
                                     Ok(true) => {}
                                     Ok(false) => {
@@ -17280,7 +17457,7 @@ mod tests {
                                             && at >= crate::db::zpages::ZHDR
                                             && (at - crate::db::zpages::ZHDR) % 8 < 2
                                             && read != 0;
-                                        assert!(at >= head || moved, "{what}");
+                                        assert!(at >= head || moved, "{}", what());
                                     }
                                     // An error is the damage of a page out of service.
                                     Err(e) => {
@@ -17288,9 +17465,10 @@ mod tests {
                                         assert_eq!(
                                             e.kind(),
                                             crate::ErrorKind::Damaged,
-                                            "{what}: {e}"
+                                            "{}: {e}",
+                                            what()
                                         );
-                                        assert!(c.zfile.damaged(), "{what}: {e}");
+                                        assert!(c.zfile.damaged(), "{}: {e}", what());
                                     }
                                 }
                                 if c.zfile.damaged() {
