@@ -364,8 +364,13 @@ fn owed_child(dir: &Path) -> ! {
             db.flush().unwrap();
         }
         if i == 4 {
-            // The landing, which the flush may be answered ahead of.
+            // The landing, which the flush may be answered ahead of; and in
+            // the even rounds the slot that names it, which the segment work
+            // is past once it stands at the index's write.
             assert_eq!(db.levels().0 + db.levels().1, 1);
+            if round.is_multiple_of(2) {
+                common::wait_for("the index's write", || db.seal_waits().ords_held > 0);
+            }
         }
         say(i);
     }
