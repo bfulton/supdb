@@ -710,6 +710,12 @@ pub struct OrdIndex {
     lim: usize,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The searches this thread made of ordered indexes.
+    pub(crate) static SEARCHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl OrdIndex {
     /// Map and verify. `keys` is the segment's own key count: a companion
     /// describing a different segment -- an orphan a crashed merge left
@@ -1648,6 +1654,8 @@ impl OrdIndex {
         key_at: impl Fn(usize) -> Option<&'a [u8]>,
         on_window: impl FnOnce(usize, usize),
     ) -> (usize, Option<bool>) {
+        #[cfg(test)]
+        SEARCHED.with(|n| n.set(n.get() + 1));
         if self.n == 0 {
             return (0, Some(false));
         }
