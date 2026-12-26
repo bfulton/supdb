@@ -24692,6 +24692,45 @@ fn last_rows_read_before_inputs_go(check: supdb::KeyCheck) {
     assert!(met > 0, "premise: an output whose last chunk is rows");
 }
 
+/// An open that has nothing to hold a merge's output to reads none of it
+/// before the inputs go: under `KeyCheck::Never`, and of plain blocks opened
+/// with `SegmentOptions::checksums` off. The control reads it.
+#[test]
+fn an_open_reads_no_output_it_has_nothing_to_hold_to() {
+    use supdb::KeyCheck::{AtOpen, Never};
+    for (check, checksums, reads) in [
+        (AtOpen, true, true),
+        (Never, true, false),
+        (AtOpen, false, false),
+    ] {
+        let d = scratch("dur-inputs-unheld");
+        let value = 3000;
+        let (inputs, merged, _) = merged_store(&d, false, value, check);
+        let mut both = merged.clone();
+        both.extend(inputs.clone());
+        lay_files(&d, &both);
+        let mut opts = inputs_kept(false, check, 1000);
+        opts.segment.checksums = checksums;
+        let db = Db::open(&d, opts).unwrap();
+        let what = format!("{check:?}, checksums {checksums}");
+        let read = db.seal_waits().open_read_whole;
+        assert_eq!(read > 0, reads, "{what}: {read} bytes read");
+        for i in 0..inputs_keys(value) {
+            let mut n = 0;
+            db.read_all(key(i).as_bytes(), |v| n += usize::from(v == vec![7; value]))
+                .unwrap();
+            assert_eq!(n, 1, "{what}: key {i}");
+        }
+        drop(db);
+        let left = files_of(&d);
+        assert!(
+            inputs.keys().all(|n| !left.contains_key(n)),
+            "{what}: the inputs go"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// Under a cipher the read of a merge's output before its inputs go takes in
 /// no ordered index: one that is damaged past what an open reads of it is
 /// derived from its segment, whose records all read, and refuses no open.
