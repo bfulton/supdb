@@ -263,6 +263,7 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
                         env,
                         TMPDIR=os.path.join(d, "tmp"),
                         BENCH_DUET_RUN=str(i),
+                        MALLOC_ARENA_MAX="1",
                         **meets,
                     ),
                     stdout=subprocess.DEVNULL,
