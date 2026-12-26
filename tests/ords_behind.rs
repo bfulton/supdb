@@ -327,14 +327,18 @@ fn an_index_of_a_seal_the_segment_work_has_not_taken_is_kept() {
 /// flush behind it as well, whose time has not come.
 #[test]
 fn a_settle_a_checkpoint_and_a_close_write_what_is_owed() {
-    for by in ["settle", "checkpoint", "close"] {
+    for by in ["settle", "checkpoint", "close", "drop"] {
         let (d, c) = (scratch("ords-ends"), common::scratch_name("ords-ends-to"));
         let mut db = Db::create(&d, opts()).unwrap();
         for i in 0..KEYS {
             db.append(&key(i), b"one");
         }
         db.commit().unwrap();
-        db.seal().unwrap();
+        // A drop names no seal it finds in flight.
+        match by {
+            "drop" => db.flush().unwrap(),
+            _ => db.seal().unwrap(),
+        }
         match by {
             "settle" => db.settle().unwrap(),
             "checkpoint" => {
@@ -344,6 +348,8 @@ fn a_settle_a_checkpoint_and_a_close_write_what_is_owed() {
         }
         if by == "close" {
             db.close().unwrap();
+        } else if by == "drop" {
+            drop(db);
         } else {
             assert_eq!(counts(&db), (1, 0, 0), "{by}");
             db.crash();
@@ -551,4 +557,105 @@ fn a_merges_index_refused_a_step_is_let_go_and_a_failed_sync_of_it_kept() {
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// An index a seal owes that no flush followed is written with no call after
+/// it, a second later, by a store that was asleep before the seal.
+#[test]
+fn an_index_no_flush_follows_is_written_at_rest() {
+    let d = scratch("ords-rest");
+    let mut db = Db::create(&d, opts()).unwrap();
+    wait_for("the store asleep", || db.idle_counts().sleeps > 0);
+    for i in 0..KEYS {
+        db.append(&key(i), b"one");
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    wait_for("the index written", || counts(&db) == (1, 0, 0));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A merge that fails past its first output leaves none of its indexes owed,
+/// and the settle that makes it again writes them at its landing.
+#[test]
+fn a_failed_merges_indexes_are_owed_no_longer() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    let d = scratch("ords-merge-fails");
+    let s = cutfs::watch(&[&d]);
+    let opts = Options {
+        partition_on_flush: true,
+        l0_trigger: 8,
+        partition_bytes: Some(64 << 10),
+        ..opts()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let long = [b'v'; 200];
+    load(&mut db, 0, &long);
+    db.settle().unwrap();
+    // From the merge's second index on, which it owes too, so that the
+    // first is owed: no output has room.
+    let made = std::sync::Arc::new(AtomicU64::new(0));
+    s.fault(Box::new({
+        let made = made.clone();
+        move |w: &str, p: &Path| {
+            let name = p.file_name()?.to_str()?;
+            let out = name.starts_with("par-") || name.starts_with("compact-");
+            (out && w == "create" && made.fetch_add(1, SeqCst) > 1).then_some(libc::ENOSPC)
+        }
+    }));
+    for i in 0..KEYS {
+        db.append(&key(i), &long);
+    }
+    db.commit().unwrap();
+    assert!(db.flush().is_err(), "premise: the merge had no room");
+    assert!(made.load(SeqCst) > 2, "premise");
+    s.fault(Box::new(|_, _| None));
+    let (behind, merges) = (counts(&db).0, db.seal_waits().merges);
+    db.settle().unwrap();
+    let w = db.seal_waits();
+    assert_eq!(w.merges, merges + 1, "premise: made again by the settle");
+    let outputs = ords(&d).len() as u64;
+    assert!(outputs > 2, "premise: {outputs}");
+    // The piece's own may have been written ahead of the settle.
+    assert_eq!(w.ords_owed, 0, "{w:?}");
+    assert!(w.ords_behind <= behind + 1, "{behind}, then {w:?}");
+    assert_eq!(ords(&d).len(), db.levels().0 + db.levels().1);
+    right(&db, 0, &[&long, &long], "merged");
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An index an open writes again for the facts it lacks is the one its
+/// segment reads from then on: the file it stood in is let go.
+#[cfg(not(supdb_emulated))]
+#[test]
+fn an_index_written_again_behind_an_open_is_the_one_read() {
+    let d = scratch("ords-again");
+    let at = |key_check| Options {
+        key_check,
+        direct_ingest: false,
+        promote: false,
+        flush_schedules: false,
+        partition_on_flush: false,
+        ..opts()
+    };
+    let mut db = Db::create(&d, at(KeyCheck::AtOpen)).unwrap();
+    load(&mut db, 0, b"one");
+    db.close().unwrap();
+    let of = |n: &String| std::fs::read(d.join(n)).unwrap();
+    let was: Vec<_> = ords(&d).iter().map(of).collect();
+    let db = Db::open(&d, at(KeyCheck::AtFirstRead)).unwrap();
+    wait_for("the index written", || counts(&db) == (1, 0, 0));
+    let now: Vec<_> = ords(&d).iter().map(of).collect();
+    assert!(now[0].len() > was[0].len(), "premise: with its facts");
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let of = |l: &&str| l.contains(d.to_str().unwrap()) && l.contains(".oidx");
+    let maps: Vec<&str> = maps.lines().filter(of).collect();
+    assert!(!maps.is_empty(), "premise: read from the file");
+    assert!(!maps.iter().any(|l| l.contains("(deleted)")), "{maps:#?}");
+    right(&db, 0, &[b"one"], "with its facts");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
