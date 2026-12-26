@@ -58,6 +58,8 @@ use std::io::{ErrorKind, Result, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
+use std::sync::Mutex;
 
 /// The token the stride form's two borrows of a mapping take, made in this
 /// module alone (its constructor is `pub(in crate::db::zfile)`), so that
@@ -11968,7 +11970,52 @@ pub fn read_budget(usage: Usage) -> Option<Budget> {
     budget_from(
         &|p: &Path| std::fs::read_to_string(p).ok(),
         usage == Usage::Read,
+        &GROUP_AT,
     )
+}
+
+/// Where the process's memory group was last found (`budget_from`).
+#[cfg(target_os = "linux")]
+static GROUP_AT: Mutex<Option<Arc<GroupAt>>> = Mutex::new(None);
+
+/// Where the group that a `/proc/self/cgroup` names stands, v1's memory
+/// controller's and the unified hierarchy's: the hierarchy's mount and the
+/// group's directory at or under it (`parse_mount`). The mounts are the
+/// longest text a reading takes and the one that says the same each time.
+#[cfg(target_os = "linux")]
+struct GroupAt {
+    /// The text it was found for, which names another group once the process
+    /// is moved to one.
+    of: String,
+    v1: Option<(String, String)>,
+    v2: Option<(String, String)>,
+}
+
+#[cfg(target_os = "linux")]
+impl GroupAt {
+    /// By the mounts `/proc/self/mountinfo` lists.
+    fn find(of: String, mounts: &str) -> GroupAt {
+        let under = |kind, path: Option<String>| parse_mount(mounts, kind, &path?);
+        GroupAt {
+            v1: under("cgroup", parse_cgroup_v1_path(&of)),
+            v2: under("cgroup2", parse_cgroup_v2_path(&of)),
+            of,
+        }
+    }
+
+    /// The group's reading, `None` where neither hierarchy gives one.
+    fn budget(
+        &self,
+        read: &dyn Fn(&Path) -> Option<String>,
+        usage: bool,
+        total: u64,
+    ) -> Option<Budget> {
+        let by = |at: &Option<(String, String)>, v1| {
+            let (mount, dir) = at.as_ref()?;
+            group_budget(read, Path::new(mount), Path::new(dir), v1, usage, total)
+        };
+        by(&self.v1, true).or_else(|| by(&self.v2, false))
+    }
 }
 
 /// Whether a reading of the platform (`read_budget`) takes the group's
@@ -12095,32 +12142,34 @@ fn group_budget(
 
 /// `read_budget` over the files `read` gives, so a test can hand it a
 /// machine this host is not; the group's usage read where `usage` is.
+///
+/// The mounts are read where `kept` does not have the group's place: at the
+/// first reading, once the process is in another group, and where nothing
+/// of the group can be read there any more. A reading waits for no other: one
+/// that finds `kept` taken reads the mounts itself.
 #[cfg(target_os = "linux")]
-fn budget_from(read: &dyn Fn(&Path) -> Option<String>, usage: bool) -> Option<Budget> {
+fn budget_from(
+    read: &dyn Fn(&Path) -> Option<String>,
+    usage: bool,
+    kept: &Mutex<Option<Arc<GroupAt>>>,
+) -> Option<Budget> {
     #[cfg(test)]
     BUDGET_READS.with(|n| n.set(n.get() + 1));
     let meminfo = read(Path::new("/proc/meminfo"))?;
     let total = parse_meminfo_total(&meminfo)?;
     let available = parse_meminfo_available(&meminfo);
     let cg = read(Path::new("/proc/self/cgroup")).unwrap_or_default();
-    let mounts = read(Path::new("/proc/self/mountinfo")).unwrap_or_default();
-    let v1 = parse_cgroup_v1_path(&cg)
-        .and_then(|path| parse_mount(&mounts, "cgroup", &path))
-        .and_then(|(mount, dir)| {
-            group_budget(read, Path::new(&mount), Path::new(&dir), true, usage, total)
-        });
-    let group = v1.or_else(|| {
-        let path = parse_cgroup_v2_path(&cg)?;
-        let (mount, dir) = parse_mount(&mounts, "cgroup2", &path)?;
-        group_budget(
-            read,
-            Path::new(&mount),
-            Path::new(&dir),
-            false,
-            usage,
-            total,
-        )
-    });
+    let known = kept.try_lock().ok().and_then(|k| k.clone());
+    let known = known.filter(|k| k.of == cg);
+    let mut group = known.and_then(|k| k.budget(read, usage, total));
+    if group.is_none() {
+        let mounts = read(Path::new("/proc/self/mountinfo")).unwrap_or_default();
+        let at = GroupAt::find(cg, &mounts);
+        group = at.budget(read, usage, total);
+        if let (Some(_), Ok(mut kept)) = (&group, kept.try_lock()) {
+            *kept = Some(Arc::new(at));
+        }
+    }
     if let Some(b) = group {
         return Some(b.within_available(available));
     }
@@ -12225,6 +12274,88 @@ mod tests {
         assert_eq!(tight.budget, 30 * MIB);
         assert_eq!(mib(slack_of(&tight, 0, 0)), 30);
         assert_eq!(mib(slack_of(&tight, 0, 40 * MIB)), -10);
+    }
+
+    /// A reading that nothing was kept for.
+    #[cfg(target_os = "linux")]
+    fn budget_from(read: &dyn Fn(&Path) -> Option<String>, usage: bool) -> Option<Budget> {
+        super::budget_from(read, usage, &Mutex::new(None))
+    }
+
+    /// The mounts are read once for the group a process stays in, and again
+    /// where it is moved to another, where nothing is read of the group
+    /// where it was found, and beside a reading that has the place in hand;
+    /// and every reading is of the group as it is, its limit the one it has
+    /// now.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_mounts_are_read_once_for_the_group_a_process_stays_in() {
+        use std::collections::BTreeMap;
+        let mib = 1u64 << 20;
+        for v1 in [true, false] {
+            let files = RefCell::new(BTreeMap::<String, String>::new());
+            let set = |path: &str, text: String| files.borrow_mut().insert(path.into(), text);
+            let asked = Cell::new(0);
+            let read = |p: &Path| {
+                asked.set(asked.get() + usize::from(p == Path::new("/proc/self/mountinfo")));
+                files.borrow().get(p.to_str()?).cloned()
+            };
+            let limit = |dir: &str, limit: u64| match v1 {
+                true => {
+                    let text = format!("rss {mib}\nhierarchical_memory_limit {}\n", limit * mib);
+                    set(&format!("{dir}/memory.stat"), text);
+                }
+                false => {
+                    set(&format!("{dir}/memory.stat"), format!("anon {mib}\n"));
+                    set(&format!("{dir}/memory.max"), format!("{}\n", limit * mib));
+                }
+            };
+            let member = |path: &str| match v1 {
+                true => set("/proc/self/cgroup", format!("4:memory:{path}\n0::/\n")),
+                false => set("/proc/self/cgroup", format!("0::{path}\n")),
+            };
+            let mounted = |at: &str| {
+                let fs = match v1 {
+                    true => "cgroup cgroup rw,memory",
+                    false => "cgroup2 cgroup2 rw",
+                };
+                set(
+                    "/proc/self/mountinfo",
+                    format!("45 41 0:33 / {at} rw - {fs}\n"),
+                );
+            };
+            set("/proc/meminfo", format!("MemTotal: {} kB\n", 16u64 << 20));
+            let kept = Mutex::new(None);
+            // The limit read, in MiB, and the times the mounts were.
+            let reading = || {
+                let b = super::budget_from(&read, false, &kept).unwrap();
+                (b.limit / mib, asked.replace(0))
+            };
+            // In no group: the machine, and nothing kept to look past.
+            assert_eq!(reading(), (16 << 10, 1), "v1 {v1}");
+            assert_eq!(reading(), (16 << 10, 1), "v1 {v1}");
+            mounted("/cg");
+            member("/a");
+            limit("/cg/a", 512);
+            limit("/cg/b", 256);
+            assert_eq!(reading(), (512, 1), "v1 {v1}: found");
+            assert_eq!(reading(), (512, 0), "v1 {v1}: kept");
+            limit("/cg/a", 300);
+            assert_eq!(reading(), (300, 0), "v1 {v1}: another limit");
+            member("/b");
+            assert_eq!(reading(), (256, 1), "v1 {v1}: moved");
+            assert_eq!(reading(), (256, 0), "v1 {v1}: kept");
+            // Mounted elsewhere, with nothing left where it was.
+            files.borrow_mut().retain(|p, _| !p.starts_with("/cg/"));
+            mounted("/other");
+            limit("/other/b", 128);
+            assert_eq!(reading(), (128, 1), "v1 {v1}: mounted elsewhere");
+            assert_eq!(reading(), (128, 0), "v1 {v1}: kept");
+            let held = kept.lock().unwrap();
+            assert_eq!(reading(), (128, 1), "v1 {v1}: taken");
+            drop(held);
+            assert_eq!(reading(), (128, 0), "v1 {v1}: as it was");
+        }
     }
 
     /// A machine of 16 GiB with `available` free of it, the process in a
