@@ -2125,7 +2125,7 @@ impl Reader {
         let (mut order, mut took): (Vec<usize>, Vec<usize>) = Default::default();
         let mut ordered = STOPS && super::merge::walks_ordered(l0.len());
         if ordered {
-            took.extend(0..l0.len());
+            took = (0..l0.len()).collect();
         }
         let tombs = self.cuts();
         let mut scratch: Vec<usize> = Vec::new();
@@ -2165,10 +2165,9 @@ impl Reader {
                     if STOPS {
                         // Every cursor of the range left is spent.
                         debug_assert!(order.is_empty());
-                        took.clear();
                         ordered = super::merge::walks_ordered(l0.len());
                         if ordered {
-                            took.extend(0..l0.len());
+                            took = (0..l0.len()).collect();
                         }
                     }
                 }
