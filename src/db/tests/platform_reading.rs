@@ -1218,6 +1218,12 @@ fn a_table_reads_the_room_eight_times_at_most() {
 /// among them, and it is sealed ahead of a doubling that has no room.
 #[test]
 fn a_table_of_deletes_seals_ahead_of_the_doubling_it_has_no_room_for() {
+    let keys: Vec<[u8; 20]> = (0..600_000u64)
+        .map(|i| {
+            let key = format!("key-{:016}", i * 7919 % 600_000);
+            key.into_bytes().try_into().unwrap()
+        })
+        .collect();
     let mut ahead = 0;
     for room in (130u64..=250).step_by(10) {
         let dir = fresh(&format!("deletes-{room}"));
@@ -1229,6 +1235,8 @@ fn a_table_of_deletes_seals_ahead_of_the_doubling_it_has_no_room_for() {
             seal_bytes: 64 << 20,
             seal_max_pct: 0,
             seal_idle: false,
+            sync: SyncPolicy::EveryN(u32::MAX),
+            l0_trigger: 1 << 20,
             ..Options::default()
         };
         let mut db = Db::create(&dir, opts).unwrap();
@@ -1236,8 +1244,8 @@ fn a_table_of_deletes_seals_ahead_of_the_doubling_it_has_no_room_for() {
         db.flush().unwrap();
         db.settle().unwrap();
         let (mut was, mut slots) = (0, 0);
-        for i in 0..600_000u64 {
-            db.delete(format!("key-{:016}", i * 7919 % 600_000).as_bytes());
+        for (i, key) in keys.iter().enumerate() {
+            db.delete(key);
             if i % 50 != 49 {
                 continue;
             }
@@ -1264,7 +1272,7 @@ fn a_table_of_deletes_seals_ahead_of_the_doubling_it_has_no_room_for() {
                 db.commit().unwrap();
             }
         }
-        db.close().unwrap();
+        db.crash();
         let _ = std::fs::remove_dir_all(&dir);
     }
     assert!(ahead > 0, "a seal ahead of a doubling");

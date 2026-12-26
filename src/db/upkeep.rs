@@ -655,7 +655,8 @@ mod merge_join_tests {
         ins.into_iter().map(|s| s.into_iter().collect()).collect()
     }
 
-    fn walk_both(dir: &Path, ins: &[Vec<Vec<u8>>], rest: Option<usize>) -> (Walk, Walk) {
+    /// The inputs written as segments under `dir`, each open.
+    fn written(dir: &Path, ins: &[Vec<Vec<u8>>]) -> Vec<Blob<MmapBytes>> {
         let mut maps = Vec::new();
         for (i, keys) in ins.iter().enumerate() {
             let path = dir.join(format!("in-{i}.sup"));
@@ -670,6 +671,10 @@ mod merge_join_tests {
             // as it is while the walks read it.
             maps.push(Blob::open(unsafe { MmapBytes::open(&path) }.unwrap()).unwrap());
         }
+        maps
+    }
+
+    fn walk_both(maps: &[Blob<MmapBytes>], rest: Option<usize>) -> (Walk, Walk) {
         let blobs: Vec<&Blob<MmapBytes>> = maps.iter().collect();
         let ords = vec![None; blobs.len()];
         let mut by_ranks = Walk::new();
@@ -710,12 +715,13 @@ mod merge_join_tests {
         for seed in 1..=400u64 {
             let ins = inputs(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let want = linear(&ins);
+            let maps = written(&dir, &ins);
             // Handed to the ordered walk as the first input joins, as the
             // fifth does, and at none.
             for from in [1, 5, usize::MAX] {
                 for rest in [None, Some(1), Some(3)] {
                     ORDERED_HERE.set((from, 0));
-                    let (ranks, keys) = walk_both(&dir, &ins, rest);
+                    let (ranks, keys) = walk_both(&maps, rest);
                     handed[usize::from(from > 1) + usize::from(from > 5)] += ORDERED_HERE.get().1;
                     let at = format!("seed {seed}, rest {rest:?}, ordered from {from}");
                     assert_eq!(ranks, want, "{at}: merge_ranks");
