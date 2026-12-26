@@ -1883,10 +1883,10 @@ impl Db {
             .collect();
         // The segments an upgrade reads whole ahead of its slots: those the
         // older slot does not name, where that slot leads to their records
-        // another way (`Db::older_leads`), by the log they were sealed from or
-        // by the files that go. One it names has no other copy, and a slot
-        // that is gone or does not parse is none. A promotion keeps a
-        // segment's id under its new name.
+        // another way, its own segments in place: by the log they were sealed
+        // from (`Db::older_log_reaches`), or by the files that go. One it
+        // names has no other copy, and a slot that is gone or does not parse
+        // is none. A promotion keeps a segment's id under its new name.
         let mut past_older: Vec<&String> = Vec::new();
         if let Some(o) = slots.first().filter(|_| upgrade) {
             let same = |a: &str, b: &str| Db::name_id(a) == Db::name_id(b);
@@ -1900,9 +1900,13 @@ impl Db {
                     .chain(covs.map(|(a, _)| a))
                     .collect::<Vec<_>>()
             });
-            let kept = (one.as_ref().map(|o| &**o.one()), held.is_some());
+            let kept = one.as_ref().map(|o| &**o.one());
+            let slot = MANIFEST_SLOTS[o.slot];
+            let there =
+                || Db::open_refusals(dir, slot, &o.names, &listed, held.is_some(), kept, false);
             if past_older.is_empty()
-                || !Db::older_leads(dir, o, &listed, kept, sealed, starts.as_deref())
+                || there().is_err()
+                || !Db::older_log_reaches(dir, o, &listed, sealed, starts.as_deref())
             {
                 past_older.clear();
             }
