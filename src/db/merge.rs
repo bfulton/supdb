@@ -2268,6 +2268,26 @@ pub(super) const DRAIN_STEP_NAMES: [&str; 19] = [
 ];
 
 type Hold = Box<dyn FnOnce()>;
+/// Measurement only: whether the run's sync has returned, with who waits for it parked.
+pub(super) static SYNCED: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+/// Measurement only: whether the spinner beside a sync goes on.
+pub(super) static SPINS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Measurement only: waits, parked, for the run's sync.
+pub(super) fn hunt_park() {
+    let mut on = SYNCED.0.lock().unwrap();
+    while !*on {
+        on = SYNCED.1.wait(on).unwrap();
+    }
+}
+
+/// Measurement only: says whether the run's sync has returned.
+pub(super) fn hunt_synced(on: bool) {
+    *SYNCED.0.lock().unwrap() = on;
+    SYNCED.1.notify_all();
+}
+
 thread_local! {
     /// Measurement only: what this thread waits for before a trailer's first write.
     static HOLD: std::cell::RefCell<Option<Hold>> = const { std::cell::RefCell::new(None) };
