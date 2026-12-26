@@ -664,7 +664,7 @@ fn a_segment_lent_from_a_copy_has_its_index_at_the_close_and_a_checkpoint() {
     for by in ["close", "checkpoint"] {
         let (d, c) = (scratch("copy-ords"), common::scratch_name("copy-ords-to"));
         let opts = common::files(Options::default());
-        let (s, mut db, go) = a_held_flush(&d, opts.clone(), false, || ());
+        let (s, mut db, go) = a_held_flush(&d, opts.clone(), false, |_| ());
         common::wait_for("the copy", || db.seal_waits().landings_copied == 1);
         assert_eq!(db.seal_waits().copies_back, 0, "premise: lent from it");
         // Its index waits for the file too, however late it is.
@@ -672,7 +672,7 @@ fn a_segment_lent_from_a_copy_has_its_index_at_the_close_and_a_checkpoint() {
         common::wait_for("an index late", || owed.elapsed().as_millis() > 1200);
         let w = db.seal_waits();
         assert_eq!((w.ords_owed, w.ords_behind), (1, 0), "{by}");
-        go.store(true, SeqCst);
+        go.lift();
         let at = match by {
             "close" => {
                 db.close().unwrap();
