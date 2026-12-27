@@ -280,6 +280,10 @@ the open, and refuses a newer one by its version.
 - A store short of memory whose partitions a merge has made more or fewer no longer
   panics with an index out of bounds. A `commit`, or the writer's next scan, could;
   no acknowledged write was lost.
+- A `commit`, or a scan of the writer's, returns where the block cache's bound is
+  below what one block of long values takes, as under a small
+  `Options::scan_cache_bytes`. It could run for ever once a seal or a merge had
+  landed.
 - A batch of more than one memtable addresses is refused at its `commit`, where
   it panicked. One whose keys pass what a segment's key section holds is sealed
   in several segments, where the store acknowledged it and then sealed nothing
