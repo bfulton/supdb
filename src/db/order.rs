@@ -49,7 +49,7 @@ const ORDER_APART: usize = 4096;
 /// hold (`MemTable::order_past`): each in the scan's range is a key it
 /// passes over, with a read of the key's chain that finds nothing of the
 /// scan's commit in it.
-const ORDER_PAST: usize = 4096;
+pub(super) const ORDER_PAST: usize = 4096;
 
 #[cfg(test)]
 thread_local! {
@@ -201,13 +201,9 @@ impl MemTable {
     }
 
     /// How many of the first `n` entries, those a handle reads, a commit
-    /// covers. A shared table's writes are commits of their own.
+    /// covers: all of a shared table's, whose writes are commits of their own.
     fn covered(&self, n: usize) -> usize {
-        if self.shared.is_some() {
-            n
-        } else {
-            n.min(self.committed_len())
-        }
+        n.min(self.committed_len())
     }
 }
 

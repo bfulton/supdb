@@ -513,3 +513,178 @@ fn a_frozen_tables_order_is_made_of_what_the_scans_filed() {
         assert_eq!(older.covers(), held, "{what}: for an older state's scan");
     }
 }
+
+/// A store whose scans merge their sources, its directory gone with it.
+struct Merging(Option<Db>, PathBuf);
+
+impl Merging {
+    fn new(name: &str, direct_ingest: bool) -> Merging {
+        let name = format!("supdb-next-order-{name}-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Options {
+            direct_ingest,
+            scan_block_cache: false,
+            ..Options::default()
+        };
+        Merging(Some(Db::create(&dir, opts).unwrap()), dir)
+    }
+}
+
+impl std::ops::Deref for Merging {
+    type Target = Db;
+    fn deref(&self) -> &Db {
+        self.0.as_ref().expect("open")
+    }
+}
+
+impl std::ops::DerefMut for Merging {
+    fn deref_mut(&mut self) -> &mut Db {
+        self.0.as_mut().expect("open")
+    }
+}
+
+impl Drop for Merging {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        let _ = std::fs::remove_dir_all(&self.1);
+    }
+}
+
+/// How many keys a scan through `r` answers, and the order it walked.
+fn scanned(r: &Reader) -> (usize, std::sync::Arc<Snapshot>) {
+    let mut keys = 0;
+    let mut last: Option<Vec<u8>> = None;
+    r.scan(b"", usize::MAX, |k, _| {
+        assert!(last.as_deref().is_none_or(|l| l <= k), "in order");
+        if last.as_deref() != Some(k) {
+            last = Some(k.to_vec());
+            keys += 1;
+        }
+    })
+    .unwrap();
+    let held = r.fs().order.borrow();
+    (keys, held.as_ref().expect("scanned").1.clone())
+}
+
+/// A scan of an older commit walks little past it: an order that holds more
+/// than `ORDER_PAST` entries of later commits is cut to the scan's own, since
+/// each is a key to pass over. Over a run's table it is cut wherever it holds
+/// one: nothing there hides a later commit's key but the count of entries.
+#[test]
+fn a_scan_of_an_older_commit_walks_little_past_it() {
+    for run in [false, true] {
+        let mut db = Merging::new(&format!("older-{run}"), run);
+        let mut n = 0u32;
+        let mut commit = |db: &mut Db, more: usize| {
+            for _ in 0..more {
+                db.append(&n.to_be_bytes(), b"v");
+                n += 1;
+            }
+            db.commit().unwrap();
+        };
+        let scanned = |r: &Reader| {
+            let (keys, order) = scanned(r);
+            (keys, order.covers())
+        };
+        commit(&mut db, 1_000);
+        let [new, old, older] = [(); 3].map(|_| db.reader().unwrap());
+        old.snapshot();
+        older.snapshot();
+        commit(&mut db, 10);
+        let ordered = {
+            let _pin = new.entered();
+            new.mem().ordered
+        };
+        assert_eq!(ordered, run, "the run's table, or the hashed one");
+        assert_eq!(scanned(&new), (1_010, 1_010), "run {run}");
+        let few = (1_000, if run { 1_000 } else { 1_010 });
+        assert_eq!(scanned(&old), few, "run {run}: a few past it");
+        commit(&mut db, order::ORDER_PAST);
+        let all = 1_010 + order::ORDER_PAST;
+        assert_eq!(scanned(&new), (all, all), "run {run}");
+        assert_eq!(scanned(&older), (1_000, 1_000), "run {run}: many past it");
+        assert_eq!(scanned(&old), few, "run {run}: what it holds stands");
+    }
+}
+
+/// A handle that scanned a frozen table by its order alone walks the copy of
+/// its chains from the first scan after the seal has made one, and stays with
+/// it: each frozen key it walked was three reads apart in the table.
+#[test]
+fn a_scan_takes_a_seals_copy_of_a_frozen_table_once_it_is_there() {
+    let mut db = Merging::new("sealed", false);
+    for value in [b"one", b"two"] {
+        for k in 0..500u32 {
+            db.append(&k.to_be_bytes(), value);
+        }
+        db.commit().unwrap();
+    }
+    // Far from every scan: this seal makes no copy of its own.
+    db.hold_seal_landing(true);
+    db.seal().unwrap();
+    db.append(b"live", b"v");
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    let (keys, before) = scanned(&r);
+    assert_eq!(keys, 501);
+    assert!(!before.frozen_copied(), "by the order alone");
+    let (_, again) = scanned(&r);
+    assert!(std::sync::Arc::ptr_eq(&again, &before), "it stands");
+    // What a seal near a scan does (`Db::seal`).
+    let copy = {
+        let _pin = r.entered();
+        let frozen = &r.state().frozen[0];
+        let slots: Vec<u32> = before.bases[0].ents.iter().map(|e| e.slot).collect();
+        let copy = Snapshot::from_frozen(frozen, &slots, None).expect("made");
+        let copy = std::sync::Arc::new(copy);
+        assert!(frozen.snaps.copied.set(copy.clone()));
+        let over = Snapshot::over_bases(vec![copy.clone()], true);
+        assert!(r.publish_snapshot(&std::sync::Arc::new(over)));
+        copy
+    };
+    let (keys, after) = scanned(&r);
+    assert_eq!(keys, 501);
+    assert!(
+        std::sync::Arc::ptr_eq(&after.bases[0], &copy),
+        "by the copy"
+    );
+    let (_, again) = scanned(&r);
+    assert!(std::sync::Arc::ptr_eq(&again, &after), "and it stands");
+    db.hold_seal_landing(false);
+}
+
+/// A scan that reads what is staged files each staged key once, however many
+/// scans its batch sees: the handle's order goes on from where its last scan
+/// left it, past the committed entries that the table's holds.
+#[test]
+fn a_batchs_scans_file_each_staged_key_once() {
+    let mut db = Merging::new("staged", false);
+    let key = |k: u32| (k.wrapping_mul(0x9e37_79b1)).to_be_bytes();
+    for k in 0..1_000 {
+        db.append(&key(k), b"v");
+    }
+    db.commit().unwrap();
+    for k in 1_000..2_000 {
+        db.append(&key(k), b"v");
+    }
+    let (keys, order) = scanned(&db);
+    assert_eq!(
+        (keys, order.covers()),
+        (2_000, 2_000),
+        "the staged keys too"
+    );
+    let filed = order.arena.len();
+    drop(order);
+    for k in 2_000..2_020 {
+        db.append(&key(k), b"v");
+        let (keys, order) = scanned(&db);
+        assert_eq!(keys, k as usize + 1);
+        assert_eq!(
+            order.arena.len() - filed,
+            (k as usize - 1_999) * 4,
+            "the keys staged since, and no other again"
+        );
+    }
+    db.commit().unwrap();
+}

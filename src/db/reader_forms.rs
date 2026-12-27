@@ -1788,6 +1788,12 @@ impl Reader {
         if self.slot.is_some() || !self.cache_on() {
             return;
         }
+        // Before the first partition there is no form, and no look at the
+        // log: one noted there had every table replaced since kept for the
+        // next (`State::replaced`), which a scan that merges does not make.
+        if self.segs().first().is_none_or(|s| s.level == 0) {
+            return;
+        }
         let st = self.state();
         let mem = self.mem();
         // Or inside a scan's callback, where the scan it is inside walks by
@@ -1810,9 +1816,7 @@ impl Reader {
         // A snapshot the arena cannot be given a block for is none
         // published (`refresh_snapshot_to`): the handle's next read that
         // takes the cache answers the refusal.
-        if self.segs().first().is_some_and(|s| s.level > 0) {
-            self.refresh_snapshot_to(st.gen, moved, true);
-        }
+        self.refresh_snapshot_to(st.gen, moved, true);
         if !self.opts.commit_forms()
             || !self.fs().dirty_any.get()
             || self.fs().log_gen.get() != st.gen

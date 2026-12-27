@@ -25647,6 +25647,47 @@ fn a_load_nobody_reads_files_no_forms() {
     db.close().unwrap();
 }
 
+/// A handle claimed in a store with no partition notes no look of the
+/// upkeep's: there are no forms to bring up to date, and a scan there merges
+/// and looks at nothing. With one noted, each seal after the claim kept the
+/// table it replaced for the next look (`State::replaced`), which came with
+/// the first partition and not before: up to eight tables, or an eighth of the
+/// memory, that nothing read.
+#[test]
+fn a_store_with_no_partition_keeps_no_table_for_a_look() {
+    let d = scratch("no-partition-no-look");
+    // As in the test below: what is sealed stays a piece.
+    let mut db = Db::create(
+        &d,
+        Options {
+            compact: false,
+            promote: false,
+            partition_bytes: Some(1 << 10),
+            direct_ingest: false,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    assert!(db.options().scan_block_cache, "the look is the cache's");
+    let mut held = Vec::new();
+    for round in 0..4u32 {
+        for k in 0..200u32 {
+            db.put(&(k * 4 + round).to_be_bytes(), &[7u8; 100]);
+        }
+        db.commit().unwrap();
+        held.push(db.reader().unwrap());
+        let mut n = 0;
+        db.scan(b"", usize::MAX, kv(&mut |_, _| n += 1)).unwrap();
+        assert_eq!(n, 200 * (round + 1), "the writer's scan");
+        db.seal().unwrap();
+        db.settle().unwrap();
+        assert_eq!(db.levels(), (0, round as usize + 1), "pieces alone");
+        assert_eq!(db.stats().replaced_kept, 0, "after {} seals", round + 1);
+    }
+    drop(held);
+    db.close().unwrap();
+}
+
 /// The merge path's filing of the keys created since the scan snapshot
 /// depends on the snapshot and the log, never on which of the writer's
 /// operations read the log. A store with no partition yet -- a memtable
