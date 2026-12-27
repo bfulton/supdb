@@ -236,64 +236,61 @@ fn a_failed_scan_names_its_piece(key_check: KeyCheck) {
 
 /// A failed scan through the block cache names the file whose read failed:
 /// the partition's, or that of a piece laid over it. Each file is damaged in
-/// turn, with the partition read raw and through its form file.
+/// turn, and every value lies in a block, over which no form file is made.
 #[test]
 fn a_failed_scan_through_the_block_cache_names_the_file_that_failed() {
-    for zpages in [supdb::ZPages::Off, supdb::ZPages::default()] {
-        let dir = scratch("cached");
-        let opts = |compact| Options {
-            compact,
-            zpages,
-            ..plain()
-        };
-        let fill = |db: &mut Db, by: usize| {
-            for i in (0..400u32).step_by(by) {
-                db.append(&k(i), &vec![i as u8; 5_000]);
-            }
-            db.commit().unwrap();
-            db.flush().unwrap();
-            db.settle().unwrap();
-        };
-        let mut db = Db::create(&dir, opts(true)).unwrap();
-        fill(&mut db, 1);
-        db.close().unwrap();
-        let mut db = Db::open(&dir, opts(false)).unwrap();
-        fill(&mut db, 2);
-        fill(&mut db, 3);
-        db.close().unwrap();
-        let files = segments(&dir);
-        let pieces = files.iter().filter(|f| !f.1.starts_with("par-")).count();
-        assert!(
-            pieces == 2 && files.len() > 2,
-            "the premise: two pieces over a partition: {files:?}"
-        );
-        let mut cached = 0;
-        for (len, name) in &files {
-            let path = dir.join(name);
-            let pristine = std::fs::read(&path).unwrap();
-            for at in (*len as usize / 3..*len as usize).step_by(*len as usize / 8) {
-                let mut bytes = pristine.clone();
-                bytes[at] ^= 0x5a;
-                std::fs::write(&path, &bytes).unwrap();
-                let Ok(db) = Db::open(&dir, opts(false)) else {
+    let dir = scratch("cached");
+    let opts = |compact| Options { compact, ..plain() };
+    let fill = |db: &mut Db, by: usize| {
+        for i in (0..400u32).step_by(by) {
+            db.append(&k(i), &vec![i as u8; 5_000]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+    };
+    let mut db = Db::create(&dir, opts(true)).unwrap();
+    fill(&mut db, 1);
+    db.close().unwrap();
+    let mut db = Db::open(&dir, opts(false)).unwrap();
+    fill(&mut db, 2);
+    fill(&mut db, 3);
+    db.close().unwrap();
+    let files = segments(&dir);
+    let pieces = files.iter().filter(|f| !f.1.starts_with("par-")).count();
+    assert!(
+        pieces == 2 && files.len() > 2,
+        "the premise: two pieces over a partition: {files:?}"
+    );
+    let mut cached = [0; 2];
+    for (len, name) in &files {
+        let path = dir.join(name);
+        let pristine = std::fs::read(&path).unwrap();
+        for at in (*len as usize / 3..*len as usize).step_by(*len as usize / 8) {
+            let mut bytes = pristine.clone();
+            bytes[at] ^= 0x5a;
+            std::fs::write(&path, &bytes).unwrap();
+            let Ok(db) = Db::open(&dir, opts(false)) else {
+                continue;
+            };
+            for _ in 0..3 {
+                let failed = db.scan(b"", usize::MAX, kv(&mut |_, _| {})).err();
+                let Some(e) = failed.map(|e| e.to_string()) else {
                     continue;
                 };
-                for _ in 0..3 {
-                    let failed = db.scan(b"", usize::MAX, kv(&mut |_, _| {})).err();
-                    let Some(e) = failed.map(|e| e.to_string()) else {
-                        continue;
-                    };
-                    assert!(e.contains(name.as_str()), "{name} damaged: {e}");
-                    let piece = !name.starts_with("par-");
-                    cached += u32::from(piece && e.starts_with("block cache read"));
-                }
-                db.crash();
+                assert!(e.contains(name.as_str()), "{name} damaged: {e}");
+                let part = usize::from(name.starts_with("par-"));
+                cached[part] += u32::from(e.starts_with("block cache read"));
             }
-            std::fs::write(&path, &pristine).unwrap();
+            db.crash();
         }
-        assert!(cached > 0, "the premise: a piece read by the block cache");
-        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::write(&path, &pristine).unwrap();
     }
+    assert!(
+        cached.iter().all(|&n| n > 0),
+        "the premise: a piece and the partition read by the block cache: {cached:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A settled store of one partition, closed: its directory and the
