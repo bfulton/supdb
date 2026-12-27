@@ -2206,7 +2206,7 @@ fn the_first_partition_takes_up_the_order_the_merges_filed() {
 fn the_memos_of_many_handles_stay_inside_a_share_of_the_memory_limit() {
     const KEYS: u32 = 60_000;
     const LIMIT: u64 = 64 << 20;
-    let room = LIMIT / 16;
+    let room = LIMIT / 64;
     let d = common::scratch("handle-memo-room");
     let opts = Options {
         memory_budget: Some(LIMIT),
@@ -2255,7 +2255,7 @@ fn the_memos_of_many_handles_stay_inside_a_share_of_the_memory_limit() {
         "one handle's memo holds {alone:?} of the {room} there are"
     );
     // The writer reads as they do, and its memo is one of them.
-    let others: Vec<Reader> = (0..31).map(|_| db.reader().unwrap()).collect();
+    let others: Vec<Reader> = (0..15).map(|_| db.reader().unwrap()).collect();
     let every = || others.iter().chain([&first, &db as &Reader]);
     for round in 0..2 {
         for (at, r) in every().enumerate() {
@@ -2266,12 +2266,12 @@ fn the_memos_of_many_handles_stay_inside_a_share_of_the_memory_limit() {
     let (used, cap) = all.iter().fold((0, 0), |a, h| (a.0 + h.0, a.1 + h.1));
     // Each its share or half of it, a share being of a size that halves.
     assert!(
-        used <= room && all.iter().all(|h| h.0 > room / 33 / 4),
-        "{used} bytes of groups in 33 memos, for a room of {room}: {all:?}"
+        used <= room && all.iter().all(|h| h.0 > room / 17 / 4),
+        "{used} bytes of groups in 17 memos, for a room of {room}: {all:?}"
     );
     // The buffers are whole pages, twice a group, and beside them stand the
     // tables, which are halved with the rest.
-    assert!(cap <= 3 * room, "33 memos of {cap} bytes: {all:?}");
+    assert!(cap <= 3 * room, "17 memos of {cap} bytes: {all:?}");
     drop(others);
     reads(&first, 5);
     // The writer's memo is there still: a half of the room each, or the half

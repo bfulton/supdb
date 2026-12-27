@@ -76,6 +76,12 @@ the open, and refuses a newer one by its version.
 - `Reader::scan` over a store larger than memory, where the compact form serves
   it, asks for its pages together before it reads the first, where it waited
   for each in turn.
+- Reader handles that scan by a merge, with `Options::scan_block_cache` off or
+  nothing yet sealed, share one sorted order of the unsealed keys, where each
+  sorted and kept its own.
+- A reader handle keeps groups decoded of the compact form up to an equal share
+  of a sixty-fourth of the store's memory limit, among the handles that keep
+  any, and 8 MiB at the most. It kept up to 8 MiB however many there were.
 - A store under a cipher is behind the `cipher` feature, and the tests' seams
   behind `testing`. Neither is on by default.
 - A thread the system refuses is an error, or work done without it, and never a
@@ -201,6 +207,8 @@ the open, and refuses a newer one by its version.
 - Browser: an S3 key may hold any characters, but no segment `.` or `..`.
 - A scan made inside another scan's callback, through the same handle, no longer
   panics in a store larger than memory.
+- `Db::reader` called inside the callback of a scan of the writer's own no longer
+  panics.
 
 ## 0.1.0 (2026-12-03)
 

@@ -285,12 +285,16 @@ written.
 `count` answers without handing over a value, and `count_fixed`, for values of
 one width, by arithmetic on the records.
 
-A scan seeks to its first key in each source and merges them. Two structures
+A scan seeks to its first key in each source and merges them. Three structures
 make that cheap:
 
 - The **ordered index** holds eight bytes a key, the bytes after the segment's
   common prefix, so a seek is a binary search over words and reads a record
   only where two keys tie.
+- The **order** of the live table's keys, which are hashed and not sorted. The
+  first scan past a commit files that commit's keys into it, and every handle
+  walks the one there is. A frozen table's is finished once, for the scans over
+  it and for its seal.
 - The **block cache** holds merged results, not disk blocks. For each stretch
   of 64 partition records that a scan reads beneath unsealed writes, unless its
   values are long, it keeps one merged copy for the next scan to walk. The
@@ -401,7 +405,8 @@ built from the segment, and can be dropped and built again. Two are built:
   group. It spends CPU on each read to save page faults. It needs a partition
   whose values are all inline (a key's together at most `Options::inline_bytes`,
   256 by default), and a record too large for a page is read from
-  the raw form. Each handle keeps a small cache of decoded groups.
+  the raw form. Each handle keeps a small cache of decoded groups: at most
+  8 MiB, and an equal share of a sixty-fourth of the store's memory limit.
 - The **stride form** is a plain array of values: value `r` is at `r * width`,
   and a read is arithmetic with no search. It needs a partition whose keys are
   a fixed prefix and consecutive numbers of one width, and whose every key has
@@ -667,7 +672,7 @@ block cache keeps merged copies of what scans read.
 | `src/db.rs` | the engine's module, its parts in the files below |
 | `src/db/options.rs`, `src/db/bounds.rs`, `src/db/modes.rs`, `src/db/stats.rs` | what a store is opened with and counts |
 | `src/db/wal.rs`, `src/db/db_log.rs` | the log |
-| `src/db/memtable.rs`, `src/db/snapshot.rs` | the live table and its ordered snapshot |
+| `src/db/memtable.rs`, `src/db/snapshot.rs`, `src/db/order.rs` | the live table, its ordered snapshot, and the order its scans share |
 | `src/db/segment.rs`, `src/db/segment_writer.rs`, `src/db/segment_open.rs` | a segment held, written and opened |
 | `src/db/merge.rs` | a merge's plan and walk |
 | `src/db/manifest.rs`, `src/db/open.rs` | the manifest, and a store's open |

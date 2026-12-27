@@ -350,7 +350,8 @@ The symbols of the [cost tables](design.md#amplification):
 - **hot raw.** With the compact form serving, the partitions whose reads
   cost the most served from the raw form, within the memory budget
   (`zselect::Budget`).
-- **memo.** A handle's cache of decoded groups (`ZMemo`).
+- **memo.** A handle's cache of decoded groups (`ZMemo`), the memos of a
+  store's handles in one room (`MemoRoom`).
 - **sparse.** (1) The stride form for keys with gaps, off by default
   (`zpages::StrideSparse`). (2) A reader that fetches only the ranges a read
   plans (`SparseBlob`). (3) A block of the block cache that holds a few keys
@@ -386,6 +387,8 @@ The symbols of the [cost tables](design.md#amplification):
 - **snapshot.** (1) The store as of now, held by a handle until released
   (`Reader::snapshot`). (2) The *scan snapshot*: the unsealed keys, sorted,
   for scans (`Snapshot`).
+- **order.** The committed keys of one table, sorted, kept on the table for
+  every scan that merges its sources (`TableOrder`).
 - **isolation.** What a handle sees of the writer: every commit, a held
   snapshot, or the staged batch as well (`Isolation`).
 - **read-modify-write.** Read a key and put a value with no write of the key

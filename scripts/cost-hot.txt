@@ -633,14 +633,13 @@ scan_at_probe::scans
 # is three functions, for one scan in 256 pages of them, and over a stride run
 # the keys its place is found by, decoded and compared. With what it carries of
 # its ask `Reader::scan` stands by itself again, where the base has it in
-# `supdb_range`: its whole count reads as a gain, 197 to 525, and of that 185 to
-# 450 is what `supdb_range` lost, 12 more over raw records and 72 to 75 over the
-# compact and the stride form. Beside the block cache it is about a hundred and
+# `supdb_range`: its whole count reads as a gain, 197 to 543, and of that 185 to
+# 450 is what `supdb_range` lost, 11 more over raw records and 89 to 92 over the
+# compact and the stride form, 17 of it what follows. Beside the block cache it is about a hundred and
 # ten over six functions, fifty of it `scan_seek_z` and `scan_run_z`, which are
 # new and out of line, so that their whole count reads as a gain. A scan of raw
-# records counts 5.6 more in all, 0.07% of a hundred keys', one of either form
-# at least 190 fewer, and the probe's round over keys not sealed 3.5 an
-# operation, 0.17%.
+# records counts 3.6 more in all, 0.05% of a hundred keys', and one of either form
+# at least 275 fewer.
 +scan_long_s: supdb::bytes::MmapBytes::resident_share 34.6
 +scan_long_z,scan_long_zc: supdb::bytes::MmapBytes::resident_share 26.2
 +scan_s: supdb::bytes::MmapBytes::resident_share 1.19
@@ -651,11 +650,10 @@ scan_at_probe::scans
 +scan_long_zc,scan_zc: supdb::db::Reader::build_ctx 0.52
 +scan_long_zc,scan_zc: supdb::db::Reader::cache_scan 16.1
 +scan,scan_long: supdb::db::Reader::scan 197.1
-+scan_long_s,scan_long_z: supdb::db::Reader::scan 525.2
-+scan_long_zc: supdb::db::Reader::scan 364.3
-+scan_s,scan_z: supdb::db::Reader::scan 521.2
-+scan_zc: supdb::db::Reader::scan 362
-+work: work_probe::round 3.5 adds
++scan_long_s,scan_long_z: supdb::db::Reader::scan 543
++scan_long_zc: supdb::db::Reader::scan 372
++scan_s,scan_z: supdb::db::Reader::scan 539
++scan_zc: supdb::db::Reader::scan 370
 +scan_long_zc: supdb::db::Reader::scan_run_z 25.1
 +scan_zc: supdb::db::Reader::scan_run_z 24.5
 +scan_long_zc: supdb::db::Reader::scan_seek_z 27.7
@@ -691,3 +689,61 @@ scan_at_probe::scans
 +scan_long_z: supdb::db::zfile::ZFile::count_decode 0.09
 +scan_z: supdb::db::zlz4::careful_sequence 0.154
 +scan_z: supdb::db::zlz4::decompress_in_flat 0.732
+# The handles that merge walk one order of a table's keys, held by the table
+# (`TableOrder`), where each sorted the keys into a snapshot of its own; and the
+# memos of a store's handles share one room (`MemoRoom`). `Snapshot::ordered`,
+# which is new, does what `Reader::build_over`, `Snapshot::extend` and
+# `SlotSet::insert` did and lost: 35 for 58 in the merging probe, 79 and 92 for
+# 113 and 131 where a partition lands, where 10 to 14 more are of the copy of the
+# entries that `extend` made one by one. `Reader::scan` asks whether its order
+# stands, 7 to 17 instructions, where `Reader::sync_log`, `refresh_snapshot_to`
+# and `retract_published` counted 49 to 111. A memo makes its slots at its first
+# group and out of line (`Memo::begin`, `Memo::fit`), writes its keys' places where
+# memset did (`KeyAt::from_elem`), and at each put reads its own size, which was a
+# constant, and whether the room's users changed (`ZMemo::admit`,
+# `ZMemo::key_put`); of the scans' 19 to 226 in `ZMemo::admit` the most was in
+# `ZFile::open_group_with`. A landing's seeks go through the order's runs, three
+# for its one (`Snapshot::seek`). What is left is once a landing or a handle. No
+# probe counts more for it in all: the merging probe's operation 33 fewer, a
+# landing's 21 to 26, a scan 2 to 90, a get of the compact form 3.
++land: __memcpy_avx_unaligned_erms 14.1
++land: alloc::sync::Arc::drop_slow 0.00286
++land_many: alloc::sync::Arc::drop_slow 0.95
++land: core::ptr::drop_glue 0.00185
++land_many: core::ptr::drop_glue 0.00324
++land: supdb::db::BuildCtx::snap_bounds 0.134
++land_many: supdb::db::BuildCtx::snap_bounds 0.494
++land: supdb::db::FormsState::drop_orders 0.0016
++land_many: supdb::db::FormsState::drop_orders 0.0032
++land: supdb::db::Reader::note_over 0.00072
++scan_z,scan_long_z,scan_zc,scan_long_zc,scan_s,scan_long_s: supdb::db::Reader::refresh_order 0.24
++land_many: supdb::db::Reader::refresh_snapshot_to 0.124
++land: supdb::db::Reader::snapshot_to 0.00452
++land_many: supdb::db::Reader::snapshot_to 0.00912
++scan,scan_long,scan_z,scan_long_z,scan_s,scan_long_s: supdb::db::Snapshot::empty_of 0.067
++scan_zc,scan_long_zc: supdb::db::Snapshot::empty_of 0.134
++land: supdb::db::Snapshot::empty_of 0.00536
++land_many: supdb::db::Snapshot::empty_of 0.0108
++land: supdb::db::Snapshot::extended 0.00966
++land_many: supdb::db::Snapshot::extended 0.0166
++land: supdb::db::Snapshot::merged 0.00532
++land_many: supdb::db::Snapshot::merged 0.00912
++scan_zc,scan_long_zc: supdb::db::Snapshot::of 0.086
++land: supdb::db::Snapshot::of 0.00645
++land_many: supdb::db::Snapshot::of 0.0121
++scan,scan_long,scan_zc,scan_long_zc: supdb::db::Snapshot::ordered 0.115
++work: supdb::db::Snapshot::ordered 35.1
++land: supdb::db::Snapshot::ordered 91.9
++land_many: supdb::db::Snapshot::ordered 78.8
++work: supdb::db::Snapshot::seek 0.142
++land_many: supdb::db::Snapshot::seek 2.84
++read_z: supdb::db::zfile::KeyAt::from_elem 0.779
++read_z: supdb::db::zfile::Memo::begin 0.031
++scan_z,scan_long_z,scan_zc,scan_long_zc: supdb::db::zfile::Memo::begin 6.2
++read_z: supdb::db::zfile::Memo::fit 0.00058
++scan_z,scan_long_z,scan_zc,scan_long_zc: supdb::db::zfile::Memo::fit 0.116
++read_z: supdb::db::zfile::ZMemo::admit 1.34
++scan_z: supdb::db::zfile::ZMemo::admit 20.1
++scan_long_z,scan_long_zc: supdb::db::zfile::ZMemo::admit 226
++scan_zc: supdb::db::zfile::ZMemo::admit 19.4
++read_z: supdb::db::zfile::ZMemo::key_put 1.55

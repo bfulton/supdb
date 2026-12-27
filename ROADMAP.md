@@ -469,6 +469,13 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   `supdb-nocache` or `supdb-cache256tofit`, they read 0.48 to 0.83 of it under
   1.25 GiB, and 0.90 under 1 GiB. Done when the default is within a twentieth
   of the best fixed layout of each.
+- **A memo of the size its handle's reads want.** A handle keeps up to 8 MiB of
+  decoded groups (`zfile::ZMEMO_BYTES`). With 1 MiB, and its tables cut alike,
+  the scrambled mixes read 1.06-1.55x at ten million random ids under 1 GiB,
+  and with the form forced in memory point reads read 1.10-1.19x and scans
+  1.10-1.16x. But gets that come again and again to 2-6 MiB of groups read
+  0.55-0.79x (two builds over `f0a3b2ce`'s engine). Done when a memo takes the
+  size its reads are faster at, and none reads slower.
 - **The full rewrite of a store ten times its bound at the writer's pace.** The
   writer waits for merges once the pieces standing cost more than a table's
   share (`Db::pieces_over`), and a rewrite of thirty million keys under 332 MiB
@@ -752,8 +759,9 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   worse than at `80ca119` in two sittings of three, with the rate level. Done
   when two sittings of the arm alone read it level, or the read the p99 lands
   on is named by a count.
-- **A published snapshot that is not copied whole at a merge.** Done when runs
-  stand side by side and are folded rarely, and the scans read no slower.
+- **A published snapshot that is not copied whole at a merge.** Done when its
+  runs stand side by side and are folded rarely, as the order's that merging
+  scans share do (`TableOrder`), and the scans read no slower.
 - **Ordered ingest priced in the clear.** No arm of a plain store runs with
   `Options::direct_ingest` off. Done when one is in the roster and its row is
   read.

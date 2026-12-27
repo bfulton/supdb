@@ -569,11 +569,11 @@ pub struct Options {
     #[doc(hidden)]
     pub zpages_warm: bool,
     /// Whether a compressed page of a form file is opened through the
-    /// thread's memo of decoded groups (`zfile::Memo`): a thousand and
-    /// twenty-four entries capped at eight megabytes of decoded bytes a
-    /// thread, keyed by the form file's attach identity and the page, so a
-    /// read of a page the thread decoded before pays the walk of the group
-    /// and not the decode. Counted on the handle's line (`memo_hits`,
+    /// handle's memo of decoded groups (`zfile::Memo`): of a size
+    /// `zfile::ZMEMO_BYTES` and the store's memory limit set, keyed by the
+    /// form file's attach identity, the page and the group, so a read of a
+    /// group the handle decoded before pays the walk of the group and not
+    /// the decode. Counted on the handle's line (`memo_hits`,
     /// `memo_misses`). `supdb-nocachezpagesnomemo` is the arm with it off.
     #[doc(hidden)]
     pub zpages_memo: bool,
@@ -4199,13 +4199,15 @@ impl Options {
         }
     }
 
-    /// The room of the store's memos (`Shared::memo_room`): a sixteenth of
-    /// the memory limit the store opens under, which is an eighth of it in
-    /// the buffers the groups are decoded into, and no bound where no limit
-    /// can be read.
+    /// The room of the store's memos (`Shared::memo_room`): a sixty-fourth of
+    /// the memory limit the store opens under, twice that in the buffers the
+    /// groups are decoded into, and no bound where no limit can be read. What
+    /// the memos do not take is the page cache's, which holds the same groups
+    /// compressed and for every handle (`docs/measurements.md`, "The handle's
+    /// memo of decoded groups").
     pub(super) fn memo_room(&self, platform: Platform<'_>) -> std::sync::Arc<zfile::MemoRoom> {
         let limit = platform.budget(self).map_or(u64::MAX, |b| b.limit);
-        zfile::MemoRoom::of(usize::try_from(limit / 16).unwrap_or(usize::MAX))
+        zfile::MemoRoom::of(usize::try_from(limit / 64).unwrap_or(usize::MAX))
     }
 
     /// The store's pool of given-back blocks, where it keeps one: on
