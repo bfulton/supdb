@@ -207,6 +207,7 @@ src/db.rs	Hold::open_input	vault::stream	code	1	stays	the hold opens a merge's i
 src/db.rs	Maint::answer	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::link_over_former	vault::one_name	code	1	stays	a link refused for a file at its name asks whether a live segment's name is that one in the directory, before it takes the file for one whose unlink failed
 src/db.rs	Maint::promotion_names	vault::one_name	code	1	stays	a promotion asks whether a segment's new name and its old one are one name in the directory, two past what a directory takes whose short forms collide, before it links anything
+src/db.rs	Maint::unnamed_above	vault::fitted	code	1	stays	a range is given to a neighbour only where the directory holds no segment's file beside the live ones', which it may hold under a shorter name
 src/db.rs	LifeJob::on_thread	vault::Counted	code	1	stays	a counted thread's count is held on the thread with the door's guard beside it, the type the door hands back for it
 src/db.rs	LifeJob::on_thread	vault::counted	code	1	stays	a thread a crash waits for says so to the door at its start, which asks every thread of the store's at a file for it
 src/db.rs	WriterHelper::spawn	vault::counted	code	1	stays	the writer's helper says what covers it: its writer's finish joins it, on a thread a crash waits for
@@ -811,6 +812,7 @@ src/db.rs	a_ciphers_cache_keeps_a_quarter_of_a_stated_memory_the_others_fill	vau
 src/db.rs	a_pass_asked_to_give_up_leaves_its_bounds_walk_under_a_cipher	cipher	test	4	stays	an upkeep pass asked to give its forms up leaves its bounds walk under a cipher too
 src/db.rs	a_pass_asked_to_give_up_leaves_its_bounds_walk_under_a_cipher	crypt	test	3	stays	an upkeep pass asked to give its forms up leaves its bounds walk under a cipher too
 src/db.rs	a_pass_asked_to_give_up_leaves_its_bounds_walk_under_a_cipher	vault::tests	test	1	stays	an upkeep pass asked to give its forms up leaves its bounds walk under a cipher too
+src/db.rs	a_failed_merges_output_that_stands_refuses_no_open	vault::tests	test	1	stays	the removal of a failed merge's output is refused through the vault's own seam
 src/db/vault.rs	said	passes(	code	1	stays	an error of a file call shows the file where it lies: a name that passes is its own under a cipher too
 src/db/vault.rs	a_merges_input_with_no_view_yet_is_counted_at_its_length	file name prefix/suffix	test	10	stays	a merge's input the cache has no view of is counted at its length: the test names one segment of a store it opens
 src/db/vault.rs	a_merges_input_with_no_view_yet_is_counted_at_its_length	seg/ord/form ident	test	5	stays	a merge's input the cache has no view of is counted at its length: the test names one segment of a store it opens

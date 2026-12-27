@@ -1335,9 +1335,6 @@ pub(super) struct Maint {
     pub(super) spares: Vec<PathBuf>,
     /// Retired files whose unlink failed, in the order they were retired.
     pub(super) unlinks_owed: Vec<UnlinkOwed>,
-    /// Whether one more was refused than are kept (`UNLINKS_OWED_MOST`): a
-    /// file stands that nothing tries again before the next open.
-    pub(super) unlinks_left: bool,
     /// A merge a flush that does not partition started in the background:
     /// collected at the first commit after it finishes, where a merge the
     /// seals start waits for the next seal, since a store that has stopped

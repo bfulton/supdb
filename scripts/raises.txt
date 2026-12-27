@@ -883,3 +883,5 @@ tests/data/hidden.txt	db::STORE_FORMAT_ONE	0	1	public before and on the page, an
 tests/data/hidden.txt	db::zselect	0	1	public before and on the page, and of no use to a program: it leaves the page and stays public
 tests/data/hidden.txt	db::ZHeat	0	1	public before and on the page, and handed out by nothing the page shows: it leaves the page and stays public
 tests/data/hidden.txt	db::MERGE_AHEAD_WINDOW	0	1	public before and on the page, and handed out by nothing the page shows: it leaves the page and stays public
+tests/data/couplings.txt	src/db.rs vault::fitted code	1	2	a range is given to a neighbour only where the directory holds no segment's file beside the live ones', which it may hold under a shorter name
+tests/data/couplings.txt	src/db.rs vault::tests test	61	62	a failed merge's output that the system would not let go: its removal is refused through the vault's own seam
