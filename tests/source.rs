@@ -5541,11 +5541,97 @@ fn leg_errors(legs: &[&str], reds: usize) -> Vec<String> {
     errs
 }
 
+/// The test files no group of the `ci` tier runs: each is of a store under a
+/// cipher, which main's `cipher` and `stride` run.
+const MAIN_ALONE: &[&str] = &["cipher_pages", "cipher_waits", "keydump"];
+
+/// A script's commands, a line each: one carried on by a backslash is one, and
+/// a comment is none.
+fn command_lines(sh: &str) -> Vec<String> {
+    let whole = sh.replace("\\\n", " ");
+    let lines = whole.lines().map(str::trim);
+    lines
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// The commands of a script of checks that cannot fail, or leave a part out.
+fn loose_lines(sh: &str) -> Vec<String> {
+    let loose = |l: &String| {
+        let clippy = l.contains("cargo clippy ") || l.starts_with("clippy ");
+        l.contains("|| true")
+            || l.contains("|| :")
+            || l.contains("--skip") && !l.starts_with("UNIT_BUT=")
+            || clippy && !l.starts_with("clippy()") && !l.contains(" -- -D warnings")
+            || l.contains("cargo doc") && !l.starts_with("RUSTDOCFLAGS=\"-D warnings\" ")
+    };
+    command_lines(sh).into_iter().filter(loose).collect()
+}
+
+/// What is wrong with the groups of scripts/check.sh as they are written: a
+/// command that cannot fail, a group of none, and a file of tests/ no group of
+/// the `ci` tier runs whole, in the shape a store has by default and on the
+/// build it is compiled in.
+fn group_errors(sh: &str) -> Vec<String> {
+    let mut errs: Vec<String> = (loose_lines(sh).iter())
+        .map(|l| format!("scripts/check.sh: not all of a check: {l}"))
+        .collect();
+    let all: BTreeSet<String> = (std::fs::read_dir(root().join("tests")).expect("tests/"))
+        .map(|f| f.expect("a test").file_name().into_string().unwrap())
+        .filter_map(|f| f.strip_suffix(".rs").map(str::to_string))
+        .collect();
+    let (mut plain, mut under) = (BTreeSet::new(), BTreeSet::new());
+    for g in check_groups(sh) {
+        let at = sh.find(&format!("\n    {g})\n")).expect("a group");
+        let body = sh[at..].split("\n      ;;\n").next().expect("its body");
+        let body = command_lines(&body[g.len() + 7..]);
+        if !body.iter().any(|l| !l.starts_with("say ")) {
+            errs.push(format!("the group {g} runs nothing"));
+        }
+        for l in body.iter().filter(|_| check_list(sh, "CI").contains(&g)) {
+            // A run of a few tests by name is none of the file.
+            let Some(l) = l.strip_prefix("cargo test ") else {
+                continue;
+            };
+            if l.contains(" -- ") {
+                continue;
+            }
+            let ran = match l.contains("--features cipher") {
+                true => &mut under,
+                false => &mut plain,
+            };
+            for b in l.split("--test ").skip(1) {
+                ran.extend(b.split(' ').next().map(str::to_string));
+            }
+            if let Some((_, but)) = l.split_once("$(targets_but") {
+                let but = but.split(')').next().unwrap_or("");
+                let but: BTreeSet<&str> = but.split(' ').chain(["source"]).collect();
+                ran.extend(all.iter().filter(|t| !but.contains(t.as_str())).cloned());
+            }
+        }
+    }
+    for t in &all {
+        let text = std::fs::read_to_string(root().join(format!("tests/{t}.rs"))).expect(t);
+        let cipher = |l: &str| l.starts_with("#![cfg(") && l.contains("feature = \"cipher\"");
+        let ran = match text.lines().any(cipher) {
+            true => under.contains(t),
+            false => plain.contains(t),
+        };
+        if ran == MAIN_ALONE.contains(&t.as_str()) {
+            errs.push(format!(
+                "tests/{t}.rs: run whole by the ci tier: {ran}, and in MAIN_ALONE: {ran}"
+            ));
+        }
+    }
+    errs
+}
+
 /// What is wrong with the workflows, given as (name, text), over the texts of
 /// scripts/check.sh and scripts/cost-red.sh.
 fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
     let text = |n: &str| &files.iter().find(|(f, _)| *f == n).expect("a workflow").1;
-    let mut errs = Vec::new();
+    let mut errs = group_errors(sh);
     let known = check_groups(sh);
     let mut ran = BTreeSet::new();
     let mut requests = BTreeSet::new();
@@ -5947,6 +6033,9 @@ fn every_check_runs_in_ci_and_a_red_one_stops_a_merge() {
     let (files, sh, red) = ci_as_it_stands();
     let errs = ci_errors(&files, &sh, &red);
     assert!(errs.is_empty(), "{}", errs.join("\n"));
+    let suite = std::fs::read_to_string(root().join("bench/scripts/check.sh")).unwrap();
+    assert_eq!(loose_lines(&suite), Vec::<String>::new());
+    assert!(!loose_lines(&suite.replace(" -- -D warnings", "")).is_empty());
 }
 
 #[test]
@@ -6369,6 +6458,56 @@ fn a_check_that_stops_running_in_ci_is_seen() {
         assert!(sh.contains(from), "check.sh has no {from:?}");
         let errs = ci_errors(&files, &sh.replacen(from, to, 1), &red);
         assert!(!errs.is_empty(), "{to:?}");
+    }
+    // A group that checks less than it says.
+    for (from, to, want) in [
+        (
+            "--no-fail-fast\n      fuzz",
+            "--no-fail-fast || true\n      fuzz",
+            "not all of",
+        ),
+        ("signed.sh || exit 1", "signed.sh || :", "not all of"),
+        (
+            "--test power\n",
+            "--test power -- --skip a_cut\n",
+            "not all of",
+        ),
+        (
+            "--release --lib -- -D warnings",
+            "--release --lib",
+            "not all of",
+        ),
+        ("RUSTDOCFLAGS=\"-D warnings\" cargo", "cargo", "not all of"),
+        (
+            "\"test-fuzz\"\n      fuzz_ranges\n",
+            "\"test-fuzz\"\n",
+            "test-fuzz runs nothing",
+        ),
+        (
+            "power durable db)",
+            "power durable db zpages)",
+            "tests/zpages.rs",
+        ),
+        (
+            "--test durable --test db\n",
+            "--test durable\n",
+            "tests/db.rs",
+        ),
+        ("--test cipher --test", "--test", "tests/cipher.rs"),
+        (
+            "--test cipher --test",
+            "--test keydump --test cipher --test",
+            "tests/keydump.rs",
+        ),
+        (
+            "--test power\n",
+            "--test power a_cut -- --exact\n",
+            "tests/power.rs",
+        ),
+    ] {
+        assert!(sh.contains(from), "check.sh has no {from:?}");
+        let errs = group_errors(&sh.replacen(from, to, 1));
+        assert!(errs.iter().any(|e| e.contains(want)), "{want}: {errs:?}");
     }
     let longer = sh.replacen("tier ci 20 ", "tier ci 30 ", 1);
     assert!(
