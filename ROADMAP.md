@@ -135,15 +135,21 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   read level.
 - **The first read pass past memory beside the load's builds.** At four times
   the bound the first pass of reads runs while the store finishes the form
-  builds its load left. Its p99 is behind RocksDB's at either value and LMDB's
-  at the suite's, and its one-thread rate behind LMDB's there
+  builds its load left. At the suite's values its one-thread rate is 0.90 of
+  LMDB's, and level at values that do not compress, where the builds read more
   ([measured](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound)).
   Over random ids under 1.25 GiB the one-thread rate is 0.58x of LMDB's in one
   rep, at three times its CPU a read; `supdb-noadvice` reads the same.
   Candidates: builds paced by what the foreground's faults leave of the device,
-  and builds finished as the load writes. Done when the pass's rate and p99
-  are level or ahead of every comparator, with the load and the passes after
-  it no slower.
+  and builds finished as the load writes. Done when the pass's rate and p99 are
+  level or ahead of every comparator, with the load and the passes after it no
+  slower.
+- **One-thread scans past memory of values that do not compress.** At four times
+  the bound they read 0.90 of `rocksdb-tuned`'s, behind in four rounds of six
+  and [not
+  resolved](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound).
+  On two and three threads they lead. Done when they read level or ahead in two
+  sittings.
 - **Mix E under a bound.** At ten million keys under 1.25 GiB
   it is mixed beside LMDB: 0.92x scrambled and 0.98x with adjacent hot keys on
   average, each with a round near 0.77. Under 1 GiB Supdb leads at 2.99x and
