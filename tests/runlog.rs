@@ -4599,27 +4599,6 @@ fn a_run_that_does_not_fit_the_log_is_refused_and_nothing_touched() {
     }
 }
 
-/// A log file copied to the next file's name holds sequences the file
-/// before it holds: refused by the copy's name, the directory as found.
-#[test]
-fn a_log_file_holding_what_the_one_before_it_holds_is_refused_by_name() {
-    let d = scratch("log-twice");
-    let mut db = Db::create(&d, buffered()).unwrap();
-    for j in (0..20).rev() {
-        db.put(&key(j), &VALUE);
-    }
-    db.commit().unwrap();
-    db.crash();
-    assert_eq!(names(&d, "wal-"), ["wal-00000000"], "premise: one log file");
-    std::fs::copy(d.join("wal-00000000"), d.join("wal-00000001")).unwrap();
-    let found = files_of(&d);
-    let e = Db::open(&d, buffered()).err().expect("refused").to_string();
-    let words = "wal-00000001 holds a record of sequence 0, which the files before it";
-    assert!(e.contains(words), "{e}");
-    assert!(files_of(&d) == found, "the refusal changed the directory");
-    let _ = std::fs::remove_dir_all(&d);
-}
-
 /// A run an open took and named in its slot, killed before it noted the
 /// run's range, and then the run's one commit damaged: no commit of it
 /// reads, and the open says so and returns, the directory as found. Asked

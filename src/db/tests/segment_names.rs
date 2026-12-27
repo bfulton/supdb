@@ -298,7 +298,8 @@ fn a_segment_the_open_cannot_read_is_its_answer() {
     let asked = |sealed: u64, live: &[&String]| {
         let live: Vec<String> = live.iter().map(|n| n.to_string()).collect();
         let on_disk = [live.clone(), vec![stray.clone()]].concat();
-        Db::unnamed_refusals(&dir, "manifest", sealed, &live, &on_disk, &on_disk)
+        Db::unnamed_refusals(&dir, "manifest", false, sealed, &live, &on_disk, &on_disk)
+            .map(|lost| assert_eq!(lost, [""; 0], "none is a run's piece"))
     };
     let refused = |r: std::io::Result<()>, what: &str| {
         let e = r.expect_err(what);

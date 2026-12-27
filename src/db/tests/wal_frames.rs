@@ -914,6 +914,61 @@ fn an_open_begins_the_sync_of_no_file_shown_to_be_owed_none() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A log file that holds a sequence the files before it hold, past what the
+/// slot covers, is refused by its name where the open names that floor, as it
+/// does under a cipher, with nothing of it applied. What the slot covers is
+/// passed over.
+#[test]
+fn a_log_file_holding_what_the_ones_before_it_hold_is_refused_by_name() {
+    let dir = crate::scratch::path("wal-overlap");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("wal-00000007");
+    // A put and its commit each: sequences 0 to 5.
+    log_of(
+        &path,
+        &[
+            &[(WAL_PUT, b"a", b"1")],
+            &[(WAL_PUT, b"b", b"2")],
+            &[(WAL_PUT, b"c", b"3")],
+        ],
+    );
+    let walked = |from: u64, floor: u64| {
+        let mut applied = 0;
+        let r = Wal::replay(
+            &path,
+            7,
+            from,
+            floor,
+            true,
+            None,
+            None,
+            &mut None,
+            &Default::default(),
+            |_, _, _, _| applied += 1,
+            |next, _| Ok(next),
+        );
+        (
+            r.map(|(next, _, _)| next).map_err(|e| e.to_string()),
+            applied,
+        )
+    };
+    assert_eq!(
+        walked(4, 4),
+        (Ok(6), 1),
+        "covered to where the files before end"
+    );
+    // A slot covers up to a batch's first sequence.
+    for floor in [0, 2] {
+        let (r, applied) = walked(4, floor);
+        let e = r.unwrap_err();
+        let words = format!("wal-00000007 holds a record of sequence {floor}, which the files");
+        assert!(e.contains(&words), "from {floor}: {e}");
+        assert_eq!(applied, 0, "from {floor}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A log file whose header names a log of a kind this release does not
 /// read -- a newer release's, here, which any kind past this release's
 /// could be -- is refused as unsupported in words that allow the newer
