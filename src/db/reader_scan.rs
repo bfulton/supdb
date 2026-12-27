@@ -184,9 +184,7 @@ impl Reader {
     /// `WIDE` is such a walk whose window is wider than the keys it may still
     /// hand over (`Reader::window_least_or`). A copy of its own, so that no
     /// other scan is asked about it: as a test in the window's assembly it
-    /// was five to nine instructions a scan, by the registers it took. Out
-    /// of line, so that a scan's walk is the same code wherever it is called.
-    #[inline(never)]
+    /// was five to nine instructions a scan, by the registers it took.
     pub(super) fn scan_blocks<F: FnMut(&[u8], &[u8]), const WIDE: bool>(
         &self,
         from: &[u8],
