@@ -703,7 +703,8 @@ scan_at_probe::scans
 # constant, and whether the room's users changed (`ZMemo::admit`,
 # `ZMemo::key_put`); of the scans' 19 to 226 in `ZMemo::admit` the most was in
 # `ZFile::open_group_with`. A landing's seeks go through the order's runs, three
-# for its one (`Snapshot::seek`). What is left is once a landing or a handle. No
+# for its one (`Snapshot::seek`). What is left is once a landing or a handle, and
+# an order let go of twice a landing, at the freeze and as it lands. No
 # probe counts more for it in all: the merging probe's operation 33 fewer, a
 # landing's 21 to 26, a scan 2 to 90, a get of the compact form 3.
 +land: __memcpy_avx_unaligned_erms 14.1
@@ -713,8 +714,8 @@ scan_at_probe::scans
 +land_many: core::ptr::drop_glue 0.00324
 +land: supdb::db::BuildCtx::snap_bounds 0.134
 +land_many: supdb::db::BuildCtx::snap_bounds 0.494
-+land: supdb::db::FormsState::drop_orders 0.0016
-+land_many: supdb::db::FormsState::drop_orders 0.0032
++land: supdb::db::FormsState::drop_orders 0.0032
++land_many: supdb::db::FormsState::drop_orders 0.0064
 +land: supdb::db::Reader::note_over 0.00072
 +scan_z,scan_long_z,scan_zc,scan_long_zc,scan_s,scan_long_s: supdb::db::Reader::refresh_order 0.24
 +land_many: supdb::db::Reader::refresh_snapshot_to 0.124
