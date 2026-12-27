@@ -299,7 +299,7 @@ fn a_writer_that_turns_writes_what_it_was_given_whatever_the_order() {
         x ^= x << 17;
         x % n
     };
-    for round in 0..60 {
+    for round in 0..150 {
         let mut o = small();
         o.sync_ahead = [0, 32 << 10, 128 << 10][draw(3) as usize];
         o.write_piece = [4096, 16 << 10, 1 << 20][draw(3) as usize];
@@ -353,7 +353,7 @@ fn a_writer_that_turns_writes_what_it_was_given_whatever_the_order() {
         );
         read_by_all(&path, &rows, &format!("round {round}"));
     }
-    assert!(turned > 60, "premise: the writers turned {turned} times");
+    assert!(turned > 150, "premise: the writers turned {turned} times");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -546,7 +546,7 @@ fn a_large_block_or_run_does_not_stand_to_the_output_end() {
         block_size: 4 << 20,
         ..small()
     };
-    let large = rows(24, |_| vec![1 << 20]);
+    let large = rows(60, |_| vec![1 << 20]);
     let mut w = PieceWriter::create(&path, &o, 0, 256).unwrap();
     write(&mut w, &large).unwrap();
     assert_eq!(w.0.turns, 1, "to the records, once");

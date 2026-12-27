@@ -2703,8 +2703,8 @@ fn emptied_partitions_count_for_nothing_in_a_join() {
     };
     let mut db = Db::create(&d, apart.clone()).unwrap();
     // Ten partitions of keys that stay, and between them the emptied.
-    let kept = |r: u32| r.is_multiple_of(8);
-    for r in 0..80 {
+    let kept = |r: u32| r.is_multiple_of(20);
+    for r in 0..200 {
         for i in r * 120..r * 120 + 120 {
             db.append(&key(i), b"v");
             model.entry(key(i)).or_default().push(b"v".to_vec());
@@ -2712,7 +2712,7 @@ fn emptied_partitions_count_for_nothing_in_a_join() {
         db.commit().unwrap();
         db.flush().unwrap();
     }
-    for i in (0..80)
+    for i in (0..200)
         .filter(|&r| !kept(r))
         .flat_map(|r| r * 120..r * 120 + 120)
     {

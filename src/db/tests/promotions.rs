@@ -382,7 +382,7 @@ fn a_range_whose_promotion_fails_waits_alone() {
             // between a scan and its commit answers that commit.
             let stays = |db: &Db, on| db.shared.failing_stays.store(on, AtomicOrdering::Release);
             stays(&db, true);
-            for r in 3..11 {
+            for r in 3..20 {
                 let (commits, settled) = round_and_settle(&mut db, &mut model, &keys(r), "later");
                 told.extend(commits);
                 assert!(settled.is_some(), "{what}: round {r}: a settle's Ok");
@@ -405,7 +405,7 @@ fn a_range_whose_promotion_fails_waits_alone() {
             };
             let n = over(&db);
             let (last, beside) = n.split_last().unwrap();
-            assert!(*last >= 11, "premise, {what}: the range waits: {n:?}");
+            assert!(*last >= 20, "premise, {what}: the range waits: {n:?}");
             assert!(
                 beside.iter().all(|n| *n < o().l0_trigger),
                 "{what}: the pieces over each range: {n:?}"
@@ -424,7 +424,7 @@ fn a_range_whose_promotion_fails_waits_alone() {
             let n = over(&db);
             let (last, beside) = n.split_last().unwrap();
             assert!(
-                *last >= 11 && beside.iter().all(|n| *n == 0),
+                *last >= 20 && beside.iter().all(|n| *n == 0),
                 "{what}: past the flush: {n:?}"
             );
             holds(&db, &model, &what);

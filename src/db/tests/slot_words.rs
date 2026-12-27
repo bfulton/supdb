@@ -123,19 +123,6 @@ fn changes(b: &[u8], words: &[Word], i: usize) -> Vec<(&'static str, Vec<u8>)> {
     out
 }
 
-/// The words changed in every way: those of the slot, and of the names and
-/// the files it lists those of the first and of the last that has one of the
-/// kind. A word of one between them is changed in one way, by turns.
-fn at_the_ends(words: &[Word]) -> Vec<bool> {
-    let kind = |w: &Word| w.0.replace(|c: char| c.is_ascii_digit(), "");
-    let mut of = BTreeMap::<String, (usize, usize)>::new();
-    for (i, w) in words.iter().enumerate() {
-        of.entry(kind(w)).or_insert((i, i)).1 = i;
-    }
-    let ends = |i, w| [of[&kind(w)].0, of[&kind(w)].1].contains(&i);
-    words.iter().enumerate().map(|(i, w)| ends(i, w)).collect()
-}
-
 /// Every value the store holds, by a scan, and the same by a read of each
 /// key of `model`.
 fn answers(db: &Db, model: &Model) -> std::result::Result<Model, String> {
@@ -278,9 +265,9 @@ fn opened(
 }
 
 /// Every word of a slot of a store of `slot_opts(sealed, one_file)` changed,
-/// one at a time (`at_the_ends`), under the checksums and the seal made for
-/// what it then says, and no other slot beside it: the open refuses it with
-/// every file as it was, or answers as the store did.
+/// one at a time, under the checksums and the seal made for what it then
+/// says, and no other slot beside it: the open refuses it with every file as
+/// it was, or answers as the store did.
 fn every_word_changed(sealed: bool, one_file: bool) {
     let opts = || slot_opts(sealed, one_file);
     let home = |what: &str| crate::scratch::path(&format!("slot-{what}-{sealed}-{one_file}"));
@@ -325,14 +312,8 @@ fn every_word_changed(sealed: bool, one_file: bool) {
     }
     assert_eq!(end, plain.len(), "premise: every word of the slot");
     let mut lies = Vec::new();
-    let every = at_the_ends(&words);
     for i in 0..words.len() {
-        let ways = changes(&plain, &words, i);
-        let of = ways.len();
-        for (n, (what, mut to)) in ways.into_iter().enumerate() {
-            if !every[i] && n != i % of {
-                continue;
-            }
+        for (what, mut to) in changes(&plain, &words, i) {
             // What the slot covers is lowered here, and no two names of the
             // table change places.
             let word = words[i].0.as_str();

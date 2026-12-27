@@ -10050,19 +10050,13 @@ mod tests {
     /// A controller facing constant inputs reaches a fixed point: no switch in
     /// the last two of three hours, whatever the cache, the neighbours and the
     /// threads, and where the numbers pick a place it rests in it -- a form
-    /// that saves the entry threshold is kept, one that loses is not. The
-    /// caches at the ends are met by neighbours and threads in every pairing,
-    /// and the ones between and the eager entry by two of the four.
+    /// that saves the entry threshold is kept, one that loses is not.
     fn constant_workloads_come_to_rest(cache: u64, eager: bool) {
         let base = Cell::ten_million();
         let sel = ZSelect::new();
         let (mut kept, mut suspect) = (0, 0);
-        let every = !eager && [700_000_000, 4 << 30].contains(&cache);
         for neighbours in [0.0, 400.0] {
             for threads in [1u32, 3] {
-                if !every && (neighbours > 0.0) != (threads == 1) {
-                    continue;
-                }
                 let cell = Cell {
                     cache,
                     neighbours,

@@ -712,7 +712,7 @@ mod merge_join_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut shapes = [0usize; 4];
         let mut handed = [0usize; 3];
-        for seed in 1..=200u64 {
+        for seed in 1..=400u64 {
             let ins = inputs(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let want = linear(&ins);
             let maps = written(&dir, &ins);

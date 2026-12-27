@@ -124,9 +124,8 @@ fn frames_as_stream(stream: &[u8], head: usize, id: u64, got: Applied) -> Frames
 /// over logs of batches from one record to pages of them, with the
 /// empty key, the empty value and deletes, frames that cross a page's
 /// end in their bodies and in their headers, and batches whose commit
-/// ends a page, each log whole, cut at every length of its last page, at
-/// one in five of the page before it and at lengths across it, and with a
-/// bit of it changed. And the
+/// ends a page, each log whole, cut at every length of its last pages
+/// and at lengths across it, and with a bit of it changed. And the
 /// walk of a whole log copies the headers and the bodies that cross a
 /// page's end, and no other.
 #[test]
@@ -236,14 +235,12 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
         );
         applied += whole.1.records.len();
 
-        // Cut: every length of the last page, one in five of the page before
-        // it, and lengths across the rest.
-        let [before, last] = [2, 1].map(|n| file.len().saturating_sub(n * WAL_PAGE as usize));
+        // Cut: every length of the last two pages, and lengths across
+        // the rest.
+        let last = file.len().saturating_sub(2 * WAL_PAGE as usize);
         let step = if file.len() > 100_000 { 331 } else { 97 };
-        let across = (0..before).step_by(step);
-        let across = across.chain((before..last).step_by(5));
         let (mut lies, mut out) = (Applied::default(), Applied::default());
-        for cut in across.chain(last..file.len()) {
+        for cut in (0..last).step_by(step).chain(last..file.len()) {
             let f = &file[..cut];
             let stream = wal_unlay(f, head);
             let at = Laid {

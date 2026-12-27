@@ -17401,11 +17401,10 @@ mod tests {
     /// the first rank of a group of whole images changed: that group's records
     /// may take ranks beside their own, short of its end, and a read by key has
     /// its key's values still. A byte of a record's may be read as it is. One
-    /// page of each shape: every byte of its header and its directory changed
-    /// four ways, and the bytes after them and bytes from the rest of it one
-    /// of the four, by turns; each under every read, by the plain paths and by
-    /// those a store sets. A stride file is not here: it has no directory, no
-    /// count and no length to change.
+    /// page of each shape, its header, its directory and the bytes after them,
+    /// and bytes from the rest of it, each changed four ways under every read,
+    /// by the plain paths and by those a store sets. A stride file is not here:
+    /// it has no directory, no count and no length to change.
     #[test]
     fn no_byte_of_a_page_that_changed_after_its_check_is_a_panic() {
         let mut rng = Rng(5);
@@ -17441,11 +17440,9 @@ mod tests {
                 c.fresh();
                 set(&mut c.zfile);
                 let mut damaged = 0;
-                let flips = [0x01u8, 0x04, 0x40, 0xff];
                 let bytes = (0..320).chain((320..ZPAGE).step_by(37));
-                for (n, at) in bytes.enumerate() {
-                    let turn = if at < head { 0..4 } else { n % 4..n % 4 + 1 };
-                    for flip in flips[turn].iter().copied() {
+                for at in bytes {
+                    for flip in [0x01u8, 0x04, 0x40, 0xff] {
                         c.set(at, c.good(at) ^ flip);
                         for read in 0..9 {
                             for rank in [first, first + count / 3, first + count - 1] {
@@ -21439,12 +21436,9 @@ mod tests {
                     upto[from.min(n)].wrapping_mul(up.wrapping_pow((n - from.min(n)) as u32));
                 upto[n].wrapping_sub(before)
             };
-            // The walk from every rank, past the end too; and to the run's end
-            // from one in seven of a long run and from its last ones.
+            // The walk from every rank, past the end too.
             for from in 0..=n + 1 {
-                let whole = n < 500 || from % 7 == 0 || from + 70 > n;
-                let limits = [0, 1, 63, 64, 65, n];
-                for limit in limits[..5 + usize::from(whole)].iter().copied() {
+                for limit in [0, 1, 63, 64, 65, n] {
                     let (mut want, mut got) = (0u64, 0u64);
                     let raw_seen = if limit < n || from % 97 == 0 {
                         fx.blob
@@ -22909,17 +22903,15 @@ mod tests {
         assert!(c.fell_back());
     }
 
-    /// The bytes of a stride file flipped, one at a time, under a fresh
-    /// attach: every one of its row's page and its trailer, of a value page
-    /// the attach samples and of one it does not; and of every other value
-    /// page the slots at its ends and a byte in thirteen. The attach
+    /// Every byte of a stride file's value pages, its row's page and its
+    /// trailer flipped, one at a time, under a fresh attach: the attach
     /// refuses the file, as damage, where the flip is in a page it samples
     /// or in the row or the trailer; elsewhere every read of the page's
     /// ranks answers the raw form's value or falls back, never another
     /// value and never absence, the slot that straddles the page's end among
     /// them, and a fallback takes the file out of service.
     #[test]
-    fn a_flipped_byte_of_a_stride_file_is_never_an_answer() {
+    fn every_byte_of_a_stride_file_flipped_is_never_an_answer() {
         let fx = stride_fixture("stride-flips", 820, 100, 0xf1);
         stride_built(&fx);
         let good = std::fs::read(&fx.out).unwrap();
@@ -22941,14 +22933,9 @@ mod tests {
             .unwrap();
         use std::os::unix::fs::FileExt;
         let (mut refused, mut fell, mut straddled) = (0usize, 0usize, 0usize);
-        let whole = [true, false].map(|s| (0..v).find(|p| sampled.contains(p) == s).unwrap());
         for (at, &byte) in good.iter().enumerate() {
-            let p = at / ZPAGE;
-            let ends = w..ZPAGE - w;
-            if p < v && !whole.contains(&p) && ends.contains(&(at % ZPAGE)) && at % 13 != 0 {
-                continue;
-            }
             f.write_all_at(&[byte ^ 0x5a], at as u64).unwrap();
+            let p = at / ZPAGE;
             match fx.attach() {
                 Err(Reject::Damage(_)) => {
                     assert!(
