@@ -568,10 +568,12 @@ for g in $groups; do
       say "unit"
       # A minute at most, of the tests and not of the build before them.
       cargo test --profile checked --lib --no-run
-      began=$(date +%s)
+      # Not the clock `date` reads, which can be set while the tests run.
+      seconds="import time; print(int(time.monotonic()))"
+      began=$(python3 -c "$seconds")
       # shellcheck disable=SC2086
       cargo test --profile checked --lib -- $UNIT_BUT
-      took=$(($(date +%s) - began))
+      took=$(($(python3 -c "$seconds") - began))
       echo "unit: $took s of $UNIT_SECONDS"
       [ "$took" -le "$UNIT_SECONDS" ] || {
         echo "unit: past its limit. Make a test faster, move it out of the library's" >&2

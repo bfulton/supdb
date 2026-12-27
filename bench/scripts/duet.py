@@ -659,10 +659,10 @@ def perf(a, sample=run, pause=time.sleep):
     if not a.tests:
         lately = failed_lately()
         tests = in_order(tests, lately, seed())
-    began = time.time()
+    began = time.monotonic()
 
     def left():
-        return math.inf if a.seconds is None else began + a.seconds - time.time()
+        return math.inf if a.seconds is None else began + a.seconds - time.monotonic()
 
     def over():
         return left() <= 0
@@ -680,9 +680,9 @@ def perf(a, sample=run, pause=time.sleep):
         # Against a base slower by what the change declares. `ran` is given
         # each rate's runs in their order.
         def pairs(i):
-            at = time.time()
+            at = time.monotonic()
             got = sample([build(a.base, i), build(a.head, i)], test, a.cpu, i)
-            lengths.ran(test, time.time() - at)
+            lengths.ran(test, time.monotonic() - at)
             for q, xs in got.items():
                 if isinstance(xs, LeftOut):
                     alone.setdefault((test, q), []).append((xs.side, xs.why))
@@ -717,8 +717,8 @@ def perf(a, sample=run, pause=time.sleep):
 
     def sit_again():
         since, test, slow = owed.pop(0)
-        pause(max(0, since + a.gap - time.time()))
-        at, ran = time.time(), {}
+        pause(max(0, since + a.gap - time.monotonic()))
+        at, ran = time.monotonic(), {}
         held, thin = again(runs_of(test, ran), slow, over)
         slower.extend((test, q, v) for q, v in held.items())
         unheld.extend((test, q) for q in sorted(thin))
@@ -727,20 +727,20 @@ def perf(a, sample=run, pause=time.sleep):
         cells = ", ".join(f"{q} {shown(test, q, m)} over {n} runs" for q, (m, n) in held.items())
         cells = ", ".join(filter(None, [cells, *(f"{q} not measured" for q in sorted(thin))]))
         word = "SLOWER" if held else "DID NOT RUN" if thin else "not again"
-        print(f"{word:11} {test}  second sitting, {time.time() - at:.0f} s: {cells or 'level'}", flush=True)
+        print(f"{word:11} {test}  second sitting, {time.monotonic() - at:.0f} s: {cells or 'level'}", flush=True)
         by_run(ran, [q for q in slow if q in ran])
 
     for n, test in enumerate(tests):
         # A test is passed over for one that may fit, and never for none.
         others = lambda: any(lengths.fits(t) for t in tests[n + 1 :])
-        while owed and time.time() - owed[0][0] >= a.gap:
+        while owed and time.monotonic() - owed[0][0] >= a.gap:
             sit_again()
         if n and over():
             break
         if not lengths.fits(test) and others():
             passed.append(test)
             continue
-        at, ran = time.time(), {}
+        at, ran = time.monotonic(), {}
         # The first is carried to its end, a verdict or its last run: whether a
         # run measured anything is then not the machine's speed to say.
         ends = over if n else lambda: False
@@ -752,7 +752,7 @@ def perf(a, sample=run, pause=time.sleep):
         # A rate already settled as slower when the clock stopped is slower.
         slow = [(q, v) for q, v in said.items() if v[0] == "slower"]
         if slow:
-            owed.append((time.time(), test, [q for q, _ in slow]))
+            owed.append((time.monotonic(), test, [q for q, _ in slow]))
         if stopped and not slow:
             cut = test
             break
@@ -768,12 +768,12 @@ def perf(a, sample=run, pause=time.sleep):
             for d in meant(a.declared, test, q) if n_runs else ():
                 came[d].append(m + allowed(test, q))
         runs = max(v[2] for v in said.values())
-        print(f"{word:11} {test}  {runs} runs, {time.time() - at:.0f} s: {cells}", flush=True)
+        print(f"{word:11} {test}  {runs} runs, {time.monotonic() - at:.0f} s: {cells}", flush=True)
         by_run(ran, [q for q, _ in slow])
     # Past the clock only while no test has failed: the verdict is in then.
     while owed and not (slower and over()):
         sit_again()
-    print(f"\nperf: {len(done)} of {len(tests)} tests in {(time.time() - began) / 60:.1f} min, {len(slower)} rates slower")
+    print(f"\nperf: {len(done)} of {len(tests)} tests in {(time.monotonic() - began) / 60:.1f} min, {len(slower)} rates slower")
     if bare:
         print(
             f"perf: no cpu_us_per_op beside the rates of {len(bare)} tests, {bare[0]} the first: "
@@ -860,9 +860,9 @@ def collect(a):
     with open(a.out, "a") as out:
         for i in range(a.start, a.start + a.runs):
             for test in a.tests:
-                began = time.time()
+                began = time.monotonic()
                 got = run([build(a.base, i), build(a.head, i)], test, a.cpu, i)
-                line = {"test": test, "run": i, "secs": round(time.time() - began, 2), "pairs": got}
+                line = {"test": test, "run": i, "secs": round(time.monotonic() - began, 2), "pairs": got}
                 out.write(json.dumps(line) + "\n")
                 out.flush()
     return 0
