@@ -2017,8 +2017,12 @@ impl Db {
         self.published_away(old);
         // Nor is the order a merge of the writer's walked carried across: the
         // table has its own (`TableOrder`), and a writer that scans no more
-        // would keep every key of it past its landing.
-        self.fs().drop_orders();
+        // would keep every key of it past its landing. Where the upkeep has
+        // it with the block tables, its next look lets it go (`note_over`),
+        // and the freeze does not wait for that.
+        if self.fs_home() {
+            self.fs().drop_orders();
+        }
         Db::ask_abandon(&self.opts, &self.shared, self.state(), from);
         true
     }
