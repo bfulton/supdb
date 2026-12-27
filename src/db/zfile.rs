@@ -13903,6 +13903,23 @@ mod tests {
         drop(b);
         fill(&mut a, 0..1);
         assert_eq!(a.halved, 0, "alone, and room for one more");
+        // Groups of more than a slot's bytes send it round its slots for room,
+        // and a smaller one begins its round again in the fewer it has.
+        let put = |m: &mut Memo, page: u32| {
+            let group = Arc::new(GroupBuf::new());
+            m.put(1, page, 0, true, group, 3 * GROUP, 0, 1);
+        };
+        let mut pages = 0..;
+        while a.sweep < ZMEMO_SLOTS * 3 / 4 {
+            put(&mut a, pages.next().unwrap());
+        }
+        let mut others = [make(), make()];
+        others.iter_mut().for_each(|m| fill(m, 0..1));
+        for page in pages.take(ZMEMO_SLOTS) {
+            put(&mut a, page);
+        }
+        assert_eq!((a.halved, a.slots.len()), (1, ZMEMO_SLOTS / 2));
+        assert!(a.bytes <= a.cap && a.bytes > a.cap / 2, "{}", a.bytes);
         // However many there are, a memo is no smaller than the least.
         assert_eq!(ZMEMO_BYTES >> room.halvings(1 << 40), ZMEMO_LEAST);
         assert_eq!(MemoRoom::of(0).halvings(1), room.halvings(1 << 40));
