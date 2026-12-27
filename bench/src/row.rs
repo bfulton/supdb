@@ -977,17 +977,30 @@ mod tests {
             let got = mix_today(banked).unwrap_or_else(|| banked.to_string());
             assert_eq!(got, today);
         }
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("runs/quick");
-        let mut paths: Vec<_> = std::fs::read_dir(dir)
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .collect();
-        paths.sort();
-        let path = paths.last().unwrap();
-        assert!(std::fs::read_to_string(path)
-            .unwrap()
-            .contains("\"ycsbs-A\""));
-        let row = Row::read(path).unwrap();
+        // A row of the old names, written here: which rows stand in the
+        // directory moves as `main` measures them.
+        let mut old = bare();
+        let cells = [
+            ("ycsb-A", "ops_per_s"),
+            ("ycsbs-A", "ops_per_s"),
+            ("read", "ops_per_s"),
+            ("scan-lag", "entries_per_s_lag0pct"),
+            ("scan-lag", "entries_per_s_lag1pct"),
+        ];
+        let like = old.measurements[0].clone();
+        old.measurements = cells
+            .map(|(workload, quantity)| Measurement {
+                workload: workload.into(),
+                quantity: quantity.into(),
+                ..like.clone()
+            })
+            .to_vec();
+        let dir = std::env::temp_dir().join(format!("supdb-bench-names-{}", std::process::id()));
+        let path = old.write(&dir).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"ycsbs-A\"") && text.contains("_lag0pct"));
+        let row = Row::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
         let has = |w: &str| row.measurements.iter().any(|m| m.workload == w);
         assert!(has("mix100-A") && has("mix100s-A") && has("read"));
         assert!(!row

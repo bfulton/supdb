@@ -218,7 +218,8 @@ the open, and refuses a newer one by its version.
   `snapshot_lean_builds`, `stream_recycled`, `sweep_walks` and `wal_durable`, and
   `Reader::advice_random`, `block_state` and `ords_advised`. Others that the
   benchmark suite reads are off the docs' page. `Db::stats` and `Reader::stats`
-  have the counts a program reads.
+  have the counts a program reads. The types of those counts, `db::zselect`,
+  `STORE_FORMAT_ONE` and `MERGE_AHEAD_WINDOW` are off the page as well.
 - `flatindex` takes the seed a file is hashed under, and its calls for a section
   with room to grow are gone.
 
@@ -228,6 +229,9 @@ the open, and refuses a newer one by its version.
   the store.
 - A container's memory limit is found where the container sees its group at
   another path than the machine does. The store took the machine's memory for it.
+- A store with default options that is written over in random order beside scans
+  no longer outgrows a container of about three times what its records take. The
+  kernel often killed it there.
 - A read made while its thread ends answers, where it ended the process.
 - An error at the limit of open files or of memory mappings names the limit and
   what raises it.

@@ -494,8 +494,8 @@ fn a_dirty_read_keeps_the_batch_a_rollback_drops() {
 }
 
 /// A batch a Dirty read holds, dropped where the copy without it is refused
-/// its blocks: it is not taken from under the read, and the failure is kept
-/// and said.
+/// its blocks: it is not taken from under the read, no read begun after it
+/// takes the batch again, and the failure is kept and said.
 #[test]
 fn a_batch_a_dirty_read_holds_is_kept_with_the_failure_where_no_copy_is_to_be_had() {
     let dir = crate::scratch::path("dirty-lost");
@@ -528,6 +528,7 @@ fn a_batch_a_dirty_read_holds_is_kept_with_the_failure_where_no_copy_is_to_be_ha
     assert!(e.contains("refused"), "{e}");
     assert_eq!(whole(&dirty), batch, "the read keeps it");
     drop(c);
+    assert_eq!(whole(&dirty), old, "the next is of the commit");
     assert_eq!(whole(&h), old, "a handle reads the commit");
     assert_eq!(whole(&db), old, "and the writer");
     db.put(b"c", b"after");

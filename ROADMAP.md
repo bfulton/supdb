@@ -29,20 +29,27 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   scans that never come. Done when updates a second and the p99 of a commit
   read level or ahead of `rocksdb-tuned` in both orders, with the reader no
   slower.
-- **The reader beside a writer under a bound.** (GAP: these figures are from
-  before the point reads' cure, and are read again on the settled head.) At
-  three million keys under 1 GiB the default trails its own arm without the
-  block cache in updates, 0.87 of `supdb-nocache`'s in both of two sittings, and
-  its commits' tails are longer: the p99 1.09 and 1.17 times, the p99.9 1.53 and
-  1.28. Why is not known. Its reads are 1.02 and 0.75 of that arm's, unresolved
-  (`bench ab --arms supdb,supdb-nocache --size 3000000 --bound 1073741824
-  --passes load,lag,beside --reps 3` at `aa413301c`). Beside `lmdb-nordahead` in
-  the same shape it makes 36 and 29 times the updates, and its reads are 1.57
-  and 0.93, unresolved too. Its own reads ran from 0.76 to 1.43 million a second
-  over the four sittings, where both other arms repeat within about two in a
-  hundred. The README's table still has the older rows' figure, which goes out
-  with them. Done when what separates the default's sittings is named, and its
-  updates, tails and reads are level with `supdb-nocache`'s in two sittings.
+- **The reader beside a writer under a bound.** At three million keys under 1
+  GiB, after a burst of updates, the default's point reads beside a rewrite are
+  0.71 and 0.67 of `supdb-nocache`'s in two sittings, 0.47 in the worst pair of
+  each, and its commits' p99.9 is 1.14 and 1.17 times that arm's (`sh
+  bench/scripts/pair.sh supdb supdb-nocache 3000000 --bound 1073741824 --passes
+  load,lag,beside --reps 24` at `4b7543413`). Its updates are 0.91 in both,
+  unresolved. Without the burst before them no loss of reads is resolved
+  (`--passes beside`, 1.02 and 0.99, and `--passes load,beside`, 1.04). Beside
+  `lmdb-nordahead` in the same shape, in six pairs, they are 1.46 and 1.00,
+  unresolved. Most of the loss to `supdb-nocache` is the page form's: with it on
+  each merge reads about 40 MB of its inputs from the device, and with it off
+  (`supdb-nozpages`) next to nothing, and the default's reads are 0.66 of that
+  arm's. That arm still reads at about 0.9 of `supdb-nocache`'s, with a quarter
+  to a third of the pairs far slower (`bench ab --arms supdb,supdb-nozpages
+  --size 3000000 --bound 1073741824 --passes lag,beside --reps 12`, and `--arms
+  supdb-nozpages,supdb-nocache`, at `4b7543413`). Why the form costs the merges
+  their inputs, and what those pairs pay for, is not shown: a build that keeps
+  the records behind the form was tried, and changed neither the merges' reads
+  nor the reader's. The README's table still has the older rows' figure, which
+  goes out with them. Done when both are named by a count, and the reads and
+  tails are level with `supdb-nocache`'s in two sittings.
 - **An open that reads what it needs.** An open after a crash is slower than
   LMDB's at every size, by about a hundred times at three million keys after
   an ordered load and three hundred after a shuffled one, and slower than
@@ -86,11 +93,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   nothing.
 - **The log read back at the reopening of a store that synced.** Under
   `SyncPolicy::Always` an open after a process's death writes back, drops and
-  reads again a log that process had synced (`vault::from_device`): nothing tells
-  the open so, and a cached page may hide a writeback that failed. Done when
-  `supdb:recover` at 10,000 and 30,000 keys, in both orders, reads no slower than
-  an open that takes the log from the page cache, with every refused writeback of
-  `tests/power.rs` still found by the open.
+  reads again a log that process had synced (`vault::from_device`): nothing
+  tells the open so, and a cached page may hide a writeback that failed.
+  `bench/examples/open_killed.rs` times one such open, with the megabytes it
+  reads again. Done when `supdb:recover` at 10,000 and 30,000 keys, in both
+  orders, reads no slower than an open that takes the log from the page cache,
+  with every refused writeback of `tests/power.rs` still found by the open.
 - **The forms stood down through point operations.** On one thread FASTER leads
   mixes A and F with adjacent hot keys and scrambled mix D at every size in
   memory, and the smaller sizes of most others, because the scans' forms are
@@ -500,11 +508,20 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **A bounded ordered load's commits wait on the compressed copy.** At ten
   million keys the default's p99 commit is about twice `supdb-nozpages`'s under
   either bound, and its rate 0.86. Done when both are level.
-- **The default trails a fixed cache in the update mixes past memory.** Where
-  the mixes A, B, D and F, which commit a hundred writes at a time, are lost to
+- **The default trails a fixed cache in the mixes past memory.** Where the mixes
+  A, B, D and F, which commit a hundred writes at a time, are lost to
   `supdb-nocache` or `supdb-cache256tofit`, they read 0.48 to 0.83 of it under
-  1.25 GiB, and 0.90 under 1 GiB. Done when the default is within a twentieth
-  of the best fixed layout of each.
+  1.25 GiB, and 0.90 under 1 GiB. Under 256 MiB at three million keys the block
+  cache loses them: every scrambled mix, the read-only C and the scanning E
+  included, is 0.54 to 0.66 of `supdb-nocache`, which differs in the cache
+  alone, with 1.9 to 2.5 times its major faults. With the hot keys adjacent B, D
+  and F are 0.70 to 0.81 of it, A and C are not resolved, and E is 1.48 times
+  it. The page form wins every mix there (`sh bench/scripts/ooc.sh 268435456
+  --top 3000000 --bottom 3000000 --reps 8 --arms
+  supdb,supdb-nozpages,supdb-nocache --passes
+  load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled`
+  at `4b7543413`). Done when the default is within a twentieth of the best fixed
+  layout of each, with E's lead at adjacent hot keys kept.
 - **The full rewrite of a store ten times its bound at the writer's pace.** The
   writer waits for merges once the pieces standing cost more than a table's
   share (`Db::pieces_over`), and a rewrite of thirty million keys under 332 MiB
@@ -552,31 +569,32 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   first blocks are smaller under a small statement, or a cache that grows only
   into what two such tables leave. Done when a test over every size from 24 MiB
   up counts nothing past the statement.
-- **Commits of whole seconds beside a long scan under a small stated
-  memory.** What a caller's pin holds of the tables replaced is left out
-  of the next tables' room (`Standing::replaced`), so beside a scan that
-  stands long the tables are cut at the floor of 1 MiB, the pieces pile
-  up, the scan over them is longer and holds more, and a commit waits on
-  the seals: with 128 MiB stated and no limit on the group the longest was
-  2.4 to 11.0 s over six runs, past 3 s in five
-  (`bench/examples/beside_scans.rs load 3000000 3 128 DIR`, at the commit
-  that adds this item). The term cannot simply go: under a real limit of
-  276 MiB on the group more runs of `writes 3000000 50 STATED DIR` are
-  killed without it. Killed as it is and as changed, by an earlier program
-  of the same load at `392940ff4` and, with nothing stated, `30db09af8`:
-  with the term gone, 10 and 19 of 24 with nothing stated; with the tables
-  held to a quarter of the room, 6 and 15 of 24, the longest commits 0.94
-  and 0.91 s; with it gone under a stated memory alone, 0 and 5 of 6 with
-  120 stated, 8 and 12 of 12 with 140; with it gone beside a pin that has
-  stood 100 ms, 6 and 11 of 11 with 140, though that left no commit past
-  0.24 s in the first load. The pin's age does not part the two loads:
-  near the limit the files leave the page cache, and a scan of 500 keys
-  stands 0.3 to 1 s too. What parts them is whether memory is short, which
-  a store of a stated memory does not read. With the block pool in the
-  room's sum the term is to be priced again, since the pool gives back the
-  memory the term stands for. Done when one tree has no commit past 1 s in
-  the first load and no more runs killed in the second than with the term,
-  at 140 stated and at none.
+- **Commits of whole seconds beside a long scan under a small stated memory.**
+  What a caller's pin holds of the tables replaced is left out of the next
+  tables' room (`Standing::replaced`), so beside a scan that stands long the
+  tables are cut at the floor of 1 MiB, the pieces pile up, the scan over them
+  is longer and holds more, and a commit waits on the seals: with 128 MiB stated
+  and no limit on the group the longest was 2.4 to 11.0 s over six runs, past 3
+  s in five (`bench/examples/beside_scans.rs load 3000000 3 128 DIR`, at the
+  commit that adds this item). In the second load below, with 128 stated, all
+  130 commits over 200 ms of twelve runs waited for a seal to land, the longest
+  0.73 s, by stacks sampled with a program that is not in this tree (at
+  `bab8981e4`); what the seal waits for was not sampled. The term cannot simply
+  go: under a real limit of 276 MiB on the group more runs of `writes 3000000 50
+  STATED DIR` are killed without it. Killed as it is and as changed, by an
+  earlier program of the same load at `392940ff4` and, with nothing stated,
+  `30db09af8`: with the term gone, 10 and 19 of 24 with nothing stated; with the
+  tables held to a quarter of the room, 6 and 15 of 24, the longest commits 0.94
+  and 0.91 s; with it gone under a stated memory alone, 0 and 5 of 6 with 120
+  stated, 8 and 12 of 12 with 140; with it gone beside a pin that has stood 100
+  ms, 6 and 11 of 11 with 140, though that left no commit past 0.24 s in the
+  first load. The pin's age does not part the two loads: near the limit the
+  files leave the page cache, and a scan of 500 keys stands 0.3 to 1 s too. What
+  parts them is whether memory is short, which a store of a stated memory does
+  not read. With the block pool in the room's sum the term is to be priced
+  again, since the pool gives back the memory the term stands for. Done when one
+  tree has no commit past 1 s in the first load and no more runs killed in the
+  second than with the term, at 140 stated and at none.
 - **A handle's first scan behind a writer pays for the writes before
   it.** Out of core a scan by a caller's handle may wait up to about 0.2 s for
   its settle, of the whole store's pending writes whatever range it asks for:
@@ -598,9 +616,14 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   calls `malloc_trim`, which gives an arena's pages back under that arena's
   lock, and a writer that allocates in it waits. Under `strace`, which makes
   each call longer, four runs of five at a million keys held the writer 87 to
-  306 ms in a `futex`; how long it waits with no tracer is not measured. Done
-  when it is, and either no commit waits over 60 ms by it or the price is
-  stated in `bench/DESIGN.md`.
+  306 ms in a `futex`. With no tracer, by stacks sampled in the process with a
+  program that is not in this tree, 7 commits of 8.6 million took over 200 ms in
+  nine ten-minute runs of mixed reads and writes under 3.5 GiB, the longest 411,
+  and each waited on it (at `4b7543413`). Of the 377 commits over 60 ms in
+  twelve runs of the shape of `bench/examples/beside_scans.rs writes 3000000 50
+  128 DIR` under 276 MiB none did (at `bab8981e4`). Done when no commit waits
+  over 60 ms by it, counted by a program in this tree, or the price is stated in
+  `bench/DESIGN.md`.
 - **The look for a landing's room waits for frees handed over before it.** The
   trim thread frees what it was given, unlinked files among it, and then looks
   (`trim_loop`). Done when the ask and the look are stamped at a landing under a
@@ -654,6 +677,13 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 
 ### Correctness and durability
 
+- **A file that says which store it is of.** No log, run or segment in the clear
+  carries its store's identity, so a file of another store, or of a forked line
+  of the same one, under a name the store uses is taken without an error where
+  its range and place fit. A slot that held the checksum of its log's first
+  frame would tell another store's log, but not a fork's that begins the same.
+  Done when a new version of the format has an identity in each, and an open
+  refuses a file of another store by its name.
 - **A log file a slot covers goes without the segments that cover it read
   whole.** A kill between a landing's slot and the retirement of its log file
   leaves the file, and the next life removes it at its first landing. Where a
@@ -1245,11 +1275,14 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   `tests/zpages.rs`). No drop is repeated without end (`DROP_ASKS`,
   `REDROP_ASKS`). Done when the look counts what is on its way, and a count
   under a bound says whether what the drops leave is worth taking.
-- **The free lists count against a stated memory.** Beside handles that
-  scan, a store of a stated memory holds up to its half again and more in the
-  allocator's free lists between two trims: 250 MiB resident for 128 stated,
-  78 of it tables and 57 other bytes in use. Done when the free lists are
-  drawn from the stated memory or stay under a tenth of it.
+- **The free lists count against a stated memory.** Beside handles that scan, a
+  store of a stated memory holds up to its half again and more in the
+  allocator's free lists between two trims: 250 MiB resident for 128 stated, 78
+  of it tables and 57 other bytes in use. In a group of 276 MiB runs are [killed
+  as often](docs/measurements.md#a-store-loaded-beside-scans-in-a-container)
+  with 128 stated as with nothing, 5 and 4 of 24, and whether by these lists is
+  not known. Done when it is, and the free lists are drawn from the stated
+  memory or stay under a tenth of it.
 - **A sample's costs follow the values.** The compact form's costs are of
   the last sample, and a store is sampled again only when it suspects: values
   that turn cheaper to decode keep the dearer line until then.
@@ -1316,6 +1349,13 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   either encryption, so a backup is a copy of the closed store's directory. Done
   when an open store under a caller's cipher makes one, held by a test that
   cuts the power at each step.
+- **A quiet store keeps its free pages where its program holds memory it has not
+  touched.** A store gone quiet looks once at what the process holds resident
+  beyond the allocator's use, and gives the free pages back by that
+  (`Maint::trim_ask`). Memory the program has allocated and not touched counts
+  as in use and not as resident, so with enough of it the look finds nothing
+  free, and the store keeps its pages until it is next busy. Done when a store
+  quiet beside such a program gives them back, held by a test.
 - **`Db::crash` gives back the store's memory.** It keeps some mappings of every
   store it ends. Done when they are freed once the threads have ended, or its
   doc says what it keeps.
@@ -1473,6 +1513,13 @@ Work on what holds the engine, not on the engine itself.
   other build inlined a function, on loop-head padding, and on a renamed type.
   Done when declared groups are held to their net and padding is left out, each
   with a red input, and a tree that pays nothing reads green.
+- **A change to the suite's own code on a counted path has no way through.**
+  `scripts/cost.sh` counts nothing where the suite's per-operation code (its
+  list `ITEMS`) differs between the base and the head, since the count would be
+  the suite's and the engine's together. On `main` the base is the last commit
+  that passed and does not move while the count is red, so a real change of that
+  code stays red for good. Done when such a change has a way through that still
+  counts the engine, with a red input for an engine that got dearer beside it.
 - **A count that moves with its source unchanged.** `Reader::patch_block`
   counts one instruction a call more in `land` with its source and its
   callees' the same. Done when a bisect of the branch against `283d193e` names

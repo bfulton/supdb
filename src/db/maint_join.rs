@@ -334,6 +334,17 @@ impl Maint {
 
     /// The ranges that hold no key given to neighbours (`fold_empty`), and
     /// whether any was. A link that fails is told to nobody.
+    ///
+    /// None while the directory holds a segment's file that no live segment
+    /// is, of a later id than each that stays (`unnamed_above`): one replaced,
+    /// or a failed merge's, whose unlink was refused. An open tells such a
+    /// file, which goes, from the output of a merge whose slot is lost, which
+    /// refuses the store, by the ids of the segments its slot names
+    /// (`Db::unnamed_refusals`): it is below the highest, since a merge landed
+    /// after it. This is the one step that takes a name out of the slot and
+    /// puts none of a later id in, and the highest may be an output that holds
+    /// no key. The fold's own sync of the directory stands between the unlinks
+    /// before it and its slot.
     fn fold_ranges(&mut self, last: bool) -> Result<bool> {
         let out = self.names_kept_out();
         let segs = self.segs();
@@ -354,7 +365,9 @@ impl Maint {
             })
             .collect();
         let (takes, gone) = fold_empty(&parts);
-        if gone.is_empty() {
+        let stays = segs.iter().enumerate().filter(|(i, _)| !gone.contains(i));
+        let highest = stays.filter_map(|(_, s)| Db::name_id(&s.name)).max();
+        if gone.is_empty() || self.unnamed_above(highest) {
             return Ok(false);
         }
         let renames = takes
@@ -370,6 +383,27 @@ impl Maint {
             f.join = true;
         }
         Ok(matches!(made?, Promotion::Made))
+    }
+
+    /// Whether the directory holds a segment's file of a later id than
+    /// `highest` under a name no live segment has, or does not say what it
+    /// holds. Asked of the directory and not of what the unlinks answered,
+    /// whoever made the file and whoever was to remove it.
+    fn unnamed_above(&self, highest: Option<u64>) -> bool {
+        // A long name stands in a directory under a shorter one.
+        let live: std::collections::HashSet<std::borrow::Cow<'_, str>> = self
+            .segs()
+            .iter()
+            .flat_map(|s| [s.name.as_str().into(), vault::fitted(&s.name)])
+            .collect();
+        let _io = self.r.unlend();
+        vault::names(&self.dir).map_or(true, |names| {
+            names.iter().any(|n| {
+                matches!(name_kind(n), Some((Named::Segment, _)))
+                    && Db::name_id(n) > highest
+                    && !live.contains(n.as_str())
+            })
+        })
     }
 
     /// What a segment brings to a join, where one is chosen and where it is
@@ -951,7 +985,8 @@ impl Maint {
     /// A merge that lands nothing, whatever of it failed before the set
     /// it made was published: what it wrote under the ids it took is
     /// nobody's and is removed, its temp name and the outputs it finished
-    /// (`remove_merge_leavings`) -- a form file a build started at an
+    /// (`remove_merge_leavings`), and tried again where the system would
+    /// not (`unlink_failed`) -- a form file a build started at an
     /// output's finish writes yet goes as the build is taken in
     /// (`z_take_finish_codings`) -- and its inputs are not planned again
     /// as they stand: never where its output was refused
@@ -968,13 +1003,17 @@ impl Maint {
         join: bool,
         e: std::io::Error,
     ) -> std::io::Error {
-        {
+        let stand = {
             let _io = self.r.unlend();
             // Of a merge that panicked as well, which may have held it.
             let taken = taken.lock().unwrap_or_else(|e| e.into_inner());
-            remove_merge_leavings(&self.dir, &taken);
+            let stand = remove_merge_leavings(&self.dir, &taken);
             let unwritten = self.shared.ords.forget_ids(&taken);
             SealCounts::add(&self.shared.seal_counts.ords_unwritten, unwritten);
+            stand
+        };
+        for (path, e) in stand {
+            self.unlink_failed(path, &e);
         }
         if is_recs_refusal(&e) {
             inputs.sort_unstable();

@@ -2036,13 +2036,22 @@ impl Db {
         // segments no slot names go once those the slot names check out
         // (`unnamed`, below).
         let mut placing: Vec<&String> = Vec::new();
+        // Each segment of these the system refuses to remove, for the segment
+        // work to try again (`Maint::unlink_failed`).
+        let mut stand: Vec<(PathBuf, std::io::Error)> = Vec::new();
+        let mut unlinked = |name: &String| {
+            let path = dir.join(name);
+            if let Err(e) = vault::remove_file(&path) {
+                stand.push((path, e));
+            }
+        };
         for name in relinked {
             let run = Db::name_id(name).expect("a linked name has its run's id");
             let tmp = dir.join(format!("direct-{run:08}.tmp"));
             if SegmentWriter::run_start_of(&tmp)?.is_none() {
                 placing.push(name);
             } else {
-                let _ = vault::remove_file(dir.join(name));
+                unlinked(name);
             }
         }
         // Orphans: files a crash left behind from a merge or a seal whose
@@ -2074,7 +2083,7 @@ impl Db {
             .collect();
         // Checked above, with every segment the slot names.
         for name in &unnamed {
-            let _ = vault::remove_file(dir.join(name));
+            unlinked(name);
         }
         if removes || runs_stand {
             if let Some(h) = &held {
@@ -2321,7 +2330,7 @@ impl Db {
             vault::sync_dir(dir)?;
         }
         for name in placing {
-            let _ = vault::remove_file(dir.join(name));
+            unlinked(name);
         }
         (slot, synced) = (slots.slot, slots.synced);
         let mut wal_ids = Db::log_ids(&listed);
@@ -2956,12 +2965,22 @@ impl Db {
         if let Some((ahead, cap)) = wal_ahead(&opts) {
             wal.set_ahead(ahead, cap);
         }
+        // Past the id of every segment's file the directory held, a crash's
+        // that no slot names among them: the system may have refused its
+        // removal above, and a slot names a greater id than such a file's
+        // for as long as it stands (`Db::unnamed_refusals`).
         let mut next_seg = seg_ids
             .iter()
-            .map(|&(n, _)| n + 1)
-            .chain(empty_tmps.iter().map(|&(n, _)| n + 1))
+            .map(|&(n, _)| n)
+            .chain(empty_tmps.iter().map(|&(n, _)| n))
+            .chain(
+                listed
+                    .iter()
+                    .filter(|n| matches!(name_kind(n), Some((Named::Segment, _))))
+                    .filter_map(|n| Db::name_id(n)),
+            )
             .max()
-            .unwrap_or(0);
+            .map_or(0, |n| n + 1);
         // The next run's id reserved and its file left to the segment
         // work's first turn (`Maint::run_spare_look`): made here it would
         // put a sync of the directory on every open. None under a cipher,
@@ -3429,7 +3448,7 @@ impl Db {
         .paged_bits()
         .writer_rests()
         .tallied();
-        let maint = MaintHome::Here(Box::new(Maint::new(
+        let mut maint = Maint::new(
             r.maint_reader()?,
             dir,
             sealed,
@@ -3437,7 +3456,11 @@ impl Db {
             mseq,
             slot,
             (needs_log, manifest.has_log),
-        )?));
+        )?;
+        for (path, e) in stand {
+            maint.unlink_failed(path, &e);
+        }
+        let maint = MaintHome::Here(Box::new(maint));
         let direct_inline = Db::direct_inline_of(&r.opts);
         let trim_at_close = TrimAtClose::new(r.opts.forms_trim_bytes);
         let mut db = Db {
