@@ -1128,6 +1128,88 @@ fn planned_again_after_a_while(name: &str, partitioned: bool, o: Options) {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// An output of a merge that failed, which the system would not let the store
+/// remove, under an id above every id of the segments that hold its keys: it
+/// goes once the system lets it, and until then no range that holds no key is
+/// given to a neighbour, so that the slot names a later id than the file's.
+/// Given away, the next open took the file for the output of a merge whose
+/// slot is lost, and refused the store.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_failed_merges_output_that_stands_refuses_no_open() {
+    let d = scratch("stands");
+    // No unlink is tried again in this life.
+    SECOND.set(Some(std::time::Duration::from_secs(3600)));
+    let mut model = Model::new();
+    let mut db = Db::create(&d, opts()).unwrap();
+    write(&mut db, &mut model, 0..1000, 0);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    // From a partition's low fence on, so that those below keep their ids.
+    let from = {
+        let _op = db.op();
+        let parts: Vec<_> = db.segs().iter().filter(|s| s.level > 0).collect();
+        let lo = &parts[parts.len() / 2].lo;
+        (0..1000).find(|&k| key(k) >= *lo).unwrap()
+    };
+    db.hold_merge_landing(true);
+    for round in 1..3 {
+        write(&mut db, &mut model, (from..1000).step_by(10), round);
+        landed(&mut db);
+    }
+    assert!(db.in_flight().1, "premise: a merge");
+    crate::bytes::wait_for("the merge at its landing", || db.merge_waits_at_landing());
+    let mut outputs: Vec<String> = strays(&db)
+        .into_iter()
+        .filter(|n| n.starts_with("par-"))
+        .collect();
+    outputs.sort_unstable();
+    assert!(outputs.len() > 2, "premise: outputs: {outputs:?}");
+    let last = outputs.pop().unwrap();
+    vault::remove_file(d.join(&outputs[0])).unwrap();
+    let word: &'static str = String::leak(last.clone());
+    vault::tests::UNLINK_FAILS
+        .lock()
+        .unwrap()
+        .push((d.clone(), word, 1));
+    db.hold_merge_landing(false);
+    db.settle().expect_err("the landing's failure answered");
+    assert_eq!(strays(&db), [&*last], "premise: the one refused");
+    assert_eq!(db.stats().unlinks_owed, 1, "kept, to be tried again");
+    db.flush().unwrap();
+    for k in from..1000 {
+        db.delete(&key(k));
+        model.remove(&key(k));
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(strays(&db), [last], "premise: it stands");
+    let empty = |db: &Db| {
+        let _op = db.op();
+        db.segs().iter().filter(|s| s.blob.keys() == 0).count()
+    };
+    let (emptied, given) = (empty(&db), db.ranges_given());
+    db.close().unwrap();
+    let mut db = Db::open(&d, opts()).unwrap();
+    assert!(emptied > 0 && given == 0, "given away over the file");
+    assert_eq!(strays(&db), Vec::<String>::new());
+    holds(&db, &model, "opened");
+    let mut n = 0;
+    db.scan(b"", usize::MAX, |_, _| n += 1).unwrap();
+    assert_eq!(n, model.values().map(Vec::len).sum::<usize>());
+    write(&mut db, &mut model, 0..1, 3);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert!(db.ranges_given() > 0, "given once the file is gone");
+    assert_eq!(empty(&db), 0);
+    db.close().unwrap();
+    let db = Db::open(&d, opts()).unwrap();
+    holds(&db, &model, "and again");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A store dropped with a merge in flight that fails gives back what the
 /// merge wrote.
 #[test]
