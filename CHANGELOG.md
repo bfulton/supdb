@@ -282,6 +282,10 @@ the open, and refuses a newer one by its version.
   refuses the store with every file in place. After such a crash the open takes
   as long as reading that merge's output does; any other is as it was. Under
   `KeyCheck::Never` nothing is read first.
+- An open past a damaged manifest slot that cannot read a segment the older slot
+  does not name answers the error and leaves every file in place. At the limit of
+  open files, or where the device failed the read, it took the segment for one
+  left over from a crash and removed it, with the one copy of its records.
 - A key whose inline value is longer than 16 MiB, with `Options::inline_bytes`
   raised that far, reads back from a store under a cipher, where it read as
   absent.

@@ -626,7 +626,7 @@ impl Seg {
             let why = "its first or last key does not read";
             return Err(Seg::refused(dir, name, err(why)));
         }
-        if !Db::holds_keys_of(dir, name, Db::name_fits) {
+        if !Db::holds_keys_of(dir, name, Db::name_fits)? {
             return Err(Seg::refused(dir, name, err(OUT_OF_RANGE)));
         }
         vault::check(dir)?;
@@ -732,7 +732,7 @@ impl Seg {
                     );
                 }
             }
-            if row == KeyRow::Verify || !Db::holds_keys_of(dir, name, Db::name_fits) {
+            if row == KeyRow::Verify || !Db::holds_keys_of(dir, name, Db::name_fits)? {
                 return Err(Seg::refused(dir, name, err(OUT_OF_RANGE)));
             }
         }

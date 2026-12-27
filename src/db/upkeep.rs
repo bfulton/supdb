@@ -3246,8 +3246,11 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forms_waiting_trim(&self) -> usize {
+        // The asked first: both only grow, asked never past owed, and another
+        // thread may owe and ask between the two.
+        let asked = self.shared.trim_asked.load(AtomicOrdering::Acquire);
         let owed = self.shared.trim_owed.load(AtomicOrdering::Acquire);
-        (owed - self.shared.trim_asked.load(AtomicOrdering::Relaxed)) as usize
+        owed.saturating_sub(asked) as usize
     }
 
     /// The bytes of forms given up that a trim was asked for once no copy

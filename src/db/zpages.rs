@@ -462,6 +462,20 @@ pub fn page_crc(page: &[u8; ZPAGE], bind32: u32) -> u32 {
     crc32(&page[P_TAG..]) ^ bind32
 }
 
+/// Whether `page` is still the bytes its checksum was taken of
+/// ([`page_crc`]).
+pub fn page_whole(page: &[u8], bind32: u32) -> bool {
+    page.first_chunk::<ZPAGE>().is_some_and(|page| {
+        let word = [
+            page[P_CRC],
+            page[P_CRC + 1],
+            page[P_CRC + 2],
+            page[P_CRC + 3],
+        ];
+        u32::from_le_bytes(word) == page_crc(page, bind32)
+    })
+}
+
 /// One group to write into a page.
 #[derive(Clone, Copy, Debug)]
 pub struct PageGroup<'a> {
@@ -628,9 +642,10 @@ fn view_checked(page: &[u8]) -> Result<PageView<'_>, ZError> {
 /// records do not end with its bytes, and the page leaves service there. Two
 /// changes are not caught: a group of whole images whose first rank alone
 /// changed, by a read that begins inside it and ends short of its end; and a
-/// group's key in the directory, which steers a search alone, so that a read
-/// can look in the group beside and answer that a stored key is absent. A
-/// store opened again checks each page anew. Every view the store
+/// group's key in the directory, which steers a search alone, by a seek, which
+/// can begin in the group beside. A point read sent there answers no stored
+/// key as absent (`ZFile::absent`). A store opened again checks each page
+/// anew. Every view the store
 /// takes of a verified page is this one (`ZFile::view`).
 pub fn view_trusted(page: &[u8]) -> Result<PageView<'_>, ZError> {
     view_with(page, false)
