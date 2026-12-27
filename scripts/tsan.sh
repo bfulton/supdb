@@ -193,6 +193,7 @@ set -- \
   "source=it reads the tree's text and runs nothing of the engine" \
   "keydump=it reads its own core, and finds a key in the sanitizer's shadow of it" \
   "lib::db::blocks::tests::a_block_the_kernel_will_not_unmap_gives_its_pages_back=$full" \
+  "maplimit=$full" \
   "lib::db::*litmus::*=$litmus" \
   "lib::db::pager::tests::pairs::*=$litmus" \
   "lib::db::pager::tests::the_child_reads_through_a_cache_of_locked_pages=$locked" \

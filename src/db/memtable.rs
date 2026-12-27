@@ -311,7 +311,7 @@ impl StoreBytes {
     /// one of them took is in the forms' count and its cache's both, and of
     /// a memory stated a file its writer announced and reads back is in the
     /// plaintext and in what was announced: counted twice, to the safe side.
-    pub(super) fn by_owner(&self) -> [(&'static str, u64); 11] {
+    pub(super) fn by_owner(&self) -> [(&'static str, u64); 12] {
         let ld = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed) as u64;
         let kept = |i: usize| self.pools[i].get().map_or(0, |p| p.counts().0) as u64;
         [
@@ -332,6 +332,7 @@ impl StoreBytes {
             ),
             ("forms being made", ld(&self.forms_made)),
             ("indexes owed", ld(&self.ords)),
+            ("files read in", crate::bytes::read_in_bytes() as u64),
         ]
     }
 

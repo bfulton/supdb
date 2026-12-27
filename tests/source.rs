@@ -8862,7 +8862,7 @@ fn a_seals_token_spelled_another_way_fails() {
 // that names the line and not as a run that dies one time in three.
 
 /// Each line of the library's code, unit tests included, that reads
-/// `/proc/self/maps`, or `/proc/self/smaps` in a function that qemu-user's
+/// `/proc/self/maps` or `/proc/self/smaps` in a function that qemu-user's
 /// build has (`supdb_emulated`), names `std::backtrace`'s `Backtrace` (a capture is
 /// made by naming it, an alias's `use` included) or writes `RUST_BACKTRACE`
 /// (`RUST_LIB_BACKTRACE` with it): `file:line: what`. Comments are not
@@ -8873,7 +8873,8 @@ fn maps_readers(src: &BTreeMap<String, String>) -> Vec<String> {
     for (f, text) in src {
         let lines: Vec<&str> = text.lines().map(str::trim).collect();
         for (i, l) in lex::regions(text).iter().enumerate() {
-            if l.code.contains("/proc/self/maps") {
+            if l.code.contains("/proc/self/maps") && !stands_under(&lines, i, "not(supdb_emulated)")
+            {
                 out.push(format!("{f}:{}: reads /proc/self/maps", i + 1));
             }
             if l.code.contains("/proc/self/smaps")
