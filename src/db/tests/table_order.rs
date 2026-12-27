@@ -264,6 +264,29 @@ fn a_fold_leaves_what_was_filed_beside_it() {
     }
 }
 
+/// A table frozen while a scan folds its order, and brought to its end for a
+/// scan of the state that froze it, keeps that: the fold is of fewer, and is
+/// the scan's own.
+#[test]
+fn a_fold_gives_way_to_a_table_brought_to_its_end_beside_it() {
+    let mut rng = rng();
+    let t = std::rc::Rc::new(Written::new());
+    for k in keys(3_000, &mut rng) {
+        t.put(&k);
+    }
+    reach(&t, 1_000, None);
+    let (few, table) = (1_000 + SNAP_FRESH + 1, t.clone());
+    order::BESIDE_FOLD.set(Some(Box::new(move || {
+        let own = table.mem.order.whole(&table.mem, &AtomicU64::new(0));
+        assert_eq!(own.unwrap().ents.len(), 3_000, "brought to its end");
+    })));
+    holds(&reach(&t, few, None), &t, few, "the fold");
+    assert!(order::BESIDE_FOLD.take().is_none(), "no fold");
+    let stands = reach(&t, few, None);
+    holds(&stands, &t, 3_000, "after the fold");
+    assert_eq!(stands.live_len, 3_000, "in one run");
+}
+
 /// A scan that panics over a table's order leaves it as it was, to the next
 /// scan that asks: a lock found poisoned is held already by who found it,
 /// and to wait for it is to wait for oneself.

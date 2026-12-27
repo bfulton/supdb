@@ -314,7 +314,9 @@ impl Reader {
         } else if covers - want > mem.order_past() {
             order = std::sync::Arc::new(order.cut_to(want));
         }
-        if !(bases.is_empty() && order.bases.is_empty()) {
+        // An order of this handle's own has as many as this state: one of
+        // another is not filed on from here.
+        if !bases.is_empty() {
             std::sync::Arc::make_mut(&mut order).bases = bases;
         }
         *held.borrow_mut() = Some((gen, order));
