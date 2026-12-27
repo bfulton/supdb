@@ -2036,13 +2036,22 @@ impl Db {
         // segments no slot names go once those the slot names check out
         // (`unnamed`, below).
         let mut placing: Vec<&String> = Vec::new();
+        // Each segment of these the system refuses to remove, for the segment
+        // work to try again (`Maint::unlink_failed`).
+        let mut stand: Vec<(PathBuf, std::io::Error)> = Vec::new();
+        let mut unlinked = |name: &String| {
+            let path = dir.join(name);
+            if let Err(e) = vault::remove_file(&path) {
+                stand.push((path, e));
+            }
+        };
         for name in relinked {
             let run = Db::name_id(name).expect("a linked name has its run's id");
             let tmp = dir.join(format!("direct-{run:08}.tmp"));
             if SegmentWriter::run_start_of(&tmp)?.is_none() {
                 placing.push(name);
             } else {
-                let _ = vault::remove_file(dir.join(name));
+                unlinked(name);
             }
         }
         // Orphans: files a crash left behind from a merge or a seal whose
@@ -2074,7 +2083,7 @@ impl Db {
             .collect();
         // Checked above, with every segment the slot names.
         for name in &unnamed {
-            let _ = vault::remove_file(dir.join(name));
+            unlinked(name);
         }
         if removes || runs_stand {
             if let Some(h) = &held {
@@ -2321,7 +2330,7 @@ impl Db {
             vault::sync_dir(dir)?;
         }
         for name in placing {
-            let _ = vault::remove_file(dir.join(name));
+            unlinked(name);
         }
         (slot, synced) = (slots.slot, slots.synced);
         let mut wal_ids = Db::log_ids(&listed);
@@ -3429,7 +3438,7 @@ impl Db {
         .paged_bits()
         .writer_rests()
         .tallied();
-        let maint = MaintHome::Here(Box::new(Maint::new(
+        let mut maint = Maint::new(
             r.maint_reader()?,
             dir,
             sealed,
@@ -3437,7 +3446,11 @@ impl Db {
             mseq,
             slot,
             (needs_log, manifest.has_log),
-        )?));
+        )?;
+        for (path, e) in stand {
+            maint.unlink_failed(path, &e);
+        }
+        let maint = MaintHome::Here(Box::new(maint));
         let direct_inline = Db::direct_inline_of(&r.opts);
         let trim_at_close = TrimAtClose::new(r.opts.forms_trim_bytes);
         let mut db = Db {
