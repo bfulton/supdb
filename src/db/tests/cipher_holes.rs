@@ -439,6 +439,57 @@ fn a_log_cut_short_of_the_slots_place_goes_on_past_it() {
 /// A place as a slot says it.
 type LogPlace = vault::Place;
 
+/// The end of a sealed log file as an open looks at it before it gives the
+/// file's pages back (`LogSyncs::owes`), its records' sequences under the
+/// cipher: what stands past the slot's place in the file it names, or in a
+/// file after that, is owed a sync, and a file that ends at the place or
+/// before it, or is before the place's file, is owed none. A place is where a
+/// record ends, in the stream's own count, a page's header or no.
+#[cfg(not(supdb_emulated))]
+#[test]
+fn a_sealed_log_files_end_shows_whether_it_is_past_the_slots_place() {
+    let dir = crate::scratch::path("wal-ends-sealed");
+    let _ = std::fs::remove_dir_all(&dir);
+    Db::create(&dir, Options::default())
+        .unwrap()
+        .close()
+        .unwrap();
+    let mut slot = manifest_read_all(&dir).unwrap().0.remove(0);
+    let path = dir.join("wal-00000007");
+    let room = WAL_PAGE - WAL_PAGE_HEAD as u64;
+    for stream in [room + 1, room + 700, 2 * room, 2 * room + 1, 3 * room - 1] {
+        let len = wal_file_end(stream, 0);
+        let mut bytes = vec![0x5au8; len as usize];
+        for page in 0..len.div_ceil(WAL_PAGE) {
+            let at = (page * WAL_PAGE) as usize;
+            bytes[at..at + WAL_PAGE_HEAD].copy_from_slice(&wal_page_header(7, page, 0));
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let mut owes = |id, place: Option<(u64, u64)>, covered| {
+            slot.covered = covered;
+            slot.place = place.map(|(id, at)| LogPlace {
+                id,
+                own: None,
+                at,
+                tag: Default::default(),
+                exact: true,
+                synced: true,
+            });
+            LogSyncs::owes(id, &vault::open(&path).unwrap(), &slot, true)
+        };
+        for (at, owed) in [(1, true), (stream - 1, true), (stream, false)] {
+            let what = format!("a stream of {stream}, the place at {at}");
+            assert_eq!(owes(7, Some((7, at)), 9), Some(owed), "{what}");
+        }
+        assert_eq!(owes(7, Some((6, 1)), 9), Some(true), "a file after it");
+        assert_eq!(owes(7, Some((8, 1)), 9), Some(false), "a file before it");
+        assert_eq!(owes(7, None, 0), Some(true), "no place, nothing covered");
+        assert_eq!(owes(7, None, 9), None, "no place, and some covered");
+        assert_eq!(owes(9, Some((6, 1)), 9), None, "a page of another file");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Every slot of the store at `dir` that says a place sealed again with it
 /// as `to` makes it, as only the store's own key can; why the last is no
 /// slot, where it is none.
