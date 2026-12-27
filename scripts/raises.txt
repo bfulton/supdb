@@ -887,3 +887,4 @@ tests/data/couplings.txt	src/db.rs vault::fitted code	1	2	a range is given to a 
 tests/data/couplings.txt	src/db.rs vault::fitted test	0	1	the premise that a live segment stands under a shorter name in the directory is asked of the vault's own rule
 tests/data/couplings.txt	src/db.rs unlent/unlend code	45	46	that listing of the directory reads the device, and says it holds nothing of the cache of a store under a cipher while it does
 tests/data/couplings.txt	src/db.rs vault::tests test	61	62	a failed merge's output that the system would not let go: its removal is refused through the vault's own seam
+tests/data/sleeps.txt	tests/trims.rs a_cache_that_sheds_forms_gives_the_allocator_back_its_pages	0	1	moved from tests/db.rs, whose row goes: the arms that must not trim are waited out, since no count stands for an ask never made

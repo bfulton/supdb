@@ -20,7 +20,6 @@ tests/cipher.rs	a_copy_beside_a_store_that_goes_on_is_of_one_moment	1	paces a di
 tests/common/mod.rs	wait_for_with	1	the tests' wait: it paces the reads of the count the test waits for, and decides nothing
 tests/cipher_waits.rs	beside	1	gives the writer time to come to the wait that a hold keeps it at: the asking is counted over the process, and a wait lifted before it was come to is asked of all the same at the next
 tests/db.rs	a_scanned_stores_cache_takes_the_raw_records_place	1	the cache reads its budget at most once a SETTLE_ROOM_PERIOD of wall clock; no count of those reads is exposed
-tests/db.rs	a_cache_kept_to_fit_gives_the_allocator_back_the_pages_its_sheds_freed	1	an absence (the arms that must not trim): a shed's ask is a flag (trim_wanted) the thread clears and no count of asks made is exposed, so the time a request would take to be taken up is waited out; the trimming arm waits on forms_trims
 tests/db.rs	the_store_is_short_of_memory_while_its_raw_form_exceeds_the_budget	2	absences over the segment work's short_look, made once a second of the clock (SHORT_LOOK_PERIOD) and counted nowhere
 tests/db.rs	a_flush_that_does_not_partition_merges_the_rest_in_the_background	1	an absence in the option-off arm: no merge was started (counted), and a second of commits is given for one to start anyway; no count stands for a merge that never begins
 tests/db.rs	stands_still	1	an absence after a crash: a thread that outlived the crash would write with no count of the crashed store left to read
@@ -29,6 +28,7 @@ tests/db.rs	a_durable_flush_is_answered_at_its_seals_readable_landing	1	an absen
 tests/db.rs	an_idle_store_sleeps_until_woken	1	a stretch of wall clock with nothing done is the quantity tested
 tests/db.rs	a_store_with_pieces_keeps_the_idle_plans_clock	1	an absence over more than the plan's period of the clock: a sleep with no deadline is one no count ends
 tests/db.rs	a_seal_handed_on_the_way_to_a_sleep_is_landed	1	widens the window inside the hold_idle_sleep seam so the hand's unpark is taken in the hold's park; that park leaves no count
+tests/trims.rs	a_cache_that_sheds_forms_gives_the_allocator_back_its_pages	1	an absence (the arms that must not trim): a shed's ask is a flag (trim_wanted) the thread clears and no count of asks made is exposed, so the time a request would take to be taken up is waited out; the trimming arms wait on forms_trims
 tests/zpages.rs	a_build_in_flight_at_a_crash_is_through_or_held_when_the_crash_returns	1	reads that nothing writes the directory after the crash returns: an absence over time, which no count marks
 tests/zpages.rs	a_raw_partitions_heads_are_held_in_memory_out_of_core	3	nothing copied (out of core with no scan, in core, and with the option off): an absence over the segment work's heads looks, which are not counted (heads_events counts copies made or given)
 tests/zpages.rs	a_partitions_heads_are_given_back_where_a_form_file_serves_it	2	no copy under the form files, and copies given back still waiting on the pinned handle: absences over heads looks, which are not counted
