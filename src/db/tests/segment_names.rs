@@ -330,7 +330,8 @@ fn a_segment_the_open_cannot_read_is_its_answer() {
 }
 
 /// A log file the copy of a damaged log cannot read is the open's answer,
-/// which cuts the file behind it; one that is gone is not.
+/// which cuts the file behind it, and so is one whose length the cut cannot
+/// read; one that is gone is neither.
 #[cfg(unix)]
 #[test]
 fn a_log_the_copy_cannot_read_is_the_opens_answer() {
@@ -338,7 +339,9 @@ fn a_log_the_copy_cannot_read_is_the_opens_answer() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     assert_eq!(wal::wal_set_aside(&dir, &[3]).unwrap(), 0, "no such log");
+    assert_eq!(wal::log_len(&Db::wal_path(&dir, 3)).unwrap(), 0);
     no_open_of(&Db::wal_path(&dir, 3));
+    wal::log_len(&Db::wal_path(&dir, 3)).expect_err("its length");
     let e = wal::wal_set_aside(&dir, &[3]).expect_err("not opened");
     assert!(e.to_string().contains(NOT_OPENED), "{e}");
     // A directory opens and does not read.

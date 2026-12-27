@@ -885,6 +885,17 @@ pub(super) fn wal_commit_behind(buf: &[u8], id: u64) -> bool {
     })
 }
 
+/// The length of the log file at `path` an open is to cut to where its walk
+/// ended: nothing where there is none, which the append behind it makes. One
+/// that cannot be read is the open's answer, since the tail would stay and
+/// this life's commits be written over a part of it.
+pub(super) fn log_len(path: &Path) -> Result<u64> {
+    match vault::len(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        len => len,
+    }
+}
+
 /// The log files of `ids` in `dir` that `wal_commit_behind` finds a commit
 /// behind a lost first sector in, each copied to `wal-<id>.aside` and
 /// synced before the replay cuts it, so that a sector the device damaged

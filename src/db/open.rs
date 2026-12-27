@@ -2888,19 +2888,17 @@ impl Db {
         let keep_tail = KEEP_TAIL.with(|k| k.get());
         #[cfg(not(test))]
         let keep_tail = 0u8;
-        if let Ok(len) = vault::len(&wal_path) {
-            if len > valid_len && keep_tail == 0 {
-                let f = match &live_file {
-                    Some(f) => f,
-                    None => &vault::open_write(&wal_path)?,
-                };
-                f.set_len(valid_len)?;
-                wal_opened.push((wal_id, f.sync_data().map(|()| valid_len)?));
-                cut = true;
-                if applied.get(live_wal) == Some(&true) && !log_synced.contains(&wal_id) {
-                    vault::sync_dir(dir)?;
-                    open_synced.push(".".into());
-                }
+        if log_len(&wal_path)? > valid_len && keep_tail == 0 {
+            let f = match &live_file {
+                Some(f) => f,
+                None => &vault::open_write(&wal_path)?,
+            };
+            f.set_len(valid_len)?;
+            wal_opened.push((wal_id, f.sync_data().map(|()| valid_len)?));
+            cut = true;
+            if applied.get(live_wal) == Some(&true) && !log_synced.contains(&wal_id) {
+                vault::sync_dir(dir)?;
+                open_synced.push(".".into());
             }
         }
         // The live file ends where its walk did, and a cut that put its end
