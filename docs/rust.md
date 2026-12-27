@@ -328,7 +328,10 @@ refused until the store is reopened.
 - **Threads.** `supdb-maint` while it is open, `supdb-upkeep` from its first
   commits on, and a third under a cipher, `supdb-pager`; `supdb-trim` from the
   first time memory is found short; others while a seal, a merge or a layout is
-  made. Every name starts with `supdb-`, and at rest all sleep.
+  made. Every name starts with `supdb-`. At rest all sleep but `supdb-pager`,
+  which wakes for a moment fifty times a second, and looks at the process's
+  memory in five of them. The stores of one process share those looks, but for
+  one whose memory you state, which reads its own count of what it holds.
 - **Signals.** It installs no handler and blocks no signal. Its threads take the
   signal mask of the thread that makes them: the one that opens the store, and
   later the one that writes to it. A program that handles signals on one thread

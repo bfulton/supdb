@@ -874,6 +874,11 @@ tests/data/hidden.txt	Reader::point_placed_reads	0	1	a count or a trace the suit
 tests/data/hidden.txt	Reader::seal_threshold	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
 tests/data/hidden.txt	Reader::zpage_counts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
 tests/data/hidden.txt	Reader::zpage_heat	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/couplings.txt	src/db.rs pager test	99	101	cipher_holes: an open whose log's plaintext the kernel gives no memory for, the refusal the cache's seam (pager::REFUSE_PLAIN)
+tests/data/couplings.txt	src/db.rs vault::takes_name code	0	3	the name a store or a copy is made under is held to what a directory takes before anything is made: the check of a file name is the door's, one call a use
+tests/data/couplings.txt	src/db/vault.rs form module path code	2	3	the reading of the platform's room the caches of a process share holds the buffers mapped when it was taken (zfile::buffers_mapped)
+tests/data/couplings.txt	src/db/vault.rs path out of the encryption modules code	7	8	the same call, counted by its path out
+tests/data/couplings.txt	src/db/vault.rs log record test	36	39	a_log_opens_to_its_records_and_ends_at_the_first_that_fails: a log opened again where the kernel gives no memory for its plaintext
 tests/data/hidden.txt	db::IdleWakes	0	1	a type whose counts are read by methods the page does not show, public before and on the page: it leaves the page and stays public
 tests/data/hidden.txt	db::SealWaits	0	1	a type whose counts are read by methods the page does not show, public before and on the page: it leaves the page and stays public
 tests/data/hidden.txt	db::WakeCounts	0	1	a type whose counts are read by methods the page does not show, public before and on the page: it leaves the page and stays public

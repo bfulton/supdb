@@ -280,6 +280,7 @@ impl Db {
     fn create_in(dir: &Path, mut opts: Options) -> crate::Result<Db> {
         check_options(&mut opts)?;
         let dir = &std::path::absolute(dir)?;
+        vault::takes_name(dir)?;
         hold_seal_under_recs(&mut opts);
         let starts_random = opts.read_advice.starts_random();
         // Whether something is at `p`; where the system does not say, that,
@@ -1283,6 +1284,7 @@ impl Db {
     fn open_in(dir: &Path, mut opts: Options) -> crate::Result<Db> {
         check_options(&mut opts)?;
         let dir = &std::path::absolute(dir)?;
+        vault::takes_name(dir)?;
         // No directory: no store, said as an open says it of an empty one,
         // the system's answer under it, before anything asks the directory
         // anything else.

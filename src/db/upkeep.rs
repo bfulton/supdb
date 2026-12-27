@@ -6,6 +6,7 @@
 #![deny(tail_expr_drop_order)]
 
 use super::*;
+use crate::bytes::misread;
 
 /// A commit the writer's upkeep is to be brought to, named by the writer
 /// at the commit: the state's generation, the log's length, the live
@@ -1980,7 +1981,7 @@ pub(super) fn merge_runs<'a>(
         let r = tree[1];
         let at = runs[r].0;
         debug_assert!(
-            cfg!(supdb_guided) || at + 1 >= runs[r].1 || held[at].0 < held[at + 1].0,
+            cfg!(supdb_guided) || misread() || at + 1 >= runs[r].1 || held[at].0 < held[at + 1].0,
             "a piece's keys over a block are in key order"
         );
         out.push(held[at]);

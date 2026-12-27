@@ -877,3 +877,72 @@ fn names_of(d: &Path, with: &str) -> Vec<String> {
     v.sort();
     v
 }
+
+/// A name the system does not take is answered by words that say so, and with
+/// the system's code, before anything is made: a store's own at `Db::create`
+/// and `Db::open`, and a checkpoint's, whose half made copy has a longer name
+/// than the caller gave. The store a checkpoint was asked of goes on.
+#[test]
+fn a_name_past_what_the_system_takes_is_refused_before_anything_is_made() {
+    let d = common::scratch("long-names");
+    std::fs::create_dir_all(&d).unwrap();
+    let listed = || {
+        let mut n: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .map(|f| f.unwrap().file_name().len())
+            .collect();
+        n.sort_unstable();
+        n
+    };
+    let refused = |what: &str, e: supdb::Error| {
+        assert_eq!(e.kind(), supdb::ErrorKind::Io, "{what}: {e}");
+        assert_eq!(e.raw_os_error(), Some(libc::ENAMETOOLONG), "{what}: {e}");
+        assert!(e.to_string().contains("too long"), "{what}: {e}");
+    };
+    for len in [256, 300, 5000] {
+        let to = d.join("n".repeat(len));
+        let made = Db::create(&to, common::machine_options());
+        refused("a create", made.err().expect("a store made"));
+        let opened = Db::open(&to, common::machine_options());
+        refused("an open", opened.err().expect("a store opened"));
+        #[cfg(feature = "cipher")]
+        assert!(supdb::cipher_key_id(&to).is_err());
+        #[cfg(feature = "cipher")]
+        assert!(supdb::cipher_store_id(&to).is_err());
+        refused("a look", supdb::dirkey::state(&to).unwrap_err());
+        let key = supdb::DirKey::new([7; 32]);
+        refused(
+            "a key given up",
+            supdb::dirkey::lock(&to, &key).unwrap_err(),
+        );
+        assert!(listed().is_empty(), "{len}: {:?}", listed());
+    }
+    for len in [200, 201, 255] {
+        let to = d.join("n".repeat(len));
+        let mut db = Db::create(&to, common::machine_options()).unwrap();
+        db.put(b"k", b"v");
+        db.close().unwrap();
+        let db = Db::open(&to, common::machine_options()).unwrap();
+        db.close().unwrap();
+        std::fs::remove_dir_all(&to).unwrap();
+    }
+    let mut db = Db::create(d.join("store"), common::machine_options()).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    for len in [241, 255, 256, 300, 5000] {
+        let e = db.checkpoint(d.join("n".repeat(len)));
+        refused("a checkpoint", e.expect_err("a checkpoint made"));
+        assert_eq!(listed(), [5], "{len}");
+        db.put(b"after", b"v");
+        db.commit().unwrap();
+    }
+    for len in [200, 201, 240] {
+        let to = d.join("n".repeat(len));
+        db.checkpoint(&to).unwrap();
+        let copy = Db::open(&to, common::machine_options()).unwrap();
+        copy.close().unwrap();
+        std::fs::remove_dir_all(&to).unwrap();
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
