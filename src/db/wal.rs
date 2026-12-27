@@ -444,6 +444,144 @@ pub(super) struct After {
     pub(super) gone: Option<u64>,
 }
 
+/// The syncs of the log files an open is to replay, begun on a thread of
+/// their own ahead of the syncs of its manifest's slots, so that the device
+/// is waited for once for all of them. `Wal::sync_replayed` makes what no
+/// thread took. The open takes the answers (`LogSyncs::answers`) before it
+/// writes or removes anything, and at the latest behind the replay; one
+/// that fails first waits for the thread, so nothing of an open runs once
+/// it has returned.
+#[derive(Default)]
+pub(super) struct LogSyncs {
+    thread: Option<std::thread::JoinHandle<Result<Vec<(u64, u64)>>>>,
+}
+
+impl LogSyncs {
+    /// The syncs begun of a store's log files, where one of them shows that
+    /// the store's last life ended with a commit no slot covers
+    /// (`LogSyncs::owes`, whose answers `owed` holds): of each but those
+    /// shown to hold none, through the description `heard` has of it, the
+    /// oldest first, so that what a power cut leaves synced is the log's
+    /// beginning; and of the directory behind the first. None is begun where
+    /// no file holds a page, a replay shorter than a thread's start, or where
+    /// no thread or handle is to be had.
+    pub(super) fn begin(
+        dir: &Path,
+        heard: &[(String, vault::File)],
+        owed: &[(u64, Option<bool>)],
+    ) -> LogSyncs {
+        if !owed.iter().any(|(_, o)| *o == Some(true)) {
+            return LogSyncs::default();
+        }
+        let of = |(name, f)| {
+            let id = Db::log_id(name)?;
+            (!owed.contains(&(id, Some(false)))).then_some((id, f))
+        };
+        let files = heard.iter().map(|(name, f)| (name.as_str(), f));
+        let mut logs: Vec<(u64, &vault::File)> = files.filter_map(of).collect();
+        logs.sort_unstable_by_key(|&(id, _)| id);
+        let long = |f: &vault::File| f.len().is_ok_and(|n| n >= WAL_PAGE);
+        if !logs.iter().any(|&(_, f)| long(f)) {
+            return LogSyncs::default();
+        }
+        // To the first with no handle, whose sync comes before any after it.
+        let own = |(id, f): (u64, &vault::File)| Some((id, f.try_clone().ok()?));
+        let logs: Vec<(u64, vault::File)> = logs.into_iter().map_while(own).collect();
+        if logs.is_empty() {
+            return LogSyncs::default();
+        }
+        let (stands, stood) = std::sync::mpsc::channel();
+        let dir = dir.to_path_buf();
+        let syncs = move || {
+            let _ = stands.send(());
+            let mut synced = Vec::with_capacity(logs.len());
+            for (id, f) in logs {
+                Wal::sync_read_back(&f, &Db::wal_path(&dir, id), id)?;
+                synced.push((id, f.len()?));
+                if synced.len() == 1 {
+                    Wal::sync_names_read(&dir)?;
+                }
+            }
+            Ok(synced)
+        };
+        let made = thread_named("supdb-open").spawn(|| on_an_opens_thread(syncs));
+        // The open goes on to map files, and a thread whose signal stack the
+        // kernel then has no mapping for ends the process (`in_order`).
+        if made.is_ok() {
+            let _ = stood.recv();
+        }
+        LogSyncs { thread: made.ok() }
+    }
+
+    /// Whether log file `id` holds a commit the slot does not cover, as far as
+    /// its end in the page cache shows. It does where the file ends in one of
+    /// the slot's sequence or above, and does not where in one below; under a
+    /// cipher (`sealed`) by whether it ends past the slot's place, in a page
+    /// of its own. `None` where the end shows neither: one a
+    /// kill left in the middle of a write, or the bytes of the file this one
+    /// was recycled from (`Options::recycle_wal`).
+    ///
+    /// Asked before the file's pages are given back, and of no device: none is
+    /// answered either of a file whose last page the cache does not hold. Only
+    /// when a sync begins rests on the answer, never whether one is made
+    /// (`Wal::sync_replayed`). Nor of a sealed file of one page.
+    pub(super) fn owes(id: u64, f: &vault::File, slot: &Manifest, sealed: bool) -> Option<bool> {
+        const COMMIT: usize = FRAME_HEADER + WAL_COMMIT_BODY;
+        let len = f.len().ok()?;
+        let last = len.saturating_sub(1) / WAL_PAGE;
+        let read = |at: u64, to: &mut [u8]| {
+            let held = matches!(f.cached_pages(at, to.len() as u64), Some(1..));
+            (held && f.read_exact_at(to, at).is_ok()).then_some(())
+        };
+        if sealed {
+            #[cfg(feature = "cipher")]
+            {
+                // A page past the first, which alone holds the file's header.
+                let at = last.checked_mul(WAL_PAGE).filter(|&at| at > 0)?;
+                let past = match slot.place {
+                    Some(p) if id == p.id => len > wal_file_end(p.at, 0),
+                    Some(p) => id > p.id,
+                    None if slot.covered == 0 => true,
+                    None => return None,
+                };
+                let mut h = [0u8; WAL_PAGE_HEAD];
+                read(at, &mut h)?;
+                return wal_page_durable(&h, id, last).map(|_| past);
+            }
+        }
+        let mut end = [0u8; COMMIT + WAL_PAGE_HEAD];
+        let at = len.checked_sub(end.len() as u64)?;
+        read(at, &mut end)?;
+        // The page's header taken out of a frame that crosses into the page.
+        let mut frame = [0u8; COMMIT];
+        match (last * WAL_PAGE).saturating_sub(at) as usize {
+            n @ 1..=COMMIT => {
+                frame[..n].copy_from_slice(&end[..n]);
+                frame[n..].copy_from_slice(&end[n + WAL_PAGE_HEAD..]);
+            }
+            _ => frame.copy_from_slice(&end[WAL_PAGE_HEAD..]),
+        }
+        wal_commit_at(&frame, 0, wal_seed(id)).map(|seq| seq >= slot.covered)
+    }
+
+    /// Each file synced so and the length its sync covered, once every sync
+    /// begun has returned, or the first that failed; nothing where they were
+    /// taken before.
+    pub(super) fn answers(&mut self) -> Result<Vec<(u64, u64)>> {
+        self.thread.take().map_or(Ok(Vec::new()), |t| {
+            t.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
+        })
+    }
+}
+
+impl Drop for LogSyncs {
+    fn drop(&mut self) {
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// What an open's walk of the log makes of a file (`Wal::walk_of`).
 #[derive(Clone, Copy)]
 pub(super) enum LogWalk {
@@ -3478,37 +3616,51 @@ impl Wal {
                 .find(|(n, _)| path.ends_with(n))
                 .map(|(_, f)| f);
             // One let go was synced there, and is clean.
-            held.map_or_else(
-                || vault::open(&path).and_then(|f| f.sync_data_at(&path)),
-                |f| f.sync_data_at(&path),
-            )
-            .map_err(|e| {
-                vault::reworded(
-                    &e,
-                    format!(
-                        "the open could not make durable wal-{id:08}, whose commits it \
-                             read back: {e}"
-                    ),
-                )
-            })?;
+            match held {
+                Some(f) => Wal::sync_read_back(f, &path, id)?,
+                None => vault::open(&path)
+                    .map_err(|e| Wal::not_durable(&e, id))
+                    .and_then(|f| Wal::sync_read_back(&f, &path, id))?,
+            }
             done.push(id);
             synced.push(format!("wal-{id:08}"));
             traced.push((id, vault::len(&path)?));
             any = true;
         }
         if any {
-            vault::sync_dir(dir).map_err(|e| {
-                vault::reworded(
-                    &e,
-                    format!(
-                        "the open could not make durable the directory that names the log \
-                         it read back: {e}"
-                    ),
-                )
-            })?;
+            Wal::sync_names_read(dir)?;
             synced.push(".".into());
         }
         Ok(())
+    }
+
+    /// Log file `id`, at `path`, made durable through `f`, the open's own
+    /// description of it (`Wal::sync_replayed`).
+    fn sync_read_back(f: &vault::File, path: &Path, id: u64) -> Result<()> {
+        f.sync_data_at(path).map_err(|e| Wal::not_durable(&e, id))
+    }
+
+    /// The open's refusal where log file `id` cannot be made durable.
+    #[cold]
+    fn not_durable(e: &std::io::Error, id: u64) -> std::io::Error {
+        vault::reworded(
+            e,
+            format!("the open could not make durable wal-{id:08}, whose commits it read back: {e}"),
+        )
+    }
+
+    /// The directory that names the log files an open replays made durable
+    /// (`Wal::sync_replayed`).
+    fn sync_names_read(dir: &Path) -> Result<()> {
+        vault::sync_dir(dir).map_err(|e| {
+            vault::reworded(
+                &e,
+                format!(
+                    "the open could not make durable the directory that names the log it \
+                     read back: {e}"
+                ),
+            )
+        })
     }
 
     /// The greatest sequence a page header of the log file of id `id`
@@ -3952,7 +4104,6 @@ pub(super) fn wal_whole_end(plain: &[u8], seed: u32) -> (usize, Option<u64>) {
 
 /// The sequence of the commit frame at `q` in `buf` where it is one whose
 /// own CRC verifies under `seed`.
-#[cfg(feature = "cipher")]
 pub(super) fn wal_commit_at(buf: &[u8], q: usize, seed: u32) -> Option<u64> {
     let body = buf.get(q + FRAME_HEADER..q + FRAME_HEADER + WAL_COMMIT_BODY)?;
     let len = u32::from_le_bytes(buf[q..q + 4].try_into().unwrap()) as usize;

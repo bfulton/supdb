@@ -11157,6 +11157,8 @@ const THREADS: &[(&str, &str)] = &[
     ("src/db.rs", "WriterHelper::spawn"),
     // Joined before the call that makes them returns.
     ("src/db.rs", "in_order"),
+    // Joined by the open it is of, whichever way that ends.
+    ("src/db.rs", "LogSyncs::begin"),
     ("src/flatindex.rs", "on_threads"),
     // Holds the cache weakly, and joined where the cache is dropped.
     ("src/db/pager.rs", "Pager::make"),

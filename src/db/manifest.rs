@@ -223,6 +223,13 @@ pub(super) fn open_threads(dir: &Path, live: &[String]) -> usize {
         .min(8)
 }
 
+/// `body` on a thread an open makes and joins before it returns, which says
+/// so to the door.
+pub(super) fn on_an_opens_thread<R>(body: impl FnOnce() -> R) -> R {
+    let _covered = vault::counted("joined by the open, before there is a store");
+    body()
+}
+
 /// `f` of every job, answered in the jobs' order, by `threads` threads, this
 /// one among them, each taking the next job not taken. A thread that cannot
 /// start leaves its share to the others. After a job that fails no later
@@ -245,7 +252,6 @@ pub(super) fn in_order<J: Default + Send, T: Send>(
     #[cfg(test)]
     let standing = STANDING.take();
     let help = |stands: std::sync::mpsc::Sender<()>| {
-        let _covered = vault::counted("joined by the open, before there is a store");
         #[cfg(test)]
         if let Some(n) = &standing {
             n.fetch_add(1, AtomicOrdering::SeqCst);
@@ -260,7 +266,9 @@ pub(super) fn in_order<J: Default + Send, T: Send>(
         let start = |_| {
             let stands = stands.clone();
             let named = thread_named("supdb-open");
-            named.spawn_scoped(s, move || help(stands)).ok()
+            named
+                .spawn_scoped(s, move || on_an_opens_thread(|| help(stands)))
+                .ok()
         };
         helpers.extend((1..threads).map_while(start));
         for _ in &helpers {

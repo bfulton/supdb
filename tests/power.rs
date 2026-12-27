@@ -8440,12 +8440,26 @@ fn a_reopen_past_a_kill_without_the_logs_sync_where_its_policy_puts_it_fails_the
     );
 }
 
+/// This thread's id, as the layer's trail says it.
+fn this_thread() -> String {
+    // SAFETY: a call that reads nothing of ours.
+    format!(" t{} ", unsafe { libc::gettid() })
+}
+
+/// Whether this thread is one an open made and joins.
+fn an_opens_own() -> bool {
+    std::thread::current().name() == Some("supdb-open")
+}
+
 /// The syncs of the log's files and of the directory in `trail` that
 /// this thread made: the segment work's, on its own thread, are its own.
 fn log_and_dir_syncs(trail: &[String], d: &Path) -> (usize, usize) {
-    // SAFETY: a call that reads nothing of ours.
-    let me = format!(" t{} ", unsafe { libc::gettid() });
-    let mine = || trail.iter().filter(|l| l.contains(&me));
+    log_and_dir_syncs_by(&[this_thread()], trail, d)
+}
+
+/// `log_and_dir_syncs` of the threads `by`.
+fn log_and_dir_syncs_by(by: &[String], trail: &[String], d: &Path) -> (usize, usize) {
+    let mine = || trail.iter().filter(|l| by.iter().any(|t| l.contains(t)));
     // The layer names a path as the kernel resolves it.
     let real = std::fs::canonicalize(d).unwrap();
     let logs = mine()
@@ -8455,6 +8469,18 @@ fn log_and_dir_syncs(trail: &[String], d: &Path) -> (usize, usize) {
         .filter(|l| l.contains(" fsync ") && l.ends_with(&*real.to_string_lossy()))
         .count();
     (logs, dirs)
+}
+
+/// The cuts of a log file in `trail` that a sync of the file is right
+/// behind: an open cuts so what stands behind the last record it keeps. A
+/// file of a bare header begun again is cut to nothing and owes none.
+fn log_cuts_synced(trail: &[String]) -> usize {
+    let of = |l: &str, call| Some(l.split_once(call)?.1.to_string());
+    let cut = |w: &&[String]| {
+        let cut = of(&w[0], " ftruncate ").filter(|p| p.contains("/wal-"));
+        cut.is_some() && cut == of(&w[1], " fdatasync ")
+    };
+    trail.windows(2).filter(cut).count()
 }
 
 /// The mappings a crashed store (`Db::crash`) left of the files in `d` taken
@@ -8484,12 +8510,17 @@ fn unmap_the_dead(d: &Path) -> usize {
 /// left nothing to replay: nothing. After a kill that left commits in the
 /// log and nothing else for the open to act on, under every policy: each
 /// log file the open replayed a frame of and the directory, and nothing at
-/// the first `sync` after it.
+/// the first `sync` after it. Of a log longer than a page, on a thread the
+/// open begins ahead of its other syncs; of a shorter one, on its own, as
+/// the sync of a batch the kill came in the middle of, cut away, always is.
 #[test]
 fn an_open_syncs_what_it_replays_under_every_policy() {
+    // The opens that began a thread for the log's syncs.
+    let mut begun = 0;
     for (name, made) in [
         ("open-syncs-log", no_runs(every(u32::MAX))),
         ("open-syncs-held", no_runs(spilling(held()))),
+        ("open-syncs-each", no_runs(every(1))),
         ("open-syncs-one", one(no_runs(every(u32::MAX)))),
     ]
     .into_iter()
@@ -8498,12 +8529,15 @@ fn an_open_syncs_what_it_replays_under_every_policy() {
         // With the kernel having written every page out before the life
         // ended too: the open then gives them all back and writes none
         // again, and the device's own cache is still not flushed.
-        for (always, out) in [(false, false), (true, false), (false, true), (true, true)] {
+        for case in 0..8 {
+            let [always, out, long] = [1, 2, 4].map(|bit| case & bit != 0);
             let name = format!(
-                "{name}{}{}",
+                "{name}{}{}{}",
                 if always { "-always" } else { "" },
-                if out { "-out" } else { "" }
+                if out { "-out" } else { "" },
+                if long { "-long" } else { "" }
             );
+            let more = if long { 400 } else { 8 };
             let reopen = if always {
                 Options {
                     sync: SyncPolicy::Always,
@@ -8514,18 +8548,40 @@ fn an_open_syncs_what_it_replays_under_every_policy() {
             };
             let d = scratch(&name);
             let s = cutfs::watch(&[&d]);
+            // The threads of an open's own that synced.
+            let beside = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            s.before_sync({
+                let beside = beside.clone();
+                std::sync::Arc::new(move |_: &str, _: &Path| {
+                    if an_opens_own() {
+                        beside.lock().unwrap().push(this_thread());
+                    }
+                })
+            });
             let commits = |db: &mut Db, from: usize, n: usize| {
                 for c in from..from + n {
                     write(db, c);
                     db.commit().unwrap();
                 }
             };
-            // The open's syncs at the call, and the log files its own
-            // record names.
-            let open = |s: &cutfs::Session| {
+            // The open's syncs at the call, its own thread's and those of
+            // the one it began, and the log files its own record names.
+            let mut open = |s: &cutfs::Session| {
                 let from = s.trail().len();
                 let db = Db::open(&d, reopen.clone()).unwrap();
-                let (logs, dirs) = log_and_dir_syncs(&s.trail().split_off(from), &d);
+                let trail = s.trail().split_off(from);
+                let mut by = std::mem::take(&mut *beside.lock().unwrap());
+                let cuts = log_cuts_synced(&trail);
+                let (own, _) = log_and_dir_syncs(&trail, &d);
+                begun += usize::from(!by.is_empty());
+                assert!(long || by.is_empty(), "{name}: a thread for a page");
+                assert!(
+                    by.is_empty() || own == cuts,
+                    "{name}: {own} syncs of the log beside a thread for them: {trail:?}"
+                );
+                by.push(this_thread());
+                let (logs, dirs) = log_and_dir_syncs_by(&by, &trail, &d);
+                let logs = logs - cuts;
                 let said = db
                     .open_synced_files()
                     .iter()
@@ -8543,7 +8599,7 @@ fn an_open_syncs_what_it_replays_under_every_policy() {
             // A life under the policy the store was made under, killed
             // with commits in its log.
             let mut db = Db::open(&d, made.clone()).unwrap();
-            commits(&mut db, 5, 40);
+            commits(&mut db, 5, more);
             db.crash();
             let dead = unmap_the_dead(&d);
             assert!(
@@ -8567,7 +8623,7 @@ fn an_open_syncs_what_it_replays_under_every_policy() {
                 "{name}: premise: no page of the log was written again"
             );
             assert!(
-                c_of(&db, 45) > 5,
+                c_of(&db, 5 + more) > 5,
                 "{name}: premise: the open replayed commits of the killed life"
             );
             println!("{name}: after a kill, the open: {logs} of the log, {dirs} of the directory, {said} said");
@@ -8586,6 +8642,126 @@ fn an_open_syncs_what_it_replays_under_every_policy() {
             let _ = std::fs::remove_dir_all(&d);
         }
     }
+    // The shapes whose log's end shows what it holds: each of four lives of
+    // a store in the clear and under a cipher.
+    assert!(begun >= 8, "premise: {begun} opens began a thread");
+}
+
+/// What an open syncs of a log a close left, on whichever thread: nothing,
+/// where the live file holds covered commits longer than a page; and where
+/// it is one recycled, whose bytes past its header are another file's, the
+/// cut of those alone.
+#[test]
+fn an_open_after_a_close_syncs_nothing_of_the_log() {
+    let mut recycled = 0;
+    let mut long = 0;
+    for (name, opts) in [
+        ("close-syncs-log", no_runs(every(u32::MAX))),
+        ("close-syncs-each", no_runs(every(1))),
+        ("close-syncs-held", no_runs(spilling(held()))),
+        ("close-syncs-one", one(no_runs(every(u32::MAX)))),
+    ]
+    .into_iter()
+    .chain(ciphered([("close-syncs-cipher", every(u32::MAX))]))
+    {
+        for commits in [60, 150, 230, 310, 400] {
+            let d = scratch(name);
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            for c in 0..commits {
+                write(&mut db, c);
+                db.commit().unwrap();
+            }
+            db.close().unwrap();
+            for n in names(&d).iter().filter(|n| n.starts_with("wal-")) {
+                let bytes = std::fs::read(d.join(n)).unwrap();
+                long += usize::from(bytes.len() > 4096);
+                recycled += usize::from(!n.ends_with("-00000000") && bytes.len() > 4096);
+            }
+            let s = cutfs::watch(&[&d]);
+            let beside = std::sync::Arc::new(std::sync::Mutex::new(vec![this_thread()]));
+            s.before_sync({
+                let beside = beside.clone();
+                std::sync::Arc::new(move |_: &str, _: &Path| {
+                    if an_opens_own() {
+                        beside.lock().unwrap().push(this_thread());
+                    }
+                })
+            });
+            let db = Db::open(&d, opts.clone()).unwrap();
+            let by = beside.lock().unwrap().clone();
+            assert_eq!(
+                log_and_dir_syncs_by(&by, &s.trail(), &d),
+                (log_cuts_synced(&s.trail()), 0),
+                "{name}, {commits} commits: {:?}",
+                s.trail()
+            );
+            assert_eq!(c_of(&db, commits), commits, "{name}: every commit is read");
+            drop(db);
+            drop(s);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+    println!("{long} log files past a page, {recycled} of them not the first");
+    assert!(long > 0, "premise: a close left a log longer than a page");
+}
+
+/// An open that refuses the log once it has begun to sync it returns with
+/// that sync over: nothing of a refused open runs in the directory.
+#[test]
+fn an_open_refused_in_its_replay_waits_for_the_sync_beside_it() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    let opts = no_runs(every(1));
+    let d = scratch("open-refused-waits");
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    for c in 0..300 {
+        write(&mut db, c);
+        db.commit().unwrap();
+    }
+    db.crash();
+    // A record in the middle of the longest log file, where a later page
+    // says that it was synced.
+    let logs = names(&d).into_iter().filter(|n| n.starts_with("wal-"));
+    let len = |n: &String| std::fs::metadata(d.join(n)).unwrap().len();
+    let log = d.join(logs.max_by_key(len).unwrap());
+    let mut bytes = std::fs::read(&log).unwrap();
+    let at = bytes.len() / 2;
+    bytes[at..at + 64].iter_mut().for_each(|b| *b ^= 0x5a);
+    std::fs::write(&log, bytes).unwrap();
+    let s = cutfs::watch(&[&d]);
+    let (begun, over) = [(); 2]
+        .map(|()| std::sync::Arc::new(AtomicU64::new(0)))
+        .into();
+    s.before_sync({
+        let begun = begun.clone();
+        let (_never, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new((_never, held));
+        std::sync::Arc::new(move |w: &str, p: &Path| {
+            if an_opens_own() && a_log_sync(w, p) {
+                begun.fetch_add(1, SeqCst);
+                // The replay comes to the damage well within this.
+                let within = std::time::Duration::from_millis(200);
+                let _ = held.lock().unwrap().1.recv_timeout(within);
+            }
+        })
+    });
+    s.after_sync({
+        let over = over.clone();
+        std::sync::Arc::new(move |w: &str, p: &Path, _: Option<i32>, _: i32| {
+            if an_opens_own() && a_log_sync(w, p) {
+                over.fetch_add(1, SeqCst);
+            }
+        })
+    });
+    let e = Db::open(&d, opts).err().expect("refused").to_string();
+    assert!(
+        e.contains("a page of the log says every commit below sequence"),
+        "{e}"
+    );
+    let (begun, over) = (begun.load(SeqCst), over.load(SeqCst));
+    assert!(begun > 0, "premise: the open began a sync of the log");
+    assert_eq!(over, begun, "each is over");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A store under `opts` killed after a loose rotation, no sync of the
@@ -9951,14 +10127,16 @@ fn an_open_that_cannot_sync_what_it_replayed_fails_and_leaves_the_directory_as_f
                 SyncPolicy::EveryN(u32::MAX),
                 SyncPolicy::Explicit,
             ];
-            for (planted, sync) in [false, true]
+            // A log short enough for the open to sync it on its own thread,
+            // and one it syncs on another.
+            for (commits, planted, sync) in [(6, false), (6, true), (300, false), (300, true)]
                 .into_iter()
-                .flat_map(|p| policies.map(|s| (p, s)))
+                .flat_map(|(c, p)| policies.map(|s| (c, p, s)))
             {
                 let d = scratch(name);
                 let s = cutfs::watch(&[&d]);
                 let mut db = Db::create(&d, opts.clone()).unwrap();
-                for c in 0..6 {
+                for c in 0..commits {
                     write(&mut db, c);
                     db.commit().unwrap();
                 }
@@ -9988,7 +10166,9 @@ fn an_open_that_cannot_sync_what_it_replayed_fails_and_leaves_the_directory_as_f
                     }
                     None
                 }));
-                let tag = format!("{name}, the {what}'s sync, planted: {planted}, {sync:?}");
+                let tag = format!(
+                    "{name}, the {what}'s sync, {commits} commits, planted: {planted}, {sync:?}"
+                );
                 let reopen = Options {
                     sync,
                     ..opts.clone()

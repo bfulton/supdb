@@ -815,10 +815,13 @@ impl Db {
     /// `HEARD_MAX` of them, which lives killed one after another each before
     /// a seal landed can leave, a file is synced behind its drop instead and
     /// let go: the open then reads of it what the device holds.
+    ///
+    /// `log` is shown each log file by its id before its pages go.
     pub(super) fn drop_pages(
         dir: &Path,
         kept: &mut Vec<String>,
         heard: &mut Vec<(String, vault::File)>,
+        mut log: impl FnMut(u64, &vault::File),
     ) -> Result<()> {
         let names = vault::names(dir)?;
         for on_disk in &names {
@@ -835,6 +838,9 @@ impl Db {
                     true => RunWalk::doubted(&p)?,
                     false => 0,
                 };
+                if let Some(id) = Db::log_id(name) {
+                    log(id, &f);
+                }
                 file = Some(f);
                 (RunWalk::BASE as u64, from)
             } else if Db::cov_range(name).is_some() {

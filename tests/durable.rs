@@ -5197,15 +5197,21 @@ fn a_header_an_open_writes_beside_an_unsynced_closed_file_is_loose() {
     db.trace_wal_syncs(true);
     put_commit(&mut db, "t0000000", "T").unwrap();
     copy_live(&db, &d, &crash);
-    // The closed file's frames lost, no sync in either life having covered
-    // them, and the live file's written back.
+    // A power cut that keeps what a sync covered, the open's of the closed
+    // file with it, and the live file as it was written back. Of the live
+    // file the syncs from the cut that emptied it on: the one before covered
+    // what the cut took.
     let newest = wal_names(&crash).pop().unwrap();
-    power_cut_logs(
-        &crash,
-        &[&one, &db.wal_syncs_traced()],
-        WAL_HEAD,
-        &[newest.as_str()],
-    );
+    let since = |syncs: Vec<(PathBuf, Option<u64>)>| {
+        let live = |p: &Path| p.ends_with(&newest);
+        let emptied = syncs.iter().position(|(p, n)| live(p) && *n == Some(0));
+        let emptied = emptied.expect("the open's cut of the lost header, synced");
+        let kept = syncs.into_iter().enumerate();
+        let kept = kept.filter(|(i, (p, _))| !live(p) || *i >= emptied);
+        kept.map(|(_, sync)| sync).collect::<Vec<_>>()
+    };
+    let two = since(db.wal_syncs_traced());
+    power_cut_logs(&crash, &[&one, &two], WAL_HEAD, &[newest.as_str()]);
     let at_once = Db::open(&crash, opts.clone())
         .unwrap_or_else(|e| panic!("a power cut a buffered store may meet is refused: {e}"));
     drop(at_once);
@@ -5215,7 +5221,8 @@ fn a_header_an_open_writes_beside_an_unsynced_closed_file_is_loose() {
     // end with the acknowledged commit dropped.
     db.sync().unwrap();
     copy_live(&db, &d, &crash);
-    power_cut_logs(&crash, &[&one, &db.wal_syncs_traced()], WAL_HEAD, &[]);
+    let two = since(db.wal_syncs_traced());
+    power_cut_logs(&crash, &[&one, &two], WAL_HEAD, &[]);
     drop(db);
     let names = wal_names(&crash);
     std::fs::OpenOptions::new()
@@ -6144,7 +6151,13 @@ fn a_sync_after_a_reopen_that_cut_a_torn_tail(tag: &str, opts: Options) {
     let mut db = life_two(&d, opts.clone());
     let at_open = db.wal_syncs_traced();
     let (live, _, written) = db.wal_durable();
-    let mut want = written_again(&live, torn);
+    // Under a cipher the file's last page shows that it is this store's, and
+    // of a store with nothing sealed the open begins the sync of its log
+    // ahead of the replay, the torn batch with it.
+    let mut want = match tag {
+        "cipher" => vec![(live.clone(), Some(torn))],
+        _ => written_again(&live, torn),
+    };
     want.push((live, Some(written)));
     assert_eq!(at_open, want, "{tag}: the open's cut synced the live file");
     db.sync().unwrap();

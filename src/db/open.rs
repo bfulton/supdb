@@ -1445,7 +1445,17 @@ impl Db {
                 .as_ref()
                 .is_some_and(|f| f.len().is_ok_and(|n| n > 0));
         let mut heard: Vec<(String, vault::File)> = Vec::new();
-        Db::drop_pages(dir, &mut kept, &mut heard)?;
+        let mut owed: Vec<(u64, Option<bool>)> = Vec::new();
+        let sealed = held.is_some();
+        Db::drop_pages(dir, &mut kept, &mut heard, |id, f| {
+            owed.push((id, LogSyncs::owes(id, f, &manifest, sealed)));
+        })?;
+        // The log's syncs begun: not where a file is to be copied, whose
+        // copy is the one replayed.
+        let mut log_syncs = match kept.is_empty() {
+            true => LogSyncs::begin(dir, &heard, &owed),
+            false => LogSyncs::default(),
+        };
         // Both slots made durable as the page cache holds them before
         // anything below unlinks a file the slot read does not name or
         // writes over the other slot: a process kill leaves the page cache
@@ -1801,6 +1811,19 @@ impl Db {
         // covered, for a test's trace (`Db::trace_wal_syncs`): made before
         // any trace can be on.
         let mut wal_opened: Vec<(u64, u64)> = Vec::new();
+        // Where no walk was made there is nothing to remove or to write
+        // before the replay, and the syncs begun may take that long.
+        let mut begun = |synced: &mut Vec<u64>, said: &mut Vec<String>, opened: &mut Vec<_>| {
+            let made = log_syncs.answers()?;
+            synced.extend(made.iter().map(|&(id, _)| id));
+            said.extend(made.iter().map(|(id, _)| format!("wal-{id:08}")));
+            said.extend(made.first().map(|_| ".".into()));
+            opened.extend(made);
+            std::io::Result::Ok(())
+        };
+        if dry_walked {
+            begun(&mut log_synced, &mut open_synced, &mut wal_opened)?;
+        }
         Wal::sync_replayed(
             dir,
             &replays,
@@ -2593,15 +2616,17 @@ impl Db {
         // the replay was made to say so (`log_named_past_runs`).
         Wal::behind_mark(from, expect_seq)?;
         // What the replay applied it read from the device, whose own cache
-        // may still hold it. It is made durable here, each file it
-        // applied a frame of and the directory that names them, before the
-        // open rests anything on it and before it returns: a reader of the
+        // may still hold it. It is durable from here, each file it applied
+        // a frame of and the directory that names them, before the open
+        // rests anything on it and before it returns: a reader of the
         // store this open returns reads those commits as committed, and the
         // life after a power cut must too.
-        // Nothing where the walk ahead of the replay synced them already,
-        // or where nothing was applied; and not the file the log ends in
-        // where a torn tail stands behind its last commit, which is cut
-        // off below and synced there, once.
+        // The syncs begun ahead of the slots' have returned here
+        // (`LogSyncs`), and those not begun are made. None where the walk
+        // ahead of the replay synced them already, or where nothing was
+        // applied; and none is made here of the file the log ends in where a
+        // torn tail stands behind its last commit, which is cut off below
+        // and synced there.
         let torn = wal_ids
             .get(live_wal)
             .copied()
@@ -2612,6 +2637,7 @@ impl Db {
             .filter(|&(&id, &a)| a && Some(id) != torn)
             .map(|(&id, _)| id)
             .collect();
+        begun(&mut log_synced, &mut open_synced, &mut wal_opened)?;
         Wal::sync_replayed(
             dir,
             &replayed,
