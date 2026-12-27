@@ -1208,8 +1208,13 @@ impl Seg {
         };
         let first = match found {
             Ok(ord) => return Ok(Some((ord, false))),
-            Err(_) if matches!(known, KeyRow::Unread | KeyRow::Reopened) => return Ok(None),
-            Err(e) => e,
+            // One the kernel has no mapping for is not read: to compose it
+            // again would take more of what there is none of.
+            Err(e) => match std::io::Error::from(e) {
+                e if crate::error::raw_code(&e) == Some(libc::ENOMEM) => return Err(e),
+                _ if matches!(known, KeyRow::Unread | KeyRow::Reopened) => return Ok(None),
+                e => e,
+            },
         };
         let b = Seg::read_around(blob, random, || Seg::ord_builder(blob, Walk::OrdRebuild))?;
         let bytes = b.finish_bound_in(row);
