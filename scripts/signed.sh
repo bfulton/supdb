@@ -6,8 +6,8 @@
 #   sh scripts/signed.sh [TIP]
 #
 # The commits are those after the base (scripts/base.sh) up to TIP, HEAD by
-# default; under CI's pull request, whose HEAD is the merge the checkout
-# makes of the request into its base, and unsigned, the request's own head.
+# default; under CI's pull request, whose HEAD is the merge GitHub makes of
+# the request into its base and signs itself, the request's own head.
 # A commit carries a signature where its header has one; whether GitHub
 # verifies it is GitHub's to say, and this check is of the case seen: a
 # pull request opened with fifty-four commits that had none, made where the

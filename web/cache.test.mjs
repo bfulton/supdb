@@ -1076,6 +1076,16 @@ for (const how of ["short", "offline", "refused", "full"]) {
   assert.match(e.message, /no bytes/);
 }
 
+// A budget is the whole pages it holds, never one more, and one at the least.
+for (const [budgetBytes, slots] of [[1, 1], [4095, 1], [4096, 1], [8191, 1], [8192, 2], [3 * 4096 - 1, 2]]) {
+  const o = new Obj(0, 100, 4096);
+  const st = new Storage();
+  mount(st);
+  const c = await CachedBytes.open({ name: "b", fetcher: o.fetcher(st), budgetBytes, pageSize: 4096 });
+  assert.deepEqual([c.slots, c.budgetBytes], [slots, slots * 4096], `a budget of ${budgetBytes}`);
+  c.close();
+}
+
 // A name left out, or no string, is refused before a file is made, and so is
 // a budget that is no number.
 for (const name of [undefined, null, 7, "half \ud800"]) {
@@ -1546,6 +1556,9 @@ for (const name of [undefined, null, 7, "half \ud800"]) {
     const k = ["s3", "aws4_request"].reduce(mac, mac(mac("AWS4secret", day), region));
     const right = mac(k, ["AWS4-HMAC-SHA256", h["x-amz-date"], scope, digest].join("\n")).toString("hex");
     got = { name, id, signed: right === signature };
+    // A session's token is sent, and is one of the headers signed.
+    const token = "x-amz-security-token";
+    if (h[token] || signed.includes(token)) got.token = [h[token], signed.split(";").includes(token)];
     res.writeHead(206, { "content-range": "bytes 0-2/3", "content-length": 3 });
     res.end("abc");
   });
@@ -1566,6 +1579,8 @@ for (const name of [undefined, null, 7, "half \ud800"]) {
       assert.deepEqual(got, { name: `${under}/b/${key}`, id: "id", signed: true }, `${endpoint} ${key}`);
     }
   }
+  await s3RangeFetcher({ ...s3, endpoint: at, key: "k", sessionToken: "a+b/c==" })(0, 3);
+  assert.deepEqual(got, { name: "/b/k", id: "id", signed: true, token: ["a+b/c==", true] });
   for (const key of ["a/../b", "./a", "a/.."]) {
     assert.throws(() => s3RangeFetcher({ ...s3, endpoint: at, key }), /a URL cannot name b\//, key);
   }
