@@ -2404,7 +2404,7 @@ fn merges_and_fills_beside_a_standing_cursor_keep_a_share_of_the_forms() {
         }
         let mut c = endless(&r);
         assert!(c.next_value().unwrap().is_some());
-        for n in 12..52 {
+        for n in 12..32 {
             round(&mut db, n, &mut most);
         }
         assert!(

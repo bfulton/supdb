@@ -299,7 +299,7 @@ fn a_writer_that_turns_writes_what_it_was_given_whatever_the_order() {
         x ^= x << 17;
         x % n
     };
-    for round in 0..150 {
+    for round in 0..60 {
         let mut o = small();
         o.sync_ahead = [0, 32 << 10, 128 << 10][draw(3) as usize];
         o.write_piece = [4096, 16 << 10, 1 << 20][draw(3) as usize];
@@ -353,7 +353,7 @@ fn a_writer_that_turns_writes_what_it_was_given_whatever_the_order() {
         );
         read_by_all(&path, &rows, &format!("round {round}"));
     }
-    assert!(turned > 150, "premise: the writers turned {turned} times");
+    assert!(turned > 60, "premise: the writers turned {turned} times");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

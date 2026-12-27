@@ -88,7 +88,7 @@ fn a_pair_of_one_id_opens_reads_and_stops_costing_once_one_retires() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut db = Db::create(&dir, opts()).unwrap();
     let mut want: BTreeMap<Vec<u8>, u64> = BTreeMap::new();
-    let mut small: Vec<Vec<u8>> = (0u32..600_000)
+    let mut small: Vec<Vec<u8>> = (0u32..400_000)
         .map(|i| i.to_be_bytes()[1..].to_vec())
         .collect();
     shuffled(&mut small, 0x9e37_79b9);

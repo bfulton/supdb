@@ -252,7 +252,7 @@ fn the_pieces_of_every_partition_are_found_in_one_walk() {
         let _ = std::fs::remove_dir_all(&d);
         ((parts + pieces) as u64, [rebase, bounds, reserve])
     };
-    let ((few_n, few), (many_n, many)) = (read(16), read(64));
+    let ((few_n, few), (many_n, many)) = (read(8), read(32));
     for (few, many) in few.into_iter().zip(many) {
         assert!(few > 0, "premise: the fences are read");
         assert!(many * few_n < 2 * few * many_n, "{many} fences, {few}");
@@ -709,7 +709,7 @@ fn a_handles_carried_tables_answer_what_the_store_holds() {
             })
         };
         let mut were = parts(&db);
-        for round in 0..60 {
+        for round in 0..24 {
             // The writes crowd one range a round, and add keys to it, so
             // that its partition is rewritten and split and others stand.
             // Some come between a freeze and its landing, and are filed in

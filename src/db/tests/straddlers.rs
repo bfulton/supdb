@@ -232,14 +232,17 @@ fn holds(r: &Reader, model: &Model, fences: &[Vec<u8>], what: &str) {
             if limit == usize::MAX && at % 8 != 0 {
                 continue;
             }
-            let want: Vec<(Vec<u8>, Vec<u8>)> = model
-                .range(from.clone()..)
-                .take(limit)
-                .flat_map(|(k, vs)| vs.iter().map(|v| (k.clone(), v.clone())))
-                .collect();
             for merged in [false, true] {
-                let mut got = Vec::new();
-                let mut see = |k: &[u8], v: &[u8]| got.push((k.to_vec(), v.to_vec()));
+                let mut want = model
+                    .range(from.clone()..)
+                    .take(limit)
+                    .flat_map(|(k, vs)| vs.iter().map(move |v| (&k[..], &v[..])));
+                let what = || format!("{what}: from {from:?}, {limit}, {merged}");
+                let mut got = 0;
+                let mut see = |k: &[u8], v: &[u8]| {
+                    assert_eq!(Some((k, v)), want.next(), "{}: value {got}", what());
+                    got += 1;
+                };
                 if merged {
                     let _in = r.entered();
                     r.scan_body::<_, true>(from, limit, limit, &mut see)
@@ -248,14 +251,12 @@ fn holds(r: &Reader, model: &Model, fences: &[Vec<u8>], what: &str) {
                     r.scan(from, limit, &mut see).unwrap();
                 }
                 // The walk that counts rests after its bytes, at a key's end.
+                let all = got + want.count();
                 let upto = match merged && limit == usize::MAX {
-                    true => got.len().max(1000).min(want.len()),
-                    false => want.len(),
+                    true => got.max(1000).min(all),
+                    false => all,
                 };
-                assert!(
-                    got == want[..upto],
-                    "{what}: from {from:?}, {limit}, {merged}"
-                );
+                assert_eq!(got, upto, "{}", what());
             }
         }
     }

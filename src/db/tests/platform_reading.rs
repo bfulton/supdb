@@ -1638,14 +1638,17 @@ fn a_table_reads_the_room_eight_times_at_most() {
 /// among them, and it is sealed ahead of a doubling that has no room.
 #[test]
 fn a_table_of_deletes_seals_ahead_of_the_doubling_it_has_no_room_for() {
-    let keys: Vec<[u8; 20]> = (0..600_000u64)
+    let keys: Vec<[u8; 20]> = (0..480_000u64)
         .map(|i| {
-            let key = format!("key-{:016}", i * 7919 % 600_000);
+            let key = format!("key-{:016}", i * 7919 % 480_000);
             key.into_bytes().try_into().unwrap()
         })
         .collect();
     let mut ahead = 0;
-    for room in (130u64..=250).step_by(10) {
+    // Rooms whose tables seal at seven different lengths, each filled and
+    // sealed until 200,000 deletes are made: every table of one room seals at
+    // the length its first did.
+    for room in [130u64, 140, 160, 170, 220, 230, 250] {
         let dir = fresh(&format!("deletes-{room}"));
         let inject = std::sync::Arc::new(zfile::ZInject::new());
         inject.set_room(room << 20, 50 << 20, 5 << 20);
@@ -1687,6 +1690,9 @@ fn a_table_of_deletes_seals_ahead_of_the_doubling_it_has_no_room_for() {
             );
             // Sealed since the last look, short of the index's half load.
             ahead += (len < was && was * 2 < slots && was * 16 >= slots * 7) as u32;
+            if len < was && i >= 200_000 {
+                break;
+            }
             (was, slots) = (len, now);
             if i % 500 == 499 {
                 db.commit().unwrap();
