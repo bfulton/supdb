@@ -311,6 +311,19 @@ pub(super) struct State {
     /// paid 30% and 43% for forms nothing read.
     pub(super) scans: AtomicU64,
     pub(super) forms_bytes: AtomicUsize,
+    /// What the state that replaced this one took over of it, and did not:
+    /// said by the publish that replaced it (`State::replaced_by`).
+    pub(super) passed: PassedOn,
+}
+
+/// See `State::passed`; nothing of a state that still stands.
+#[derive(Default)]
+pub(super) struct PassedOn {
+    /// The bytes of the forms the next state was published with, each this
+    /// one's (`State::carry_published`).
+    pub(super) carried: AtomicUsize,
+    /// The bytes of the segments' files the next state does not name.
+    pub(super) segs_left: AtomicUsize,
 }
 
 /// `State::forms_at` while no canonical form is kept: the position of no
@@ -453,6 +466,47 @@ impl State {
 }
 
 impl State {
+    /// Said of a state by the publish that has just replaced it, before it
+    /// is retired: `next`, which had `carried` bytes of its forms as it was
+    /// published. What replaced states keep between them is counted with the
+    /// last that holds it, once however many wait (`State::kept_alone`).
+    pub(super) fn replaced_by(&self, next: &State, carried: usize) {
+        self.passed.carried.store(carried, AtomicOrdering::Relaxed);
+        let same =
+            |(a, b): &(&std::sync::Arc<Seg>, &std::sync::Arc<Seg>)| std::sync::Arc::ptr_eq(a, b);
+        // A freeze and a seal leave the segments there are where they stand.
+        let (old, new) = (&self.segs[..], &next.segs[..]);
+        let head = old.iter().zip(new).take_while(same).count();
+        let (old, new) = (&old[head..], &new[head..]);
+        let tail = old.iter().rev().zip(new.iter().rev());
+        let tail = tail.take_while(same).count();
+        let (old, new) = (&old[..old.len() - tail], &new[..new.len() - tail]);
+        if old.is_empty() {
+            return;
+        }
+        // By the blob: one opened again over the same bytes keeps them.
+        let mut named: Vec<u64> = new.iter().map(|s| s.blob.id()).collect();
+        named.sort_unstable();
+        let left = old.iter().filter(|s| {
+            let id = s.blob.id();
+            named.binary_search(&id).is_err()
+        });
+        let left = left.map(|s| s.file_bytes()).sum::<u64>() as usize;
+        self.passed.segs_left.store(left, AtomicOrdering::Relaxed);
+    }
+
+    /// The bytes that go with this state and with none after it: its forms
+    /// but those the next was made with, and the files of the segments the
+    /// next does not name (`State::replaced_by`). Where another holds some of
+    /// it still, the writer's cache a form or a caller a segment, it is too
+    /// high, and freeing the state lets a reference go.
+    fn kept_alone(&self) -> usize {
+        let forms = self.forms_bytes.load(AtomicOrdering::Relaxed);
+        let carried = self.passed.carried.load(AtomicOrdering::Relaxed);
+        let segs = self.passed.segs_left.load(AtomicOrdering::Relaxed);
+        forms.saturating_sub(carried).saturating_add(segs)
+    }
+
     /// What of a state no pin holds takes long to free, handed over where it
     /// is past `room`, what is left of what its sweep frees itself
     /// (`FREED_HERE`), and taken off that where it is not: its forms, and
@@ -461,6 +515,11 @@ impl State {
     /// left once a state's went over, so a segment two states of a sweep
     /// hold goes over with both and is never the sweep's to let go last. The
     /// tables go with the state: a table's blocks are the next table's.
+    /// Nothing is handed over where as much waits as may (`GIVEN_MOST`) and
+    /// the partitions' bytes beside it, and the state goes whole where it was
+    /// found: a merge of the whole store leaves as much in one state, or a
+    /// freeze of a store scanned whole, and the state after it is not a
+    /// commit's to free for that.
     pub(super) fn hand_parts(&mut self, freer: &Freer, room: &mut usize) {
         #[cfg(test)]
         PARTS_READ.with(|n| n.set(n.get() + 1));
@@ -476,11 +535,14 @@ impl State {
                 return;
             }
         }
-        if !freer.ready() {
+        let waits = freer.states.given_bytes.load(AtomicOrdering::Relaxed);
+        let most = GIVEN_MOST.saturating_add(self.data_bytes as usize);
+        if waits >= most || !freer.ready() {
             return;
         }
         *room = 0;
         let parts = StateParts {
+            alone: self.kept_alone(),
             forms: StateForms(std::mem::take(&mut self.forms)),
             #[cfg(feature = "testing")]
             bytes,
@@ -493,6 +555,8 @@ impl State {
 /// What a state hands over of itself (`State::hand_parts`): its forms, of
 /// `bytes` for a test's census, and its segments.
 pub(super) struct StateParts {
+    /// The bytes that wait with it (`State::kept_alone`).
+    pub(super) alone: usize,
     pub(super) forms: StateForms,
     #[cfg(feature = "testing")]
     pub(super) bytes: usize,
@@ -2567,11 +2631,13 @@ pub(super) const FREED_HERE: usize = 1 << 20;
 /// writer's cache keeps any to give back, and each is a free all the same.
 pub(super) const FREED_LEAST: usize = 256;
 
-/// What one list has handed over and is not freed yet at most, in bytes of
-/// forms (`RetireList::given_bytes`), for a sweep to hand it more: past it a
+/// What one list has handed over and is not freed yet at most, in bytes
+/// (`RetireList::given_bytes`), for a sweep to hand it more: past it a
 /// sweep frees what it finds itself. The thread that frees also trims, for
 /// as long as that takes, and nothing else holds what waits for it to any
-/// bound.
+/// bound: forms in memory, and in the files of segments and of their forms
+/// room on the disk, which a store in one file grows by and does not give
+/// back.
 pub(super) const GIVEN_MOST: usize = 32 << 20;
 
 /// Whom a sweep hands what it is not to free itself (`RetireList::see_off`):
@@ -2593,7 +2659,7 @@ impl Default for Freer {
         Freer {
             open: crate::sync::AtomicBool::new(false),
             store: std::sync::OnceLock::new(),
-            states: RetireList::new(),
+            states: RetireList::of_parts(),
         }
     }
 }
@@ -2767,8 +2833,14 @@ pub(super) struct RetireList<T> {
     /// What no pin holds, handed over to be freed (`Freer`): out of `len`,
     /// and in `bytes` until it is.
     pub(super) given: crate::sync::AtomicPtr<RetireNode<T>>,
-    /// What of `bytes` is there: garbage, and no pin's to hold.
+    /// What of `bytes` is there: garbage, and no pin's to hold. And of a
+    /// list that is not weighed, what its items there say of themselves
+    /// (`RetireList::bulk`).
     pub(super) given_bytes: AtomicUsize,
+    /// The bytes an item handed over keeps until it is freed, of a list
+    /// whose items are held to a bound there alone (`GIVEN_MOST`) and not
+    /// weighed (`RetireList::weight`): the same whenever it is asked.
+    pub(super) bulk: fn(&T) -> usize,
     /// How many were handed over and are not let go of yet, in `given` or in
     /// the hands of who frees them: what a settle waits for
     /// (`Shared::let_go`). Added to ahead of the hand-over and taken from
@@ -2945,6 +3017,17 @@ impl RetireList<RetiredZ> {
         let mut l: RetireList<RetiredZ> = RetireList::new();
         // SAFETY: the list's own until it drops it.
         l.cost = |r| unsafe { &*r.z }.file_bytes() as usize;
+        // Too high for a file another cell holds, whose hold alone goes.
+        l.bulk = l.cost;
+        l
+    }
+}
+
+impl RetireList<StateParts> {
+    /// What states handed over of themselves (`Freer::states`).
+    fn of_parts() -> RetireList<StateParts> {
+        let mut l: RetireList<StateParts> = RetireList::new();
+        l.bulk = |p| p.alone;
         l
     }
 }
@@ -2959,6 +3042,11 @@ impl<T> RetireList<T> {
             .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
         self.len.store(0, AtomicOrdering::Relaxed);
         self.given_len.store(0, AtomicOrdering::Relaxed);
+        // What a weighed list counts, its items' own words count with
+        // (`CountedBy`), and those are left as they are.
+        if self.bytes.load(AtomicOrdering::Relaxed) == 0 {
+            self.given_bytes.store(0, AtomicOrdering::Relaxed);
+        }
     }
 
     pub(super) fn new() -> RetireList<T> {
@@ -2969,6 +3057,7 @@ impl<T> RetireList<T> {
             bytes: Default::default(),
             given: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
             given_bytes: AtomicUsize::new(0),
+            bulk: |_| 0,
             given_len: crate::sync::AtomicUsize::new(0),
             cost: |_| 0,
             part: |_, _, _| {},
@@ -3154,6 +3243,8 @@ impl<T> RetireList<T> {
     /// but where a later one has them: ahead of the word that says so, from
     /// which on such a one takes them back.
     fn count_given(&self, item: &T) {
+        let bulk = (self.bulk)(item);
+        self.given_bytes.fetch_add(bulk, AtomicOrdering::Relaxed);
         let bytes = (self.weight)(item);
         if bytes == 0 {
             return;
@@ -3311,10 +3402,14 @@ impl<T> RetireList<T> {
         let (mut p, mut n) = (first, 0);
         while !p.is_null() {
             // SAFETY: taken off the list by the swap, so this call's alone.
-            p = unsafe { &*p }.next;
+            let node = unsafe { &mut *p };
+            let next = std::mem::replace(&mut node.next, std::ptr::null_mut());
+            let bulk = (self.bulk)(&node._item);
+            self.free(p, None, &self.given_bytes);
+            self.given_bytes.fetch_sub(bulk, AtomicOrdering::Relaxed);
+            p = next;
             n += 1;
         }
-        self.free(first, None, &self.given_bytes);
         // Released, so that whoever reads none left finds them let go of.
         self.given_len.fetch_sub(n, AtomicOrdering::Release);
     }

@@ -211,6 +211,7 @@ fn a_forked_child_gives_up_what_was_handed_over() {
     form_swept(&sh, super::FREED_HERE);
     let freer = &sh.readers.freer;
     let parts = super::StateParts {
+        alone: 7,
         forms: super::StateForms(Vec::new()),
         #[cfg(feature = "testing")]
         bytes: 0,
@@ -220,6 +221,11 @@ fn a_forked_child_gives_up_what_was_handed_over() {
     let none = || {
         let forms = sh.retired_forms.given.load(super::AtomicOrdering::Relaxed);
         let states = freer.states.given.load(super::AtomicOrdering::Relaxed);
+        let bytes = freer
+            .states
+            .given_bytes
+            .load(super::AtomicOrdering::Relaxed);
+        assert_eq!(bytes == 0, states.is_null(), "counted with it: {bytes}");
         forms.is_null() && states.is_null()
     };
     assert!(!none(), "premise: handed over, and not freed");

@@ -2902,12 +2902,10 @@ fn a_commit_frees_a_megabyte_of_replaced_segments_together() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A form file past a megabyte that nothing walks any more is unmapped by
-/// the trim thread, and not by the commit that finds it.
-#[test]
-fn a_commit_unmaps_no_large_form_file_itself() {
+/// A store with a form file past a megabyte attached to its first segment.
+fn large_form_file(name: &str) -> (std::path::PathBuf, Db, std::sync::Arc<Seg>) {
     let (dir, mut db) = fixture(
-        "aside-form-file",
+        name,
         Options {
             zpages: ZPages::Always,
             zpages_min_bytes: 0,
@@ -2930,11 +2928,19 @@ fn a_commit_unmaps_no_large_form_file_itself() {
     db.flush().unwrap();
     db.settle().unwrap();
     db.zpages_settle().unwrap();
-    let sh = db.shared.clone();
     let seg = {
         let _op = db.op();
         db.segs()[0].clone()
     };
+    (dir, db, seg)
+}
+
+/// A form file past a megabyte that nothing walks any more is unmapped by
+/// the trim thread, and not by the commit that finds it.
+#[test]
+fn a_commit_unmaps_no_large_form_file_itself() {
+    let (dir, mut db, seg) = large_form_file("aside-form-file");
+    let sh = db.shared.clone();
     hold_frees(&sh, true);
     let bytes = seg.z.get().expect("premise: attached").file_bytes();
     assert!(bytes >= FREED_HERE as u64, "premise: much, {bytes}");
@@ -3982,6 +3988,266 @@ fn a_form_retired_twice_is_not_the_sweeps_to_free() {
         drop(cache);
     }
     sh.readers.release(slot);
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The bytes counted as waiting of what states handed over, and those of the
+/// segments among it that nothing else holds.
+fn states_wait(sh: &Shared) -> (usize, usize) {
+    let states = &sh.readers.freer.states;
+    let mut alone = 0;
+    states.census(&sh.readers, |p| {
+        let sole = |s: &&std::sync::Arc<Seg>| std::sync::Arc::strong_count(s) == 1;
+        let segs = p._segs.iter().filter(sole);
+        alone += segs.map(|s| s.file_bytes() as usize).sum::<usize>();
+    });
+    (states.given_bytes.load(AtomicOrdering::Relaxed), alone)
+}
+
+/// A store whose every flush merges what stands: each round replaces the
+/// segments of the one before.
+fn all_replaced(name: &str, one_file: bool) -> (std::path::PathBuf, Db) {
+    let opts = Options {
+        direct_ingest: false,
+        one_file,
+        ..threaded()
+    };
+    let (dir, mut db) = fixture(name, opts);
+    round_of(&mut db, 0);
+    // Started, for a hold to stand at.
+    form_swept(&db.shared, FREED_HERE);
+    assert!(db.shared.trim_thread.get().is_some(), "premise: started");
+    (dir, db)
+}
+
+fn round_of(db: &mut Db, i: u8) {
+    for k in 0..4000u32 {
+        db.put(&k.to_be_bytes(), &[i; 1000]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle_work().unwrap();
+}
+
+/// What replaced states hand over is bounded, by the bound and the store's
+/// own size beside it, however long the thread that
+/// frees is at something else, whether they come one at a time or many a
+/// reader's pin held together, whose segments several of them hold; and all
+/// of it is counted off once freed, by the thread or by the close.
+#[test]
+fn states_free_their_own_past_what_waits_for_the_thread() {
+    let (dir, mut db) = all_replaced("aside-states-most", false);
+    let sh = db.shared.clone();
+    let state = 16 << 20;
+    for pinned in [false, true] {
+        hold_frees(&sh, true);
+        let (mut most, data) = (0, {
+            let _op = db.op();
+            db.state().data_bytes as usize
+        });
+        for i in 0..5 {
+            let slot = pinned.then(|| sh.readers.claim().unwrap());
+            slot.inspect(|&s| sh.readers.pin(s));
+            for j in 0..4 {
+                round_of(&mut db, i * 4 + j);
+            }
+            slot.inspect(|&s| {
+                sh.readers.unpin(s);
+                sh.readers.release(s);
+            });
+            swept(&sh, &sh.retired);
+            let (counted, alone) = states_wait(&sh);
+            assert!(counted <= GIVEN_MOST + state, "{counted} bytes wait");
+            assert!(alone <= GIVEN_MOST + state, "{alone} bytes of segments");
+            most = most.max(counted);
+        }
+        assert!(data > 2 << 20, "premise: {data} bytes of data");
+        assert!(most >= GIVEN_MOST + data, "{most} beside {data}");
+        if !pinned {
+            hold_frees(&sh, false);
+            crate::bytes::wait_for("the frees", || states_wait(&sh) == (0, 0));
+        }
+    }
+    db.close().unwrap();
+    let states = &sh.readers.freer.states;
+    let left = (
+        states_wait(&sh),
+        states.given_len.load(AtomicOrdering::Relaxed),
+    );
+    assert_eq!(left, ((0, 0), 0), "the close's");
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A segment several replaced states hold is counted once as they wait, and
+/// none is while the store reads it; a form is counted with the last state
+/// that was published with it.
+#[test]
+fn what_waiting_states_share_is_counted_once() {
+    let (dir, mut db) = all_replaced("aside-states-once", false);
+    let sh = db.shared.clone();
+    hold_frees(&sh, true);
+    let slot = sh.readers.claim().unwrap();
+    sh.readers.pin(slot);
+    let (first, bytes) = {
+        let _op = db.op();
+        let bytes = db.segs().iter().map(|s| s.file_bytes() as usize);
+        (db.segs()[0].clone(), bytes.sum::<usize>())
+    };
+    assert!(bytes > 2 << 20, "premise: much, {bytes}");
+    // Two freezes and their landings beside the partitions, then the merge
+    // that replaces them all.
+    let fences = |db: &mut Db| {
+        let _op = db.op();
+        db.segs().iter().map(|s| s.blob.id()).collect::<Vec<_>>()
+    };
+    let before = fences(&mut db);
+    for k in 0..2u32 {
+        db.put(&k.to_be_bytes(), &[9; 1000]);
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle_work().unwrap();
+    }
+    assert!(fences(&mut db).starts_with(&before), "premise: not merged");
+    let holds = std::sync::Arc::strong_count(&first);
+    assert!(holds > 3, "premise: several states hold it, {holds}");
+    round_of(&mut db, 7);
+    assert!(
+        !fences(&mut db).contains(&first.blob.id()),
+        "premise: merged"
+    );
+    drop(first);
+    let lists = || sh.retired.len();
+    assert!(lists() > 3, "premise: held by the pin");
+    let mut said = 0;
+    sh.retired.census(&sh.readers, |st| {
+        said += st.passed.segs_left.load(AtomicOrdering::Relaxed);
+    });
+    sh.readers.unpin(slot);
+    sh.readers.release(slot);
+    swept(&sh, &sh.retired);
+    let (counted, alone) = states_wait(&sh);
+    assert!(said >= bytes, "{said} left of {bytes}");
+    assert_eq!(counted, said, "once, however many hold it");
+    assert!(alone <= counted, "{alone} of {counted}");
+    // Beside them the pieces, and what the writes sealed on the way.
+    assert!(counted < 3 * bytes, "{counted} of {bytes}");
+    hold_frees(&sh, false);
+    crate::bytes::wait_for("the frees", || states_wait(&sh) == (0, 0));
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The forms the next state is published with are not counted with the one
+/// it replaces: they wait with the last that has them.
+#[test]
+fn forms_carried_to_the_next_state_wait_with_it() {
+    // A freeze that carries what is published.
+    let opts = Options {
+        freeze_settles: true,
+        ..threaded()
+    };
+    let (dir, mut db) = wide_forms("aside-states-forms", opts);
+    let sh = db.shared.clone();
+    hold_frees(&sh, true);
+    let slot = sh.readers.claim().unwrap();
+    sh.readers.pin(slot);
+    db.put(&1u32.to_be_bytes(), &[3; 100]);
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle_work().unwrap();
+    // And a freeze as the store makes it, whose state has none.
+    db.r.opts.freeze_settles = false;
+    db.put(&2u32.to_be_bytes(), &[3; 100]);
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle_work().unwrap();
+    let (mut had, mut carried, mut left) = (0, 0, 0);
+    sh.retired.census(&sh.readers, |st| {
+        had += st.forms_bytes.load(AtomicOrdering::Relaxed);
+        carried += st.passed.carried.load(AtomicOrdering::Relaxed);
+        left += st.passed.segs_left.load(AtomicOrdering::Relaxed);
+    });
+    assert!(carried > 2 << 20, "premise: {carried} bytes carried");
+    assert!(had > carried + (2 << 20), "premise: not all of {had}");
+    sh.readers.unpin(slot);
+    sh.readers.release(slot);
+    swept(&sh, &sh.retired);
+    let mut waits = 0;
+    let states = &sh.readers.freer.states;
+    states.census(&sh.readers, |p| waits += p.bytes);
+    assert_eq!(waits, had, "premise: handed over, every state");
+    let counted = states.given_bytes.load(AtomicOrdering::Relaxed);
+    assert_eq!(counted, had - carried + left, "{had} in the states");
+    hold_frees(&sh, false);
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The file of a store in one file grows by no more, while the thread that
+/// frees is at something else, than what may wait for it.
+#[test]
+fn a_store_in_one_file_grows_by_no_more_than_may_wait() {
+    let most = |held: bool| {
+        let (dir, mut db) = all_replaced(&format!("aside-one-{held}"), true);
+        let sh = db.shared.clone();
+        hold_frees(&sh, held);
+        for i in 0..24 {
+            round_of(&mut db, i);
+        }
+        hold_frees(&sh, false);
+        db.close().unwrap();
+        drop(sh);
+        let files = std::fs::read_dir(&dir).unwrap();
+        let len = files.map(|f| f.unwrap().metadata().unwrap().len());
+        let len = len.sum::<u64>() as usize;
+        let _ = std::fs::remove_dir_all(&dir);
+        len
+    };
+    let (free, held) = (most(false), most(true));
+    let may = GIVEN_MOST + (32 << 20);
+    assert!(held <= free + may, "{held} bytes against {free}");
+}
+
+/// Form files handed over are held to the bound too, and counted off.
+#[test]
+fn form_files_past_what_waits_for_the_thread_go_at_the_sweep() {
+    let (dir, db, seg) = large_form_file("aside-files-most");
+    let sh = db.shared.clone();
+    hold_frees(&sh, true);
+    let bytes = seg.z.get().expect("premise: attached").file_bytes() as usize;
+    assert!(bytes >= FREED_HERE, "premise: much, {bytes}");
+    assert!(z_take_cell(&sh, &seg, false));
+    swept(&sh, &sh.retired_z);
+    let list = &sh.retired_z;
+    let first = list.given.load(AtomicOrdering::Relaxed);
+    assert!(!first.is_null(), "premise: handed over");
+    // SAFETY: the thread that frees it is held.
+    let z = unsafe { &*first }._item.z;
+    let waits = || list.given_bytes.load(AtomicOrdering::Relaxed);
+    assert_eq!(waits(), bytes);
+    let holds = || {
+        // SAFETY: the first of the list holds it still.
+        let one = std::mem::ManuallyDrop::new(unsafe { std::sync::Arc::from_raw(z) });
+        std::sync::Arc::strong_count(&one)
+    };
+    let was = holds();
+    let fit = GIVEN_MOST.div_ceil(bytes);
+    for _ in 0..fit + 4 {
+        // SAFETY: as above.
+        unsafe { std::sync::Arc::increment_strong_count(z) };
+        let one = RetiredZ { z, back: None };
+        list.push(REACHED_OPEN, sh.readers.bump(), one);
+        swept(&sh, list);
+    }
+    assert_eq!((waits(), holds() - was), (fit * bytes, fit - 1));
+    hold_frees(&sh, false);
+    crate::bytes::wait_for("the unmapping", || waits() == 0);
+    drop(seg);
     db.close().unwrap();
     drop(sh);
     let _ = std::fs::remove_dir_all(&dir);
