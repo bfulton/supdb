@@ -8,7 +8,8 @@
 #   sh scripts/main-green.sh --self-test
 #
 # Main is as green as the last `main` run on it that ended with a verdict: a
-# run under way is not waited for, and one cancelled for a newer merge before
+# run under way is not waited for, but one run again is red until it ends,
+# since it may be a red one; and one cancelled for a newer merge before
 # it began gave none. One cancelled after a job of it began is red, since that
 # is how GitHub ends a run with a job past its limit (`timeout-minutes`), its
 # other jobs red or not; a run a person stops is run again. One a person
@@ -32,7 +33,7 @@ OWN='.event != "pull_request" and (.event != "workflow_dispatch" or ((.display_t
 runs() {
   if [ "$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows?per_page=100" \
     --jq 'any(.workflows[]; .path == ".github/workflows/main.yml")')" = true ]; then
-    gh api "repos/$GITHUB_REPOSITORY/actions/workflows/main.yml/runs?branch=main&status=completed&per_page=100"
+    gh api "repos/$GITHUB_REPOSITORY/actions/workflows/main.yml/runs?branch=main&per_page=100"
   else
     echo '{"workflow_runs":[]}'
   fi
@@ -41,8 +42,9 @@ asked() {
   all=$(runs) || exit 2
   printf '%s' "$all" | jq -e '.workflow_runs | type == "array"' >/dev/null || exit 2
 }
-# A run that gave a verdict by its conclusion alone.
-SAID='(.conclusion != "cancelled" and .conclusion != "skipped")'
+# A run that gave a verdict by its conclusion alone, or, under way with no
+# conclusion, by being run again.
+SAID='(if .conclusion then .conclusion != "cancelled" and .conclusion != "skipped" else (.run_attempt // 1) > 1 end)'
 # The cancelled runs newer than the last such verdict, by id.
 cancelled() {
   jq -r '[.workflow_runs[] | select('"$OWN"')]
@@ -120,6 +122,12 @@ case "${1:-}" in
     is "$(r "$cut,$red,$old" | verdict)" failure "a run cancelled before it began is no verdict"
     is "$(r "$cut,$red,$old" | green_sha)" a "the base stays at the last green"
     is "$(r "$(run timed_out d 2026-01-04),$old" | verdict)" failure "a run out of time is red"
+    under=$(run X f 2026-01-06 | sed 's/"X"/null/')
+    is "$(r "$under,$old" | verdict)" success "a run under way is not waited for"
+    under=$(printf '%s' "$under" | sed 's/^{/{"run_attempt":2,/')
+    is "$(r "$under,$old" | verdict)" failure "one run again is red until it ends"
+    is "$(r "$under,$old" | green_sha)" a "and moves no base"
+    is "$(r "$(run success g 2026-01-07),$under" | verdict)" success "a verdict newer than it stands"
     is "$(r "$old,$red,$(run success e 2026-01-05)" | verdict)" success "the newest verdict"
     look='{"event":"workflow_dispatch","display_title":"against f","conclusion":"success","head_sha":"f","created_at":"2026-01-06"}'
     is "$(r "$look,$red,$old" | verdict)" failure "a run against a base of a person's is no verdict"
@@ -134,6 +142,7 @@ case "${1:-}" in
     cat >"$d/gh" <<GH
 #!/bin/sh
 case "\$*" in
+  *status=*) exit 1 ;; # one that leaves out the runs under way
   *main.yml/runs*) cat "$d/runs" 2>/dev/null || exit 1 ;;
   */jobs*) for a; do f=\$a; done; jq -r "\$f" "$d/jobs" 2>/dev/null || exit 1 ;;
   */pulls*) echo '[]' ;;
