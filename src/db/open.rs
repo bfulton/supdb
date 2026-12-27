@@ -2963,12 +2963,22 @@ impl Db {
         if let Some((ahead, cap)) = wal_ahead(&opts) {
             wal.set_ahead(ahead, cap);
         }
+        // Past the id of every segment's file the directory held, a crash's
+        // that no slot names among them: the system may have refused its
+        // removal above, and a slot names a greater id than such a file's
+        // for as long as it stands (`Db::unnamed_refusals`).
         let mut next_seg = seg_ids
             .iter()
-            .map(|&(n, _)| n + 1)
-            .chain(empty_tmps.iter().map(|&(n, _)| n + 1))
+            .map(|&(n, _)| n)
+            .chain(empty_tmps.iter().map(|&(n, _)| n))
+            .chain(
+                listed
+                    .iter()
+                    .filter(|n| matches!(name_kind(n), Some((Named::Segment, _))))
+                    .filter_map(|n| Db::name_id(n)),
+            )
             .max()
-            .unwrap_or(0);
+            .map_or(0, |n| n + 1);
         // The next run's id reserved and its file left to the segment
         // work's first turn (`Maint::run_spare_look`): made here it would
         // put a sync of the directory on every open. None under a cipher,

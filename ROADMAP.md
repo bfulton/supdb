@@ -508,11 +508,20 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **A bounded ordered load's commits wait on the compressed copy.** At ten
   million keys the default's p99 commit is about twice `supdb-nozpages`'s under
   either bound, and its rate 0.86. Done when both are level.
-- **The default trails a fixed cache in the update mixes past memory.** Where
-  the mixes A, B, D and F, which commit a hundred writes at a time, are lost to
+- **The default trails a fixed cache in the mixes past memory.** Where the mixes
+  A, B, D and F, which commit a hundred writes at a time, are lost to
   `supdb-nocache` or `supdb-cache256tofit`, they read 0.48 to 0.83 of it under
-  1.25 GiB, and 0.90 under 1 GiB. Done when the default is within a twentieth
-  of the best fixed layout of each.
+  1.25 GiB, and 0.90 under 1 GiB. Under 256 MiB at three million keys the block
+  cache loses them: every scrambled mix, the read-only C and the scanning E
+  included, is 0.54 to 0.66 of `supdb-nocache`, which differs in the cache
+  alone, with 1.9 to 2.5 times its major faults. With the hot keys adjacent B, D
+  and F are 0.70 to 0.81 of it, A and C are not resolved, and E is 1.48 times
+  it. The page form wins every mix there (`sh bench/scripts/ooc.sh 268435456
+  --top 3000000 --bottom 3000000 --reps 8 --arms
+  supdb,supdb-nozpages,supdb-nocache --passes
+  load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled`
+  at `4b7543413`). Done when the default is within a twentieth of the best fixed
+  layout of each, with E's lead at adjacent hot keys kept.
 - **The full rewrite of a store ten times its bound at the writer's pace.** The
   writer waits for merges once the pieces standing cost more than a table's
   share (`Db::pieces_over`), and a rewrite of thirty million keys under 332 MiB
@@ -1340,6 +1349,13 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   either encryption, so a backup is a copy of the closed store's directory. Done
   when an open store under a caller's cipher makes one, held by a test that
   cuts the power at each step.
+- **A quiet store keeps its free pages where its program holds memory it has not
+  touched.** A store gone quiet looks once at what the process holds resident
+  beyond the allocator's use, and gives the free pages back by that
+  (`Maint::trim_ask`). Memory the program has allocated and not touched counts
+  as in use and not as resident, so with enough of it the look finds nothing
+  free, and the store keeps its pages until it is next busy. Done when a store
+  quiet beside such a program gives them back, held by a test.
 - **`Db::crash` gives back the store's memory.** It keeps some mappings of every
   store it ends. Done when they are freed once the threads have ended, or its
   doc says what it keeps.

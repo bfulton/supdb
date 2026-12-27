@@ -207,6 +207,7 @@ src/db.rs	Hold::open_input	vault::stream	code	1	stays	the hold opens a merge's i
 src/db.rs	Maint::answer	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Maint::link_over_former	vault::one_name	code	1	stays	a link refused for a file at its name asks whether a live segment's name is that one in the directory, before it takes the file for one whose unlink failed
 src/db.rs	Maint::promotion_names	vault::one_name	code	1	stays	a promotion asks whether a segment's new name and its old one are one name in the directory, two past what a directory takes whose short forms collide, before it links anything
+src/db.rs	Maint::unnamed_above	vault::fitted	code	1	stays	a range is given to a neighbour only where the directory holds no segment's file of a later id than those that stay, and the live ones' stand under a shorter name where theirs is long
 src/db.rs	LifeJob::on_thread	vault::Counted	code	1	stays	a counted thread's count is held on the thread with the door's guard beside it, the type the door hands back for it
 src/db.rs	LifeJob::on_thread	vault::counted	code	1	stays	a thread a crash waits for says so to the door at its start, which asks every thread of the store's at a file for it
 src/db.rs	WriterHelper::spawn	vault::counted	code	1	stays	the writer's helper says what covers it: its writer's finish joins it, on a thread a crash waits for
@@ -695,7 +696,7 @@ src/db.rs	Reader::end_below	attn/rest word	code	1	stays	the handle bit (ATTN_PAG
 src/db.rs	BuildCtx::overlay_window	pager	code	1	stays	a checked build holds a scan's window to bounds walked before its cursor stood, where the store has a cache
 src/db.rs	Db::room_of	cipher	code	1	stays	what others hold of a store's room leaves shared memory out where its plaintext may be in it, which the platform's reading does not tell apart (Db::room_of)
 src/db.rs	Db::room_of	crypt	code	2	stays	what others hold of a store's room leaves shared memory out where its plaintext may be in it, which the platform's reading does not tell apart (Db::room_of)
-src/db.rs	Db::settle	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
+src/db.rs	Db::settle_work	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Db::stop_trimmer	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Reader::bring_fs_home_to_drop	unlent/unlend	code	1	S1	the writer says it holds nothing of the cache while a drop waits for its forms (Reader::fs_back_waited says the same)
 src/db.rs	a_store_of_memory_files_reads_its_budget_without_them	cipher	test	2	stays	platform_reading: what a store's memory files take of the budget its askers read, beside a store in the clear
@@ -777,6 +778,8 @@ src/db.rs	Reader::snapshot_settle	pager	code	1	stays	a snapshot's pin counted ou
 src/db.rs	Reader::check_published	pager	test	1	stays	a test's seam: the cache full of what a room leaves it from the check's walk of the bounds on
 src/db.rs	a_standing_snapshot_is_no_threads_pin	pager	test	2	stays	reads the checked build's count of the pins the thread holds, before a snapshot, under it and past it
 src/db.rs	Db::next_wal_file	unlent/unlend	code	1	stays	a log laid out in zeroes and synced at a rotation is a wait on the device, which holds nothing of the cache
+src/db.rs	Maint::unnamed_above	unlent/unlend	code	1	stays	the listing of the store's directory reads the device holding nothing of the cache
+src/db.rs	ranges_of_long_fences_are_given_away	vault::fitted	test	1	stays	the premise that a live segment stands under a shorter name in the directory is asked of the vault's own rule
 src/db.rs	Reader::builder_joined	unlent/unlend	code	1	stays	the builder may be resting for the evictor, which waits for the joiner's pin
 src/db.rs	a_standing_snapshot_is_no_threads_pin	use of an encryption module	test	1	stays	reads the checked build's count of the pins the thread holds, before a snapshot, under it and past it
 src/db.rs	a_join_of_the_builder_holds_nothing_of_the_cache	vault::tests	test	1	stays	joins the builder ahead over a store under a cipher, where the evictor waits for the joiner's pin
@@ -811,6 +814,7 @@ src/db.rs	a_ciphers_cache_keeps_a_quarter_of_a_stated_memory_the_others_fill	vau
 src/db.rs	a_pass_asked_to_give_up_leaves_its_bounds_walk_under_a_cipher	cipher	test	4	stays	an upkeep pass asked to give its forms up leaves its bounds walk under a cipher too
 src/db.rs	a_pass_asked_to_give_up_leaves_its_bounds_walk_under_a_cipher	crypt	test	3	stays	an upkeep pass asked to give its forms up leaves its bounds walk under a cipher too
 src/db.rs	a_pass_asked_to_give_up_leaves_its_bounds_walk_under_a_cipher	vault::tests	test	1	stays	an upkeep pass asked to give its forms up leaves its bounds walk under a cipher too
+src/db.rs	a_failed_merges_output_that_stands_refuses_no_open	vault::tests	test	1	stays	the removal of a failed merge's output is refused through the vault's own seam
 src/db/vault.rs	said	passes(	code	1	stays	an error of a file call shows the file where it lies: a name that passes is its own under a cipher too
 src/db/vault.rs	a_merges_input_with_no_view_yet_is_counted_at_its_length	file name prefix/suffix	test	10	stays	a merge's input the cache has no view of is counted at its length: the test names one segment of a store it opens
 src/db/vault.rs	a_merges_input_with_no_view_yet_is_counted_at_its_length	seg/ord/form ident	test	5	stays	a merge's input the cache has no view of is counted at its length: the test names one segment of a store it opens
