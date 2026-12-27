@@ -957,6 +957,10 @@ pub(super) struct FormsState {
     /// window (`walk_cut`), kept between resumes and not copied into a
     /// fresh `Vec` each.
     pub(super) resume_key: std::cell::RefCell<Vec<u8>>,
+    /// The least keys the next window over a wide block takes from a source
+    /// (`Reader::window_least_or`), where the walk is a scan's going on
+    /// (`Reader::scan_blocks_resumed`); zero once taken.
+    pub(super) window_least: std::cell::Cell<usize>,
     /// Whether the last block walk stopped at the last key of a window cut
     /// short of its sources (`Overlay::cut`) and not at its limit or the
     /// store's end: set where the cut is met, and read by the scan only
@@ -1132,6 +1136,7 @@ impl FormsState {
             fill_owed: std::cell::Cell::new(false),
             window_resumes: Counts::new(),
             resume_key: std::cell::RefCell::new(Vec::new()),
+            window_least: std::cell::Cell::new(0),
             walk_cut: std::cell::Cell::new(0),
             settle_density: Counts::new(),
             settle_refused: Counts::new(),

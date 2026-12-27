@@ -4352,7 +4352,7 @@ impl Reader {
         // store of three million keys, half a microsecond of a far scan's
         // three, for a number nothing read.
         if use_cache {
-            let seen = self.scan_blocks(from, limit, unsealed, &mut f)?;
+            let seen = self.scan_blocks::<F, false>(from, limit, unsealed, &mut f)?;
             self.note_walked(seen);
             // A walk that stopped at a window cut short of its sources says
             // so in its count's top bit (`WALK_CUT`), which no count of keys

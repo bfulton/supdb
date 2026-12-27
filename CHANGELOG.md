@@ -193,6 +193,9 @@ the open, and refuses a newer one by its version.
   `blob.key_hash().map(|h| h.hash(key))`. A segment written now is hashed under a
   seed of its own, so the number `flatindex::key_hash` gives finds none of its
   keys; passing one no longer compiles.
+- A scan that starts among keys deleted since the last seal, beside sealed ones,
+  goes over them in ever wider steps. A scan for one key began again at each of
+  them in 0.1.0. What it takes still grows with their count.
 
 ### Removed or renamed
 
