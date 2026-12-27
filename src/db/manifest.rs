@@ -2796,6 +2796,25 @@ mod store_format {
             block::crc32_resume(crc32(&file[q - 8..q]), &file[q + 12..q + 24])
                 == u32::from_le_bytes(file[q + 8..q + 12].try_into().unwrap())
         }));
+        // Nor where a cut before any sync of the file took its first page,
+        // and with it the note that says the seed.
+        let bare = fresh("format-run-forged-no-note");
+        for (n, b) in the_directory(&d) {
+            std::fs::write(bare.join(n), b).unwrap();
+        }
+        let bare_run = bare.join(run.file_name().unwrap());
+        let mut torn = file.clone();
+        torn[..crate::format::SUPER as usize].fill(0);
+        std::fs::write(&bare_run, &torn).unwrap();
+        let walk = SegmentWriter::walk_run(&bare_run).unwrap();
+        assert_eq!((walk.len(), walk.named, walk.seed), (0, 0, None));
+        drop(walk);
+        let db = Db::open(&bare, opts.clone()).expect("a run no sync had covered");
+        let mut held = 0;
+        db.scan(b"", usize::MAX, |_, _| held += 1).unwrap();
+        assert_eq!(held, 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&bare);
         let hole = RunWalk::BASE + (end - RunWalk::BASE) / 5;
         file[hole..hole + 512].fill(0);
         std::fs::write(&run, &file).unwrap();

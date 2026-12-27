@@ -1786,13 +1786,13 @@ impl RunWalk {
     /// The furthest offset a marker standing whole in `buf` at or past
     /// `end` names as covered by a returned sync, zero for none: each
     /// place the marker's head and tag stand, held to the CRC of the
-    /// batch its length says lies before it and of its own words. A
-    /// caller's value may be packed with such places, each naming a batch
+    /// batch its length says lies before it and of its own words, from the
+    /// run's seed. A caller's value may be packed with such places, each naming a batch
     /// that reaches back to the file's start: a batch past two strides of
     /// `PrefixSums` is hashed at its two ends and no further.
-    pub(super) fn named_from(buf: &[u8], end: usize, seed: Option<u64>) -> u64 {
+    pub(super) fn named_from(buf: &[u8], end: usize, seed: u64) -> u64 {
         let base = RunWalk::BASE;
-        let start_crc = seed.map_or(0, seed_crc);
+        let start_crc = seed_crc(seed);
         let mut head = [0u8; 8];
         head[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
         let head = u64::from_le_bytes(head);
@@ -1911,8 +1911,8 @@ impl RunWalk {
         if self.said_synced() {
             return true;
         }
-        if self.seed.is_some() {
-            return RunWalk::named_from(buf, RunWalk::BASE, self.seed) > RunWalk::BASE as u64;
+        if let Some(seed) = self.seed {
+            return RunWalk::named_from(buf, RunWalk::BASE, seed) > RunWalk::BASE as u64;
         }
         // With no note to read there is no seed to hold a marker's CRC to:
         // the markers are found by the records' lengths from the section's
@@ -3388,11 +3388,12 @@ impl SegmentWriter {
         // bytes, written again by the close, and any sync of the file that
         // returned covered it (`Db::run_refusals`).
         // Where the walk stopped short of the file's end, what the
-        // markers past that point name (`DIRECT_MARK`).
-        let named = if end < buf.len() {
-            RunWalk::named_from(buf, end, seed)
-        } else {
-            0
+        // markers past that point name (`DIRECT_MARK`). With no seed none
+        // does: a marker that names a sync was never written without one,
+        // and what reads as one there is a value's bytes.
+        let named = match seed {
+            Some(seed) if end < buf.len() => RunWalk::named_from(buf, end, seed),
+            _ => 0,
         };
         Ok(RunWalk {
             map: Some(map),

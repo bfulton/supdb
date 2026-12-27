@@ -888,6 +888,7 @@ fn a_marker_names_the_markers_a_sync_covered_and_no_record_past_them() {
     let path = dir.join("direct-00000001.tmp");
     let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
     w.set_inline_max(256);
+    w.set_run_start(1, true, Some(5)).unwrap();
     w.set_marks(true);
     let put = |w: &mut SegmentWriter, i: u32| {
         let key = format!("key-{i:08}");
@@ -1048,7 +1049,7 @@ fn a_look_past_a_torn_run_hashes_a_bounded_stretch_a_place() {
         m[12..16].copy_from_slice(&(len as u32).to_le_bytes());
         m[20..24].copy_from_slice(&4321u32.to_le_bytes());
         if good {
-            let crc = crate::block::crc32_resume(crc32(&buf[base..]), &m[12..24]);
+            let crc = crate::block::crc32_resume(crc32(&buf[base..]), &m[12..24]) ^ seed_crc(5);
             m[8..12].copy_from_slice(&crc.to_le_bytes());
         }
         buf.extend_from_slice(&m);
@@ -1059,7 +1060,7 @@ fn a_look_past_a_torn_run_hashes_a_bounded_stretch_a_place() {
     }
     let look = |buf: &[u8]| {
         SPANS_HASHED.with(|n| n.set(0));
-        let named = RunWalk::named_from(buf, end, None);
+        let named = RunWalk::named_from(buf, end, 5);
         (named, SPANS_HASHED.with(|n| n.get()))
     };
     let (named, hashed) = look(&buf);
