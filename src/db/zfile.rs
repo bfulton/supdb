@@ -3095,7 +3095,7 @@ impl Memo {
             return;
         };
         if self.keys.is_empty() {
-            self.join();
+            debug_assert!(self.users != 0, "the group's memo holds it");
             self.keys = vec![KeyAt::default(); ZKEYS_SLOTS >> self.halved];
         }
         let (i, tag) = Memo::key_slot(h, self.keys.len());
