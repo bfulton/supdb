@@ -2636,8 +2636,8 @@ pub(super) const FREED_LEAST: usize = 256;
 /// sweep frees what it finds itself. The thread that frees also trims, for
 /// as long as that takes, and nothing else holds what waits for it to any
 /// bound: forms in memory, and in the files of segments and of their forms
-/// room on the disk, which a store in one file grows by and does not give
-/// back.
+/// room on the disk, which a store in one file grows by and keeps for what
+/// it writes later.
 pub(super) const GIVEN_MOST: usize = 32 << 20;
 
 /// Whom a sweep hands what it is not to free itself (`RetireList::see_off`):
