@@ -990,6 +990,18 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   clock decides, since instructions told little of what it read. Done when it is
   faster than today's walk at one value a key and no slower at two and at eight,
   which `lag` does not write and which need a pass of their own.
+- **A scan that starts among deleted keys.** It steps over every key deleted
+  since the last seal, again at each scan: in `Reader::scan_partitions` where
+  nothing is sealed, and over a wide block after each commit where something is.
+  A job queue, whose first keys are always the deleted ones, pays it at every
+  take. To try: a seal the scans have paid for. A scan counts the keys it stepped
+  over that had no value, on the handle's own line; the writer adds the counts up
+  at a commit; and a seal is due once stepping over them has cost what the seal
+  and its part of a partition's rewrite would. A scan that meets no deleted key
+  must run no instruction more. Done when a queue of 100 jobs beside a million
+  other keys, scanned for its first after every 100 takes, answers in under 1 ms
+  throughout 100,000 takes, with no load and no mix slower. The queue needs a
+  probe of its own under `bench/examples`.
 - **The first scan after a burst.** It waits for the upkeep pass in flight and
   settles what the thread trailed by. Done when it costs what the scans behind
   it do, in memory and under both bounds, with no burst slower. Design:
