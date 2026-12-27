@@ -320,6 +320,25 @@ and 0.44x under 1.25 GiB, with 70-80 MB more anonymous memory.
 `bench/scripts/pair.sh supdb-snapkept supdb 10000000 --bound 1073741824 --reps 3
 --ops-div 10 --passes load,lag`, and under 1342177280, at `8876f01`.
 
+### One order for the handles that merge
+
+A scan that merges the store's sources, with `Options::scan_block_cache` off or
+nothing yet sealed, walks an order its tables hold (`TableOrder`). The first
+scan past a commit files that commit's keys into it, for every handle. Before,
+each handle sorted them into a snapshot of its own, and kept the keys' bytes
+again with it. Against that engine (`f8353ebc`), with four threads scanning a
+hundred keys through N handles by turns, in a store of a million, while the writer
+commits two new keys and two replaced values three thousand times a second:
+
+- With the block cache off, 64 handles read 1.47x, 16 1.22x, 4 1.07x and one
+  1.01x. A scan of 64 handles takes 4.5 us of CPU for 6.6, and the process holds
+  203 MiB for 297.
+- With it on, where the block cache's snapshot was one already, 1 to 64 handles
+  read 1.02-1.10x, which does not resolve.
+
+`cargo run --release --example handles supdb-nocache,supdb` in `bench/`, the two
+builds by turns for three rounds, and for eight with `supdb 16,64`, at `f0a3b2ce`.
+
 ### The builder ahead, started by the scans it serves
 
 In memory the builder ahead starts once a state's scans number an eighth of its
@@ -450,11 +469,25 @@ load --ops-div 10`, at `18c3a30`.
 
 ### The handle's memo of decoded groups
 
-Each reader handle keeps 8 MiB of decoded groups (`Options::zpages_memo`). A
-group enters it at its second touch; a first touch decodes only as far as the
-read goes (`Options::zpages_point_part`), and a handle remembers where its keys
-lay (`Options::zpages_point_keys`).
+Each reader handle keeps decoded groups (`Options::zpages_memo`), at most 8 MiB
+and an equal share of a sixty-fourth of the store's memory limit
+(`zfile::MemoRoom`). A group enters it at its second touch; a first touch
+decodes only as far as the read goes (`Options::zpages_point_part`), and a
+handle remembers where its keys lay (`Options::zpages_point_keys`).
 
+- What the memos do not take, the page cache has. Four threads read four million
+  keys under 256 MiB through N handles by turns, with a thousand commits a second
+  beside them. Against `f8353ebc`, where each handle kept its 8 MiB, gets read
+  1.16x through one, 1.87x through four and 3.4x through sixteen, and scans of a
+  hundred keys 1.08x, 1.59x and 2.1x. The process holds 36-39 MiB of anonymous
+  memory, where it held 48, 98 and 241, and with sixty-four handles was killed;
+  they read here as four do. `HANDLES_GETS=1 SUPDB_MEMORY_BUDGET=268435456 cargo
+  run --release --example handles supdb-nocachezpages N 4000000 5 1000` in
+  `bench/`, and the same without `HANDLES_GETS`, each in a memory group of its
+  own, the two builds by turns for three rounds, at `876a3755`.
+- A sixteenth of the limit reads the same gets through four handles and more at
+  0.68-0.76x, and a two-hundred-and-fifty-sixth level. The same command, at
+  `876a3755` with `Options::memo_room` so changed.
 - The memo reads the Zipfian C about 1.5x and E about 3x in memory at three
   million keys, uniform reads level. `pair.sh supdb-nocachezpages
   supdb-nocachezpagesnomemo 3000000 --reps 6 --passes load,read,mixes --ops-div
