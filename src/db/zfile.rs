@@ -56,7 +56,7 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Ordering as KeyOrder;
 use std::io::{ErrorKind, Result, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// The token the stride form's two borrows of a mapping take, made in this
@@ -2646,9 +2646,14 @@ thread_local! {
 /// displaced buffers it keeps for the next decodes, a handle. The slots
 /// went from a thousand and twenty-four to four thousand and ninety-six
 /// when the entry became a group and not a page, a quarter the bytes, so
-/// that the cap and not the slot count bounds what the memo holds.
+/// that the cap and not the slot count bounds what the memo holds. Both are
+/// the most of a memo, whose share of the store's memory may be less
+/// (`MemoRoom`).
 pub(super) const ZMEMO_SLOTS: usize = 4096;
 pub(super) const ZMEMO_BYTES: usize = 8 << 20;
+/// The least a memo is capped at, whatever its share: sixteen groups, which
+/// a scan or two holds.
+pub(super) const ZMEMO_LEAST: usize = ZMEMO_BYTES >> 8;
 const ZMEMO_FREE: usize = 4;
 /// The cells a memo's slab holds past its slots and its free buffers
 /// (`Options::zpages_memo_slab`): for the groups its slots have let go
@@ -2662,6 +2667,36 @@ const ZMEMO_HELD: usize = 12;
 /// group, which a cell that size would be most of.
 pub(super) fn memo_cell_bytes(group_bytes: usize) -> Option<usize> {
     (group_bytes > 0 && group_bytes < ZPAGE).then(|| group_bytes + super::zlz4::FLAT_SLACK)
+}
+
+/// What the memos of one store's handles may hold of decoded groups between
+/// them, and how many of them hold any: a memo's cap is an equal share of
+/// it, of a size that halves (`Memo::fit`).
+///
+/// Each held up to eight mebibytes however many there were, twice that of
+/// buffers and a mebibyte of tables, so a store of a few tens of handles
+/// under a small memory held more of it in groups its handles had each
+/// decoded than there was, and the process was killed for it.
+pub(super) struct MemoRoom {
+    bytes: usize,
+    users: AtomicUsize,
+}
+
+impl MemoRoom {
+    /// Room for `bytes` of decoded groups.
+    pub(super) fn of(bytes: usize) -> Arc<MemoRoom> {
+        Arc::new(MemoRoom {
+            bytes,
+            users: AtomicUsize::new(0),
+        })
+    }
+
+    /// How many times the most a memo may hold (`ZMEMO_BYTES`) is halved to
+    /// be within the equal share of one of `users`, or to be the least.
+    fn halvings(&self, users: usize) -> u32 {
+        let share = (self.bytes / users.max(1)).clamp(ZMEMO_LEAST, ZMEMO_BYTES);
+        ZMEMO_BYTES.ilog2() - share.ilog2()
+    }
 }
 
 /// The memo of decoded groups (3.7): a reader handle's, direct-mapped over
@@ -2691,6 +2726,13 @@ struct Memo {
     n: usize,
     cap: usize,
     bytes: usize,
+    /// The store's memos' room; how many held any of it when this one was
+    /// last fitted to it, itself among them, or zero for one that holds
+    /// nothing yet; and how many times the slots, the cap and the two tables
+    /// below are halved for its share.
+    room: Arc<MemoRoom>,
+    users: usize,
+    halved: u32,
     /// Where the next displacement for the cap begins.
     sweep: usize,
     /// The buffers of displaced entries no read still holds, for the next
@@ -2724,10 +2766,10 @@ struct Memo {
     touched_last: usize,
     distinct: u64,
     /// The groups point reads decoded in part lately, a tag a slot
-    /// (`Memo::admit`): made at the first ask.
+    /// (`Memo::admit`): made at the first ask, a power of two of them.
     admit: Vec<u32>,
     /// Where the keys read through the memo lie (`Memo::key_at`): made at
-    /// the first put.
+    /// the first put, a power of two of them.
     keys: Vec<KeyAt>,
     /// The point reads' counts since the last take (`ZMemo::take_point`):
     /// groups decoded in part, the bytes decoded of them and the bytes they
@@ -2831,11 +2873,12 @@ unsafe impl Send for TallyPtr {}
 /// The slots of the tags of groups decoded in part (`Memo::admit`): sixty-
 /// four kilobytes a handle, in the core's second-level cache beside the
 /// read path, and enough that a group read again within a few tens of
-/// thousands of reads finds its tag standing.
+/// thousands of reads finds its tag standing. Halved as the memo is.
 const ZADMIT_SLOTS: usize = 1 << 14;
 
 /// The key table's slots (`Memo::key_at`), sixteen bytes each: a megabyte
-/// a handle that reads the compact form by key.
+/// a handle that reads the compact form by key, and halved as the memo is,
+/// whose groups' keys they name.
 const ZKEYS_SLOTS: usize = 1 << 16;
 
 /// Where a key read through the memo lies: the form file's attach
@@ -2865,13 +2908,31 @@ struct MemoEntry {
     count: u16,
 }
 
+impl Drop for Memo {
+    fn drop(&mut self) {
+        if self.users != 0 {
+            self.room.users.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
 impl Memo {
+    /// A test's: a memo of `slots` slots under `cap` bytes, in a room of its
+    /// own that bounds nothing.
+    #[cfg(test)]
     fn new(slots: usize, cap: usize) -> Memo {
+        Memo::within(slots, cap, MemoRoom::of(usize::MAX))
+    }
+
+    fn within(slots: usize, cap: usize, room: Arc<MemoRoom>) -> Memo {
         Memo {
             slots: Vec::new(),
             n: slots.max(1),
             cap,
             bytes: 0,
+            room,
+            users: 0,
+            halved: 0,
             sweep: 0,
             free: Vec::new(),
             slab_cell: 0,
@@ -2887,6 +2948,61 @@ impl Memo {
             keys: Vec::new(),
             point: PointCounts::default(),
         }
+    }
+
+    /// The memo about to hold what its room bounds: one of the room's from
+    /// here to its drop, and fitted to its share. Before the first of its
+    /// tables is made.
+    #[cold]
+    #[inline(never)]
+    fn join(&mut self) {
+        if self.users == 0 {
+            let users = self.room.users.fetch_add(1, Ordering::Relaxed) + 1;
+            self.fit(users);
+        }
+    }
+
+    /// The memo ready for a group: one of the room's, fitted to its share as
+    /// it is now, its slots made.
+    #[cold]
+    #[inline(never)]
+    fn begin(&mut self) {
+        self.join();
+        let users = self.room.users.load(Ordering::Relaxed);
+        self.fit(users);
+        if self.slots.is_empty() {
+            self.slots = (0..self.n).map(|_| None).collect();
+        }
+    }
+
+    /// The memo fitted to the share of one of `users`, where that is not the
+    /// size it has: emptied, and its tables made again at the size when they
+    /// are next wanted. A larger share is taken once it would stand a
+    /// quarter more of them, and one more at the least, so that a handle or
+    /// a few that come and go do not empty every memo each time.
+    fn fit(&mut self, users: usize) {
+        self.users = users;
+        let halved = match self.room.halvings(users) {
+            less if less > self.halved => less,
+            _ => self
+                .halved
+                .min(self.room.halvings(users + users.div_ceil(4))),
+        };
+        if halved == self.halved {
+            return;
+        }
+        self.halved = halved;
+        self.n = ZMEMO_SLOTS >> halved;
+        self.cap = ZMEMO_BYTES >> halved;
+        self.slots = Vec::new();
+        self.admit = Vec::new();
+        self.keys = Vec::new();
+        self.free = Vec::new();
+        // The cells its groups and the reads in flight hold keep it mapped
+        // until they go.
+        self.slab = None;
+        self.bytes = 0;
+        self.sweep = 0;
     }
 
     /// The Fibonacci mix of a group's number and its form file's identity
@@ -2926,10 +3042,11 @@ impl Memo {
     /// overwrote between its two touches is asked a third time.
     fn admit(&mut self, zfile: u64, page: u32, index: u8) -> bool {
         if self.admit.is_empty() {
-            self.admit = vec![0u32; ZADMIT_SLOTS];
+            self.join();
+            self.admit = vec![0u32; ZADMIT_SLOTS >> self.halved];
         }
         let h = Memo::group_hash(zfile, page, index);
-        let i = (h >> 50) as usize & (ZADMIT_SLOTS - 1);
+        let i = (h >> 50) as usize & (self.admit.len() - 1);
         let tag = ((h >> 18) as u32) | 1;
         if self.admit[i] == tag {
             self.admit[i] = 0;
@@ -2941,9 +3058,10 @@ impl Memo {
         }
     }
 
-    /// The key table's slot and tag for a key's hash.
-    fn key_slot(h: u64) -> (usize, u8) {
-        ((h >> 40) as usize & (ZKEYS_SLOTS - 1), (h >> 56) as u8)
+    /// The key table's slot and tag for a key's hash, in a table of
+    /// `slots`.
+    fn key_slot(h: u64, slots: usize) -> (usize, u8) {
+        ((h >> 40) as usize & (slots - 1), (h >> 56) as u8)
     }
 
     /// Where the key of hash `h` was last read in form file `zfile`, where
@@ -2958,7 +3076,7 @@ impl Memo {
         if self.keys.is_empty() {
             return None;
         }
-        let (i, tag) = Memo::key_slot(h);
+        let (i, tag) = Memo::key_slot(h, self.keys.len());
         let k = &self.keys[i];
         (k.zfile == zfile && k.tag == tag).then_some((k.page, k.index, usize::from(k.off)))
     }
@@ -2971,9 +3089,10 @@ impl Memo {
             return;
         };
         if self.keys.is_empty() {
-            self.keys = vec![KeyAt::default(); ZKEYS_SLOTS];
+            self.join();
+            self.keys = vec![KeyAt::default(); ZKEYS_SLOTS >> self.halved];
         }
-        let (i, tag) = Memo::key_slot(h);
+        let (i, tag) = Memo::key_slot(h, self.keys.len());
         self.keys[i] = KeyAt {
             zfile,
             page,
@@ -3117,7 +3236,8 @@ impl Memo {
     /// before it or not: the slot's occupant displaced, and for the cap
     /// further entries from a rotating sweep until the bytes held fit, the
     /// entry just put kept, so the bytes never exceed the cap unless this
-    /// one group does.
+    /// one group does. A memo whose share of the store's room is another
+    /// since its last put is fitted to it first.
     #[allow(clippy::too_many_arguments)]
     fn put(
         &mut self,
@@ -3131,8 +3251,8 @@ impl Memo {
         count: u16,
     ) {
         self.misses += 1;
-        if self.slots.is_empty() {
-            self.slots = (0..self.n).map(|_| None).collect();
+        if self.slots.is_empty() || self.room.users.load(Ordering::Relaxed) != self.users {
+            self.begin();
         }
         let i = self.slot(zfile, page, index, hashed);
         if let Some(old) = self.slots[i].take() {
@@ -3235,20 +3355,19 @@ pub(super) struct ZMemo {
 }
 
 impl ZMemo {
-    /// A memo at the shipped cap (`ZMEMO_BYTES`): the tests' handle; a
-    /// store's handles take `sized`.
+    /// A memo in a room that bounds nothing: the tests' handle; a store's
+    /// handles take `within`.
     #[cfg(test)]
     pub(super) fn new() -> ZMemo {
-        ZMemo::sized(ZMEMO_BYTES)
+        ZMemo::within(&MemoRoom::of(usize::MAX))
     }
 
-    /// A memo capped at `bytes` of decoded groups (`ZMEMO_BYTES` for a store's),
-    /// its slots scaled with the cap at the shipped ratio -- a slot per two
+    /// A memo of `ZMEMO_BYTES` of decoded groups or of its share of `room`,
+    /// its slots halved with the cap from the shipped ratio -- a slot per two
     /// kibibytes, a group's decoded size at the suite's shape -- so the cap
-    /// and not the slot count bounds what it holds, as `ZMemo::new` has it.
-    pub(super) fn sized(bytes: usize) -> ZMemo {
-        let slots = (bytes / (ZMEMO_BYTES / ZMEMO_SLOTS)).max(1);
-        ZMemo::of(Memo::new(slots, bytes))
+    /// and not the slot count bounds what it holds.
+    pub(super) fn within(room: &Arc<MemoRoom>) -> ZMemo {
+        ZMemo::of(Memo::within(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(room)))
     }
 
     fn of(memo: Memo) -> ZMemo {
@@ -3274,6 +3393,19 @@ impl ZMemo {
             stride: Cell::new(StrideCounts::default()),
             tally: Cell::new(TallyPtr(std::ptr::null())),
         }
+    }
+
+    /// What the memo holds, for the memory census: its groups' decoded
+    /// bytes, which are what its cap counts; and the bytes of the buffers
+    /// they are in, with the slots, the tags and the key places.
+    pub(super) fn census(&self) -> [u64; 2] {
+        let m = self.memo.borrow();
+        let groups = m.slots.iter().flatten().map(|e| e.group.capacity_bytes());
+        let buffers = groups.chain(m.free.iter().map(GroupBuf::capacity_bytes));
+        let tables = m.slots.capacity() * std::mem::size_of::<Option<MemoEntry>>()
+            + m.admit.capacity() * std::mem::size_of::<u32>()
+            + m.keys.capacity() * std::mem::size_of::<KeyAt>();
+        [m.bytes as u64, (buffers.sum::<usize>() + tables) as u64]
     }
 
     /// The memo keeping its decoded groups in the cells of a slab of its
@@ -13664,6 +13796,134 @@ mod tests {
         assert_eq!(memo.take_point().walk_parts, 0, "nothing decoded in part");
     }
 
+    /// The memos of a store share its room: each is capped at an equal share
+    /// of it, halved from the most a memo may hold, by how many of them hold
+    /// any; one that joins or leaves has the others fitted at their next put,
+    /// emptied where the size changes; and each holds no more than its cap
+    /// from then on, slots, tags and key places with it.
+    #[test]
+    fn the_memos_of_a_store_share_its_room() {
+        // Four of the most a memo may hold, in groups of a slot's bytes.
+        const GROUP: usize = ZMEMO_BYTES / ZMEMO_SLOTS;
+        let room = MemoRoom::of(4 * ZMEMO_BYTES);
+        let make = || Memo::within(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(&room));
+        let fill = |m: &mut Memo, pages: std::ops::Range<u32>| {
+            for page in pages {
+                let group = Arc::new(GroupBuf::new());
+                m.put(1, page, 0, true, group, GROUP, 0, 1);
+                m.key_put(1, u64::from(page) << 40, page, 0, 0);
+            }
+        };
+        let sizes = |m: &Memo| (m.n, m.cap, m.admit.len(), m.keys.len());
+        let most = (ZMEMO_SLOTS, ZMEMO_BYTES, ZADMIT_SLOTS, ZKEYS_SLOTS);
+        let halved = |by: u32| (most.0 >> by, most.1 >> by, most.2 >> by, most.3 >> by);
+        // One that holds nothing is none of the room's.
+        let mut memos: Vec<Memo> = (0..64).map(|_| make()).collect();
+        assert!(memos[0].get(1, 0, 0, true).is_none() && !memos[0].holds(1, 0, 0, true));
+        assert_eq!(room.users.load(Ordering::Relaxed), 0);
+        for m in &mut memos[..4] {
+            m.admit(1, 0, 0);
+            fill(m, 0..9_000);
+            assert_eq!(sizes(m), most, "a quarter of the room is a whole memo");
+        }
+        assert_eq!(room.users.load(Ordering::Relaxed), 4);
+        assert!(memos[0].bytes > ZMEMO_BYTES / 2, "the premise: filled");
+        // A fifth: the first is fitted at its next put, and what it held is
+        // gone with the slots it was in.
+        memos[4].admit(1, 0, 0);
+        assert_eq!(memos[4].halved, 1);
+        assert_eq!((memos[0].n, memos[0].cap), (most.0, most.1), "not before");
+        fill(&mut memos[0], 9_000..9_001);
+        assert_eq!((memos[0].n, memos[0].cap), (most.0 >> 1, most.1 >> 1));
+        assert_eq!(memos[0].bytes, GROUP, "emptied, and the group put");
+        assert!(memos[0].holds(1, 9_000, 0, true));
+        assert_eq!(memos[0].key_at(1, 9_000 << 40), Some((9_000, 0, 0)));
+        // All of them: a sixty-fourth of the room each, and no more together
+        // than the room.
+        for _ in 0..2 {
+            for m in &mut memos {
+                fill(m, 0..2_000);
+                m.admit(1, 0, 0);
+            }
+        }
+        for m in &memos {
+            assert_eq!(sizes(m), halved(4));
+            assert!(m.bytes <= m.cap && m.bytes > m.cap / 2, "{}", m.bytes);
+        }
+        assert!(memos.iter().map(|m| m.bytes).sum::<usize>() <= 4 * ZMEMO_BYTES);
+        // One fewer gives nobody more, nor the same one back less: what a
+        // larger share takes is a fifth fewer than have it.
+        memos.truncate(32);
+        fill(&mut memos[0], 0..1);
+        assert_eq!(sizes(&memos[0]), halved(4), "a share twice the size, just");
+        assert!(memos[0].bytes > GROUP, "and nothing emptied");
+        memos.truncate(25);
+        fill(&mut memos[0], 0..1);
+        assert_eq!(memos[0].halved, 3, "and with a quarter more of them");
+        memos.truncate(1);
+        fill(&mut memos[0], 0..9_000);
+        memos[0].admit(1, 0, 0);
+        assert_eq!(sizes(&memos[0]), most, "the last has the most again");
+        drop(memos);
+        assert_eq!(room.users.load(Ordering::Relaxed), 0, "every one left");
+        // One that comes and goes beside a few takes of each once, and not
+        // every time.
+        let room = MemoRoom::of(2 * ZMEMO_BYTES);
+        let make = || Memo::within(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(&room));
+        let (mut a, mut b) = (make(), make());
+        fill(&mut a, 0..100);
+        fill(&mut b, 0..100);
+        fill(&mut a, 0..100);
+        assert_eq!((a.halved, b.halved), (0, 0), "two have the room");
+        for round in 0..3 {
+            let mut third = make();
+            fill(&mut third, 0..1);
+            fill(&mut a, 100..101);
+            assert_eq!(a.halved, 1);
+            drop(third);
+            fill(&mut a, 101..102);
+            assert_eq!(a.halved, 1, "the third is gone, and may be back");
+            if round == 0 {
+                fill(&mut a, 0..100);
+            }
+            assert!(a.bytes >= 100 * GROUP, "round {round}: emptied again");
+        }
+        drop(b);
+        fill(&mut a, 0..1);
+        assert_eq!(a.halved, 0, "alone, and room for one more");
+        // However many there are, a memo is no smaller than the least.
+        assert_eq!(ZMEMO_BYTES >> room.halvings(1 << 40), ZMEMO_LEAST);
+        assert_eq!(MemoRoom::of(0).halvings(1), room.halvings(1 << 40));
+        assert_eq!(MemoRoom::of(usize::MAX).halvings(1_000), 0);
+    }
+
+    /// A group a read holds outlives the memo's fitting to a smaller share,
+    /// in a buffer of the allocator's or a cell of the memo's slab, which is
+    /// made again for the slots it has then.
+    #[test]
+    fn a_group_held_outlives_its_memos_fitting() {
+        let cell = memo_cell_bytes(ZGROUP_BYTES).expect("a cell for the shipped cut");
+        for slab in [0, cell] {
+            let room = MemoRoom::of(ZMEMO_BYTES);
+            let mut m = Memo::within(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(&room));
+            m.slab_cell = slab;
+            let group = Arc::new(m.take_free());
+            assert_eq!(group.is_cell(), slab != 0);
+            m.put(1, 0, 0, true, group, 100, 0, 1);
+            let (held, ..) = m.get(1, 0, 0, true).expect("just put");
+            let mut other = Memo::within(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(&room));
+            other.admit(1, 0, 0);
+            let group = Arc::new(m.take_free());
+            m.put(1, 1, 0, true, group, 100, 0, 1);
+            assert!(m.get(1, 0, 0, true).is_none(), "emptied");
+            assert!(m.slab.is_none(), "the slab of the slots it had is left");
+            assert_eq!(held.capacity_bytes() > 0, slab != 0);
+            assert_eq!(m.take_free().is_cell(), slab != 0);
+            drop(m);
+            assert_eq!(held.is_cell(), slab != 0, "held past the memo itself");
+        }
+    }
+
     /// The tag filter: a group's first ask is refused and leaves its tag,
     /// its second while the tag stands is admitted and clears it, and a
     /// group whose slot another took between its two asks starts again.
@@ -13776,7 +14036,9 @@ mod tests {
         let kb = keys
             .iter()
             .rev()
-            .find(|k| Memo::key_slot(word(k)).0 != Memo::key_slot(word(ka)).0)
+            .find(|k| {
+                Memo::key_slot(word(k), ZKEYS_SLOTS).0 != Memo::key_slot(word(ka), ZKEYS_SLOTS).0
+            })
             .expect("a key of another slot");
         assert!(z_values(&small, &zfile, &fx.blob, ka).is_some());
         assert!(z_values(&small, &zfile, &fx.blob, kb).is_some());

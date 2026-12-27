@@ -1133,8 +1133,9 @@ impl Reader {
     /// forms published in the state, those a table shares and those only
     /// the state holds; the forms in the retired lists, which wait for a
     /// reader to leave; the scan snapshots; the memtables, live, frozen,
-    /// settled from, kept for the upkeep's look and retired; and the
-    /// derived caches on the segments. A name ending `_n` is a count and
+    /// settled from, kept for the upkeep's look and retired; the handle's
+    /// memo of decoded groups; and the derived caches on the segments. A
+    /// name ending `_n` is a count and
     /// every other is bytes. Each structure is counted once, by the first
     /// owner reached, so `census_cap` is a figure to hold against the
     /// allocator's bytes in use; what it leaves out is the segment work's
@@ -1587,6 +1588,10 @@ impl Reader {
             put(&mut out, &format!("mem_{name}_cap"), m[2] + m[4] + m[5]);
             cap_total += m[2] + m[4] + m[5];
         }
+        let memo = self.zmemo.census();
+        put(&mut out, "memo_used", memo[0]);
+        put(&mut out, "memo_cap", memo[1]);
+        cap_total += memo[1];
         put(&mut out, "seg_ranks", seg_ranks);
         put(&mut out, "seg_bounds", seg_bounds);
         put(&mut out, "seg_bloom", seg_bloom);

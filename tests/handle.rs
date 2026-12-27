@@ -2196,3 +2196,144 @@ fn the_first_partition_takes_up_the_order_the_merges_filed() {
     db.close().expect("close");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The handles' memos of decoded groups share a room the store's memory limit
+/// sets: one handle's may take all of it, and what many handles' hold between
+/// them stays inside it as they read, whatever the first of them held; one
+/// that most have left has the more again; and each answers as the store does
+/// whatever its share is.
+#[test]
+fn the_memos_of_many_handles_stay_inside_a_share_of_the_memory_limit() {
+    const KEYS: u32 = 60_000;
+    const LIMIT: u64 = 64 << 20;
+    let room = LIMIT / 16;
+    let d = common::scratch("handle-memo-room");
+    let opts = Options {
+        memory_budget: Some(LIMIT),
+        zpages: supdb::ZPages::Always,
+        zpages_min_bytes: 0,
+        zpages_stride: supdb::ZStride::Off,
+        ..Options::default()
+    };
+    let key = |i: u32| format!("key-{i:012}").into_bytes();
+    let value = |i: u32| format!("{i:>0100}").into_bytes();
+    let mut db = Db::create(&d, opts).unwrap();
+    for i in 0..KEYS {
+        db.append(&key(i), &value(i));
+        if i % 1000 == 999 {
+            db.commit().unwrap();
+        }
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.zpages_settle().unwrap();
+    // A key of every group there is, in no order, and each twice running: a
+    // group enters a memo at its second touch.
+    let reads = |r: &Reader, at: u32| {
+        for n in 0..KEYS / 10 {
+            let i = n * 7919 % (KEYS / 10) * 10 + at % 10;
+            for _ in 0..2 {
+                let mut got = Vec::new();
+                r.read_all(&key(i), vf(&mut |v| got.push(v.to_vec())))
+                    .unwrap();
+                assert_eq!(got, [value(i)], "key {i}");
+            }
+        }
+    };
+    let held = |r: &Reader| {
+        let census = r.memory_census();
+        let of = |name: &str| census.iter().find(|(n, _)| n == name).map_or(0, |c| c.1);
+        (of("memo_used"), of("memo_cap"))
+    };
+    let first = db.reader().unwrap();
+    assert_eq!(held(&first), (0, 0), "a handle that has read nothing");
+    reads(&first, 0);
+    let alone = held(&first);
+    assert!(
+        alone.0 > room / 2 && alone.0 <= room,
+        "one handle's memo holds {alone:?} of the {room} there are"
+    );
+    // The writer reads as they do, and its memo is one of them.
+    let others: Vec<Reader> = (0..31).map(|_| db.reader().unwrap()).collect();
+    let every = || others.iter().chain([&first, &db as &Reader]);
+    for round in 0..2 {
+        for (at, r) in every().enumerate() {
+            reads(r, at as u32 + round);
+        }
+    }
+    let all: Vec<(u64, u64)> = every().map(held).collect();
+    let (used, cap) = all.iter().fold((0, 0), |a, h| (a.0 + h.0, a.1 + h.1));
+    // Each its share or half of it, a share being of a size that halves.
+    assert!(
+        used <= room && all.iter().all(|h| h.0 > room / 33 / 4),
+        "{used} bytes of groups in 33 memos, for a room of {room}: {all:?}"
+    );
+    // The buffers are whole pages, twice a group, and beside them stand the
+    // tables, which are halved with the rest.
+    assert!(cap <= 3 * room, "33 memos of {cap} bytes: {all:?}");
+    drop(others);
+    reads(&first, 5);
+    // The writer's memo is there still: a half of the room each, or the half
+    // of that which stands with one more beside them.
+    let again = held(&first);
+    assert!(again.0 > room / 8, "two left, and one holds {again:?}");
+    drop(first);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A table the merging scans have filed is not sorted again once it freezes:
+/// its seal takes the order they made, and so does every handle that scans
+/// over it until it lands. One no scan has read is the seal's to sort.
+#[test]
+fn a_seal_and_its_readers_take_the_order_the_scans_filed() {
+    for scanned in [true, false] {
+        let d = common::scratch(&format!("handle-seal-order-{scanned}"));
+        let opts = Options {
+            seal_bytes: 1 << 30,
+            scan_block_cache: false,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        let mut want = Kept::new();
+        let handles: Vec<Reader> = (0..4).map(|_| db.reader().unwrap()).collect();
+        for batch in 0..30u32 {
+            for n in 0..100u32 {
+                let i = (batch * 100 + n) * 7919 % 3_000;
+                let (key, value) = (format!("key-{i:05}"), format!("{batch}"));
+                db.put(key.as_bytes(), value.as_bytes());
+                want.insert(key.into_bytes(), value.into_bytes());
+            }
+            db.commit().unwrap();
+            if scanned {
+                let r = &handles[batch as usize % 4];
+                scan_is(r, &want, b"key-01", 200, "over the live table");
+            }
+        }
+        let sorts = db.seal_waits().seal_sorts;
+        db.hold_seal_landing(true);
+        db.seal().unwrap();
+        // A write above the frozen table, so that a scan reads both.
+        db.put(b"key-00000", b"after");
+        want.insert(b"key-00000".to_vec(), b"after".to_vec());
+        db.commit().unwrap();
+        if scanned {
+            for r in &handles {
+                scan_is(r, &want, b"", usize::MAX, "over the frozen table");
+            }
+            assert!(db.in_flight().0, "the seal landed under the scans");
+        }
+        db.hold_seal_landing(false);
+        db.settle().unwrap();
+        for r in &handles {
+            scan_is(r, &want, b"", usize::MAX, "after the landing");
+        }
+        let sorted = (db.seal_waits().seal_sorts - sorts, db.frozen_sorts());
+        let expect = if scanned { (0, 0) } else { (1, 0) };
+        assert_eq!(sorted, expect, "sorts by the seal and by the readers");
+        drop(handles);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

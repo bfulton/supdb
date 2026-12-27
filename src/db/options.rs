@@ -3371,12 +3371,12 @@ impl Options {
             .flatten()
     }
 
-    /// A handle's memo of decoded groups as these options have it: the
-    /// writer's, a reader's and each of the store's own threads' is made
-    /// here and nowhere else, so an option of the memo's is every
-    /// handle's or none's.
-    pub(super) fn handle_memo(&self) -> zfile::ZMemo {
-        zfile::ZMemo::sized(zfile::ZMEMO_BYTES)
+    /// A handle's memo of decoded groups as these options have it, in the
+    /// store's room for them: the writer's, a reader's and each of the
+    /// store's own threads' is made here and nowhere else, so an option of
+    /// the memo's is every handle's or none's.
+    pub(super) fn handle_memo(&self, room: &std::sync::Arc<zfile::MemoRoom>) -> zfile::ZMemo {
+        zfile::ZMemo::within(room)
             .slab(self.memo_cell())
             .point(self.zpages_point_part(), self.zpages_point_keys)
             .point_filter(self.zpages_point_filter)
@@ -4197,6 +4197,15 @@ impl Options {
             pool: pool.0.clone(),
             tables: pool.1.clone(),
         }
+    }
+
+    /// The room of the store's memos (`Shared::memo_room`): a sixteenth of
+    /// the memory limit the store opens under, which is an eighth of it in
+    /// the buffers the groups are decoded into, and no bound where no limit
+    /// can be read.
+    pub(super) fn memo_room(&self, platform: Platform<'_>) -> std::sync::Arc<zfile::MemoRoom> {
+        let limit = platform.budget(self).map_or(u64::MAX, |b| b.limit);
+        zfile::MemoRoom::of(usize::try_from(limit / 16).unwrap_or(usize::MAX))
     }
 
     /// The store's pool of given-back blocks, where it keeps one: on

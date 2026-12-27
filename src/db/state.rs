@@ -1335,6 +1335,9 @@ pub(super) struct Shared {
     /// The block cache's automatic budget as resolved at open
     /// (`Options::scan_cache_auto`), zero for none.
     pub(super) auto_cache_bytes: usize,
+    /// The room the handles' memos of decoded groups have between them, as
+    /// resolved at open (`Options::memo_room`).
+    pub(super) memo_room: std::sync::Arc<zfile::MemoRoom>,
     /// The bytes of every handle's block tables' per-block vectors
     /// (`TableCharge`), which a caller's handle claimed past the cache's
     /// budget does not add to (`Reader::tables_refused`).

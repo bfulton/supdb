@@ -564,6 +564,7 @@ impl Db {
                 layout,
             };
             let frozen_bytes = Db::resolve_frozen_bytes(&opts, platform);
+            let memo_room = opts.memo_room(platform);
             let shared = std::sync::Arc::new(Shared {
                 state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
                 pager: held.as_ref().map(|h| h.vault().pager().clone()),
@@ -791,6 +792,7 @@ impl Db {
                 frozen_bytes,
                 seal_div: Db::seal_div_of(&opts),
                 auto_cache_bytes: Db::resolve_auto_cache(&opts, platform),
+                memo_room: memo_room.clone(),
                 tables_bytes: Default::default(),
                 tables_refusals: AtomicU64::new(0),
                 cache_bindings: AtomicU64::new(0),
@@ -871,7 +873,7 @@ impl Db {
                 placed_reads: std::cell::Cell::new(0),
                 live_ended: std::cell::Cell::new(0),
                 ord_declined: std::cell::Cell::new(0),
-                zmemo: opts.handle_memo(),
+                zmemo: opts.handle_memo(&memo_room),
                 zwin: std::cell::Cell::new(ZWindow::closed()),
                 attn_open: std::cell::Cell::new(0),
                 attn: std::cell::Cell::new(u8::from(
@@ -2687,6 +2689,7 @@ impl Db {
             layout,
         };
         let frozen_bytes = Db::resolve_frozen_bytes(&opts, platform);
+        let memo_room = opts.memo_room(platform);
         let shared = std::sync::Arc::new(Shared {
             state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
             pager: held.as_ref().map(|h| h.vault().pager().clone()),
@@ -2918,6 +2921,7 @@ impl Db {
             frozen_bytes,
             seal_div: Db::seal_div_of(&opts),
             auto_cache_bytes: Db::resolve_auto_cache(&opts, platform),
+            memo_room: memo_room.clone(),
             tables_bytes: Default::default(),
             tables_refusals: AtomicU64::new(0),
             cache_bindings: AtomicU64::new(0),
@@ -2998,7 +3002,7 @@ impl Db {
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
             ord_declined: std::cell::Cell::new(0),
-            zmemo: opts.handle_memo(),
+            zmemo: opts.handle_memo(&memo_room),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
             attn: std::cell::Cell::new(u8::from(
