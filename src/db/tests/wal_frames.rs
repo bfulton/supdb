@@ -826,6 +826,55 @@ fn replayed(path: &Path, from: u64) -> Result<Vec<String>> {
     Ok(got)
 }
 
+/// The end of a log file as an open looks at it before it gives the file's
+/// pages back (`LogSyncs::owes`), a commit that ends at every place about a
+/// page's end: one of the slot's sequence or above is owed a sync and one
+/// below it none, across a page's header too; and a commit with a changed
+/// byte, or one of another file's, shows neither.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[test]
+fn a_log_files_end_shows_whether_the_slot_covers_its_last_commit() {
+    let dir = crate::scratch::path("wal-ends-owed");
+    let _ = std::fs::remove_dir_all(&dir);
+    Db::create(&dir, Options::default())
+        .unwrap()
+        .close()
+        .unwrap();
+    let mut slot = manifest_read_all(&dir).unwrap().0.remove(0);
+    let path = dir.join("wal-00000007");
+    let mut ends = std::collections::BTreeSet::new();
+    for n in 3_990..4_120 {
+        let _ = std::fs::remove_file(&path);
+        let mut w = Wal::create(&path, 7, WAL_CHAINED, 0, [0; vault::TAG_LEN]).unwrap();
+        w.append(b"k", &vec![7u8; n]);
+        w.mark_commit();
+        w.write().unwrap();
+        drop(w);
+        let mut owes = |id, covered| {
+            slot.covered = covered;
+            LogSyncs::owes(id, &vault::open(&path).unwrap(), &slot, false)
+        };
+        // The put took sequence 0 and its commit 1.
+        for (covered, owed) in [(0, true), (1, true), (2, false), (9, false)] {
+            let what = format!("a value of {n} bytes, covered to {covered}");
+            assert_eq!(owes(7, covered), Some(owed), "{what}");
+        }
+        assert_eq!(owes(8, 0), None, "a value of {n} bytes, of another file");
+        let mut bytes = std::fs::read(&path).unwrap();
+        ends.insert(bytes.len() as u64 % WAL_PAGE);
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(owes(7, 0), None, "a value of {n} bytes, a byte changed");
+    }
+    // A commit's frame crosses into the page where it ends less than its own
+    // length past the page's header.
+    let head = WAL_PAGE_HEAD as u64;
+    let crossed =
+        (head + 1..head + (FRAME_HEADER + WAL_COMMIT_BODY) as u64 + 9).all(|e| ends.contains(&e));
+    assert!(crossed && ends.contains(&0), "premise: {ends:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A log file whose header names a log of a kind this release does not
 /// read -- a newer release's, here, which any kind past this release's
 /// could be -- is refused as unsupported in words that allow the newer
