@@ -824,7 +824,9 @@ pub(super) fn wal_kind_unread(id: u64, header: &[u8]) -> std::io::Error {
             ),
         );
     }
-    err("not a supdb WAL: the header is missing or not a log's")
+    err(&format!(
+        "wal-{id:08} is not a supdb WAL: the header is missing or not a log's"
+    ))
 }
 
 /// Whether a header's kind says the file is paged.
@@ -982,8 +984,10 @@ pub(super) enum Sealed<C> {
 }
 
 #[cfg(feature = "cipher")]
-pub(super) fn not_this_log() -> std::io::Error {
-    err("not this store's log: the header is not a sealed log's, or was changed")
+pub(super) fn not_this_log(id: u64) -> std::io::Error {
+    err(&format!(
+        "wal-{id:08} is not this store's log: the header is not a sealed log's, or was changed"
+    ))
 }
 
 /// Frame kinds. A batch is the frames between commit frames, and replay
@@ -1324,9 +1328,9 @@ impl Wal {
             if buf[..n] == name[..n] {
                 return Ok(Sealed::Torn);
             }
-            return Err(not_this_log());
+            return Err(not_this_log(id));
         }
-        let kind = wal_kind_named(name, buf).ok_or_else(not_this_log)?;
+        let kind = wal_kind_named(name, buf).ok_or_else(|| not_this_log(id))?;
         let of = u64::from_le_bytes(buf[WAL_SEALED_ID..WAL_SEALED_ID + 8].try_into().unwrap());
         let (link, wrapped) = if old {
             (None, &buf[WAL_SEALED_ID + 8..len])
@@ -1355,10 +1359,10 @@ impl Wal {
         match v.log_resume(of, kind, WAL_CHAINED | (kind & WAL_PAGED), link, wrapped)? {
             Some(enc) if of == id => Ok(Sealed::Open(enc, kind)),
             Some(_) => Ok(Sealed::Another),
-            None => Err(err(
-                "a sealed log whose header does not open under the store's key as what it \
-                 says: the header was changed; nothing was removed",
-            )),
+            None => Err(err(&format!(
+                "wal-{id:08} is a sealed log whose header does not open under the store's key as \
+                 what it says: the header was changed; nothing was removed"
+            ))),
         }
     }
 
@@ -1651,8 +1655,10 @@ impl Wal {
             file.read_exact(h)?;
             let (e, kind) = match Wal::sealed(&v, id, h)? {
                 Sealed::Open(e, kind) => (e, kind),
-                Sealed::Torn => return Err(err("a sealed log's header is cut short")),
-                Sealed::Another => return Err(not_this_log()),
+                Sealed::Torn => {
+                    return Err(err(&format!("wal-{id:08}'s sealed header is cut short")))
+                }
+                Sealed::Another => return Err(not_this_log(id)),
             };
             let paged = kind & WAL_PAGED != 0;
             let head = wal_sealed_len(&e) as u64 + if paged { WAL_PAGE_HEAD as u64 } else { 0 };
@@ -3559,13 +3565,24 @@ impl Wal {
         wal_pages_durable(buf, id, Some(head))
     }
 
+    /// The replay's refusal where log file `id` holds sequence `s` in a batch
+    /// that verifies, and what stands before it ends at `next`.
+    #[cold]
+    #[inline(never)]
+    fn gap(id: u64, next: u64, s: u64) -> std::io::Error {
+        err(&format!(
+            "wal sequence gap: a durable record is missing: wal-{id:08} goes on at sequence {s}, \
+             and what stands before it ends at {next}"
+        ))
+    }
+
     /// The open's refusal where a page header names a commit past where
     /// the log's history ends: a commit a sync had put on the device is
-    /// not there.
+    /// not there. `named` is the sequence, and the log file that names it.
     #[cold]
-    pub(super) fn named_past(named: u64, reached: u64) -> std::io::Error {
+    pub(super) fn named_past((named, id): (u64, u64), reached: u64) -> std::io::Error {
         err(&format!(
-            "refused: the log's history ends at sequence {reached}, and a page of the log \
+            "refused: the log's history ends at sequence {reached}, and a page of wal-{id:08} \
              says every commit below sequence {named} was on the device when it was written: \
              a durable commit is missing; nothing was removed"
         ))
@@ -3649,7 +3666,7 @@ impl Wal {
             if WAL_HEAD.starts_with(&buf[..buf.len().min(WAL_HEAD.len())]) {
                 return Ok((from, 0, false));
             }
-            return Err(err("not a supdb WAL: the header is missing or not a log's"));
+            return Err(wal_kind_unread(id, buf));
         }
         let Some(kind) = wal_kind(&buf[..WAL_MAGIC.len()]) else {
             return Err(wal_kind_unread(id, &buf[..WAL_MAGIC.len()]));
@@ -3799,14 +3816,14 @@ impl Wal {
                     for &(_, s, _, _, _, _) in &batch {
                         if s >= from {
                             if s != next_seq {
-                                return Err(err("wal sequence gap: a durable record is missing"));
+                                return Err(Wal::gap(id, next_seq, s));
                             }
                             next_seq = s + 1;
                         }
                     }
                     if seq >= from {
                         if seq != next_seq {
-                            return Err(err("wal sequence gap: a durable record is missing"));
+                            return Err(Wal::gap(id, next_seq, seq));
                         }
                         next_seq = seq + 1;
                     }

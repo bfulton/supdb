@@ -1404,7 +1404,6 @@ impl<'s> BuildCtx<'s> {
         let held = &ov.held[o.pieces.start as usize..o.pieces.end as usize];
         let nc = src.l0.len();
         let key = o.key;
-        let read = |e: crate::Error| vault::context(e.into(), "block cache read");
         // A key no partition record of its own and one source holds emits
         // that source whatever the search finds: the search names the
         // oldest source to emit, and a lone source is at or past it. The
@@ -1445,7 +1444,7 @@ impl<'s> BuildCtx<'s> {
                 src.l0[j]
                     .raw()
                     .values_at(rank, |v| f(key, v))
-                    .map_err(read)?;
+                    .map_err(|e| src.l0[j].said("block cache read", e))?;
             }
         }
         if let Some(sk) = o.sk {
@@ -2511,7 +2510,7 @@ impl<'a> PartReader<'a> {
     pub(super) fn values_at<F: FnMut(&[u8])>(&mut self, rank: usize, f: &mut F) -> Result<u64> {
         if self.on && self.at == rank {
             if let Some(c) = self.cur.as_mut().filter(|c| !c.fell_back()) {
-                return cursor_values(c, f);
+                return cursor_values(c, self.seg, f);
             }
         }
         self.rd.cache_values(self.seg, rank, f)
@@ -2543,12 +2542,15 @@ impl<'a> PartReader<'a> {
 /// `PartReader::values_at` from its cursor, standing on the record: out of
 /// the line of every walk that holds a `PartReader`, with its error arm.
 #[inline(never)]
-pub(super) fn cursor_values<F: FnMut(&[u8])>(c: &mut zfile::ZCursor<'_>, f: &mut F) -> Result<u64> {
+pub(super) fn cursor_values<F: FnMut(&[u8])>(
+    c: &mut zfile::ZCursor<'_>,
+    seg: &Seg,
+    f: &mut F,
+) -> Result<u64> {
     // A run that ended at a group's last record left the next group to the
     // next read; a record read there is its first.
     c.resume();
-    c.values(f)
-        .map_err(|e| vault::context(e, "block cache read"))
+    c.values(f).map_err(|e| seg.said("block cache read", e))
 }
 
 impl Drop for PartReader<'_> {

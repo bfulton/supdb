@@ -3956,7 +3956,7 @@ fn damage_a_header_names_is_refused_before_a_run_standing_is_taken() {
         Ok(_) => panic!("damage a page header names opened, behind a run standing"),
         Err(e) => assert!(
             e.to_string()
-                .contains("a page of the log says every commit below sequence")
+                .contains("a page of wal-00000000 says every commit below sequence")
                 && e.to_string().contains("a durable commit is missing"),
             "refused in the headers' words: {e}"
         ),
@@ -4047,7 +4047,7 @@ fn a_refusal_of_the_log_leaves_an_orphan_where_it_lay() {
         Ok(_) => panic!("damage a page header names opened"),
         Err(e) => assert!(
             e.to_string()
-                .contains("a page of the log says every commit below sequence"),
+                .contains("a page of wal-00000000 says every commit below sequence"),
             "refused in the headers' words: {e}"
         ),
     }
@@ -4622,7 +4622,7 @@ fn damage_a_header_names_is_refused_beside_an_empty_temp_name_and_nothing_touche
         Ok(_) => panic!("damage a page header names opened, beside an empty temp name"),
         Err(e) => assert!(
             e.to_string()
-                .contains("a page of the log says every commit below sequence")
+                .contains("a page of wal-00000000 says every commit below sequence")
                 && e.to_string().contains("a durable commit is missing"),
             "refused in the headers' words: {e}"
         ),
@@ -4771,7 +4771,7 @@ fn a_synced_commit_gone_from_a_loose_file_is_refused_by_a_later_files_headers() 
         Ok(_) => panic!("a store opened without commits a sync had covered"),
         Err(e) => assert!(
             e.to_string()
-                .contains("a page of the log says every commit below sequence")
+                .contains("a page of wal-00000002 says every commit below sequence")
                 && e.to_string().contains("a durable commit is missing"),
             "refused in the headers' words: {e}"
         ),

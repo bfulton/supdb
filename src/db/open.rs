@@ -2439,7 +2439,7 @@ impl Db {
         // before anything is removed. A file before the slot's place is not
         // read at all: what a header of it names the slot covers, or it is
         // of another history.
-        let mut named = 0u64;
+        let mut named = (0u64, 0u64);
         // The greatest key the replay applies, kept as it goes: every
         // record makes or finds its key's entry, so this is the greatest
         // key the table holds, without the walk of every entry that
@@ -2468,6 +2468,7 @@ impl Db {
                 continue;
             }
             let first = !std::mem::replace(&mut walked, true);
+            let mut says = 0u64;
             #[cfg(feature = "cipher")]
             let had = filled.len();
             let (next, valid, ended) = Wal::replay(
@@ -2477,7 +2478,7 @@ impl Db {
                 if held.is_some() { sealed } else { from },
                 first,
                 walk.place(),
-                Some(&mut named),
+                Some(&mut says),
                 &mut link,
                 &batch_bytes,
                 |kind, seq, k, v| {
@@ -2540,6 +2541,7 @@ impl Db {
                 &mut run_held,
             )?;
             links.push(link);
+            named = named.max((says, id));
             if let Some(e) = refused.take() {
                 return Err(crate::Error::from(e));
             }
@@ -2566,7 +2568,8 @@ impl Db {
                 // The files past where the log ended, which no replay
                 // reads: their headers by a view of their own.
                 for &later in &wal_ids[i + 1..] {
-                    named = named.max(Wal::durable_named(&Db::wal_path(dir, later), later)?);
+                    let says = Wal::durable_named(&Db::wal_path(dir, later), later)?;
+                    named = named.max((says, later));
                 }
                 break;
             }
@@ -2575,7 +2578,7 @@ impl Db {
             // The runs taken after the log's last frame.
             from = run_held(from, u64::MAX)?;
         }
-        if named > from {
+        if named.0 > from {
             return Err(crate::Error::from(Wal::named_past(named, from)));
         }
         // A store behind the mark the caller holds, where no walk ahead of

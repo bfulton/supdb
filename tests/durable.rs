@@ -5819,7 +5819,7 @@ fn a_lost_first_sector_over_frames_that_verify_is_set_aside_and_not_cut() {
         Ok(_) => panic!("a zeroed first sector before pages that name its commits opened"),
         Err(e) => assert!(
             e.to_string()
-                .contains("a page of the log says every commit below sequence")
+                .contains("a page of wal-00000000 says every commit below sequence")
                 && e.to_string().contains("a durable commit is missing"),
             "refused in words: {e}"
         ),

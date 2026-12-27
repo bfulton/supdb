@@ -1366,6 +1366,31 @@ const MARKED_REFUSAL: &str =
     "the store is kept under a cipher, and this build of the library has no cipher: \
      build supdb with its `cipher` feature to open it";
 
+/// The first file in `real`, by its name, whose bytes begin as a manifest
+/// slot of a store under a cipher does; none in a store in the clear.
+#[cfg(feature = "cipher")]
+#[cold]
+fn sealed_name(real: &Path) -> Result<Option<String>> {
+    let mut names: Vec<String> = std::fs::read_dir(real)
+        .map_err(|e| said_at(e, "listing", real))?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    names.sort_unstable();
+    for name in names {
+        let mut head = Vec::new();
+        open_plain(&real.join(&name))?
+            .take(8)
+            .read_to_end(&mut head)?;
+        // The magic of either form, short of its version.
+        if head == SLOT_MAGIC[..8] {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
 /// A store opened with no cipher: refused where the directory is under
 /// one, since its files would read as damage, or as nothing.
 pub(crate) fn refuse_marked(dir: &Path) -> Result<()> {
@@ -3121,6 +3146,16 @@ impl Vault {
                                  made there by a creation",
                                 real.display()
                             ),
+                        ),
+                    ));
+                }
+                if let Some(name) = sealed_name(real)? {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        format!(
+                            "refused: {name} is sealed under a cipher, and the store's marker, \
+                             {MARKER}, which holds its key, wrapped, is not in the directory: put \
+                             the marker back from a copy; nothing was removed"
                         ),
                     ));
                 }

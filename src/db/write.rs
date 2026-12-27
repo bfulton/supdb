@@ -1528,11 +1528,12 @@ impl Db {
             return Ok(false);
         }
         let chain = Db::log_ids(listed);
-        let mut named = 0u64;
+        // The furthest a header names, and the file it stands in.
+        let mut named = (0u64, 0u64);
         // The files before the slot's place are none of the walk's, here as
         // there (`Wal::walk_of`).
         for &id in chain.iter().filter(|&&id| place.is_none_or(|p| id >= p.id)) {
-            named = named.max(Wal::durable_named(&Db::wal_path(dir, id), id)?);
+            named = named.max((Wal::durable_named(&Db::wal_path(dir, id), id)?, id));
         }
         let mut covs: Vec<(u64, u64)> = covs.iter().map(|&(a, b, _)| (a, b)).collect();
         let mut runs: std::collections::BTreeMap<u64, (u64, bool, u64, PathBuf)> =
@@ -1615,7 +1616,7 @@ impl Db {
         if !ended {
             at = fill(at, u64::MAX)?;
         }
-        if named > at {
+        if named.0 > at {
             return Err(Wal::named_past(named, at));
         }
         Wal::behind_mark(at, mark)?;
