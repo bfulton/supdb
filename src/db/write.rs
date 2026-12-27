@@ -664,6 +664,7 @@ impl Db {
             .unwrap_or(0);
         let runs: std::collections::HashSet<u64> =
             listed.iter().filter_map(|n| Db::run_id(n)).collect();
+        let covs: Vec<(u64, u64)> = listed.iter().filter_map(|n| Db::cov_range(n)).collect();
         let whole =
             |n: &str| -> Option<Blob<MmapBytes>> { Blob::open(vault::map(dir.join(n)).ok()?).ok() };
         let refused = |what: String| {
@@ -713,8 +714,13 @@ impl Db {
             // where it opens, or earlier for the spare it opens on
             // (`Options::run_spare`), so a merge or a seal the slot names
             // can stand above it.
+            //
+            // Nor is it refused where its run's range is noted (`write_cov`):
+            // an open took the run into a piece of its own by then, and this
+            // is a name from before it that the system would not remove.
             if end > sealed && run {
-                if runs.contains(&id) {
+                let noted = |s: u64| covs.iter().any(|&(a, b)| a <= s && s < b);
+                if runs.contains(&id) || run_start.is_some_and(noted) {
                     continue;
                 }
                 return Err(refused(format!(

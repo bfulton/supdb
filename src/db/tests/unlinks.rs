@@ -496,3 +496,67 @@ fn a_range_is_given_away_only_once_no_replaced_file_stands() {
         }
     });
 }
+
+/// A run of ordered ingest whose piece was linked and which no slot named
+/// before the process died, and the system refuses the next open the removal
+/// of that link: the open takes the run into a piece of its own and its temp
+/// name goes, so the link is all that is left of a run past what the slot
+/// covers. The range the open noted says that a piece holds it: the store
+/// opens with every write, at once, and once it has taken more.
+#[test]
+fn a_run_s_link_that_could_not_be_removed_opens_again() {
+    for more in [false, true] {
+        let what = format!("more {more}");
+        let d = scratch(&format!("link{more}"));
+        let c = scratch(&format!("link{more}-kill"));
+        let mut db = Db::create(&d, opts(true)).unwrap();
+        let mut model = BTreeMap::new();
+        for i in 0..200u32 {
+            let k = format!("key-{i:06}").into_bytes();
+            db.append(&k, b"run");
+            model.insert(k, b"run".to_vec());
+        }
+        db.commit().unwrap();
+        db.hold_seal_durable(true);
+        db.seal().unwrap();
+        let linked = |d: &Path| -> Vec<String> {
+            let names = vault::names(d).unwrap().into_iter();
+            names
+                .filter(|n| n.ends_with(".sup") && Db::name_id(n).is_some())
+                .collect()
+        };
+        crate::bytes::wait_for("the run's link", || !linked(&d).is_empty());
+        let link = linked(&d);
+        for n in vault::names(&d).unwrap() {
+            if n != StoreLock::NAME {
+                std::fs::copy(d.join(&n), c.join(&n)).unwrap();
+            }
+        }
+        db.hold_seal_durable(false);
+        drop(db);
+
+        // No unlink is tried again.
+        SECOND.set(Some(std::time::Duration::from_secs(3600)));
+        fail(&c, ".sup", 1);
+        let db = opens_with(&c, &opts(false), &model, &what);
+        assert_eq!(to_come(&c), 0, "{what}, premise: the unlink refused");
+        db.close().unwrap();
+        let names = vault::names(&c).unwrap();
+        assert!(
+            names.contains(&link[0]) && !names.iter().any(|n| Db::run_id(n).is_some()),
+            "{what}, premise: the link alone is left of the run: {names:?}"
+        );
+        if more {
+            fail(&c, link[0].clone().leak(), 1);
+            let mut db = opens_with(&c, &opts(false), &model, &what);
+            write(&mut db, &mut model, 1);
+            db.close().unwrap();
+        }
+        let db = opens_with(&c, &opts(false), &model, &what);
+        assert_eq!(retired_files(&db, &c), Vec::<String>::new(), "{what}");
+        db.close().unwrap();
+        for d in [&d, &c] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
