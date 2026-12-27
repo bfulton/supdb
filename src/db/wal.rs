@@ -444,6 +444,10 @@ pub(super) struct After {
     pub(super) gone: Option<u64>,
 }
 
+/// Each log file synced and the length its sync covered, or the first sync's
+/// failure.
+type Synced = Result<Vec<(u64, u64)>>;
+
 /// The syncs of the log files an open is to replay, begun on a thread of
 /// their own ahead of the syncs of its manifest's slots, so that the device
 /// is waited for once for all of them. `Wal::sync_replayed` makes what no
@@ -453,7 +457,7 @@ pub(super) struct After {
 /// it has returned.
 #[derive(Default)]
 pub(super) struct LogSyncs {
-    thread: Option<std::thread::JoinHandle<Result<Vec<(u64, u64)>>>>,
+    thread: Option<std::thread::JoinHandle<Synced>>,
 }
 
 impl LogSyncs {
@@ -567,7 +571,7 @@ impl LogSyncs {
     /// Each file synced so and the length its sync covered, once every sync
     /// begun has returned, or the first that failed; nothing where they were
     /// taken before.
-    pub(super) fn answers(&mut self) -> Result<Vec<(u64, u64)>> {
+    pub(super) fn answers(&mut self) -> Synced {
         self.thread.take().map_or(Ok(Vec::new()), |t| {
             t.join().unwrap_or_else(|p| std::panic::resume_unwind(p))
         })
