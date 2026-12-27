@@ -820,7 +820,7 @@ impl Db {
     pub(super) fn drop_pages(
         dir: &Path,
         kept: &mut Vec<String>,
-        heard: &mut Vec<(String, vault::File)>,
+        heard: &mut Vec<Heard>,
         mut log: impl FnMut(u64, &vault::File),
     ) -> Result<()> {
         let names = vault::names(dir)?;
@@ -857,7 +857,7 @@ impl Db {
                 Some(f) if heard.len() >= HEARD_MAX => {
                     f.sync_data().map_err(|e| not_taken(on_disk, &e))?;
                 }
-                Some(f) => heard.push((name.to_string(), f)),
+                Some(f) => heard.push((name.to_string(), f.into())),
                 None => {}
             }
         }
@@ -888,11 +888,7 @@ impl Db {
     /// description of a file copied is taken anew, of the copy.
     #[cold]
     #[inline(never)]
-    pub(super) fn copy_held(
-        dir: &Path,
-        names: &[String],
-        heard: &mut [(String, vault::File)],
-    ) -> Result<bool> {
+    pub(super) fn copy_held(dir: &Path, names: &[String], heard: &mut [Heard]) -> Result<bool> {
         let mut copied = false;
         let (slots, others): (Vec<&String>, Vec<&String>) = names
             .iter()
@@ -902,7 +898,7 @@ impl Db {
             let taken = vault::copy_held(&p).and_then(|copy| {
                 copied |= copy;
                 match heard.iter_mut().find(|(n, _)| copy && n == name) {
-                    Some((_, f)) => vault::open_rw(&p).map(|new| *f = new),
+                    Some((_, f)) => vault::open_rw(&p).map(|new| *f = new.into()),
                     None => Ok(()),
                 }
             });
@@ -1705,7 +1701,7 @@ impl Db {
         mut next: u64,
         upto: u64,
         runs: &mut std::collections::BTreeMap<u64, (u64, PathBuf, bool)>,
-        heard: &mut Vec<(String, vault::File)>,
+        heard: &mut Vec<Heard>,
         walks: &mut RunWalks,
         covs: &mut Vec<(u64, u64)>,
         live: &mut Vec<String>,
@@ -1736,13 +1732,12 @@ impl Db {
                 vault::sync_dir(dir)?;
                 break;
             }
-            let held = heard.iter().position(|(n, _)| tmp.ends_with(n));
             Db::finish_run(
                 dir,
                 opts,
                 id,
                 &tmp,
-                held.map(|i| heard.swap_remove(i).1),
+                taken_heard(heard, &tmp),
                 &run,
                 Some((next, chained)),
                 sealed,

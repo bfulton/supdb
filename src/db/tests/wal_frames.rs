@@ -884,10 +884,11 @@ fn an_open_begins_the_sync_of_no_file_shown_to_be_owed_none() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     // As a directory's listing may give them, and a name that is no log's.
-    let files = |len: usize| -> Vec<(String, vault::File)> {
+    let files = |len: usize| -> Vec<Heard> {
         let made = |name: &str| {
             std::fs::write(dir.join(name), vec![1u8; len]).unwrap();
-            (name.to_string(), vault::open(dir.join(name)).unwrap())
+            let f = vault::open(dir.join(name)).unwrap();
+            (name.to_string(), f.into())
         };
         [
             "wal-00000004",

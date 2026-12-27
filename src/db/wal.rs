@@ -444,6 +444,20 @@ pub(super) struct After {
     pub(super) gone: Option<u64>,
 }
 
+/// A file of the log or a run an open found, by its name, and the open's one
+/// description of it (`Db::drop_pages`), which the syncs it begins share
+/// (`LogSyncs`): a handle of theirs would be a second descriptor for each.
+pub(super) type Heard = (String, std::sync::Arc<vault::File>);
+
+/// The description `heard` has of the file at `path`, taken out for what goes
+/// on with the file, once the syncs begun have answered.
+pub(super) fn taken_heard(heard: &mut Vec<Heard>, path: &Path) -> Option<vault::File> {
+    let i = heard.iter().position(|(n, _)| path.ends_with(n))?;
+    let f = std::sync::Arc::into_inner(heard.swap_remove(i).1);
+    debug_assert!(f.is_some(), "a log file taken from under its sync");
+    f
+}
+
 /// Each log file synced and the length its sync covered, or the first sync's
 /// failure.
 type Synced = Result<Vec<(u64, u64)>>;
@@ -468,30 +482,20 @@ impl LogSyncs {
     /// oldest first, so that what a power cut leaves synced is the log's
     /// beginning; and of the directory behind the first. None is begun where
     /// no file holds a page, a replay shorter than a thread's start, or where
-    /// no thread or handle is to be had.
-    pub(super) fn begin(
-        dir: &Path,
-        heard: &[(String, vault::File)],
-        owed: &[(u64, Option<bool>)],
-    ) -> LogSyncs {
+    /// no thread is to be had.
+    pub(super) fn begin(dir: &Path, heard: &[Heard], owed: &[(u64, Option<bool>)]) -> LogSyncs {
         if !owed.iter().any(|(_, o)| *o == Some(true)) {
             return LogSyncs::default();
         }
-        let of = |(name, f)| {
+        let of = |(name, f): &Heard| {
             let id = Db::log_id(name)?;
-            (!owed.contains(&(id, Some(false)))).then_some((id, f))
+            (!owed.contains(&(id, Some(false)))).then(|| (id, f.clone()))
         };
-        let files = heard.iter().map(|(name, f)| (name.as_str(), f));
-        let mut logs: Vec<(u64, &vault::File)> = files.filter_map(of).collect();
+        let mut logs: Vec<(u64, std::sync::Arc<vault::File>)> =
+            heard.iter().filter_map(of).collect();
         logs.sort_unstable_by_key(|&(id, _)| id);
         let long = |f: &vault::File| f.len().is_ok_and(|n| n >= WAL_PAGE);
-        if !logs.iter().any(|&(_, f)| long(f)) {
-            return LogSyncs::default();
-        }
-        // To the first with no handle, whose sync comes before any after it.
-        let own = |(id, f): (u64, &vault::File)| Some((id, f.try_clone().ok()?));
-        let logs: Vec<(u64, vault::File)> = logs.into_iter().map_while(own).collect();
-        if logs.is_empty() {
+        if !logs.iter().any(|(_, f)| long(f)) {
             return LogSyncs::default();
         }
         let (stands, stood) = std::sync::mpsc::channel();
@@ -3604,7 +3608,7 @@ impl Wal {
     pub(super) fn sync_replayed(
         dir: &Path,
         ids: &[u64],
-        heard: &[(String, vault::File)],
+        heard: &[Heard],
         done: &mut Vec<u64>,
         synced: &mut Vec<String>,
         traced: &mut Vec<(u64, u64)>,

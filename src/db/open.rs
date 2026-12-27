@@ -1444,7 +1444,7 @@ impl Db {
             && slot_files[1 - manifest.slot]
                 .as_ref()
                 .is_some_and(|f| f.len().is_ok_and(|n| n > 0));
-        let mut heard: Vec<(String, vault::File)> = Vec::new();
+        let mut heard: Vec<Heard> = Vec::new();
         let mut owed: Vec<(u64, Option<bool>)> = Vec::new();
         let sealed = held.is_some();
         Db::drop_pages(dir, &mut kept, &mut heard, |id, f| {
@@ -2895,10 +2895,7 @@ impl Db {
             .collect();
         let wal_id = wal_ids.last().copied().unwrap_or(0);
         let wal_path = Db::wal_path(dir, wal_id);
-        let live_file = heard
-            .iter()
-            .position(|(n, _)| wal_path.ends_with(n))
-            .map(|i| heard.swap_remove(i).1);
+        let live_file = taken_heard(&mut heard, &wal_path);
         // A batch that never committed is cut off before anything is
         // appended behind it: left in place, its records would sit in front
         // of the next batch's commit frame and be adopted by it.
