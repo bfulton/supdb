@@ -3489,6 +3489,13 @@ fn a_run_cut_under_a_cipher_is_written_over_no_entry_a_reader_holds() {
 /// handle's next scan knows its snapshot holds what it no longer reads
 /// (`Reader::log_behind`); before that it handed the whole batch back.
 fn a_cut_run_scanned_first(tag: &str, opts: Options, how: RunCut, cache: bool) {
+    // As many as an order may hold past what its reader reads, and more.
+    for keys in [40, 5_000] {
+        a_cut_run_of(&format!("{tag}-{keys}"), opts.clone(), how, cache, keys);
+    }
+}
+
+fn a_cut_run_of(tag: &str, opts: Options, how: RunCut, cache: bool, keys: u32) {
     let d = scratch(&format!("dur-runcut-scan-{tag}"));
     let cause = "a test failed this landing";
     let opts = Options {
@@ -3513,8 +3520,8 @@ fn a_cut_run_scanned_first(tag: &str, opts: Options, how: RunCut, cache: bool) {
         db.hold_seal_landing(true);
         db.seal().unwrap();
     }
-    let batch: Vec<Vec<u8>> = (0..40u32)
-        .map(|i| format!("k2-{i:03}").into_bytes())
+    let batch: Vec<Vec<u8>> = (0..keys)
+        .map(|i| format!("k2-{i:04}").into_bytes())
         .collect();
     db.append(b"k1", b"v1");
     db.commit().unwrap();
@@ -3592,7 +3599,7 @@ fn a_cut_run_scanned_first(tag: &str, opts: Options, how: RunCut, cache: bool) {
         db.run_synced_bytes().is_some(),
         "{tag}: premise, the run stands and its table is live behind the cut"
     );
-    for from in [&b""[..], b"k2-", b"k2-020"] {
+    for from in [&b""[..], b"k2-", b"k2-0020"] {
         let seen = scanned(&db, from);
         assert!(
             seen.is_empty(),

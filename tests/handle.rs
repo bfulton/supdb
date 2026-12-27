@@ -2323,6 +2323,62 @@ fn an_order_goes_with_the_table_it_is_of() {
     }
 }
 
+/// A rollback takes the order that the writer's scan of the batch made with it,
+/// which holds the table the batch was in: a writer that scans no more would
+/// keep both. A scan reads what is staged after it, as many other keys, which
+/// have the entries that the first had. For a run and for a hashed table.
+#[test]
+fn a_scan_after_a_rollback_reads_what_was_staged_since() {
+    for run in [true, false] {
+        let dir = common::scratch("handle-order-rollback");
+        let mut db = Db::create(&dir, common::options()).expect("create");
+        let mut model = Kept::new();
+        let put = |db: &mut Db, model: &mut Kept, keys: std::ops::Range<usize>, v: &[u8]| {
+            for n in 0..keys.len() {
+                let k = key(keys.start + if run { n } else { n * 7 % keys.len() });
+                if run {
+                    // A run takes appends of keys past its last.
+                    db.append(&k, v);
+                } else {
+                    db.put(&k, v);
+                }
+                model.insert(k, v.to_vec());
+            }
+        };
+        let orders = |db: &Db| {
+            let census = db.memory_census();
+            census.iter().find(|c| c.0 == "snap_fs_n").map(|c| c.1)
+        };
+        // Before the first commit: a run has no file yet.
+        put(&mut db, &mut model, 0..1_000, b"staged");
+        scan_is(&db, &model, b"", usize::MAX, "the first batch");
+        assert_eq!(orders(&db), Some(1), "a run {run}: the first scan's");
+        db.rollback().expect("rollback");
+        assert_eq!(orders(&db), None, "a run {run}: the first batch's");
+        put(&mut db, &mut model, 0..1_000, b"committed");
+        db.commit().expect("commit");
+        assert_eq!(db.run_synced_bytes().is_some(), run, "the table's kind");
+        let committed = model.clone();
+        for (round, keys) in [1_000..1_100, 1_050..1_150, 2_000..2_100]
+            .into_iter()
+            .enumerate()
+        {
+            let what = |s: &str| format!("a run {run}, round {round}: {s}");
+            model = committed.clone();
+            put(&mut db, &mut model, keys, what("staged").as_bytes());
+            scan_is(&db, &model, b"", usize::MAX, &what("the batch"));
+            assert!(orders(&db).is_some(), "{}", what("the scan's order"));
+            db.rollback().expect("rollback");
+            assert_eq!(orders(&db), None, "{}", what("the order of what went"));
+            if round == 1 {
+                scan_is(&db, &committed, b"", usize::MAX, &what("rolled back"));
+            }
+        }
+        db.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The handles' memos of decoded groups share a room the store's memory limit
 /// sets: one handle's may take all of it, and what many handles' hold between
 /// them stays inside it as they read, whatever the first of them held; one

@@ -2466,12 +2466,13 @@ impl Db {
     /// `drop_staged_run`): its scans may have filed the entries cut into
     /// its snapshot and its blocks, and the table's log is no longer than
     /// they last read it, so nothing else takes them out. What
-    /// `drop_staged` drops with the table it replaces.
+    /// `drop_staged` drops with the table it replaces. An order its merges
+    /// walked may stand, as any handle's may: a merge passes over the
+    /// entries past its commit (`Reader::order_stands`).
     #[cold]
     #[inline(never)]
     pub(super) fn forget_cut_entries(&mut self) {
         *self.fs().scan_keys.borrow_mut() = None;
-        self.fs().drop_orders();
         self.fs().snap_added.borrow_mut().clear();
         self.fs().snap_stale.borrow_mut().clear();
         self.drop_blocks_for(11);
