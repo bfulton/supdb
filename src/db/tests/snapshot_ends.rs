@@ -4255,3 +4255,84 @@ fn form_files_past_what_waits_for_the_thread_go_at_the_sweep() {
     drop(sh);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A landing that another publish came before had carried forms into a
+/// state that is never published: the one it read keeps them alone, and
+/// they are counted with it.
+#[test]
+fn forms_a_lost_landing_carried_are_counted_where_they_stay() {
+    let opts = Options {
+        freeze_settles: true,
+        ..threaded()
+    };
+    let (dir, mut db) = wide_forms("aside-states-lost", opts);
+    let sh = db.shared.clone();
+    hold_frees(&sh, true);
+    let slot = sh.readers.claim().unwrap();
+    sh.readers.pin(slot);
+    db.put(&1u32.to_be_bytes(), &[3; 100]);
+    db.commit().unwrap();
+    db.hold_landing_swap(true);
+    db.seal().unwrap();
+    crate::bytes::wait_for("the landing at its swap", || db.landing_holding());
+    let at = || {
+        let _op = db.op();
+        let st = db.state();
+        let of = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed);
+        (of(&st.forms_bytes), of(&st.forms_carried))
+    };
+    let (had, carried) = at();
+    assert!(carried > 2 << 20, "premise: {carried} of {had} carried");
+    // The freeze that comes first carries none.
+    db.r.opts.freeze_settles = false;
+    db.put(&2u32.to_be_bytes(), &[3; 100]);
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.hold_landing_swap(false);
+    db.settle_work().unwrap();
+    let mut alone = Vec::new();
+    sh.retired.census(&sh.readers, |st| {
+        let forms = st.forms_bytes.load(AtomicOrdering::Relaxed);
+        alone.push(forms - st.forms_carried.load(AtomicOrdering::Relaxed));
+    });
+    alone.retain(|&n| n > 0);
+    assert_eq!(alone, [had], "the state the landing read, and no other");
+    sh.readers.unpin(slot);
+    sh.readers.release(slot);
+    hold_frees(&sh, false);
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two states handed over with one replaced segment between them: its bytes
+/// wait once, whichever goes first.
+#[test]
+fn a_segment_two_waiting_states_hold_is_counted_with_one() {
+    let (dir, mut db) = all_replaced("aside-states-two", false);
+    let sh = db.shared.clone();
+    crate::bytes::wait_for("the first frees", || {
+        sh.retired_forms.given_len.load(AtomicOrdering::Relaxed) == 0
+    });
+    let seg = replaced_seg(&mut db, 4000);
+    let bytes = seg.file_bytes() as usize;
+    hold_frees(&sh, true);
+    let was = states_wait(&sh).0;
+    {
+        let _op = db.op();
+        let fresh = db.state().mem.clone();
+        for _ in 0..2 {
+            let mut st = Db::frozen_over(db.state(), &fresh, None);
+            st.segs = vec![seg.clone()];
+            st.hand_parts(&sh.readers.freer, &mut 0);
+        }
+    }
+    assert_eq!(std::sync::Arc::strong_count(&seg), 3, "premise: both wait");
+    assert_eq!(states_wait(&sh).0 - was, bytes);
+    drop(seg);
+    hold_frees(&sh, false);
+    crate::bytes::wait_for("the frees", || states_wait(&sh) == (0, 0));
+    db.close().unwrap();
+    drop(sh);
+    let _ = std::fs::remove_dir_all(&dir);
+}
