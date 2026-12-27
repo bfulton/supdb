@@ -156,7 +156,8 @@
 #            every test, hours of them on one machine, which main.yml shares
 #            among several (PERF_SHARD). Linux on x86-64 alone, not in the
 #            default set, and a timing run: it needs the machine to itself
-#   lists    the lists that only go down (tests/data's, registered in
+#   lists    the lists that only go down (tests/data's and
+#            what scripts/cost-hot.txt lets off, registered in
 #            scripts/ratchet.py) held against the commit the change is made
 #            on: scripts/ratchet-red.sh (the check shown red and green on
 #            scratch repositories), then scripts/ratchet.sh, which fails a
