@@ -1349,6 +1349,13 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   either encryption, so a backup is a copy of the closed store's directory. Done
   when an open store under a caller's cipher makes one, held by a test that
   cuts the power at each step.
+- **A quiet store keeps its free pages where its program holds memory it has not
+  touched.** A store gone quiet looks once at what the process holds resident
+  beyond the allocator's use, and gives the free pages back by that
+  (`Maint::trim_ask`). Memory the program has allocated and not touched counts
+  as in use and not as resident, so with enough of it the look finds nothing
+  free, and the store keeps its pages until it is next busy. Done when a store
+  quiet beside such a program gives them back, held by a test.
 - **`Db::crash` gives back the store's memory.** It keeps some mappings of every
   store it ends. Done when they are freed once the threads have ended, or its
   doc says what it keeps.
