@@ -3259,6 +3259,12 @@ impl Memo {
         self.misses += 1;
         if self.slots.is_empty() || self.room.users.load(Ordering::Relaxed) != self.users {
             self.begin();
+            if self.slab.is_none() && group.is_cell() {
+                // Decoded into a cell of the slab the memo has just left.
+                // Kept, it would go from decode to decode (`recycle`), and
+                // hold the whole of that slab mapped.
+                return;
+            }
         }
         let i = self.slot(zfile, page, index, hashed);
         if let Some(old) = self.slots[i].take() {
@@ -13928,6 +13934,37 @@ mod tests {
             drop(m);
             assert_eq!(held.is_cell(), slab != 0, "held past the memo itself");
         }
+    }
+
+    /// A memo fitted to another share between a group's decode and its put
+    /// does not keep the group: it lies in the slab the memo has just left,
+    /// which its cell would hold mapped for as long as it went from decode
+    /// to decode.
+    #[test]
+    fn a_memo_fitted_lets_the_slab_it_had_go() {
+        let room = MemoRoom::of(ZMEMO_BYTES);
+        let mut m = Memo::within(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(&room));
+        m.slab_cell = memo_cell_bytes(ZGROUP_BYTES).expect("a cell for the shipped cut");
+        let decode = |m: &mut Memo| {
+            let group = Arc::new(m.take_free());
+            assert!(group.is_cell());
+            group
+        };
+        let group = decode(&mut m);
+        m.put(1, 0, 0, true, group, 100, 0, 1);
+        assert!(
+            m.get(1, 0, 0, true).is_some(),
+            "the first put makes the slots"
+        );
+        let mapped = m.slab.as_ref().expect("made for the first").watch();
+        let group = decode(&mut m);
+        let mut other = Memo::within(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(&room));
+        other.admit(1, 0, 0);
+        m.put(1, 1, 0, true, group, 100, 0, 1);
+        assert!(!mapped(), "a group in a cell of the slab it left is kept");
+        let group = decode(&mut m);
+        m.put(1, 1, 0, true, group, 100, 0, 1);
+        assert!(m.get(1, 1, 0, true).is_some(), "the next is kept");
     }
 
     /// The tag filter: a group's first ask is refused and leaves its tag,

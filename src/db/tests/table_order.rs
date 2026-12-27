@@ -264,6 +264,110 @@ fn a_fold_leaves_what_was_filed_beside_it() {
     }
 }
 
+/// A scan that panics over a table's order leaves it as it was, to the next
+/// scan that asks: a lock found poisoned is held already by who found it,
+/// and to wait for it is to wait for oneself.
+#[test]
+fn a_panic_over_an_order_leaves_it_to_the_next_scan() {
+    let t: &'static Written = Box::leak(Box::new(Written::new()));
+    for k in keys(200, &mut rng()) {
+        t.put(&k);
+    }
+    holds(&reach(t, 100, None), t, 100, "before it");
+    let died = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        t.mem
+            .order
+            .reach(&t.mem, 150, None, false, |_| panic!("under the lock"))
+    }));
+    assert!(died.is_err());
+    for near in [true, false] {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let file = |s: &mut std::sync::Arc<Snapshot>| {
+                let from = s.covers();
+                if from < 200 {
+                    std::sync::Arc::make_mut(s).file(&t.mem, from..200)?;
+                }
+                Ok(())
+            };
+            let got = t.mem.order.reach(&t.mem, 200, None, near, file).unwrap();
+            tx.send(got.expect("nobody holds it")).unwrap();
+        });
+        let got = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the scan after it waits for itself");
+        holds(&got, t, 200, "after it");
+    }
+}
+
+/// A table's order lives in one arena for as long as the table does, and
+/// what handles file for themselves is copied there too, so the offsets that
+/// name a key in it can run out. Whoever files next begins the order again:
+/// a scan for all, a handle for itself, the first to need the table's own
+/// once it is frozen, the segment work's thread, and the block path, which
+/// carries on from what the scans filed.
+#[test]
+fn an_order_begins_again_where_its_arena_is_used_up() {
+    let mut rng = rng();
+    let t = Written::new();
+    for k in keys(1_000, &mut rng) {
+        t.put(&k);
+    }
+    let use_up = |s: &Snapshot| {
+        assert!(!s.arena.spent());
+        assert!(s.arena.reserve(u32::MAX as usize).is_err());
+        assert!(s.arena.spent());
+    };
+    let same = |a: &Snapshot, b: &Snapshot| std::sync::Arc::ptr_eq(&a.arena, &b.arena);
+    let first = reach(&t, 500, None);
+    use_up(&first);
+    assert!(same(&first, &reach(&t, 500, None)), "nothing to file");
+    let next = reach(&t, 600, Some(&first));
+    assert!(!same(&next, &first));
+    holds(&next, &t, 600, "begun again by a scan");
+    holds(&first, &t, 500, "the version before it");
+    let on = reach(&t, 650, Some(&next));
+    assert!(same(&on, &next), "filed on where it began again");
+    holds(&on, &t, 650, "filed on");
+
+    // A handle's own, over the frozen tables' orders it had, which is the
+    // table's from then on.
+    use_up(&on);
+    let mut mine = Snapshot::clone(&on);
+    mine.bases = vec![std::sync::Arc::new(Snapshot::empty_of(&t.mem))];
+    mine.file(&t.mem, 650..700).unwrap();
+    assert!(!same(&mine, &on) && mine.bases.len() == 1);
+    holds(&mine, &t, 700, "begun again by a handle");
+    let taken = reach(&t, 700, Some(&std::sync::Arc::new(mine.clone())));
+    assert!(same(&taken, &mine), "the handle's is the table's");
+
+    // Not one that is used up itself, however long.
+    let mut longer = mine.clone();
+    longer.file(&t.mem, 700..800).unwrap();
+    use_up(&longer);
+    let got = reach(&t, 800, Some(&std::sync::Arc::new(longer)));
+    assert!(!got.arena.spent(), "taken with nothing left to file into");
+    holds(&got, &t, 800, "filed, and not taken");
+
+    // The block path's, its runs copied or not.
+    use_up(&got);
+    for runs in [false, true] {
+        let s = got.fold(true).extend(&t.mem, 900, runs).unwrap();
+        assert!(!same(&s, &got) && s.runs == runs);
+        assert!(s.ents.iter().all(|e| (e.run != NO_RUN) == runs), "{runs}");
+        holds(&s, &t, 900, "extended");
+    }
+
+    // The table's own, once it is frozen: a scan's, and the segment work's
+    // where it is the first.
+    let own = got.clone().brought_to_the_end(&t.mem).unwrap();
+    assert!(!same(&own, &got) && own.side.is_empty() && own.fresh.is_empty());
+    holds(&own, &t, 1_000, "a frozen table's");
+    let own = t.mem.order.whole_apart(&t.mem).expect("most of it filed");
+    assert!(!same(&own, &got));
+    assert_eq!(own.ents.len(), 1_000, "a frozen table's own");
+}
+
 /// Handles on several threads over one table while a writer adds to it: each
 /// gets an order of at least the entries it asked for and of each entry
 /// below its end once, whatever filings and folds went on beside it, and a
@@ -401,8 +505,11 @@ fn a_frozen_tables_order_is_made_of_what_the_scans_filed() {
             let again = t.mem.order.whole(&t.mem, &sorts).unwrap();
             assert!(std::sync::Arc::ptr_eq(&own, &again), "{what}: set once");
         }
-        // For a scan of a state whose live table this was, at its commit.
+        // For a scan of a state whose live table this was, at its commit:
+        // the order brought to the table's end, where it was brought there
+        // under the lock.
         let older = reach(&t, 500, live.as_ref());
-        assert!(older.covers() >= 500, "{what}");
+        let held = if by_scan { 1_000 } else { filed.max(500) };
+        assert_eq!(older.covers(), held, "{what}: for an older state's scan");
     }
 }

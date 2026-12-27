@@ -2032,6 +2032,14 @@ impl Slab {
         })
     }
 
+    /// Whether the block is still mapped, asked of a slab that may have
+    /// gone.
+    #[cfg(test)]
+    pub(crate) fn watch(&self) -> impl Fn() -> bool {
+        let block = std::sync::Arc::downgrade(&self.inner);
+        move || block.strong_count() > 0
+    }
+
     /// A cell: one handed back before, else the next never handed out,
     /// else none, every cell being out.
     pub(crate) fn take(&self) -> Option<SlabCell> {

@@ -93,7 +93,8 @@ impl TableOrder {
         let mut held = match self.held.try_lock() {
             Ok(held) => held,
             Err(std::sync::TryLockError::WouldBlock) if near => return Ok(None),
-            Err(_) => self.lock(),
+            Err(std::sync::TryLockError::WouldBlock) => self.lock(),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         };
         let folding = held.folding;
         let snap = held
@@ -101,12 +102,13 @@ impl TableOrder {
             .get_or_insert_with(|| std::sync::Arc::new(Snapshot::empty_of(mem)));
         if let Some(mine) = mine {
             // Not under a fold, which finds what was filed since it began
-            // where a filing puts it (`Snapshot::carried_to`).
-            if !folding && mine.covers() > snap.covers() && mine.covers() <= n {
-                debug_assert!(
-                    std::sync::Arc::ptr_eq(&mine.arena, &snap.arena),
-                    "a handle's order of a table begins as the table's"
-                );
+            // where a filing puts it (`Snapshot::carried_to`); nor one in an
+            // arena that is used up, where nothing more can be filed.
+            if !folding
+                && mine.covers() > snap.covers()
+                && mine.covers() <= n
+                && !mine.arena.spent()
+            {
                 *snap = mine.clone();
                 if !mine.bases.is_empty() {
                     std::sync::Arc::make_mut(snap).bases = Vec::new();

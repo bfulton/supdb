@@ -303,6 +303,12 @@ impl SnapArena {
         }
     }
 
+    /// Whether the arena has refused a reservation for want of offsets to
+    /// name it by: it gives none again, the tail being past them.
+    pub(super) fn spent(&self) -> bool {
+        self.tail.load(AtomicOrdering::Relaxed) > u32::MAX as usize
+    }
+
     /// The bytes reserved and the bytes of the blocks allocated for them,
     /// for `Reader::memory_census`.
     pub(super) fn census(&self) -> (u64, u64) {
@@ -1090,7 +1096,8 @@ impl Snapshot {
     }
     /// The live table's entries `slots`, the ones after those this snapshot
     /// holds, put in order (`ordered`) and filed: merged into `fresh`, or
-    /// made the main run of a snapshot that holds none. A block the arena
+    /// made the main run of a snapshot that holds none. In an arena that is
+    /// used up the snapshot is begun again (`again`). A block the arena
     /// cannot be given is the error, with nothing filed.
     pub(super) fn file(
         &mut self,
@@ -1098,8 +1105,18 @@ impl Snapshot {
         slots: std::ops::Range<usize>,
     ) -> std::io::Result<()> {
         debug_assert_eq!(slots.start, self.covers(), "an entry is filed once");
-        let n = slots.len();
-        let batch = Snapshot::ordered(&self.arena, mem, slots)?;
+        let (n, end) = (slots.len(), slots.end);
+        let batch = match Snapshot::ordered(&self.arena, mem, slots) {
+            Ok(batch) => batch,
+            Err(_) if self.arena.spent() => {
+                let mut again = self.again(mem);
+                again.ents = Snapshot::ordered(&again.arena, mem, 0..end)?.into();
+                again.live_len = end;
+                *self = again;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
         if self.covers() == 0 {
             self.ents = batch.into();
             self.live_len = n;
@@ -1109,6 +1126,21 @@ impl Snapshot {
         self.fresh = self.merged(&self.fresh, &batch).into();
         self.filed += n;
         Ok(())
+    }
+    /// What a snapshot of `mem`'s entries in an arena that is used up
+    /// (`SnapArena::spent`) begins again as: none of them, over the same
+    /// bases, in an arena that holds all their keys in its first block. The
+    /// arena of a table's order lives as long as the table, and keys a
+    /// handle filed for itself alone are copied there too, so its offsets
+    /// can run out under a table whose keys they would name many times
+    /// over; and every scan met the refusal until the table was sealed.
+    #[cold]
+    #[inline(never)]
+    fn again(&self, mem: &MemTable) -> Snapshot {
+        Snapshot {
+            bases: self.bases.clone(),
+            ..Snapshot::empty_of(mem)
+        }
     }
     /// Whether enough has been filed that the runs are due to be folded
     /// together (`fold`).
@@ -1217,13 +1249,22 @@ impl Snapshot {
     /// it: a handle's side runs are that handle's own and are not what
     /// gets published.
     ///
-    /// A block the arena cannot be given is the error, and no snapshot.
+    /// In an arena that is used up it is begun again (`again`), every live
+    /// key and run copied. A block the arena cannot be given is the error,
+    /// and no snapshot.
     pub(super) fn extend(
         &self,
         mem: &MemTable,
         to: usize,
         runs: bool,
     ) -> std::io::Result<Snapshot> {
+        match self.extended(mem, to, runs) {
+            Err(_) if self.arena.spent() => self.again(mem).extended(mem, to, runs),
+            done => done,
+        }
+    }
+
+    fn extended(&self, mem: &MemTable, to: usize, runs: bool) -> std::io::Result<Snapshot> {
         debug_assert!(
             self.live_len > 0 || self.ents.is_empty(),
             "an extension is of live runs; a frozen table's own is a base"
