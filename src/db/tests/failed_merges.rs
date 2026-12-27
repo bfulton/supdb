@@ -1134,8 +1134,8 @@ fn planned_again_after_a_while(name: &str, partitioned: bool, o: Options) {
 /// given to a neighbour, so that the slot names a later id than the file's.
 /// Given away, the next open took the file for the output of a merge whose
 /// slot is lost, and refused the store.
-#[cfg(target_os = "linux")]
 #[test]
+#[cfg(target_os = "linux")]
 fn a_failed_merges_output_that_stands_refuses_no_open() {
     let d = scratch("stands");
     // No unlink is tried again in this life.
@@ -1174,11 +1174,7 @@ fn a_failed_merges_output_that_stands_refuses_no_open() {
         .push((d.clone(), word, 1));
     db.hold_merge_landing(false);
     db.settle().expect_err("the landing's failure answered");
-    assert_eq!(
-        strays(&db),
-        std::slice::from_ref(&last),
-        "premise: the one refused"
-    );
+    assert_eq!(strays(&db), [&*last], "premise: the one refused");
     assert_eq!(db.stats().unlinks_owed, 1, "kept, to be tried again");
     db.flush().unwrap();
     for k in from..1000 {
