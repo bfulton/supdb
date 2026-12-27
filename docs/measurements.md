@@ -1095,49 +1095,50 @@ at `49db8b5`.
 ### Beside LMDB and RocksDB at four times the bound
 
 Ten million keys of 116 bytes are 1.16 GB, 4.3 times a bound of 256 MiB. The
-suite's values are half a repeated phrase, which the compact form compresses,
-so the comparison is made twice: at those values, and at values that do not
-compress (`--compress 0`). Each cell is supdb over the comparator, the
-geometric mean of three rounds, above one where supdb is ahead; for the p99 it
-is the comparator's latency over ours.
+suite's values are half a repeated phrase, which the compact form compresses, so
+the comparison is made twice: at those values, and at values that do not
+compress (`--compress 0`). Each cell is supdb over the comparator, the geometric
+mean of six rounds in two sittings, above one where supdb is ahead; for the p99
+it is the comparator's latency over ours.
 
 | | LMDB | RocksDB | RocksDB, LZ4 | LMDB, `--compress 0` | RocksDB, `--compress 0` | RocksDB, LZ4, `--compress 0` |
 |---|---|---|---|---|---|---|
-| Point reads, 1 thread | 0.94 | 1.02 | 1.03 | 1.02 | 1.16 | 1.17 |
-| Point reads, 2 threads | 1.01 | 1.18 | 1.14 | 1.03 | 1.20 | 1.26 |
-| Point reads, 3 threads | 1.06 | 1.32 | 1.27 | 1.02 | 1.25 | 1.27 |
-| Point read p99 | 0.85 | 0.72 | 0.87 | 0.96 | 0.83 | 0.85 |
-| Scans of 100, 1 thread | 1.46 | 1.60 | 1.52 | 1.21 | 1.34 | 1.37 |
-| Scans of 100, 2 threads | 1.80 | 1.85 | 1.82 | 2.54 | 2.59 | 2.74 |
-| Scans of 100, 3 threads | 1.79 | 1.82 | 1.79 | 2.35 | 2.49 | 2.46 |
-| Mix A, hot keys adjacent | 2.96 | 1.70 | 1.68 | 3.34 | 1.62 | 1.78 |
-| Mix B, hot keys adjacent | 1.15 | 1.50 | 1.56 | 1.20 | 1.48 | 1.45 |
-| Mix C, hot keys adjacent | 1.18 | 1.47 | 1.57 | 1.06 | 1.43 | 1.37 |
-| Mix D, uniform | 0.98 | 1.41 | 1.62 | 1.02 | 1.38 | 1.36 |
-| Mix E, hot keys adjacent | 1.25 | 4.84 | 5.01 | 1.17 | 4.40 | 4.21 |
-| Mix F, hot keys adjacent | 1.60 | 1.57 | 1.62 | 1.70 | 1.50 | 1.66 |
-| Mix A | 2.95 | 1.58 | 1.65 | 2.78 | 1.39 | 1.53 |
-| Mix B | 1.07 | 1.41 | 1.58 | 1.16 | 1.35 | 1.59 |
-| Mix C | 0.99 | 1.44 | 1.57 | 1.03 | 1.50 | 1.70 |
-| Mix D | 1.22 | 1.44 | 1.60 | 1.08 | 1.45 | 1.43 |
-| Mix E | 1.09 | 1.62 | 1.68 | 1.05 | 1.56 | 1.61 |
-| Mix F | 1.90 | 1.60 | 1.66 | 1.54 | 1.44 | 1.53 |
+| Point reads, 1 thread | 0.90 | 1.39 | 1.32 | 1.01 | 1.45 | 1.45 |
+| Point reads, 2 threads | 1.02 | 1.75 | 1.63 | 1.01 | 1.65 | 1.68 |
+| Point reads, 3 threads | 1.06 | 1.91 | 1.70 | 1.00 | 1.70 | 1.70 |
+| Point read p99 | 1.03 | 1.28 | 1.23 | 0.95 | 1.18 | 1.25 |
+| Scans of 100, 1 thread | 1.49 | 1.30 | 1.27 | 1.18 | 0.90 | 0.97 |
+| Scans of 100, 2 threads | 1.82 | 1.53 | 1.45 | 2.43 | 1.97 | 1.95 |
+| Scans of 100, 3 threads | 1.78 | 1.49 | 1.36 | 2.38 | 1.89 | 1.91 |
+| Mix A, hot keys adjacent | 3.52 | 1.80 | 1.69 | 3.55 | 1.76 | 1.77 |
+| Mix B, hot keys adjacent | 1.31 | 1.79 | 1.72 | 1.27 | 1.69 | 1.75 |
+| Mix C, hot keys adjacent | 1.12 | 1.58 | 1.56 | 1.17 | 1.66 | 1.72 |
+| Mix D, uniform | 1.00 | 1.64 | 1.56 | 1.06 | 1.67 | 1.78 |
+| Mix E, hot keys adjacent | 1.19 | 3.28 | 3.50 | 1.20 | 3.35 | 3.26 |
+| Mix F, hot keys adjacent | 1.85 | 1.83 | 1.65 | 1.97 | 1.88 | 1.85 |
+| Mix A | 2.79 | 1.70 | 1.67 | 2.81 | 1.52 | 1.71 |
+| Mix B | 1.00 | 1.77 | 1.70 | 1.10 | 1.74 | 1.80 |
+| Mix C | 0.96 | 1.79 | 1.84 | 1.06 | 1.87 | 1.85 |
+| Mix D | 1.08 | 1.57 | 1.73 | 1.09 | 1.45 | 1.55 |
+| Mix E | 1.09 | 1.25 | 1.30 | 1.07 | 1.16 | 1.19 |
+| Mix F | 1.69 | 1.74 | 1.78 | 1.76 | 1.74 | 1.78 |
 
-The first pass of reads runs beside the form builds the load left: at the
-suite's values supdb reads 260 to 320 MB in the background during its
-one-thread pass, and its faults wait 56 to 64 µs against LMDB's 38 to 48. That
-pass's p99, and its rate beside LMDB at the suite's values, are behind for it
+The first pass of reads, on one thread, runs beside the form builds the load
+left. At the suite's values supdb reads 262 to 391 MB in the background during
+it, its faults wait 40 to 55 µs against LMDB's 28 to 36, and its rate is behind
+LMDB's in all six rounds. At values that do not compress it reads 473 to 603 MB
+there and is level, so the builds are not shown to be the whole cause
 (`ROADMAP.md`). A read takes fewer major faults than LMDB's at either value,
-0.78 and 0.81 against 0.84.
+0.78 and 0.80 against 0.84. The p99 is taken in a pass after it, and beside LMDB
+is resolved at neither value.
 
-Both RocksDB arms are here without a retired log kept to write over. The
-arms keep one, and run mix F faster for it ([the
-pairing](../bench/EVIDENCE.md#recycled-logs-under-a-memory-limit)).
+One-thread scans of values that do not compress are behind `rocksdb-tuned`'s in
+four rounds of six, from 0.67 to 1.18, which is not resolved.
 
 `sh bench/scripts/ooc.sh 268435456 --top 10000000 --bottom 10000000 --reps 3
 --arms supdb,lmdb-nordahead,rocksdb-tuned,rocksdb-tuned-lz4 --passes
 read,read-threaded,scan,scan-threaded,mixes,mixes-scrambled`, and with
-`--compress 0`, at `f4ea9119`.
+`--compress 0`, each run twice, at `4b7543413`.
 
 ### Beside LMDB over random ids
 
