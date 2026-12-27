@@ -1154,7 +1154,9 @@ pub struct Input {
     /// landing while the next is still to come; an eager selector
     /// ([`ZSelect::set_eager`]) counts the settle from the last step this
     /// was set, since a build bought under a merge is one the landing
-    /// supersedes. The selector as shipped reads nothing of it.
+    /// supersedes, and so does the attach on the prediction
+    /// ([`ZSelect::set_attach_eager`]), whose reads count for nothing while
+    /// it is set.
     pub rewriting: bool,
     /// The interval's refaults are of records the block cache's copies keep
     /// out, and the forms are on the way to standing down for it. Rent is
