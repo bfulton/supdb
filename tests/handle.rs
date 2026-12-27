@@ -2235,7 +2235,7 @@ fn a_handle_at_an_older_commit_takes_no_order_that_goes_past_it() {
     // The budget has room for one handle's beside none: `at` and `other` are
     // claimed before any stand, and `merges` once `other`'s do.
     let mut db = Db::open(&dir, opts(tables + tables / 2)).expect("open");
-    let mut at = db.reader().expect("a handle");
+    let at = db.reader().expect("a handle");
     let other = db.reader().expect("a handle");
     scan_is(&other, &model, b"", usize::MAX, "by blocks");
     let refused = db.tables_held().1;
