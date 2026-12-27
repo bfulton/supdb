@@ -2094,3 +2094,84 @@ fn a_log_file_a_power_cut_left_empty_hands_the_place_to_the_next() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A power cut at a rotation of v0.1.0's: the header of the file to come
+/// reached the device in a file that had retired, and the renames that give it
+/// its name did not. The file is another's under any marker, the one this
+/// release writes at its first open of the store included, whose bound the
+/// header's id is at and the file's own is not: each open after a kill reads
+/// what was committed. So is one of a rotation of this release's, a header
+/// from under the bound in a file named past it. One whose header and name
+/// are both past it is refused.
+#[test]
+fn a_header_of_v0_1_0s_under_a_retired_files_name_opens_each_time() {
+    let dir = crate::scratch::path("old-rotation");
+    let _ = std::fs::remove_dir_all(&dir);
+    let o = || Options {
+        seal_rotates_wal: false,
+        recycle_wal: false,
+        ..opts()
+    };
+    vault::OLD_FORM.with(|o| o.set(true));
+    let mut db = Db::create(&dir, o()).unwrap();
+    db.rotate_wal().unwrap();
+    for c in 0..5 {
+        db.put(&key(c), &val(c));
+        db.commit().unwrap();
+    }
+    db.sync().unwrap();
+    let v = vault::under(&db.dir).unwrap();
+    let next = Db::wal_path(&db.dir, 2);
+    let (_, head) = Wal::begin(&next, 2, WAL_CHAINED, 0, vault::NO_LINK).unwrap();
+    let marker = v.old_marker(&vault::tests::cipher(9));
+    let first = v.real_dir().join("wal-00000000");
+    drop(v);
+    db.crash();
+    vault::OLD_FORM.with(|o| o.set(false));
+    let mut retired = std::fs::read(&first).unwrap_or_default();
+    retired.resize(retired.len().max(head.len()), 0);
+    retired[..head.len()].copy_from_slice(&head);
+    std::fs::write(dir.join(vault::MARKER), &marker).unwrap();
+    for life in 0..3 {
+        // The kill of the life before came ahead of the file's removal.
+        std::fs::write(&first, &retired).unwrap();
+        let mut db = Db::open(&dir, o()).unwrap_or_else(|e| panic!("life {life}: {e}"));
+        holds(&db, 5 + life).unwrap_or_else(|e| panic!("life {life}: {e}"));
+        db.put(&key(5 + life), &val(5 + life));
+        db.commit().unwrap();
+        db.sync().unwrap();
+        db.crash();
+    }
+    let db = Db::open(&dir, o()).unwrap();
+    let v = vault::under(&db.dir).unwrap();
+    assert_eq!(v.log_bound(), 2, "premise: the files 0 and 1 were v0.1.0's");
+    let said = |of: u64, id: u64| {
+        let kind = WAL_CHAINED | WAL_PAGED;
+        let mut head = WAL_HEAD_SEALED_V2.to_vec();
+        head.push(kind);
+        head.extend_from_slice(&of.to_le_bytes());
+        head.extend_from_slice(v.log_begin_v2(of, kind).unwrap().1.bytes());
+        match Wal::sealed(&v, id, &head) {
+            Ok(Sealed::Open(..)) => "its own",
+            Ok(Sealed::Another) => "another's",
+            Ok(Sealed::Torn) => "torn",
+            Err(e) if e.to_string().contains("another history of the store") => "refused",
+            Err(e) => panic!("{of} under {id}: {e}"),
+        }
+    };
+    let pairs = [(1, 1), (2, 0), (1, 3), (2, 2), (2, 3), (3, 2)];
+    assert_eq!(
+        pairs.map(|(of, id)| said(of, id)),
+        [
+            "its own",
+            "another's",
+            "another's",
+            "refused",
+            "refused",
+            "refused"
+        ]
+    );
+    drop(v);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}

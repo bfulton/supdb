@@ -1486,11 +1486,14 @@ impl Wal {
         // by this release cannot be: every file begun since is of this
         // layout (`vault::Vault::log_bound`), and one of the old form there
         // is a file of another history, which holds no link to be checked.
+        // By the id its header says and the one its name does: a power cut
+        // at a rotation leaves one without the other, the next file's header
+        // under a retired one's name, or a retired one's under the next's.
         #[cfg(all(test, target_os = "linux"))]
         let bound = !vault::OLD_FORM.with(|o| o.get());
         #[cfg(not(all(test, target_os = "linux")))]
         let bound = true;
-        if old && bound && of >= v.log_bound() {
+        if old && bound && of.min(id) >= v.log_bound() {
             return Err(err(&format!(
                 "refused: wal-{id:08} is a log file of v0.1.0's form, and this store has \
                  written only this release's form from wal-{:08} on: a file of another \

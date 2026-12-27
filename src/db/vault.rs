@@ -3242,6 +3242,17 @@ impl Vault {
         self.bound.load(Ordering::Relaxed)
     }
 
+    /// A test's: the marker v0.1.0 made of a store of this id and key.
+    #[cfg(all(test, feature = "cipher", target_os = "linux"))]
+    pub(crate) fn old_marker(&self, cipher: &StoreCipher) -> Vec<u8> {
+        let mut m = marker_head(cipher.key_id, &self.store_id, 0)[..MARKER_HEAD_V2].to_vec();
+        m[8..12].copy_from_slice(&MARKER_V2.to_le_bytes());
+        let wrap = cipher.master().unwrap().wrap(&self.store_key.0[..], &m);
+        m.extend_from_slice(&wrap.unwrap());
+        assert_eq!(m.len(), MARKER_LEN_V2);
+        m
+    }
+
     /// A test's: the marker's bound as v0.1.0's marker leaves it.
     #[cfg(all(test, feature = "cipher", target_os = "linux"))]
     pub(crate) fn unbounded(&self) {
