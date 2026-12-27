@@ -228,6 +228,9 @@ the open, and refuses a newer one by its version.
 - A power cut can keep the name of a log file and lose the one before it, where
   no sync had covered either. The store opened, and once the file before the
   gap was retired no open took it again, though every record was there.
+- An open after a power cut that kept the later of the two names a run of ordered
+  ingest had, and lost the first, takes the run by it, where it refused the store.
+  So under `SyncPolicy::EveryN` and `Explicit`, where no sync had covered either.
 - An open passes over a log file that a power cut left empty, where it refused
   the store.
 - A container's memory limit is found where the container sees its group at

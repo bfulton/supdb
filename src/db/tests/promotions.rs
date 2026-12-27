@@ -1308,3 +1308,145 @@ fn empty_partitions_are_made_one_whatever_their_links_answer() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// Every file of `from`, copied to `to`.
+fn copy_files(from: &Path, to: &Path) {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to).unwrap();
+    for n in vault::names(from).unwrap() {
+        // In one file a table's name is a row, and no file of the directory.
+        if from.join(&n).exists() {
+            std::fs::copy(from.join(&n), to.join(&n)).unwrap();
+        }
+    }
+}
+
+/// The files of `d` and their bytes.
+fn files(d: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let read = |e: std::fs::DirEntry| {
+        let name = e.file_name().into_string().unwrap();
+        (name, std::fs::read(e.path()).unwrap())
+    };
+    let all = std::fs::read_dir(d).unwrap();
+    all.map(|e| read(e.unwrap())).collect()
+}
+
+/// A run of ordered ingest that closed with its temp name behind no barrier,
+/// and a power cut that kept the later of its two names, its piece's: the open
+/// takes the run by it, as it takes one by its temp name, with what stands
+/// before the run and after it. An open that refuses the store for something
+/// else leaves the names as they were, and one that fell back past a slot it
+/// could not read, which may have named the piece, refuses the store.
+#[test]
+fn a_run_left_only_its_pieces_name_is_taken_by_it() {
+    let synced = [SyncPolicy::EveryN(u32::MAX), SyncPolicy::Explicit];
+    let shapes = [(false, false), (true, false), (false, true), (true, true)];
+    for (i, (below, above)) in shapes.into_iter().enumerate() {
+        for one_file in [false, true] {
+            let sync = synced[i % 2];
+            let what = format!("below {below}, above {above}, one file {one_file}, {sync:?}");
+            let d = crate::scratch::path(&format!("promote-lost-{i}-{one_file}"));
+            let c = crate::scratch::path(&format!("promote-lost-{i}-{one_file}-cut"));
+            let _ = std::fs::remove_dir_all(&d);
+            let o = Options {
+                one_file,
+                sync,
+                publish_in_background: false,
+                partition_on_flush: false,
+                drain_names_partition: false,
+                flush_schedules: false,
+                ..Options::default()
+            };
+            let mut db = Db::create(&d, o.clone()).unwrap();
+            let mut keys = 0;
+            let mut run = |db: &mut Db| {
+                for k in keys..keys + 200 {
+                    db.append(&key(k), b"v");
+                    if k % 100 == 99 {
+                        db.commit().unwrap();
+                    }
+                }
+                keys += 200;
+            };
+            if below {
+                run(&mut db);
+                db.flush().unwrap();
+                db.settle().unwrap();
+            }
+            let before = named(&d, false);
+            run(&mut db);
+            db.hold_seal_durable(true);
+            db.seal().unwrap();
+            let new = || {
+                let mut names = named(&d, false);
+                names.retain(|n| !before.contains(n));
+                names
+            };
+            crate::bytes::wait_for("the piece's name", || !new().is_empty());
+            if above {
+                run(&mut db);
+            }
+            let piece = new().remove(0);
+            copy_files(&d, &c);
+            db.hold_seal_durable(false);
+            db.settle().unwrap();
+            let opens = |c: &Path, how: &str| {
+                for again in [false, true] {
+                    let db = Db::open(c, o.clone())
+                        .unwrap_or_else(|e| panic!("{what}, {how}, again {again}: {e}"));
+                    let mut got = Vec::new();
+                    db.scan(b"", usize::MAX, |k, v| {
+                        got.push((k.to_vec(), v.to_vec()));
+                    })
+                    .unwrap();
+                    let want = (0..keys).map(|k| (key(k), b"v".to_vec()));
+                    let n = got.len();
+                    assert!(
+                        got.into_iter().eq(want),
+                        "{what}, {how}, again {again}: {n}"
+                    );
+                    db.crash();
+                }
+            };
+            // The power cut's.
+            let tmp = Db::direct_tmp(&c, Db::name_id(&piece).unwrap());
+            std::fs::remove_file(&tmp).expect("premise: the run has both names");
+            assert!(c.join(&piece).exists(), "{what}, premise: {piece} a file");
+            let cut = files(&c);
+            let refused = |words: &str| {
+                let was = files(&c);
+                let e = Db::open(&c, o.clone()).err().expect(words).to_string();
+                assert!(e.contains(words), "{what}: {e}");
+                assert!(files(&c) == was, "{what}: a refusal changed the store");
+            };
+            if below && !one_file {
+                // A segment the slot names, cut short.
+                let bytes = &cut[&before[0]];
+                std::fs::write(c.join(&before[0]), &bytes[..bytes.len() / 2]).unwrap();
+                refused("it is truncated");
+                std::fs::write(c.join(&before[0]), bytes).unwrap();
+            }
+            opens(&c, "cut");
+            // The piece landed, its run's temp name retired, and the slot
+            // that names it damaged.
+            db.crash();
+            if !one_file {
+                copy_files(&d, &c);
+                assert!(!tmp.exists(), "{what}, premise: the temp name retired");
+                let (slots, _) = manifest_read_all(&c).unwrap();
+                assert!(slots[0].names.contains(&piece), "{what}, premise: named");
+                let at = c.join(MANIFEST_SLOTS[slots[0].slot]);
+                let whole = std::fs::read(&at).unwrap();
+                let mut bad = whole.clone();
+                bad.iter_mut().take(64).for_each(|b| *b ^= 0x5a);
+                std::fs::write(&at, bad).unwrap();
+                refused("holds keys nothing the slot names holds");
+                std::fs::write(&at, whole).unwrap();
+                opens(&c, "slot put back");
+            }
+            for d in [&d, &c] {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+}

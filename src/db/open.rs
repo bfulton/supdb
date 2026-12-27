@@ -1629,7 +1629,7 @@ impl Db {
                 listed.sort_unstable();
             }
         }
-        let on_disk: Vec<String> = listed
+        let mut on_disk: Vec<String> = listed
             .iter()
             .filter(|name| matches!(name_kind(name), Some((Named::Segment, _))))
             .cloned()
@@ -1680,8 +1680,15 @@ impl Db {
         }
         // And what it does not name, before the log is replayed, which an
         // open that refuses here would have done for nothing.
+        // The runs a power cut left by the names of their pieces alone have
+        // their temp names again behind it, until the open refuses the store.
+        let mut back = None;
         if held.is_none() {
-            Db::unnamed_refusals(dir, taken, sealed, &live, &on_disk, &listed)?;
+            let lost =
+                Db::unnamed_refusals(dir, taken, slot_fell_back, sealed, &live, &on_disk, &listed)?;
+            if !lost.is_empty() {
+                back = Some(Db::take_back(dir, lost, &mut on_disk, &mut listed)?);
+            }
         }
         // What the replay below would refuse, decided here, before the
         // open removes or writes anything: the log walked dry wherever
@@ -1966,6 +1973,9 @@ impl Db {
         }
         // From here the open removes and writes, and what is nobody's goes
         // first, but for what went ahead of the copies above.
+        if let Some(back) = back {
+            back.keep();
+        }
         if kept.is_empty() {
             vault::remove_temps(dir, nobodys.iter().copied())?;
         }

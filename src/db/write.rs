@@ -43,6 +43,26 @@ impl Drop for Leaving {
 /// it held any.
 const HEARD_MAX: usize = 16;
 
+/// The pieces an open renamed to their runs' temp names (`Db::take_back`),
+/// each with that name: named as they were found where the open refuses the
+/// store, which drops this.
+pub(super) struct TakenBack(Vec<(PathBuf, PathBuf)>);
+
+impl TakenBack {
+    /// The open has taken the store, and the runs keep their temp names.
+    pub(super) fn keep(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for TakenBack {
+    fn drop(&mut self) {
+        for (piece, tmp) in self.0.drain(..) {
+            let _ = vault::rename(&tmp, &piece);
+        }
+    }
+}
+
 impl Db {
     /// Buffered until `commit`; visible to this handle's reads immediately,
     /// so the writer reads its own writes.
@@ -643,18 +663,24 @@ impl Db {
     /// or a promotion's old name, and one that does not open is a file
     /// nothing reads. Not under a cipher, where an envelope no slot names
     /// has its key in no slot that can be read.
+    ///
+    /// Answers the pieces that are all a power cut left of the names of their
+    /// runs, for the open to take the runs by (`take_back`): with no slot
+    /// passed over (`fell_back`), nothing retired the temp name.
     pub(super) fn unnamed_refusals(
         dir: &Path,
         slot: &str,
+        fell_back: bool,
         sealed: u64,
         live: &[String],
         on_disk: &[String],
         listed: &[String],
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
+        let mut lost = Vec::new();
         let named = Among::of(live);
         let unnamed: Vec<&String> = on_disk.iter().filter(|n| !named.has(n)).collect();
         if unnamed.is_empty() {
-            return Ok(());
+            return Ok(lost);
         }
         let next_id = live
             .iter()
@@ -662,7 +688,7 @@ impl Db {
             .map(|i| i + 1)
             .max()
             .unwrap_or(0);
-        let runs: std::collections::HashSet<u64> =
+        let mut runs: std::collections::HashSet<u64> =
             listed.iter().filter_map(|n| Db::run_id(n)).collect();
         let covs: Vec<(u64, u64)> = listed.iter().filter_map(|n| Db::cov_range(n)).collect();
         let whole =
@@ -718,9 +744,20 @@ impl Db {
             // Nor is it refused where its run's range is noted (`write_cov`):
             // an open took the run into a piece of its own by then, and this
             // is a name from before it that the system would not remove.
+            //
+            // Nor where the open passed over no slot: the piece was named by
+            // none then, and its temp name retired by nobody. A run closes
+            // with that name behind no barrier where no sync by policy was
+            // due, and a filesystem may keep the later of two names it was
+            // told to sync neither of: the piece is the run.
             if end > sealed && run {
                 let noted = |s: u64| covs.iter().any(|&(a, b)| a <= s && s < b);
                 if runs.contains(&id) || run_start.is_some_and(noted) {
+                    continue;
+                }
+                if !fell_back {
+                    runs.insert(id);
+                    lost.push(u.to_string());
                     continue;
                 }
                 return Err(refused(format!(
@@ -783,7 +820,32 @@ impl Db {
                 }
             }
         }
-        Ok(())
+        Ok(lost)
+    }
+
+    /// Each of `pieces`, which are all that is left of the names of their
+    /// runs (`unnamed_refusals`), renamed to its run's temp name, in the
+    /// directory and in the open's listings of it: from here the store is what
+    /// a crash that kept that name leaves, and the walk of the history says
+    /// what of the run stands.
+    pub(super) fn take_back(
+        dir: &Path,
+        pieces: Vec<String>,
+        on_disk: &mut Vec<String>,
+        listed: &mut Vec<String>,
+    ) -> Result<TakenBack> {
+        let mut back = TakenBack(Vec::new());
+        for piece in pieces {
+            let id = Db::name_id(&piece).expect("a piece's name has its run's id");
+            let (from, tmp) = (dir.join(&piece), Db::direct_tmp(dir, id));
+            vault::rename(&from, &tmp)?;
+            back.0.push((from, tmp));
+            on_disk.retain(|n| *n != piece);
+            listed.retain(|n| *n != piece);
+            listed.push(format!("direct-{id:08}.tmp"));
+        }
+        listed.sort_unstable();
+        Ok(back)
     }
 
     /// The files of `dir` whose bytes an open trusts because it reads them,
