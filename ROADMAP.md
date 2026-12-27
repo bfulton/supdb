@@ -70,27 +70,29 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   file, and both opens read level with RocksDB's, growing with what the log
   holds and not with the store.
 - **The wait for the device at the reopening of a store that synced nothing.**
-  An open after a process's death writes what that process left of its log to the
-  device, reads it back (`vault::drop_pages`) and syncs it before it answers. A
-  store killed with nothing synced so reopens slower than it must. Sealing the
-  replayed table as the open ends, and resting nothing on the log until that
-  seal's slot lands, would take the wait out. What it has to keep: a commit an
-  earlier life synced is named by the life after it; a log file replayed so is
-  relied on by nothing again, and the log goes on in a new file; every word that
-  says a sync covered something starts from the sequence the slot covers or what
-  the walk found named, whichever is greater; the directory is fsynced before
-  the first slot; and a commit whose sync is due has the seal made before it logs
-  its batch. An open that takes a run, `SyncPolicy::Always` and a log too small
-  to be worth a segment keep today's step. Short of that, the wait can go behind
-  the replay, its verdict asked before anything the replay made is published or
-  removed. Reading the pages again cannot be spared on their being dirty: one
-  append dirties its whole folio, over bytes whose first write failed. The
-  extent map (`FIEMAP`) shows such a block as unwritten, but not one written over
-  in place. Done when `supdb-ingest:recover`, shuffled, reads no slower from ten
-  thousand keys to three hundred thousand than an open that takes the log from
-  the page cache, with a power cut at each step between the open and the slot,
-  and a changed bit in a synced commit's record refused after a life that synced
-  nothing.
+  An open after a process's death writes what that process left of its log to
+  the device, reads it back (`vault::drop_pages`) and syncs it before it
+  answers. A store killed with nothing synced so reopens slower than it must.
+  Sealing the replayed table as the open ends, and resting nothing on the log
+  until that seal's slot lands, would take the wait out. What it has to keep: a
+  commit an earlier life synced is named by the life after it; a log file
+  replayed so is relied on by nothing again, and the log goes on in a new file;
+  every word that says a sync covered something starts from the sequence the
+  slot covers or what the walk found named, whichever is greater; the directory
+  is fsynced before the first slot; and a commit whose sync is due has the seal
+  made before it logs its batch. An open that takes a run, `SyncPolicy::Always`
+  and a log too small to be worth a segment keep today's step. The log's syncs
+  are begun beside the manifest slots' own (`LogSyncs`), so what is left of the
+  wait is what they take past those, and the whole of it where no log file's
+  end shows the kill: a recycled one (`Options::recycle_wal`) whose last bytes
+  are still another file's, or one the kill cut a write into. Reading the pages
+  again cannot be spared on their being dirty: one append dirties its whole
+  folio, over bytes whose first write failed. The extent map (`FIEMAP`) shows
+  such a block as unwritten, but not one written over in place. Done when
+  `supdb-ingest:recover`, shuffled, reads no slower from ten thousand keys to
+  three hundred thousand than an open that takes the log from the page cache,
+  with a power cut at each step between the open and the slot, and a changed
+  bit in a synced commit's record refused after a life that synced nothing.
 - **The log read back at the reopening of a store that synced.** Under
   `SyncPolicy::Always` an open after a process's death writes back, drops and
   reads again a log that process had synced (`vault::from_device`): nothing
