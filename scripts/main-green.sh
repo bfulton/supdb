@@ -16,7 +16,8 @@
 # started against a base of their choosing gave none: against the head itself
 # a regression reads level. A request labelled `fixes-main` (a fix, a revert,
 # a noisy check fixed or deleted) merges over a red main, or main could never
-# turn green.
+# turn green. A status is posted as a request moves or a run ends, so one posted
+# before a run is run again stands until the next of either.
 #
 # `base` is the commit of the last green run, never the merge before: against
 # the merge before, a regression is red once and is then what the next merge
