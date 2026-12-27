@@ -4210,8 +4210,11 @@ impl Maint {
     /// `link_name` where a file stands at `new`: a name no live segment
     /// has is one `old`'s segment had before and whose unlink failed, since
     /// a name says its segment's id (`Maint::fold_ranges` gives a partition
-    /// back a range it had). That name is removed and the link made. Left
-    /// standing it refused the same step at every flush.
+    /// back a range it had). That name is removed and the link made; left
+    /// standing it refused the same step at every flush. Where the system
+    /// refuses the removal again, the name is not to be had, and the ranges
+    /// are merged as where no link is (`Linked::NoLinks`): no flush answers
+    /// an error for a name.
     #[cold]
     #[inline(never)]
     fn link_over_former(&self, old: &str, new: &str, e: std::io::Error) -> Result<vault::Linked> {
@@ -4220,8 +4223,11 @@ impl Maint {
         if self.segs().iter().any(live) {
             return Err(e);
         }
-        vault::remove_file(self.dir.join(new))?;
-        vault::hard_link(self.dir.join(old), self.dir.join(new))
+        let at = self.dir.join(new);
+        match vault::remove_file(&at) {
+            Ok(()) => vault::hard_link(self.dir.join(old), at),
+            Err(e) => Ok(vault::Linked::NoLinks(e)),
+        }
     }
 
     /// A promotion up to its publish: each segment linked under its new

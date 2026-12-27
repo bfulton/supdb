@@ -550,6 +550,90 @@ fn ranges_of_long_fences_are_given_away() {
     }
 }
 
+/// A partition whose range grows over an emptied neighbour's and is cut
+/// again at the next load asks for the name it had, and a file whose unlink
+/// was refused may stand there. While the system refuses that removal too,
+/// the load is merged and no flush answers an error; the file goes once the
+/// system lets it, and the store opens with every write.
+#[test]
+fn a_former_name_that_cannot_be_removed_fails_no_flush() {
+    let d = scratch("former");
+    let o = Options {
+        publish_in_background: false,
+        recycle_wal: false,
+        run_spare: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    let joins = |db: &mut Db, on: bool| {
+        db.with_maint(|m| {
+            m.r.opts.join_partitions = on;
+            let _op = m.op();
+            m.join_ranges(true)
+        })
+        .unwrap()
+    };
+    joins(&mut db, false);
+    let mut model = BTreeMap::new();
+    let mut load = |db: &mut Db, from: u32, round: u8| {
+        for i in from..from + 200 {
+            let k = format!("key-{i:06}").into_bytes();
+            db.put(&k, &[round; 8]);
+            model.insert(k, vec![round; 8]);
+        }
+        db.commit().unwrap();
+        db.flush()
+    };
+    let first = |db: &Db| {
+        let _op = db.op();
+        let s = &db.segs()[0];
+        (s.name.clone(), s.hi.clone())
+    };
+    load(&mut db, 0, 0).unwrap();
+    load(&mut db, 200, 0).unwrap();
+    assert_eq!(db.levels(), (2, 0), "premise");
+    let (closed, hi) = first(&db);
+    assert!(hi.is_some(), "premise: closed below the second");
+
+    // The range given back, and that name's unlink refused.
+    fail(&d, String::leak(closed.clone()), usize::MAX);
+    for i in 200..400 {
+        db.delete(format!("key-{i:06}").as_bytes());
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert!(joins(&mut db, true), "premise: a range given");
+    assert_eq!(db.levels(), (1, 0), "premise");
+    let (open, _) = first(&db);
+    assert_ne!(open, closed, "premise: renamed");
+    assert!(vault::exists(d.join(&closed)), "premise: it stands");
+
+    let refused = to_come(&d);
+    load(&mut db, 200, 1).unwrap();
+    db.settle().unwrap();
+    assert!(to_come(&d) < refused, "premise: asked again");
+    let whole = |db: &Db| {
+        let mut got = BTreeMap::new();
+        db.scan(b"", 1000, |k, v| {
+            got.insert(k.to_vec(), v.to_vec());
+        })
+        .unwrap();
+        got
+    };
+    assert!(whole(&db) == model, "beside the file");
+    UNLINK_FAILS.lock().unwrap().retain(|f| f.0 != d);
+    db.with_maint(|m| {
+        m.unlink_owed_at(std::time::Instant::now() + std::time::Duration::from_secs(3600));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(db.stats().unlinks_owed, 0, "still owed");
+    assert_eq!(retired_files(&db, &d), Vec::<String>::new());
+    db.close().unwrap();
+    opens_with(&d, &o, &model, "a former name").close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A run of ordered ingest whose piece was linked and which no slot named
 /// before the process died, and the system refuses the next open the removal
 /// of that link: the open takes the run into a piece of its own and its temp
