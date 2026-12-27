@@ -4316,6 +4316,8 @@ fn a_segment_two_waiting_states_hold_is_counted_with_one() {
     });
     let seg = replaced_seg(&mut db, 4000);
     let bytes = seg.file_bytes() as usize;
+    // As its merge left it: the states that held it have gone, and one took it.
+    seg.left.store(true, AtomicOrdering::Relaxed);
     hold_frees(&sh, true);
     let was = states_wait(&sh).0;
     {

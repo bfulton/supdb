@@ -1350,11 +1350,11 @@ impl Maint {
             .segs()
             .iter()
             .filter(|seg| {
-                let goes = among.has(&seg.name);
-                if goes {
-                    seg.left.store(true, AtomicOrdering::Relaxed);
+                let stays = !among.has(&seg.name);
+                if !stays {
+                    seg.leaves();
                 }
-                !goes
+                stays
             })
             .cloned()
             .collect();

@@ -301,6 +301,13 @@ impl Seg {
         )
     }
 
+    /// The merge that replaces it lands (`Seg::left`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn leaves(&self) {
+        self.left.store(true, AtomicOrdering::Relaxed);
+    }
+
     /// The segment's file, bytes of plaintext: what a cache that holds the
     /// file whole holds of it.
     pub(super) fn file_bytes(&self) -> u64 {
