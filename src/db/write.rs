@@ -3171,10 +3171,11 @@ impl Db {
     }
 
     /// The staged batch taken out of `mem`, the live table, where it lies
-    /// (`MemTable::unlink_staged`): false, and nothing changed, where the
+    /// (`MemTable::unlink_staged`): false, and the batch as it was, where the
     /// table's log cannot be given the room, or where a read under
     /// `Isolation::Dirty` that began before may hold the batch, which it
-    /// keeps to its end (`drop_unread`). A run is not dropped so: its
+    /// keeps to its end; every such read from here on is of the last commit
+    /// (`drop_unread`). A run is not dropped so: its
     /// entries lie as they are behind its cut, and such a read is held to
     /// those of its position. Nor is a shared table, which has no batch.
     fn drop_where_it_lies(&mut self, mem: &MemTable) -> bool {
@@ -3183,9 +3184,9 @@ impl Db {
         let dropped = drop_unread(
             &mem.dropping,
             || readers.reads_staged(mem.born),
-            || mem.unlink_staged(w),
+            || mem.unlink_staged(w).ok(),
         );
-        let Some(Ok(greatest)) = dropped else {
+        let Some(greatest) = dropped else {
             return false;
         };
         if greatest.is_some_and(|k| k == self.max_key.as_slice()) {

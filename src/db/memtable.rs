@@ -1369,7 +1369,7 @@ pub(super) struct MemTable {
     /// lies (`MemTable::unlink_staged`): set before it asks whether a read
     /// holds the batch (`drop_unread`), for a read under `Isolation::Dirty`
     /// that begins meanwhile, which is of the last commit
-    /// (`Reader::dirty_at`).
+    /// (`Reader::dirty_at`), and left set where the batch stays in the table.
     pub(super) dropping: crate::sync::AtomicBool,
     /// The log's length past the keys the last such batch put back, for a
     /// check of a checked build that met one (`Reader::batch_dropped_in`).
