@@ -225,6 +225,9 @@ the open, and refuses a newer one by its version.
 
 ### Fixed
 
+- A power cut can keep the name of a log file and lose the one before it, where
+  no sync had covered either. The store opened, and once the file before the
+  gap was retired no open took it again, though every record was there.
 - An open passes over a log file that a power cut left empty, where it refused
   the store.
 - A container's memory limit is found where the container sees its group at

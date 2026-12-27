@@ -362,3 +362,129 @@ fn a_sealed_slot_with_a_word_changed_is_refused_or_answers_as_before() {
 fn a_sealed_slot_in_one_file_with_a_word_changed_is_refused_or_answers_as_before() {
     every_word_changed(true, true);
 }
+
+/// A store whose log is left with file 0, none of id 1, and file 2, with
+/// `behind` commits in it: as a power cut leaves two names no sync had
+/// covered, the later kept, and, `synced` before it, as only a loss of the
+/// file itself does. `placed`, the slot is one a seal wrote over file 0. What
+/// four lives of it answer, each killed or closed.
+fn lives_over_a_hole(
+    sync: SyncPolicy,
+    sealed: bool,
+    behind: u32,
+    kill: bool,
+    placed: bool,
+    synced: bool,
+) -> std::result::Result<(), String> {
+    let opts = || Options {
+        sync,
+        seal_rotates_wal: false,
+        ..slot_opts(sealed, false)
+    };
+    let dir = crate::scratch::path(&format!(
+        "log-hole-{sync:?}-{sealed}-{behind}-{kill}-{placed}-{synced}"
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(&dir, opts()).unwrap();
+    let key = |k: u32| format!("k{k:03}").into_bytes();
+    let put = |db: &mut Db, k: u32| {
+        db.put(&key(k), &k.to_le_bytes());
+        db.commit().unwrap();
+    };
+    (0..3).for_each(|k| {
+        put(&mut db, k);
+        // The slot of a seal that leaves the log in the file it was in.
+        if placed && k == 1 {
+            db.flush().unwrap();
+            db.settle().unwrap();
+        }
+    });
+    db.rotate_wal().unwrap();
+    (3..5).for_each(|k| put(&mut db, k));
+    db.rotate_wal().unwrap();
+    (5..5 + behind).for_each(|k| put(&mut db, k));
+    if synced {
+        db.sync().unwrap();
+    }
+    let kept: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| !p.ends_with("LOCK") && !p.ends_with("wal-00000001"))
+        .map(|p| (p.clone(), std::fs::read(&p).unwrap()))
+        .collect();
+    db.crash();
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    kept.iter().for_each(|(p, b)| std::fs::write(p, b).unwrap());
+    let mut held = 3;
+    for life in 0..4 {
+        let mut db = Db::open(&dir, opts()).map_err(|e| format!("life {life}: {e}"))?;
+        let mut got = Vec::new();
+        db.scan(b"", usize::MAX, |k, v| got.push((k.to_vec(), v.to_vec())))
+            .map_err(|e| format!("life {life}: {e}"))?;
+        let want: Vec<_> = (0..held)
+            .map(|k| (key(k), k.to_le_bytes().to_vec()))
+            .collect();
+        if got != want {
+            return Err(format!("life {life}: {} of {held} commits", got.len()));
+        }
+        (held..held + 2).for_each(|k| put(&mut db, k));
+        held += 2;
+        // The first file retires behind the slot of the second life's seal.
+        if life > 0 {
+            db.flush().unwrap();
+            db.settle().unwrap();
+        }
+        db.sync().unwrap();
+        match kill {
+            true => db.crash(),
+            false => db.close().unwrap(),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// A power cut can keep the name of a log file and lose the one before it,
+/// where no sync had covered either: the log ends before the hole, and each
+/// life after goes on from there, the ones after the first file has retired
+/// too, whose slots need the file past the hole and not the one that never
+/// was. A file lost that a sync had covered is refused, whatever the policy.
+#[test]
+fn a_hole_in_the_logs_ids_is_no_file_a_slot_needs() {
+    let mut wrong = Vec::new();
+    for sync in [
+        SyncPolicy::Always,
+        SyncPolicy::EveryN(u32::MAX),
+        SyncPolicy::Explicit,
+    ] {
+        for sealed in [false, true] {
+            if sealed && !cfg!(feature = "cipher") {
+                continue;
+            }
+            for bits in 0..16u32 {
+                let [some, kill, placed, synced] = [1, 2, 4, 8].map(|b| bits & b != 0);
+                let always = matches!(sync, SyncPolicy::Always);
+                // Nothing written after the file was lost says that it held
+                // anything, but for a slot's place.
+                if synced && !some && !always && !(sealed && placed) {
+                    continue;
+                }
+                let behind = 2 * u32::from(some);
+                let said = lives_over_a_hole(sync, sealed, behind, kill, placed, synced);
+                let durable = synced || always;
+                let right = match &said {
+                    Ok(()) => !durable,
+                    Err(e) => durable && e.starts_with("life 0") && e.contains("missing"),
+                };
+                if !right {
+                    wrong.push(format!(
+                        "{sync:?}, sealed {sealed}, {behind} behind, kill {kill}, placed \
+                         {placed}, synced {synced}: {said:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

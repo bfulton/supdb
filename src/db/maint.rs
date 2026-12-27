@@ -2450,6 +2450,7 @@ impl Maint {
         // landing after it.
         self.retiring_wals
             .extend(wal.into_iter().map(|path| RetiringWal {
+                next: Db::wal_after(&path).unwrap_or(0),
                 path,
                 end: 0,
                 found: false,
@@ -2474,24 +2475,16 @@ impl Maint {
     /// one after another.
     pub(super) fn retire_covered(&mut self, covered: u64) {
         let _io = self.r.unlend();
-        for RetiringWal {
-            path: old,
-            end,
-            found,
-        } in std::mem::take(&mut self.retiring_wals)
-        {
-            if end > covered {
-                self.retiring_wals.push(RetiringWal {
-                    path: old,
-                    end,
-                    found,
-                });
+        for w in std::mem::take(&mut self.retiring_wals) {
+            if w.end > covered {
+                self.retiring_wals.push(w);
                 continue;
             }
+            let old = w.path;
             self.shared.note_retired(&old);
             // A file the open found before the live one is no spare
             // (`RetiringWal::found`).
-            if found {
+            if w.found {
                 self.unlink_retired(old);
                 continue;
             }
@@ -4585,12 +4578,10 @@ impl Maint {
             .retiring_wals
             .iter()
             .filter(|w| w.end <= covered)
-            .map(|w| &w.path);
-        for p in waiting.chain(also) {
-            if let Some(id) = Db::wal_id_of(p) {
-                self.needs_log = self.needs_log.max(id + 1);
-            }
-        }
+            .map(|w| w.next);
+        self.needs_log = waiting
+            .chain(also.iter().filter_map(|p| Db::wal_after(p)))
+            .fold(self.needs_log, u64::max);
         self.needs_log
     }
 

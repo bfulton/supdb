@@ -608,10 +608,10 @@ fn a_log_short_of_its_slots_place_opens_where_all_it_holds_is_covered() {
 
 /// What the open makes of each log file by the slot's place: the files
 /// before the place's are covered, that one is read from the place, and the
-/// ones after it whole, each the next of the one before. The place's own
-/// file alone may be gone, which the next is told; any other gap is a file
-/// of the history missing. No file is held to anything where the slot says
-/// no place.
+/// ones after it whole, each the next of the one before. Where the ids have
+/// a gap the file past it is told the one due, and with no link to tell it
+/// by the file is missing. No file is held to anything where the slot says no
+/// place.
 #[test]
 fn a_log_file_is_walked_by_where_the_slots_place_is() {
     let place = |exact: bool| vault::Place {
@@ -646,9 +646,9 @@ fn a_log_file_is_walked_by_where_the_slots_place_is() {
         }
         for prev in [None, Some(2), Some(3)] {
             assert_eq!(walk(prev, 4), (Ok("from"), begun(None)));
-            assert_eq!(walk(prev, 5), (Ok("whole"), begun(Some(4))));
-            let e = walk(prev, 6).0.unwrap_err();
-            assert!(e.contains("wal-00000004 is missing"), "{e}");
+            for id in [5, 6] {
+                assert_eq!(walk(prev, id), (Ok("whole"), begun(Some(4))));
+            }
         }
         assert_eq!(walk(Some(4), 5), (Ok("whole"), None));
         assert_eq!(walk(Some(7), 8), (Ok("whole"), None));
@@ -1624,6 +1624,35 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         ..after
     });
     walk(5, 12, None, &mut link).0.unwrap_err();
+    // Or past a file that is gone, whose records none of its own can name.
+    let mut link = Some(After {
+        gone: Some(4),
+        ..after
+    });
+    let e = walk(5, 12, None, &mut link).0.unwrap_err().to_string();
+    assert!(e.contains("wal-00000004 is missing"), "{e}");
+    // The file gone being the one the slot's place is in, of the old form as
+    // this is, the walk begins here, and the sequences alone say what it
+    // follows.
+    let mut link = Some(After {
+        gone: Some(4),
+        ..after
+    });
+    let mut applied = 0;
+    let walked = Wal::replay_view(
+        &held.dir().join("wal-00000005"),
+        &old(5, 12),
+        5,
+        12,
+        12,
+        true,
+        None,
+        &mut link,
+        &Default::default(),
+        |_, _, _, _| applied += 1,
+        |next, _| Ok(next),
+    );
+    assert_eq!((walked.unwrap().0, applied), (14, 1));
     drop(held);
     let _ = std::fs::remove_dir_all(&dir);
 }

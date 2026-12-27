@@ -2881,14 +2881,16 @@ impl Db {
         // memtable and the memtable is not durable. They retire at the
         // next seal, when a named segment covers them; each with the
         // sequence its records end below, which a slot covers before it
-        // says the file is not needed.
+        // says the file is not needed, and the file listed after it, which
+        // the slot says instead.
         let retiring: Vec<RetiringWal> = wal_ids
             .iter()
             .zip(&file_ends)
+            .zip(wal_ids.iter().skip(1))
             .rev()
-            .skip(1)
-            .map(|(&id, &end)| RetiringWal {
+            .map(|((&id, &end), &next)| RetiringWal {
                 path: Db::wal_path(dir, id),
+                next,
                 end,
                 found: true,
             })

@@ -1221,6 +1221,12 @@ pub(super) fn stands_in(have: u64, of: u64) -> bool {
 /// A log file waiting to retire (`Maint::retiring_wals`).
 pub(super) struct RetiringWal {
     pub(super) path: PathBuf,
+    /// The log file after it, which a slot needs once this one has retired:
+    /// the next id for a file this life closed, and for one the open found
+    /// the next it found. A power cut can keep the name of a file and lose
+    /// the one before it, where no sync had covered either, and a slot that
+    /// needed the lost one was refused at every open.
+    pub(super) next: u64,
     /// The sequence its records end below: zero for a seal's, which the
     /// slot its landing writes covers, and for a file the open left, where
     /// the open's walk ended it.
@@ -1411,8 +1417,8 @@ pub(super) struct Maint {
     /// open found it (`RetiringWal`). A slot says a file is not needed
     /// only once it covers that sequence (`slot_needs_log`).
     pub(super) retiring_wals: Vec<RetiringWal>,
-    /// The log file the next slot needs (`Manifest::needs_log`): one past
-    /// every log file that has retired or waits to behind a slot that
+    /// The log file the next slot needs (`Manifest::needs_log`): the one
+    /// after (`RetiringWal::next`) every log file that has retired or waits to behind a slot that
     /// covers its records, raised at each slot's write before the
     /// retirement that slot licenses (`slot_needs_log`). Left below one a
     /// slot licenses, an open after the retirement would refuse the store

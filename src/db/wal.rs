@@ -438,8 +438,9 @@ pub(super) struct After {
     /// that record, names it where no commit is missing.
     #[cfg(feature = "cipher")]
     pub(super) short: bool,
-    /// The file the slot's place is in, where it is gone: the next file is
-    /// then the first walked, and must have been begun at the place.
+    /// The file due next, where the log goes on at a later one: the slot's
+    /// place's own, gone, or one whose name a power cut took. The file it
+    /// goes on at holds the history alone where it was begun after the link.
     #[cfg(feature = "cipher")]
     pub(super) gone: Option<u64>,
 }
@@ -3327,7 +3328,7 @@ impl Wal {
             let mismatched = placed.is_none()
                 && match (follows, enc.link()) {
                     (Some(w), Some(h)) => w.link != h,
-                    (Some(w), None) => w.linked,
+                    (Some(w), None) => w.linked || w.gone.is_some() && !first,
                     (None, _) => false,
                 };
             if let Some(p) = placed {
@@ -3345,21 +3346,22 @@ impl Wal {
                     }
                 }
             }
-            if let Some(gone) = follows.and_then(|w| w.gone).filter(|_| mismatched) {
-                return Err(Wal::missing(gone, id));
-            }
             // A file begun after a record the place covers, which a power
             // cut took from behind the place (`After::short`): where no sync
             // covered the file before it none covered this one, whose header
             // the first would have chained, so the log ends here, as at any
-            // tail a cut took.
+            // tail a cut took. Nor did one cover a file between the two whose
+            // name the cut took (`After::gone`).
             if mismatched
                 && !first
                 && kind & !WAL_PAGED != WAL_CHAINED
-                && follows.is_some_and(|w| w.short)
+                && follows.is_some_and(|w| w.short || w.gone.is_some())
             {
                 *link = follows;
                 return Ok((from, file_end(head as u64), true));
+            }
+            if let Some(gone) = follows.and_then(|w| w.gone).filter(|_| mismatched) {
+                return Err(Wal::missing(gone, id));
             }
             let mut opened = enc.open_records(&buf, start, tag, &mut frames);
             // From a place on, every record follows the one before it, and
@@ -3505,10 +3507,12 @@ impl Wal {
     /// coming to it after `prev`, the file listed before it: a file before
     /// the place's is covered whole, the place's is read from the place and
     /// any after it whole, each held by `link` to the history before it.
-    /// From the place's file on the ids run without a gap: one is a file of
-    /// the history gone, and the open is refused, naming it. The place's
-    /// own file may be gone where a later slot covered what followed it
-    /// there: the next was then begun at the place (`After::gone`).
+    /// From the place's file on the ids run without a gap but where a power
+    /// cut kept a file's name and took that of the one before it, or a later
+    /// slot covered what followed the place in its own file, which retired:
+    /// `link` says which is gone (`After::gone`), and the replay, which reads
+    /// the header, whether the history ran through it. With no link to hold
+    /// the file to, the open is refused, naming the one gone.
     pub(super) fn walk_of(
         place: Option<vault::Place>,
         prev: Option<u64>,
@@ -3522,9 +3526,6 @@ impl Wal {
             return Ok(LogWalk::Covered);
         }
         let due = prev.filter(|&b| b >= p.id).map_or(p.id, |b| b + 1);
-        if id != due && (due != p.id || id != p.id + 1) {
-            return Err(Wal::missing(due, id));
-        }
         if due == p.id {
             *link = Some(After {
                 link: p.tag,
@@ -3533,8 +3534,15 @@ impl Wal {
                 #[cfg(feature = "cipher")]
                 short: !p.exact,
                 #[cfg(feature = "cipher")]
-                gone: (id != due).then_some(due),
+                gone: None,
             });
+        }
+        if id != due {
+            match link {
+                #[cfg(feature = "cipher")]
+                Some(w) => w.gone = Some(due),
+                _ => return Err(Wal::missing(due, id)),
+            }
         }
         Ok(if id == p.id {
             LogWalk::From(p)

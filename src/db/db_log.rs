@@ -201,6 +201,12 @@ impl Db {
         Db::log_id(p.file_name()?.to_str()?)
     }
 
+    /// The id of the log file after the one at `p`, which this life closed:
+    /// a rotation begins the next id.
+    pub(super) fn wal_after(p: &Path) -> Option<u64> {
+        Db::wal_id_of(p).map(|id| id + 1)
+    }
+
     /// The id in `name` where it is the name the store gives a file of that
     /// id: `prefix`, the id in eight digits or as many as it takes, and
     /// `suffix`. Any other spelling of an id, and any other end, is no file
