@@ -1416,8 +1416,11 @@ impl Db {
 
     /// The refusal of a run that would reach past the frame after it.
     #[cold]
-    fn run_too_long() -> std::io::Error {
-        err("a run of ordered ingest holds more records than the log leaves it numbers")
+    fn run_too_long(tmp: &Path) -> std::io::Error {
+        err(&format!(
+            "the run of ordered ingest in {} holds more records than the log leaves it numbers",
+            RunWalk::shown(tmp)
+        ))
     }
 
     /// The walk of run `id` the open made before it changed anything
@@ -1582,7 +1585,9 @@ impl Db {
                 }
                 // As `fill_runs` takes it.
                 match runs.remove(&next) {
-                    Some((len, ..)) if next + len > upto => return Err(Db::run_too_long()),
+                    Some((len, .., tmp)) if next + len > upto => {
+                        return Err(Db::run_too_long(&tmp))
+                    }
                     Some((len, ..)) if len > 0 => next += len,
                     _ => return Ok(next),
                 }
@@ -1676,7 +1681,7 @@ impl Db {
             let run = Db::run_walked(walks, id, &tmp)?;
             let end = next + run.len() as u64;
             if end > upto {
-                return Err(Db::run_too_long());
+                return Err(Db::run_too_long(&tmp));
             }
             // A run that holds no commit, removed durably before the store
             // takes a write: the log's frames take its numbers from here,

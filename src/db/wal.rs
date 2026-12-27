@@ -3618,9 +3618,9 @@ impl Wal {
     /// above `floor`: a sequence the files before this one already took,
     /// past what the slot covers, held again.
     #[cold]
-    pub(super) fn overlap(s: u64, from: u64) -> std::io::Error {
+    pub(super) fn overlap(id: u64, s: u64, from: u64) -> std::io::Error {
         err(&format!(
-            "refused: a log file holds a record of sequence {s}, which the files before it in \
+            "refused: wal-{id:08} holds a record of sequence {s}, which the files before it in \
              the log already hold, past what the manifest slot covers, up to {from}: the log \
              holds two histories of the store; nothing was removed"
         ))
@@ -3810,7 +3810,7 @@ impl Wal {
                             .iter()
                             .find(|&&(_, s, _, _, _, _)| s < from && s >= floor)
                         {
-                            return Err(Wal::overlap(s, from));
+                            return Err(Wal::overlap(id, s, from));
                         }
                     }
                     for &(_, s, _, _, _, _) in &batch {
