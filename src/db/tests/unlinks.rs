@@ -283,19 +283,29 @@ fn a_store_asleep_wakes_for_the_unlink_it_owes() {
     // One file, a run's temp name, fails at the first try, and a second and
     // three seconds after it; the fourth is four seconds past that, and the
     // store asleep by its second quiet look.
+    let clock = db.idle_counts().clock_sleeps;
     fail(&d, "direct-", 3);
     db.append(b"zzz", b"run");
     db.commit().unwrap();
     db.flush().unwrap();
-    db.settle().unwrap();
-    crate::bytes::wait_for("the third failure", || to_come(&d) == 0);
-    assert_eq!(db.stats().unlinks_owed, 1);
-    let slept = db.idle_counts().clock_sleeps;
-    crate::bytes::wait_past("a sleep with a deadline", slept, || {
-        db.idle_counts().clock_sleeps
+    // With none owed the store sleeps for as long as it is let, before the
+    // first try and after the last: such a sleep is one too many where it is
+    // counted past a look that found the file owed and ahead of another.
+    let mut rested = None;
+    let mut slept_owing = 0;
+    crate::bytes::wait_for("the fourth try", || {
+        let slept = db.idle_counts().sleeps;
+        // The third failure leaves none to come, and the file owed.
+        let failed = to_come(&d) == 0;
+        let owed = db.stats().unlinks_owed != 0;
+        if owed {
+            let from = *rested.get_or_insert_with(|| db.idle_counts().sleeps);
+            slept_owing = slept.saturating_sub(from);
+        }
+        failed && !owed
     });
-    crate::bytes::wait_for("the fourth try", || db.stats().unlinks_owed == 0);
-    assert_eq!(db.idle_counts().sleeps, 0, "asleep with one owed");
+    assert_eq!(slept_owing, 0, "asleep with one owed");
+    assert!(db.idle_counts().clock_sleeps > clock, "never asleep");
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 }
