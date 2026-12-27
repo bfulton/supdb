@@ -399,9 +399,7 @@ impl Maint {
         let _io = self.r.unlend();
         vault::names(&self.dir).map_or(true, |names| {
             names.iter().any(|n| {
-                matches!(name_kind(n), Some((Named::Segment, _)))
-                    && Db::name_id(n) > highest
-                    && !live.contains(n.as_str())
+                segment_id(n).is_some_and(|id| Some(id) > highest) && !live.contains(n.as_str())
             })
         })
     }

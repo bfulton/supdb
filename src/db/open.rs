@@ -2973,12 +2973,7 @@ impl Db {
             .iter()
             .map(|&(n, _)| n)
             .chain(empty_tmps.iter().map(|&(n, _)| n))
-            .chain(
-                listed
-                    .iter()
-                    .filter(|n| matches!(name_kind(n), Some((Named::Segment, _))))
-                    .filter_map(|n| Db::name_id(n)),
-            )
+            .chain(listed.iter().filter_map(|n| segment_id(n)))
             .max()
             .map_or(0, |n| n + 1);
         // The next run's id reserved and its file left to the segment

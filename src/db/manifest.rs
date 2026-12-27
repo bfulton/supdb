@@ -1271,6 +1271,15 @@ pub(super) fn name_kind(name: &str) -> Option<(Named, Option<u64>)> {
     fenced.then_some((Named::Segment, Some(numbered(id, 8)?)))
 }
 
+/// The id of the segment's file `name` is, where the store writes such a
+/// name (`name_kind`).
+pub(super) fn segment_id(name: &str) -> Option<u64> {
+    match name_kind(name) {
+        Some((Named::Segment, id)) => id,
+        _ => None,
+    }
+}
+
 /// The fields of a partition's or a piece's name: its kind, id, sequence
 /// and fences, each fence as the name holds it, in hex, where the name's
 /// numbers are as the writer makes them. Its fences are as `hex` writes
