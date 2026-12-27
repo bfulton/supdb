@@ -640,11 +640,6 @@ impl<const N: usize> Counts<N> {
 /// and the positions all of them are current to. Apart from the
 /// `Reader` that holds it because the writer's can be lent: see
 /// `FormsCell`.
-/// What a snapshot kept for the scans inside a scan's callback is of
-/// (`FormsState::nested_keys`): the state's generation, its live table by
-/// address, and how many of the table's entries the handle reads.
-pub(super) type NestedOf = (u64, usize, usize);
-
 pub(super) struct FormsState {
     /// PROTOTYPE: the block cache's table for each segment, by position
     /// in `segs`, made on first use and dropped whenever the segments
@@ -656,17 +651,22 @@ pub(super) struct FormsState {
     /// unsealed. Without this, every scan walked the whole memtable: the
     /// ext-kv scan phase spent 15 minutes a rep in that walk, twice -- once
     /// through the live table and once through the frozen one.
-    pub(super) scan_keys: std::cell::RefCell<Option<(u64, std::sync::Arc<Snapshot>)>>,
+    ///
+    /// Of the scans the block cache serves: one that merges its sources
+    /// walks `order`, and borrows this one for its walk, by which a scan
+    /// from inside its callback knows where it is (`Reader::scan_body`).
+    pub(super) scan_keys: HeldOrder,
+    /// The order the scans that merge their sources walk: the live table's
+    /// own (`TableOrder`), which this handle holds as it last took it, over
+    /// the frozen tables'.
+    pub(super) order: HeldOrder,
     /// Where a walk that stopped at its bytes goes on from
     /// (`Reader::scan_merged` under `STOPS`), until its caller takes it.
     pub(super) stopped: std::cell::Cell<Option<Vec<u8>>>,
-    /// The unsealed keys for a scan made from inside a scan's callback
-    /// (`Reader::scan_nested`), with the state's generation, its live
-    /// table and the entries of it the snapshot covers: an order of the
-    /// keys and nothing copied of their values, built at the first such
-    /// scan of a state as far as the handle reads it and taken by every
-    /// one after. Borrowed for a look and never across a callback.
-    pub(super) nested_keys: std::cell::RefCell<Option<(NestedOf, std::sync::Arc<Snapshot>)>>,
+    /// `order` for a scan made from inside a scan's callback
+    /// (`Reader::scan_nested`), which the scan it is inside may hold.
+    /// Borrowed for a look and never across a callback.
+    pub(super) nested_keys: HeldOrder,
     /// The refusal a snapshot's build met (`Reader::refresh_snapshot_to`),
     /// with `scan_keys` left empty for it: what the read that finds the
     /// cache empty answers.
@@ -952,10 +952,17 @@ pub(super) fn same_tables(
 }
 
 impl FormsState {
+    /// The orders held for the scans that merge let go of: they name a live
+    /// table that is not the store's any more, or entries cut from it.
+    pub(super) fn drop_orders(&self) {
+        *self.order.borrow_mut() = None;
+        *self.nested_keys.borrow_mut() = None;
+    }
     pub(super) fn new() -> FormsState {
         FormsState {
             tables: std::cell::RefCell::new(Vec::new()),
             scan_keys: std::cell::RefCell::new(None),
+            order: std::cell::RefCell::new(None),
             stopped: std::cell::Cell::new(None),
             nested_keys: std::cell::RefCell::new(None),
             snap_refused: std::cell::Cell::new(None),

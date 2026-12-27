@@ -681,6 +681,9 @@ pub(super) struct MemTable {
     /// The table's own sorted snapshots, once it is frozen; see
     /// `FrozenSnaps`.
     pub(super) snaps: FrozenSnaps,
+    /// The table's keys in order, for the scans that merge their sources;
+    /// see `TableOrder`.
+    pub(super) order: TableOrder,
     /// A table writers on several threads write at once
     /// (`Options::shared_writers`); `None` for the one writer's.
     pub(super) shared: Option<Box<SharedTable>>,
@@ -1460,6 +1463,17 @@ impl FrozenSnaps {
     /// The one with the chains where there is one.
     pub(super) fn best(&self) -> Option<std::sync::Arc<Snapshot>> {
         self.copied.get().or_else(|| self.sorted.get())
+    }
+
+    /// `own`, an order without the chains, set unless there is one: the one
+    /// that stands.
+    pub(super) fn set_sorted(&self, own: Snapshot) -> std::sync::Arc<Snapshot> {
+        let own = std::sync::Arc::new(own);
+        if self.sorted.set(own.clone()) {
+            own
+        } else {
+            self.sorted.get().expect("set by whoever won")
+        }
     }
 }
 
@@ -4682,6 +4696,7 @@ impl MemTable {
             retired: WriterOnly::new(Vec::new()),
             log: Slab::new(src(blocks::FOR_SLAB)),
             snaps: FrozenSnaps::new(),
+            order: TableOrder::new(),
             shared: shared.map(|(cap_bytes, _, _)| {
                 Box::new(SharedTable {
                     cap_bytes,
@@ -4935,6 +4950,7 @@ impl MemTable {
             retired: WriterOnly::new(Vec::new()),
             log: Slab::new(src(blocks::FOR_SLAB)),
             snaps: FrozenSnaps::new(),
+            order: TableOrder::new(),
             shared: None,
             records: false,
             rewrites: false,

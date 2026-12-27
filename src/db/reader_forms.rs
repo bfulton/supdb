@@ -7,6 +7,7 @@ impl Reader {
     /// The memtables of `st` noted as the ones this handle's upkeep is
     /// now current over; see `FormsState::over`.
     pub(super) fn note_over(&self, st: &State) {
+        self.fs().drop_orders();
         *self.fs().over.borrow_mut() = Some(SyncedOver {
             mem: std::sync::Arc::downgrade(&st.mem),
             frozen: st.frozen.iter().map(std::sync::Arc::downgrade).collect(),
@@ -1080,13 +1081,16 @@ impl Reader {
         to: usize,
         have: Option<std::sync::Arc<Snapshot>>,
     ) -> std::io::Result<std::sync::Arc<Snapshot>> {
-        // With no run of this state to carry, the frozen table's own
-        // snapshot is one -- of the frozen table and none of the live --
-        // and carrying it forward merges the live keys alone, where a
-        // build sorts the frozen table again with them.
+        // With no run of this state to carry, the order the merges have
+        // filed on the live table is one, as far as it goes: what a store
+        // scans by until its first partition. And with none, the frozen
+        // table's own snapshot is one -- of the frozen table and none of
+        // the live -- and carrying it forward merges the live keys alone,
+        // where a build sorts the frozen table again with them.
         let carry = have
-            .filter(|s| s.live_len <= to && s.side.is_empty() && s.fresh.is_empty())
+            .filter(|s| s.live_len <= to)
             .map(Ok)
+            .or_else(|| self.order_carried(to).transpose())
             .or_else(|| self.frozen_base().transpose())
             .transpose()?;
         let snap = match carry {
@@ -1103,9 +1107,36 @@ impl Reader {
         Ok(snap)
     }
 
+    /// The live table's order (`TableOrder`) as a snapshot of this state, in
+    /// one run and with nothing of any chain: none where no scan has filed
+    /// an entry, or one has filed past `to`.
+    fn order_carried(&self, to: usize) -> std::io::Result<Option<std::sync::Arc<Snapshot>>> {
+        if !self.opts.share_snapshot {
+            return Ok(None);
+        }
+        // The log's end before the order: see `Snapshot::extend`.
+        let log_at = self.log_end();
+        let Some(s) = self.mem().order.stands() else {
+            return Ok(None);
+        };
+        if s.covers() == 0 || s.covers() > to {
+            return Ok(None);
+        }
+        let s = if s.filed > 0 {
+            s.fold(true)
+        } else {
+            Snapshot::clone(&s)
+        };
+        Ok(Some(std::sync::Arc::new(Snapshot {
+            log_at,
+            ..s.with_bases(self.frozen_snapshots()?)
+        })))
+    }
+
     /// The frozen table's own snapshot (`FrozenSnaps`): the one whoever
-    /// sorted the table first set on it, and otherwise sorted here, alone,
-    /// by the build a scan would make, and set for whoever comes next.
+    /// sorted the table first set on it, and otherwise made here, from what
+    /// the scans filed while the table was live, and set for whoever comes
+    /// next (`TableOrder::whole`).
     pub(super) fn frozen_snapshot(
         &self,
         fr: &MemTable,
@@ -1114,23 +1145,19 @@ impl Reader {
             // Each its own, sorted from nothing: what those arms price.
             return Ok(std::sync::Arc::new(self.build_over(fr, fr.len())?));
         }
-        if let Some(s) = fr.snaps.best() {
-            return Ok(s);
+        match fr.snaps.best() {
+            Some(s) => Ok(s),
+            None => fr.order.whole(fr, &self.shared.frozen_sorts),
         }
-        let s = std::sync::Arc::new(self.build_over(fr, fr.len())?);
-        self.shared
-            .frozen_sorts
-            .fetch_add(1, AtomicOrdering::Relaxed);
-        let cell = if s.runs {
-            &fr.snaps.copied
-        } else {
-            &fr.snaps.sorted
-        };
-        Ok(if cell.set(s.clone()) {
-            s
-        } else {
-            cell.get().expect("set by whoever won")
-        })
+    }
+
+    /// The frozen tables' own snapshots, oldest first: the bases of a
+    /// snapshot of this state.
+    pub(super) fn frozen_snapshots(&self) -> std::io::Result<Vec<std::sync::Arc<Snapshot>>> {
+        self.frozen()
+            .iter()
+            .map(|fr| self.frozen_snapshot(fr))
+            .collect()
     }
 
     /// A snapshot of no live entry over the frozen tables' own, the
@@ -1141,11 +1168,7 @@ impl Reader {
         if !self.opts.share_snapshot || self.frozen().is_empty() {
             return Ok(None);
         }
-        let bases: Vec<std::sync::Arc<Snapshot>> = self
-            .frozen()
-            .iter()
-            .map(|fr| self.frozen_snapshot(fr))
-            .collect::<std::io::Result<_>>()?;
+        let bases = self.frozen_snapshots()?;
         let runs = bases.iter().all(|b| b.runs);
         Ok(Some(std::sync::Arc::new(Snapshot::over_bases(bases, runs))))
     }
@@ -1571,10 +1594,9 @@ impl Reader {
         }
     }
 
-    /// The forms taken back: the merge path's snapshot, which has filed
-    /// the keys created since it into side runs the block path does not
-    /// read, dropped with everything else, so the block path builds its
-    /// own from the memtables as they stand.
+    /// The forms taken back: everything of the block path's dropped as the
+    /// regime's start dropped it, so that it builds its own from the
+    /// memtables as they stand.
     pub(super) fn forms_off_leave(&self) {
         self.forms_drop_all();
         self.fs().forms_off.set(false);
@@ -1768,7 +1790,11 @@ impl Reader {
         }
         let st = self.state();
         let mem = self.mem();
-        if mem.log_len() != mem.committed_log() {
+        // Or inside a scan's callback, where the scan it is inside walks by
+        // the snapshot and the tables this would move (`scan_body`): the
+        // handle builds its own.
+        let inside = self.fs().scan_keys.try_borrow_mut().is_err();
+        if inside || mem.log_len() != mem.committed_log() {
             if self.opts.commit_forms() && self.fs().dirty_any.get() {
                 self.fs().publish_due.set(true);
             }
@@ -1785,7 +1811,7 @@ impl Reader {
         // published (`refresh_snapshot_to`): the handle's next read that
         // takes the cache answers the refusal.
         if self.segs().first().is_some_and(|s| s.level > 0) {
-            self.refresh_snapshot_to(st.gen, true, moved, true);
+            self.refresh_snapshot_to(st.gen, moved, true);
         }
         if !self.opts.commit_forms()
             || !self.fs().dirty_any.get()
@@ -2126,8 +2152,8 @@ impl Reader {
     /// The scan snapshot, current: what the scan preamble held inline
     /// before a commit needed the same. `gen` is the state's, `moved`
     /// whether the log or the state has moved since this handle looked.
-    pub(super) fn refresh_snapshot(&self, gen: u64, use_cache: bool, moved: bool) {
-        self.refresh_snapshot_to(gen, use_cache, moved, false)
+    pub(super) fn refresh_snapshot(&self, gen: u64, moved: bool) {
+        self.refresh_snapshot_to(gen, moved, false)
     }
 
     /// The error a snapshot's build was refused with, taken where a read
@@ -2187,14 +2213,8 @@ impl Reader {
     /// and the refusal kept, for the read that finds it empty to answer
     /// (`snapshot_refused`): a snapshot it had might not be current, and
     /// the read takes the cache in a test it makes already.
-    pub(super) fn refresh_snapshot_to(
-        &self,
-        gen: u64,
-        use_cache: bool,
-        moved: bool,
-        current: bool,
-    ) {
-        if let Err(e) = self.refresh_snapshot_try(gen, use_cache, moved, current) {
+    pub(super) fn refresh_snapshot_to(&self, gen: u64, moved: bool, current: bool) {
+        if let Err(e) = self.refresh_snapshot_try(gen, moved, current) {
             self.refuse_snapshot(e);
         }
     }
@@ -2212,7 +2232,6 @@ impl Reader {
     pub(super) fn refresh_snapshot_try(
         &self,
         gen: u64,
-        use_cache: bool,
         moved: bool,
         current: bool,
     ) -> std::io::Result<()> {
@@ -2235,15 +2254,6 @@ impl Reader {
                 return Ok(());
             }
         }
-        // What a snapshot may lack before it is worth building again:
-        // the keys created since it was built, against the keys it has.
-        let behind = |held: usize, added: usize| {
-            if use_cache {
-                added > held.max(4096)
-            } else {
-                added > (held / 8).max(4096)
-            }
-        };
         // A snapshot of this state holds a base for each frozen table it
         // has, or none: a landing that retires one trims its base where
         // the snapshot stands (`Reader::snapshot_stands`, `rebase_tables`), and a
@@ -2257,36 +2267,16 @@ impl Reader {
         );
         let mut stale = current || switch || cache.as_ref().is_none_or(|(g, _)| *g != gen);
         if !stale {
+            // What a snapshot may lack before it is worth building again:
+            // the keys created since it was built, against the keys it has.
             let held = cache.as_ref().map_or(0, |(_, s)| s.len());
             let added = self.fs().snap_added.borrow().len();
-            stale = behind(held, added);
+            stale = added > held.max(4096);
         }
         if !stale && moved {
             // The log moved and the seal's snapshot is published: the
             // switch above asks only when nothing moved.
             stale = self.seal_snapshot_ahead(gen, cache.as_ref());
-        }
-        if !stale && !use_cache {
-            let (_, snap) = cache.as_mut().expect("not stale");
-            let added = self.fs().snap_added.borrow();
-            if added.len() > snap.filed {
-                // The keys added are the entries past the snapshot's end,
-                // every one of them and in the order they were made (the
-                // list's making below).
-                let slots = snap.live_len + snap.filed..snap.live_len + added.len();
-                debug_assert!(
-                    slots
-                        .clone()
-                        .eq(added[snap.filed..].iter().map(|&s| s as usize)),
-                    "the keys added are not the entries past the snapshot"
-                );
-                // A snapshot this handle adopted is shared, and filing
-                // its own keys into it is the handle's business alone:
-                // the copy is taken here and not by every reader.
-                let snap = std::sync::Arc::make_mut(snap);
-                snap.file(self.mem(), slots)?;
-                snap.filed = added.len();
-            }
         }
         if stale {
             let live_len = self.mem_len();
@@ -2705,7 +2695,7 @@ impl Reader {
         if self.abandon_forms() {
             return Ok(());
         }
-        self.refresh_snapshot(gen, true, moved);
+        self.refresh_snapshot(gen, moved);
         {
             let cache = self.fs().scan_keys.borrow();
             let Some((_, unsealed)) = cache.as_ref() else {

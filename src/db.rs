@@ -114,6 +114,7 @@ mod merge;
 mod modes;
 mod open;
 mod options;
+mod order;
 mod reader_enter;
 mod reader_forms;
 mod reader_get;
@@ -142,6 +143,7 @@ pub use memtable::*;
 pub use merge::*;
 pub use modes::*;
 pub use options::*;
+use order::*;
 use reader_enter::*;
 pub(crate) use segment::*;
 pub(crate) use segment_work::*;
@@ -573,6 +575,10 @@ mod snap_arena;
 #[cfg(test)]
 #[path = "db/tests/snap_runs.rs"]
 mod snap_runs;
+
+#[cfg(test)]
+#[path = "db/tests/table_order.rs"]
+mod table_order;
 
 #[cfg(all(test, target_os = "linux", feature = "cipher"))]
 #[path = "db/tests/cipher_looks.rs"]

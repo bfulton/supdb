@@ -388,10 +388,25 @@ fn stood_down(name: &str, o: Options) {
         "the loaded store's scans built no block: the test has nothing to see go"
     );
     let r = db.reader().unwrap();
+    // The block tables another handle holds, its own or taken of the
+    // writer's as they were published.
+    let idle = db.reader().unwrap();
+    let tables = || -> u64 {
+        let census = idle.memory_census();
+        let of = |name: &str| census.iter().find(|(n, _)| n == name).map_or(0, |c| c.1);
+        of("tab_tables")
+    };
+    idle.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+    assert!(tables() > 0, "a handle's scan holds no block table");
     let (k, v) = (key(3), b"asks".to_vec());
     write(&mut db, || r.put(&k, &v));
     model.insert(k, v);
     assert!(db.sharing());
+    // The handle's go at its first scan over the shared table, which walks
+    // none of them: a stretch of shared writes has no end they wait for.
+    idle.scan(b"", 1, kv(&mut |_, _| {})).unwrap();
+    assert_eq!(tables(), 0, "a handle's tables stood over a shared one");
+    drop(idle);
     assert_eq!(
         db.block_cache_bytes(),
         0,

@@ -877,7 +877,8 @@ impl Db {
             // its order on it (`FrozenSnaps`), and the seal takes that once
             // it holds every entry: an entry it lacked would be a key the
             // segment never wrote, so a short one is sorted past.
-            let have = mem.snaps.best().filter(|h| {
+            let have = mem.snaps.best().or_else(|| mem.order.whole_apart(&mem));
+            let have = have.filter(|h| {
                 let whole = h.ents.len() == mem.len() && h.side.is_empty() && h.fresh.is_empty();
                 debug_assert!(
                     whole,
@@ -1983,6 +1984,7 @@ impl Db {
             // rebuilt it, and six hundred inserts between a seal and
             // that scan were enough to index past the map.
             *self.fs().scan_keys.borrow_mut() = None;
+            self.fs().drop_orders();
             self.fs().snap_added.borrow_mut().clear();
             self.fs().snap_stale.borrow_mut().clear();
             self.drop_blocks_for(5);

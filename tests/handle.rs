@@ -1880,3 +1880,319 @@ fn a_dirty_read_walked_on_past_the_writers_work_leaves_the_move_right() {
     // The premise: walks went on building blocks after their callbacks.
     assert!(built_past > 0, "no read built a block after its callback");
 }
+
+/// What a store holds, key by key, one value a key.
+type Kept = std::collections::BTreeMap<Vec<u8>, Vec<u8>>;
+
+/// The scan of `limit` keys from `from` through `r`, held to `want`.
+fn scan_is(r: &Reader, want: &Kept, from: &[u8], limit: usize, what: &str) {
+    let mut got = Rows::new();
+    let n = r
+        .scan(
+            from,
+            limit,
+            kv(&mut |k, v| got.push((k.to_vec(), v.to_vec()))),
+        )
+        .expect("scan");
+    let want: Rows = want
+        .range(from.to_vec()..)
+        .take(limit)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let at = got.iter().zip(&want).position(|(g, w)| g != w);
+    let at = at.unwrap_or(got.len().min(want.len()));
+    assert!(
+        n == want.len() && got == want,
+        "{what}: {n} keys from {from:?}, {limit} at most, for {}: at {at} {:?}, for {:?}",
+        want.len(),
+        got.get(at),
+        want.get(at)
+    );
+}
+
+/// A handle made from inside a scan of the writer's own reads the store,
+/// and the scan it was made inside goes on as if it had not been.
+///
+/// A claim publishes the writer's forms for the handle to adopt, and first
+/// brings the writer's snapshot of the unsealed keys to its last commit:
+/// the snapshot the scan it was made inside walked by, which stopped the
+/// process ("RefCell already borrowed") in every store with a partition and
+/// the block cache.
+#[test]
+fn a_handle_made_inside_the_writers_scan_reads_the_store() {
+    let all = Call::Scan(b"".to_vec(), usize::MAX);
+    for shape in shapes() {
+        let mut db = shape.build("claimed-inside");
+        for round in 0..2 {
+            let what = format!("{}, round {round}", shape.name);
+            let committed = whole(&db, Isolation::Latest);
+            let staged = whole(&db, Isolation::Dirty);
+            for outer in calls(shape.keys) {
+                let want = outer.expect(&db);
+                let mut made = Vec::new();
+                let got = outer.run(&db, Some(&[0, 3]), &mut || {
+                    let r = db.reader().expect("a handle");
+                    same(&all.plain(&r), &committed, &format!("{what}: made inside"));
+                    made.push(r);
+                });
+                same(&got, &want, &format!("{what}: {outer:?} made in"));
+                for r in &made {
+                    same(&all.plain(r), &committed, &format!("{what}: kept past it"));
+                }
+            }
+            same(
+                &all.plain(&db),
+                &staged,
+                &format!("{what}: the writer after"),
+            );
+            // And after a commit, whose publish the claims put off.
+            write_round(&mut db, shape.keys, round, false);
+        }
+    }
+}
+
+/// A store of handles that scan by merging its sources, over which many
+/// handles ask one order of the live table's keys: a commit's keys are
+/// sorted once, by the first scan past it, whatever number of handles scan
+/// after it, and the store holds one copy of the order and of the keys.
+///
+/// Every handle sorted them for itself and kept a copy of its own: at a
+/// hundred thousand unsealed keys and sixty-four handles, two hundred
+/// megabytes of copies of one order.
+#[test]
+fn a_commits_keys_are_sorted_once_for_every_handle() {
+    let dir = common::scratch("handle-one-order");
+    let mut db = Db::create(
+        &dir,
+        Options {
+            scan_block_cache: false,
+            ..common::options()
+        },
+    )
+    .expect("create");
+    let mut model = Kept::new();
+    let put = |db: &mut Db, model: &mut Kept, i: usize| {
+        let k = key(i * 7_919 % 100_003);
+        db.put(&k, b"v");
+        model.insert(k, b"v".to_vec());
+    };
+    for i in 0..20_000 {
+        put(&mut db, &mut model, i);
+    }
+    db.commit().expect("commit");
+    let handles: Vec<Reader> = (0..16).map(|_| db.reader().expect("a handle")).collect();
+    let held = |db: &Db, handles: &[Reader]| -> u64 {
+        let mut bytes = 0;
+        for r in handles.iter().chain([&**db]) {
+            // What the handle holds and the table does not: the runs and
+            // the keys are counted for the first that is asked of them.
+            let census: std::collections::BTreeMap<String, u64> =
+                r.memory_census().into_iter().collect();
+            let of = |name: &str| census.get(name).copied().unwrap_or(0);
+            bytes = bytes.max(of("snap_fs_cap") + of("snap_tables_cap"));
+        }
+        bytes
+    };
+    for r in &handles {
+        scan_is(r, &model, &key(500), 20, "the first scan of a handle");
+    }
+    assert_eq!(db.snapshot_builds(), 1, "one sort for sixteen handles");
+    let one = held(&db, &handles);
+    for round in 1..=60 {
+        for i in 0..50 {
+            put(&mut db, &mut model, 20_000 + round * 50 + i);
+        }
+        db.commit().expect("commit");
+        for (n, r) in handles.iter().enumerate() {
+            let from = key((round * 1_013 + n * 6_007) % 100_003);
+            scan_is(r, &model, &from, 20, "a scan past a commit");
+        }
+        assert_eq!(
+            (db.snapshot_builds(), db.snapshot_extends()),
+            (1, round as u64),
+            "a commit's keys filed once for sixteen handles"
+        );
+    }
+    let now = held(&db, &handles);
+    assert!(
+        now < one * 2,
+        "a handle holds {now} bytes of order after sixty commits, {one} at the first"
+    );
+    for r in &handles {
+        scan_is(r, &model, b"", usize::MAX, "every key");
+    }
+    drop(handles);
+    db.close().expect("close");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Handles each at a commit of its own, or reading what is staged, scan by
+/// the one order the live table has: each scan answers its own commit's
+/// keys, however far past it the order was filed for another handle, by a
+/// few keys or by thousands, and whatever batches were dropped since; over
+/// a hashed table and over the table of an ordered run, whose entries a
+/// scan may not be handed past its commit.
+#[test]
+fn handles_at_commits_of_their_own_scan_by_one_order() {
+    for (name, ordered, seal_bytes) in [
+        ("hashed", false, 256 << 20),
+        ("hashed, sealing", false, 200 << 10),
+        ("an ordered run", true, 256 << 20),
+        ("ordered runs, sealing", true, 200 << 10),
+    ] {
+        let dir = common::scratch("handle-own-commits");
+        let mut db = Db::create(
+            &dir,
+            Options {
+                scan_block_cache: false,
+                seal_bytes,
+                ..common::options()
+            },
+        )
+        .expect("create");
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rng = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 8) as usize % n
+        };
+        let mut committed = std::sync::Arc::new(Kept::new());
+        // Each handle with the commit it is held at, where it is.
+        type Held = Option<std::sync::Arc<Kept>>;
+        let mut handles: Vec<(Reader, Held)> = (0..6)
+            .map(|_| (db.reader().expect("a handle"), None))
+            .collect();
+        let dirty = db.reader().expect("a handle");
+        dirty.set_isolation(Isolation::Dirty);
+        let (mut next, mut far, mut runs) = (0usize, 0usize, 0usize);
+        for round in 0..60 {
+            let what = format!("{name}, round {round}");
+            let mut staged = Kept::clone(&committed);
+            for part in 0..2 {
+                for _ in 0..[1, 9, 300, 3_000][rng(4)] {
+                    let k = if ordered {
+                        next += 1 + rng(3);
+                        format!("k{next:09}").into_bytes()
+                    } else {
+                        format!("k{:09}", rng(400_000)).into_bytes()
+                    };
+                    let v = format!("{round}-{part}").into_bytes();
+                    if ordered {
+                        // A run takes appends of keys past its last.
+                        db.append(&k, &v);
+                        staged.insert(k, v);
+                    } else if rng(9) == 0 {
+                        db.delete(&k);
+                        staged.remove(&k);
+                    } else {
+                        db.put(&k, &v);
+                        staged.insert(k, v);
+                    }
+                }
+                runs += db.run_synced_bytes().is_some() as usize;
+                // Staged, with the last commit beside it.
+                let from = format!("k{:09}", rng(next.max(400_000))).into_bytes();
+                scan_is(&dirty, &staged, &from, 30, &format!("{what}: under dirty"));
+                scan_is(&db, &staged, &from, 30, &format!("{what}: the writer's"));
+                for (r, at) in &handles[rng(6)..] {
+                    let want = at.as_ref().unwrap_or(&committed);
+                    scan_is(r, want, &from, 30, &format!("{what}: beside the staged"));
+                }
+            }
+            if rng(6) == 0 {
+                db.rollback().expect("rollback");
+            } else {
+                db.commit().expect("commit");
+                committed = std::sync::Arc::new(staged);
+            }
+            for (r, at) in handles.iter_mut() {
+                match rng(12) {
+                    0 | 1 => {
+                        // A new one, where it holds one already.
+                        r.set_isolation(Isolation::Snapshot);
+                        *at = Some(committed.clone());
+                    }
+                    2 => {
+                        r.release();
+                        *at = None;
+                    }
+                    _ => {}
+                }
+                let want = at.as_ref().unwrap_or(&committed);
+                far = far.max(committed.len().saturating_sub(want.len()));
+                let (from, limit) = match rng(8) {
+                    0 => (Vec::new(), usize::MAX),
+                    n => (format!("k{:09}", rng(400_000)).into_bytes(), n * n * 9),
+                };
+                scan_is(r, want, &from, limit, &format!("{what}: a handle's"));
+            }
+        }
+        // The premises: handles far enough behind that what the order holds
+        // past them is cut, and the table of the kind the case names.
+        assert!(far > 4_096, "{name}: the furthest behind was {far} keys");
+        assert_eq!(runs > 30, ordered, "{name}: a run open at {runs} of 120");
+        drop((handles, dirty));
+        db.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The order the scans of a store with no partition yet filed on its live
+/// table is what the block cache's snapshot begins from once there is one:
+/// nothing is sorted again at the first partition, for the writer or for a
+/// handle, and each reads every key.
+#[test]
+fn the_first_partition_takes_up_the_order_the_merges_filed() {
+    let dir = common::scratch("handle-first-partition");
+    let mut db = Db::create(
+        &dir,
+        Options {
+            l0_trigger: 1,
+            ..common::options()
+        },
+    )
+    .expect("create");
+    let mut model = Kept::new();
+    let put = |db: &mut Db, model: &mut Kept, i: usize, v: &[u8]| {
+        db.put(&key(i), v);
+        model.insert(key(i), v.to_vec());
+    };
+    let r = db.reader().expect("a handle");
+    for i in 0..3_000 {
+        put(&mut db, &mut model, i * 7 % 3_000, b"sealed");
+    }
+    db.commit().expect("commit");
+    db.hold_seal_landing(true);
+    db.seal().expect("seal");
+    for i in 0..2_000 {
+        put(&mut db, &mut model, i * 11 % 6_000, b"live");
+    }
+    db.commit().expect("commit");
+    assert_eq!(db.levels(), (0, 0), "nothing has landed");
+    let from = [Vec::new(), key(1_500), key(5_990)];
+    for from in &from {
+        scan_is(&db, &model, from, 300, "the writer over two tables");
+        scan_is(&r, &model, from, 300, "a handle over two tables");
+    }
+    for i in 0..20 {
+        put(&mut db, &mut model, 6_000 + i, b"live, later");
+    }
+    db.commit().expect("commit");
+    scan_is(&r, &model, b"", usize::MAX, "a handle past a commit");
+    let builds = db.snapshot_builds();
+    db.hold_seal_landing(false);
+    db.settle().expect("settle");
+    assert!(db.levels().0 > 0, "a partition");
+    for (name, reader) in [("the writer", &*db), ("a handle", &r)] {
+        for from in &from {
+            scan_is(reader, &model, from, 300, &format!("{name}, partitioned"));
+        }
+        scan_is(reader, &model, b"", usize::MAX, name);
+    }
+    assert!(db.blocks_built().0 > 0, "the scans were the block cache's");
+    assert_eq!(db.snapshot_builds(), builds, "nothing was sorted again");
+    drop(r);
+    db.close().expect("close");
+    let _ = std::fs::remove_dir_all(&dir);
+}

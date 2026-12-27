@@ -2962,15 +2962,9 @@ impl Reader {
         self.shared
             .snap_lean_builds
             .fetch_add(1, AtomicOrdering::Relaxed);
-        // The arena's first block sized to what the build appends: the
-        // keys.
-        let arena = SnapArena::with_capacity(mem.key_bytes(), true, mem.block_pool());
-        let ents = Snapshot::ordered(&arena, mem, 0..n)?;
-        Ok(Snapshot {
-            arena: std::sync::Arc::new(arena),
-            ents: ents.into(),
-            ..Snapshot::default()
-        })
+        let mut snap = Snapshot::empty_of(mem);
+        snap.ents = Snapshot::ordered(&snap.arena, mem, 0..n)?.into();
+        Ok(snap)
     }
 
     /// The keys from `from` on, in key order, at most `limit` of them, each
@@ -3698,13 +3692,13 @@ impl Reader {
         // cache, the keys created since it was built are filed by block
         // and merged in when a block builds, until they outnumber the
         // snapshot; filed by block, what grows with their count is only
-        // the walk a new table makes over them. On the merge paths they
-        // are filed into the snapshot's side runs at each scan, until they
-        // reach an eighth of it, since a scan merges those runs over its
-        // whole length. Before this a write was a rebuild on those paths,
-        // and at thirty million keys ycsb-E made 2,500 of them over two
-        // million unsealed keys. The cache wants partitions to hang blocks
-        // on: before the first partitioning it stands aside.
+        // the walk a new table makes over them. The merge paths walk the
+        // tables' own orders (`TableOrder`), which the first scan past a
+        // commit files the commit's keys into. Before this a write was a
+        // rebuild on those paths, and at thirty million keys ycsb-E made
+        // 2,500 of them over two million unsealed keys. The cache wants
+        // partitions to hang blocks on: before the first partitioning it
+        // stands aside.
         // A partition an older release promoted with a record of no value
         // in it is walked by none of the paths that count its ranks
         // (`State::segs_bare`): the merges count the keys they hand over,
@@ -3748,54 +3742,49 @@ impl Reader {
         self.scan_tick(0, t);
         let t = self.tick_start();
         // A scan from inside a scan's callback: the scan it is inside
-        // holds the handle's snapshot until its walk ends (`cache` below),
-        // which is how this one knows, and walks by it and by the handle's
-        // tables, which nothing from here may then move, the log's read
-        // first. Asked by the borrow of the snapshot every scan takes, made
-        // before the log's read and as one that may write, where it fails
-        // for this one: by a test of its own, the question was five
-        // instructions a scan (`scripts/cost.sh`, read by instruction).
-        // The log's read can only drop the snapshot, and then answers that
-        // it has moved as well, so whether there is one is asked here.
+        // holds the handle's snapshot until its walk ends (`within`
+        // below), whichever it walks by, which is how this one knows, and
+        // walks by it and by the handle's tables, which nothing from here
+        // may then move, the log's read first. Asked by the borrow of the
+        // snapshot every scan takes, made before the log's read and as one
+        // that may write, where it fails for this one: by a test of its
+        // own, the question was five instructions a scan
+        // (`scripts/cost.sh`, read by instruction). The log's read can only
+        // drop the snapshot, and then answers that it has moved as well,
+        // so whether there is one is asked here.
         let Ok(keys) = self.fs().scan_keys.try_borrow_mut() else {
             return self.scan_nested_of::<F, STOPS>(from, limit, f);
         };
         let none = keys.is_none();
         drop(keys);
-        let moved = self.sync_log() || none;
-        // On the merge paths the keys created since the snapshot are filed
-        // into its side runs by the scan, from the list the log read
-        // keeps, and the log may have been read by another of this
-        // handle's operations since the last scan: a handle claimed
-        // (`publish_for_handle`) reads it to settle the forms and, with no
-        // partition to hang them on, refreshes nothing. So the scan asks
-        // whether the list has grown past what its snapshot has filed,
-        // never whether this call read the log: asked the second way, a
-        // writer whose store had no partition yet walked a snapshot short
-        // of every key created since a handle was claimed, in four seeds
-        // of the differential fuzz with the cache on in every seed.
-        let unfiled =
-            !use_cache
-                && self.fs().scan_keys.borrow().as_ref().is_some_and(|(g, s)| {
-                    *g == gen && self.fs().snap_added.borrow().len() > s.filed
-                });
-        let moved = moved || unfiled;
-        self.scan_tick(1, t);
-        // Before the snapshot moves, and for the counting merge (`STOPS`)
-        // too, which reads no table: the scan after it finds the log read
-        // and settles nothing (`moved`), and the tables it walks would be
-        // short of every write this one's look took from the log.
-        if (use_cache || STOPS) && moved {
+        if use_cache {
+            let moved = self.sync_log() || none;
+            self.scan_tick(1, t);
+            // Before the snapshot moves.
+            if moved {
+                let t = self.tick_start();
+                self.settle_pending()?;
+                self.scan_tick(2, t);
+            }
             let t = self.tick_start();
-            self.settle_pending()?;
-            self.scan_tick(2, t);
+            self.refresh_snapshot(gen, moved);
+            self.scan_tick(3, t);
+        } else if !self.order_stands(&self.fs().order) {
+            // A merge reads no log and moves nothing of what the block path
+            // keeps, which finds it as it left it.
+            self.refresh_merge()?;
+            self.scan_tick(3, t);
         }
-        let t = self.tick_start();
-        self.refresh_snapshot(gen, use_cache, moved);
-        self.scan_tick(3, t);
-        let cache = self.fs().scan_keys.borrow();
+        let within = self.fs().scan_keys.borrow();
+        let merged;
+        let held = if use_cache {
+            &within
+        } else {
+            merged = self.fs().order.borrow();
+            &merged
+        };
         // Empty only where the build was refused a block: its answer.
-        let Some((_, unsealed)) = cache.as_ref() else {
+        let Some((_, unsealed)) = held.as_ref() else {
             return Err(self.snapshot_refused());
         };
         let unsealed: &Snapshot = unsealed;
@@ -3919,26 +3908,18 @@ impl Reader {
         self.scan_nested(from, limit, STOPS, &mut f)
     }
 
-    /// The unsealed keys in order for `scan_nested`: the frozen tables'
-    /// and the live one's as far as this handle reads it, with no value
-    /// copied, so that nothing in it is ever behind a write -- each key's
-    /// values are read through its table under the handle's watermark.
-    /// Kept for the state, the table and the length it was built over,
-    /// and built again where any of the three has moved.
+    /// The unsealed keys in order for `scan_nested`, as a scan that merges
+    /// its sources takes them, held apart from what the scan this one is
+    /// inside holds: with no value copied, so that nothing in it is ever
+    /// behind a write -- each key's values are read through its table under
+    /// the handle's watermark.
     pub(super) fn nested_snapshot(&self) -> Result<std::sync::Arc<Snapshot>> {
-        let of: NestedOf = (
-            self.state().gen,
-            std::sync::Arc::as_ptr(self.mem()) as usize,
-            self.mem_len(),
-        );
-        if let Some((at, snap)) = self.fs().nested_keys.borrow().as_ref() {
-            if *at == of {
-                return Ok(snap.clone());
-            }
+        let held = &self.fs().nested_keys;
+        if !self.order_stands(held) {
+            self.refresh_order(held)?;
         }
-        let snap = std::sync::Arc::new(self.build_snapshot(of.2)?);
-        *self.fs().nested_keys.borrow_mut() = Some((of, snap.clone()));
-        Ok(snap)
+        let held = held.borrow();
+        Ok(held.as_ref().expect("refreshed above").1.clone())
     }
 
     /// PROTOTYPE: every cached block dropped, and the flag that says a
@@ -3968,8 +3949,6 @@ impl Reader {
             // A new state counts its own scans from zero, so the count
             // this handle last maintained at belongs to the old one.
             self.fs().scans_seen.set(0);
-            // The keys kept for scans inside a scan are the old state's.
-            *self.fs().nested_keys.borrow_mut() = None;
             if !stands {
                 self.fs().log_seen.set(0);
                 self.fs().snap_entries.set(0);

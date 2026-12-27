@@ -653,16 +653,17 @@ pub(super) struct Snapshot {
     /// snapshot rather than building its own reads it to know which of
     /// its logged slots the snapshot already has.
     pub(super) live_len: usize,
-    /// Keys created since the build, on the merge paths: filed here from
-    /// `snap_added` at each scan, in key order, so the snapshot outlives
-    /// a write. A rebuild after every write batch was the whole cost of
-    /// ycsb-E at thirty million keys without the block cache: 2,500
-    /// rebuilds over two million unsealed keys. `fresh` takes each
-    /// filing and is folded into `side` past a few hundred, so a filing
-    /// moves a few hundred entries and not every key filed so far.
+    /// Keys created since the build, on the merge paths: filed here by the
+    /// first scan past them, in key order, so the snapshot outlives a
+    /// write (`TableOrder`). A rebuild after every write batch was the
+    /// whole cost of ycsb-E at thirty million keys without the block cache:
+    /// 2,500 rebuilds over two million unsealed keys. `fresh` takes each
+    /// filing and is folded into `side` past a few hundred (`fold`), so a
+    /// filing moves a few hundred entries and not every key filed so far.
     pub(super) side: SnapRun,
     pub(super) fresh: SnapRun,
-    /// How many of `snap_added` are filed.
+    /// How many entries `side` and `fresh` hold: the live table's next
+    /// after the first `live_len`.
     pub(super) filed: usize,
     /// Where the main run's positions fall against a partition's block
     /// boundaries, by the partition's blob id. The main run is fixed
@@ -684,6 +685,10 @@ pub(super) const WALK_CUT: usize = 1 << (usize::BITS - 1);
 
 /// Entries a filing may leave in `fresh` before it is folded into `side`.
 pub(super) const SNAP_FRESH: usize = 256;
+
+/// Entries the folds of `fresh` may leave in `side` before a fold takes them
+/// into a main run that is short (`Snapshot::fold`).
+pub(super) const SNAP_SIDE: usize = 4096;
 
 /// The most keys put in order by comparing their prefix words rather than by
 /// a radix over them (`Snapshot::ordered`).
@@ -769,6 +774,35 @@ impl Snapshot {
             self.bases.iter().all(|b| b.runs)
         }
     }
+    /// A snapshot of `ents`, whose keys are in `arena`, and of nothing else.
+    /// Each field named, where a default's arena and bounds were allocated
+    /// to be dropped.
+    fn of(arena: std::sync::Arc<SnapArena>, runs: bool, ents: SnapRun) -> Snapshot {
+        Snapshot {
+            arena,
+            runs,
+            bases: Vec::new(),
+            ents,
+            log_at: 0,
+            live_len: 0,
+            side: SnapRun::default(),
+            fresh: SnapRun::default(),
+            filed: 0,
+            bounds: Default::default(),
+        }
+    }
+    /// A snapshot of none of `mem`'s entries, whose arena's first block is
+    /// sized to the keys the table holds.
+    pub(super) fn empty_of(mem: &MemTable) -> Snapshot {
+        let arena = SnapArena::with_capacity(mem.key_bytes(), true, mem.block_pool());
+        Snapshot::of(std::sync::Arc::new(arena), false, SnapRun::default())
+    }
+    /// How many of the live table's entries the snapshot holds, which are
+    /// the first ones: those of its main run, and those filed since.
+    #[inline(always)]
+    pub(super) fn covers(&self) -> usize {
+        self.live_len + self.filed
+    }
     /// This snapshot as its table's own, now that the table is frozen: the
     /// same run under the same bounds, with no live entry and no base. Only
     /// of one that holds every entry of the table and nothing filed.
@@ -778,11 +812,8 @@ impl Snapshot {
             "a frozen table's own is one run"
         );
         Snapshot {
-            arena: self.arena.clone(),
-            runs: self.runs,
-            ents: self.ents.clone(),
             bounds: self.bounds.clone(),
-            ..Snapshot::default()
+            ..Snapshot::of(self.arena.clone(), self.runs, self.ents.clone())
         }
     }
     /// This snapshot's live runs over `bases`, the frozen tables' own,
@@ -1057,22 +1088,120 @@ impl Snapshot {
         }
         Ok(recs.iter().map(entry).collect())
     }
-    /// File the live memtable's entries `slots`, created since the build,
-    /// as a sorted run: put in order (`ordered`), merged into `fresh`, and
-    /// `fresh` folded into `side` once it holds more than `SNAP_FRESH`. A
-    /// block the arena cannot be given is the error, with nothing filed.
+    /// The live table's entries `slots`, the ones after those this snapshot
+    /// holds, put in order (`ordered`) and filed: merged into `fresh`, or
+    /// made the main run of a snapshot that holds none. A block the arena
+    /// cannot be given is the error, with nothing filed.
     pub(super) fn file(
         &mut self,
         mem: &MemTable,
         slots: std::ops::Range<usize>,
     ) -> std::io::Result<()> {
+        debug_assert_eq!(slots.start, self.covers(), "an entry is filed once");
+        let n = slots.len();
         let batch = Snapshot::ordered(&self.arena, mem, slots)?;
-        self.fresh = self.merged(&self.fresh, &batch).into();
-        if self.fresh.len() > SNAP_FRESH {
-            self.side = self.merged(&self.side, &self.fresh).into();
-            self.fresh = SnapRun::default();
+        if self.covers() == 0 {
+            self.ents = batch.into();
+            self.live_len = n;
+            self.bounds = Default::default();
+            return Ok(());
         }
+        self.fresh = self.merged(&self.fresh, &batch).into();
+        self.filed += n;
         Ok(())
+    }
+    /// Whether enough has been filed that the runs are due to be folded
+    /// together (`fold`).
+    pub(super) fn wants_fold(&self) -> bool {
+        self.fresh.len() > SNAP_FRESH
+    }
+    /// This snapshot with `fresh` folded into `side`; and with all that was
+    /// filed folded into the main run, once it is an eighth of it, since a
+    /// scan merges the runs over its whole length, or where `whole` asks it.
+    /// So a filing moves a few hundred entries, a fold of those the keys
+    /// filed since the main run was made, and the main run is made again
+    /// each time it has grown by an eighth.
+    pub(super) fn fold(&self, whole: bool) -> Snapshot {
+        let mut out = self.clone();
+        let filed = self.merged(&self.side, &self.fresh);
+        out.fresh = SnapRun::default();
+        if whole || filed.len() > (self.ents.len() / 8).max(SNAP_SIDE) {
+            out.ents = self.merged(&self.ents, &filed).into();
+            out.side = SnapRun::default();
+            out.live_len = self.covers();
+            out.filed = 0;
+            out.bounds = Default::default();
+        } else {
+            out.side = filed.into();
+        }
+        out
+    }
+    /// `now` with this fold of an earlier version of it in place of the runs
+    /// folded: the entries filed since stay filed. None where `now` has a
+    /// main run past everything in the fold.
+    pub(super) fn carried_to(
+        self: &std::sync::Arc<Snapshot>,
+        now: &Snapshot,
+    ) -> Option<std::sync::Arc<Snapshot>> {
+        let n = self.covers();
+        if now.covers() == n {
+            return Some(self.clone());
+        }
+        if now.live_len > n {
+            return None;
+        }
+        debug_assert!(
+            now.side.iter().all(|e| (e.slot as usize) < n),
+            "one fold of an order at a time"
+        );
+        let since: Vec<SnapKey> = now
+            .fresh
+            .iter()
+            .filter(|e| e.slot as usize >= n)
+            .copied()
+            .collect();
+        debug_assert_eq!(since.len(), now.covers() - n, "what was filed since");
+        let mut out = Snapshot::clone(self);
+        out.filed = now.covers() - out.live_len;
+        out.fresh = since.into();
+        Some(std::sync::Arc::new(out))
+    }
+    /// This snapshot with every entry of `mem`, which nothing writes any
+    /// more, in its main run.
+    pub(super) fn brought_to_the_end(
+        self: std::sync::Arc<Snapshot>,
+        mem: &MemTable,
+    ) -> std::io::Result<std::sync::Arc<Snapshot>> {
+        let mut out = self;
+        let (from, n) = (out.covers(), mem.len());
+        if from < n {
+            std::sync::Arc::make_mut(&mut out).file(mem, from..n)?;
+        }
+        if out.filed > 0 {
+            out = std::sync::Arc::new(out.fold(true));
+        }
+        Ok(out)
+    }
+    /// This snapshot with the live table's first `n` entries and no more.
+    pub(super) fn cut_to(&self, n: usize) -> Snapshot {
+        let kept = |run: &SnapRun| -> SnapRun {
+            let kept: Vec<SnapKey> = run
+                .iter()
+                .filter(|e| (e.slot as usize) < n)
+                .copied()
+                .collect();
+            kept.into()
+        };
+        let mut out = self.clone();
+        if n < self.live_len {
+            out.ents = kept(&self.ents);
+            out.live_len = n;
+            out.bounds = Default::default();
+        }
+        out.side = kept(&self.side);
+        out.fresh = kept(&self.fresh);
+        out.filed = n - out.live_len;
+        out
     }
     /// This snapshot with the live slots from where it stops up to `to`
     /// folded in: their keys and runs appended to the shared arena, that
@@ -1138,13 +1267,10 @@ impl Snapshot {
             }
         }
         Ok(Snapshot {
-            arena: self.arena.clone(),
-            runs,
             bases: self.bases.clone(),
-            ents: ents.into(),
             log_at,
             live_len: to,
-            ..Snapshot::default()
+            ..Snapshot::of(self.arena.clone(), runs, ents.into())
         })
     }
 

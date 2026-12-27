@@ -1,0 +1,367 @@
+use super::snap_runs::{keys, rng, Written};
+use super::*;
+
+/// The keys a scan would take from `s`, with the entry of each, by the walk
+/// a scan makes.
+fn walked(s: &Snapshot) -> Vec<(Vec<u8>, u32)> {
+    let mut at = s.cursor(b"");
+    let mut out = Vec::new();
+    while let Some((k, u)) = s.peek(at) {
+        out.push((k.to_vec(), u.mem));
+        s.advance(&mut at);
+    }
+    out
+}
+
+/// The entries of `s`'s runs.
+fn entries(s: &Snapshot) -> usize {
+    s.ents.len() + s.side.len() + s.fresh.len()
+}
+
+/// `s` holds the table's first `n` entries and no other, each once and in
+/// key order.
+fn holds(s: &Snapshot, t: &Written, n: usize, what: &str) {
+    assert_eq!(s.covers(), n, "{what}: the entries held");
+    assert_eq!(entries(s), n, "{what}: the runs' entries");
+    assert!(walked(s) == t.sorted(0..n), "{what}: {n} entries in order");
+}
+
+/// The order of a table, filed by `file` where it is short.
+fn reach(
+    t: &Written,
+    n: usize,
+    mine: Option<&std::sync::Arc<Snapshot>>,
+) -> std::sync::Arc<Snapshot> {
+    let file = |s: &mut std::sync::Arc<Snapshot>| {
+        let from = s.covers();
+        if from < n {
+            std::sync::Arc::make_mut(s).file(&t.mem, from..n)?;
+        }
+        Ok(())
+    };
+    t.mem
+        .order
+        .reach(&t.mem, n, mine, false, file)
+        .unwrap()
+        .expect("waited for")
+}
+
+/// Every way an order comes to be holds the entries it says it does, in the
+/// order a plain sort puts them: filed in batches of any size, its runs
+/// folded or not, a fold taken into what was filed beside it, cut back to a
+/// commit before its end and filed on from there.
+#[test]
+fn an_order_holds_what_a_plain_sort_does_however_it_was_made() {
+    let mut rng = rng();
+    let t = Written::new();
+    for k in keys(9_000, &mut rng) {
+        t.put(&k);
+    }
+    for round in 0..40 {
+        let mut s = Snapshot::empty_of(&t.mem);
+        let mut n = 0;
+        let mut most_side = 0;
+        while n < 9_000 {
+            let batch = [1, 2, 7, 60, 300, 2_500][(rng() % 6) as usize];
+            let to = (n + 1 + rng() as usize % batch).min(9_000);
+            s.file(&t.mem, n..to).unwrap();
+            n = to;
+            match rng() % 8 {
+                0..=3 if s.wants_fold() => s = s.fold(false),
+                4 => s = s.fold(true),
+                // A fold with a filing beside it.
+                5 | 6 if s.wants_fold() && n < 9_000 => {
+                    let folded = std::sync::Arc::new(s.fold(false));
+                    for _ in 0..1 + rng() % 3 {
+                        let to = (n + 1 + rng() as usize % 300).min(9_000);
+                        if n < to {
+                            s.file(&t.mem, n..to).unwrap();
+                            n = to;
+                        }
+                    }
+                    let now = folded.carried_to(&s).expect("a filing leaves the main run");
+                    holds(&folded, &t, folded.covers(), "the fold");
+                    s = Snapshot::clone(&now);
+                }
+                7 if n > 10 => {
+                    let to = n - rng() as usize % (n / 2);
+                    let cut = s.cut_to(to);
+                    holds(&s, &t, n, "what a cut was made of");
+                    s = cut;
+                    n = to;
+                }
+                _ => {}
+            }
+            most_side = most_side.max(s.side.len());
+            holds(&s, &t, n, &format!("round {round}"));
+        }
+        assert!(most_side > 0, "round {round}: a fold into the side run");
+        let whole = std::sync::Arc::new(s).brought_to_the_end(&t.mem).unwrap();
+        assert!(whole.side.is_empty() && whole.fresh.is_empty(), "one run");
+        holds(&whole, &t, 9_000, "brought to the end");
+    }
+}
+
+/// A fold leaves the main run as it is until what was filed is an eighth of
+/// it, and the version folded as it was: a scan in the middle of it walks on.
+#[test]
+fn a_fold_makes_the_main_run_again_only_as_it_grows() {
+    let mut rng = rng();
+    let t = Written::new();
+    for k in keys(60_000, &mut rng) {
+        t.put(&k);
+    }
+    let mut s = Snapshot::empty_of(&t.mem);
+    s.file(&t.mem, 0..50_000).unwrap();
+    assert_eq!((s.live_len, s.filed), (50_000, 0), "the first filing");
+    let (mut n, mut made, mut folds) = (50_000, 0, 0);
+    while n < 60_000 {
+        s.file(&t.mem, n..n + 100).unwrap();
+        n += 100;
+        if s.wants_fold() {
+            let was = s.clone();
+            let folded = s.fold(false);
+            folds += 1;
+            assert!(folded.fresh.is_empty());
+            if folded.live_len > was.live_len {
+                made += 1;
+                assert!(folded.side.is_empty() && folded.filed == 0);
+                assert!(folded.live_len - was.live_len > was.live_len / 8);
+            } else {
+                assert!(
+                    std::ptr::eq(&folded.ents[..], &was.ents[..]),
+                    "the main run is the one it was"
+                );
+            }
+            holds(&was, &t, n, "the version folded");
+            s = folded;
+        }
+    }
+    assert_eq!((made, folds), (1, 33), "main runs made, of the folds");
+    holds(&s, &t, 60_000, "the end");
+}
+
+/// One filing serves whoever comes after it: the first to ask for a commit's
+/// entries files them, once, and the rest take the order it made, as does
+/// one who asks for fewer.
+#[test]
+fn the_first_to_need_a_commits_entries_files_them_for_all() {
+    let t = Written::new();
+    for i in 0..3_000 {
+        t.put(format!("{:05}", i * 7_919 % 3_000).as_bytes());
+    }
+    let filed = std::cell::Cell::new(0);
+    let ask = |n: usize| {
+        let file = |s: &mut std::sync::Arc<Snapshot>| {
+            let from = s.covers();
+            if from < n {
+                filed.set(filed.get() + n - from);
+                std::sync::Arc::make_mut(s).file(&t.mem, from..n)?;
+            }
+            Ok(())
+        };
+        let s = t.mem.order.reach(&t.mem, n, None, false, file).unwrap();
+        s.expect("waited for")
+    };
+    let first = ask(1_000);
+    for _ in 0..10 {
+        assert!(std::sync::Arc::ptr_eq(&first, &ask(1_000)), "the one made");
+    }
+    let mut last = first.clone();
+    for n in (1_010..=3_000).step_by(10) {
+        last = ask(n);
+        assert!(
+            std::sync::Arc::ptr_eq(&last.arena, &first.arena),
+            "one arena a table"
+        );
+        holds(&last, &t, n, "filed on");
+        assert_eq!(ask(n - 5).covers(), n, "and one who asks for fewer");
+    }
+    assert_eq!(filed.get(), 3_000, "each entry filed once");
+    holds(&first, &t, 1_000, "the first version, still held");
+    assert_eq!(last.covers(), 3_000);
+}
+
+/// A handle that has filed further than the table's order hands it what it
+/// has, once a commit covers all of it, and never before.
+#[test]
+fn a_longer_order_a_handle_made_becomes_the_tables() {
+    let mut rng = rng();
+    let t = Written::new();
+    for k in keys(2_000, &mut rng) {
+        t.put(&k);
+    }
+    let began = reach(&t, 500, None);
+    // What a handle that reads staged entries does, folds its own and all.
+    let mut mine = Snapshot::clone(&began);
+    mine.bases = vec![std::sync::Arc::new(Snapshot::empty_of(&t.mem))];
+    for n in (600..=1_200).step_by(100) {
+        mine.file(&t.mem, n - 100..n).unwrap();
+        if mine.wants_fold() {
+            mine = mine.fold(false);
+        }
+    }
+    let mine = std::sync::Arc::new(mine);
+    // A commit that covers less than it holds leaves it the handle's.
+    let short = reach(&t, 900, Some(&mine));
+    holds(&short, &t, 900, "a commit before its end");
+    let taken = reach(&t, 1_200, Some(&mine));
+    holds(&taken, &t, 1_200, "a commit at its end");
+    assert!(
+        std::ptr::eq(&taken.side[..], &mine.side[..]),
+        "taken, and not filed again"
+    );
+    assert!(
+        taken.bases.is_empty(),
+        "a table's order names no other table"
+    );
+    holds(
+        &reach(&t, 2_000, Some(&mine)),
+        &t,
+        2_000,
+        "filed on from it",
+    );
+}
+
+/// Handles on several threads over one table while a writer adds to it: each
+/// gets an order of at least the entries it asked for and of each entry
+/// below its end once, whatever filings and folds went on beside it, and a
+/// handle near enough to file for itself is never kept waiting.
+#[test]
+fn handles_on_several_threads_share_one_order() {
+    let mut rng = rng();
+    let t = Written::new();
+    for k in keys(40_000, &mut rng) {
+        t.put(&k);
+    }
+    let committed = std::sync::atomic::AtomicUsize::new(100);
+    let apart = std::sync::atomic::AtomicUsize::new(0);
+    let passes = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|threads| {
+        let handles = [(); 4].map(|_| {
+            threads.spawn(|| {
+                let mut mine: Option<std::sync::Arc<Snapshot>> = None;
+                loop {
+                    let n = committed.load(AtomicOrdering::Acquire);
+                    let file = |s: &mut std::sync::Arc<Snapshot>| {
+                        let from = s.covers();
+                        if from < n {
+                            std::sync::Arc::make_mut(s).file(&t.mem, from..n)?;
+                        }
+                        Ok(())
+                    };
+                    let near = mine.is_some();
+                    let got = t.mem.order.reach(&t.mem, n, mine.as_ref(), near, file);
+                    let got = got.unwrap().unwrap_or_else(|| {
+                        apart.fetch_add(1, AtomicOrdering::Relaxed);
+                        let mut s = mine.clone().expect("near");
+                        file(&mut s).unwrap();
+                        s
+                    });
+                    assert!(got.covers() >= n);
+                    assert_eq!(entries(&got), got.covers());
+                    let mut seen = vec![false; got.covers()];
+                    let mut at = got.cursor(b"");
+                    let mut last: Option<Vec<u8>> = None;
+                    while let Some((k, u)) = got.peek(at) {
+                        assert!(last.as_deref().is_none_or(|l| l < k), "in order");
+                        last = Some(k.to_vec());
+                        assert!(
+                            !std::mem::replace(&mut seen[u.mem as usize], true),
+                            "an entry twice"
+                        );
+                        got.advance(&mut at);
+                    }
+                    assert!(seen.iter().all(|&s| s), "every entry below its end");
+                    mine = Some(got);
+                    passes.fetch_add(1, AtomicOrdering::Relaxed);
+                    if n == 40_000 {
+                        break;
+                    }
+                }
+            })
+        });
+        let mut n = 100;
+        while n < 40_000 {
+            n = (n + 1 + rng() as usize % 400).min(40_000);
+            committed.store(n, AtomicOrdering::Release);
+            // Two passes a commit, so that most are met by more than one.
+            let until = passes.load(AtomicOrdering::Relaxed) + 2;
+            while n < 40_000 && passes.load(AtomicOrdering::Relaxed) < until {
+                assert!(!handles.iter().any(|h| h.is_finished()), "a handle fell");
+                std::thread::yield_now();
+            }
+        }
+    });
+    let last = reach(&t, 40_000, None);
+    holds(&last, &t, 40_000, "the end");
+    // How often is the machine's: the count is here to be read.
+    eprintln!("filed apart {}", apart.into_inner());
+}
+
+/// A frozen table's own order is what the scans filed while it was live,
+/// brought to the table's end and set once: for the first scan that needs it
+/// and every other, or for the segment work's thread where the scans filed
+/// at least half of the table.
+#[test]
+fn a_frozen_tables_order_is_made_of_what_the_scans_filed() {
+    for (filed, by_scan) in [
+        (0, true),
+        (10, true),
+        (700, true),
+        (0, false),
+        (400, false),
+        (600, false),
+        (1_000, false),
+    ] {
+        let mut rng = rng();
+        let t = Written::new();
+        for k in keys(1_000, &mut rng) {
+            t.put(&k);
+        }
+        let live = (filed > 0).then(|| reach(&t, filed, None));
+        let sorts = AtomicU64::new(0);
+        let what = format!("{filed} filed, by a scan {by_scan}");
+        let own = if by_scan {
+            let own = t.mem.order.whole(&t.mem, &sorts).unwrap();
+            assert_eq!(
+                sorts.load(AtomicOrdering::Relaxed),
+                (filed == 0) as u64,
+                "{what}: sorted from nothing"
+            );
+            own
+        } else {
+            let own = t.mem.order.whole_apart(&t.mem);
+            assert_eq!(own.is_some(), filed * 2 >= 1_000, "{what}: worth it");
+            let Some(own) = own else {
+                assert!(t.mem.snaps.best().is_none());
+                continue;
+            };
+            own
+        };
+        assert!(
+            own.side.is_empty() && own.fresh.is_empty(),
+            "{what}: one run"
+        );
+        assert_eq!((own.live_len, own.bases.len()), (0, 0), "{what}: a base");
+        let run: Vec<_> = own
+            .ents
+            .iter()
+            .map(|e| (own.key_of(e).to_vec(), e.slot))
+            .collect();
+        assert!(run == t.sorted(0..1_000), "{what}: every entry in order");
+        if let Some(live) = &live {
+            assert!(
+                std::sync::Arc::ptr_eq(&own.arena, &live.arena),
+                "{what}: no key copied again"
+            );
+        }
+        for _ in 0..3 {
+            let again = t.mem.order.whole(&t.mem, &sorts).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&own, &again), "{what}: set once");
+        }
+        // For a scan of a state whose live table this was, at its commit.
+        let older = reach(&t, 500, live.as_ref());
+        assert!(older.covers() >= 500, "{what}");
+    }
+}

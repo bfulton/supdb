@@ -31,7 +31,7 @@ impl Written {
     }
 
     /// The table's entries `slots` as a plain sort orders them.
-    fn sorted(&self, slots: std::ops::Range<usize>) -> Vec<(Vec<u8>, u32)> {
+    pub(super) fn sorted(&self, slots: std::ops::Range<usize>) -> Vec<(Vec<u8>, u32)> {
         let mut v: Vec<_> = slots
             .map(|i| (self.mem.key_of(self.mem.entry(i)).to_vec(), i as u32))
             .collect();
@@ -53,7 +53,7 @@ fn held(a: &SnapArena, run: &[SnapKey]) -> Vec<(Vec<u8>, u32)> {
 /// Keys of every shape an order meets, none twice: digits alike but for
 /// their last bytes, keys shorter than the prefix words and alike with them
 /// once padded, keys alike through every byte the words hold, and any bytes.
-fn keys(n: usize, rng: &mut impl FnMut() -> u64) -> Vec<Vec<u8>> {
+pub(super) fn keys(n: usize, rng: &mut impl FnMut() -> u64) -> Vec<Vec<u8>> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     while out.len() < n {
@@ -71,7 +71,7 @@ fn keys(n: usize, rng: &mut impl FnMut() -> u64) -> Vec<Vec<u8>> {
     out
 }
 
-fn rng() -> impl FnMut() -> u64 {
+pub(super) fn rng() -> impl FnMut() -> u64 {
     let mut seed = 0x2545_F491_4F6C_DD1Du64;
     move || {
         seed ^= seed << 13;

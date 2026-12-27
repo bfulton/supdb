@@ -2471,6 +2471,7 @@ impl Db {
     #[inline(never)]
     pub(super) fn forget_cut_entries(&mut self) {
         *self.fs().scan_keys.borrow_mut() = None;
+        self.fs().drop_orders();
         self.fs().snap_added.borrow_mut().clear();
         self.fs().snap_stale.borrow_mut().clear();
         self.drop_blocks_for(11);
@@ -2720,6 +2721,7 @@ impl Db {
         // The writer's own tables and snapshot name the table that goes,
         // and its scans may have filed the staged writes into them.
         *self.fs().scan_keys.borrow_mut() = None;
+        self.fs().drop_orders();
         self.fs().snap_added.borrow_mut().clear();
         self.fs().snap_stale.borrow_mut().clear();
         self.drop_blocks_for(10);
@@ -3473,6 +3475,7 @@ impl Db {
     /// from it at the freeze: the caller has it in `fresh`, or has none.
     pub(super) fn close_direct_under(&mut self, fresh: std::sync::Arc<MemTable>) -> Result<()> {
         *self.fs().scan_keys.borrow_mut() = None;
+        self.fs().drop_orders();
         self.fs().snap_added.borrow_mut().clear();
         self.drop_blocks_for(4);
         self.mem_bytes = 0;

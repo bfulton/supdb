@@ -1140,6 +1140,8 @@ fn a_look_drops_the_tables_it_passed_before_any_publish() {
         Options {
             upkeep: supdb::Upkeep::Background(1),
             seal_bytes: 64 << 10,
+            // The thread is held below, and no commit waits for it.
+            upkeep_pace_syncs_bp: 0,
             ..common::options()
         },
     )
@@ -1152,7 +1154,9 @@ fn a_look_drops_the_tables_it_passed_before_any_publish() {
     }
     db.commit().unwrap();
     db.sync().unwrap();
-    // A scan makes the forms and the look the tables are kept for.
+    // A scan makes the forms and the look the tables are kept for, over a
+    // store with a partition to make forms of.
+    db.flush().unwrap();
     let mut n = 0;
     db.scan(b"", 100, kv(&mut |_, _| n += 1)).unwrap();
     assert!(n > 0);
@@ -1209,6 +1213,8 @@ fn frozen_under_a_held_look(
         Options {
             upkeep: supdb::Upkeep::Background(1),
             seal_bytes: 64 << 10,
+            // The thread is held below, and no commit waits for it.
+            upkeep_pace_syncs_bp: 0,
             ..common::options()
         },
     )
@@ -1220,13 +1226,13 @@ fn frozen_under_a_held_look(
         put(&mut db, i, "a");
     }
     db.commit().unwrap();
-    db.sync().unwrap();
+    // Every landing of the load's behind it, so that the next table a
+    // landing retires is the one frozen below, and the scan's look is of a
+    // store with a partition: the block cache's, which has the tables kept.
+    db.flush().unwrap();
     let mut n = 0;
     db.scan(b"", 100, kv(&mut |_, _| n += 1)).unwrap();
     assert!(n > 0);
-    // Every landing of the load's behind it, so that the next table a
-    // landing retires is the one frozen below.
-    db.settle().unwrap();
     db.hold_upkeep_pass(true);
     before(&db);
     let (_, _, lives0, _) = db.upkeep_abandon_state();
@@ -1336,6 +1342,8 @@ fn an_upkeep_thread_the_writes_outran_gives_its_forms_up_until_a_scan() {
             upkeep: supdb::Upkeep::Background(1),
             upkeep_keep_bytes: 1,
             seal_bytes: 64 << 10,
+            // The thread is held below, and no commit waits for it.
+            upkeep_pace_syncs_bp: 0,
             ..common::options()
         },
     )
@@ -1352,7 +1360,9 @@ fn an_upkeep_thread_the_writes_outran_gives_its_forms_up_until_a_scan() {
     }
     db.commit().unwrap();
     db.sync().unwrap();
-    // A scan makes the forms and the look the tables are kept for.
+    // A scan makes the forms and the look the tables are kept for, over a
+    // store with a partition to make forms of.
+    db.flush().unwrap();
     let mut n = 0;
     db.scan(b"", 100, kv(&mut |_, _| n += 1)).unwrap();
     assert!(n > 0);

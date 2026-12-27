@@ -744,35 +744,32 @@ impl Reader {
             );
         }
         let np = self.segs().partition_point(|s| s.level > 0);
-        match fs.scan_keys.borrow().as_ref() {
-            None => {
-                let _ = write!(out, "no snapshot; ");
+        for (what, held) in [("snapshot", &fs.scan_keys), ("order", &fs.order)] {
+            let held = held.borrow();
+            let Some((g, snap)) = held.as_ref() else {
+                let _ = write!(out, "no {what}; ");
+                continue;
+            };
+            let _ = write!(
+                out,
+                "{what} gen {g} live_len {} filed {} log_at {}: ",
+                snap.live_len, snap.filed, snap.log_at
+            );
+            for (name, run) in [
+                ("main", &snap.ents),
+                ("side", &snap.side),
+                ("fresh", &snap.fresh),
+            ] {
+                let at = snap.seek_in(run, key);
+                let hit = run.get(at).filter(|e| snap.key_of(e) == key);
+                let hit = hit.map(|e| (e.slot, e.run));
+                let _ = write!(out, "{name} len {} seek {at} hit {hit:?}; ", run.len());
             }
-            Some((g, snap)) => {
-                let i = snap.seek(key);
-                let hit = snap
-                    .get(i)
-                    .filter(|(k, _)| *k == key)
-                    .map(|(_, e)| (e.slot, e.run));
-                let _ = write!(
-                    out,
-                    "snapshot gen {g} len {} live_len {} log_at {} bases {} side {} fresh {}: \
-                     seek {i} hit {hit:?}; ",
-                    snap.len(),
-                    snap.live_len,
-                    snap.log_at,
-                    snap.bases.len(),
-                    snap.side.len(),
-                    snap.fresh.len()
-                );
-                for (bi, base) in snap.bases.iter().enumerate() {
-                    let j = base.seek(key);
-                    let bh = base
-                        .get(j)
-                        .filter(|(k, _)| *k == key)
-                        .map(|(_, e)| (e.slot, e.run));
-                    let _ = write!(out, "base[{bi}] len {} seek {j} hit {bh:?}; ", base.len());
-                }
+            for (bi, base) in snap.bases.iter().enumerate() {
+                let at = base.seek(key);
+                let hit = base.get(at).filter(|(k, _)| *k == key);
+                let hit = hit.map(|(_, e)| (e.slot, e.run));
+                let _ = write!(out, "base[{bi}] len {} seek {at} hit {hit:?}; ", base.len());
             }
         }
         let st = self.state();
@@ -1409,9 +1406,11 @@ impl Reader {
         // The scan snapshots: the handle's own, the state's, the retired
         // and the ones the tables keep, each counted once.
         let mut snaps = [[0u64; 6]; 4];
-        if let Some((_, s)) = fs.scan_keys.borrow().as_ref() {
-            if seen.snaps.insert(std::sync::Arc::as_ptr(s) as usize) {
-                s.census(&mut seen, &mut snaps[0]);
+        for held in [&fs.scan_keys, &fs.order, &fs.nested_keys] {
+            if let Some((_, s)) = held.borrow().as_ref() {
+                if seen.snaps.insert(std::sync::Arc::as_ptr(s) as usize) {
+                    s.census(&mut seen, &mut snaps[0]);
+                }
             }
         }
         let sp = st.snap.load(AtomicOrdering::Acquire);
@@ -1516,7 +1515,7 @@ impl Reader {
             for (r, v) in row[1..].iter_mut().zip(c) {
                 *r += v;
             }
-            for s in [m.snaps.sorted.get(), m.snaps.copied.get()]
+            for s in [m.snaps.sorted.get(), m.snaps.copied.get(), m.order.stands()]
                 .into_iter()
                 .flatten()
             {
