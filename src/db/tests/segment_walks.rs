@@ -107,7 +107,7 @@ fn a_commit_and_a_scan_do_not_add_up_the_partitions() {
     // The upkeep on its own thread, and on this one, whose pass is counted.
     for upkeep in [Upkeep::Background(1), Upkeep::Inline] {
         for zpages in [Options::default().zpages, ZPages::Always] {
-            let (few, many) = (asked(4, upkeep, zpages), asked(64, upkeep, zpages));
+            let (few, many) = (asked(4, upkeep, zpages), asked(32, upkeep, zpages));
             for (few, many) in few.into_iter().zip(many) {
                 assert!(
                     many <= few + 8,

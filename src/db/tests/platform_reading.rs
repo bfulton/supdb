@@ -1602,6 +1602,8 @@ fn a_table_reads_the_room_eight_times_at_most() {
         seal_bytes: 256 << 20,
         seal_max_pct: 0,
         seal_idle: false,
+        // Four thousand commits, whose syncs are no part of the count.
+        sync: SyncPolicy::EveryN(u32::MAX),
         ..Options::default()
     };
     let mut db = Db::create(&dir, opts).unwrap();

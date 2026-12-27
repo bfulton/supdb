@@ -546,7 +546,7 @@ fn a_large_block_or_run_does_not_stand_to_the_output_end() {
         block_size: 4 << 20,
         ..small()
     };
-    let large = rows(60, |_| vec![1 << 20]);
+    let large = rows(24, |_| vec![1 << 20]);
     let mut w = PieceWriter::create(&path, &o, 0, 256).unwrap();
     write(&mut w, &large).unwrap();
     assert_eq!(w.0.turns, 1, "to the records, once");

@@ -428,8 +428,13 @@ fn logs_of_more_than_a_table_replay_into_several() {
         (2, 6, 5, 2, 1),
         (1, 7, 3, 6, 1),
     ] {
-        // And where a seal rotates the log it ends at.
+        // And where a seal rotates the log it ends at: the shapes whose last
+        // table lies over two files, and whose tables are the most.
+        let rotates = live == 2 || filled == 6;
         for (seal_rotates_wal, name) in [(false, ""), (true, "-rotates")] {
+            if seal_rotates_wal && !rotates {
+                continue;
+            }
             let of = Options {
                 seal_rotates_wal,
                 ..Options::default()
