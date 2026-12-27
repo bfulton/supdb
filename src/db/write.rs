@@ -1158,10 +1158,16 @@ impl Db {
         // earlier open linked and no manifest named was removed before any
         // run was taken, and a name the manifest has
         // is a run this open does not finish -- so a file found there is
-        // refused and not replaced.
+        // the earlier open's still, whose removal the system refused: the
+        // piece takes the name over, as a copy renamed.
         // Where links are refused the piece is a copy, synced before it
         // has its name.
-        Db::name_run(dir, id, tmp, &name, None)?;
+        match Db::name_run(dir, id, tmp, &name, None) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !live.contains(&name) => {
+                Db::copy_run_over(dir, id, tmp, &name)?;
+            }
+            named => named?,
+        }
         vault::sync_dir(dir)?;
         // What the finish's pass over the keys composed, for this open's
         // own open of the piece (`Seg::open_landed`): the walk held every
@@ -1228,6 +1234,12 @@ impl Db {
                 format!("a run's segment has its name already: {}", to.display()),
             ));
         }
+        Db::copy_run_over(dir, id, tmp, name)
+    }
+
+    /// `copy_run` over whatever stands under the name.
+    fn copy_run_over(dir: &Path, id: u64, tmp: &Path, name: &str) -> Result<()> {
+        let to = dir.join(name);
         let at = dir.join(format!("seal-{id:08}.tmp"));
         (vault::copy_synced(tmp, &at).and_then(|_| vault::rename(&at, &to))).inspect_err(|_| {
             let _ = vault::remove_file(&at);

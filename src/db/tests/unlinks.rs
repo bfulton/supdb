@@ -708,6 +708,72 @@ fn a_run_s_link_that_could_not_be_removed_opens_again() {
     }
 }
 
+/// A run of ordered ingest an open finished and linked under its piece's name,
+/// killed before a slot named the piece, and the system refuses the next open
+/// the removal of that name, which is the one it gives the piece again: the
+/// piece takes the name over. It is no file to remove from then on, and each
+/// open after reads every write.
+#[test]
+fn a_piece_takes_over_the_name_an_open_could_not_remove() {
+    // A store under a cipher writes no run.
+    for one_file in [false, true] {
+        let what = format!("one file {one_file}");
+        let d = scratch(&format!("again{one_file}"));
+        let o = Options {
+            one_file,
+            ..opts(false)
+        };
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        let mut model = BTreeMap::new();
+        for i in 0..200u32 {
+            let k = format!("key-{i:06}").into_bytes();
+            db.append(&k, b"run");
+            model.insert(k, b"run".to_vec());
+        }
+        db.commit().unwrap();
+        db.crash();
+        // What an open that finished the run leaves, its temp name kept by a
+        // refusal, less the slot it wrote and the range it noted.
+        let slots = MANIFEST_SLOTS.map(|n| (d.join(n), std::fs::read(d.join(n)).ok()));
+        let before = vault::names(&d).unwrap();
+        SECOND.set(Some(std::time::Duration::from_secs(3600)));
+        fail(&d, "direct-", usize::MAX);
+        opens_with(&d, &o, &model, &what).crash();
+        UNLINK_FAILS.lock().unwrap().retain(|f| f.0 != d);
+        for (at, bytes) in slots {
+            match bytes {
+                Some(b) => std::fs::write(at, b).unwrap(),
+                None => drop(std::fs::remove_file(at)),
+            }
+        }
+        let piece = vault::names(&d)
+            .unwrap()
+            .into_iter()
+            .filter(|n| !before.contains(n) && n.ends_with(".sup"))
+            .find(|n| Db::name_id(n).is_some());
+        let piece = piece.expect("premise: the piece's name stands");
+
+        fail(&d, String::leak(piece.clone()), 1);
+        let mut db = opens_with(&d, &o, &model, &what);
+        assert_eq!(to_come(&d), 0, "{what}, premise: the unlink refused");
+        {
+            let _op = db.op();
+            assert_eq!(db.segs()[0].name, piece, "{what}, premise: the name again");
+        }
+        db.with_maint(|m| {
+            m.unlink_owed_at(std::time::Instant::now() + std::time::Duration::from_secs(7200));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(db.stats().unlinks_owed, 0, "{what}: still owed");
+        db.close().unwrap();
+        let db = opens_with(&d, &o, &model, &what);
+        assert_eq!(retired_files(&db, &d), Vec::<String>::new(), "{what}");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A seal's file whose slot the process died before, under an id far above
 /// the slot's, the ranges of the ids between having been given away, or in a
 /// store that names no segment yet; and the system refuses the next open its
