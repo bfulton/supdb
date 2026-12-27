@@ -875,6 +875,94 @@ fn a_log_files_end_shows_whether_the_slot_covers_its_last_commit() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The same of a sealed log, whose records' sequences are under the cipher:
+/// what stands past the slot's place in the file it names, or in a file after
+/// that, is owed a sync, and a file that ends at the place or before it, or
+/// is before the place's file, is owed none. A place is where a record ends,
+/// in the stream's own count, a page's header or no.
+#[cfg(all(target_os = "linux", feature = "cipher", not(supdb_emulated)))]
+#[test]
+fn a_sealed_log_files_end_shows_whether_it_is_past_the_slots_place() {
+    let dir = crate::scratch::path("wal-ends-sealed");
+    let _ = std::fs::remove_dir_all(&dir);
+    Db::create(&dir, Options::default())
+        .unwrap()
+        .close()
+        .unwrap();
+    let mut slot = manifest_read_all(&dir).unwrap().0.remove(0);
+    let path = dir.join("wal-00000007");
+    let room = WAL_PAGE - WAL_PAGE_HEAD as u64;
+    for stream in [room + 1, room + 700, 2 * room, 2 * room + 1, 3 * room - 1] {
+        let len = wal_file_end(stream, 0);
+        let mut bytes = vec![0x5au8; len as usize];
+        for page in 0..len.div_ceil(WAL_PAGE) {
+            let at = (page * WAL_PAGE) as usize;
+            bytes[at..at + WAL_PAGE_HEAD].copy_from_slice(&wal_page_header(7, page, 0));
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let mut owes = |id, place: Option<(u64, u64)>, covered| {
+            slot.covered = covered;
+            slot.place = place.map(|(id, at)| vault::Place {
+                id,
+                own: Some([1; vault::TAG_LEN]),
+                at,
+                tag: [2; vault::TAG_LEN],
+                exact: true,
+                synced: true,
+            });
+            LogSyncs::owes(id, &vault::open(&path).unwrap(), &slot, true)
+        };
+        for (at, owed) in [(1, true), (stream - 1, true), (stream, false)] {
+            let what = format!("a stream of {stream}, the place at {at}");
+            assert_eq!(owes(7, Some((7, at)), 9), Some(owed), "{what}");
+        }
+        assert_eq!(owes(7, Some((6, 1)), 9), Some(true), "a file after it");
+        assert_eq!(owes(7, Some((8, 1)), 9), Some(false), "a file before it");
+        assert_eq!(owes(7, None, 0), Some(true), "no place, nothing covered");
+        assert_eq!(owes(7, None, 9), None, "no place, and some covered");
+        assert_eq!(owes(9, Some((6, 1)), 9), None, "a page of another file");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The syncs an open begins beside its slots' are of each log file but those
+/// shown to be owed none, the oldest first; and none are begun where no file
+/// is shown to be owed one, or none holds a page.
+#[test]
+fn an_open_begins_the_sync_of_no_file_shown_to_be_owed_none() {
+    let dir = crate::scratch::path("wal-syncs-begun");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // As a directory's listing may give them, and a name that is no log's.
+    let files = |len: usize| -> Vec<(String, vault::File)> {
+        let made = |name: &str| {
+            std::fs::write(dir.join(name), vec![1u8; len]).unwrap();
+            (name.to_string(), vault::open(dir.join(name)).unwrap())
+        };
+        [
+            "wal-00000004",
+            "seg-00000003",
+            "wal-00000002",
+            "wal-00000003",
+            "wal-00000001",
+        ]
+        .map(made)
+        .into()
+    };
+    let page = WAL_PAGE as usize;
+    let begun = |len: usize, owed: &[(u64, Option<bool>)]| -> Vec<(u64, u64)> {
+        LogSyncs::begin(&dir, &files(len), owed).answers().unwrap()
+    };
+    let len = page as u64;
+    let none = Some(false);
+    let owed = [(1, none), (2, None), (3, Some(true)), (4, Some(true))];
+    assert_eq!(begun(page, &owed), [(2, len), (3, len), (4, len)]);
+    assert_eq!(begun(page - 1, &owed), [], "no file holds a page");
+    let unclear = [(1, none), (2, None), (3, none), (4, None)];
+    assert_eq!(begun(page, &unclear), [], "none is shown to be owed one");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A log file whose header names a log of a kind this release does not
 /// read -- a newer release's, here, which any kind past this release's
 /// could be -- is refused as unsupported in words that allow the newer
