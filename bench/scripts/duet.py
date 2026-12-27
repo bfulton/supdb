@@ -1317,7 +1317,7 @@ def self_test():
             clock[0] += 1
             return {"scan entries_per_s": [-0.05]}
 
-        with unittest.mock.patch.object(time, "time", lambda: clock[0]):
+        with unittest.mock.patch.object(time, "monotonic", lambda: clock[0]):
             code, said = go(a, b, "supdb:scan:10000", "supdb:lag:10000", seconds=41, gap=1000, sample=slow_and_long)
         assert code == 1 and "SLOWER      supdb:scan:10000  second sitting" in said, said
         assert "in its one sitting, the clock spent: supdb:lag:10000" in said, said
@@ -1361,7 +1361,7 @@ def self_test():
         every = len(every_test(b))
         with unittest.mock.patch.object(sys.modules[__name__], "failed_lately", lambda: [*late, "gone:scan:1"]):
             for seconds, had in ((1, 1), (long := settled_in(level), 1), (long + 1, 1), (2 * long, 2)):
-                with unittest.mock.patch.object(time, "time", lambda: clock[0]):
+                with unittest.mock.patch.object(time, "monotonic", lambda: clock[0]):
                     code, said = go(a, b, seconds=seconds, sample=level_and_long)
                 named = re.findall(r"^perf: NO VERDICT, and it failed a run lately: (\S+)$", said, re.M)
                 assert code == 0 and named == late[had:], (seconds, said)
@@ -1385,7 +1385,7 @@ def self_test():
             began.clear()
             tests = tests and [ahead, *tests]
             seconds = seconds and seconds + first * lasts(*ahead.split(":"))
-            with unittest.mock.patch.object(time, "time", lambda: clock[0]):
+            with unittest.mock.patch.object(time, "monotonic", lambda: clock[0]):
                 code, said = go(a, b, *tests, seconds=seconds, sample=lasting(lasts))
             if tests:
                 assert began[:first] == [ahead] * first, began
@@ -1423,7 +1423,7 @@ def self_test():
                 # Level at the median of each look, and too wide to settle.
                 return {"scan ops_per_s": [0.5 * (-1) ** i]} if ":ycsb:" in test else level()
 
-            with unittest.mock.patch.object(time, "time", lambda: clock[0]):
+            with unittest.mock.patch.object(time, "monotonic", lambda: clock[0]):
                 code, said = go(a, b, *tests, seconds=seconds, sample=sample)
             return code, said, dict(collections.Counter(began))
 
