@@ -461,9 +461,13 @@ impl Reader {
                 let published = (!published.is_null()).then(|| &unsafe { &*published }.form);
                 match (t.slots[b].as_ref(), published) {
                     (Some(form), published) => {
-                        cache_bytes += self.fbytes(form);
-                        t.listed[b] = built.len() as u32;
-                        built.push((p as u32, b as u32));
+                        let bytes = self.fbytes(form);
+                        cache_bytes += bytes;
+                        // As where a form is made (`list_built_bytes`).
+                        if bytes > 0 {
+                            t.listed[b] = built.len() as u32;
+                            built.push((p as u32, b as u32));
+                        }
                         if !published.is_some_and(|f| std::sync::Arc::ptr_eq(f, form)) {
                             t.dirty[b] = true;
                         }
@@ -5118,7 +5122,12 @@ impl Reader {
             let Some((p, b, _)) = best else { break };
             self.fs().sheds.set(self.fs().sheds.get() + 1);
             if p == cur {
-                self.unlist(p, b, table);
+                // Each draw takes a form off the list, or the loop has no end
+                // where what is left is `keep`.
+                debug_assert!(table.slots[b].is_some(), "a form listed");
+                if self.unlist_kept(p, b, table, true).is_none() {
+                    break;
+                }
             } else {
                 // The other table's borrow must end before `unlist`
                 // borrows a third table to fix the moved entry, so the

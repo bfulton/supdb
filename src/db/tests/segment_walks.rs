@@ -830,6 +830,66 @@ fn a_wide_form_is_listed_once_a_key_is_filed_in_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Every form the writer's list names holds bytes, and is named once, whatever
+/// a landing carried. A carry listed the blocks no key was over too
+/// (`Cached::Clean`): the first write into one listed it again, and once that
+/// form was shed the older entry named a block that holds none. A shed left
+/// with such entries and one form larger than the budget, the one it keeps,
+/// never ended.
+#[test]
+fn a_landing_lists_no_block_without_a_form() {
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        publish_in_background: false,
+        scan_cache_bytes: 16 << 10,
+        ..Options::default()
+    };
+    let (mut db, d) = empty("clean-listed", opts);
+    fill(&mut db, 4);
+    let listed = |db: &Db| {
+        let fs = db.r.fs();
+        let tables = fs.tables.borrow();
+        let built = fs.built.borrow();
+        for (i, &(p, b)) in built.iter().enumerate() {
+            let held = tables[p as usize].borrow();
+            let t = held.as_ref().expect("a table for each form listed");
+            assert_eq!(t.listed[b as usize], i as u32, "form {i} of the list");
+            let form = t.slots[b as usize].as_ref();
+            assert!(form.is_some_and(|f| db.r.fbytes(f) > 0), "form {i}");
+        }
+        let clean = |t: &BlockTable| {
+            let slots = t.slots.iter().flatten();
+            slots.filter(|f| matches!(***f, Cached::Clean)).count()
+        };
+        let tables = tables.iter();
+        tables
+            .map(|t| t.borrow().as_ref().map_or(0, clean))
+            .sum::<usize>()
+    };
+    let (mut x, mut clean) = (1, 0);
+    let keys = 4400;
+    for round in 1..=60u8 {
+        for _ in 0..1 + draw(&mut x, 60) {
+            let long = draw(&mut x, 8) == 0;
+            let len = draw(&mut x, if long { 64 << 10 } else { 200 });
+            db.put(&key(draw(&mut x, keys)), &vec![round; len as usize]);
+        }
+        db.commit().unwrap();
+        listed(&db);
+        let n = 1 + draw(&mut x, 2000) as usize;
+        db.scan(&key(draw(&mut x, keys)), n, |_, _| {}).unwrap();
+        listed(&db);
+        if round % 3 == 0 {
+            db.seal().unwrap();
+            db.scan(b"", 1, |_, _| {}).unwrap();
+            clean += listed(&db);
+        }
+    }
+    assert!(clean > 0, "premise: blocks no key is over, carried");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The bounds of a piece with a record that does not read are none: a landing
 /// goes on without them, and a walk for a table answers the damage, in the
 /// clear and with a cipher's rests.
