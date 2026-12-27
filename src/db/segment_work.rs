@@ -1335,6 +1335,9 @@ pub(super) struct Maint {
     pub(super) spares: Vec<PathBuf>,
     /// Retired files whose unlink failed, in the order they were retired.
     pub(super) unlinks_owed: Vec<UnlinkOwed>,
+    /// Whether one more was refused than are kept (`UNLINKS_OWED_MOST`): a
+    /// file stands that nothing tries again before the next open.
+    pub(super) unlinks_left: bool,
     /// A merge a flush that does not partition started in the background:
     /// collected at the first commit after it finishes, where a merge the
     /// seals start waits for the next seal, since a store that has stopped
@@ -2152,18 +2155,24 @@ pub(super) fn unless_leaving<T>(
 /// the batch before it reads the word (`takes_staged`). A store-buffering
 /// pair: one of the two sees the other, so a read whose batch is dropped
 /// under it began under the word and is of the last commit. `None` where one
-/// may hold it, and nothing was dropped
+/// may hold it, or `drop` could not: nothing was dropped, and the word stands
+/// with the batch, which goes with its table or is kept with the failure. A
+/// read begun under the word was of the commit, and none after it is of the
+/// batch again
 /// (`loom_models::a_batch_a_read_holds_is_not_dropped_under_it`).
 #[inline]
 pub(super) fn drop_unread<T>(
     dropping: &crate::sync::AtomicBool,
     held: impl FnOnce() -> bool,
-    drop: impl FnOnce() -> T,
+    drop: impl FnOnce() -> Option<T>,
 ) -> Option<T> {
     dropping.store(true, AtomicOrdering::SeqCst);
-    let dropped = (!held()).then(drop);
+    if held() {
+        return None;
+    }
+    let dropped = drop()?;
     dropping.store(false, AtomicOrdering::Release);
-    dropped
+    Some(dropped)
 }
 
 /// Whether a read that is pinned may take a position in the staged batch at

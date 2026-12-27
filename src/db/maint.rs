@@ -1600,6 +1600,7 @@ impl Maint {
             retiring_tmps: Vec::new(),
             spares: Vec::new(),
             unlinks_owed: Vec::new(),
+            unlinks_left: false,
             compacting: Vec::new(),
             merges_refused: Vec::new(),
             merge_unstarted: None,
@@ -3379,16 +3380,19 @@ impl Maint {
         }
     }
 
+    /// A file no manifest names whose unlink the system refused with `e`: the
+    /// segment work's own or an open's, kept to be tried again.
     #[cold]
     #[inline(never)]
-    fn unlink_failed(&mut self, path: PathBuf, e: &std::io::Error) {
+    pub(super) fn unlink_failed(&mut self, path: PathBuf, e: &std::io::Error) {
         if e.kind() == std::io::ErrorKind::NotFound {
             return;
         }
         SealCounts::add(&self.shared.seal_counts.unlinks_failed, 1);
-        if self.unlinks_owed.len() < UNLINKS_OWED_MOST
-            && !self.unlinks_owed.iter().any(|o| o.path == path)
-        {
+        if self.unlinks_owed.iter().any(|o| o.path == path) {
+            return;
+        }
+        if self.unlinks_owed.len() < UNLINKS_OWED_MOST {
             let wait = self.shared.second(MERGE_RETRY_FIRST);
             self.unlinks_owed.push(UnlinkOwed {
                 path,
@@ -3396,6 +3400,8 @@ impl Maint {
                 wait,
             });
             self.unlinks_counted();
+        } else {
+            self.unlinks_left = true;
         }
     }
 

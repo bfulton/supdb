@@ -69,7 +69,8 @@ docs have the layout and how many files one key should be used for.
 ### Backing up an encrypted store
 
 `Db::checkpoint` is refused under either encryption. Close the store and copy
-its whole directory.
+its whole directory. Restore the copy into [a new or emptied
+directory](rust.md#checkpoints).
 
 - **Under a cipher** the copy is ciphertext. It needs every file, the marker
   `supdb.cipher` among them, and opens as the store did when it was copied:

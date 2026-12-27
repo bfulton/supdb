@@ -1207,7 +1207,7 @@ fn a_read_beside_a_runs_cut_is_not_short() {
 /// out of its table where it lies (`drop_unread`, `takes_staged`, as
 /// `Db::drop_where_it_lies` and `Reader::dirty_at` make them): the batch
 /// stays under a read that took a position in it, and a read that took none
-/// is of the commit.
+/// is of the commit, as is every one after it.
 #[test]
 fn a_batch_a_read_holds_is_not_dropped_under_it() {
     model(2, || {
@@ -1216,13 +1216,20 @@ fn a_batch_a_read_holds_is_not_dropped_under_it() {
         let batch = Arc::new(AtomicU64::new(1));
         let (d, s, b) = (dropping.clone(), staged.clone(), batch.clone());
         let writer = loom::thread::spawn(move || {
-            drop_unread(&d, || s.load(SeqCst) != 0, || b.store(0, Release));
+            let gone = || {
+                b.store(0, Release);
+                Some(())
+            };
+            drop_unread(&d, || s.load(SeqCst) != 0, gone);
         });
         if takes_staged(&staged, 1, &dropping) {
             // Twice, as a read's later page looks again: dropped before it
             // began or not at all.
             let first = batch.load(Acquire);
             assert!(batch.load(Acquire) == first, "a batch gone under its read");
+        } else if takes_staged(&staged, 1, &dropping) {
+            // The next read, after one that was of the commit.
+            assert!(batch.load(Acquire) == 0, "a batch back after it had gone");
         }
         writer.join().unwrap();
     });

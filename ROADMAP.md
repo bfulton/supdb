@@ -38,19 +38,18 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   unresolved. Without the burst before them no loss of reads is resolved
   (`--passes beside`, 1.02 and 0.99, and `--passes load,beside`, 1.04). Beside
   `lmdb-nordahead` in the same shape, in six pairs, they are 1.46 and 1.00,
-  unresolved. Most of the loss to `supdb-nocache` is the page form's: one
-  installed during the burst is kept for at least a minute, and each merge
-  meanwhile drops the records behind the form it builds, so the next merge reads
-  about 40 MB of its inputs back from the device. With the form off
-  (`supdb-nozpages`) the merges read next to nothing, and the default's reads
-  are 0.66 of that arm's. That arm still reads at about 0.9 of
-  `supdb-nocache`'s, with a quarter to a third of the pairs far slower, and what
-  those pay for is not shown (`bench ab --arms supdb,supdb-nozpages --size
-  3000000 --bound 1073741824 --passes lag,beside --reps 12`, and `--arms
-  supdb-nozpages,supdb-nocache`, at `4b7543413`). The README's table still has
-  the older rows' figure, which goes out with them. Done when what costs the
-  rest is named by a count, and the reads and tails are level with
-  `supdb-nocache`'s in two sittings.
+  unresolved. Most of the loss to `supdb-nocache` is the page form's: with it on
+  each merge reads about 40 MB of its inputs from the device, and with it off
+  (`supdb-nozpages`) next to nothing, and the default's reads are 0.66 of that
+  arm's. That arm still reads at about 0.9 of `supdb-nocache`'s, with a quarter
+  to a third of the pairs far slower (`bench ab --arms supdb,supdb-nozpages
+  --size 3000000 --bound 1073741824 --passes lag,beside --reps 12`, and `--arms
+  supdb-nozpages,supdb-nocache`, at `4b7543413`). Why the form costs the merges
+  their inputs, and what those pairs pay for, is not shown: a build that keeps
+  the records behind the form was tried, and changed neither the merges' reads
+  nor the reader's. The README's table still has the older rows' figure, which
+  goes out with them. Done when both are named by a count, and the reads and
+  tails are level with `supdb-nocache`'s in two sittings.
 - **An open that reads what it needs.** An open after a crash is slower than
   LMDB's at every size, by about a hundred times at three million keys after
   an ordered load and three hundred after a shuffled one, and slower than
@@ -94,11 +93,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   nothing.
 - **The log read back at the reopening of a store that synced.** Under
   `SyncPolicy::Always` an open after a process's death writes back, drops and
-  reads again a log that process had synced (`vault::from_device`): nothing tells
-  the open so, and a cached page may hide a writeback that failed. Done when
-  `supdb:recover` at 10,000 and 30,000 keys, in both orders, reads no slower than
-  an open that takes the log from the page cache, with every refused writeback of
-  `tests/power.rs` still found by the open.
+  reads again a log that process had synced (`vault::from_device`): nothing
+  tells the open so, and a cached page may hide a writeback that failed.
+  `bench/examples/open_killed.rs` times one such open, with the megabytes it
+  reads again. Done when `supdb:recover` at 10,000 and 30,000 keys, in both
+  orders, reads no slower than an open that takes the log from the page cache,
+  with every refused writeback of `tests/power.rs` still found by the open.
 - **The forms stood down through point operations.** On one thread FASTER leads
   mixes A and F with adjacent hot keys and scrambled mix D at every size in
   memory, and the smaller sizes of most others, because the scans' forms are
@@ -514,11 +514,20 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **A bounded ordered load's commits wait on the compressed copy.** At ten
   million keys the default's p99 commit is about twice `supdb-nozpages`'s under
   either bound, and its rate 0.86. Done when both are level.
-- **The default trails a fixed cache in the update mixes past memory.** Where
-  the mixes A, B, D and F, which commit a hundred writes at a time, are lost to
+- **The default trails a fixed cache in the mixes past memory.** Where the mixes
+  A, B, D and F, which commit a hundred writes at a time, are lost to
   `supdb-nocache` or `supdb-cache256tofit`, they read 0.48 to 0.83 of it under
-  1.25 GiB, and 0.90 under 1 GiB. Done when the default is within a twentieth
-  of the best fixed layout of each.
+  1.25 GiB, and 0.90 under 1 GiB. Under 256 MiB at three million keys the block
+  cache loses them: every scrambled mix, the read-only C and the scanning E
+  included, is 0.54 to 0.66 of `supdb-nocache`, which differs in the cache
+  alone, with 1.9 to 2.5 times its major faults. With the hot keys adjacent B, D
+  and F are 0.70 to 0.81 of it, A and C are not resolved, and E is 1.48 times
+  it. The page form wins every mix there (`sh bench/scripts/ooc.sh 268435456
+  --top 3000000 --bottom 3000000 --reps 8 --arms
+  supdb,supdb-nozpages,supdb-nocache --passes
+  load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled`
+  at `4b7543413`). Done when the default is within a twentieth of the best fixed
+  layout of each, with E's lead at adjacent hot keys kept.
 - **The full rewrite of a store ten times its bound at the writer's pace.** The
   writer waits for merges once the pieces standing cost more than a table's
   share (`Db::pieces_over`), and a rewrite of thirty million keys under 332 MiB
@@ -674,6 +683,13 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 
 ### Correctness and durability
 
+- **A file that says which store it is of.** No log, run or segment in the clear
+  carries its store's identity, so a file of another store, or of a forked line
+  of the same one, under a name the store uses is taken without an error where
+  its range and place fit. A slot that held the checksum of its log's first
+  frame would tell another store's log, but not a fork's that begins the same.
+  Done when a new version of the format has an identity in each, and an open
+  refuses a file of another store by its name.
 - **A log file a slot covers goes without the segments that cover it read
   whole.** A kill between a landing's slot and the retirement of its log file
   leaves the file, and the next life removes it at its first landing. Where a
@@ -1268,11 +1284,11 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **The free lists count against a stated memory.** Beside handles that scan, a
   store of a stated memory holds up to its half again and more in the
   allocator's free lists between two trims: 250 MiB resident for 128 stated, 78
-  of it tables and 57 other bytes in use. In a group of 276 MiB 3 of 24 runs
-  with 128 stated are killed (`bench/examples/beside_scans.rs writes 3000000 50
-  128 DIR` at `bab8981e4`), and whether by these lists is not known. Done when
-  it is, and the free lists are drawn from the stated memory or stay under a
-  tenth of it.
+  of it tables and 57 other bytes in use. In a group of 276 MiB runs are [killed
+  as often](docs/measurements.md#a-store-loaded-beside-scans-in-a-container)
+  with 128 stated as with nothing, 5 and 4 of 24, and whether by these lists is
+  not known. Done when it is, and the free lists are drawn from the stated
+  memory or stay under a tenth of it.
 - **A sample's costs follow the values.** The compact form's costs are of
   the last sample, and a store is sampled again only when it suspects: values
   that turn cheaper to decode keep the dearer line until then.
@@ -1339,6 +1355,13 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   either encryption, so a backup is a copy of the closed store's directory. Done
   when an open store under a caller's cipher makes one, held by a test that
   cuts the power at each step.
+- **A quiet store keeps its free pages where its program holds memory it has not
+  touched.** A store gone quiet looks once at what the process holds resident
+  beyond the allocator's use, and gives the free pages back by that
+  (`Maint::trim_ask`). Memory the program has allocated and not touched counts
+  as in use and not as resident, so with enough of it the look finds nothing
+  free, and the store keeps its pages until it is next busy. Done when a store
+  quiet beside such a program gives them back, held by a test.
 - **`Db::crash` gives back the store's memory.** It keeps some mappings of every
   store it ends. Done when they are freed once the threads have ended, or its
   doc says what it keeps.

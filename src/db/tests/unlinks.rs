@@ -247,12 +247,14 @@ fn owed_unlinks_are_few_a_turn_wait_longer_and_never_take_a_live_name() {
                 .load(AtomicOrdering::Relaxed)
         };
         let before = failed(m);
+        assert!(!m.unlinks_left, "each is kept so far");
         fail(&d, "many-", UNLINKS_OWED_MOST + 5);
         for i in 0..UNLINKS_OWED_MOST + 5 {
             std::fs::write(d.join(format!("many-{i}")), b"x").unwrap();
             m.unlink_retired(d.join(format!("many-{i}")));
         }
         assert_eq!(m.unlinks_owed.len(), UNLINKS_OWED_MOST);
+        assert!(m.unlinks_left, "one more than are kept");
         assert_eq!(failed(m) - before, UNLINKS_OWED_MOST as u64 + 5);
         Ok(())
     })
@@ -373,4 +375,188 @@ fn a_rename_that_answers_an_error_over_a_moved_file_loses_no_commit() {
     }
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// How many segments a store names that hold no key.
+fn empty_ranges(db: &Db) -> usize {
+    let _op = db.op();
+    db.segs().iter().filter(|s| s.blob.keys() == 0).count()
+}
+
+/// The keys of `model` and no other, in order, from the store at `d`.
+fn opens_with(d: &Path, o: &Options, model: &BTreeMap<Vec<u8>, Vec<u8>>, what: &str) -> Db {
+    let db = Db::open(d, o.clone()).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let mut got = Vec::new();
+    db.scan(b"", usize::MAX, |k, v| got.push((k.to_vec(), v.to_vec())))
+        .unwrap();
+    let want: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    assert!(got == want, "{what}: {} of {} keys", got.len(), want.len());
+    db
+}
+
+/// The unlink of a merge's input refused, and every key past some partition
+/// deleted, so that the merge's outputs there, the segments of the highest
+/// ids, hold none: the ranges are given to no neighbour while the input
+/// stands, or the next open, finding it above every id its slot names and
+/// its last key nowhere, takes it for the output of a merge whose slot is
+/// lost. So for an input the open itself could not remove, for one of more
+/// than are kept to be tried again, and for a store that is killed. Once the
+/// input is gone the ranges go.
+#[test]
+fn a_range_is_given_away_only_once_no_replaced_file_stands() {
+    let case = |word: &'static str, how: &str| {
+        let what = format!("{word} {how}");
+        let d = scratch(&format!("fold-{word}{how}"));
+        // No unlink is tried again but where the test asks.
+        SECOND.set(Some(std::time::Duration::from_secs(3600)));
+        let o = Options {
+            zpages: ZPages::Off,
+            ..opts(false)
+        };
+        let mut db = Db::create(&d, o.clone()).unwrap();
+        let key = |i: u32| format!("key-{i:06}").into_bytes();
+        let mut model = BTreeMap::new();
+        for i in 0..4000 {
+            db.put(&key(i), &[i as u8; 100]);
+            model.insert(key(i), vec![i as u8; 100]);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        // From a partition's low fence on.
+        let from = {
+            let _op = db.op();
+            let parts: Vec<_> = db.segs().iter().filter(|s| s.level > 0).collect();
+            assert!(
+                parts.len() > 6,
+                "{what}, premise: {} partitions",
+                parts.len()
+            );
+            parts[parts.len() / 2].lo.clone()
+        };
+        fail(&d, word, 1);
+        for k in model.split_off(&from).into_keys() {
+            db.delete(&k);
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        assert_eq!(to_come(&d), 0, "{what}, premise: one unlink refused");
+        let kept = (empty_ranges(&db), db.ranges_given());
+        if how == "dropped" {
+            db.crash();
+        } else {
+            db.close().unwrap();
+        }
+        let mut again = kept;
+        if how != "opened" {
+            // The open's own removal of it refused, and settled over again.
+            fail(&d, word, 1);
+            let mut db = opens_with(&d, &o, &model, &what);
+            assert_eq!(to_come(&d), 0, "{what}, premise: the open's refused");
+            db.with_maint(|m| {
+                assert_eq!(m.unlinks_owed.len(), 1);
+                if how == "past the bound" {
+                    m.unlinks_owed.clear();
+                    m.unlinks_left = true;
+                }
+                Ok(())
+            })
+            .unwrap();
+            db.put(&key(0), b"over");
+            model.insert(key(0), b"over".to_vec());
+            db.commit().unwrap();
+            db.flush().unwrap();
+            db.settle().unwrap();
+            again = (empty_ranges(&db), db.ranges_given());
+            db.close().unwrap();
+        }
+        let mut db = opens_with(&d, &o, &model, &what);
+        for (empty, given) in [kept, again] {
+            assert!(empty > 0 && given == 0, "{what}: given away over the file");
+        }
+        assert_eq!(retired_files(&db, &d), Vec::<String>::new(), "{what}");
+        db.put(&key(0), b"again");
+        model.insert(key(0), b"again".to_vec());
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        assert!(db.ranges_given() > 0, "{what}: given once the file is gone");
+        assert_eq!(empty_ranges(&db), 0, "{what}");
+        db.close().unwrap();
+        opens_with(&d, &o, &model, &what).close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    };
+    std::thread::scope(|s| {
+        for word in ["pcs-", "par-"] {
+            for how in ["opened", "again", "past the bound", "dropped"] {
+                let case = &case;
+                s.spawn(move || case(word, how));
+            }
+        }
+    });
+}
+
+/// A run of ordered ingest whose piece was linked and which no slot named
+/// before the process died, and the system refuses the next open the removal
+/// of that link: the open takes the run into a piece of its own and its temp
+/// name goes, so the link is all that is left of a run past what the slot
+/// covers. The range the open noted says that a piece holds it: the store
+/// opens with every write, at once, and once it has taken more.
+#[test]
+fn a_run_s_link_that_could_not_be_removed_opens_again() {
+    for more in [false, true] {
+        let what = format!("more {more}");
+        let d = scratch(&format!("link{more}"));
+        let c = scratch(&format!("link{more}-kill"));
+        let mut db = Db::create(&d, opts(true)).unwrap();
+        let mut model = BTreeMap::new();
+        for i in 0..200u32 {
+            let k = format!("key-{i:06}").into_bytes();
+            db.append(&k, b"run");
+            model.insert(k, b"run".to_vec());
+        }
+        db.commit().unwrap();
+        db.hold_seal_durable(true);
+        db.seal().unwrap();
+        let linked = |d: &Path| -> Vec<String> {
+            let names = vault::names(d).unwrap().into_iter();
+            names
+                .filter(|n| n.ends_with(".sup") && Db::name_id(n).is_some())
+                .collect()
+        };
+        crate::bytes::wait_for("the run's link", || !linked(&d).is_empty());
+        let link = linked(&d);
+        for n in vault::names(&d).unwrap() {
+            if n != StoreLock::NAME {
+                std::fs::copy(d.join(&n), c.join(&n)).unwrap();
+            }
+        }
+        db.hold_seal_durable(false);
+        drop(db);
+
+        // No unlink is tried again.
+        SECOND.set(Some(std::time::Duration::from_secs(3600)));
+        fail(&c, ".sup", 1);
+        let db = opens_with(&c, &opts(false), &model, &what);
+        assert_eq!(to_come(&c), 0, "{what}, premise: the unlink refused");
+        db.close().unwrap();
+        let names = vault::names(&c).unwrap();
+        assert!(
+            names.contains(&link[0]) && !names.iter().any(|n| Db::run_id(n).is_some()),
+            "{what}, premise: the link alone is left of the run: {names:?}"
+        );
+        if more {
+            fail(&c, link[0].clone().leak(), 1);
+            let mut db = opens_with(&c, &opts(false), &model, &what);
+            write(&mut db, &mut model, 1);
+            db.close().unwrap();
+        }
+        let db = opens_with(&c, &opts(false), &model, &what);
+        assert_eq!(retired_files(&db, &c), Vec::<String>::new(), "{what}");
+        db.close().unwrap();
+        for d in [&d, &c] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
 }

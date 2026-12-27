@@ -21,12 +21,15 @@
 //! the batch is durable whole, or its frame fails its check and replay
 //! stops before it. A seal writes its segment under a temp name, renames
 //! it into place, fsyncs it, publishes it to readers, and only then
-//! writes the manifest slot that names it. Until the publish the frozen
-//! table answers for it, and seals land in the order they were handed. The log is kept across seals and rotates
-//! by size; a log file is retired once a durable manifest covers every
-//! record in it. A crash between any two steps leaves a segment the
-//! manifest does not name, swept at open, beside a log that replays it,
-//! and replay skips what the manifest covers by sequence number.
+//! writes the manifest slot that names it. A flush answered early
+//! (`Options::drain_lands_copied`) has its segments published ahead of
+//! their fsyncs, from copies in memory. Until the publish the frozen table
+//! answers for a seal, and seals land in the order they were handed. The
+//! log is kept across seals and rotates by size; a log file is retired once
+//! a durable manifest covers every record in it. A crash between any two
+//! steps leaves a segment the manifest does not name, swept at open, beside
+//! a log that replays it, and replay skips what the manifest covers by
+//! sequence number.
 
 use std::cmp::Ordering;
 use std::io::{Read, Result, Seek, SeekFrom, Write};
@@ -44,6 +47,7 @@ use crate::Blob;
 // never be able to reach it. A plain comment and not a doc comment, because
 // the module's documentation is its file's.
 #[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
 pub mod zselect;
 
 // The z form's layout: a derived form file holding a partition's records in

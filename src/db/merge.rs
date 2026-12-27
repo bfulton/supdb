@@ -2227,6 +2227,7 @@ pub(super) static IDLE_PROCESS_SLEEPS: AtomicU64 = AtomicU64::new(0);
 /// process: zero over a run whose every store was opened with
 /// `Options::idle_sleep` off, which the instruction count holds its probes
 /// to (scripts/cost.sh).
+#[doc(hidden)]
 pub fn idle_process_sleeps() -> u64 {
     IDLE_PROCESS_SLEEPS.load(AtomicOrdering::Relaxed)
 }
@@ -2399,8 +2400,8 @@ pub(super) struct SealCounts {
     /// The times the greatest key was counted again from every segment and
     /// table (`Db::recount_max_key`).
     pub(super) max_key_counts: AtomicU64,
-    /// Drains answered once their seal was readable, with its fsync and
-    /// its manifest left to the segment work's loop
+    /// Drains answered once their seal's segments were in place, with its
+    /// landings, its fsync and its manifest left to the segment work's loop
     /// (`Options::drain_answers_readable`).
     pub(super) drains_early: AtomicU64,
     /// Seals published from copies of their segments in memory, their syncs
@@ -2541,6 +2542,7 @@ impl SealCounts {
 /// of a wait longer than that; one whose wakes were missed is unparked
 /// by none and sleeps to its floor.
 #[derive(Clone, Copy, Debug, Default)]
+#[doc(hidden)]
 pub struct WakeCounts {
     /// The wait for the front seal's next phase (`Maint::join_seal`,
     /// `Maint::drain_early`).
@@ -2567,6 +2569,7 @@ pub struct WakeCounts {
 /// them, and these say how often they turned, how often they slept with
 /// no deadline, and what woke them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
 pub struct IdleWakes {
     /// Times the segment work's loop came out of a sleep (`Maint::awake`):
     /// a store at rest counts none.
@@ -2680,6 +2683,7 @@ impl Shared {
 /// final drain a `flush` performs (`drain_wait_ns`), and how much was
 /// publishing the manifest with its two barriers (`publish_ns`).
 #[derive(Clone, Copy, Debug, Default)]
+#[doc(hidden)]
 pub struct SealWaits {
     /// Nanoseconds the writer waited for a seal that had not finished.
     pub join_wait_ns: u64,
@@ -2756,7 +2760,8 @@ pub struct SealWaits {
     /// The times a dropped batch had the greatest key counted again from
     /// every segment and table: only one that had raised it.
     pub max_key_counts: u64,
-    /// Drains answered once their seal was readable
+    /// Drains answered once their seal's segments were in place, with the
+    /// rest left to the segment work's loop
     /// (`Options::drain_answers_readable`).
     pub drains_early: u64,
     /// Seals published from copies of their segments in memory ahead of

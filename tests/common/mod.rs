@@ -914,8 +914,8 @@ pub fn cache_held(path: impl AsRef<std::path::Path>) -> Option<[u64; 3]> {
 
 /// Every page of the store's file at `path` read in, wherever it lies
 /// (`store_place`), so that none is on its way when this returns: a page an
-/// ask (`WILLNEED`) has begun to read is absent to `mincore` and is passed by
-/// by a drop, and comes in after both. A read of the page waits for it. By a
+/// ask (`WILLNEED`) has begun to read is absent to `mincore` and is left by a
+/// drop, and comes in after both. A read of the page waits for it. By a
 /// descriptor of its own advised for reads far apart, so that nothing beside
 /// the file is read ahead, and a page at a time, so that the cache holds
 /// none it brings in as one with a neighbour's.

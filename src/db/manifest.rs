@@ -528,6 +528,7 @@ pub const STORE_FORMAT: u32 = 4;
 /// own bytes, each name under a four-byte length (`onefile::One::image`).
 /// A release from before it finds none of the files such a manifest names,
 /// so the version says it first.
+#[doc(hidden)]
 pub const STORE_FORMAT_ONE: u32 = 5;
 
 /// A store kept in one file as it was beside version 2, its runs of the

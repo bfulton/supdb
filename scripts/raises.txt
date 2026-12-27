@@ -879,3 +879,12 @@ tests/data/couplings.txt	src/db.rs vault::takes_name code	0	3	the name a store o
 tests/data/couplings.txt	src/db/vault.rs form module path code	2	3	the reading of the platform's room the caches of a process share holds the buffers mapped when it was taken (zfile::buffers_mapped)
 tests/data/couplings.txt	src/db/vault.rs path out of the encryption modules code	7	8	the same call, counted by its path out
 tests/data/couplings.txt	src/db/vault.rs log record test	36	39	a_log_opens_to_its_records_and_ends_at_the_first_that_fails: a log opened again where the kernel gives no memory for its plaintext
+tests/data/hidden.txt	db::IdleWakes	0	1	a type whose counts are read by methods the page does not show, public before and on the page: it leaves the page and stays public
+tests/data/hidden.txt	db::SealWaits	0	1	a type whose counts are read by methods the page does not show, public before and on the page: it leaves the page and stays public
+tests/data/hidden.txt	db::WakeCounts	0	1	a type whose counts are read by methods the page does not show, public before and on the page: it leaves the page and stays public
+tests/data/hidden.txt	db::WalHeld	0	1	a type whose counts are read by methods the page does not show, public before and on the page: it leaves the page and stays public
+tests/data/hidden.txt	db::idle_process_sleeps	0	1	public before and on the page, and of no use to a program: it leaves the page and stays public
+tests/data/hidden.txt	db::STORE_FORMAT_ONE	0	1	public before and on the page, and of no use to a program: it leaves the page and stays public
+tests/data/hidden.txt	db::zselect	0	1	public before and on the page, and of no use to a program: it leaves the page and stays public
+tests/data/hidden.txt	db::ZHeat	0	1	public before and on the page, and handed out by nothing the page shows: it leaves the page and stays public
+tests/data/hidden.txt	db::MERGE_AHEAD_WINDOW	0	1	public before and on the page, and handed out by nothing the page shows: it leaves the page and stays public
