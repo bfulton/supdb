@@ -635,7 +635,7 @@ pub(crate) fn memory_file() -> std::io::Result<std::fs::File> {
 }
 /// Asked for by nothing: no index is kept in memory for its file to come
 /// (`Options::ords_behind`).
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_family = "wasm")))]
 pub(crate) fn memory_file() -> std::io::Result<std::fs::File> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
