@@ -2142,18 +2142,38 @@ type Taken = (Reading, Vec<Arc<Pager>>);
 /// that follows it. A reading is of every such cache, so one for each cache
 /// each time would cost a process the square of its stores; and each cache still
 /// comes for its own, and takes no other's word that the room has moved.
+///
+/// The lock is held to look and to keep, never while the platform is read: a
+/// reading waits for the lists it is taken of, and a `fork` takes this lock
+/// before those (`hold_registered`).
 #[cfg(feature = "cipher")]
-struct Readings(Mutex<Option<Reading>>);
+struct Readings(Mutex<Last>);
 
 #[cfg(feature = "cipher")]
-static READINGS: Readings = Readings(Mutex::new(None));
+struct Last {
+    reading: Option<Reading>,
+    /// When the reading being taken was begun; none where none is.
+    begun: Option<std::time::Instant>,
+}
+
+#[cfg(feature = "cipher")]
+static READINGS: Readings = Readings::new();
 
 #[cfg(feature = "cipher")]
 impl Readings {
+    const fn new() -> Readings {
+        Readings(Mutex::new(Last {
+            reading: None,
+            begun: None,
+        }))
+    }
+
     /// What the last reading leaves the cache `who`, where it is less than
     /// `within` old and counted the cache, and what a new one by `read` does
-    /// otherwise. The caches `read` answers are let go of past the lock: one
-    /// may be the last hold on its cache, whose evictor may be waiting here.
+    /// otherwise. A cache that comes while another's reading is taken has
+    /// the last one still, less than twice `within` old: each that came
+    /// would take one of its own. A reading begun `within` ago is waited on
+    /// no more, as whoever began it may have ended without it.
     fn share(
         &self,
         who: &Pager,
@@ -2167,15 +2187,25 @@ impl Readings {
             at.map(|&(_, held)| r.leaves(held))
         };
         let mut last = lock(&self.0);
-        let young = last.as_ref().filter(|r| r.at.elapsed() < within);
+        let begun = last.begun.is_some_and(|b| b.elapsed() < within);
+        let old = within.saturating_mul(1 + u32::from(begun));
+        let young = last.reading.as_ref().filter(|r| r.at.elapsed() < old);
         if let Some(seen) = young.and_then(counted) {
             return Some(seen);
         }
-        let (r, caches) = read(who)?;
-        let seen = counted(&r).unwrap_or_else(|| r.leaves(who.held()));
-        *last = Some(r);
+        last.begun = Some(std::time::Instant::now());
         drop(last);
-        drop(caches);
+        let taken = read(who);
+        let mut last = lock(&self.0);
+        last.begun = None;
+        // The caches are let go of past the lock: one may be the last hold
+        // on its cache, whose evictor may be waiting here.
+        let (r, _caches) = taken?;
+        let seen = counted(&r).unwrap_or_else(|| r.leaves(who.held()));
+        if last.reading.as_ref().is_none_or(|l| l.at <= r.at) {
+            last.reading = Some(r);
+        }
+        drop(last);
         Some(seen)
     }
 }
@@ -2389,11 +2419,11 @@ pub(crate) struct Registered(
     MutexGuard<'static, Vec<VaultArc>>,
     MutexGuard<'static, Vec<Arc<One>>>,
     #[cfg(feature = "cipher")] MutexGuard<'static, Vec<std::sync::Weak<Pager>>>,
-    #[cfg(feature = "cipher")] MutexGuard<'static, Option<Reading>>,
+    #[cfg(feature = "cipher")] MutexGuard<'static, Last>,
 );
 
 /// The lists held, `LEFT` behind `REGISTRY`, as whoever takes both does, and
-/// both behind the last reading of the room, which is taken from them. No
+/// both behind the last reading of the room. No
 /// thread that holds one waits for `db::forked`'s list of the stores open,
 /// which is taken before them.
 pub(crate) fn hold_registered() -> Registered {
@@ -2430,7 +2460,7 @@ impl Registered {
             self.2.set_len(0);
         }
         #[cfg(feature = "cipher")]
-        std::mem::forget(self.3.take());
+        std::mem::forget((self.3.reading.take(), self.3.begun.take()));
         VAULTS.store(0, Ordering::Release);
     }
 }
@@ -10945,11 +10975,12 @@ pub(crate) mod tests {
         assert_eq!(room.floor(), room_floor(limit));
     }
 
-    /// No child is forked while a reading of the room is taken: its copy of
-    /// the lock would be held for good, and the store it opens reads its room.
+    /// No child is forked while the last reading of the room is held: its copy
+    /// of the lock would be held for good, and the store it opens reads its
+    /// room.
     #[test]
     #[cfg(feature = "cipher")]
-    fn a_fork_waits_out_a_reading_of_the_room() {
+    fn a_fork_waits_for_the_last_reading_of_the_room() {
         let held = hold_registered();
         assert!(READINGS.0.try_lock().is_err(), "the child's copy held");
         drop(held);
@@ -10987,7 +11018,7 @@ pub(crate) mod tests {
             let (at, claimed) = (born - HOUR, 100 * n);
             Some(Seen { room, at, claimed })
         };
-        let all = Readings(Mutex::new(None));
+        let all = Readings::new();
         let mut ask = |i: usize, within| all.share(&caches[i], within, &mut read);
         assert_eq!(ask(0, 9 * HOUR), says(990, 1));
         assert_eq!(ask(0, 9 * HOUR), says(990, 1), "the same, and none taken");
@@ -11004,6 +11035,58 @@ pub(crate) mod tests {
         let none = &mut |_: &Pager| None;
         assert_eq!(all.share(&caches[0], HOUR, none), None);
         assert_eq!(all.share(&caches[0], 9 * HOUR, none), says(2990, 3));
+        caches.iter().for_each(|p| p.stop());
+    }
+
+    /// While a reading is taken nobody waits for it: a cache the last one
+    /// counted has the last, less than twice as old as it asks, one it did
+    /// not count takes its own, and the lock is free to a `fork`. The later
+    /// of two is kept; and one begun too long ago is not waited on.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn nobody_waits_for_a_reading_of_the_room_being_taken() {
+        use std::time::{Duration, Instant};
+        const HOUR: Duration = Duration::from_secs(3600);
+        let caches = [Pager::new(0), Pager::new(0)];
+        let born = Instant::now();
+        // A reading of the first cache alone, taken `ago`.
+        let of = |ago: Duration, held: u64| {
+            let r = Reading {
+                at: born - ago,
+                claimed: 0,
+                slack: 0,
+                held: vec![(Arc::downgrade(&caches[0]), held)],
+            };
+            Some((r, Vec::new()))
+        };
+        let room = |s: Option<Seen>| s.map(|s| s.room);
+        let none = &mut |_: &Pager| -> Option<Taken> { panic!("a reading taken") };
+        let all = Readings::new();
+        let first = all.share(&caches[0], HOUR, &mut |_| of(3 * HOUR, 1));
+        assert_eq!(room(first), Some(1));
+        let mut inside = |_: &Pager| {
+            assert!(all.0.try_lock().is_ok(), "the lock held over a reading");
+            assert_eq!(room(all.share(&caches[0], 2 * HOUR, none)), Some(1));
+            // Three hours are more than twice one: too old even so. Its own
+            // reading, the later, is the one kept.
+            let own = all.share(&caches[0], HOUR, &mut |_| of(HOUR, 2));
+            assert_eq!(room(own), Some(2));
+            of(2 * HOUR, 3)
+        };
+        let outer = all.share(&caches[0], 2 * HOUR, &mut inside);
+        assert_eq!(room(outer), Some(3), "whoever took it has its own");
+        assert_eq!(room(all.share(&caches[0], 2 * HOUR, none)), Some(2));
+        // None is being taken any more, so one as old as it asks is too old.
+        let next = all.share(&caches[0], HOUR, &mut |_| of(HOUR, 4));
+        assert_eq!(room(next), Some(4));
+        // Begun by one that ended without it.
+        lock(&all.0).begun = Some(born - HOUR);
+        let next = all.share(&caches[0], HOUR, &mut |_| of(HOUR, 5));
+        assert_eq!(room(next), Some(5));
+        // And a cache the last did not count takes its own beside another's.
+        lock(&all.0).begun = Some(Instant::now());
+        let own = all.share(&caches[1], 2 * HOUR, &mut |_| of(HOUR, 6));
+        assert_eq!(room(own), Some(0));
         caches.iter().for_each(|p| p.stop());
     }
 
