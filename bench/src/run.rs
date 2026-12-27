@@ -11274,7 +11274,7 @@ fn blocks_watch_line(
 /// This process's anonymous resident bytes (Linux `RssAnon`): the memory
 /// a bound charges that the page cache cannot give back. `resident_bytes`
 /// counts the mapped segments' pages too.
-pub(crate) fn anon_resident_bytes() -> Option<u64> {
+pub fn anon_resident_bytes() -> Option<u64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     let line = status.lines().find(|l| l.starts_with("RssAnon:"))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
