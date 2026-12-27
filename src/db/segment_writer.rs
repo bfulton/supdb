@@ -1778,9 +1778,14 @@ impl RunWalk {
             "refused: the run of ordered ingest in {} reads whole to byte {end}, and a commit \
              marker past it says every byte below {named} was on the device when it was \
              written: a durable commit is missing; nothing was removed",
-            path.file_name()
-                .map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()),
+            RunWalk::shown(path),
         ))
+    }
+
+    /// The run's file as a refusal names it.
+    pub(super) fn shown(path: &Path) -> std::borrow::Cow<'_, str> {
+        path.file_name()
+            .map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())
     }
 
     /// The furthest offset a marker standing whole in `buf` at or past

@@ -4707,7 +4707,10 @@ pub(super) const DIRECT_MARK_LEN: usize = 24;
 /// the history ending before such a run's start has found a record lost
 /// and refuses, as it refuses a gap at a chained file of the log. A run
 /// that began with something before it unsynced (`RUN_NOTE_MAGIC`) may
-/// stand past a tail a crash took, and is removed with it.
+/// stand past a tail a crash took, and is removed with it, until a sync of
+/// the run returns: that one covered everything before the run too, and the
+/// run's word (`RUN_SYNCED_OFF`) and its markers (`DIRECT_MARK_NAMED`) name
+/// it (`Db::run_left`).
 pub(super) const RUN_NOTE_OFF: usize = 2048;
 pub(super) const RUN_NOTE_MAGIC: u64 = 0x5355_5044_5255_4e31;
 pub(super) const RUN_NOTE_CHAINED: u64 = 0x5355_5044_5255_4e32;
@@ -4735,8 +4738,9 @@ pub(super) const RUN_NOTE_COPY: usize = 3072;
 /// start and the CRC of the two, written behind the first sync that covered
 /// a commit of the run (`SegmentWriter::say_synced`). A marker names the
 /// syncs before its own batch, so a run of one commit has none that names
-/// its sync, and this is what says its note was on the device
-/// (`RunWalk::names_a_sync`). It reaches the device with the next sync.
+/// its sync, and this is what says that its note, and everything before the
+/// run, was on the device (`RunWalk::names_a_sync`). It reaches the device
+/// with the next sync.
 pub(super) const RUN_SYNCED_OFF: usize = 2560;
 pub(super) const RUN_SYNCED_MAGIC: u64 = 0x5355_5044_5255_5359;
 

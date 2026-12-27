@@ -2295,14 +2295,12 @@ impl Db {
             // crash kept without the ones before them. Gone before the
             // store takes a write, and durably, since a write could bring
             // the log to such a run's start; unless one says a commit
-            // before it was promised (`runs_left`), which the walk ahead
+            // before it was promised (`run_left`), which the walk ahead
             // asked before anything was removed or written.
-            let mut left = Vec::with_capacity(runs.len());
             for (&start, (id, tmp, chained)) in &runs {
-                let holds = !Db::run_walked(&mut run_walks, *id, tmp)?.is_empty();
-                left.push((start, holds, *chained));
+                let run = Db::run_walked(&mut run_walks, *id, tmp)?;
+                Db::run_left(at, tmp, start, *chained, &run)?;
             }
-            Db::runs_left(at, left.into_iter())?;
             let cut = !runs.is_empty() || !noteless.is_empty();
             for (_, (_, tmp, _)) in std::mem::take(&mut runs) {
                 vault::remove_emptied(&tmp)?;
