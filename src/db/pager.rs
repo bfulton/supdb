@@ -1113,7 +1113,10 @@ impl Pager {
             true => builder.stack_size(usize::MAX / 4),
             false => builder,
         };
-        match builder.spawn(move || Pager::run(weak)) {
+        // As every thread of a store's is (`StoreThread`).
+        let room = crate::bytes::room_for_a_thread();
+        let begin = |room: crate::bytes::ThreadRoom| builder.spawn(room.then(|| Pager::run(weak)));
+        match room.and_then(begin) {
             Ok(t) => *lock(&p.thread) = Some(t),
             Err(e) => *lock(&p.refused) = Some(e),
         }

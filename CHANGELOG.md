@@ -247,6 +247,9 @@ the open, and refuses a newer one by its version.
 - A read made while its thread ends answers, where it ended the process.
 - An error at the limit of open files or of memory mappings names the limit and
   what raises it.
+- A thread the system does not start is an error that names the thread and the
+  limits there are. Where a process had almost no memory mappings left, a create
+  or an open could end it as the thread began; the thread is refused instead.
 - A scan through a reader handle beside a writer sees every committed key and its
   newest values. Under the default options it could leave keys out, or hand over
   the values they replaced, with no error; point reads were right.

@@ -338,9 +338,60 @@ impl LifeJob {
 /// A thread of the store's to be made, under its name: `supdb-` and what it
 /// does, by which the door (`vault::counted`) and a test run that watches
 /// for panics (`src/db/tests/panics.rs`) know it for a store's.
-pub(super) fn thread_named(name: &str) -> std::thread::Builder {
+pub(super) fn thread_named(name: &'static str) -> StoreThread {
     debug_assert!(name.starts_with("supdb-"), "a store's thread named {name}");
-    std::thread::Builder::new().name(name.into())
+    StoreThread {
+        name,
+        builder: std::thread::Builder::new().name(name.into()),
+    }
+}
+
+/// `thread_named`'s. A start is asked for behind the mappings it takes
+/// (`bytes::room_for_a_thread`): one that has begun is ended by the standard
+/// library, and the process with it, where the kernel has none left for its
+/// signal stack. A refusal names the thread.
+pub(super) struct StoreThread {
+    name: &'static str,
+    builder: std::thread::Builder,
+}
+
+impl StoreThread {
+    /// A test's: a stack no address space holds, so that the kernel refuses
+    /// the start.
+    #[cfg(test)]
+    pub(super) fn stack_size(mut self, bytes: usize) -> StoreThread {
+        self.builder = self.builder.stack_size(bytes);
+        self
+    }
+
+    /// The thread `make` makes of the builder, by `spawn` or in a scope, to
+    /// run what the room makes of its body (`ThreadRoom::then`).
+    pub(super) fn start<T>(
+        self,
+        make: impl FnOnce(std::thread::Builder, crate::bytes::ThreadRoom) -> std::io::Result<T>,
+    ) -> std::io::Result<T> {
+        let room = crate::bytes::room_for_a_thread();
+        let made = room.and_then(|room| make(self.builder, room));
+        made.map_err(|e| not_started(self.name, &e))
+    }
+}
+
+/// The refusal of a thread's start, by the thread's name and, where the
+/// system's code says one was met and not which, the limits there are.
+#[cold]
+#[inline(never)]
+fn not_started(name: &str, e: &std::io::Error) -> std::io::Error {
+    let limits = match e.kind() {
+        std::io::ErrorKind::WouldBlock => {
+            "; the limits are the user's (`ulimit -u`), the container's (`pids.max`) and the \
+             memory for its stack"
+        }
+        _ => "",
+    };
+    vault::reworded(
+        e,
+        format!("the system starts no thread {name}: {e}{limits}"),
+    )
 }
 
 impl Life {
@@ -367,11 +418,11 @@ impl Life {
     /// (`tests/source.rs`).
     pub(super) fn thread<R: Send + 'static>(
         self: &std::sync::Arc<Life>,
-        builder: std::thread::Builder,
+        builder: StoreThread,
         body: impl FnOnce() -> R + Send + 'static,
     ) -> std::io::Result<std::thread::JoinHandle<R>> {
         let live = self.job();
-        builder.spawn(move || live.run(body))
+        builder.start(|b, room| b.spawn(room.then(move || live.run(body))))
     }
 
     /// Whether the store was crashed. A counted thread that reads it so

@@ -634,6 +634,85 @@ struct Mapped {
     _hold: Option<Box<dyn MapHeld>>,
 }
 
+/// The process's thread starts asked for (`room_for_a_thread`) whose threads
+/// have not begun.
+#[cfg(not(target_family = "wasm"))]
+static STARTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One start of `STARTING`, dropped by its thread as it begins, when what its
+/// start maps is mapped, or with the closure of a start the system refused.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct ThreadRoom(());
+
+#[cfg(not(target_family = "wasm"))]
+impl ThreadRoom {
+    /// What the thread runs: `body`, the start no longer in flight.
+    pub(crate) fn then<R>(self, body: impl FnOnce() -> R) -> impl FnOnce() -> R {
+        move || {
+            drop(self);
+            body()
+        }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for ThreadRoom {
+    fn drop(&mut self) {
+        STARTING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The mappings a thread's start takes, made and given back: its stack, the
+/// signal stack the standard library makes for it and the heap libc does, each
+/// beside pages of no access. As many again for each start in flight, which
+/// may have mapped none of its own yet. The kernel's refusal where it has not
+/// as many left for the process (`vm.max_map_count`). A thread that is no
+/// start may take them in the few calls between.
+#[cfg(not(target_family = "wasm"))]
+#[cold]
+#[inline(never)]
+pub(crate) fn room_for_a_thread() -> std::io::Result<ThreadRoom> {
+    // Counted first: of two that ask at once, one at least asks for both.
+    let starts = STARTING.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let room = ThreadRoom(());
+    #[cfg(target_os = "linux")]
+    {
+        // Pages the kernel keeps in sections of 64 KiB at the most.
+        const PAGE: usize = 64 << 10;
+        let pairs = 3 * starts;
+        let len = (2 * pairs + 1) * PAGE;
+        // SAFETY: a new mapping of pages nothing touches.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut split = Ok(());
+        for i in 0..pairs {
+            // SAFETY: a page of the mapping above. Between two it splits it.
+            let rc = unsafe { libc::mprotect(p.byte_add((2 * i + 1) * PAGE), PAGE, 0) };
+            if rc != 0 {
+                split = Err(std::io::Error::last_os_error());
+                break;
+            }
+        }
+        // SAFETY: the mapping above, whole, which nothing else holds.
+        unsafe { libc::munmap(p, len) };
+        split?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = starts;
+    Ok(room)
+}
+
 /// A file of the process's memory, gone with its last handle and its last
 /// mapping.
 #[cfg(target_os = "linux")]

@@ -513,7 +513,8 @@ impl LogSyncs {
             }
             Ok(synced)
         };
-        let made = thread_named("supdb-open").spawn(|| on_an_opens_thread(syncs));
+        let made = thread_named("supdb-open")
+            .start(|b, room| b.spawn(room.then(|| on_an_opens_thread(syncs))));
         // The open goes on to map files, and a thread whose signal stack the
         // kernel then has no mapping for ends the process (`in_order`).
         if made.is_ok() {

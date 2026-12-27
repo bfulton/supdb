@@ -190,3 +190,52 @@ fn a_store_a_process_near_its_limit_wrote_opens_in_another_with_as_little_room()
     assert!(composed > 0, "the premise: an index's mapping refused");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+const START: &str = "a_thread_the_kernel_has_no_mappings_for_is_refused_and_ends_no_process";
+
+/// The threads of this process, one just started among them.
+fn threads() -> usize {
+    std::fs::read_dir("/proc/self/task").unwrap().count()
+}
+
+/// A create and a commit in a process with from almost no mappings left to
+/// all they take answer: no thread of the store's is started where the kernel
+/// has none for its signal stack, which the standard library ends the process
+/// for. The store does without the thread.
+#[test]
+fn a_thread_the_kernel_has_no_mappings_for_is_refused_and_ends_no_process() {
+    if let Ok(what) = std::env::var(CHILD) {
+        let (left, at) = what.split_once(' ').unwrap();
+        leave(left.parse().unwrap());
+        let made = Db::create(at, Options::default()).and_then(|mut db| {
+            db.put(b"k", b"v");
+            let r = db.commit();
+            println!("\nthreads {}", threads());
+            r
+        });
+        return println!("\nanswered {made:?}\ndone");
+    }
+    let each = |left: usize| {
+        let at = common::scratch(&format!("maplimit-start-{left}"));
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([START, "--exact", "--nocapture", "--test-threads", "1"])
+            .env(CHILD, format!("{left} {}", at.display()))
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        let _ = std::fs::remove_dir_all(&at);
+        assert!(
+            text.contains("\ndone\n"),
+            "{left} left: {}: {text}",
+            out.status
+        );
+        said(&text, "threads").map(|n| n.parse::<usize>().unwrap())
+    };
+    // From where libc's own heap can grow no more, which ends any program, to
+    // where all of it is made.
+    let threads: Vec<_> = (10..40).map(each).collect();
+    let made = threads.iter().flatten();
+    let (least, most) = (made.clone().min(), made.max());
+    assert!(least < most, "the premise: a thread refused: {threads:?}");
+    println!("the threads, by the mappings left: {threads:?}");
+}

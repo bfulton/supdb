@@ -4314,7 +4314,7 @@ impl Shared {
     /// build one that `refuse_threads` names by `bit` asks for a stack no
     /// address space holds, so that the kernel refuses it as it does past a
     /// limit on threads or out of memory.
-    pub(super) fn store_thread(&self, name: &str, bit: u8) -> std::thread::Builder {
+    pub(super) fn store_thread(&self, name: &'static str, bit: u8) -> StoreThread {
         let builder = thread_named(name);
         #[cfg(test)]
         if self.refuse_threads.fetch_and(!bit, AtomicOrdering::AcqRel) & bit != 0 {
