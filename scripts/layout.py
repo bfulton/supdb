@@ -478,6 +478,9 @@ def selftest_runs():
         whole = run(start, [A])
         refused("a durable commit is missing",
                 {RUN: whole[:-1] + b"\1" + run(start, [A], named=99)[4288:]})
+    # A run whose word says a sync covered a commit, and none reads.
+    said = whole[:2560] + word + whole[2584:4288]
+    refused("a sync covered one, and none reads", {RUN: said})
     # A run inside the log's frames, one too long for its gap, a gap no run fills.
     refused("inside the log's frames", {WAL: before, RUN: run(6, [A])})
     refused("more records than the gap", {WAL: after, RUN: run(7, [A, B, b"kc"])})
@@ -1718,6 +1721,7 @@ class Store:
             what = "in the named segments"
             if not (start < covered or any(a <= start < b for a, b in noted)):
                 need(named <= commit, "%s: a durable commit is missing (named %d past commit %d)" % (nm, named, commit))
+                need(recs or not synced_word(d, nm), "%s: a durable commit is missing: a sync covered one, and none reads" % nm)
                 if rid in live:
                     what = "in the named segments, by its id"
                     self.held.append((start, end, recs[0][0] if recs else None))

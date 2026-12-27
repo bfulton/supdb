@@ -894,7 +894,7 @@ A run's records take sequence numbers one each, from the note's `start`, in file
 
 - A run that starts past the walk's end is not part of the store, and the open removes it. It refuses instead, a record being lost, where the run says that everything before it was on the device: its note is of the chained kind (section 6.3), its word stands at 2560, or a marker anywhere in its file, held to its `len` and CRC as section 7.4 does, has a `named` that is not 0. A writer syncs what stands before a run ahead of the run's own first sync.
 - A run with records whose `start` falls inside the log's frames is damage. So are two runs with one `start`.
-- A run with no whole batch holds no records and fills nothing.
+- A run with no whole batch holds no records and fills nothing. Where its word stands at 2560 it held one that a sync covered, and the open refuses.
 
 ### 7.6 The run once it joins
 

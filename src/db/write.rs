@@ -1302,6 +1302,17 @@ impl Db {
                     tmp.display()
                 )));
             }
+            // Its word is written behind the sync of its first commit, and a
+            // batch taken back out of a run with none before it takes the
+            // file to no byte (`SegmentWriter::empty_run`): no writer leaves
+            // the word over no commit.
+            if run.is_empty() && run.said_synced() {
+                return Err(err(&format!(
+                    "refused: the run of ordered ingest in {} says a sync of it returned, and \
+                     no commit of it reads: a durable commit is missing; nothing was removed",
+                    RunWalk::shown(&tmp)
+                )));
+            }
             walks.insert(id, run);
         }
         Ok(walks)

@@ -2118,6 +2118,52 @@ fn a_run_synced_over_a_range_that_is_gone_is_refused() {
     }
 }
 
+/// A run of one synced commit has no marker past it to name the sync, and
+/// its word says it: with a byte of the commit changed, or the file cut
+/// inside it, the open refuses by the run's name and leaves the directory as
+/// it found it, and with the bytes back every key reads. With the word gone
+/// too, nothing says the commit was synced, and it goes as a torn one does.
+#[test]
+fn a_run_whose_one_synced_commit_does_not_read_is_refused() {
+    let always = || torn(common::options());
+    for (cut, word) in [(false, true), (true, true), (false, false)] {
+        let case = format!("cut {cut}, word {word}");
+        let d = scratch("one-commit");
+        let mut db = Db::create(&d, always()).unwrap();
+        ordered_batch(&mut db, 0);
+        db.crash();
+        let runs = begun_runs(&d);
+        assert_eq!(runs.len(), 1, "premise: one run stands: {runs:?}");
+        let file = d.join(&runs[0]);
+        let whole = std::fs::read(&file).unwrap();
+        assert_ne!(whole[2560..2568], [0u8; 8], "premise: the word");
+        let mut bad = whole.clone();
+        if !word {
+            bad[2560..2584].fill(0);
+        }
+        match cut {
+            true => bad.truncate(8192),
+            false => bad[8192] ^= 1,
+        }
+        std::fs::write(&file, &bad).unwrap();
+        if word {
+            let found = files_of(&d);
+            for _ in 0..2 {
+                let e = Db::open(&d, always()).err().expect(&case).to_string();
+                for says in ["no commit of it reads", &runs[0]] {
+                    assert!(e.contains(says), "{case}: {e}");
+                }
+                assert!(files_of(&d) == found, "{case}: the directory changed");
+            }
+            std::fs::write(&file, &whole).unwrap();
+            assert!(holds(&Db::open(&d, always()).unwrap(), 0), "{case}");
+        } else {
+            assert!(!holds(&Db::open(&d, always()).unwrap(), 0), "{case}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A run begun over commits no sync had covered says nothing of them, and
 /// neither does the slot. The sync that covers it covers the run before it
 /// too, and the live log file's first page then names both: the history
@@ -5195,6 +5241,12 @@ fn run_cut_matrix(tag: &str, policy: RunCut, seed: u64) {
                 }
                 holed |= v.is_none_or(|v| v < c);
                 file.extend_from_slice(&page);
+            }
+            // The step's file was read behind its sync, and the word the run's
+            // first sync leaves is written once it has returned
+            // (`Db::sync_run`): a cut before that sync has none.
+            if !after && snaps[c - 1][2560..2584] == [0; 24] {
+                file[2560..2584].fill(0);
             }
             // What a returned sync covered is on the device.
             file[..durable].copy_from_slice(&whole[..durable]);
