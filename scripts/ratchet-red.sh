@@ -48,6 +48,11 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 R=$(mktemp -d "${TMPDIR:-/tmp}/supdb-ratchet-red.XXXXXX")
 trap 'rm -rf "$R"' EXIT
+# Whole, since a `file://` of a path has it whole, and one clone is by that.
+R=$(cd "$R" && pwd -P)
+# The fixtures' commits are signed by no key, whatever the person's own
+# setting asks: it can want a key, a program or a network that is not here.
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false
 mkdir "$R/out"
 BAD=0
 N=0
