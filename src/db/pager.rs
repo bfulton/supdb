@@ -2376,18 +2376,10 @@ unsafe fn populate_read(_p: *const u8, _len: usize) -> bool {
 #[cfg(feature = "cipher")]
 #[cfg(target_os = "linux")]
 pub(crate) fn memfile() -> Result<File> {
-    use std::os::fd::FromRawFd;
-    // SAFETY: a NUL-terminated name and a flag; the descriptor returned is
-    // owned by nothing else.
-    let fd = unsafe { libc::memfd_create(c"supdb".as_ptr(), libc::MFD_CLOEXEC) };
-    if fd < 0 {
-        return Err(super::vault::wanted(
-            Error::last_os_error(),
-            "memory files (memfd_create) for what it holds decrypted",
-        ));
-    }
-    // SAFETY: a descriptor just made and owned here.
-    Ok(unsafe { File::from_raw_fd(fd) })
+    crate::bytes::memory_file().map_err(|e| {
+        let what = "memory files (memfd_create) for what it holds decrypted";
+        super::vault::wanted(e, what)
+    })
 }
 
 #[cfg(feature = "cipher")]

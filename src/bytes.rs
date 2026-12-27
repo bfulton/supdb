@@ -619,6 +619,27 @@ struct Mapped {
     _hold: Option<Box<dyn MapHeld>>,
 }
 
+/// A file of the process's memory, gone with its last handle and its last
+/// mapping.
+#[cfg(target_os = "linux")]
+pub(crate) fn memory_file() -> std::io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: a NUL-terminated name and a flag; the descriptor returned is
+    // owned by nothing else.
+    let fd = unsafe { libc::memfd_create(c"supdb".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: a descriptor just made and owned here.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+/// Asked for by nothing: no index is kept in memory for its file to come
+/// (`Options::ords_behind`).
+#[cfg(not(any(target_os = "linux", target_family = "wasm")))]
+pub(crate) fn memory_file() -> std::io::Result<std::fs::File> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 /// What a mapping of part of a file holds on for as long as it stands
 /// (`MmapBytes::from_map_held`): dropped once the mapping is unmapped. A
 /// store kept in one file holds a file's room by it, so the room is not

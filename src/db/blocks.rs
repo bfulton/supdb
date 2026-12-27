@@ -2661,28 +2661,57 @@ pub(crate) fn machine_memory() -> Option<(u64, u64)> {
 #[cold]
 #[inline(never)]
 pub(crate) fn map_of(bytes: &[u8]) -> std::io::Result<crate::bytes::MmapBytes> {
-    map_held(bytes, None)
-}
-
-/// `map_of`, and `held` kept until the mapping has gone.
-#[cold]
-#[inline(never)]
-pub(crate) fn map_held(
-    bytes: &[u8],
-    held: Option<Box<dyn crate::bytes::MapHeld>>,
-) -> std::io::Result<crate::bytes::MmapBytes> {
     let mut m = memmap2::MmapMut::map_anon(bytes.len())?;
     m.copy_from_slice(bytes);
     Ok(crate::bytes::MmapBytes::from_memory(
         m.make_read_only()?,
-        held,
+        None,
     ))
+}
+
+/// `map_of` for bytes whose file is to come, `held` kept until the mapping has
+/// gone: a memory file's, which is one of the process's mappings
+/// (`vm.max_map_count`) as their file will be. Anonymous memory is not: the
+/// kernel joins one block of it to the next, and a store would land what no
+/// open of it has the mappings for.
+#[cold]
+#[inline(never)]
+pub(crate) fn map_apart(
+    bytes: &[u8],
+    held: Box<dyn crate::bytes::MapHeld>,
+) -> std::io::Result<crate::bytes::MmapBytes> {
+    use std::io::Write;
+    let mut file = crate::bytes::memory_file()?;
+    file.write_all(bytes)?;
+    // SAFETY: a file of this process's memory, whose one handle ends here, so
+    // nothing writes it or cuts it short.
+    let map = unsafe { memmap2::MmapOptions::new().populate().map(&file)? };
+    Ok(crate::bytes::MmapBytes::from_memory(map, Some(held)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::litmus;
+
+    /// The bytes of a file to come are a mapping of the process's each, which
+    /// the kernel joins to no other: one starts where each is lent from.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    #[test]
+    fn bytes_kept_for_their_files_are_a_mapping_each() {
+        struct Nothing;
+        impl crate::bytes::MapHeld for Nothing {}
+        let bytes = vec![3u8; 5000];
+        let all: Vec<_> = (0..64)
+            .map(|_| map_apart(&bytes, Box::new(Nothing)).unwrap())
+            .collect();
+        let maps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        for m in &all {
+            assert_eq!(m.whole(), bytes);
+            let from = format!("{:x}-", m.whole().as_ptr() as usize);
+            assert!(maps.lines().any(|l| l.starts_with(&from)), "{from}");
+        }
+    }
 
     /// At `vm.max_map_count` the kernel refuses to unmap a block that lies
     /// between others. Its pages go back all the same and nothing counts it;

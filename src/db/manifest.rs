@@ -228,31 +228,61 @@ pub(super) fn open_threads(dir: &Path, live: &[String]) -> usize {
 /// start leaves its share to the others. After a job that fails no later
 /// one is begun, so the first failure in the answers is the one a single
 /// thread would have met: every job before it was begun, and is answered.
+///
+/// None is begun until every thread stands: the jobs map files, and a thread
+/// whose signal stack the kernel then has no mapping for (`vm.max_map_count`)
+/// ends the process.
 pub(super) fn in_order<J: Default + Send, T: Send>(
     threads: usize,
     jobs: &[std::sync::Mutex<J>],
     f: impl Fn(J) -> Result<T> + Sync,
 ) -> Vec<Result<T>> {
+    let answers = Answers::of(jobs.len());
     let turn = OpenTurn::default();
-    let mut done = std::thread::scope(|s| {
-        let help = || {
-            let _covered = vault::counted("joined by the open, before there is a store");
-            turn.take(jobs, &f)
+    let (stands, stood) = std::sync::mpsc::channel();
+    let go = std::sync::RwLock::new(());
+    let held = go.write();
+    #[cfg(test)]
+    let standing = STANDING.take();
+    let help = |stands: std::sync::mpsc::Sender<()>| {
+        let _covered = vault::counted("joined by the open, before there is a store");
+        #[cfg(test)]
+        if let Some(n) = &standing {
+            n.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+        let _ = stands.send(());
+        drop(go.read());
+        turn.take(jobs, &answers.each, &f);
+    };
+    let help = &help;
+    std::thread::scope(|s| {
+        let mut helpers = Vec::with_capacity(threads);
+        let start = |_| {
+            let stands = stands.clone();
+            let named = thread_named("supdb-open");
+            named.spawn_scoped(s, move || help(stands)).ok()
         };
-        let helpers: Vec<_> = (1..threads)
-            .map_while(|_| thread_named("supdb-open").spawn_scoped(s, help).ok())
-            .collect();
-        let mut done = turn.take(jobs, &f);
+        helpers.extend((1..threads).map_while(start));
+        for _ in &helpers {
+            let _ = stood.recv();
+        }
+        drop(held);
+        turn.take(jobs, &answers.each, &f);
         for h in helpers {
-            match h.join() {
-                Ok(more) => done.extend(more),
-                Err(p) => std::panic::resume_unwind(p),
+            if let Err(p) = h.join() {
+                std::panic::resume_unwind(p);
             }
         }
-        done
     });
-    done.sort_unstable_by_key(|&(at, _)| at);
-    done.into_iter().map(|(_, r)| r).collect()
+    answers.in_order()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The helpers of this thread's next `in_order` are counted here as they
+    /// stand.
+    static STANDING: std::cell::Cell<Option<std::sync::Arc<AtomicUsize>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// `in_order` on this thread alone, for a job that reads what only this
@@ -261,8 +291,38 @@ pub(super) fn in_order_here<J: Default, T>(
     jobs: &[std::sync::Mutex<J>],
     f: impl Fn(J) -> Result<T>,
 ) -> Vec<Result<T>> {
-    let done = OpenTurn::default().take(jobs, f);
-    done.into_iter().map(|(_, r)| r).collect()
+    let answers = Answers::of(jobs.len());
+    OpenTurn::default().take(jobs, &answers.each, f);
+    answers.in_order()
+}
+
+/// The answers of `in_order`'s jobs, each at its job's place, and the list
+/// they are handed back in: room for every one, made before the first job.
+/// The jobs map files, and a list that grew among them would ask for memory
+/// where the kernel may have no mapping left to give (`vm.max_map_count`),
+/// which ends the process.
+struct Answers<T> {
+    each: Vec<std::sync::Mutex<Option<Result<T>>>>,
+    list: Vec<Result<T>>,
+}
+
+impl<T> Answers<T> {
+    fn of(jobs: usize) -> Answers<T> {
+        let mut each = Vec::with_capacity(jobs);
+        each.resize_with(jobs, Default::default);
+        Answers {
+            each,
+            list: Vec::with_capacity(jobs),
+        }
+    }
+
+    /// Those of the jobs begun, which are the first ones.
+    fn in_order(mut self) -> Vec<Result<T>> {
+        let each = self.each.into_iter();
+        let begun = each.map_while(|r| r.into_inner().unwrap_or_else(|e| e.into_inner()));
+        self.list.extend(begun);
+        self.list
+    }
 }
 
 /// Which of `in_order`'s jobs is next, and whether one has failed.
@@ -273,12 +333,12 @@ pub(super) struct OpenTurn {
 }
 
 impl OpenTurn {
-    pub(super) fn take<J: Default, T>(
+    fn take<J: Default, T>(
         &self,
         jobs: &[std::sync::Mutex<J>],
+        answers: &[std::sync::Mutex<Option<Result<T>>>],
         f: impl Fn(J) -> Result<T>,
-    ) -> Vec<(usize, Result<T>)> {
-        let mut done = Vec::new();
+    ) {
         while !self.failed.load(AtomicOrdering::Relaxed) {
             let at = self.next.fetch_add(1, AtomicOrdering::Relaxed);
             let Some(job) = jobs.get(at) else { break };
@@ -287,9 +347,8 @@ impl OpenTurn {
             if r.is_err() {
                 self.failed.store(true, AtomicOrdering::Relaxed);
             }
-            done.push((at, r));
+            *answers[at].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
         }
-        done
     }
 }
 
@@ -381,6 +440,18 @@ mod open_in_order {
         assert!(got.iter().any(|g| g.1 != me), "the premise: a helper");
     }
 
+    /// No job is begun before every helper stands.
+    #[test]
+    fn no_job_is_begun_before_every_thread_stands() {
+        for _ in 0..200 {
+            let stood = std::sync::Arc::new(AtomicUsize::new(0));
+            STANDING.set(Some(stood.clone()));
+            let got = in_order(8, &jobs(8), |_| Ok(stood.load(AtomicOrdering::SeqCst)));
+            let got: Vec<_> = got.into_iter().map(|r| r.unwrap()).collect();
+            assert_eq!(got, [7; 8]);
+        }
+    }
+
     /// Of two jobs that fail, the earlier is the first failure answered
     /// though the later fails first, and no job after them all is begun.
     #[test]
@@ -403,6 +474,21 @@ mod open_in_order {
         let got = in_order_here(&jobs(5), |i| if i == 3 { Err(err("3")) } else { Ok(i) });
         assert_eq!(got.len(), 4);
         assert!(got[3].is_err());
+    }
+
+    /// The list handed back has room for every job, however few were begun:
+    /// it was made before any of them.
+    #[test]
+    fn the_answers_have_their_room_before_the_first_job() {
+        let third = |i| if i == 3 { Err(err("3")) } else { Ok(i) };
+        for threads in [0, 1, 4] {
+            let got = match threads {
+                0 => in_order_here(&jobs(1000), third),
+                n => in_order(n, &jobs(1000), third),
+            };
+            assert!(got.len() < 1000, "the premise: jobs not begun");
+            assert!(got.capacity() >= 1000, "{threads}: {}", got.capacity());
+        }
     }
 }
 
