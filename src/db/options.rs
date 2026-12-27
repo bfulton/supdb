@@ -972,8 +972,7 @@ pub struct Options {
     /// it just wrote are in the page cache -- at most `zpages_ahead_builders`
     /// at once, the merge waiting for a slot, which keeps it at the
     /// builders' pace and its outputs resident for them -- where the store
-    /// is past the selector's line to enter (`zselect::ZSelect::theta_enter`)
-    /// or the form is installed; the landing finds
+    /// is past its budget or the form is installed; the landing finds
     /// the files on disk, and a build's end has the selector's reading
     /// refreshed against the files where they cover the keys
     /// (`Maint::z_sample_refresh`), so the attach follows. The builds ahead at
