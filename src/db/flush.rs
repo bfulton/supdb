@@ -425,7 +425,7 @@ impl Db {
             forms_complete: std::sync::atomic::AtomicBool::new(false),
             scans: AtomicU64::new(0),
             forms_bytes: AtomicUsize::new(0),
-            passed: Default::default(),
+            forms_carried: AtomicUsize::new(0),
             segs: cur.segs.clone(),
             mem: cur.mem.clone(),
             frozen: cur
@@ -2301,7 +2301,7 @@ impl Db {
             forms_complete: std::sync::atomic::AtomicBool::new(false),
             scans: AtomicU64::new(0),
             forms_bytes: AtomicUsize::new(0),
-            passed: Default::default(),
+            forms_carried: AtomicUsize::new(0),
             segs: cur.segs.clone(),
             mem: fresh.clone(),
             // Made again from `cur` on every retry, so a table a
@@ -2377,14 +2377,12 @@ impl Db {
         let born = shared.readers.birth();
         // SAFETY: the caller's alone until the swap below publishes it.
         unsafe { (*p).born = born };
-        // SAFETY: as above; read before the publish, past which the writer
-        // files into it.
-        let carried = unsafe { &*p }.forms_bytes.load(AtomicOrdering::Relaxed);
         if !publish_over(&shared.state, cur_p, p) {
+            // SAFETY: the caller is pinned. What it had carried goes with `p`.
+            let carried = unsafe { &(*cur_p).forms_carried };
+            carried.store(0, AtomicOrdering::Relaxed);
             return false;
         }
-        // SAFETY: the caller is pinned, and has yet to retire the one.
-        unsafe { (*cur_p).replaced_by(&*p, carried) };
         #[cfg(test)]
         super::reader_enter::after_publish();
         if let Some(keep) = Db::replaced_from(opts, shared) {
@@ -2746,7 +2744,7 @@ impl Db {
                 forms_complete: std::sync::atomic::AtomicBool::new(false),
                 scans: AtomicU64::new(0),
                 forms_bytes: AtomicUsize::new(0),
-                passed: Default::default(),
+                forms_carried: AtomicUsize::new(0),
                 segs: cur.segs.clone(),
                 mem: mem.clone(),
                 frozen: cur.frozen.clone(),

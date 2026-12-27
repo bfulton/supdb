@@ -311,19 +311,9 @@ pub(super) struct State {
     /// paid 30% and 43% for forms nothing read.
     pub(super) scans: AtomicU64,
     pub(super) forms_bytes: AtomicUsize,
-    /// What the state that replaced this one took over of it, and did not:
-    /// said by the publish that replaced it (`State::replaced_by`).
-    pub(super) passed: PassedOn,
-}
-
-/// See `State::passed`; nothing of a state that still stands.
-#[derive(Default)]
-pub(super) struct PassedOn {
-    /// The bytes of the forms the next state was published with, each this
-    /// one's (`State::carry_published`).
-    pub(super) carried: AtomicUsize,
-    /// The bytes of the segments' files the next state does not name.
-    pub(super) segs_left: AtomicUsize,
+    /// The bytes of the forms carried from this state into the one that
+    /// replaced it (`State::carry_published`): they wait with that one.
+    pub(super) forms_carried: AtomicUsize,
 }
 
 /// `State::forms_at` while no canonical form is kept: the position of no
@@ -461,49 +451,24 @@ impl State {
             }
         }
         next.forms_bytes = AtomicUsize::new(bytes);
+        self.forms_carried.store(bytes, AtomicOrdering::Relaxed);
         rebases
     }
 }
 
 impl State {
-    /// Said of a state by the publish that has just replaced it, before it
-    /// is retired: `next`, which had `carried` bytes of its forms as it was
-    /// published. What replaced states keep between them is counted with the
-    /// last that holds it, once however many wait (`State::kept_alone`).
-    pub(super) fn replaced_by(&self, next: &State, carried: usize) {
-        self.passed.carried.store(carried, AtomicOrdering::Relaxed);
-        let same =
-            |(a, b): &(&std::sync::Arc<Seg>, &std::sync::Arc<Seg>)| std::sync::Arc::ptr_eq(a, b);
-        // A freeze and a seal leave the segments there are where they stand.
-        let (old, new) = (&self.segs[..], &next.segs[..]);
-        let head = old.iter().zip(new).take_while(same).count();
-        let (old, new) = (&old[head..], &new[head..]);
-        let tail = old.iter().rev().zip(new.iter().rev());
-        let tail = tail.take_while(same).count();
-        let (old, new) = (&old[..old.len() - tail], &new[..new.len() - tail]);
-        if old.is_empty() {
-            return;
-        }
-        // By the blob: one opened again over the same bytes keeps them.
-        let mut named: Vec<u64> = new.iter().map(|s| s.blob.id()).collect();
-        named.sort_unstable();
-        let left = old.iter().filter(|s| {
-            let id = s.blob.id();
-            named.binary_search(&id).is_err()
-        });
-        let left = left.map(|s| s.file_bytes()).sum::<u64>() as usize;
-        self.passed.segs_left.store(left, AtomicOrdering::Relaxed);
-    }
-
-    /// The bytes that go with this state and with none after it: its forms
-    /// but those the next was made with, and the files of the segments the
-    /// next does not name (`State::replaced_by`). Where another holds some of
-    /// it still, the writer's cache a form or a caller a segment, it is too
-    /// high, and freeing the state lets a reference go.
+    /// The bytes that wait with this state as it is handed over: its forms
+    /// but those the next was made with, and the files of the segments a
+    /// merge has replaced that no state handed over before it held
+    /// (`Seg::left`). Where another holds some of it still, the writer's
+    /// cache a form or a caller a segment, it is too high, and freeing the
+    /// state lets a reference go.
     fn kept_alone(&self) -> usize {
         let forms = self.forms_bytes.load(AtomicOrdering::Relaxed);
-        let carried = self.passed.carried.load(AtomicOrdering::Relaxed);
-        let segs = self.passed.segs_left.load(AtomicOrdering::Relaxed);
+        let carried = self.forms_carried.load(AtomicOrdering::Relaxed);
+        let left = |s: &&std::sync::Arc<Seg>| s.left.swap(false, AtomicOrdering::Relaxed);
+        let segs = self.segs.iter().filter(left).map(|s| s.file_bytes());
+        let segs = segs.sum::<u64>() as usize;
         forms.saturating_sub(carried).saturating_add(segs)
     }
 

@@ -1320,6 +1320,11 @@ pub(super) struct Seg {
     /// them; for a segment that recorded none, two thirds of its file,
     /// the ratio `seal_threshold` is calibrated at.
     pub(super) data: u64,
+    /// Set by the landing of the merge that replaces it, ahead of its
+    /// publish: its file goes with the last state that holds it, and is
+    /// counted with the first of them that is handed over to be freed, which
+    /// takes this (`State::kept_alone`).
+    pub(super) left: std::sync::atomic::AtomicBool,
     /// The epoch the segment was opened at, before any state named it,
     /// where a landing says so (`Maint::count_install`) or a return to the
     /// plain mapping does (`Maint::key_check_return`), and zero where the

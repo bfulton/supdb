@@ -3193,7 +3193,7 @@ impl Maint {
                 forms_complete: std::sync::atomic::AtomicBool::new(false),
                 scans: AtomicU64::new(0),
                 forms_bytes: AtomicUsize::new(0),
-                passed: Default::default(),
+                forms_carried: AtomicUsize::new(0),
                 segs: segs.clone(),
                 mem,
                 frozen,

@@ -4121,10 +4121,14 @@ fn what_waiting_states_share_is_counted_once() {
     drop(first);
     let lists = || sh.retired.len();
     assert!(lists() > 3, "premise: held by the pin");
-    let mut said = 0;
+    let mut left = std::collections::HashMap::new();
     sh.retired.census(&sh.readers, |st| {
-        said += st.passed.segs_left.load(AtomicOrdering::Relaxed);
+        let segs = st.segs.iter();
+        for s in segs.filter(|s| s.left.load(AtomicOrdering::Relaxed)) {
+            left.insert(s.blob.id(), s.file_bytes() as usize);
+        }
     });
+    let said = left.into_values().sum::<usize>();
     sh.readers.unpin(slot);
     sh.readers.release(slot);
     swept(&sh, &sh.retired);
@@ -4165,11 +4169,10 @@ fn forms_carried_to_the_next_state_wait_with_it() {
     db.commit().unwrap();
     db.seal().unwrap();
     db.settle_work().unwrap();
-    let (mut had, mut carried, mut left) = (0, 0, 0);
+    let (mut had, mut carried) = (0, 0);
     sh.retired.census(&sh.readers, |st| {
         had += st.forms_bytes.load(AtomicOrdering::Relaxed);
-        carried += st.passed.carried.load(AtomicOrdering::Relaxed);
-        left += st.passed.segs_left.load(AtomicOrdering::Relaxed);
+        carried += st.forms_carried.load(AtomicOrdering::Relaxed);
     });
     assert!(carried > 2 << 20, "premise: {carried} bytes carried");
     assert!(had > carried + (2 << 20), "premise: not all of {had}");
@@ -4181,7 +4184,7 @@ fn forms_carried_to_the_next_state_wait_with_it() {
     states.census(&sh.readers, |p| waits += p.bytes);
     assert_eq!(waits, had, "premise: handed over, every state");
     let counted = states.given_bytes.load(AtomicOrdering::Relaxed);
-    assert_eq!(counted, had - carried + left, "{had} in the states");
+    assert_eq!(counted, had - carried, "{had} in the states");
     hold_frees(&sh, false);
     db.close().unwrap();
     drop(sh);
