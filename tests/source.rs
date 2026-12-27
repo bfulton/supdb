@@ -5564,6 +5564,7 @@ fn loose_lines(sh: &str) -> Vec<String> {
             || l.contains("|| :")
             || l.contains("--skip") && !l.starts_with("UNIT_BUT=")
             || clippy && !l.starts_with("clippy()") && !l.contains(" -- -D warnings")
+            || l.contains("cargo clippy ") && !l.contains(" --locked ")
             || l.contains("cargo doc") && !l.starts_with("RUSTDOCFLAGS=\"-D warnings\" ")
     };
     command_lines(sh).into_iter().filter(loose).collect()
@@ -6571,6 +6572,11 @@ fn a_check_that_stops_running_in_ci_is_seen() {
         (
             "--release --lib -- -D warnings",
             "--release --lib",
+            "not all of",
+        ),
+        (
+            "clippy --locked --release --lib",
+            "clippy --release --lib",
             "not all of",
         ),
         ("RUSTDOCFLAGS=\"-D warnings\" cargo", "cargo", "not all of"),

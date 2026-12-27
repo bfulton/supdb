@@ -727,31 +727,31 @@ for g in $groups; do
       ;;
     lint)
       say "lint"
-      cargo clippy --release --all-targets -- -D warnings
+      cargo clippy --locked --release --all-targets -- -D warnings
       # And built with its cipher (`cipher`), every target: the stand-ins of
       # the build without it are the other side of every guard.
-      cargo clippy --release --all-targets --features cipher -- -D warnings
+      cargo clippy --locked --release --all-targets --features cipher -- -D warnings
       # The library as it ships: no tests' seams (the `testing` feature,
       # which every target above turns on through the crate's dev-dependency
       # on itself), and no read of its environment, by clippy's disallowed
       # methods under a configuration of its own (scripts/shipped).
       say "lint: the library as it ships"
-      CLIPPY_CONF_DIR="$PWD/scripts/shipped" cargo clippy --release --lib -- -D warnings
-      CLIPPY_CONF_DIR="$PWD/scripts/shipped" cargo clippy --release --lib --features cipher -- -D warnings
+      CLIPPY_CONF_DIR="$PWD/scripts/shipped" cargo clippy --locked --release --lib -- -D warnings
+      CLIPPY_CONF_DIR="$PWD/scripts/shipped" cargo clippy --locked --release --lib --features cipher -- -D warnings
       # The workload that links it so (ships/, the ships group), both ways.
       say "lint: ships/"
-      cargo clippy --release --manifest-path ships/Cargo.toml --target-dir target/ships -- -D warnings
-      cargo clippy --release --manifest-path ships/Cargo.toml --target-dir target/ships-cipher \
+      cargo clippy --locked --release --manifest-path ships/Cargo.toml --target-dir target/ships -- -D warnings
+      cargo clippy --locked --release --manifest-path ships/Cargo.toml --target-dir target/ships-cipher \
         --features cipher -- -D warnings
       # The developer command (supdev/), every target.
       say "lint: supdev/"
-      cargo clippy --release --all-targets --manifest-path supdev/Cargo.toml \
+      cargo clippy --locked --release --all-targets --manifest-path supdev/Cargo.toml \
         --target-dir target/supdev -- -D warnings
       # The library as the coverage-guided fuzzers build it (fuzz/, the
       # guided group): a cfg no other build sets. And their three targets
       # type-checked over it, which nothing else before main's tier builds.
       say "lint: the fuzzers' build"
-      RUSTFLAGS="${RUSTFLAGS:-} --cfg supdb_guided" cargo clippy --release --lib \
+      RUSTFLAGS="${RUSTFLAGS:-} --cfg supdb_guided" cargo clippy --locked --release --lib \
         --features testing,cipher --target-dir target/guided/lint -- -D warnings
       (cd fuzz && RUSTFLAGS="${RUSTFLAGS:-} --cfg supdb_guided" cargo check --locked \
         --target-dir ../target/guided/lint)
@@ -792,18 +792,18 @@ for g in $groups; do
         }
         CC_aarch64_apple_darwin="$cc_mac" \
           CFLAGS_aarch64_apple_darwin="-ffreestanding -I$PWD/scripts/macos-headers" \
-          cargo clippy --release --all-targets --target "$mac" -- -D warnings
+          cargo clippy --locked --release --all-targets --target "$mac" -- -D warnings
         CC_aarch64_apple_darwin="$cc_mac" \
           CFLAGS_aarch64_apple_darwin="-ffreestanding -I$PWD/scripts/macos-headers" \
-          cargo clippy --release --all-targets --features cipher --target "$mac" -- -D warnings
-        cargo clippy --release --all-targets --manifest-path supdev/Cargo.toml \
+          cargo clippy --locked --release --all-targets --features cipher --target "$mac" -- -D warnings
+        cargo clippy --locked --release --all-targets --manifest-path supdev/Cargo.toml \
           --target-dir target/supdev --target "$mac" -- -D warnings
       fi
       # The library over musl, whose calls and constants in the `libc` crate
       # are fewer than glibc's: no other check compiles it so.
       say "lint: musl"
-      cargo clippy --release --lib --target x86_64-unknown-linux-musl -- -D warnings
-      cargo clippy --release --lib --features cipher --target x86_64-unknown-linux-musl -- -D warnings
+      cargo clippy --locked --release --lib --target x86_64-unknown-linux-musl -- -D warnings
+      cargo clippy --locked --release --lib --features cipher --target x86_64-unknown-linux-musl -- -D warnings
       sh scripts/fmt.sh --check
       # The crate's docs, built with rustdoc's warnings denied: a link from
       # a public item's doc to a private one, or to a name that is gone,
