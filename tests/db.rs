@@ -11618,62 +11618,6 @@ fn trim_lock() -> std::sync::MutexGuard<'static, ()> {
     TRIM_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// What a cache that frees forms asks of the allocator
-/// (`Options::forms_trim_bytes`): the trim thread gives back the free
-/// pages once the handles have freed a stride's worth of forms and the
-/// allocator holds that much more free than it did after the last trim.
-/// Kept to fit it trims, and not kept to fit too, by the segment work's own
-/// look (`Maint::trim_ask`). Nothing asks with a stride of zero or with a
-/// stride beyond what the burst frees: the thread takes up no request in
-/// either, which is counted
-/// and not waited out. (The allocator's own half of the stride is
-/// `Trim`'s unit tests', since what an allocator holds free is the
-/// whole process's and these tests share one.) Only where the allocator
-/// can say what it holds free.
-#[test]
-fn a_cache_kept_to_fit_gives_the_allocator_back_the_pages_its_sheds_freed() {
-    if !Db::trim_supported() {
-        return;
-    }
-    let _trims = trim_lock();
-    // The requests the trim thread took up and the trims it made.
-    let run = |fit: bool, stride: usize, asks: bool| -> (u64, u64) {
-        let name = format!("trim-{fit}-{stride}");
-        let (db, m) = burst_into_forms_with(&name, 8 << 10, fit, |o| o.forms_trim_bytes = stride);
-        // Asked at a shed, made at the thread's next turn: past none, the
-        // count a store starts at, since the burst that asks is the
-        // fixture's.
-        if asks {
-            wait_past("the trim the frees asked for", 0, || {
-                db.stats().reader.forms_trims
-            });
-        } else {
-            // An absence: the ask a shed makes is a flag the thread
-            // clears, and no count of the asks made stands beside it, so
-            // the time a request would take to be taken up is waited out.
-            std::thread::sleep(std::time::Duration::from_secs(2));
-        }
-        m.check(&db, &name);
-        (db.forms_trims_begun(), db.stats().reader.forms_trims)
-    };
-    let (begun, trims) = run(true, 1, true);
-    assert!(
-        begun > 0 && trims > 0,
-        "the frees asked for a trim: {begun} asked, {trims} made"
-    );
-    assert_eq!(run(true, 0, false), (0, 0), "a stride of zero never trims");
-    assert_eq!(
-        run(true, 1 << 30, false),
-        (0, 0),
-        "a stride past what is freed asks for nothing"
-    );
-    let (begun, trims) = run(false, 1, true);
-    assert!(
-        begun > 0 && trims > 0,
-        "not kept to fit, the segment work's look asks: {begun} asked, {trims} made"
-    );
-}
-
 /// Forms given up while a read may be walking their published copies are
 /// free only once that read has ended, and the trim is asked for then: under
 /// a pin with no end, a cursor's made inside a callback and kept past it,
@@ -11919,7 +11863,8 @@ fn given_up_beside_a_landing(case: Landed) {
 /// wait on the segment work's thread, do not wait for it. The trim thread
 /// is held where a trim would begin, as one of tens of milliseconds
 /// keeps it, and for longer; a flush made meanwhile is answered, and the
-/// trim is made once the hold is lifted. (Run on the segment work's
+/// look at the allocator is made once the hold is lifted. Whether that look
+/// finds a trim due is the whole process's, which these tests share. (Run on the segment work's
 /// thread, as it was, the flush waits for the hold: the release below
 /// comes after twenty seconds, and the test fails on the time the flush
 /// took.)
@@ -11942,8 +11887,8 @@ fn the_segment_work_goes_on_while_a_trim_is_in_progress() {
     wait_past("a request reaching the trim thread", 0, || {
         db.forms_trims_begun()
     });
-    let trims0 = db.stats().reader.forms_trims;
-    assert_eq!(trims0, 0, "held where the trim would begin");
+    let looks0 = db.stats().reader.forms_trim_looks;
+    assert_eq!(looks0, 0, "held where the trim would begin");
     let release = db.release_trim_after(std::time::Duration::from_secs(20));
     let t = std::time::Instant::now();
     m.append(&mut db, "key-99999", "v9-after-the-hold");
@@ -11957,15 +11902,15 @@ fn the_segment_work_goes_on_while_a_trim_is_in_progress() {
         "a flush waited {took:?} on a trim in progress"
     );
     assert_eq!(
-        db.stats().reader.forms_trims,
+        db.stats().reader.forms_trim_looks,
         0,
         "the trim is held still when the flush has been answered"
     );
     m.check(&db, "after a flush beside a trim in progress");
-    // Let go, the thread makes the trim it holds.
+    // Let go, the thread makes the look it holds.
     db.hold_trim(false);
-    wait_past("the trim made once the hold was lifted", trims0, || {
-        db.stats().reader.forms_trims
+    wait_past("the look made once the hold was lifted", looks0, || {
+        db.stats().reader.forms_trim_looks
     });
     release.join().unwrap();
 }

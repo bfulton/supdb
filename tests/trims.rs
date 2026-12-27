@@ -7,7 +7,7 @@
 //! in a process of its own (`in_a_process_of_its_own`).
 
 mod common;
-use common::{dead_arena, kv, scratch, wait_for_with};
+use common::{dead_arena, kv, scratch, wait_for_with, wait_past};
 use supdb::{Db, Options, Reader};
 
 /// Whether this is the process `test` has to itself. In any other, this
@@ -519,4 +519,108 @@ fn what_handles_free_beside_a_sleep_goes_back() {
     leave(&db, falling, "a store falling asleep");
     drop((r, db));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A store whose cache holds a few blocks' forms, scanned whole `scans`
+/// times by its writer: each scan builds the forms of every block and sheds
+/// all but the last few, some hundreds of kilobytes.
+fn shedding_store(name: &str, fit: bool, stride: usize, scans: u32) -> (std::path::PathBuf, Db) {
+    let dir = scratch(name);
+    let mut db = Db::create(
+        &dir,
+        Options {
+            partition_bytes: Some(32 << 10),
+            scan_block_cache: true,
+            scan_cache_ahead: false,
+            scan_cache_bytes: 8 << 10,
+            // The writer builds and sheds, and no thread beside it.
+            upkeep: supdb::Upkeep::Inline,
+            forms_to_fit: fit,
+            forms_trim_bytes: stride,
+            ..common::options()
+        },
+    )
+    .unwrap();
+    let keys = 6_000u32;
+    written_twice(&mut db, keys);
+    for _ in 0..scans {
+        let mut n = 0;
+        db.scan(
+            b"",
+            usize::MAX,
+            kv(&mut |_, v| {
+                assert_eq!(v[0], 2);
+                n += 1;
+            }),
+        )
+        .unwrap();
+        assert_eq!(n, keys);
+    }
+    (dir, db)
+}
+
+/// What a cache that sheds forms asks of the allocator
+/// (`Options::forms_trim_bytes`). Kept to fit, a stride's worth of forms
+/// freed asks for a look, whatever the store holds at once. With a stride of
+/// zero, or one past what was freed, nothing asks. Not kept to fit, the
+/// segment work's look asks (`Maint::trim_ask`), and for no store that holds
+/// less than a stride: so of the first the frees alone ask.
+///
+/// A trim is made where more is free than a store at work lets stand
+/// (`Trim::least`, 128 MiB of the memory these tests state): a dead arena
+/// holds that much and more.
+#[test]
+fn a_cache_that_sheds_forms_gives_the_allocator_back_its_pages() {
+    if !Db::trim_supported() {
+        return;
+    }
+    if !in_a_process_of_its_own("a_cache_that_sheds_forms_gives_the_allocator_back_its_pages") {
+        return;
+    }
+    let keeper = dead_arena(192 * MB);
+    let open = beyond();
+    assert!(open > 160 * MB, "premise: {open} beyond use");
+    let wants = |db: &Db| db.idle_counts().trim_wants;
+    let trims = |db: &Db| db.stats().reader.forms_trims;
+
+    // Those that ask for nothing, while there is a trim's worth to find.
+    for (what, fit, stride) in [
+        ("a stride of zero", true, 0),
+        ("a stride past what is freed", true, 1 << 30),
+        ("a store that holds less than a stride", false, MB),
+    ] {
+        let (dir, db) = shedding_store("trims-shed-none", fit, stride, 40);
+        // An absence: an ask is a flag the thread clears, and no count of
+        // the asks made stands beside it, so the time one would take to be
+        // taken up is waited out.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        assert_eq!(
+            (db.forms_trims_begun(), trims(&db)),
+            (0, 0),
+            "{what} asks for nothing"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    let (dir, db) = shedding_store("trims-shed-fit", true, MB, 40);
+    wait_past("the trim the frees asked for", 0, || trims(&db));
+    assert_eq!(wants(&db), 0, "premise: the segment work asked for none");
+    let left = beyond();
+    assert!(
+        left + 128 * MB < open,
+        "{open} before the trim, {left} after"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Not kept to fit, the segment work asks, for a stride the store holds.
+    let (dir, db) = shedding_store("trims-shed-loose", false, 1, 1);
+    wait_past("the trim the segment work's look asked for", 0, || {
+        trims(&db)
+    });
+    assert!(wants(&db) > 0, "asked by the segment work");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+    stays(keeper);
 }

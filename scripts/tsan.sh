@@ -204,8 +204,6 @@ set -- \
   "resident=it measures what the allocator's trim returns, and the sanitizer has its own allocator" \
   "handle_memos=its bound is on the process's anonymous bytes, which hold the sanitizer's own memory" \
   "trims=$trim" \
-  "db::a_cache_kept_to_fit_gives_the_allocator_back*=$trim" \
-  "db::the_segment_work_goes_on_while_a_trim_is_in_progress=$trim" \
   "lock::a_forked_childs_copy_of_a_store_is_refused_and_takes_nothing_of_its_parents=$fork" \
   "lock::a_forked_child_opens_a_store_its_parent_has_closed=$fork" \
   "lock::a_forked_child_keeps_stores_beside_its_parents_handle_on_a_closed_one=$fork" \

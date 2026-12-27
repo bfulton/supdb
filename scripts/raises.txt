@@ -883,3 +883,4 @@ tests/data/hidden.txt	db::STORE_FORMAT_ONE	0	1	public before and on the page, an
 tests/data/hidden.txt	db::zselect	0	1	public before and on the page, and of no use to a program: it leaves the page and stays public
 tests/data/hidden.txt	db::ZHeat	0	1	public before and on the page, and handed out by nothing the page shows: it leaves the page and stays public
 tests/data/hidden.txt	db::MERGE_AHEAD_WINDOW	0	1	public before and on the page, and handed out by nothing the page shows: it leaves the page and stays public
+tests/data/sleeps.txt	tests/trims.rs a_cache_that_sheds_forms_gives_the_allocator_back_its_pages	0	1	moved from tests/db.rs, whose row goes: the arms that must not trim are waited out, since no count stands for an ask never made
