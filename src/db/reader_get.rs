@@ -3776,25 +3776,17 @@ impl Reader {
             self.scan_tick(3, t);
         }
         let within = self.fs().scan_keys.borrow();
-        let merged;
-        let held = if use_cache {
-            &within
-        } else {
-            merged = self.fs().order.borrow();
-            &merged
-        };
-        // Empty only where the build was refused a block: its answer.
-        let Some((_, unsealed)) = held.as_ref() else {
-            return Err(self.snapshot_refused());
-        };
-        let unsealed: &Snapshot = unsealed;
         // The block path finds the unsealed keys a block needs when it
         // builds the block, from the block's own bounds, and never from
-        // this cursor. Seeking it anyway was a binary search over every
-        // unsealed key on every scan, with its lower levels cold: on one
-        // store of three million keys, half a microsecond of a far scan's
-        // three, for a number nothing read.
+        // a cursor over them. Seeking one anyway was a binary search over
+        // every unsealed key on every scan, with its lower levels cold: on
+        // one store of three million keys, half a microsecond of a far
+        // scan's three, for a number nothing read.
         if use_cache {
+            // Empty only where the build was refused a block: its answer.
+            let Some((_, unsealed)) = within.as_ref() else {
+                return Err(self.snapshot_refused());
+            };
             let seen = self.scan_blocks(from, limit, unsealed, &mut f)?;
             // A walk that stopped at a window cut short of its sources says
             // so in its count's top bit (`WALK_CUT`), which no count of keys
@@ -3807,6 +3799,8 @@ impl Reader {
             }
             return Ok(seen);
         }
+        let held = self.fs().order.borrow();
+        let unsealed: &Snapshot = &held.as_ref().expect("refreshed above").1;
         let mc = unsealed.cursor(from);
 
         if STOPS {

@@ -2677,6 +2677,12 @@ pub(super) fn memo_cell_bytes(group_bytes: usize) -> Option<usize> {
 /// buffers and a mebibyte of tables, so a store of a few tens of handles
 /// under a small memory held more of it in groups its handles had each
 /// decoded than there was, and the process was killed for it.
+///
+/// A memo is its handle's alone, so nobody else can take from it: it is
+/// fitted at its own next put, and one whose handle reads no more keeps the
+/// share it last had. Handles that came one after another, each to read and
+/// then rest, hold the sum of a half, a third and so on of the room, under
+/// five times it for sixty-four of them.
 pub(super) struct MemoRoom {
     bytes: usize,
     users: AtomicUsize,
