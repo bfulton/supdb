@@ -334,7 +334,19 @@ impl Maint {
 
     /// The ranges that hold no key given to neighbours (`fold_empty`), and
     /// whether any was. A link that fails is told to nobody.
+    ///
+    /// None while a file whose unlink was refused stands. An open tells a
+    /// merge's old input, which goes, from the output of a merge whose slot
+    /// is lost, which refuses the store, by the ids of the segments its slot
+    /// names (`Db::unnamed_refusals`): an input's is below the highest, its
+    /// merge's outputs' being later. This is the one step that takes a name
+    /// out of the slot and puts none of a later id in, and the highest may be
+    /// an output that holds no key. The fold's own sync of the directory
+    /// stands between the unlinks before it and its slot.
     fn fold_ranges(&mut self, last: bool) -> Result<bool> {
+        if self.unlinks_left || !self.unlinks_owed.is_empty() {
+            return Ok(false);
+        }
         let out = self.names_kept_out();
         let segs = self.segs();
         let np = segs.partition_point(|s| s.level > 0);

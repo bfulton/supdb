@@ -874,3 +874,12 @@ tests/data/hidden.txt	Reader::point_placed_reads	0	1	a count or a trace the suit
 tests/data/hidden.txt	Reader::seal_threshold	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
 tests/data/hidden.txt	Reader::zpage_counts	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
 tests/data/hidden.txt	Reader::zpage_heat	0	1	a count or a trace the suite's timed build reads, public before and on the type's page: it leaves the page and stays callable
+tests/data/hidden.txt	db::IdleWakes	0	1	a type whose counts are read by methods the page does not show, public before and on the page: it leaves the page and stays public
+tests/data/hidden.txt	db::SealWaits	0	1	a type whose counts are read by methods the page does not show, public before and on the page: it leaves the page and stays public
+tests/data/hidden.txt	db::WakeCounts	0	1	a type whose counts are read by methods the page does not show, public before and on the page: it leaves the page and stays public
+tests/data/hidden.txt	db::WalHeld	0	1	a type whose counts are read by methods the page does not show, public before and on the page: it leaves the page and stays public
+tests/data/hidden.txt	db::idle_process_sleeps	0	1	public before and on the page, and of no use to a program: it leaves the page and stays public
+tests/data/hidden.txt	db::STORE_FORMAT_ONE	0	1	public before and on the page, and of no use to a program: it leaves the page and stays public
+tests/data/hidden.txt	db::zselect	0	1	public before and on the page, and of no use to a program: it leaves the page and stays public
+tests/data/hidden.txt	db::ZHeat	0	1	public before and on the page, and handed out by nothing the page shows: it leaves the page and stays public
+tests/data/hidden.txt	db::MERGE_AHEAD_WINDOW	0	1	public before and on the page, and handed out by nothing the page shows: it leaves the page and stays public
