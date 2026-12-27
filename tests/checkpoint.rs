@@ -905,7 +905,9 @@ fn a_name_past_what_the_system_takes_is_refused_before_anything_is_made() {
         refused("a create", made.err().expect("a store made"));
         let opened = Db::open(&to, common::machine_options());
         refused("an open", opened.err().expect("a store opened"));
+        #[cfg(feature = "cipher")]
         assert!(supdb::cipher_key_id(&to).is_err());
+        #[cfg(feature = "cipher")]
         assert!(supdb::cipher_store_id(&to).is_err());
         refused("a look", supdb::dirkey::state(&to).unwrap_err());
         let key = supdb::DirKey::new([7; 32]);

@@ -2,6 +2,9 @@
 //! a panic or by refusing the tag: what the operation, and every read after
 //! it, answers.
 
+#![cfg(feature = "cipher")]
+#![cfg(target_os = "linux")]
+
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -238,16 +241,13 @@ fn one(dir: &Path, model: &mut Model, doing: Doing, form: Form, how: Fails, nth:
     let fired = armed.left.swap(0, SeqCst) <= 0;
     db.hold_seal_landing(false);
     let answer = ran.unwrap_or_else(|_| panic!("{what}: unwound to the caller"));
-    match &answer {
-        Err(e) => {
-            assert!(fired, "{what}: {e}");
-            let said = e.to_string();
-            assert!(
-                how == Fails::ByTag || said.contains("the caller's cipher"),
-                "{what}: {said}"
-            );
-        }
-        Ok(()) => {}
+    if let Err(e) = &answer {
+        assert!(fired, "{what}: {e}");
+        let said = e.to_string();
+        assert!(
+            how == Fails::ByTag || said.contains("the caller's cipher"),
+            "{what}: {said}"
+        );
     }
     let errors = never_wrong(&db, &h, model, &what);
     assert!(

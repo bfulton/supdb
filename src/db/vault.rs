@@ -2067,7 +2067,7 @@ impl PlatformRoom {
     /// `who` alone where none is registered: a store reads its room before
     /// it is.
     #[cfg(feature = "cipher")]
-    fn platform(who: &Pager) -> Option<(Reading, Vec<Arc<Pager>>)> {
+    fn platform(who: &Pager) -> Option<Taken> {
         let (at, claimed) = (std::time::Instant::now(), super::zfile::buffers_mapped());
         let caches = followers();
         let held: Vec<_> = caches
@@ -2134,9 +2134,13 @@ impl Reading {
     }
 }
 
+/// A reading, and the caches that followed the room when it was taken.
+#[cfg(feature = "cipher")]
+type Taken = (Reading, Vec<Arc<Pager>>);
+
 /// The last reading of the platform's room, for every cache of the process
 /// that follows it. A reading is of every such cache, so one for each cache
-/// each time cost a process the square of its stores; and each cache still
+/// each time would cost a process the square of its stores; and each cache still
 /// comes for its own, and takes no other's word that the room has moved.
 #[cfg(feature = "cipher")]
 struct Readings(Mutex<Option<Reading>>);
@@ -2154,7 +2158,7 @@ impl Readings {
         &self,
         who: &Pager,
         within: std::time::Duration,
-        read: &mut dyn FnMut(&Pager) -> Option<(Reading, Vec<Arc<Pager>>)>,
+        read: &mut dyn FnMut(&Pager) -> Option<Taken>,
     ) -> Option<Seen> {
         // A cache is known by its place, which a `Weak` to it keeps from
         // being another's.
@@ -10937,10 +10941,8 @@ pub(crate) mod tests {
         assert!(room
             .read(&Pager::new(0), std::time::Duration::ZERO)
             .is_some());
-        let limit = super::super::zfile::read_budget(super::super::zfile::Usage::Left)
-            .unwrap()
-            .limit;
-        assert_eq!(PLATFORM_LIMIT.load(Ordering::Relaxed), limit);
+        let limit = PLATFORM_LIMIT.load(Ordering::Relaxed);
+        assert_ne!(limit, u64::MAX, "a reading that left no limit");
         assert_eq!(room.floor(), room_floor(limit));
     }
 

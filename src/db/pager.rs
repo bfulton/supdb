@@ -2214,7 +2214,7 @@ impl Back {
             // Whatever the cipher left there is not plaintext anyone may
             // see.
             dst.fill(0);
-            holds.map_err(|e| Error::other(format!("{label}: chunk {c}: {e}")))?;
+            holds.map_err(|e| super::vault::context(e, &format!("{label}: chunk {c}")))?;
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 format!(
