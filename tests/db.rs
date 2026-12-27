@@ -28031,7 +28031,8 @@ fn a_loose_rotation_syncs_nothing_and_a_gap_at_its_boundary_ends_the_log() {
     let e = Db::open(&dd, buffered.clone())
         .err()
         .expect("a gap under a chained header is refused");
-    assert!(e.to_string().contains("wal sequence gap"), "{e}");
+    let words = "wal sequence gap: a durable record is missing: wal-00000001 goes on at";
+    assert!(e.to_string().contains(words), "{e}");
     // A policy that syncs every commit leaves nothing loose: its rotation
     // chains, and the same tear is refused.
     let durable = Options {

@@ -2797,7 +2797,7 @@ fn a_walk_of_changed_bytes_takes_no_failure_of_the_process_for_a_refusal() {
     use std::io::{Error, ErrorKind};
     for words in [
         "a file of the store under its cipher did not read, and nothing read from the store since",
-        "refused: the log's history ends at sequence 5, and a page of the log says",
+        "refused: the log's history ends at sequence 5, and a page of wal-00000000 says",
         "not the marker of a store under a cipher",
     ] {
         assert!(refused_for_its_bytes(&Error::new(
@@ -6415,6 +6415,40 @@ fn a_marker_of_another_layout_is_refused_by_the_open() {
     }
     std::fs::write(&marker, &good).unwrap();
     holds(&Db::open(&dir, under(8)).unwrap(), 2000);
+}
+
+/// A store whose marker is gone is refused by the marker's name, beside a
+/// file that is sealed, with the directory as found, and opens once the
+/// marker is back. A store in the clear given a cipher is told it is kept
+/// under none.
+#[test]
+fn a_store_whose_marker_is_gone_says_so() {
+    let _one = one_at_a_time();
+    let dir = common::scratch_name("marker-gone");
+    {
+        let mut db = Db::create(&dir, under(8)).unwrap();
+        fill(&mut db, 2000);
+    }
+    let marker = dir.join("supdb.cipher");
+    let good = std::fs::read(&marker).unwrap();
+    std::fs::remove_file(&marker).unwrap();
+    let before = snapshot(&dir);
+    let e = Db::open(&dir, under(8)).err().expect("opened");
+    assert_eq!(e.kind(), supdb::ErrorKind::Damaged, "{e}");
+    let e = e.to_string();
+    assert!(e.contains("refused: manifest is sealed"), "{e}");
+    assert!(e.contains("marker, supdb.cipher,"), "{e}");
+    assert!(snapshot(&dir) == before, "the directory was changed");
+    std::fs::write(&marker, &good).unwrap();
+    holds(&Db::open(&dir, under(8)).unwrap(), 2000);
+
+    let clear = common::scratch_name("marker-never");
+    drop(Db::create(&clear, common::options()).unwrap());
+    let before = snapshot(&clear);
+    let e = Db::open(&clear, under(8)).err().expect("opened");
+    assert_eq!(e.kind(), supdb::ErrorKind::WrongKey, "{e}");
+    assert!(e.to_string().contains("not kept under one"), "{e}");
+    assert!(snapshot(&clear) == before, "the directory was changed");
 }
 
 /// A log file begun while the file before it held commits no sync had

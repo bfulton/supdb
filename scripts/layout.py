@@ -463,13 +463,24 @@ def selftest_runs():
     assert read({RUN: run(3, [A, B])}, other) == (ONE, 5)
     # And one whose range is noted, under a segment of another id.
     assert read({WAL: after, cov: A, RUN: run(7, [A, B])}, other) == (want, 12)
-    # A run the history does not reach, whole, damaged or begun behind a sync.
+    # A run the history does not reach, whole, begun behind a sync, and with
+    # a sync of its own said by its word and by its marker.
     assert read({RUN: run(8, [A])}) == ({}, 5)
-    assert read({RUN: run(8, [A])[:-1] + b"\1" + run(8, [A], named=99)[4288:]}) == ({}, 5)
     refused("everything before 8 was synced", {RUN: run(8, [A], chained=True)})
-    # A run it does reach, with a sync's marker past where its walk stops.
-    whole = run(5, [A], named=0)
-    refused("a durable commit is missing", {RUN: whole[:-1] + b"\1" + run(5, [A], named=99)[4288:]})
+    refused("everything before 8 was synced", {RUN: run(8, [A], named=1)})
+    word = struct.pack("<QQ", 0x5355504452555359, 8)
+    word += struct.pack("<Q", crc32c(word))
+    whole = run(8, [A])
+    refused("everything before 8 was synced", {RUN: whole[:2560] + word + whole[2584:]})
+    # A run it reaches and one it does not, with a sync's marker past where
+    # the walk of the run stops.
+    for start in (5, 8):
+        whole = run(start, [A])
+        refused("a durable commit is missing",
+                {RUN: whole[:-1] + b"\1" + run(start, [A], named=99)[4288:]})
+    # A run whose word says a sync covered a commit, and none reads.
+    said = whole[:2560] + word + whole[2584:4288]
+    refused("a sync covered one, and none reads", {RUN: said})
     # A run inside the log's frames, one too long for its gap, a gap no run fills.
     refused("inside the log's frames", {WAL: before, RUN: run(6, [A])})
     refused("more records than the gap", {WAL: after, RUN: run(7, [A, B, b"kc"])})
@@ -1174,6 +1185,20 @@ def run_range_key(d):
     return key if key and u32(d, 8) == crc32c(key) else None
 
 
+def run_names_a_sync(d, seed, name):
+    """Section 7.5: whether the run says a sync of it returned, by its word or
+    by any marker that holds in its file."""
+    if synced_word(d, name):
+        return True
+    if seed is None:
+        return noteless_names_a_sync(d)
+    for q in range(4288, len(d) - 23):
+        if d[q:q + 8] == b"\0\0\0\0SUPE" and u32(d, q + 12) <= q - 4288 and u32(d, q + 20):
+            if run_marker_crc(d[q - u32(d, q + 12):q], d[q:q + 24], seed) == u32(d, q + 8):
+                return True
+    return False
+
+
 def noteless_names_a_sync(d):
     """Section 7.3 step 1: whether a marker of a run with no valid note names
     a sync. With no seed a marker is known by its length and count alone."""
@@ -1690,19 +1715,22 @@ class Store:
                 self.run_lines.append("run %s: no note, passed over" % nm)
                 continue
             note, batches, commit, named = walked
-            kind, start, _ = note
+            kind, start, seed = note
             recs = [r for b in batches for r in b]
             end = start + len(recs)
-            what = "taken where the walk reaches it"
-            if start < covered or any(a <= start < b for a, b in noted):
-                what = "in the named segments"
-            elif rid in live:
-                what = "in the named segments, by its id"
-                self.held.append((start, end, recs[0][0] if recs else None))
-            else:
-                need(start not in self.runs, "two runs start at sequence %d" % start)
-                self.runs[start] = {"name": nm, "recs": recs, "commit": commit, "named": named,
-                                    "chained": kind in (0x5355504452554E32, 0x5355504452554E34)}
+            what = "in the named segments"
+            if not (start < covered or any(a <= start < b for a, b in noted)):
+                need(named <= commit, "%s: a durable commit is missing (named %d past commit %d)" % (nm, named, commit))
+                need(recs or not synced_word(d, nm), "%s: a durable commit is missing: a sync covered one, and none reads" % nm)
+                if rid in live:
+                    what = "in the named segments, by its id"
+                    self.held.append((start, end, recs[0][0] if recs else None))
+                else:
+                    what = "taken where the walk reaches it"
+                    need(start not in self.runs, "two runs start at sequence %d" % start)
+                    self.runs[start] = {"name": nm, "recs": recs,
+                                        "chained": kind in (0x5355504452554E32, 0x5355504452554E34)
+                                        or run_names_a_sync(d, seed, nm)}
             self.run_lines.append("run %s: start %d, %d batches, commit at %d of %d, %s" % (
                 nm, start, len(batches), commit, len(d), what))
 
@@ -1717,10 +1745,6 @@ class Store:
             run = self.runs.get(at)
             if run is None:
                 break
-            # Section 7.4: the history reaches this run, so what a sync
-            # covered of it must be there.
-            need(run["named"] <= run["commit"], "%s: a durable commit is missing (named %d past commit %d)" % (
-                run["name"], run["named"], run["commit"]))
             if not run["recs"]:
                 break
             end = at + len(run["recs"])

@@ -217,7 +217,6 @@ src/db.rs	impl Wal::fn write_sealed	5	untested
 src/db.rs	fn ask_bounds_heads	4	untested
 src/db.rs	fn wal_whole_end	4	untested
 src/db.rs	impl Db::fn commit_run_batch	4	untested
-src/db.rs	impl Db::fn history_reach	4	untested
 src/db.rs	impl Db::fn seal_table	4	untested
 src/db.rs	impl KeyList::fn push_last_again	4	untested
 src/db.rs	impl Maint::fn key_check_return	4	untested
