@@ -51,6 +51,15 @@ const ORDER_APART: usize = 4096;
 /// scan's commit in it.
 const ORDER_PAST: usize = 4096;
 
+#[cfg(test)]
+thread_local! {
+    /// A test's: run once by this thread's next fold of a table's order,
+    /// outside the lock and before the fold takes its place there, as
+    /// another handle's scan may run.
+    pub(super) static BESIDE_FOLD: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 impl TableOrder {
     pub(super) fn new() -> TableOrder {
         TableOrder {
@@ -113,6 +122,10 @@ impl TableOrder {
         held.folding = true;
         drop(held);
         let folded = std::sync::Arc::new(snap.fold(false));
+        #[cfg(test)]
+        if let Some(f) = BESIDE_FOLD.take() {
+            f();
+        }
         let mut held = self.lock();
         held.folding = false;
         let now = held.snap.as_ref().and_then(|now| folded.carried_to(now));

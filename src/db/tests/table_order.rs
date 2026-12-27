@@ -223,6 +223,47 @@ fn a_longer_order_a_handle_made_becomes_the_tables() {
     );
 }
 
+/// A fold is one handle's, and goes on outside the lock. Whoever asks
+/// meanwhile gets what it asks for and does not fold beside it, a longer
+/// order that one of them made is not taken in place of the runs it folds,
+/// and what was filed is in the table's order once it is done. So is the
+/// next one.
+#[test]
+fn a_fold_leaves_what_was_filed_beside_it() {
+    let mut rng = rng();
+    let t = std::rc::Rc::new(Written::new());
+    for k in keys(6_000, &mut rng) {
+        t.put(&k);
+    }
+    let mut n = 1_000;
+    for round in 0..3 {
+        let end = n + 1_500;
+        // What a handle that reads staged entries files, folds of its own
+        // and all.
+        let mut mine = Snapshot::clone(&reach(&t, n, None));
+        for to in (n + 100..=end).step_by(100) {
+            mine.file(&t.mem, to - 100..to).unwrap();
+            if mine.wants_fold() {
+                mine = mine.fold(false);
+            }
+        }
+        let (mine, table) = (std::sync::Arc::new(mine), t.clone());
+        order::BESIDE_FOLD.set(Some(Box::new(move || {
+            let got = reach(&table, end, Some(&mine));
+            holds(&got, &table, end, "asked for beside a fold");
+            assert!(got.wants_fold(), "folded beside a fold");
+        })));
+        let few = n + SNAP_FRESH + 1;
+        holds(&reach(&t, few, None), &t, few, "the fold");
+        assert!(
+            order::BESIDE_FOLD.take().is_none(),
+            "round {round}: no fold, so this shows nothing"
+        );
+        holds(&reach(&t, end, None), &t, end, "filed beside a fold");
+        n = end;
+    }
+}
+
 /// Handles on several threads over one table while a writer adds to it: each
 /// gets an order of at least the entries it asked for and of each entry
 /// below its end once, whatever filings and folds went on beside it, and a
