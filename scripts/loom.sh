@@ -134,6 +134,9 @@
 #   dropping          the word that a batch is being dropped, or a read's that
 #                     it holds one, stored short of sequentially consistent
 #                     (`drop_unread`, `takes_staged`): each misses the other;
+#   dropping-kept     the word cleared where a read holds the batch, which
+#                     then stays in the table: the next read takes the batch
+#                     that the one before it, under the word, was without;
 #   the telling       the fence before a fill's telling gone
 #                     (`pager::tell`): the fill reads the flag still set
 #                     while the evictor's look reads the count without it;
@@ -818,6 +821,20 @@ red dropping src/db.rs db::loom_models::a_batch_a_read_holds_is_not_dropped_unde
     dropping.store(true, AtomicOrdering::SeqCst);
 =>
     dropping.store(true, AtomicOrdering::Release);
+EOF
+
+red dropping-kept src/db.rs db::loom_models::a_batch_a_read_holds_is_not_dropped_under_it \
+  "a batch back after it had gone" <<'EOF'
+    if held() {
+        return None;
+    }
+    let dropped = drop()?;
+=>
+    if held() {
+        dropping.store(false, AtomicOrdering::Release);
+        return None;
+    }
+    let dropped = drop()?;
 EOF
 
 red dropping-read src/db.rs db::loom_models::a_batch_a_read_holds_is_not_dropped_under_it \
