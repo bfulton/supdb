@@ -1180,6 +1180,22 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   pointer for the form of every block, empty or not (`State::forms`), and a scan
   whose callback is slow keeps every state replaced while it runs. Done when a
   replaced state with no forms holds no slots for them.
+- **A settle with nothing to settle.** Each `settle` asks the kernel which pages
+  of every segment's files it holds (`Maint::z_raw_settle`), whether or not
+  anything changed since the last. On a store of 100-byte values already
+  settled, a call takes 0.07 ms at ten thousand keys, 0.9 ms at a million and
+  2.6 ms at three million, where it makes 26 `mincore` calls over 455 MB (at
+  `a7e3696de`, two hundred calls in a row). Done when a second settle's price
+  does not follow the bytes stored.
+- **A commit to a key of many small values, beside a scan.** The upkeep thread
+  brings the scanned block up to date after each commit, and goes over every
+  value of the key where one was added (`Reader::patch_block`,
+  `BuildCtx::deltas_for`). With 20,000 values of eight bytes on one key, a
+  commit a millisecond that adds one more and a thread that scans the hundred
+  keys around it, the upkeep spends 260 to 440 us a commit, against 80 to 100
+  where the value goes to the key beside it. At 2,000 values it is 110 to 125,
+  and from 40,000 on no more than the neighbour's (at `a7e3696de`, two to four
+  seconds each). Done when the upkeep's work follows what the commit added.
 
 ### Performance past memory
 
