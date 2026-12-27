@@ -614,7 +614,8 @@ for g in $groups; do
     modes)
       say "modes"
       cargo test --profile checked --features cipher --no-fail-fast \
-        --test cipher --test cipher_fds --test crypt --test dirkey --test refused
+        --test cipher --test cipher_fds --test cipher_panics --test crypt --test dirkey \
+        --test refused --test room_readings
       # docs/encryption.md's examples, which need the feature.
       cargo test --profile checked --features cipher --doc
       cipher_ran modes ""

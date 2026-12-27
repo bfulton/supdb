@@ -206,6 +206,10 @@ fn one(dir: &Path, model: &mut Model, doing: Doing, form: Form, how: Fails, nth:
             "{what}: the premise, a frozen table"
         );
     }
+    // What was read above stays in the clear until the cache's own thread has
+    // given it back: a read before that decrypts nothing.
+    let cache = || db.cipher_counts().unwrap().cache;
+    common::wait_for("a cache at its budget", || cache().held <= cache().budget);
     let mut doubt = Model::new();
     armed.left.store(nth, SeqCst);
     let whole = model.clone();

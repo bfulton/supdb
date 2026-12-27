@@ -8766,10 +8766,8 @@ fn an_open_refused_in_its_replay_waits_for_the_sync_beside_it() {
         })
     });
     let e = Db::open(&d, opts).err().expect("refused").to_string();
-    assert!(
-        e.contains("a page of the log says every commit below sequence"),
-        "{e}"
-    );
+    assert!(e.contains("a page of wal-"), "{e}");
+    assert!(e.contains(" says every commit below sequence "), "{e}");
     let (begun, over) = (begun.load(SeqCst), over.load(SeqCst));
     assert!(begun > 0, "premise: the open began a sync of the log");
     assert_eq!(over, begun, "each is over");
