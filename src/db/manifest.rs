@@ -228,20 +228,43 @@ pub(super) fn open_threads(dir: &Path, live: &[String]) -> usize {
 /// start leaves its share to the others. After a job that fails no later
 /// one is begun, so the first failure in the answers is the one a single
 /// thread would have met: every job before it was begun, and is answered.
+///
+/// None is begun until every thread stands: the jobs map files, and a thread
+/// whose signal stack the kernel then has no mapping for (`vm.max_map_count`)
+/// ends the process.
 pub(super) fn in_order<J: Default + Send, T: Send>(
     threads: usize,
     jobs: &[std::sync::Mutex<J>],
     f: impl Fn(J) -> Result<T> + Sync,
 ) -> Vec<Result<T>> {
     let turn = OpenTurn::default();
+    let (stands, stood) = std::sync::mpsc::channel();
+    let go = std::sync::RwLock::new(());
+    let held = go.write();
+    #[cfg(test)]
+    let standing = STANDING.take();
+    let help = |stands: std::sync::mpsc::Sender<()>| {
+        let _covered = vault::counted("joined by the open, before there is a store");
+        #[cfg(test)]
+        if let Some(n) = &standing {
+            n.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+        let _ = stands.send(());
+        drop(go.read());
+        turn.take(jobs, &f)
+    };
+    let help = &help;
     let mut done = std::thread::scope(|s| {
-        let help = || {
-            let _covered = vault::counted("joined by the open, before there is a store");
-            turn.take(jobs, &f)
+        let start = |_| {
+            let stands = stands.clone();
+            let named = thread_named("supdb-open");
+            named.spawn_scoped(s, move || help(stands)).ok()
         };
-        let helpers: Vec<_> = (1..threads)
-            .map_while(|_| thread_named("supdb-open").spawn_scoped(s, help).ok())
-            .collect();
+        let helpers: Vec<_> = (1..threads).map_while(start).collect();
+        for _ in &helpers {
+            let _ = stood.recv();
+        }
+        drop(held);
         let mut done = turn.take(jobs, &f);
         for h in helpers {
             match h.join() {
@@ -253,6 +276,14 @@ pub(super) fn in_order<J: Default + Send, T: Send>(
     });
     done.sort_unstable_by_key(|&(at, _)| at);
     done.into_iter().map(|(_, r)| r).collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The helpers of this thread's next `in_order` are counted here as they
+    /// stand.
+    static STANDING: std::cell::Cell<Option<std::sync::Arc<AtomicUsize>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// `in_order` on this thread alone, for a job that reads what only this
@@ -379,6 +410,18 @@ mod open_in_order {
             (0..100).collect::<Vec<_>>()
         );
         assert!(got.iter().any(|g| g.1 != me), "the premise: a helper");
+    }
+
+    /// No job is begun before every helper stands.
+    #[test]
+    fn no_job_is_begun_before_every_thread_stands() {
+        for _ in 0..200 {
+            let stood = std::sync::Arc::new(AtomicUsize::new(0));
+            STANDING.set(Some(stood.clone()));
+            let got = in_order(8, &jobs(8), |_| Ok(stood.load(AtomicOrdering::SeqCst)));
+            let got: Vec<_> = got.into_iter().map(|r| r.unwrap()).collect();
+            assert_eq!(got, [7; 8]);
+        }
     }
 
     /// Of two jobs that fail, the earlier is the first failure answered

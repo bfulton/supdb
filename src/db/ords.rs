@@ -137,7 +137,7 @@ impl OrdsOwed {
             return None;
         }
         let charge = Box::new(OrdHeld::new(own, bytes.len()));
-        let map = blocks::map_held(bytes, Some(charge)).ok()?;
+        let map = blocks::map_apart(bytes, charge).ok()?;
         let lent = map.plain()?;
         list.push(OrdOwed {
             ord,

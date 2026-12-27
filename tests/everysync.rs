@@ -1159,21 +1159,10 @@ const PROFILE_RUNTIME: &[(&str, &str)] = &[
     ),
 ];
 
-/// `CHANGES_NOTHING` as this build has it: `memfd_create` is the cipher's
-/// alone, and a build without the feature makes no memory file, so its
-/// excuse would name no call.
-fn changes_nothing() -> Vec<(&'static str, &'static str)> {
-    CHANGES_NOTHING
-        .iter()
-        .copied()
-        .filter(|(n, _)| cfg!(feature = "cipher") || *n != "memfd_create")
-        .collect()
-}
-
 /// The excuses of this build: `CHANGES_NOTHING`, and the profiler
 /// runtime's calls under the cover group's.
 fn excused() -> Vec<(&'static str, &'static str)> {
-    let mut out = changes_nothing();
+    let mut out = CHANGES_NOTHING.to_vec();
     if cfg!(supdb_cover) {
         out.extend_from_slice(PROFILE_RUNTIME);
     }
@@ -1281,7 +1270,7 @@ fn the_layer_binds_every_call_of_the_binary_that_changes_a_file() {
     // build alone: the same names, made by a binary without the cfg, fail.
     let mut runtime = imported.clone();
     runtime.extend(PROFILE_RUNTIME.iter().map(|(n, _)| n.to_string()));
-    let e = unbound(&runtime, &door, &changes_nothing()).expect_err("the runtime's calls");
+    let e = unbound(&runtime, &door, CHANGES_NOTHING).expect_err("the runtime's calls");
     for (n, _) in PROFILE_RUNTIME {
         assert!(e.contains(&format!("libc's own `{n}`")), "{n}: {e}");
     }
