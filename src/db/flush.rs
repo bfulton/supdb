@@ -1971,6 +1971,7 @@ impl Db {
             return false;
         };
         Db::ask_abandon(&self.opts, &self.shared, self.state(), from);
+        self.fs().drop_orders();
         // SAFETY: retired by `published` below, and the writer is pinned.
         let cur = unsafe { &*old };
         if carried.get() {
@@ -1984,7 +1985,6 @@ impl Db {
             // rebuilt it, and six hundred inserts between a seal and
             // that scan were enough to index past the map.
             *self.fs().scan_keys.borrow_mut() = None;
-            self.fs().drop_orders();
             self.fs().snap_added.borrow_mut().clear();
             self.fs().snap_stale.borrow_mut().clear();
             self.drop_blocks_for(5);
@@ -1995,7 +1995,7 @@ impl Db {
 
     /// `table`, the live one, frozen under a fresh one and nothing else:
     /// the upkeep and the builder left where they are and the writer's
-    /// tables untouched, for the next look at the log to carry across
+    /// block tables untouched, for the next look at the log to carry across
     /// (`Options::freeze_settles` off). The state goes uncarried -- its forms
     /// vouch for nothing until a publish into it says otherwise -- so a
     /// handle at it builds its own blocks until the upkeep has looked.
@@ -2015,6 +2015,10 @@ impl Db {
             return false;
         };
         self.published_away(old);
+        // Nor is the order a merge of the writer's walked carried across: the
+        // table has its own (`TableOrder`), and a writer that scans no more
+        // would keep every key of it past its landing.
+        self.fs().drop_orders();
         Db::ask_abandon(&self.opts, &self.shared, self.state(), from);
         true
     }

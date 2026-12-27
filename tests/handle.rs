@@ -2197,6 +2197,132 @@ fn the_first_partition_takes_up_the_order_the_merges_filed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A handle at an older commit does not begin its blocks' snapshot from an
+/// order that a merge has filed past that commit: published as the older
+/// commit's, it would have the keys past it filed a second time by the next
+/// scan, which would hand each over twice. The merge is a handle's whose tables
+/// the cache's budget refuses, over the live table of a partitioned store.
+#[test]
+fn a_handle_at_an_older_commit_takes_no_order_that_goes_past_it() {
+    let dir = common::scratch("handle-order-past");
+    let opts = |budget: usize| Options {
+        scan_cache_bytes: budget,
+        // Nobody makes a snapshot but whoever scans.
+        scan_cache_ahead: false,
+        commit_forms: false,
+        upkeep: supdb::Upkeep::Inline,
+        l0_trigger: 100,
+        ..common::options()
+    };
+    let mut model = Kept::new();
+    let put = |db: &mut Db, model: &mut Kept, i: usize, v: &[u8]| {
+        db.put(&key(i), v);
+        model.insert(key(i), v.to_vec());
+    };
+    // Every third key in partitions; what one handle's tables take.
+    let mut db = Db::create(&dir, opts(1 << 30)).expect("create");
+    for i in (0..9_000).step_by(3) {
+        put(&mut db, &mut model, i, b"sealed");
+    }
+    db.commit().expect("commit");
+    db.flush().expect("flush");
+    db.settle().expect("settle");
+    assert!(db.levels().0 > 0, "a partition");
+    scan_is(&db, &model, b"", usize::MAX, "the writer");
+    let tables = db.tables_held().0 as usize;
+    db.close().expect("close");
+
+    // The budget has room for one handle's beside none: `at` and `other` are
+    // claimed before any stand, and `merges` once `other`'s do.
+    let mut db = Db::open(&dir, opts(tables + tables / 2)).expect("open");
+    let mut at = db.reader().expect("a handle");
+    let other = db.reader().expect("a handle");
+    scan_is(&other, &model, b"", usize::MAX, "by blocks");
+    let refused = db.tables_held().1;
+    let merges = db.reader().expect("a handle");
+    assert_eq!(db.tables_held().1, refused + 1, "a handle without tables");
+    // A state nobody has scanned, so that no snapshot of it stands.
+    put(&mut db, &mut model, 1, b"sealed later");
+    db.commit().expect("commit");
+    db.flush().expect("flush");
+    for i in 0..500 {
+        put(&mut db, &mut model, i * 3 + 1, b"live");
+    }
+    db.commit().expect("commit");
+    at.set_isolation(Isolation::Snapshot);
+    let then = model.clone();
+    for i in 0..500 {
+        put(&mut db, &mut model, i * 3 + 2, b"live, later");
+    }
+    db.commit().expect("commit");
+    let merged = db.forms_off_counts()[2];
+    scan_is(&merges, &model, b"", usize::MAX, "by a merge");
+    assert!(db.forms_off_counts()[2] > merged, "not by blocks");
+    let blocks = db.blocks_built().0;
+    for from in [Vec::new(), key(301)] {
+        for limit in [100, 1_000, usize::MAX] {
+            scan_is(&at, &then, &from, limit, "at the older commit");
+        }
+    }
+    assert!(db.blocks_built().0 > blocks, "by blocks");
+    // Which begins from the snapshot the older commit's scan left.
+    scan_is(&other, &model, b"", usize::MAX, "at the newer commit");
+    drop((at, other, merges));
+    db.close().expect("close");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The order a merge walked is let go of with the table it is of, whose keys it
+/// has in memory: by the writer as the table is frozen, whichever way that goes
+/// (`Options::freeze_settles`), and by a handle at its next scan, by blocks too,
+/// which wants no order.
+#[test]
+fn an_order_goes_with_the_table_it_is_of() {
+    for settles in [false, true] {
+        let dir = common::scratch("handle-order-goes");
+        let opts = Options {
+            freeze_settles: settles,
+            l0_trigger: 1,
+            upkeep: supdb::Upkeep::Inline,
+            ..common::options()
+        };
+        let mut db = Db::create(&dir, opts).expect("create");
+        let mut model = Kept::new();
+        for i in 0..3_000 {
+            db.put(&key(i), b"value");
+            model.insert(key(i), b"value".to_vec());
+        }
+        db.commit().expect("commit");
+        let r = db.reader().expect("a handle");
+        // Orders and snapshots, and their bytes; what is none is not named.
+        let held = |r: &Reader| {
+            let census: std::collections::BTreeMap<String, u64> =
+                r.memory_census().into_iter().collect();
+            ["snap_fs_n", "snap_fs_used"].map(|k| census.get(k).copied().unwrap_or(0))
+        };
+        scan_is(&db, &model, b"", usize::MAX, "the writer, by a merge");
+        scan_is(&r, &model, b"", usize::MAX, "a handle, by a merge");
+        for r in [&*db, &r] {
+            let [n, bytes] = held(r);
+            assert!(n == 1 && bytes > 3_000 * 8, "an order: {n}, {bytes} bytes");
+        }
+        db.flush().expect("flush");
+        assert_eq!(held(&db), [0, 0], "the writer's, its table landed");
+        db.settle().expect("settle");
+        assert!(db.levels().0 > 0, "a partition");
+        db.put(&key(7), b"written over");
+        model.insert(key(7), b"written over".to_vec());
+        db.commit().expect("commit");
+        scan_is(&r, &model, b"", usize::MAX, "a handle, by blocks");
+        assert!(r.block_cache_bytes() > 0, "by blocks");
+        let [n, bytes] = held(&r);
+        assert!(n <= 1 && bytes < 1_000, "its blocks' alone: {n}, {bytes}");
+        drop(r);
+        db.close().expect("close");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The handles' memos of decoded groups share a room the store's memory limit
 /// sets: one handle's may take all of it, and what many handles' hold between
 /// them stays inside it as they read, whatever the first of them held; one
