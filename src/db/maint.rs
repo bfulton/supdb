@@ -1600,7 +1600,6 @@ impl Maint {
             retiring_tmps: Vec::new(),
             spares: Vec::new(),
             unlinks_owed: Vec::new(),
-            unlinks_left: false,
             compacting: Vec::new(),
             merges_refused: Vec::new(),
             merge_unstarted: None,
@@ -3400,8 +3399,6 @@ impl Maint {
                 wait,
             });
             self.unlinks_counted();
-        } else {
-            self.unlinks_left = true;
         }
     }
 

@@ -40,19 +40,23 @@ pub(super) fn is_recs_refusal(e: &std::io::Error) -> bool {
 /// temp names (`compact-`), the partitions it finished and their ordered
 /// indexes, and their form files. Each id was handed to that merge alone
 /// as it made the output (`Emitter::take_id`), and a merge that failed is
-/// landed by nobody, so nothing under them is live.
-pub(super) fn remove_merge_leavings(dir: &Path, taken: &[u64]) {
-    let Ok(names) = vault::names(dir) else {
-        return;
-    };
-    for name in names {
-        if name_kind(&name)
+/// landed by nobody, so nothing under them is live. Those the system would
+/// not remove are given back, with its words.
+pub(super) fn remove_merge_leavings(dir: &Path, taken: &[u64]) -> Vec<(PathBuf, std::io::Error)> {
+    let leaving = |n: &String| {
+        name_kind(n)
             .and_then(|(_, id)| id)
             .is_some_and(|id| taken.contains(&id))
-        {
-            let _ = vault::remove_file(dir.join(&name));
-        }
-    }
+    };
+    vault::names(dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(leaving)
+        .filter_map(|n| {
+            let path = dir.join(n);
+            vault::remove_file(&path).err().map(|e| (path, e))
+        })
+        .collect()
 }
 
 /// Everything a merge needs to know, gathered so the job takes one
