@@ -2229,6 +2229,101 @@ fn a_read_that_outlives_the_cursor_it_began_beside_settles_the_handles_move() {
     }
 }
 
+/// The end of a handle's outermost operation that moves what the handle
+/// keeps for its scans to a state published since walks the bounds of the
+/// pieces landed meanwhile. It holds what it walks, whatever the slot said
+/// as the end began -- that it holds nothing, after a read under a snapshot
+/// whose callback took another, at the drop of a cursor of a snapshot's
+/// handle, and at the end of any handle's cursor that had no page to read --
+/// and it rests before each key, as a read's walk does. The handle at rest
+/// says after it what it said before.
+#[cfg(feature = "testing")]
+#[test]
+fn an_end_that_walks_a_new_pieces_bounds_holds_what_it_walks() {
+    const GROUP: u32 = 4_000;
+    // Two groups of one head each, so that a walk by the heads reads keys.
+    let key = |i: u32| {
+        let g = if i < GROUP { "a" } else { "b" };
+        format!("{g}/orders/{:012}", i % GROUP).into_bytes()
+    };
+    let write = |db: &mut Db, step: usize, v: &[u8]| {
+        for i in (0..2 * GROUP).step_by(step) {
+            db.put(&key(i), v);
+        }
+        db.commit().unwrap();
+    };
+    type End<'a> = &'a dyn Fn(&Reader);
+    let ends: [(&str, bool, End); 5] = [
+        ("a read whose callback takes a new snapshot", true, &|r| {
+            let mut calls = 0;
+            r.read_all(&key(1), |_| {
+                calls += 1;
+                r.set_isolation(Isolation::Snapshot);
+            })
+            .unwrap();
+            assert_eq!(calls, 1, "premise: the callback ran");
+        }),
+        ("a snapshot's cursor dropped", true, &|r| {
+            r.set_isolation(Isolation::Snapshot);
+            drop(r.cursor(b"", usize::MAX));
+        }),
+        ("a snapshot's cursor of no page", true, &|r| {
+            r.set_isolation(Isolation::Snapshot);
+            assert!(r.cursor(b"", 0).next_value().unwrap().is_none());
+        }),
+        ("a cursor dropped", false, &|r| {
+            drop(r.cursor(b"", usize::MAX));
+        }),
+        ("a cursor of no page", false, &|r| {
+            assert!(r.cursor(b"", 0).next_value().unwrap().is_none());
+        }),
+    ];
+    for (what, snap, end) in ends {
+        // A store each: a landing beside a table that an end before it left
+        // walks the bounds itself.
+        let dir = crate::scratch::path("keys-end-walks");
+        let opts = Options {
+            upkeep: Upkeep::Inline,
+            publish_in_background: false,
+            l0_trigger: 100,
+            zpages: ZPages::Off,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, of_keys(opts)).unwrap();
+        write(&mut db, 1, b"first");
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let r = db.reader().unwrap();
+        write(&mut db, 3, b"sealed");
+        db.hold_seal_landing(true);
+        db.seal().unwrap();
+        db.put(&key(3), b"live");
+        db.commit().unwrap();
+        if snap {
+            r.snapshot();
+        }
+        r.scan(&key(1_000), 300, |_, _| ()).unwrap();
+        db.hold_seal_landing(false);
+        db.settle().unwrap();
+        assert_eq!(held_from(&r).is_none(), snap, "{what}: premise: at rest");
+        let stood = || db.shared.snap_stood.load(AtomicOrdering::Relaxed);
+        let before = stood();
+        BOUNDS_READ.set(0);
+        let (_, holds) = most_under_a_hold(|| end(&r));
+        let read = BOUNDS_READ.get() as u64;
+        assert_eq!(stood(), before + 1, "{what}: premise: the lists carried");
+        assert!(read > 0, "{what}: premise: keys read for the bounds");
+        assert!(holds >= read, "{what}: {read} keys under {holds} holds");
+        assert_eq!(r.depth.get(), 0, "{what}");
+        assert_eq!(held_from(&r).is_none(), snap, "{what}: at rest after");
+        let mut last = None;
+        r.read_all(&key(3), |v| last = Some(v.to_vec())).unwrap();
+        assert_eq!(last.as_deref(), Some(&b"live"[..]), "{what}");
+        drop((r, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 std::thread_local! {
     /// The most of the writer's operations this thread had nested
     /// (`nested`).

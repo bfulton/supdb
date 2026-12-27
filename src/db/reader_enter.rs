@@ -483,9 +483,20 @@ impl Reader {
     /// rest, the copies of the tables that have landed with it. Left to
     /// the next scan, a handle that made none held whole tables' copies
     /// for its life.
+    ///
+    /// The tables carried are given the bounds of the pieces landed since,
+    /// which walks files of the store (`carry_tables`), and the slot may say
+    /// that it holds nothing: of a snapshot's handle whose read has said so
+    /// at its end and moved to another snapshot, and of one with a cursor
+    /// that ends without a walk (`RESTED`). It holds from here, and says
+    /// again what it did with the operation's end (`leave_slow`,
+    /// `leave_marked`).
     #[cold]
     #[inline(never)]
     fn lists_end(&self) {
+        if attn_paged(self.attn.get()) && self.shared.readers.page_is_idle_at(self.own()) {
+            self.shared.readers.page_back_at(self.own());
+        }
         self.log_moved(self.state());
         if self.fs().scan_keys.borrow().is_none() && self.fs().nested_keys.borrow().is_none() {
             self.attn.set(self.attn.get() & !ATTN_LISTS);

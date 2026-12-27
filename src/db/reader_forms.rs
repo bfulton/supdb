@@ -935,8 +935,9 @@ impl Reader {
     /// with each before the next: under one hold it held a table's making
     /// whole, the store's keys over a partition. Its callers hold nothing
     /// lent across it. A builder's rest for the upkeep thread's pass and the
-    /// writer's operation, a caller's read's for a handle's outermost, and
-    /// none inside a read's callback, which is lent what that read is.
+    /// writer's operation, a caller's read's for a handle's outermost and at
+    /// its end, counted out and pinned still (`Reader::lists_end`), and none
+    /// inside a read's callback, which is lent what that read is.
     ///
     /// A walk of the writer's whose fill is given up waits for the evictor no
     /// longer, so what the cache holds past its budget meanwhile is bounded by
@@ -954,7 +955,9 @@ impl Reader {
             if self.abandon_pending() || self.writer_rest() {
                 let _ = self.build_rest_unless(|| true);
             }
-        } else if self.outermost() && self.slot.or(self.pin_slot).is_some() {
+        } else if (self.outermost() || self.depth_plain() == 0)
+            && self.slot.or(self.pin_slot).is_some()
+        {
             self.read_rest();
         }
     }
