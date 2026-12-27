@@ -816,6 +816,7 @@ impl Seg {
                 dels,
                 data,
                 born: AtomicU64::new(0),
+                left: std::sync::atomic::AtomicBool::new(false),
                 z: zfile::ZCell::new(),
                 hot_reads16: AtomicU64::new(0),
                 z_declined: std::sync::atomic::AtomicU8::new(0),
@@ -874,6 +875,7 @@ impl Seg {
                 dels: 0,
                 data,
                 born: AtomicU64::new(0),
+                left: std::sync::atomic::AtomicBool::new(false),
                 z: zfile::ZCell::new(),
                 hot_reads16: AtomicU64::new(0),
                 z_declined: std::sync::atomic::AtomicU8::new(0),
@@ -925,6 +927,7 @@ impl Seg {
             dels,
             data,
             born: AtomicU64::new(0),
+            left: std::sync::atomic::AtomicBool::new(false),
             z: zfile::ZCell::new(),
             hot_reads16: AtomicU64::new(0),
             z_declined: std::sync::atomic::AtomicU8::new(0),
@@ -967,6 +970,7 @@ impl Seg {
             near: _,
             // The returned one's publish says it.
             born: _,
+            left: _,
             name,
             ranks,
             bounds,
@@ -1013,6 +1017,7 @@ impl Seg {
             raw_touches: AtomicU64::new(0),
             near: Default::default(),
             born: AtomicU64::new(0),
+            left: std::sync::atomic::AtomicBool::new(false),
             name: name.clone(),
             ranks: ranks.again(),
             bounds: bounds.again(),
@@ -1101,6 +1106,7 @@ impl Seg {
             slot_ask: _,
             // Its publish says it.
             born: _,
+            left: _,
             key_hash: _,
         } = old;
         let byte = |b: &std::sync::atomic::AtomicU8| {

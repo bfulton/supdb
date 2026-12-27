@@ -586,6 +586,7 @@ impl Db {
                 forms_complete: std::sync::atomic::AtomicBool::new(false),
                 scans: AtomicU64::new(0),
                 forms_bytes: AtomicUsize::new(0),
+                forms_carried: AtomicUsize::new(0),
                 segs,
                 mem: {
                     // Bound by its records as every later table is
@@ -3061,6 +3062,7 @@ impl Db {
             forms_complete: std::sync::atomic::AtomicBool::new(false),
             scans: AtomicU64::new(0),
             forms_bytes: AtomicUsize::new(0),
+            forms_carried: AtomicUsize::new(0),
             segs,
             mem: tables[0].0.clone(),
             frozen: Vec::new(),

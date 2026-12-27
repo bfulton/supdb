@@ -323,6 +323,7 @@ fn a_state_with_pieces_over_two_partitions_is_weighed_with_its_segments() {
             forms_complete: std::sync::atomic::AtomicBool::new(false),
             scans: AtomicU64::new(0),
             forms_bytes: AtomicUsize::new(0),
+            forms_carried: AtomicUsize::new(0),
             segs: cur.segs.clone(),
             mem: cur.mem.clone(),
             frozen: cur.frozen.clone(),
