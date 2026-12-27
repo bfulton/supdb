@@ -5627,6 +5627,56 @@ fn group_errors(sh: &str) -> Vec<String> {
     errs
 }
 
+/// The tests of `files`, a path and its text each, that stand where nothing
+/// runs them: in a directory of tests/, which no group names; a browser test
+/// scripts/check.sh does not run; a fuzzer scripts/guided.sh does not; and one
+/// ignored for a reason that says no other way it runs.
+fn run_by_nothing(files: &BTreeMap<String, String>, check: &str, guided: &str) -> Vec<String> {
+    let runs = command_lines(check);
+    let mut out = Vec::new();
+    for (path, text) in files {
+        let mut parts = path.rsplit('/');
+        let (name, dir) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let run = if path.starts_with("tests/") && name == "main.rs" {
+            false
+        } else if name.ends_with(".test.mjs") {
+            let by = [format!("node {path}"), format!("node {path} ")];
+            runs.iter().any(|l| *l == by[0] || l.starts_with(&by[1]))
+        } else if path.starts_with("fuzz/") && dir == "targets" {
+            check_list(guided, "TARGETS").contains(name.trim_end_matches(".rs"))
+        } else {
+            true
+        };
+        if !run {
+            out.push(path.clone());
+        }
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        for (i, l) in lines.iter().enumerate() {
+            let maybe = l.starts_with("#[cfg_attr(") && l.contains("ignore");
+            if !l.starts_with("#[ignore") && !maybe {
+                continue;
+            }
+            let why = l.strip_prefix("#[ignore = \"").unwrap_or("");
+            let test = lines[i..].iter().find_map(|l| l.strip_prefix("fn "));
+            let test = test.and_then(|l| l.split('(').next()).unwrap_or("");
+            // The parent, or the group, that runs it by name.
+            let child = why
+                .strip_prefix("the child of ")
+                .and_then(|w| w.split('"').next());
+            let run = ["a measurement: ", "writes "]
+                .iter()
+                .any(|w| why.starts_with(w))
+                || child.is_some_and(|p| lines.contains(&&*format!("fn {p}() {{")))
+                || why.contains("scripts/check.sh ") && check.contains(&format!(" {test} \\\n"))
+                || why.contains("scripts/check.sh ") && check.contains(&format!(" {test}; do\n"));
+            if !run {
+                out.push(format!("{path}: {test}: {l}"));
+            }
+        }
+    }
+    out
+}
+
 /// What is wrong with the workflows, given as (name, text), over the texts of
 /// scripts/check.sh and scripts/cost-red.sh.
 fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
@@ -5988,6 +6038,52 @@ fn the_guided_fuzzers_corpus_is_small_and_their_build_their_own() {
         asks,
         "Cargo.toml\nfuzz/Cargo.toml\nscripts/check.sh\nscripts/guided.sh\nweb/forged.test.mjs\n"
     );
+}
+
+#[test]
+fn every_test_stands_where_something_runs_it() {
+    // A file not yet added is one too.
+    let out = std::process::Command::new("git")
+        .args([
+            "ls-files",
+            "-co",
+            "--exclude-standard",
+            "--",
+            "*.rs",
+            "*.mjs",
+        ])
+        .current_dir(root())
+        .output()
+        .unwrap();
+    let mut files = BTreeMap::new();
+    for p in String::from_utf8(out.stdout).unwrap().lines() {
+        // One taken out and not yet committed is none.
+        if let Ok(text) = std::fs::read_to_string(root().join(p)) {
+            files.insert(p.to_string(), text);
+        }
+    }
+    let script = |n: &str| std::fs::read_to_string(root().join("scripts").join(n)).unwrap();
+    let (check, guided) = (script("check.sh"), script("guided.sh"));
+    let of = |files: &BTreeMap<String, String>| run_by_nothing(files, &check, &guided);
+    assert_eq!(of(&files), Vec::<String>::new());
+    for (path, text) in [
+        ("tests/fresh/main.rs", ""),
+        ("web/fresh.test.mjs", ""),
+        ("fuzz/targets/fresh.rs", ""),
+        ("tests/a.rs", "#[ignore]\nfn t() {"),
+        ("tests/a.rs", "#[ignore = \"flaky\"]\nfn t() {"),
+        ("src/a.rs", "    #[cfg_attr(unix, ignore)]\n    fn t() {"),
+        ("tests/a.rs", "#[ignore = \"the child of gone\"]\nfn t() {"),
+        (
+            "tests/a.rs",
+            "#[ignore = \"needs it: scripts/check.sh fscrypt\"]\nfn t() {",
+        ),
+    ] {
+        let one = BTreeMap::from([(path.to_string(), text.to_string())]);
+        assert_eq!(of(&one).len(), 1, "{path}: {text}");
+    }
+    let dir = files.keys().filter(|p| p.ends_with(".test.mjs"));
+    assert!(dir.count() >= 6, "the browser's tests are read");
 }
 
 #[test]
