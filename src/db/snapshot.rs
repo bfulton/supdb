@@ -3,20 +3,76 @@
 use super::*;
 
 /// One key of the unsealed snapshot a scan merges: where the key sits in
-/// the snapshot's arena, and where it sits in the live and the frozen
-/// memtable (`u32::MAX` for absent), so emitting it is an indexed chain
-/// walk and not a hash probe per table.
+/// the snapshot's arena, and which entry of its table it is, so emitting it
+/// is an indexed chain walk and not a hash probe per table. The table is
+/// the run's: the live one's in a snapshot's own runs, a frozen one's in a
+/// base's (`Snapshot::bases`), as every reader of an entry knows by where
+/// it read it. Written into the entry, a slot and a run for either table,
+/// it was eight bytes of the twenty-four that said nothing, in every
+/// version of the order and in every copy and merge of it.
 #[derive(Clone, Copy)]
 pub(super) struct SnapKey {
     pub(super) off: u32,
     pub(super) len: u32,
-    pub(super) mem: u32,
-    pub(super) frozen: u32,
-    /// The key's live and frozen chains copied into `Snapshot::vals` when
-    /// the snapshot was built, or `NO_RUN`: a filed key carries none, and
-    /// a key written again since the copy is read from its chain.
-    pub(super) lrun: u32,
-    pub(super) frun: u32,
+    pub(super) slot: u32,
+    /// The key's chain copied into the snapshot's arena when the snapshot
+    /// was built, or `NO_RUN`: a filed key carries none, and a key written
+    /// again since the copy is read from its chain.
+    pub(super) run: u32,
+}
+
+/// A run of a snapshot's entries in key order, shared by every version of
+/// the snapshot that holds it: a version trimmed of a base, or filed into,
+/// takes the run and copies none of it. A version a handle filed its own
+/// keys into was a copy of every entry, sixty-four handles each their own.
+///
+/// The entries' address and count stand beside their owner, so a walk that
+/// reads a run at every key reads it as it does a vector of its own, with
+/// no step through the owner.
+#[derive(Clone)]
+pub(super) struct SnapRun {
+    at: std::ptr::NonNull<SnapKey>,
+    n: usize,
+    /// None for the run of no entry, which owns nothing.
+    pub(super) own: Option<std::sync::Arc<Vec<SnapKey>>>,
+}
+
+// SAFETY: a pointer into a vector the run's own count holds and nothing
+// writes once it is in a run; its entries are plain data.
+unsafe impl Send for SnapRun {}
+unsafe impl Sync for SnapRun {}
+
+impl Default for SnapRun {
+    fn default() -> SnapRun {
+        SnapRun {
+            at: std::ptr::NonNull::dangling(),
+            n: 0,
+            own: None,
+        }
+    }
+}
+
+impl From<Vec<SnapKey>> for SnapRun {
+    fn from(v: Vec<SnapKey>) -> SnapRun {
+        if v.is_empty() {
+            return SnapRun::default();
+        }
+        let own = std::sync::Arc::new(v);
+        SnapRun {
+            at: std::ptr::NonNull::from(own.as_slice()).cast(),
+            n: own.len(),
+            own: Some(own),
+        }
+    }
+}
+
+impl std::ops::Deref for SnapRun {
+    type Target = [SnapKey];
+    #[inline(always)]
+    fn deref(&self) -> &[SnapKey] {
+        // SAFETY: the `n` entries of the vector `own` holds, or none.
+        unsafe { std::slice::from_raw_parts(self.at.as_ptr(), self.n) }
+    }
 }
 
 /// No copied run for a snapshot key.
@@ -401,14 +457,17 @@ impl SnapArena {
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.add(w), bytes.len()) };
     }
 
+    /// `bytes` copied in, in a reservation of their own: where they lie.
+    #[cfg(test)]
     pub(super) fn append(&self, bytes: &[u8]) -> std::io::Result<u32> {
         let off = self.reserve(bytes.len())?;
         self.write(off, bytes);
         Ok(off)
     }
+
     /// `n` contiguous bytes reserved at once: the offset of the first,
-    /// and the range to write them into. For a build that appends many
-    /// keys at a time, one atomic where `append` takes one a key.
+    /// and the range to write them into. For a build that copies many
+    /// keys at a time, one atomic for all of them and not one a key.
     #[allow(clippy::mut_from_ref)]
     pub(super) fn reserve_bytes(&self, n: usize) -> std::io::Result<(u32, &mut [u8])> {
         if n == 0 {
@@ -482,8 +541,8 @@ impl SnapArena {
     /// The key of `e` and then its whole chain, laid out as `copy_run`
     /// lays a run out, written at the start of `buf`: the bytes written.
     /// For the seal's build over a whole table, which reserves the arena
-    /// once and writes it through, where `append` and `copy_run` reserve
-    /// per key and `copy_run` looks the block up for every word.
+    /// once and writes it through, where `copy_run` reserves per key and
+    /// looks the block up for every word.
     pub(super) fn write_key_run(
         mem: &MemTable,
         e: Entry<'_>,
@@ -585,7 +644,7 @@ pub(super) struct Snapshot {
     /// seal's landing with the frozen keys it had to shed. A base has no
     /// base of its own and no live entry.
     pub(super) bases: Vec<std::sync::Arc<Snapshot>>,
-    pub(super) ents: Vec<SnapKey>,
+    pub(super) ents: SnapRun,
     /// The write log's length when the runs were copied: every log entry
     /// from here on may have moved a chain past its copy.
     pub(super) log_at: usize,
@@ -601,8 +660,8 @@ pub(super) struct Snapshot {
     /// rebuilds over two million unsealed keys. `fresh` takes each
     /// filing and is folded into `side` past a few hundred, so a filing
     /// moves a few hundred entries and not every key filed so far.
-    pub(super) side: Vec<SnapKey>,
-    pub(super) fresh: Vec<SnapKey>,
+    pub(super) side: SnapRun,
+    pub(super) fresh: SnapRun,
     /// How many of `snap_added` are filed.
     pub(super) filed: usize,
     /// Where the main run's positions fall against a partition's block
@@ -626,6 +685,10 @@ pub(super) const WALK_CUT: usize = 1 << (usize::BITS - 1);
 /// Entries a filing may leave in `fresh` before it is folded into `side`.
 pub(super) const SNAP_FRESH: usize = 256;
 
+/// The most keys put in order by comparing their prefix words rather than by
+/// a radix over them (`Snapshot::ordered`).
+pub(super) const SNAP_FEW: usize = 64;
+
 /// A scan's position in a snapshot: one index per run, and the key at
 /// the front is the least of the runs' heads, folded when the base's run
 /// and a live one hold it -- a key in the frozen table written again
@@ -643,8 +706,8 @@ impl Snapshot {
     /// What this snapshot holds, added into `out` for `Reader::memory_census`:
     /// snapshots, the arena's bytes reserved and allocated, the entries'
     /// bytes in use and allocated, and the bounds taken against partitions.
-    /// The arena, the bounds and the bases are shared between versions, so
-    /// each is counted once, by `seen`.
+    /// The arena, the runs, the bounds and the bases are shared between
+    /// versions, so each is counted once, by `seen`.
     pub(super) fn census(&self, seen: &mut CensusSeen, out: &mut [u64; 6]) {
         out[0] += 1;
         if seen
@@ -655,10 +718,16 @@ impl Snapshot {
             out[1] += written;
             out[2] += cap;
         }
-        let sz = std::mem::size_of::<SnapKey>();
-        out[3] += ((self.ents.len() + self.side.len() + self.fresh.len()) * sz) as u64;
-        out[4] +=
-            ((self.ents.capacity() + self.side.capacity() + self.fresh.capacity()) * sz) as u64;
+        for run in [&self.ents, &self.side, &self.fresh] {
+            let Some(own) = run.own.as_ref() else {
+                continue;
+            };
+            if seen.runs.insert(std::sync::Arc::as_ptr(own) as usize) {
+                let sz = std::mem::size_of::<SnapKey>();
+                out[3] += (own.len() * sz) as u64;
+                out[4] += (own.capacity() * sz) as u64;
+            }
+        }
         if seen
             .caches
             .insert(std::sync::Arc::as_ptr(&self.bounds) as usize)
@@ -698,6 +767,22 @@ impl Snapshot {
             self.runs
         } else {
             self.bases.iter().all(|b| b.runs)
+        }
+    }
+    /// This snapshot as its table's own, now that the table is frozen: the
+    /// same run under the same bounds, with no live entry and no base. Only
+    /// of one that holds every entry of the table and nothing filed.
+    pub(super) fn of_frozen(&self) -> Snapshot {
+        debug_assert!(
+            self.side.is_empty() && self.fresh.is_empty(),
+            "a frozen table's own is one run"
+        );
+        Snapshot {
+            arena: self.arena.clone(),
+            runs: self.runs,
+            ents: self.ents.clone(),
+            bounds: self.bounds.clone(),
+            ..Snapshot::default()
         }
     }
     /// This snapshot's live runs over `bases`, the frozen tables' own,
@@ -782,10 +867,8 @@ impl Snapshot {
             ents.push(SnapKey {
                 off: base + p as u32,
                 len: e.key_len(),
-                mem: u32::MAX,
-                frozen: i,
-                lrun: NO_RUN,
-                frun: base + p as u32 + e.key_len(),
+                slot: i,
+                run: base + p as u32 + e.key_len(),
             });
             p += wrote;
         }
@@ -793,14 +876,8 @@ impl Snapshot {
         Some(Snapshot {
             arena: std::sync::Arc::new(arena),
             runs: true,
-            bases: Vec::new(),
-            ents,
-            log_at: 0,
-            live_len: 0,
-            side: Vec::new(),
-            fresh: Vec::new(),
-            filed: 0,
-            bounds: Default::default(),
+            ents: ents.into(),
+            ..Snapshot::default()
         })
     }
     /// The bytes `from_frozen` writes for a table of `n` keys: the keys,
@@ -885,17 +962,15 @@ impl Snapshot {
         for (i, b) in self.bases.iter().enumerate() {
             if at >> i & 1 == 1 {
                 let e = &b.ents[c.b[i]];
-                u.fz[i] = (e.frozen, e.frun);
+                u.fz[i] = (e.slot, e.run);
             }
         }
         let live = [(&self.ents, c.i), (&self.side, c.j), (&self.fresh, c.k)];
         for (n, (run, pos)) in live.into_iter().enumerate() {
             if at >> (MAX_FROZEN + n) & 1 == 1 {
                 let e = &run[pos];
-                if e.mem != u32::MAX {
-                    u.mem = e.mem;
-                    u.lrun = e.lrun;
-                }
+                u.mem = e.slot;
+                u.lrun = e.run;
             }
         }
         u
@@ -922,47 +997,80 @@ impl Snapshot {
         c.j += (at >> (MAX_FROZEN + 1) & 1) as usize;
         c.k += (at >> (MAX_FROZEN + 2) & 1) as usize;
     }
-    /// File the live memtable's slots `slots`, created since the build,
-    /// as a sorted run: their keys copied into the arena, the batch
-    /// sorted, merged into `fresh`, and `fresh` folded into `side` once
-    /// it holds more than `SNAP_FRESH`.
-    /// The keys copied in one reservation, as the lean builds copy a
-    /// table's: a block the arena cannot be given is the error, with
-    /// nothing filed.
-    pub(super) fn file(&mut self, mem: &MemTable, slots: &[u32]) -> std::io::Result<()> {
-        let mut batch: Vec<SnapKey> = Vec::with_capacity(slots.len());
-        let total: usize = slots
-            .iter()
-            .map(|&slot| mem.entry(slot as usize).key_len() as usize)
-            .sum();
-        let arena = self.arena.clone();
-        let (mut at, mut room) = arena.reserve_bytes(total)?;
-        for &slot in slots {
-            let e = mem.entry(slot as usize);
-            let key = mem.key_of(e);
+    /// The entries `slots` of `mem` in key order, their keys copied into
+    /// `arena` back to back, in one reservation made before any is copied:
+    /// a block the arena cannot be given is the error, with nothing copied.
+    ///
+    /// The order is taken from the keys' prefix words (`key_prefix`): the
+    /// sort that compared the keys through the arena was two block lookups
+    /// a compare, a millisecond for five thousand keys at a hundred
+    /// thousand, where the words touch the arena only for keys alike
+    /// through sixteen bytes. By a radix over them, but for a batch of a
+    /// commit or two: the radix sums a histogram for every byte that
+    /// varies, two keys or two thousand.
+    pub(super) fn ordered(
+        arena: &SnapArena,
+        mem: &MemTable,
+        slots: std::ops::Range<usize>,
+    ) -> std::io::Result<Vec<SnapKey>> {
+        let bytes: usize = slots.clone().map(|i| mem.entry(i).key_len() as usize).sum();
+        let (mut at, mut room) = arena.reserve_bytes(bytes)?;
+        // An entry's place is one offset word, its length the next offset
+        // less its own and its slot its place in the batch.
+        let mut offs: Vec<u32> = Vec::with_capacity(slots.len() + 1);
+        let mut recs: Vec<(u64, u64, u32)> = Vec::with_capacity(slots.len());
+        for i in slots.clone() {
+            let key = mem.key_of(mem.entry(i));
+            let (a, b) = key_prefix(key);
+            recs.push((a, b, offs.len() as u32));
             let (head, rest) = std::mem::take(&mut room).split_at_mut(key.len());
             head.copy_from_slice(key);
             room = rest;
-            let off = at;
+            offs.push(at);
             at += key.len() as u32;
-            batch.push(SnapKey {
-                off,
-                len: key.len() as u32,
-                mem: slot,
-                frozen: u32::MAX,
-                lrun: NO_RUN,
-                frun: NO_RUN,
-            });
         }
-        batch.sort_by(|a, b| self.key_of(a).cmp(self.key_of(b)));
-        let fresh = std::mem::take(&mut self.fresh);
-        self.fresh = self.merged(fresh, batch);
+        offs.push(at);
+        let entry = |r: &(u64, u64, u32)| {
+            let j = r.2 as usize;
+            SnapKey {
+                off: offs[j],
+                len: offs[j + 1] - offs[j],
+                slot: (slots.start + j) as u32,
+                run: NO_RUN,
+            }
+        };
+        let by_key = |x: &(u64, u64, u32), y: &(u64, u64, u32)| {
+            let (x, y) = (entry(x), entry(y));
+            arena.slice(x.off, x.len).cmp(arena.slice(y.off, y.len))
+        };
+        if recs.len() <= SNAP_FEW {
+            recs.sort_unstable_by(|x, y| (x.0, x.1).cmp(&(y.0, y.1)).then_with(|| by_key(x, y)));
+        } else {
+            let mut scratch: Vec<(u64, u64, u32)> = Vec::new();
+            radix_by_prefix(&mut recs, &mut scratch);
+            drop(scratch);
+            for alike in recs.chunk_by_mut(|x, y| (x.0, x.1) == (y.0, y.1)) {
+                if alike.len() > 1 {
+                    alike.sort_unstable_by(by_key);
+                }
+            }
+        }
+        Ok(recs.iter().map(entry).collect())
+    }
+    /// File the live memtable's entries `slots`, created since the build,
+    /// as a sorted run: put in order (`ordered`), merged into `fresh`, and
+    /// `fresh` folded into `side` once it holds more than `SNAP_FRESH`. A
+    /// block the arena cannot be given is the error, with nothing filed.
+    pub(super) fn file(
+        &mut self,
+        mem: &MemTable,
+        slots: std::ops::Range<usize>,
+    ) -> std::io::Result<()> {
+        let batch = Snapshot::ordered(&self.arena, mem, slots)?;
+        self.fresh = self.merged(&self.fresh, &batch).into();
         if self.fresh.len() > SNAP_FRESH {
-            let (side, fresh) = (
-                std::mem::take(&mut self.side),
-                std::mem::take(&mut self.fresh),
-            );
-            self.side = self.merged(side, fresh);
+            self.side = self.merged(&self.side, &self.fresh).into();
+            self.fresh = SnapRun::default();
         }
         Ok(())
     }
@@ -988,159 +1096,24 @@ impl Snapshot {
         runs: bool,
     ) -> std::io::Result<Snapshot> {
         debug_assert!(
-            self.ents.iter().all(|e| e.frozen == u32::MAX),
+            self.live_len > 0 || self.ents.is_empty(),
             "an extension is of live runs; a frozen table's own is a base"
         );
         let from = self.live_len;
         // The log's length first, then the chains: a write that lands
         // between is logged past this mark and read from its chain.
         let log_at = mem.log_len();
-        let arena = self.arena.clone();
-        let mut rscratch: Vec<(u64, u32)> = Vec::new();
-        // Without the runs a batch key's place is one offset word, its
-        // keys back to back in one reservation, its length the next
-        // offset less its own and its slot its place in the batch.
-        let lean = !runs;
-        let mut batch: Vec<SnapKey> = Vec::with_capacity(if lean { 0 } else { to - from });
-        let mut offs: Vec<u32> = Vec::with_capacity(if lean { to - from + 1 } else { 0 });
-        // The batch's order from its keys' prefix words, as the build
-        // takes it: the sort that compared the keys through the arena
-        // was two block lookups a compare, a millisecond for five
-        // thousand keys at a hundred thousand, where the radix over the
-        // words touches the arena only for keys alike through sixteen
-        // bytes.
-        let mut recs: Vec<(u64, u64, u32)> = Vec::with_capacity(to - from);
-        if lean {
-            let total: usize = (from..to).map(|i| mem.entry(i).key_len() as usize).sum();
-            let (mut at, mut room) = arena.reserve_bytes(total)?;
-            for i in from..to {
-                let key = mem.key_of(mem.entry(i));
-                let (a, b) = key_prefix(key);
-                recs.push((a, b, offs.len() as u32));
-                let (head, rest) = std::mem::take(&mut room).split_at_mut(key.len());
-                head.copy_from_slice(key);
-                room = rest;
-                offs.push(at);
-                at += key.len() as u32;
-            }
-            offs.push(at);
-        } else {
-            for i in from..to {
-                let e = mem.entry(i);
-                let key = mem.key_of(e);
-                let (a, b) = key_prefix(key);
-                recs.push((a, b, batch.len() as u32));
-                let lrun = if runs {
-                    arena.copy_run(mem, e, &mut rscratch)?
-                } else {
-                    NO_RUN
-                };
-                batch.push(SnapKey {
-                    off: arena.append(key)?,
-                    len: key.len() as u32,
-                    mem: i as u32,
-                    frozen: u32::MAX,
-                    lrun,
-                    frun: NO_RUN,
-                });
+        let arena = &self.arena;
+        let mut scratch: Vec<(u64, u32)> = Vec::new();
+        let mut batch = Snapshot::ordered(arena, mem, from..to)?;
+        if runs {
+            for e in &mut batch {
+                e.run = arena.copy_run(mem, mem.entry(e.slot as usize), &mut scratch)?;
             }
         }
-        let batch_at = |j: usize| -> SnapKey {
-            if lean {
-                SnapKey {
-                    off: offs[j],
-                    len: offs[j + 1] - offs[j],
-                    mem: (from + j) as u32,
-                    frozen: u32::MAX,
-                    lrun: NO_RUN,
-                    frun: NO_RUN,
-                }
-            } else {
-                batch[j]
-            }
-        };
-        let count = to - from;
-        let key_at = |e: &SnapKey| arena.slice(e.off, e.len);
-        if recs.len() > 1 {
-            let mut pscratch: Vec<(u64, u64, u32)> = Vec::new();
-            radix_by_prefix(&mut recs, &mut pscratch);
-            drop(pscratch);
-            let mut i = 0;
-            while i < recs.len() {
-                let mut j = i + 1;
-                while j < recs.len() && (recs[j].0, recs[j].1) == (recs[i].0, recs[i].1) {
-                    j += 1;
-                }
-                if j - i > 1 {
-                    // A batch holds each key once, so the index only
-                    // settles what the keys cannot, as the build's does.
-                    recs[i..j].sort_by(|x, y| {
-                        key_at(&batch_at(x.2 as usize))
-                            .cmp(key_at(&batch_at(y.2 as usize)))
-                            .then(x.2.cmp(&y.2))
-                    });
-                }
-                i = j;
-            }
-        }
-        let mut out = Snapshot {
-            arena: self.arena.clone(),
-            runs,
-            bases: self.bases.clone(),
-            ents: Vec::with_capacity(self.ents.len() + count),
-            log_at,
-            live_len: to,
-            side: Vec::new(),
-            fresh: Vec::new(),
-            filed: 0,
-            bounds: Default::default(),
-        };
-        // The run holds the live table's entries alone and the table
-        // gives a key one slot, so no batch key meets a key of the run:
-        // `push_sorted` pushes it. The run between two batch keys is
-        // sorted already, and is copied whole: the merge that compared
-        // every pair was a compare an entry for a batch of a hundred.
-        // Each batch key's place is found from the last one's: by walking
-        // the run where the batch is dense in it, since the run's keys
-        // lie in key order in the arena and a walk streams them, and by a
-        // gallop where it is sparse, the log of the gap a key. A binary
-        // search over the rest of the run was its whole log of cold lines
-        // a key -- fourteen for a thousand keys over ten thousand, two
-        // milliseconds of a scan pass of four at a hundred thousand --
-        // and the gallop alone still seven.
-        let sparse = self.ents.len() > 64 * count;
-        let mut i = 0usize;
-        for r in &recs {
-            let b = batch_at(r.2 as usize);
-            // With the run walked to its end the key is not read at all:
-            // what is left of the batch follows the run whole.
-            let at = if i == self.ents.len() {
-                i
-            } else {
-                let key = key_at(&b);
-                let below = |a: &SnapKey| self.key_of(a) <= key;
-                if sparse {
-                    i + gallop_point(&self.ents[i..], below)
-                } else {
-                    let mut at = i;
-                    while at < self.ents.len() && below(&self.ents[at]) {
-                        at += 1;
-                    }
-                    at
-                }
-            };
-            out.ents.extend_from_slice(&self.ents[i..at]);
-            i = at;
-            // One table's entries: a key is in one of them, so no fold
-            // happens here, and the order the merge made is what a
-            // checked build holds.
-            debug_assert!(
-                out.ents.last().is_none_or(|l| self.key_of(l) < key_at(&b)),
-                "an extension's batch key at or below the entry before it"
-            );
-            out.push_folded(b, false);
-        }
-        out.ents.extend_from_slice(&self.ents[i..]);
+        // The runs hold the live table's entries alone and the table gives
+        // a key one slot, so no batch key meets a key of the run.
+        let mut ents = self.merged(&self.ents, &batch);
         // A run written again since this snapshot copied it, found by
         // its key; a slot in the batch was copied above. The set is the
         // log's, not a handle's: a handle's stale set is relative to the
@@ -1155,33 +1128,72 @@ impl Snapshot {
             for id in again {
                 let e = mem.entry(id as usize);
                 let key = mem.key_of(e);
-                let at = out.ents.partition_point(|a| key_at(a) < key);
-                if out
-                    .ents
+                let at = ents.partition_point(|a| self.key_of(a) < key);
+                if ents
                     .get(at)
-                    .is_some_and(|a| a.mem == id && a.lrun != NO_RUN)
+                    .is_some_and(|a| a.slot == id && a.run != NO_RUN)
                 {
-                    out.ents[at].lrun = arena.copy_run(mem, e, &mut rscratch)?;
+                    ents[at].run = arena.copy_run(mem, e, &mut scratch)?;
                 }
             }
         }
-        Ok(out)
+        Ok(Snapshot {
+            arena: self.arena.clone(),
+            runs,
+            bases: self.bases.clone(),
+            ents: ents.into(),
+            log_at,
+            live_len: to,
+            ..Snapshot::default()
+        })
     }
 
-    pub(super) fn merged(&self, a: Vec<SnapKey>, b: Vec<SnapKey>) -> Vec<SnapKey> {
-        let mut out = Vec::with_capacity(a.len() + b.len());
-        let (mut i, mut j) = (0usize, 0usize);
-        while i < a.len() && j < b.len() {
-            if self.key_of(&a[i]) <= self.key_of(&b[j]) {
-                out.push(a[i]);
-                i += 1;
-            } else {
-                out.push(b[j]);
-                j += 1;
+    /// Two runs of this snapshot's as one. No key is in both: the runs are
+    /// one table's, and a table gives a key one slot.
+    ///
+    /// The longer between two keys of the shorter is in order already, and
+    /// is copied whole: the merge that compared every pair was a compare an
+    /// entry for a batch of a hundred. Each key's place is found from the
+    /// last one's: by walking the longer where the shorter is dense in it,
+    /// since a build's keys lie in key order in the arena and a walk streams
+    /// them, and by a gallop where it is sparse, the log of the gap a key. A
+    /// binary search over the rest of the run was its whole log of cold
+    /// lines a key -- fourteen for a thousand keys over ten thousand, two
+    /// milliseconds of a scan pass of four at a hundred thousand -- and the
+    /// gallop alone still seven.
+    pub(super) fn merged(&self, a: &[SnapKey], b: &[SnapKey]) -> Vec<SnapKey> {
+        let (long, short) = if a.len() < b.len() { (b, a) } else { (a, b) };
+        let mut out = Vec::with_capacity(long.len() + short.len());
+        let sparse = long.len() > 64 * short.len();
+        let mut i = 0usize;
+        for (j, e) in short.iter().enumerate() {
+            // With the longer walked to its end no key is read: what is
+            // left of the shorter follows it whole.
+            if i == long.len() {
+                out.extend_from_slice(&short[j..]);
+                break;
             }
+            let key = self.key_of(e);
+            let below = |x: &SnapKey| self.key_of(x) <= key;
+            let at = if sparse {
+                i + gallop_point(&long[i..], below)
+            } else {
+                let mut at = i;
+                while at < long.len() && below(&long[at]) {
+                    at += 1;
+                }
+                at
+            };
+            out.extend_from_slice(&long[i..at]);
+            i = at;
+            // What a checked build holds of the two runs: one entry a key.
+            debug_assert!(
+                out.last().is_none_or(|l| self.key_of(l) < key),
+                "a key in two runs of one table"
+            );
+            out.push(*e);
         }
-        out.extend_from_slice(&a[i..]);
-        out.extend_from_slice(&b[j..]);
+        out.extend_from_slice(&long[i..]);
         out
     }
     pub(super) fn get(&self, i: usize) -> Option<(&[u8], &SnapKey)> {
@@ -1220,22 +1232,6 @@ impl Snapshot {
             return self.ents.len();
         }
         self.ents.partition_point(|e| key(e) < from)
-    }
-    /// `push_sorted` with the comparison against the last entry made by
-    /// the caller: `same` folds `e` into it.
-    pub(super) fn push_folded(&mut self, e: SnapKey, same: bool) {
-        if let (true, Some(last)) = (same, self.ents.last_mut()) {
-            if e.mem != u32::MAX {
-                last.mem = e.mem;
-                last.lrun = e.lrun;
-            }
-            if e.frozen != u32::MAX {
-                last.frozen = e.frozen;
-                last.frun = e.frun;
-            }
-            return;
-        }
-        self.ents.push(e);
     }
 
     /// PROTOTYPE: the run at `off` as a read under `wm` sees it, the way
@@ -1459,10 +1455,8 @@ mod radix {
         let key = |i: usize| super::SnapKey {
             off: i as u32,
             len: 0,
-            mem: u32::MAX,
-            frozen: u32::MAX,
-            lrun: super::NO_RUN,
-            frun: super::NO_RUN,
+            slot: i as u32,
+            run: super::NO_RUN,
         };
         for n in [0usize, 1, 2, 3, 7, 8, 9, 100, 1000, 1025] {
             let run: Vec<super::SnapKey> = (0..n).map(key).collect();

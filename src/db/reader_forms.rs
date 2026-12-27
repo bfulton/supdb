@@ -1112,12 +1112,12 @@ impl Reader {
     ) -> std::io::Result<std::sync::Arc<Snapshot>> {
         if !self.opts.share_snapshot {
             // Each its own, sorted from nothing: what those arms price.
-            return Ok(std::sync::Arc::new(self.build_over(None, Some(fr), 0)?));
+            return Ok(std::sync::Arc::new(self.build_over(fr, fr.len())?));
         }
         if let Some(s) = fr.snaps.best() {
             return Ok(s);
         }
-        let s = std::sync::Arc::new(self.build_over(None, Some(fr), 0)?);
+        let s = std::sync::Arc::new(self.build_over(fr, fr.len())?);
         self.shared
             .frozen_sorts
             .fetch_add(1, AtomicOrdering::Relaxed);
@@ -2270,11 +2270,21 @@ impl Reader {
             let (_, snap) = cache.as_mut().expect("not stale");
             let added = self.fs().snap_added.borrow();
             if added.len() > snap.filed {
+                // The keys added are the entries past the snapshot's end,
+                // every one of them and in the order they were made (the
+                // list's making below).
+                let slots = snap.live_len + snap.filed..snap.live_len + added.len();
+                debug_assert!(
+                    slots
+                        .clone()
+                        .eq(added[snap.filed..].iter().map(|&s| s as usize)),
+                    "the keys added are not the entries past the snapshot"
+                );
                 // A snapshot this handle adopted is shared, and filing
                 // its own keys into it is the handle's business alone:
                 // the copy is taken here and not by every reader.
                 let snap = std::sync::Arc::make_mut(snap);
-                snap.file(self.mem(), &added[snap.filed..])?;
+                snap.file(self.mem(), slots)?;
                 snap.filed = added.len();
             }
         }

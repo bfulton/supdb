@@ -509,20 +509,14 @@ impl<'s> BuildCtx<'s> {
             if fr.is_empty() {
                 continue;
             }
-            let fout = run(base, fr.clone(), fcuts, &|e| {
-                debug_assert_eq!(e.mem, u32::MAX, "a base holds no live entry");
-                UKey::frozen(i, e.frozen, e.frun)
-            })?;
+            let fout = run(base, fr.clone(), fcuts, &|e| UKey::frozen(i, e.slot, e.run))?;
             out = if out.is_empty() {
                 fout
             } else {
                 Self::fold_overs(out, fout, UKey::merge, cap)
             };
         }
-        let lout = run(unsealed, snap, cuts, &|e| {
-            debug_assert_eq!(e.frozen, u32::MAX, "a live run holds no frozen entry");
-            UKey::live(e.mem, e.lrun)
-        })?;
+        let lout = run(unsealed, snap, cuts, &|e| UKey::live(e.slot, e.run))?;
         out = if out.is_empty() {
             lout
         } else if lout.is_empty() {
@@ -598,18 +592,8 @@ impl<'s> BuildCtx<'s> {
                         .ok_or_else(|| err("block cache: a snapshot bound did not resolve"))?;
                     src.key = k;
                     src.uk = match base {
-                        Some(i) => {
-                            debug_assert_eq!(e.mem, u32::MAX, "a base holds no live entry");
-                            UKey::frozen(i, e.frozen, e.frun)
-                        }
-                        None => {
-                            debug_assert_eq!(
-                                e.frozen,
-                                u32::MAX,
-                                "a live run holds no frozen entry"
-                            );
-                            UKey::live(e.mem, e.lrun)
-                        }
+                        Some(i) => UKey::frozen(i, e.slot, e.run),
+                        None => UKey::live(e.slot, e.run),
                     };
                     src.cut = sc
                         .get(src.at)

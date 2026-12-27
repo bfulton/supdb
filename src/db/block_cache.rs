@@ -1150,6 +1150,7 @@ pub(super) struct CensusSeen {
     pub(super) mems: std::collections::HashSet<usize>,
     pub(super) snaps: std::collections::HashSet<usize>,
     pub(super) arenas: std::collections::HashSet<usize>,
+    pub(super) runs: std::collections::HashSet<usize>,
     pub(super) caches: std::collections::HashSet<usize>,
 }
 

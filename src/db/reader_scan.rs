@@ -753,7 +753,7 @@ impl Reader {
                 let hit = snap
                     .get(i)
                     .filter(|(k, _)| *k == key)
-                    .map(|(_, e)| (e.mem, e.lrun, e.frozen, e.frun));
+                    .map(|(_, e)| (e.slot, e.run));
                 let _ = write!(
                     out,
                     "snapshot gen {g} len {} live_len {} log_at {} bases {} side {} fresh {}: \
@@ -770,7 +770,7 @@ impl Reader {
                     let bh = base
                         .get(j)
                         .filter(|(k, _)| *k == key)
-                        .map(|(_, e)| (e.frozen, e.frun));
+                        .map(|(_, e)| (e.slot, e.run));
                     let _ = write!(out, "base[{bi}] len {} seek {j} hit {bh:?}; ", base.len());
                 }
             }

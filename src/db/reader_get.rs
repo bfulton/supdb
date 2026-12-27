@@ -2939,7 +2939,11 @@ impl Reader {
             .fetch_add(1, AtomicOrdering::Relaxed);
         // The log's length before any chain is read: see `extend`.
         let log_at = self.log_end();
-        let live = self.build_over(Some((self.mem(), live_len)), None, log_at)?;
+        let live = Snapshot {
+            live_len,
+            log_at,
+            ..self.build_over(self.mem(), live_len)?
+        };
         if self.frozen().is_empty() {
             return Ok(live);
         }
@@ -2951,142 +2955,22 @@ impl Reader {
         Ok(live.with_bases(bases))
     }
 
-    /// The build itself, over the first `live_len` entries of a live
-    /// table and every entry of a frozen one, either of them absent: a
-    /// frozen table alone is its own snapshot (`frozen_snapshot`).
-    pub(super) fn build_over(
-        &self,
-        live: Option<(&MemTable, usize)>,
-        frozen: Option<&MemTable>,
-        log_at: usize,
-    ) -> std::io::Result<Snapshot> {
-        let live_len = live.map_or(0, |(_, n)| n);
-        let n = live_len + frozen.map_or(0, |f| f.len());
-        // The arena's first block sized to what the build appends: the
-        // keys.
-        let bytes = live.map_or(0, |(m, _)| m.key_bytes()) + frozen.map_or(0, |f| f.key_bytes());
-        let mut snap = Snapshot {
-            live_len,
-            log_at,
-            arena: std::sync::Arc::new(SnapArena::with_capacity(
-                bytes,
-                true,
-                live.map(|(m, _)| m).or(frozen).and_then(|m| m.block_pool()),
-            )),
-            runs: false,
-            bases: Vec::new(),
-            ents: Vec::with_capacity(n),
-            side: Vec::new(),
-            fresh: Vec::new(),
-            filed: 0,
-            bounds: Default::default(),
-        };
-        // The tables in the order the build takes them, the frozen one's
-        // entries first, and the key bytes each will copy.
-        let tables = [
-            (frozen, frozen.map_or(0, |f| f.len())),
-            (live.map(|(m, _)| m), live_len),
-        ];
-        let mut bytes = [0usize; 2];
-        for (t, &(m, upto)) in tables.iter().enumerate() {
-            if let Some(m) = m {
-                bytes[t] = (0..upto).map(|i| m.entry(i).key_len() as usize).sum();
-            }
-        }
+    /// The build itself, over the first `n` entries of one table: all of a
+    /// frozen one's, which are its own snapshot (`frozen_snapshot`), and of
+    /// the live one's as many as the caller reads.
+    pub(super) fn build_over(&self, mem: &MemTable, n: usize) -> std::io::Result<Snapshot> {
         self.shared
             .snap_lean_builds
             .fetch_add(1, AtomicOrdering::Relaxed);
-        // One offset a key, in the arena's order, the frozen table's
-        // keys and then the live one's, each table's back to back in
-        // a reservation of its own as the radix build copies them; a
-        // key's length is the next offset less its own.
-        let mut offs: Vec<u32> = Vec::with_capacity(n + 1);
-        let mut recs: Vec<(u64, u64, u32)> = Vec::with_capacity(n);
-        let mut ends: Vec<(usize, u32)> = Vec::with_capacity(2);
-        // Both tables' reservations made ahead of the copy, so a block the
-        // arena is refused is answered before any key is copied and the
-        // copy's loop asks nothing of it.
-        let mut rooms: [Option<(u32, &mut [u8])>; 2] = [None, None];
-        for (t, &(m, _)) in tables.iter().enumerate() {
-            if m.is_some() {
-                rooms[t] = Some(snap.arena.reserve_bytes(bytes[t])?);
-            }
-        }
-        for (t, &(m, upto)) in tables.iter().enumerate() {
-            let Some(m) = m else { continue };
-            let (mut at, mut room) = rooms[t].take().expect("reserved above");
-            for i in 0..upto {
-                let e = m.entry(i);
-                let k = m.key_at(e.key_off, e.key_len());
-                let (a, b) = key_prefix(k);
-                recs.push((a, b, offs.len() as u32));
-                let (head, rest) = std::mem::take(&mut room).split_at_mut(k.len());
-                head.copy_from_slice(k);
-                room = rest;
-                offs.push(at);
-                at += k.len() as u32;
-            }
-            ends.push((offs.len(), at));
-        }
-        // A key's place: its offset, its length to the next offset or
-        // to its table's end, and its slot in its table.
-        let fr_n = tables[0].1;
-        let key_of = |j: usize| -> SnapKey {
-            let off = offs[j];
-            let end = ends
-                .iter()
-                .find(|&&(upto, _)| j + 1 == upto)
-                .map_or_else(|| offs[j + 1], |&(_, end)| end);
-            let (mem, frozen) = if frozen.is_some() && j < fr_n {
-                (u32::MAX, j as u32)
-            } else {
-                let i = if frozen.is_some() { j - fr_n } else { j };
-                (i as u32, u32::MAX)
-            };
-            SnapKey {
-                off,
-                len: end - off,
-                mem,
-                frozen,
-                lrun: NO_RUN,
-                frun: NO_RUN,
-            }
-        };
-        let mut rscratch2: Vec<(u64, u64, u32)> = Vec::new();
-        radix_by_prefix(&mut recs, &mut rscratch2);
-        drop(rscratch2);
-        let arena = &snap.arena;
-        let mut i = 0;
-        while i < recs.len() {
-            let mut j = i + 1;
-            while j < recs.len() && (recs[j].0, recs[j].1) == (recs[i].0, recs[i].1) {
-                j += 1;
-            }
-            if j - i > 1 {
-                recs[i..j].sort_by(|x, y| {
-                    let (kx, ky) = (key_of(x.2 as usize), key_of(y.2 as usize));
-                    arena
-                        .slice(kx.off, kx.len)
-                        .cmp(arena.slice(ky.off, ky.len))
-                        .then(x.2.cmp(&y.2))
-                });
-            }
-            i = j;
-        }
-        let mut last: Option<(u64, u64, u32)> = None;
-        for r in recs {
-            let e = key_of(r.2 as usize);
-            let same = last.is_some_and(|(a, b, len)| {
-                (a, b, len) == (r.0, r.1, e.len)
-                    && (len <= 16
-                        || snap.ents.last().is_some_and(|l| {
-                            snap.arena.slice(l.off, l.len) == snap.arena.slice(e.off, e.len)
-                        }))
-            });
-            snap.push_folded(e, same);
-            last = Some((r.0, r.1, e.len));
-        }
-        Ok(snap)
+        // The arena's first block sized to what the build appends: the
+        // keys.
+        let arena = SnapArena::with_capacity(mem.key_bytes(), true, mem.block_pool());
+        let ents = Snapshot::ordered(&arena, mem, 0..n)?;
+        Ok(Snapshot {
+            arena: std::sync::Arc::new(arena),
+            ents: ents.into(),
+            ..Snapshot::default()
+        })
     }
 
     /// The keys from `from` on, in key order, at most `limit` of them, each

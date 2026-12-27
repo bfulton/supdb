@@ -632,7 +632,7 @@ impl Reader {
                     // Offered to the table, which is final now, for the
                     // seal and every reader after: with every chain, as
                     // the seal's own copy is, or as an order alone.
-                    let cell = if own.runs && own.ents.iter().all(|e| e.frun != NO_RUN) {
+                    let cell = if own.runs && own.ents.iter().all(|e| e.run != NO_RUN) {
                         &live.snaps.copied
                     } else {
                         &live.snaps.sorted
@@ -667,29 +667,6 @@ impl Reader {
         } else {
             s
         };
-        let mut out = Snapshot {
-            arena: s.arena.clone(),
-            runs: s.runs,
-            bases: Vec::new(),
-            ents: Vec::with_capacity(s.ents.len()),
-            log_at: 0,
-            live_len: 0,
-            side: Vec::new(),
-            fresh: Vec::new(),
-            filed: 0,
-            bounds: s.bounds.clone(),
-        };
-        for e in &s.ents {
-            debug_assert_eq!(e.frozen, u32::MAX, "a live snapshot holds no frozen entry");
-            out.ents.push(SnapKey {
-                off: e.off,
-                len: e.len,
-                mem: u32::MAX,
-                frozen: e.mem,
-                lrun: NO_RUN,
-                frun: e.lrun,
-            });
-        }
-        Some(std::sync::Arc::new(out))
+        Some(std::sync::Arc::new(s.of_frozen()))
     }
 }

@@ -39,7 +39,7 @@ fn cut_table(
     let mut record = |at: usize| {
         let (writes, bytes) = match stream {
             Some(s) => {
-                let (n, v) = s.arena.run(s.ents[at].frun);
+                let (n, v) = s.arena.run(s.ents[at].run);
                 (n as usize, v.len())
             }
             None => {
@@ -595,7 +595,7 @@ impl Db {
         // as `run_visible` reads it under `SEE_ALL`.
         let view = SnapView::new(&s.arena);
         let one = |e: &SnapKey| -> Option<&[u8]> {
-            let (n, v) = view.run(e.frun);
+            let (n, v) = view.run(e.run);
             if n != 1 || v.len() < 12 {
                 return None;
             }
@@ -893,7 +893,7 @@ impl Db {
                         jobs_mapped,
                     );
                     for e in h.ents.iter() {
-                        order.push(e.frozen);
+                        order.push(e.slot);
                     }
                     order
                 }
@@ -1128,7 +1128,7 @@ impl Db {
                                 // the flag if there was one, so the segment
                                 // carries the delete forward for the
                                 // sources older than it.
-                                let (n, v) = s.arena.run(e.frun);
+                                let (n, v) = s.arena.run(e.run);
                                 let (range, tomb) = Snapshot::run_visible(n, v, SEE_ALL);
                                 // One value and no tombstone: the record
                                 // laid out once (`SegmentWriter::put_one`).
