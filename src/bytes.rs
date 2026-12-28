@@ -774,23 +774,24 @@ fn spare_for_a_thread() -> std::io::Result<ThreadRoom> {
 #[cfg(not(target_family = "wasm"))]
 fn first_memory() {
     let some = std::alloc::Layout::new::<[u64; 8]>();
-    // SAFETY: a layout of some bytes, given back as it was asked for. Seen by
-    // the compiler as used, which else asks for none.
-    let had = unsafe {
-        let p = std::hint::black_box(std::alloc::alloc(some));
-        if !p.is_null() {
-            std::alloc::dealloc(p, some);
-        }
-        !p.is_null()
-    };
+    // SAFETY: a layout of some bytes, given back below as it was asked for.
+    // Seen by the compiler as used, which else asks for none.
+    let two = [(); 2].map(|()| std::hint::black_box(unsafe { std::alloc::alloc(some) }));
+    // glibc answers a thread it can map no heap for with a mapping apiece,
+    // whose bytes begin sixteen past a page's. Two of a heap never both do.
+    let none = two.map(|p| p.is_null() || (cfg!(target_env = "gnu") && p as usize % 4096 == 16));
+    for p in two.into_iter().filter(|p| !p.is_null()) {
+        // SAFETY: as asked for above.
+        unsafe { std::alloc::dealloc(p, some) };
+    }
     #[cfg(target_os = "linux")]
-    if !had {
+    if none == [true; 2] {
         // Unmapped under the lock: a second thread that finds it gone finds
         // its mappings free.
         drop(SPARE.lock().unwrap_or_else(|e| e.into_inner()).take());
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = had;
+    let _ = none;
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -2503,13 +2504,18 @@ mod tests {
         let wait = std::sync::Arc::new(std::sync::Mutex::new(wait));
         let mut made = Vec::with_capacity(16);
         let mut start = || {
-            let (stood, stands) = std::sync::mpsc::channel::<()>();
+            let (stood, stands) = std::sync::mpsc::channel::<usize>();
             let wait = wait.clone();
             let t = start_thread("supdb-late", THREAD_STACK, move || {
-                stood.send(()).unwrap();
+                let some: Vec<_> = (0..100u64).map(Box::new).collect();
+                // Sixteen past a page's first byte: one mapped apiece, or one
+                // of a heap's in a page of them.
+                let at = some.iter().map(|b| &raw const **b as usize % 4096);
+                stood.send(at.filter(|at| *at == 16).count()).unwrap();
                 let _ = wait.lock().unwrap().recv();
             })?;
-            stands.recv_timeout(SOON).expect("the thread begins");
+            let apart = stands.recv_timeout(SOON).expect("the thread begins");
+            assert!(apart <= 1, "{apart} of 100 mapped apiece: no heap");
             made.push(t);
             std::io::Result::Ok(())
         };

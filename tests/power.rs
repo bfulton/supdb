@@ -8718,7 +8718,12 @@ fn an_open_after_a_close_syncs_nothing_of_the_log() {
 #[test]
 fn an_open_refused_in_its_replay_waits_for_the_sync_beside_it() {
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-    let opts = no_runs(every(1));
+    // One log file, no commit of which a slot covers: an open that needs none
+    // of a damaged file is right to go on.
+    let opts = Options {
+        seal_bytes: 1 << 20,
+        ..no_runs(every(1))
+    };
     let d = scratch("open-refused-waits");
     let mut db = Db::create(&d, opts.clone()).unwrap();
     for c in 0..300 {
