@@ -280,6 +280,7 @@ impl Db {
     fn create_in(dir: &Path, mut opts: Options) -> crate::Result<Db> {
         check_options(&mut opts)?;
         let dir = &std::path::absolute(dir)?;
+        vault::takes_name(dir)?;
         hold_seal_under_recs(&mut opts);
         let starts_random = opts.read_advice.starts_random();
         // Whether something is at `p`; where the system does not say, that,
@@ -585,6 +586,7 @@ impl Db {
                 forms_complete: std::sync::atomic::AtomicBool::new(false),
                 scans: AtomicU64::new(0),
                 forms_bytes: AtomicUsize::new(0),
+                forms_carried: AtomicUsize::new(0),
                 segs,
                 mem: {
                     // Bound by its records as every later table is
@@ -1283,6 +1285,7 @@ impl Db {
     fn open_in(dir: &Path, mut opts: Options) -> crate::Result<Db> {
         check_options(&mut opts)?;
         let dir = &std::path::absolute(dir)?;
+        vault::takes_name(dir)?;
         // No directory: no store, said as an open says it of an empty one,
         // the system's answer under it, before anything asks the directory
         // anything else.
@@ -1629,7 +1632,7 @@ impl Db {
                 listed.sort_unstable();
             }
         }
-        let on_disk: Vec<String> = listed
+        let mut on_disk: Vec<String> = listed
             .iter()
             .filter(|name| matches!(name_kind(name), Some((Named::Segment, _))))
             .cloned()
@@ -1680,8 +1683,15 @@ impl Db {
         }
         // And what it does not name, before the log is replayed, which an
         // open that refuses here would have done for nothing.
+        // The runs a power cut left by the names of their pieces alone have
+        // their temp names again behind it, until the open refuses the store.
+        let mut back = None;
         if held.is_none() {
-            Db::unnamed_refusals(dir, taken, sealed, &live, &on_disk, &listed)?;
+            let lost =
+                Db::unnamed_refusals(dir, taken, slot_fell_back, sealed, &live, &on_disk, &listed)?;
+            if !lost.is_empty() {
+                back = Some(Db::take_back(dir, lost, &mut on_disk, &mut listed)?);
+            }
         }
         // What the replay below would refuse, decided here, before the
         // open removes or writes anything: the log walked dry wherever
@@ -1966,6 +1976,9 @@ impl Db {
         }
         // From here the open removes and writes, and what is nobody's goes
         // first, but for what went ahead of the copies above.
+        if let Some(back) = back {
+            back.keep();
+        }
         if kept.is_empty() {
             vault::remove_temps(dir, nobodys.iter().copied())?;
         }
@@ -2327,14 +2340,12 @@ impl Db {
             // crash kept without the ones before them. Gone before the
             // store takes a write, and durably, since a write could bring
             // the log to such a run's start; unless one says a commit
-            // before it was promised (`runs_left`), which the walk ahead
+            // before it was promised (`run_left`), which the walk ahead
             // asked before anything was removed or written.
-            let mut left = Vec::with_capacity(runs.len());
             for (&start, (id, tmp, chained)) in &runs {
-                let holds = !Db::run_walked(&mut run_walks, *id, tmp)?.is_empty();
-                left.push((start, holds, *chained));
+                let run = Db::run_walked(&mut run_walks, *id, tmp)?;
+                Db::run_left(at, tmp, start, *chained, &run)?;
             }
-            Db::runs_left(at, left.into_iter())?;
             let cut = !runs.is_empty() || !noteless.is_empty();
             for (_, (_, tmp, _)) in std::mem::take(&mut runs) {
                 vault::remove_emptied(&tmp)?;
@@ -2473,7 +2484,7 @@ impl Db {
         // before anything is removed. A file before the slot's place is not
         // read at all: what a header of it names the slot covers, or it is
         // of another history.
-        let mut named = 0u64;
+        let mut named = (0u64, 0u64);
         // The greatest key the replay applies, kept as it goes: every
         // record makes or finds its key's entry, so this is the greatest
         // key the table holds, without the walk of every entry that
@@ -2493,6 +2504,8 @@ impl Db {
         // sequence the first of them there ends below (`Wal::note_heads`).
         #[cfg(feature = "cipher")]
         let mut heads: Vec<(u64, u64)> = Vec::new();
+        #[cfg(feature = "cipher")]
+        let mut moved = None;
         for (i, &id) in wal_ids.iter().enumerate() {
             let walk = Wal::walk_of(place, i.checked_sub(1).map(|b| wal_ids[b]), id, &mut link)?;
             if matches!(walk, LogWalk::Covered) {
@@ -2502,6 +2515,7 @@ impl Db {
                 continue;
             }
             let first = !std::mem::replace(&mut walked, true);
+            let mut says = 0u64;
             #[cfg(feature = "cipher")]
             let had = filled.len();
             let (next, valid, ended) = Wal::replay(
@@ -2511,7 +2525,7 @@ impl Db {
                 if held.is_some() { sealed } else { from },
                 first,
                 walk.place(),
-                Some(&mut named),
+                Some(&mut says),
                 &mut link,
                 &batch_bytes,
                 |kind, seq, k, v| {
@@ -2574,6 +2588,7 @@ impl Db {
                 &mut run_held,
             )?;
             links.push(link);
+            named = named.max((says, id));
             if let Some(e) = refused.take() {
                 return Err(crate::Error::from(e));
             }
@@ -2584,6 +2599,18 @@ impl Db {
                 // to be read.
                 if !matches!(walk, LogWalk::From(_)) {
                     heads.push((id, end));
+                }
+            }
+            // The slot's place moved past the records behind it that the slot
+            // covers. The file after this one follows the last of them, so a
+            // slot that lets this file go can say that file's head only where
+            // the place is behind them (`vault::Places::of_slot`). It is as
+            // little exact as it was, since a cut may have taken others.
+            #[cfg(feature = "cipher")]
+            if let (LogWalk::From(mut p), Some(after)) = (walk, link) {
+                if let Some(at) = after.covered {
+                    (p.at, p.tag) = (at, after.link);
+                    moved = Some((from, p));
                 }
             }
             // A file the log ended at answers no frame of its own applied
@@ -2600,7 +2627,8 @@ impl Db {
                 // The files past where the log ended, which no replay
                 // reads: their headers by a view of their own.
                 for &later in &wal_ids[i + 1..] {
-                    named = named.max(Wal::durable_named(&Db::wal_path(dir, later), later)?);
+                    let says = Wal::durable_named(&Db::wal_path(dir, later), later)?;
+                    named = named.max((says, later));
                 }
                 break;
             }
@@ -2609,7 +2637,7 @@ impl Db {
             // The runs taken after the log's last frame.
             from = run_held(from, u64::MAX)?;
         }
-        if named > from {
+        if named.0 > from {
             return Err(crate::Error::from(Wal::named_past(named, from)));
         }
         // A store behind the mark the caller holds, where no walk ahead of
@@ -2661,6 +2689,10 @@ impl Db {
         // of this layout may be written before it, which a build of that
         // release passes over or refuses.
         if let Some(v) = vault::under(dir) {
+            #[cfg(feature = "cipher")]
+            if let Some((seq, p)) = moved {
+                v.note_place(seq, p);
+            }
             v.finish_open()?;
         }
         // After the replay, whose refusals leave every file as found, and
@@ -2881,14 +2913,16 @@ impl Db {
         // memtable and the memtable is not durable. They retire at the
         // next seal, when a named segment covers them; each with the
         // sequence its records end below, which a slot covers before it
-        // says the file is not needed.
+        // says the file is not needed, and the file listed after it, which
+        // the slot says instead.
         let retiring: Vec<RetiringWal> = wal_ids
             .iter()
             .zip(&file_ends)
+            .zip(wal_ids.iter().skip(1))
             .rev()
-            .skip(1)
-            .map(|(&id, &end)| RetiringWal {
+            .map(|((&id, &end), &next)| RetiringWal {
                 path: Db::wal_path(dir, id),
+                next,
                 end,
                 found: true,
             })
@@ -2911,19 +2945,17 @@ impl Db {
         let keep_tail = KEEP_TAIL.with(|k| k.get());
         #[cfg(not(test))]
         let keep_tail = 0u8;
-        if let Ok(len) = vault::len(&wal_path) {
-            if len > valid_len && keep_tail == 0 {
-                let f = match &live_file {
-                    Some(f) => f,
-                    None => &vault::open_write(&wal_path)?,
-                };
-                f.set_len(valid_len)?;
-                wal_opened.push((wal_id, f.sync_data().map(|()| valid_len)?));
-                cut = true;
-                if applied.get(live_wal) == Some(&true) && !log_synced.contains(&wal_id) {
-                    vault::sync_dir(dir)?;
-                    open_synced.push(".".into());
-                }
+        if log_len(&wal_path)? > valid_len && keep_tail == 0 {
+            let f = match &live_file {
+                Some(f) => f,
+                None => &vault::open_write(&wal_path)?,
+            };
+            f.set_len(valid_len)?;
+            wal_opened.push((wal_id, f.sync_data().map(|()| valid_len)?));
+            cut = true;
+            if applied.get(live_wal) == Some(&true) && !log_synced.contains(&wal_id) {
+                vault::sync_dir(dir)?;
+                open_synced.push(".".into());
             }
         }
         // The live file ends where its walk did, and a cut that put its end
@@ -3048,6 +3080,7 @@ impl Db {
             forms_complete: std::sync::atomic::AtomicBool::new(false),
             scans: AtomicU64::new(0),
             forms_bytes: AtomicUsize::new(0),
+            forms_carried: AtomicUsize::new(0),
             segs,
             mem: tables[0].0.clone(),
             frozen: Vec::new(),

@@ -120,6 +120,10 @@ supdb::db::zlz4::
 @supdb::db::Readers::pins_walk
 @supdb::db::Db::settle
 @supdb::db::MemTable::census
+# The bodies of the store's threads, which stand in the frame that starts them:
+# their loops' turns and the waits between them. The standard library's frame,
+# where they stood before, was held to nothing in a probe with no toggle.
+@supdb::bytes::start_thread
 # Noise (`~path BOUND`, instructions an operation), for the functions whose
 # counts move between two runs of one build: each the most it was measured to
 # move in self-checks of its probe, three times over and rounded up where the
@@ -1549,3 +1553,46 @@ scan_at_probe::scans
 # more: what the memory copies are of, by their callers. The landing they are
 # in counts 10,017 fewer.
 +land_many: __memcpy_avx_unaligned_erms 29.2
+# A store's threads start by the system's call (`bytes::start_thread`), and the
+# process keeps spare mappings for one that begins where the kernel has none
+# left, which the standard library's start ends the process for. A start and
+# its join count fewer than the standard library's, which are no function of
+# the engine's and are held to nothing: these are what stands in their place,
+# once a thread.
++load_buffered: supdb::bytes::start_boxed 0.016
++load_buffered: supdb::bytes::start_boxed::run 0.0162 adds
++load_buffered: supdb::bytes::spare_for_a_thread 0.0101
++load_buffered: supdb::bytes::ThreadHandle::join 0.0187
++load_buffered: supdb::bytes::ThreadWaker::stands 0.016
++commit_durable: supdb::db::StoreThread::spawn 0.0008
++commit_durable: supdb::bytes::start_boxed 0.00107
++commit_durable: supdb::bytes::spare_for_a_thread 0.00067
++merge: supdb::bytes::start_boxed::run 0.0107
++land: supdb::bytes::start_boxed 0.0054
++land: supdb::bytes::spare_for_a_thread 0.0034
++land: supdb::bytes::ThreadHandle::join 0.0065
++land: alloc::sync::Arc::drop_slow (over the engine) 0.0022 adds
++land_many: supdb::bytes::start_boxed 0.0107
++land_many: supdb::bytes::spare_for_a_thread 0.0067
++land_many: supdb::bytes::ThreadHandle::join 0.0129
++land_many: alloc::sync::Arc::drop_slow (over the engine) 0.0044 adds
+# A landing marks each segment that leaves (`Seg::left`), so that what replaced
+# states hold is counted once.
++land_many: core::iter::adapters::cloned::Cloned::next (over the engine) 1.01
+# How the compiler lays out what several changes make together: each of them
+# counted level alone, and the instructions move both ways within each function,
+# to one a scan, 0.5% of a block's copy, 1.7% of a landing's publish over many
+# partitions and 12 a call of `settle_due`, whose source is as it was.
++scan,scan_long: supdb::db::Reader::scan_blocks 1 adds
++land: supdb::db::BuildCtx::copy_block 0.367 adds
++land_many: supdb::db::BuildCtx::copy_block 0.746 adds
++land_many: supdb::db::BuildCtx::deltas_for 0.0078 adds
++land_many: supdb::db::Maint::publish_segs_with 0.278 adds
++land: supdb::db::Reader::settle_due 0.00107
+# The seal's loop, whose source is as it was, keeps one value more on the stack:
+# by instruction three loads and a store of it a key more, and no compare, branch
+# or call. The stream's hash is laid out anew, 0.13% of its count.
++seal: seal_probe::seal 3.01
++load_durable,load_buffered,commit_buffered: supdb::db::AlignedWriter::stream_hash 0.0324
++commit_durable: supdb::db::AlignedWriter::stream_hash 0.0324 adds
++merge: supdb::db::AlignedWriter::stream_hash 0.0152

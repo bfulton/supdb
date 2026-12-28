@@ -638,7 +638,7 @@ impl ZFinish {
         let (trace, epoch, label) = (self.trace, self.epoch, name.to_string());
         // The slot given back once, wherever the closure is dropped: after
         // the job's return, through its unwind, or unrun where the spawn
-        // fails, std dropping the closure it could not start
+        // fails, which drops the closure it could not start
         // (`ZFinishEnd`).
         let ended = ZFinishEnd {
             shared: shared.clone(),
@@ -895,8 +895,8 @@ pub(super) fn z_finish_wait_slow(shared: &Shared) {
 /// What the builder's thread is running: a build, or a warm of an attached
 /// form file (`Options::zpages_warm`).
 pub(super) enum ZJob {
-    Build(std::thread::JoinHandle<Result<zfile::Outcome>>),
-    Warm(std::thread::JoinHandle<Result<zfile::Warm>>),
+    Build(crate::bytes::ThreadHandle<Result<zfile::Outcome>>),
+    Warm(crate::bytes::ThreadHandle<Result<zfile::Warm>>),
 }
 
 impl ZJob {
@@ -1320,6 +1320,11 @@ pub(super) struct Seg {
     /// them; for a segment that recorded none, two thirds of its file,
     /// the ratio `seal_threshold` is calibrated at.
     pub(super) data: u64,
+    /// Set by the landing of the merge that replaces it, ahead of its
+    /// publish: its file goes with the last state that holds it, and is
+    /// counted with the first of them that is handed over to be freed, which
+    /// takes this (`State::kept_alone`).
+    pub(super) left: std::sync::atomic::AtomicBool,
     /// The epoch the segment was opened at, before any state named it,
     /// where a landing says so (`Maint::count_install`) or a return to the
     /// plain mapping does (`Maint::key_check_return`), and zero where the

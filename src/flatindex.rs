@@ -2472,7 +2472,9 @@ fn on_threads<T: Send>(parts: Vec<T>, work: impl Fn(T) + Sync) {
             let builder = std::thread::Builder::new();
             #[cfg(test)]
             let builder = refused_thread::builder(builder, i);
-            if builder.spawn_scoped(sc, move || run(i)).is_err() {
+            let room = crate::bytes::room_for_a_thread();
+            let made = room.and_then(|r| builder.spawn_scoped(sc, r.then(move || run(i))));
+            if made.is_err() {
                 run(i);
             }
         }
@@ -3552,14 +3554,6 @@ impl FlatIndex {
         None
     }
 
-    /// The word that publishes a directory: which buffer, and how many keys.
-    pub fn dir_state(at: usize, nkeys: usize) -> u64 {
-        ((at as u64) << 32) | nkeys as u64
-    }
-
-    /// Byte offset of the publish word within the section.
-    pub const DIR_STATE_AT: usize = 152;
-
     /// The record at `rank` in key order, for a caller that asks the extents
     /// alone.
     pub fn at<'a, S: Sect<'a>>(&self, sec: S, rank: usize) -> Option<(&'a [u8], Exts<'a>)> {
@@ -3892,9 +3886,6 @@ impl FlatIndex {
         self.bump = end;
         Some((at, rel))
     }
-
-    /// The header word holding the bump cursor, so the writer can publish it.
-    pub const BUMP_AT: usize = 112;
 
     /// The fence key at entry `i`, borrowed from the blob.
     fn fence_key<'a, S: Sect<'a>>(&self, sec: S, i: usize) -> Option<&'a [u8]> {

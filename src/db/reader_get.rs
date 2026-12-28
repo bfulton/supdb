@@ -3813,7 +3813,11 @@ impl Reader {
             #[cfg(debug_assertions)]
             self.fs().asked_segs.set(self.fs().asked_segs.get() + 1);
             let raw = seg.raw();
-            let n = end.map_or(seg.blob.keys(), |e| raw.seek(e)) - raw.seek(from);
+            // `end` is no key before `from` in a file as it was written. One
+            // whose keys are out of their order, which a store under
+            // `KeyCheck::Never` does not find, asks for nothing.
+            let to = end.map_or(seg.blob.keys(), |e| raw.seek(e));
+            let n = to.saturating_sub(raw.seek(from));
             if n > 0 {
                 asked += raw.prefetch_scan(from, n).unwrap_or(0);
             }
@@ -4048,7 +4052,9 @@ impl Reader {
         if Reader::apart(raw) {
             bytes += raw.apart_bytes(rank, end, keys, SCAN_REST_BYTES)?;
             debug_assert!(
-                bytes > SCAN_REST_BYTES || bytes >= Reader::records_bytes_each(raw, rank, end),
+                crate::bytes::misread()
+                    || bytes > SCAN_REST_BYTES
+                    || bytes >= Reader::records_bytes_each(raw, rank, end),
                 "a segment's values lie out of key order"
             );
         }
@@ -4350,7 +4356,7 @@ impl Reader {
         // store of three million keys, half a microsecond of a far scan's
         // three, for a number nothing read.
         if use_cache {
-            let seen = self.scan_blocks(from, limit, unsealed, &mut f)?;
+            let seen = self.scan_blocks::<F, false>(from, limit, unsealed, &mut f)?;
             self.note_walked(seen);
             // A walk that stopped at a window cut short of its sources says
             // so in its count's top bit (`WALK_CUT`), which no count of keys

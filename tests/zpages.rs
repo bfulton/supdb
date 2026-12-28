@@ -5310,6 +5310,13 @@ fn point_reads_are_read_around_while_the_page_cache_has_room_for_their_files() {
             let keys: Vec<Vec<u8>> = (0..n).map(spaced_key).collect();
             let compact = drive_to(&db, &r, &keys, &inject, &mut 0, 640, 1, 3, 400);
             assert!(compact, "premise: {:?}", db.zpage_counts());
+            // The form serves once half its files are there and the rest of
+            // the records are in memory: the last files come after it.
+            assert!(
+                tick_until_built(&db, all_served),
+                "{what}: every file attached: {:?}",
+                db.zpage_counts()
+            );
         }
         let suffix = if form { ".zpg" } else { ".sup" };
         let files: Vec<PathBuf> = common::store_paths(&dir)
@@ -10607,6 +10614,8 @@ fn a_partition_asked_for_or_released_raw_is_not_dropped_again() {
         (1, 0, c0.raw_redrops),
         "{what}: asked for, a step short of the second: {c:?}"
     );
+    // The looks' clock is the test's and the ask's read is the device's.
+    common::wait_for("the raw pages asked for are in", || db.zpage_hot_asks_in());
     // The second is up: every served partition's index goes but the one
     // asked for, which the looks after find released.
     for _ in 0..25 {
@@ -19660,6 +19669,9 @@ fn a_settle_asks_no_form_file_back_of_a_partition_served_raw() {
         common::wait_for("the rewarm's asks answered", || {
             files.iter().all(|f| cached(f) > 0)
         });
+        // To the last page: one still on its way is left by the release's
+        // drop, and comes in after it.
+        files.iter().for_each(common::reads_landed);
     };
     // Both looks in turn: every file asked for before two are released, and
     // one that serves asked for after.

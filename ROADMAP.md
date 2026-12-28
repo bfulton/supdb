@@ -253,12 +253,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **Where the factor over RocksDB comes from.** At a million keys in memory
   Supdb's point reads on one thread run at 5.8 times RocksDB's rate, its scans at
   8.7 and mix E with adjacent hot keys at about a hundred times
-  (`bench/runs/full/20261219T134122Z-4c44eb6.json`), and nothing accounts for it.
-  Done when `docs/measurements.md` gives a point read, a scan of a hundred and a
-  scan inside mix E, for Supdb, LMDB and RocksDB, in instructions, simulated
-  misses, sorted runs visited, keys stepped over and bytes copied
-  (`bench/examples/read_cost.rs` runs each alone), and says whether the parts
-  give the measured ratio.
+  (`bench/runs/full/20261219T134122Z-4c44eb6.json`). The instructions, the
+  misses and the keys RocksDB steps over are
+  [counted](docs/measurements.md#beside-rocksdb-and-lmdb-in-memory), and give
+  each factor's direction and not its size. Done when the bytes each engine
+  copies stand beside them (`bench/examples/read_cost.rs` runs each read
+  alone), and the parts give the measured ratio or the text says what is left.
 - **A row from one dedicated machine.** The rows come from virtual machines of
   three CPU models, with no hardware counters and no more than three reader
   threads. Most of their stores in memory are smaller than the host's shared
@@ -351,6 +351,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   reach the cache's room unannounced, and a run of the lag sweep was killed
   once at ten million keys under 1.25 GiB. Done when ten sittings of the sweep
   and the mixes kill nothing at three and ten million keys under both bounds.
+- **A store under a cipher at rest.** The thread behind its cache wakes fifty
+  times a second and looks at the memory in five of them, whether or not the
+  store is used, so a process's idle time grows with the stores it keeps open.
+  Done when a store at rest costs none, and its cache still gives way within a
+  fiftieth of a second to memory the process takes elsewhere, and to its own
+  fills.
 - **A scan under a cipher beside an unmerged piece that holds a deleted key.**
   Where such a piece holds more records than a scan may pass between two rests,
   every scan goes through the merge that counts what it passes
@@ -583,8 +589,8 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   tables are cut at the floor of 1 MiB, the pieces pile up, the scan over them
   is longer and holds more, and a commit waits on the seals: with 128 MiB stated
   and no limit on the group the longest was 2.4 to 11.0 s over six runs, past 3
-  s in five (`bench/examples/beside_scans.rs load 3000000 3 128 DIR`, at the
-  commit that adds this item). In the second load below, with 128 stated, all
+  s in five (`bench/examples/beside_scans.rs load 3000000 3 128 DIR`, at
+  `f41445e5b`). In the second load below, with 128 stated, all
   130 commits over 200 ms of twelve runs waited for a seal to land, the longest
   0.73 s, by stacks sampled with a program that is not in this tree (at
   `bab8981e4`); what the seal waits for was not sampled. The term cannot simply
@@ -998,6 +1004,18 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   clock decides, since instructions told little of what it read. Done when it is
   faster than today's walk at one value a key and no slower at two and at eight,
   which `lag` does not write and which need a pass of their own.
+- **A scan that starts among deleted keys.** It steps over every key deleted
+  since the last seal, again at each scan: in `Reader::scan_partitions` where
+  nothing is sealed, and over a wide block after each commit where something is.
+  A job queue, whose first keys are always the deleted ones, pays it at every
+  take. To try: a seal the scans have paid for. A scan counts the keys it stepped
+  over that had no value, on the handle's own line; the writer adds the counts up
+  at a commit; and a seal is due once stepping over them has cost what the seal
+  and its part of a partition's rewrite would. A scan that meets no deleted key
+  must run no instruction more. Done when a queue of 100 jobs beside a million
+  other keys, scanned for its first after every 100 takes, answers in under 1 ms
+  throughout 100,000 takes, with no load and no mix slower. The queue needs a
+  probe of its own under `bench/examples`.
 - **The first scan after a burst.** It waits for the upkeep pass in flight and
   settles what the thread trailed by. Done when it costs what the scans behind
   it do, in memory and under both bounds, with no burst slower. Design:
@@ -1162,6 +1180,22 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   pointer for the form of every block, empty or not (`State::forms`), and a scan
   whose callback is slow keeps every state replaced while it runs. Done when a
   replaced state with no forms holds no slots for them.
+- **A settle with nothing to settle.** Each `settle` asks the kernel which pages
+  of every segment's files it holds (`Maint::z_raw_settle`), whether or not
+  anything changed since the last. On a store of 100-byte values already
+  settled, a call takes 0.07 ms at ten thousand keys, 0.9 ms at a million and
+  2.6 ms at three million, where it makes 26 `mincore` calls over 455 MB (at
+  `a7e3696de`, two hundred calls in a row). Done when a second settle's price
+  does not follow the bytes stored.
+- **A commit to a key of many small values, beside a scan.** The upkeep thread
+  brings the scanned block up to date after each commit, and goes over every
+  value of the key where one was added (`Reader::patch_block`,
+  `BuildCtx::deltas_for`). With 20,000 values of eight bytes on one key, a
+  commit a millisecond that adds one more and a thread that scans the hundred
+  keys around it, the upkeep spends 260 to 440 us a commit, against 80 to 100
+  where the value goes to the key beside it. At 2,000 values it is 110 to 125,
+  and from 40,000 on no more than the neighbour's (at `a7e3696de`, two to four
+  seconds each). Done when the upkeep's work follows what the commit added.
 
 ### Performance past memory
 
@@ -1276,13 +1310,22 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   leave clean pages over the page budget until the kernel takes them. The
   rewarm's look (`Maint::z_rewarm_look`) counts what an ask is still reading
   in as absent, and finds that much more room than there is. The drop of a
-  partition's records for its form file (`zfile::swap_ahead`) passes by those
-  still being read. A drop of a range passes by a run of pages the cache holds
+  partition's records for its form file (`zfile::swap_ahead`), and of a form
+  file for its records (`ZFile::drop_cache`), passes by those still being
+  read. A drop of a range passes by a run of pages the cache holds
   as one across the range's edge, at most 2 MiB at each: for a small partition
   all of it (`a_file_held_in_one_run_with_its_neighbours_is_put_out` in
   `tests/zpages.rs`). No drop is repeated without end (`DROP_ASKS`,
   `REDROP_ASKS`). Done when the look counts what is on its way, and a count
   under a bound says whether what the drops leave is worth taking.
+- **Four tests of a settle want a disk that keeps answering.** A settle's wait
+  for the files it asked for ends at ten looks, 20 ms apart, that find no page
+  more (`ASK_JOIN_STALLS`), and the tests that it returns with them back
+  (`a_settle_maps_the_raw_files_it_asked_back`,
+  `the_crossing_asks_for_what_the_budget_holds` and two beside them in
+  `tests/zpages.rs`) fail where the disk gives nothing for as long: here with
+  the engine's reads held to 0.7 MB a second, on no hosted machine yet. Done
+  when the test moves the looks (`ZInject`) and not the disk.
 - **The free lists count against a stated memory.** Beside handles that scan, a
   store of a stated memory holds up to its half again and more in the
   allocator's free lists between two trims: 250 MiB resident for 128 stated, 78
@@ -1447,9 +1490,14 @@ Work on what holds the engine, not on the engine itself.
 - **A machine that times one build's sync apart from the other's.** One hosted
   machine took longer for the writer's sync of an ordered run in one build than
   in the other, in every run of three tests, the calls on the file being the
-  same in both. It has not come again, and no build has been read against itself
-  on such a machine. Done when a duet that meets one says whether the machine or
-  the build does it, by a second process of the base in the same runs.
+  same in both. Another read the shuffled load of `supdb-ingest:load:30000` 15.0%
+  slower over 40 runs and 10.5% over 12 more, its CPU level, for `f703cb943`
+  against `84e2f1306`. Both make the same calls to the device there (`strace -f
+  -c`), and twelve machines after it, three of that processor, read from 4.5%
+  slower to 8.3% faster (`pair.yml` at `405408c15`, its `base` `84e2f1306`). No
+  build has been read against itself on such a machine. Done when a duet that
+  meets one says whether the machine or the build does it, and `main` is not red
+  for a machine.
 - **What a duet cannot time.** `perf` runs both builds on one CPU ([The
   duet](bench/DESIGN.md#the-duet)), so nothing fails a merge that slows
   threads that contend, readers beside a writer, a cold read, a cold open or a

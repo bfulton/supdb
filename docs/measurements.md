@@ -625,8 +625,8 @@ controller does not change a file it serves.
 Once a form serves a partition its raw file and ordered index are dropped from
 the page cache (`Options::zpages_drop_raw`), and the index again a second later
 (`Options::zpages_drop_again`), since it is written unsynced and a dirty page
-does not go. A drop that finds pages
-still dirty by the kernel's count is owed again, six times at most.
+does not go. A drop that finds pages still dirty by the kernel's count is owed
+again, six times at most.
 
 - The drop frees 123 MiB beside a form of 373, and reads the read pass
   1.07-1.10x. `pair.sh supdb-cache64tofitzpages A 5000000 --reps 5 --bound

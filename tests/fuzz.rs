@@ -7170,13 +7170,13 @@ fn early_store(
             if std::thread::current().id() == writer {
                 return;
             }
-            let thread = std::thread::current();
+            let thread = common::panics::on();
             let segment = p.extension().is_some_and(|e| e == "sup" || e == "tmp");
             // The segment is an envelope under a cipher, and in the data file
             // of a store in one file.
             let one = one_file_on() && w == "fdatasync";
-            let seal = thread.name() == Some("supdb-seal") && (one || w == "fsync");
-            let names = names_too && thread.name() == Some("supdb-names");
+            let seal = thread.as_deref() == Some("supdb-seal") && (one || w == "fsync");
+            let names = names_too && thread.as_deref() == Some("supdb-names");
             if (segment && w == "fsync") || seal || names {
                 hold.wait();
             }

@@ -77,8 +77,9 @@ nothing.
 If it changes the engine and the suite together, say in the description what
 moved and why.
 
-`dev` is the edit loop: the unit tests, which fail past a minute. Every push
-to a request runs `ci`, which holds all that `dev` does and gates the merge.
+`dev` is the edit loop: the unit tests, in two parts that each fail past a
+minute. Every push to a request runs `ci`, which holds all that `dev` does and
+gates the merge.
 A job of it past twenty minutes fails, and the timing job past thirty, twenty
 of them measuring. Each merge to `main` runs `main`:
 every platform, every shape a store is kept in, the race checkers, the long

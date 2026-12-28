@@ -58,6 +58,37 @@ fn said(r: std::thread::Result<()>) -> String {
         .expect("its words")
 }
 
+/// A panic on a thread the store makes is known for a store's, by the name
+/// the system has for it, in a scope or out of one.
+#[test]
+fn a_thread_of_the_stores_is_known_by_its_name() {
+    let known = || {
+        let on = super::panics::on();
+        assert!(super::panics::fails(
+            on.as_deref(),
+            "a check of the store's"
+        ));
+        on.unwrap()
+    };
+    assert_eq!(
+        thread_named("supdb-merge")
+            .spawn(known)
+            .unwrap()
+            .join()
+            .unwrap(),
+        "supdb-merge"
+    );
+    std::thread::scope(|s| {
+        let t = thread_named("supdb-open").spawn_scoped(s, known).unwrap();
+        assert_eq!(t.join().unwrap(), "supdb-open");
+    });
+    let here = super::panics::on();
+    assert!(!super::panics::fails(
+        here.as_deref(),
+        "a check of the test's"
+    ));
+}
+
 /// `f` with an end: a store that waits for good on a thread that is gone
 /// fails the test.
 fn ends<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {

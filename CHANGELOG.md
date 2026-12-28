@@ -116,6 +116,9 @@ the open, and refuses a newer one by its version.
   filesystem without hard links a range is merged where it would have been
   promoted.
 - A block that cannot be read fails the scan that reads it, and no commit.
+- A panic of the caller's `Aead` or `KeyWrap` is an error of the store's call,
+  with the panic's words. One in `decrypt` closes the store to use until it is
+  opened again, as a tag that does not match does. 0.1.0 let it unwind.
 - A cursor answers a store's damage at the page that met it, where it handed
   the page over.
 - An open refuses a store where a segment's last key does not read, under every
@@ -190,6 +193,9 @@ the open, and refuses a newer one by its version.
   `blob.key_hash().map(|h| h.hash(key))`. A segment written now is hashed under a
   seed of its own, so the number `flatindex::key_hash` gives finds none of its
   keys; passing one no longer compiles.
+- A scan that starts among keys deleted since the last seal, beside sealed ones,
+  goes over them in ever wider steps. A scan for one key began again at each of
+  them in 0.1.0. What it takes still grows with their count.
 
 ### Removed or renamed
 
@@ -225,6 +231,13 @@ the open, and refuses a newer one by its version.
 
 ### Fixed
 
+- A power cut can keep the name of a log file and lose the one before it, where
+  no sync had covered either. The store opened, and once the file before the
+  gap was retired no open took it again, though every record was there. Each
+  open now takes it.
+- An open after a power cut that kept the later of the two names a run of ordered
+  ingest had, and lost the first, takes the run by it, where it refused the store.
+  So under `SyncPolicy::EveryN` and `Explicit`, where no sync had covered either.
 - An open passes over a log file that a power cut left empty, where it refused
   the store.
 - A container's memory limit is found where the container sees its group at
@@ -235,6 +248,9 @@ the open, and refuses a newer one by its version.
 - A read made while its thread ends answers, where it ended the process.
 - An error at the limit of open files or of memory mappings names the limit and
   what raises it.
+- A thread the system does not start is an error that names the thread and the
+  limits there are. Where a process had almost no memory mappings left, a create
+  or an open could end it as the thread began; the thread is refused instead.
 - A scan through a reader handle beside a writer sees every committed key and its
   newest values. Under the default options it could leave keys out, or hand over
   the values they replaced, with no error; point reads were right.
@@ -270,6 +286,10 @@ the open, and refuses a newer one by its version.
   refuses the store with every file in place. After such a crash the open takes
   as long as reading that merge's output does; any other is as it was. Under
   `KeyCheck::Never` nothing is read first.
+- An open past a damaged manifest slot that cannot read a segment the older slot
+  does not name answers the error and leaves every file in place. At the limit of
+  open files, or where the device failed the read, it took the segment for one
+  left over from a crash and removed it, with the one copy of its records.
 - A key whose inline value is longer than 16 MiB, with `Options::inline_bytes`
   raised that far, reads back from a store under a cipher, where it read as
   absent.

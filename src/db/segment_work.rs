@@ -14,8 +14,8 @@ pub(super) enum MaintHome {
 /// The segment work's own thread, and the channel its jobs go down.
 pub(super) struct MaintAway {
     pub(super) tx: Option<std::sync::mpsc::Sender<MaintJob>>,
-    pub(super) thread: Option<std::thread::Thread>,
-    pub(super) handle: Option<std::thread::JoinHandle<()>>,
+    pub(super) thread: Option<crate::bytes::ThreadWaker>,
+    pub(super) handle: Option<crate::bytes::ThreadHandle<()>>,
 }
 
 impl MaintAway {
@@ -50,7 +50,7 @@ pub(super) struct SealReadable {
     pub(super) blocks_sum: std::sync::Arc<std::sync::OnceLock<u32>>,
     /// Every sync of the named segments has returned `Ok`.
     pub(super) synced: std::sync::atomic::AtomicBool,
-    pub(super) wake: Option<std::thread::Thread>,
+    pub(super) wake: Option<crate::bytes::ThreadWaker>,
     /// The seal's job has returned or unwound: set on its thread, then
     /// the waits woken (`SealEnd`). Its handle reads finished only after
     /// the thread's exit, which a wake made from the thread precedes, so
@@ -91,13 +91,13 @@ impl SealReadable {
 pub(super) type SealThread = Box<dyn FnOnce() -> Result<Vec<String>> + Send + 'static>;
 
 /// A seal's thread, as `Db::spawn_seal` starts it and the landing joins it.
-pub(super) type SealHandle = std::thread::JoinHandle<Result<Vec<String>>>;
+pub(super) type SealHandle = crate::bytes::ThreadHandle<Result<Vec<String>>>;
 
 /// A merge's job, boxed where it is built, for `Db::spawn_merge`.
 pub(super) type MergeThread = Box<dyn FnOnce() -> Result<MergeOut> + Send + 'static>;
 
 /// A merge's thread, as `Db::spawn_merge` starts it and its landing joins it.
-pub(super) type MergeHandle = std::thread::JoinHandle<Result<MergeOut>>;
+pub(super) type MergeHandle = crate::bytes::ThreadHandle<Result<MergeOut>>;
 
 /// A seal thread's end, returned or unwound, said where it is dropped:
 /// `SealReadable::ended` set, then the segment work's thread and the
@@ -338,9 +338,68 @@ impl LifeJob {
 /// A thread of the store's to be made, under its name: `supdb-` and what it
 /// does, by which the door (`vault::counted`) and a test run that watches
 /// for panics (`src/db/tests/panics.rs`) know it for a store's.
-pub(super) fn thread_named(name: &str) -> std::thread::Builder {
+pub(super) fn thread_named(name: &'static str) -> StoreThread {
     debug_assert!(name.starts_with("supdb-"), "a store's thread named {name}");
-    std::thread::Builder::new().name(name.into())
+    StoreThread {
+        name,
+        stack: crate::bytes::THREAD_STACK,
+    }
+}
+
+/// `thread_named`'s. A refusal names the thread.
+pub(super) struct StoreThread {
+    name: &'static str,
+    stack: usize,
+}
+
+impl StoreThread {
+    /// A test's: a stack no address space holds, so that the kernel refuses
+    /// the start.
+    #[cfg(test)]
+    pub(super) fn stack_size(mut self, bytes: usize) -> StoreThread {
+        self.stack = bytes;
+        self
+    }
+
+    /// The thread, running `body` (`bytes::start_thread`).
+    pub(super) fn spawn<T: Send + 'static>(
+        self,
+        body: impl FnOnce() -> T + Send + 'static,
+    ) -> std::io::Result<crate::bytes::ThreadHandle<T>> {
+        crate::bytes::start_thread(self.name, self.stack, body)
+            .map_err(|e| not_started(self.name, &e))
+    }
+
+    /// The thread in a scope, which is the standard library's to make.
+    pub(super) fn spawn_scoped<'s, T: Send + 's>(
+        self,
+        s: &'s std::thread::Scope<'s, '_>,
+        body: impl FnOnce() -> T + Send + 's,
+    ) -> std::io::Result<std::thread::ScopedJoinHandle<'s, T>> {
+        let b = std::thread::Builder::new().name(self.name.into());
+        let b = b.stack_size(self.stack);
+        crate::bytes::room_for_a_thread()
+            .and_then(|room| b.spawn_scoped(s, room.then(body)))
+            .map_err(|e| not_started(self.name, &e))
+    }
+}
+
+/// The refusal of a thread's start, by the thread's name and, where the
+/// system's code says one was met and not which, the limits there are.
+#[cold]
+#[inline(never)]
+fn not_started(name: &str, e: &std::io::Error) -> std::io::Error {
+    let limits = match e.kind() {
+        std::io::ErrorKind::WouldBlock => {
+            "; the limits are the user's (`ulimit -u`), the container's (`pids.max`), the memory \
+             for its stack and the process's mappings (`vm.max_map_count`)"
+        }
+        _ => "",
+    };
+    vault::reworded(
+        e,
+        format!("the system starts no thread {name}: {e}{limits}"),
+    )
 }
 
 impl Life {
@@ -367,9 +426,9 @@ impl Life {
     /// (`tests/source.rs`).
     pub(super) fn thread<R: Send + 'static>(
         self: &std::sync::Arc<Life>,
-        builder: std::thread::Builder,
+        builder: StoreThread,
         body: impl FnOnce() -> R + Send + 'static,
-    ) -> std::io::Result<std::thread::JoinHandle<R>> {
+    ) -> std::io::Result<crate::bytes::ThreadHandle<R>> {
         let live = self.job();
         builder.spawn(move || live.run(body))
     }
@@ -413,11 +472,9 @@ impl Life {
     /// out. One that never ends is stuck, or waits on something only the
     /// store's writer would have given it, and is named rather than
     /// waited for without end.
-    pub(super) fn end(&self, wake: [Option<&std::thread::Thread>; 2]) {
+    pub(super) fn end(&self, wake: impl FnOnce()) {
         self.dead.store(true, AtomicOrdering::SeqCst);
-        for t in wake.into_iter().flatten() {
-            t.unpark();
-        }
+        wake();
         let began = std::time::Instant::now();
         loop {
             let n = self.jobs.load(AtomicOrdering::SeqCst);
@@ -715,7 +772,7 @@ pub(super) const MAINT_POLL: std::time::Duration = std::time::Duration::from_mil
 /// (`Maint::names_begin`), and what it answered once it is joined. Joined
 /// where it is dropped, so that no path leaves it behind.
 pub(super) struct NamesSync {
-    pub(super) thread: Option<std::thread::JoinHandle<Result<()>>>,
+    pub(super) thread: Option<crate::bytes::ThreadHandle<Result<()>>>,
     pub(super) answer: Result<()>,
     /// The spare run file made ahead of it (`Maint::run_spare_make`).
     pub(super) spare: Option<u64>,
@@ -960,7 +1017,7 @@ pub(super) fn slept(what: &'static str, d: std::time::Duration) {
 #[inline(always)]
 pub(super) fn thread_joined<T>(
     what: &'static str,
-    h: std::thread::JoinHandle<T>,
+    h: crate::bytes::ThreadHandle<T>,
 ) -> std::thread::Result<T> {
     pager::holds_nothing(what);
     h.join()
@@ -1221,6 +1278,12 @@ pub(super) fn stands_in(have: u64, of: u64) -> bool {
 /// A log file waiting to retire (`Maint::retiring_wals`).
 pub(super) struct RetiringWal {
     pub(super) path: PathBuf,
+    /// The log file after it, which a slot needs once this one has retired:
+    /// the next id for a file this life closed, and for one the open found
+    /// the next it found. A power cut can keep the name of a file and lose
+    /// the one before it, where no sync had covered either, and a slot that
+    /// needed the lost one was refused at every open.
+    pub(super) next: u64,
     /// The sequence its records end below: zero for a seal's, which the
     /// slot its landing writes covers, and for a file the open left, where
     /// the open's walk ended it.
@@ -1411,14 +1474,15 @@ pub(super) struct Maint {
     /// open found it (`RetiringWal`). A slot says a file is not needed
     /// only once it covers that sequence (`slot_needs_log`).
     pub(super) retiring_wals: Vec<RetiringWal>,
-    /// The log file the next slot needs (`Manifest::needs_log`): one past
-    /// every log file that has retired or waits to behind a slot that
-    /// covers its records, raised at each slot's write before the
-    /// retirement that slot licenses (`slot_needs_log`). Left below one a
-    /// slot licenses, an open after the retirement would refuse the store
-    /// that slot is. Raised past a file whose records the slot does not
-    /// cover -- one the open left, its replayed table not yet sealed --
-    /// the slot hands the walk on to a file after it, and the file is held
+    /// The log file the next slot needs (`Manifest::needs_log`): the one
+    /// after (`RetiringWal::next`) every log file that has retired or waits
+    /// to behind a slot that covers its records, raised at each slot's
+    /// write before the retirement that slot licenses (`slot_needs_log`).
+    /// Left below one a slot licenses, an open after the retirement would
+    /// refuse the store that slot is. Raised past a file whose records the
+    /// slot does not cover -- one the open left, its replayed table not yet
+    /// sealed -- the slot hands the walk on to a file after it, and
+    /// the file is held
     /// to the history walked before it, which a lost removal and a spare
     /// taken leave as another file's: the open refused a store the engine
     /// wrote (seed 20010071 under a cipher).
@@ -1873,13 +1937,13 @@ pub(super) struct Maint {
     pub(super) z_rewarm_life: u64,
     pub(super) z_rewarm_quiet: Option<std::time::Duration>,
     pub(super) z_rewarm_due: bool,
-    pub(super) z_rewarm: Option<std::thread::JoinHandle<()>>,
+    pub(super) z_rewarm: Option<crate::bytes::ThreadHandle<()>>,
 }
 
 /// A sample job in flight (`zfile::sample` over the live partitions, on a
 /// thread of its own).
 pub(super) struct ZSampling {
-    pub(super) handle: std::thread::JoinHandle<Vec<ZSampled>>,
+    pub(super) handle: crate::bytes::ThreadHandle<Vec<ZSampled>>,
     pub(super) generation: u64,
     pub(super) started: std::time::Instant,
 }

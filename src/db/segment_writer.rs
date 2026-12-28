@@ -1202,7 +1202,7 @@ pub(super) const RUN_STOCKS_FROM: u64 = 2 << STREAM_SHIFT;
 /// ends the hashing where it is, and the finish reads the rest itself.
 pub(super) struct WriterHelper {
     pub(super) shared: std::sync::Arc<HelperShared>,
-    pub(super) thread: Option<std::thread::JoinHandle<()>>,
+    pub(super) thread: Option<crate::bytes::ThreadHandle<()>>,
     /// The forks behind the process that spawned it: a child of it has a
     /// copy of all this and no thread (`db::forked`).
     pub(super) forks: u64,
@@ -1458,7 +1458,7 @@ impl WriterHelper {
             shared.set_section(at);
         }
         let s = shared.clone();
-        let thread = thread_named("supdb-helper").spawn(move || {
+        let helps = move || {
             if SEAMED {
                 if let Some(m) = &seams {
                     m.start(&s);
@@ -1469,7 +1469,8 @@ impl WriterHelper {
             // crash waits for.
             let _covered = vault::counted("joined by its writer's finish, on a counted thread");
             WriterHelper::run::<SEAMED>(&s, &dup, seams.as_ref())
-        })?;
+        };
+        let thread = thread_named("supdb-helper").spawn(helps)?;
         Ok(WriterHelper {
             shared,
             thread: Some(thread),
@@ -1778,21 +1779,26 @@ impl RunWalk {
             "refused: the run of ordered ingest in {} reads whole to byte {end}, and a commit \
              marker past it says every byte below {named} was on the device when it was \
              written: a durable commit is missing; nothing was removed",
-            path.file_name()
-                .map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy()),
+            RunWalk::shown(path),
         ))
+    }
+
+    /// The run's file as a refusal names it.
+    pub(super) fn shown(path: &Path) -> std::borrow::Cow<'_, str> {
+        path.file_name()
+            .map_or_else(|| path.to_string_lossy(), |n| n.to_string_lossy())
     }
 
     /// The furthest offset a marker standing whole in `buf` at or past
     /// `end` names as covered by a returned sync, zero for none: each
     /// place the marker's head and tag stand, held to the CRC of the
-    /// batch its length says lies before it and of its own words. A
-    /// caller's value may be packed with such places, each naming a batch
+    /// batch its length says lies before it and of its own words, from the
+    /// run's seed. A caller's value may be packed with such places, each naming a batch
     /// that reaches back to the file's start: a batch past two strides of
     /// `PrefixSums` is hashed at its two ends and no further.
-    pub(super) fn named_from(buf: &[u8], end: usize, seed: Option<u64>) -> u64 {
+    pub(super) fn named_from(buf: &[u8], end: usize, seed: u64) -> u64 {
         let base = RunWalk::BASE;
-        let start_crc = seed.map_or(0, seed_crc);
+        let start_crc = seed_crc(seed);
         let mut head = [0u8; 8];
         head[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
         let head = u64::from_le_bytes(head);
@@ -1911,8 +1917,8 @@ impl RunWalk {
         if self.said_synced() {
             return true;
         }
-        if self.seed.is_some() {
-            return RunWalk::named_from(buf, RunWalk::BASE, self.seed) > RunWalk::BASE as u64;
+        if let Some(seed) = self.seed {
+            return RunWalk::named_from(buf, RunWalk::BASE, seed) > RunWalk::BASE as u64;
         }
         // With no note to read there is no seed to hold a marker's CRC to:
         // the markers are found by the records' lengths from the section's
@@ -3388,11 +3394,12 @@ impl SegmentWriter {
         // bytes, written again by the close, and any sync of the file that
         // returned covered it (`Db::run_refusals`).
         // Where the walk stopped short of the file's end, what the
-        // markers past that point name (`DIRECT_MARK`).
-        let named = if end < buf.len() {
-            RunWalk::named_from(buf, end, seed)
-        } else {
-            0
+        // markers past that point name (`DIRECT_MARK`). With no seed none
+        // does: a marker that names a sync was never written without one,
+        // and what reads as one there is a value's bytes.
+        let named = match seed {
+            Some(seed) if end < buf.len() => RunWalk::named_from(buf, end, seed),
+            _ => 0,
         };
         Ok(RunWalk {
             map: Some(map),

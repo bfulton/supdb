@@ -14301,6 +14301,208 @@ fn a_scan_resumes_past_a_window_of_keys_with_no_value() {
     }
 }
 
+/// The walks of a scan that starts among deleted keys go up by the
+/// logarithm of the keys it steps over, and past the widest window by one
+/// for each of those: a resumed walk takes twice the window of the walk
+/// before it, whatever the limit, and whether or not that walk answered.
+/// With a window of the limit each, a scan of one key was a walk a dead
+/// key, and a queue's take cost what every take since the seal had.
+/// Through the writer, a handle and a snapshot, past a run of dead keys and
+/// where one key in five hundred of them lives.
+#[test]
+fn a_scan_past_dead_keys_doubles_its_window() {
+    let d = scratch("window-doubles");
+    let opts = Options {
+        seal_bytes: 1 << 30,
+        partition_bytes: Some(2 << 10),
+        l0_trigger: 64,
+        scan_block_cache: true,
+        forms_copy_hot_wide: false,
+        // Built ahead of a handle's scans, the block is a copy of its keys.
+        scan_cache_ahead: false,
+        ..common::options()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in (0..600u32).step_by(3) {
+        db.append(format!("key-{k:05}").as_bytes(), b"p");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let tail = |k: u32| format!("key-00600x{k:06}").into_bytes();
+    // The dead run, and above it a run where one key in 500 lives.
+    let (dead, sparse) = (32_000u32, 8_000u32);
+    let lives = |k: u32| k >= dead + sparse || (k >= dead && (k - dead) % 500 == 499);
+    // A seal that lands drops the dead keys, and with them the walks.
+    db.hold_seal_landing(true);
+    for k in 0..dead + sparse + 100 {
+        db.append(&tail(k), b"tail");
+    }
+    for k in (0..dead + sparse).filter(|&k| !lives(k)) {
+        db.delete(&tail(k));
+    }
+    db.commit().unwrap();
+    let r = db.reader().unwrap();
+    let check = |r: &Reader, who: &str| {
+        for from in [dead - 1_000, 0, dead] {
+            for limit in [1usize, 2, 5, 16] {
+                let want: Vec<Vec<u8>> = (from..dead + sparse + 100)
+                    .filter(|&k| lives(k))
+                    .take(limit)
+                    .map(tail)
+                    .collect();
+                let before = r.window_resumes();
+                let mut got: Vec<Vec<u8>> = Vec::new();
+                let n = r
+                    .scan(&tail(from), limit, kv(&mut |k, _| got.push(k.to_vec())))
+                    .unwrap();
+                assert_eq!(
+                    (n, &got),
+                    (limit, &want),
+                    "{who}: from {from}, limit {limit}"
+                );
+                let walks = r.window_resumes() - before;
+                assert!(walks > 0, "premise, {who}: the scan resumed");
+
+                let last = got.last().unwrap();
+                let over = (from..).take_while(|&k| tail(k) < *last).count() as u32;
+                let most = u64::from(over / 4096 + 4096u32.ilog2() + 1);
+                assert!(
+                    walks <= most,
+                    "{who}: {walks} walks more over {over} keys at limit {limit}, {most} allowed"
+                );
+            }
+        }
+    };
+    check(&db, "the writer");
+    check(&r, "a handle");
+    r.snapshot();
+    check(&r, "a snapshot");
+    drop(r);
+    db.hold_seal_landing(false);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Scans of one to five keys over runs of deleted ones answer the model
+/// wherever the deletes and what they delete lie: the partitions' records,
+/// pieces beside them, a frozen table held and the live one, runs of each
+/// drawn at random over one another, through the writer, a handle and a
+/// handle's snapshot taken earlier. A resumed walk's window is wider than
+/// what the scan may still hand over, so the frontier its sources are cut at
+/// is not where the scan's limit falls.
+#[test]
+fn scans_of_a_few_over_random_deletes_answer_the_model() {
+    const IDS: u64 = 2_400;
+    let (mut resumed, mut froze, mut pieces) = ([0u64; 3], 0u32, 0u32);
+    for seed in 1..=6u64 {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut draw = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 11) % n
+        };
+        let d = scratch("window-random");
+        let opts = Options {
+            seal_bytes: 1 << 24,
+            partition_bytes: Some(2 << 10),
+            l0_trigger: 64,
+            scan_block_cache: true,
+            forms_copy_hot_wide: false,
+            ..common::options()
+        };
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let mut m = ScanModel::default();
+        let key = |k: u64| format!("key-{k:05}");
+        for k in (0..IDS).step_by(16) {
+            m.append(&mut db, &key(k), &format!("p{k}"));
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        m.flushed();
+        db.close().unwrap();
+        let mut db = Db::open(
+            &d,
+            Options {
+                compact: false,
+                ..opts
+            },
+        )
+        .unwrap();
+        let r = db.reader().unwrap();
+        let snap = db.reader().unwrap();
+        let mut then = ScanModel::default();
+        for step in 0..16u64 {
+            for _ in 0..3 {
+                let (from, len) = (draw(IDS), 1 + draw(900));
+                let (every, dead) = (1 + draw(3), draw(3) != 0);
+                for k in (from..IDS.min(from + len)).step_by(every as usize) {
+                    m.append(&mut db, &key(k), &format!("s{step}"));
+                }
+                if dead {
+                    // All but one in a few hundred of a run over it.
+                    let (from, keep) = (draw(IDS), 50 + draw(400));
+                    for k in (from..IDS.min(from + len)).filter(|k| k % keep != 0) {
+                        m.delete(&mut db, &key(k));
+                    }
+                }
+            }
+            db.commit().unwrap();
+            match draw(4) {
+                0 => {
+                    db.hold_seal_landing(true);
+                    db.seal().unwrap();
+                }
+                1 => {
+                    db.hold_seal_landing(false);
+                    db.settle().unwrap();
+                }
+                _ => {}
+            }
+            if step % 4 == 0 {
+                snap.release();
+                snap.snapshot();
+                then = ScanModel {
+                    vals: m.vals.clone(),
+                    touched: BTreeSet::new(),
+                };
+            }
+            froze += u32::from(db.in_flight().0);
+            pieces += u32::from(db.levels().1 > 0);
+            for _ in 0..24 {
+                let (from, limit) = (key(draw(IDS)), 1 + draw(5) as usize);
+                let state = format!("seed {seed} step {step}");
+                let who: [(&Reader, &ScanModel, &str); 3] = [
+                    (&db, &m, "writer"),
+                    (&r, &m, "handle"),
+                    (&snap, &then, "snapshot"),
+                ];
+                for (i, (reader, model, name)) in who.into_iter().enumerate() {
+                    let before = reader.window_resumes();
+                    let state = format!("{state} {name}");
+                    model.check_one(reader, from.as_bytes(), limit, &state);
+                    resumed[i] += reader.window_resumes() - before;
+                }
+            }
+        }
+        db.hold_seal_landing(false);
+        db.settle().unwrap();
+        m.check(&db, &format!("seed {seed}, settled"));
+        held(&db, 0);
+        drop((r, snap));
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    assert!(
+        froze > 0 && pieces > 0,
+        "premise: a frozen table {froze}, pieces {pieces}"
+    );
+    assert!(
+        resumed.iter().all(|&n| n > 0),
+        "premise: scans resumed through each: {resumed:?}"
+    );
+}
+
 /// A scan through a handle that resumes past a cut window counts as one
 /// scan in the handle's looks at the canonical forms, and takes back of the
 /// walk it made again exactly what that walk counted: with the forms'
@@ -27829,7 +28031,8 @@ fn a_loose_rotation_syncs_nothing_and_a_gap_at_its_boundary_ends_the_log() {
     let e = Db::open(&dd, buffered.clone())
         .err()
         .expect("a gap under a chained header is refused");
-    assert!(e.to_string().contains("wal sequence gap"), "{e}");
+    let words = "wal sequence gap: a durable record is missing: wal-00000001 goes on at";
+    assert!(e.to_string().contains(words), "{e}");
     // A policy that syncs every commit leaves nothing loose: its rotation
     // chains, and the same tear is refused.
     let durable = Options {

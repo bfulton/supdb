@@ -1072,6 +1072,11 @@ fn planned_again_after_a_while(name: &str, partitioned: bool, o: Options) {
     assert_ne!(e.kind(), crate::ErrorKind::Kept, "{e}");
     assert_eq!(strays(&db), Vec::<String>::new(), "after {e}");
     assert_eq!(db.levels(), (parts, 2 * parts.max(1)));
+    {
+        let _op = db.op();
+        let left = |s: &std::sync::Arc<Seg>| s.left.load(AtomicOrdering::Relaxed);
+        assert!(!db.segs().iter().any(left), "none is replaced");
+    }
     let scan_and_plan = |db: &mut Db| {
         let mut n = 0;
         db.scan(b"", 10, |_, _| n += 1).unwrap();

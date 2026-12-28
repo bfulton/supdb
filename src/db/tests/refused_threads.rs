@@ -347,7 +347,16 @@ fn a_store_whose_segment_works_thread_is_refused_is_not_made_or_opened() {
         REFUSE_AT_MAKING.set(REFUSE_MAINT);
         let r = f();
         REFUSE_AT_MAKING.set(0);
-        r.err().expect("refused")
+        let e = r.err().expect("refused");
+        let words = e.to_string();
+        assert!(words.contains("starts no thread supdb-maint: "), "{words}");
+        assert_eq!(e.kind(), crate::ErrorKind::Io, "{words}");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(e.raw_os_error(), Some(libc::EAGAIN), "{words}");
+            let limits = words.contains("`ulimit -u`") && words.contains("`pids.max`");
+            assert!(limits, "{words}");
+        }
     };
     let names = |d: &Path| {
         let mut v: Vec<_> = std::fs::read_dir(d)

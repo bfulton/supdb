@@ -391,7 +391,6 @@ The symbols of the [cost tables](design.md#amplification):
   snapshot, or the staged batch as well (`Isolation`).
 - **read-modify-write.** Read a key and put a value with no write of the key
   between (`Reader::rmw`).
-
 - **near reads.** Said of a commit when the store has been scanned since its
   open and no more than twice its keys have been written since the last scan
   (`reads_around`).

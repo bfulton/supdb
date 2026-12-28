@@ -438,10 +438,18 @@ pub(super) struct After {
     /// that record, names it where no commit is missing.
     #[cfg(feature = "cipher")]
     pub(super) short: bool,
-    /// The file the slot's place is in, where it is gone: the next file is
-    /// then the first walked, and must have been begun at the place.
+    /// The file due next, where the log goes on at a later one: the slot's
+    /// place's own, gone, or one whose name a power cut took. The file it
+    /// goes on at holds the history alone where it was begun after the link.
     #[cfg(feature = "cipher")]
     pub(super) gone: Option<u64>,
+    /// Where the walk's last record ends in the stream of the file the
+    /// slot's place is in, with nothing applied: every record it kept there
+    /// the slot covers, batches the log held when the place was taken
+    /// (`vault::Place::exact`), written after the slot that says it. None
+    /// where it kept none.
+    #[cfg(feature = "cipher")]
+    pub(super) covered: Option<u64>,
 }
 
 /// A file of the log or a run an open found, by its name, and the open's one
@@ -471,7 +479,7 @@ type Synced = Result<Vec<(u64, u64)>>;
 /// it has returned.
 #[derive(Default)]
 pub(super) struct LogSyncs {
-    thread: Option<std::thread::JoinHandle<Synced>>,
+    thread: Option<crate::bytes::ThreadHandle<Synced>>,
 }
 
 impl LogSyncs {
@@ -513,8 +521,8 @@ impl LogSyncs {
             Ok(synced)
         };
         let made = thread_named("supdb-open").spawn(|| on_an_opens_thread(syncs));
-        // The open goes on to map files, and a thread whose signal stack the
-        // kernel then has no mapping for ends the process (`in_order`).
+        // The open goes on to map files, and a thread whose first memory the
+        // kernel then has no mapping for ends the process.
         if made.is_ok() {
             let _ = stood.recv();
         }
@@ -970,7 +978,9 @@ pub(super) fn wal_kind_unread(id: u64, header: &[u8]) -> std::io::Error {
             ),
         );
     }
-    err("not a supdb WAL: the header is missing or not a log's")
+    err(&format!(
+        "wal-{id:08} is not a supdb WAL: the header is missing or not a log's"
+    ))
 }
 
 /// Whether a header's kind says the file is paged.
@@ -1031,14 +1041,27 @@ pub(super) fn wal_commit_behind(buf: &[u8], id: u64) -> bool {
     })
 }
 
+/// The length of the log file at `path` an open is to cut to where its walk
+/// ended: nothing where there is none, which the append behind it makes. One
+/// that cannot be read is the open's answer, since the tail would stay and
+/// this life's commits be written over a part of it.
+pub(super) fn log_len(path: &Path) -> Result<u64> {
+    match vault::len(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        len => len,
+    }
+}
+
 /// The log files of `ids` in `dir` that `wal_commit_behind` finds a commit
 /// behind a lost first sector in, each copied to `wal-<id>.aside` and
 /// synced before the replay cuts it, so that a sector the device damaged
 /// over acknowledged frames leaves them for someone to read. The open goes
 /// on as it would without the copy: a power cut leaves the same bytes, and
 /// a store it left must open. A copy, not a link, since the cut truncates
-/// the inode. The count copied. A store under a cipher keeps no such copy:
-/// a name the vault does not class is held in memory and lost at the close.
+/// the inode. The count copied. A file that cannot be read is the open's
+/// answer: the cut would take what the copy was to keep. A store under a
+/// cipher keeps no such copy: a name the vault does not class is held in
+/// memory and lost at the close.
 pub(super) fn wal_set_aside(dir: &Path, ids: &[u64]) -> Result<u64> {
     if vault::under(dir).is_some() {
         return Ok(0);
@@ -1048,14 +1071,20 @@ pub(super) fn wal_set_aside(dir: &Path, ids: &[u64]) -> Result<u64> {
         // Only the first sector is read: a file whose first sector is not
         // lost is passed over.
         let mut bytes = Vec::new();
-        let Ok(mut f) = vault::open(Db::wal_path(dir, id)) else {
-            continue;
+        let mut f = match vault::open(Db::wal_path(dir, id)) {
+            Ok(f) => f,
+            // One the open removed since it was listed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
         };
-        let mut head = (&mut f).take(WAL_LOST_SECTOR as u64);
-        if head.read_to_end(&mut bytes).is_err() || bytes.is_empty() || !wal_head_lost(&bytes) {
+        (&mut f)
+            .take(WAL_LOST_SECTOR as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.is_empty() || !wal_head_lost(&bytes) {
             continue;
         }
-        if f.read_to_end(&mut bytes).is_err() || !wal_commit_behind(&bytes, id) {
+        f.read_to_end(&mut bytes)?;
+        if !wal_commit_behind(&bytes, id) {
             continue;
         }
         let aside = dir.join(format!("wal-{id:08}.aside"));
@@ -1128,8 +1157,10 @@ pub(super) enum Sealed<C> {
 }
 
 #[cfg(feature = "cipher")]
-pub(super) fn not_this_log() -> std::io::Error {
-    err("not this store's log: the header is not a sealed log's, or was changed")
+pub(super) fn not_this_log(id: u64) -> std::io::Error {
+    err(&format!(
+        "wal-{id:08} is not this store's log: the header is not a sealed log's, or was changed"
+    ))
 }
 
 /// Frame kinds. A batch is the frames between commit frames, and replay
@@ -1470,9 +1501,9 @@ impl Wal {
             if buf[..n] == name[..n] {
                 return Ok(Sealed::Torn);
             }
-            return Err(not_this_log());
+            return Err(not_this_log(id));
         }
-        let kind = wal_kind_named(name, buf).ok_or_else(not_this_log)?;
+        let kind = wal_kind_named(name, buf).ok_or_else(|| not_this_log(id))?;
         let of = u64::from_le_bytes(buf[WAL_SEALED_ID..WAL_SEALED_ID + 8].try_into().unwrap());
         let (link, wrapped) = if old {
             (None, &buf[WAL_SEALED_ID + 8..len])
@@ -1486,11 +1517,14 @@ impl Wal {
         // by this release cannot be: every file begun since is of this
         // layout (`vault::Vault::log_bound`), and one of the old form there
         // is a file of another history, which holds no link to be checked.
+        // By the id its header says and the one its name does: a power cut
+        // at a rotation leaves one without the other, the next file's header
+        // under a retired one's name, or a retired one's under the next's.
         #[cfg(all(test, target_os = "linux"))]
         let bound = !vault::OLD_FORM.with(|o| o.get());
         #[cfg(not(all(test, target_os = "linux")))]
         let bound = true;
-        if old && bound && of >= v.log_bound() {
+        if old && bound && of.min(id) >= v.log_bound() {
             return Err(err(&format!(
                 "refused: wal-{id:08} is a log file of v0.1.0's form, and this store has \
                  written only this release's form from wal-{:08} on: a file of another \
@@ -1501,10 +1535,10 @@ impl Wal {
         match v.log_resume(of, kind, WAL_CHAINED | (kind & WAL_PAGED), link, wrapped)? {
             Some(enc) if of == id => Ok(Sealed::Open(enc, kind)),
             Some(_) => Ok(Sealed::Another),
-            None => Err(err(
-                "a sealed log whose header does not open under the store's key as what it \
-                 says: the header was changed; nothing was removed",
-            )),
+            None => Err(err(&format!(
+                "wal-{id:08} is a sealed log whose header does not open under the store's key as \
+                 what it says: the header was changed; nothing was removed"
+            ))),
         }
     }
 
@@ -1797,8 +1831,10 @@ impl Wal {
             file.read_exact(h)?;
             let (e, kind) = match Wal::sealed(&v, id, h)? {
                 Sealed::Open(e, kind) => (e, kind),
-                Sealed::Torn => return Err(err("a sealed log's header is cut short")),
-                Sealed::Another => return Err(not_this_log()),
+                Sealed::Torn => {
+                    return Err(err(&format!("wal-{id:08}'s sealed header is cut short")))
+                }
+                Sealed::Another => return Err(not_this_log(id)),
             };
             let paged = kind & WAL_PAGED != 0;
             let head = wal_sealed_len(&e) as u64 + if paged { WAL_PAGE_HEAD as u64 } else { 0 };
@@ -3310,7 +3346,7 @@ impl Wal {
             // not take and that is freed whole where the replay is done
             // (`pager::PlainBuf`); room for all of it from the start, since no
             // record opens to more than it is sealed as.
-            let mut frames = pager::PlainBuf::with(&wal_header(kind), WAL_MAGIC.len() + buf.len());
+            let mut frames = pager::PlainBuf::with(&wal_header(kind), WAL_MAGIC.len() + buf.len())?;
             // Where the walk begins, and what its first record follows: the
             // slot's place, in the file the slot was written over; and the
             // file's own first record in any other, one begun again at the
@@ -3324,12 +3360,12 @@ impl Wal {
             let mismatched = placed.is_none()
                 && match (follows, enc.link()) {
                     (Some(w), Some(h)) => w.link != h,
-                    (Some(w), None) => w.linked,
+                    (Some(w), None) => w.linked || w.gone.is_some() && !first,
                     (None, _) => false,
                 };
             if let Some(p) = placed {
                 if start > head && (buf.len() < start || buf.tag_before(start) != p.tag) {
-                    let (there, before) = enc.reaches(&buf, head, start, &wal_header(kind));
+                    let (there, before) = enc.reaches(&buf, head, start, &wal_header(kind))?;
                     if there {
                         return Err(Wal::another_history(id));
                     }
@@ -3342,23 +3378,24 @@ impl Wal {
                     }
                 }
             }
-            if let Some(gone) = follows.and_then(|w| w.gone).filter(|_| mismatched) {
-                return Err(Wal::missing(gone, id));
-            }
             // A file begun after a record the place covers, which a power
             // cut took from behind the place (`After::short`): where no sync
             // covered the file before it none covered this one, whose header
             // the first would have chained, so the log ends here, as at any
-            // tail a cut took.
+            // tail a cut took. Nor did one cover a file between the two whose
+            // name the cut took (`After::gone`).
             if mismatched
                 && !first
                 && kind & !WAL_PAGED != WAL_CHAINED
-                && follows.is_some_and(|w| w.short)
+                && follows.is_some_and(|w| w.short || w.gone.is_some())
             {
                 *link = follows;
                 return Ok((from, file_end(head as u64), true));
             }
-            let mut opened = enc.open_records(&buf, start, tag, &mut frames);
+            if let Some(gone) = follows.and_then(|w| w.gone).filter(|_| mismatched) {
+                return Err(Wal::missing(gone, id));
+            }
+            let mut opened = enc.open_records(&buf, start, tag, &mut frames)?;
             // From a place on, every record follows the one before it, and
             // the walk ends at the first that does not open: a covered hole
             // is before the place, and what stands behind one past it
@@ -3486,6 +3523,7 @@ impl Wal {
                 linked: enc.link().is_some(),
                 short: next == from && follows.is_some_and(|w| w.short),
                 gone: None,
+                covered: kept.filter(|_| placed.is_some() && next == from),
             };
             *link = match kept {
                 Some(end) => Some(on(buf.tag_before(end as usize))),
@@ -3502,10 +3540,12 @@ impl Wal {
     /// coming to it after `prev`, the file listed before it: a file before
     /// the place's is covered whole, the place's is read from the place and
     /// any after it whole, each held by `link` to the history before it.
-    /// From the place's file on the ids run without a gap: one is a file of
-    /// the history gone, and the open is refused, naming it. The place's
-    /// own file may be gone where a later slot covered what followed it
-    /// there: the next was then begun at the place (`After::gone`).
+    /// From the place's file on the ids run without a gap but where a power
+    /// cut kept a file's name and took that of the one before it, or a later
+    /// slot covered what followed the place in its own file, which retired:
+    /// `link` says which is gone (`After::gone`), and the replay, which reads
+    /// the header, whether the history ran through it. With no link to hold
+    /// the file to, the open is refused, naming the one gone.
     pub(super) fn walk_of(
         place: Option<vault::Place>,
         prev: Option<u64>,
@@ -3519,9 +3559,6 @@ impl Wal {
             return Ok(LogWalk::Covered);
         }
         let due = prev.filter(|&b| b >= p.id).map_or(p.id, |b| b + 1);
-        if id != due && (due != p.id || id != p.id + 1) {
-            return Err(Wal::missing(due, id));
-        }
         if due == p.id {
             *link = Some(After {
                 link: p.tag,
@@ -3530,8 +3567,17 @@ impl Wal {
                 #[cfg(feature = "cipher")]
                 short: !p.exact,
                 #[cfg(feature = "cipher")]
-                gone: (id != due).then_some(due),
+                gone: None,
+                #[cfg(feature = "cipher")]
+                covered: None,
             });
+        }
+        if id != due {
+            match link {
+                #[cfg(feature = "cipher")]
+                Some(w) => w.gone = Some(due),
+                _ => return Err(Wal::missing(due, id)),
+            }
         }
         Ok(if id == p.id {
             LogWalk::From(p)
@@ -3719,13 +3765,24 @@ impl Wal {
         wal_pages_durable(buf, id, Some(head))
     }
 
+    /// The replay's refusal where log file `id` holds sequence `s` in a batch
+    /// that verifies, and what stands before it ends at `next`.
+    #[cold]
+    #[inline(never)]
+    fn gap(id: u64, next: u64, s: u64) -> std::io::Error {
+        err(&format!(
+            "wal sequence gap: a durable record is missing: wal-{id:08} goes on at sequence {s}, \
+             and what stands before it ends at {next}"
+        ))
+    }
+
     /// The open's refusal where a page header names a commit past where
     /// the log's history ends: a commit a sync had put on the device is
-    /// not there.
+    /// not there. `named` is the sequence, and the log file that names it.
     #[cold]
-    pub(super) fn named_past(named: u64, reached: u64) -> std::io::Error {
+    pub(super) fn named_past((named, id): (u64, u64), reached: u64) -> std::io::Error {
         err(&format!(
-            "refused: the log's history ends at sequence {reached}, and a page of the log \
+            "refused: the log's history ends at sequence {reached}, and a page of wal-{id:08} \
              says every commit below sequence {named} was on the device when it was written: \
              a durable commit is missing; nothing was removed"
         ))
@@ -3761,9 +3818,9 @@ impl Wal {
     /// above `floor`: a sequence the files before this one already took,
     /// past what the slot covers, held again.
     #[cold]
-    pub(super) fn overlap(s: u64, from: u64) -> std::io::Error {
+    pub(super) fn overlap(id: u64, s: u64, from: u64) -> std::io::Error {
         err(&format!(
-            "refused: a log file holds a record of sequence {s}, which the files before it in \
+            "refused: wal-{id:08} holds a record of sequence {s}, which the files before it in \
              the log already hold, past what the manifest slot covers, up to {from}: the log \
              holds two histories of the store; nothing was removed"
         ))
@@ -3809,7 +3866,7 @@ impl Wal {
             if WAL_HEAD.starts_with(&buf[..buf.len().min(WAL_HEAD.len())]) {
                 return Ok((from, 0, false));
             }
-            return Err(err("not a supdb WAL: the header is missing or not a log's"));
+            return Err(wal_kind_unread(id, buf));
         }
         let Some(kind) = wal_kind(&buf[..WAL_MAGIC.len()]) else {
             return Err(wal_kind_unread(id, &buf[..WAL_MAGIC.len()]));
@@ -3953,20 +4010,20 @@ impl Wal {
                             .iter()
                             .find(|&&(_, s, _, _, _, _)| s < from && s >= floor)
                         {
-                            return Err(Wal::overlap(s, from));
+                            return Err(Wal::overlap(id, s, from));
                         }
                     }
                     for &(_, s, _, _, _, _) in &batch {
                         if s >= from {
                             if s != next_seq {
-                                return Err(err("wal sequence gap: a durable record is missing"));
+                                return Err(Wal::gap(id, next_seq, s));
                             }
                             next_seq = s + 1;
                         }
                     }
                     if seq >= from {
                         if seq != next_seq {
-                            return Err(err("wal sequence gap: a durable record is missing"));
+                            return Err(Wal::gap(id, next_seq, seq));
                         }
                         next_seq = seq + 1;
                     }

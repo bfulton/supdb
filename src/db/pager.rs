@@ -687,6 +687,9 @@ pub struct PagerCounts {
     /// times the budget was lowered between two readings for memory the
     /// process had claimed since (`StoreCipher::cache_bytes` unset).
     pub rooms: u64,
+    /// Readings of the platform those were drawn from, of every store of the
+    /// process together: one serves every cache that is due while it is young.
+    pub platform_rooms: u64,
     /// Times the budget was lowered between two readings for memory the
     /// process had claimed since.
     pub gave_way: u64,
@@ -719,14 +722,14 @@ pub struct PagerCounts {
 /// process grows.
 #[cfg(feature = "cipher")]
 pub(crate) trait Room: Send + Sync {
-    /// The bytes this cache's plaintext may hold now, `held` being what it
-    /// holds: the limit in effect less the process's own memory, less
-    /// what it has mapped and not yet touched, less a margin, and where
-    /// several stores of the process follow the room, this one's share.
-    /// `None` where the platform does not say, which leaves the budget as
-    /// it stands.
+    /// The bytes the plaintext of the cache `who` may hold: the limit in
+    /// effect less the process's own memory, less what it has mapped and
+    /// not yet touched, less a margin, and where several stores of the
+    /// process follow the room, this one's share; from a reading less than
+    /// `within` old. `None` where the platform does not say, which leaves
+    /// the budget as it stands.
     #[cfg(feature = "cipher")]
-    fn read(&self, held: u64) -> Option<u64>;
+    fn read(&self, who: &Pager, within: Duration) -> Option<Seen>;
     /// The least the cache is given, whatever the room: under it a store
     /// reads at the rate of its misses however little there is.
     #[cfg(feature = "cipher")]
@@ -737,6 +740,18 @@ pub(crate) trait Room: Send + Sync {
     /// last reading comes off the budget at once.
     #[cfg(feature = "cipher")]
     fn claimed(&self) -> u64;
+}
+
+/// A room as a reading of it left it for one cache.
+#[cfg(feature = "cipher")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Seen {
+    pub(crate) room: u64,
+    /// When the reading was taken, which another cache may have asked for,
+    /// and what was `claimed` then: a cache's next reading is due by the
+    /// one, and what it gives way to meanwhile is counted from the other.
+    pub(crate) at: std::time::Instant,
+    pub(crate) claimed: u64,
 }
 
 /// How often a following cache reads the room while it is within a line
@@ -958,7 +973,7 @@ pub(crate) struct Pager {
     told: Flag,
     woken: Condvar,
     stop: AtomicBool,
-    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    thread: Mutex<Option<crate::bytes::ThreadHandle<()>>>,
     /// The system's refusal to make the evictor's thread, until the store
     /// that would have it asks (`started`).
     refused: Mutex<Option<Error>>,
@@ -1092,13 +1107,13 @@ impl Pager {
         });
         p.set_budget(limit);
         let weak = Arc::downgrade(&p);
-        let builder = std::thread::Builder::new().name("supdb-pager".into());
+        let stack = crate::bytes::THREAD_STACK;
         #[cfg(test)]
-        let builder = match REFUSE_EVICTOR.take() {
-            true => builder.stack_size(usize::MAX / 4),
-            false => builder,
+        let stack = match REFUSE_EVICTOR.take() {
+            true => usize::MAX / 4,
+            false => stack,
         };
-        match builder.spawn(move || Pager::run(weak)) {
+        match crate::bytes::start_thread("supdb-pager", stack, || Pager::run(weak)) {
             Ok(t) => *lock(&p.thread) = Some(t),
             Err(e) => *lock(&p.refused) = Some(e),
         }
@@ -1228,8 +1243,7 @@ impl Pager {
             return;
         };
         #[cfg(test)]
-        while f.held.load(Ordering::SeqCst) && std::thread::current().name() == Some("supdb-pager")
-        {
+        while f.held.load(Ordering::SeqCst) && crate::bytes::thread_name() == Some("supdb-pager") {
             std::thread::sleep(Duration::from_millis(1));
         }
         let mut at = lock(&f.at);
@@ -1259,12 +1273,12 @@ impl Pager {
         };
         let first = at.read.is_none();
         if at.read.is_none_or(|t| now.duration_since(t) >= every) {
-            if let Some(room) = f.room.read(self.held()) {
-                at.read = Some(now);
-                at.claimed = claimed;
+            if let Some(seen) = f.room.read(self, every) {
+                at.read = Some(seen.at);
+                at.claimed = seen.claimed;
                 Counts::bump(&self.counts.rooms);
                 self.counts.spared.store(spare, Ordering::Relaxed);
-                let (was, now) = (self.budget(), room.saturating_sub(spare).max(floor));
+                let (was, now) = (self.budget(), seen.room.saturating_sub(spare).max(floor));
                 // The first reading replaces the budget the cache was made
                 // with, which is a placeholder and not a budget anything was
                 // held to: its fall is no debt. Booked as one, it stood
@@ -1277,10 +1291,10 @@ impl Pager {
                     at.debt += was.saturating_sub(now);
                 }
                 self.set_budget(now);
-                return;
             }
-            // The platform said nothing: the budget stands, less what has
-            // been claimed since it last spoke.
+            // Where the platform said nothing the budget stands. Either way,
+            // less what has been claimed since it last spoke: the reading
+            // may be another cache's, of a while ago.
         }
         if claimed > at.claimed {
             let more = claimed - at.claimed;
@@ -1442,6 +1456,7 @@ impl Pager {
             behind: r(&c.behind),
             together: r(&c.together),
             rooms: r(&c.rooms),
+            platform_rooms: super::vault::platform_rooms(),
             gave_way: r(&c.gave_way),
             spared: r(&c.spared),
             streamed: r(&c.streamed),
@@ -1528,6 +1543,7 @@ impl Pager {
     /// Remember a read that failed: the first is kept, and every
     /// operation of the store answers with it from here on (`check`).
     fn poison(&self, what: &str) {
+        crate::bytes::MISREAD.set(true);
         let mut p = lock(&self.poison);
         if p.is_none() {
             *p = Some(what.to_string());
@@ -2189,13 +2205,15 @@ impl Back {
         let n = dst.len();
         dst.copy_from_slice(&stored[..n]);
         let tag: [u8; TAG] = stored[n..].try_into().expect("a tag's length");
-        if !self
-            .aead
-            .decrypt(&self.hdr.nonce(c as u64), &self.aad, dst, &tag)
-        {
+        let holds = caught("decrypted", || {
+            let nonce = self.hdr.nonce(c as u64);
+            Ok(self.aead.decrypt(&nonce, &self.aad, dst, &tag))
+        });
+        if !matches!(holds, Ok(true)) {
             // Whatever the cipher left there is not plaintext anyone may
             // see.
             dst.fill(0);
+            holds.map_err(|e| super::vault::context(e, &format!("{label}: chunk {c}")))?;
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 format!(
@@ -3659,10 +3677,13 @@ impl Stream {
             });
         let new = (b + 1 - if grows { r.end } else { a }) * CHUNK as u64;
         self.streamed.fetch_add(new, Ordering::Relaxed);
-        let (from, dst) = if grows {
-            (r.end, ring.take((b + 1 - r.end) as usize * CHUNK))
-        } else {
-            (a, ring.take((b + 1 - a) as usize * CHUNK))
+        let from = if grows { r.end } else { a };
+        let dst = match ring.take((b + 1 - from) as usize * CHUNK) {
+            Ok(dst) => dst,
+            Err(e) => {
+                self.pager.poison(&format!("{}: {e}", self.label));
+                return None;
+            }
         };
         let mut put = dst;
         for c in from..=b {
@@ -3750,15 +3771,16 @@ impl Ring {
     /// `n` bytes of buffer nothing lent in this stretch or the one before
     /// lies in: the rest of the buffer being written, a free one, or a new
     /// one. The buffer it is in is marked as written in this stretch.
+    /// The kernel's refusal of a new one leaves the ring as it was.
     #[cfg(feature = "cipher")]
-    fn take(&mut self, n: usize) -> *mut u8 {
+    fn take(&mut self, n: usize) -> Result<*mut u8> {
         let rest = self.rest;
         if let Some(s) = self.bufs.get_mut(self.buf) {
             if s.rest + 1 >= rest && s.used + n <= s.cap {
                 let at = s.at.wrapping_add(s.used);
                 s.used += n;
                 s.rest = rest;
-                return at;
+                return Ok(at);
             }
         }
         if let Some((i, s)) = self
@@ -3770,10 +3792,10 @@ impl Ring {
             s.used = n;
             s.rest = rest;
             self.buf = i;
-            return s.at;
+            return Ok(s.at);
         }
         let cap = n.max(STREAM_BUF);
-        let at = plain_map(cap);
+        let at = plain_map(cap)?;
         self.bufs.push(Buf {
             at,
             cap,
@@ -3781,7 +3803,7 @@ impl Ring {
             rest,
         });
         self.buf = self.bufs.len() - 1;
-        at
+        Ok(at)
     }
 }
 
@@ -4401,10 +4423,12 @@ pub(crate) mod secret {
 /// while beside its cache (a stream's ring): a private anonymous mapping,
 /// left out of a core file, and given back by `plain_unmap`, whose pages
 /// the kernel frees and zeroes before anyone has them again, so that
-/// nothing of the plaintext is left behind in the process's heap. An
-/// allocation that fails is the allocator's failure, as a `Vec`'s is.
+/// nothing of the plaintext is left behind in the process's heap. A mapping
+/// the kernel refuses is an error (`plain_refused`).
 #[cfg(feature = "cipher")]
-fn plain_map(len: usize) -> *mut u8 {
+fn plain_map(len: usize) -> Result<*mut u8> {
+    #[cfg(test)]
+    let len = refusing(len);
     // SAFETY: a new private anonymous mapping at an address the kernel
     // chooses.
     let p = unsafe {
@@ -4418,16 +4442,45 @@ fn plain_map(len: usize) -> *mut u8 {
         )
     };
     if p == libc::MAP_FAILED {
-        std::alloc::handle_alloc_error(
-            std::alloc::Layout::from_size_align(len, 1).expect("a length in range"),
-        );
+        return Err(plain_refused(len));
     }
     #[cfg(target_os = "linux")]
     // SAFETY: advice over the mapping just made.
     unsafe {
         libc::madvise(p, len, libc::MADV_DONTDUMP);
     }
-    p.cast()
+    Ok(p.cast())
+}
+
+/// The kernel's refusal of `len` bytes for plaintext, just met.
+#[cfg(feature = "cipher")]
+#[cold]
+fn plain_refused(len: usize) -> Error {
+    let e = Error::last_os_error();
+    super::vault::context(
+        e,
+        &format!("mapping {len} bytes of memory for a store's plaintext"),
+    )
+}
+
+#[cfg(all(test, feature = "cipher"))]
+thread_local! {
+    /// A test's: which of this thread's next mappings for plaintext the
+    /// kernel refuses, counted from one, none at nought.
+    pub(crate) static REFUSE_PLAIN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// The length to ask the kernel for: the whole of a process's addresses,
+/// which it has no room for, where a test has this mapping refused. A longer
+/// one is an argument it refuses, and not memory.
+#[cfg(all(test, feature = "cipher"))]
+fn refusing(len: usize) -> usize {
+    let n = REFUSE_PLAIN.get();
+    REFUSE_PLAIN.set(n.saturating_sub(1));
+    match n {
+        1 => (1usize << if cfg!(target_arch = "x86_64") { 47 } else { 48 }) - page_size(),
+        _ => len,
+    }
 }
 
 /// A mapping `plain_map` made given back.
@@ -4466,15 +4519,15 @@ unsafe impl Sync for PlainBuf {}
 impl PlainBuf {
     /// A buffer holding `bytes`, with room for `cap` bytes at least.
     #[cfg(feature = "cipher")]
-    pub(crate) fn with(bytes: &[u8], cap: usize) -> PlainBuf {
+    pub(crate) fn with(bytes: &[u8], cap: usize) -> Result<PlainBuf> {
         let mut p = PlainBuf {
             at: std::ptr::null_mut(),
             cap: 0,
             len: 0,
         };
-        p.reserve(cap.max(bytes.len()));
+        p.reserve(cap.max(bytes.len()))?;
         p.extend_from_slice(bytes);
-        p
+        Ok(p)
     }
 
     #[cfg(feature = "cipher")]
@@ -4487,30 +4540,33 @@ impl PlainBuf {
         self.len = self.len.min(len);
     }
 
-    /// Room for `more` bytes past the length.
+    /// Room for `more` bytes past the length, or the kernel's refusal of it
+    /// and the buffer as it was.
     #[cfg(feature = "cipher")]
-    pub(crate) fn reserve(&mut self, more: usize) {
+    pub(crate) fn reserve(&mut self, more: usize) -> Result<()> {
         let need = self.len.checked_add(more).expect("a length in range");
         if need <= self.cap {
-            return;
+            return Ok(());
         }
         let page = page_size();
         let cap = need.max(self.cap * 2).max(page).div_ceil(page) * page;
         if self.at.is_null() {
-            self.at = plain_map(cap);
+            self.at = plain_map(cap)?;
         } else {
-            self.at = plain_remap(self.at, self.cap, cap, self.len);
+            self.at = plain_remap(self.at, self.cap, cap, self.len)?;
         }
         self.cap = cap;
+        Ok(())
     }
 
+    /// `bytes` past the length, in the room `reserve` took for them.
     #[cfg(feature = "cipher")]
     pub(crate) fn extend_from_slice(&mut self, bytes: &[u8]) {
+        assert!(bytes.len() <= self.cap - self.len, "no room was reserved");
         if bytes.is_empty() {
             return;
         }
-        self.reserve(bytes.len());
-        // SAFETY: room for `bytes` past the length, reserved above, in a
+        // SAFETY: room for `bytes` past the length, asserted above, in a
         // mapping `bytes` cannot be in while this is held mutably.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.at.add(self.len), bytes.len());
@@ -4556,32 +4612,32 @@ impl Drop for PlainBuf {
 /// The mapping of `cap` bytes at `at` grown to `to`, its first `len` bytes
 /// kept: its pages moved where the kernel can (`mremap`), and elsewhere
 /// copied into a new mapping and the old one given back, as under the
-/// thread sanitizer (`blocks::regrow`).
+/// thread sanitizer (`blocks::regrow`). Refused, the mapping is as it was.
 #[cfg(feature = "cipher")]
-fn plain_remap(at: *mut u8, cap: usize, to: usize, len: usize) -> *mut u8 {
+fn plain_remap(at: *mut u8, cap: usize, to: usize, len: usize) -> Result<*mut u8> {
+    #[cfg(test)]
+    let to = refusing(to);
     #[cfg(all(target_os = "linux", not(supdb_tsan)))]
     {
         // SAFETY: a mapping of `cap` bytes this module made, moved whole.
         let p = unsafe { libc::mremap(at.cast(), cap, to, libc::MREMAP_MAYMOVE) };
         if p == libc::MAP_FAILED {
-            std::alloc::handle_alloc_error(
-                std::alloc::Layout::from_size_align(to, 1).expect("a length in range"),
-            );
+            return Err(plain_refused(to));
         }
         // The advice is the mapping's, and moves with it.
         let _ = len;
-        p.cast()
+        Ok(p.cast())
     }
     #[cfg(not(all(target_os = "linux", not(supdb_tsan))))]
     {
-        let p = plain_map(to);
+        let p = plain_map(to)?;
         // SAFETY: `len` bytes written at `at`, into a fresh mapping of
         // `to` bytes; then the old mapping, read by nobody, given back.
         unsafe {
             std::ptr::copy_nonoverlapping(at, p, len);
             plain_unmap(at, cap);
         }
-        p
+        Ok(p)
     }
 }
 
@@ -4589,11 +4645,36 @@ fn plain_remap(at: *mut u8, cap: usize, to: usize, len: usize) -> *mut u8 {
 /// core file and swap (`secret`).
 pub(crate) type SecretAead = secret::Secret<DynAead>;
 
+/// What `ask`, which calls the caller's cipher (`Aead`), answers, a panic of
+/// that cipher the failure of what the store asked of it, for either call
+/// has no other way to say one. An unwind through the store would leave
+/// undone what each step does with a failure: a commit's take back of the
+/// write it could not make (`Wal::put_back`), whose batch would stand at the
+/// head of the next commit's; a handle's drop of the blocks it was settling,
+/// whose writes it had taken off its list and would never file.
+pub(crate) fn caught<T>(
+    what: &str,
+    ask: impl FnOnce() -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(ask));
+    ran.unwrap_or_else(|p| {
+        let why = p
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic".to_string());
+        Err(std::io::Error::other(format!(
+            "the store's cipher panicked as it {what}: {why}"
+        )))
+    })
+}
+
 /// `make`'s cipher placed in secret memory, behind the trait.
 pub(crate) fn secret_aead<A: Aead + Send + Sync + 'static>(
     make: impl FnOnce() -> A,
 ) -> Result<SecretAead> {
-    Ok(secret::Secret::place(make)?.map_ptr(|p| p as *mut DynAead))
+    let placed = caught("was made of its key", || secret::Secret::place(make))?;
+    Ok(placed.map_ptr(|p| p as *mut DynAead))
 }
 
 /// Two store-buffering pairs meet in the
@@ -5578,19 +5659,19 @@ mod tests {
             runs: [Run::NONE; STREAM_RUNS],
             newest: 0,
         };
-        let a = ring.take(STREAM_BUF);
-        let b = ring.take(STREAM_BUF);
+        let a = ring.take(STREAM_BUF).unwrap();
+        let b = ring.take(STREAM_BUF).unwrap();
         assert_ne!(a, b);
         ring.restart(1);
-        let c = ring.take(STREAM_BUF);
+        let c = ring.take(STREAM_BUF).unwrap();
         assert!(
             c != a && c != b,
             "a buffer of the stretch before written over"
         );
         ring.restart(2);
-        let d = ring.take(STREAM_BUF);
+        let d = ring.take(STREAM_BUF).unwrap();
         assert!(d == a || d == b, "a buffer two rests old not written again");
-        let e = ring.take(STREAM_BUF);
+        let e = ring.take(STREAM_BUF).unwrap();
         assert!(e == a || e == b, "the other one either");
         assert_ne!(d, e);
         assert_eq!(ring.bufs.len(), 3);
@@ -5685,6 +5766,32 @@ mod tests {
             "the chunk changed"
         );
         assert!(pager.check().is_err(), "the store refuses from then on");
+    }
+
+    /// A stream refused the memory of a buffer has read nothing, and the
+    /// failure is kept as one of a read is.
+    #[test]
+    fn a_stream_refused_its_buffer_is_a_read_that_failed() {
+        use crate::bytes::Bytes;
+        let dir = scratch("stream-no-memory");
+        let bytes = plain(STREAM_BUF + 2 * CHUNK, 7);
+        let path = dir.join("e");
+        envelope(&path, &bytes, 3);
+        for grown in [false, true] {
+            let pager = Pager::new(u64::MAX);
+            let hold = pager.hold();
+            let m = stream_of(&hold, &path, 3);
+            if grown {
+                assert_eq!(m.slice_at(0, 10).unwrap(), &bytes[..10]);
+            }
+            REFUSE_PLAIN.set(1);
+            // More than a buffer holds, so that the second case maps one too.
+            let read = m.slice_at(CHUNK as u64, bytes.len() - CHUNK);
+            assert_eq!(REFUSE_PLAIN.replace(0), 0, "the premise: a buffer mapped");
+            assert!(read.is_none(), "{grown}: lent what was not read");
+            let kept = pager.check().expect_err("kept").to_string();
+            assert!(kept.contains("memory for a store's plaintext"), "{kept}");
+        }
     }
 
     /// A view says what of a range is in memory, here or in the kernel's
@@ -6499,8 +6606,12 @@ mod tests {
     }
 
     impl Room for TestRoom {
-        fn read(&self, _held: u64) -> Option<u64> {
-            (!self.quiet.load(Ordering::SeqCst)).then(|| self.room.load(Ordering::SeqCst))
+        fn read(&self, _: &Pager, _: Duration) -> Option<Seen> {
+            (!self.quiet.load(Ordering::SeqCst)).then(|| Seen {
+                at: std::time::Instant::now(),
+                claimed: self.claimed(),
+                room: self.room.load(Ordering::SeqCst),
+            })
         }
         fn floor(&self) -> u64 {
             0
@@ -6715,6 +6826,37 @@ mod tests {
         drop(p);
         pager.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A reading another cache asked for is as old as it is: the cache's
+    /// next is due by when it was taken, and what the process has claimed
+    /// since then comes off the budget with it.
+    #[test]
+    fn a_reading_taken_before_the_cache_came_for_it_is_of_its_own_time() {
+        struct Old;
+        impl Room for Old {
+            fn read(&self, _: &Pager, _: Duration) -> Option<Seen> {
+                Some(Seen {
+                    room: 100 << 20,
+                    at: std::time::Instant::now() - Duration::from_secs(3600),
+                    claimed: 10 << 20,
+                })
+            }
+            fn floor(&self) -> u64 {
+                0
+            }
+            fn claimed(&self) -> u64 {
+                40 << 20
+            }
+        }
+        let pager = Pager::following_held(Box::new(Old));
+        for look in 1..=3 {
+            let c = pager.counts();
+            assert_eq!((c.rooms, c.budget), (look, 70 << 20), "{c:?}");
+            pager.follow_room();
+        }
+        pager.release_looks();
+        pager.stop();
     }
 
     /// Whether the live mapping of `path` this process holds is advised
@@ -7147,12 +7289,12 @@ mod tests {
         }
     }
 
-    /// A caller's cipher that panics leaves its chunk to the next reader:
-    /// the panic is its caller's, the chunk is empty and counted nowhere,
-    /// the next reader fills it, and the evictor, which waits for a chunk
-    /// being filled, has none to wait for.
+    /// A caller's cipher that panics is a chunk that did not read: the read
+    /// answers so and unwinds past nobody, the words are the panic's, and
+    /// every read of the store after it is refused. The chunk is empty and
+    /// counted nowhere, and nobody waits for it.
     #[test]
-    fn a_cipher_that_panics_leaves_its_chunk_to_the_next_reader() {
+    fn a_cipher_that_panics_is_a_chunk_that_did_not_read() {
         let dir = scratch("trips");
         let bytes = plain(4 * 1024 * 1024, 9);
         envelope(&dir.join("e"), &bytes, 27);
@@ -7165,23 +7307,20 @@ mod tests {
         let h = pager.hold();
         assert!(p.ensure(0, 100));
         trip.store(true, Ordering::SeqCst);
-        let panicked =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.ensure(CHUNK as u64, 100)));
+        let read = p.ensure(CHUNK as u64, 100);
         trip.store(false, Ordering::SeqCst);
-        assert!(panicked.is_err(), "the premise: the cipher panicked");
+        assert!(!read, "a chunk lent that did not decrypt");
         // Asserted before anything reads the chunk or marks its unit, either
         // of which would wait for ever for a chunk left `BUSY`.
         assert_eq!(p.state[1].load(Ordering::SeqCst), EMPTY);
         assert_eq!(p.present_chunks(), 1);
         assert_eq!(pager.held(), pages_under(&bytes, &[0]));
-        assert!(pager.check().is_ok(), "a panic is no damage");
-        assert_eq!(
-            read(&p, CHUNK as u64, 100).as_deref(),
-            Some(&bytes[CHUNK..CHUNK + 100])
-        );
-        assert_eq!(pager.held(), pages_under(&bytes, &[0, 1]));
+        let kept = pager.check().expect_err("kept").to_string();
+        let words = "a file: chunk 1: the store's cipher panicked as it decrypted: a caller's \
+                     cipher trips";
+        assert!(kept.ends_with(words), "{kept}");
         wait_for("the unit marked", || p.mark(0) > 0);
-        assert_eq!(p.free(0), pages_under(&bytes, &[0, 1]));
+        assert_eq!(p.free(0), pages_under(&bytes, &[0]));
         drop(h);
         drop(p);
         pager.stop();
@@ -7512,10 +7651,11 @@ mod tests {
     #[cfg(not(supdb_emulated))]
     #[test]
     fn plaintext_beside_the_cache_is_left_out_of_a_core_file() {
-        let mut p = PlainBuf::with(b"head", 0);
+        let mut p = PlainBuf::with(b"head", 0).unwrap();
         let mut want = b"head".to_vec();
         for i in 0..2000u32 {
             let piece = [i as u8; 1000];
+            p.reserve(piece.len()).unwrap();
             p.extend_from_slice(&piece);
             want.extend_from_slice(&piece);
             if i % 500 == 0 {
@@ -7526,7 +7666,7 @@ mod tests {
         p.truncate(4);
         assert_eq!(&*p, b"head");
         assert!(flags_at(p.as_ptr() as usize).iter().any(|f| f == "dd"));
-        let m = plain_map(STREAM_BUF);
+        let m = plain_map(STREAM_BUF).unwrap();
         assert!(flags_at(m as usize).iter().any(|f| f == "dd"));
         // SAFETY: the mapping just made, read by nobody.
         unsafe { plain_unmap(m, STREAM_BUF) };

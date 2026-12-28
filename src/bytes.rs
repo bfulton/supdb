@@ -542,6 +542,21 @@ struct Copied {
 #[cfg(target_os = "linux")]
 const HUGE: usize = 2 << 20;
 
+#[cfg(not(target_family = "wasm"))]
+thread_local! {
+    /// Whether a read of a store's file was refused on this thread, ever.
+    pub(crate) static MISREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a read of a store's file was refused on this thread: what it took
+/// for the bytes since may be none of the file's. Every operation of the store
+/// ends in the refusal, so nothing worked out from them is anyone's answer,
+/// and an assertion that holds two such reads to one another has no premise.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn misread() -> bool {
+    MISREAD.get()
+}
+
 #[cfg(all(test, target_os = "linux"))]
 thread_local! {
     /// The next move of `MmapBytes::file_back` on this thread refused, with
@@ -617,6 +632,379 @@ struct Mapped {
     /// part of a file is a mapped file in every answer, and a third kind
     /// was a third arm in every match a reader of a mapped file makes.
     _hold: Option<Box<dyn MapHeld>>,
+}
+
+/// The process's thread starts asked for whose threads have not begun.
+static STARTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One start of `STARTING`, dropped by its thread as it begins, when what its
+/// start maps is mapped, or with the closure of a start the system refused.
+pub(crate) struct ThreadRoom(());
+
+impl ThreadRoom {
+    /// One more, and how many that makes. Counted before anything is asked
+    /// for: of two that ask at once, one at least asks for both.
+    fn counted() -> (ThreadRoom, usize) {
+        let before = STARTING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        (ThreadRoom(()), before + 1)
+    }
+
+    /// What the thread runs: `body`, the start no longer in flight.
+    pub(crate) fn then<R>(self, body: impl FnOnce() -> R) -> impl FnOnce() -> R {
+        move || {
+            drop(self);
+            body()
+        }
+    }
+}
+
+impl Drop for ThreadRoom {
+    fn drop(&mut self) {
+        STARTING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// A mapping the kernel counts as `2 * pairs + 1`, each a page nothing
+/// touches: pages that may be read between pages of no access.
+#[cfg(target_os = "linux")]
+struct Split {
+    at: usize,
+    len: usize,
+}
+
+#[cfg(target_os = "linux")]
+impl Split {
+    /// The kernel's refusal where it has not as many left for the process
+    /// (`vm.max_map_count`).
+    fn of(pairs: usize) -> std::io::Result<Split> {
+        // Pages the kernel keeps in sections of 64 KiB at the most.
+        const PAGE: usize = 64 << 10;
+        let len = (2 * pairs + 1) * PAGE;
+        // SAFETY: a new mapping of pages nothing touches.
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(std::io::Error::last_os_error());
+        }
+        let split = Split {
+            at: p as usize,
+            len,
+        };
+        for i in 0..pairs {
+            // SAFETY: a page of the mapping above. Between two it splits it.
+            let rc = unsafe { libc::mprotect(p.byte_add((2 * i + 1) * PAGE), PAGE, 0) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(split)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Split {
+    fn drop(&mut self) {
+        // SAFETY: the mapping `of` made, whole, which nothing else holds.
+        unsafe { libc::munmap(self.at as *mut libc::c_void, self.len) };
+    }
+}
+
+/// The mappings the start of a thread of the standard library's takes, made
+/// and given back: a stack, a heap and a signal stack, each beside pages of no
+/// access. As many again for each start in flight, which may have mapped none
+/// of its own yet. The standard library ends the process where the kernel
+/// refuses the last two. A thread that is no start may take them in the few
+/// calls between.
+#[cold]
+#[inline(never)]
+pub(crate) fn room_for_a_thread() -> std::io::Result<ThreadRoom> {
+    let (room, starts) = ThreadRoom::counted();
+    #[cfg(target_os = "linux")]
+    drop(Split::of(3 * starts)?);
+    #[cfg(not(target_os = "linux"))]
+    let _ = starts;
+    Ok(room)
+}
+
+/// The mappings a start by the system's call takes: a stack and a heap, each
+/// beside pages of no access.
+#[cfg(target_os = "linux")]
+const STARTED: usize = 2;
+
+/// The starts at once that `SPARE` has mappings for, as many as a store makes.
+#[cfg(target_os = "linux")]
+const SPARED: usize = 4;
+
+/// Mappings the process keeps from its first start on, for a thread that
+/// begins where the kernel has none left (`first_memory`).
+#[cfg(target_os = "linux")]
+static SPARE: std::sync::Mutex<Option<Split>> = std::sync::Mutex::new(None);
+
+/// The room of a start by the system's call: `SPARE`, made where it is not
+/// held, and refused where the kernel has not the mappings. Past the starts it
+/// serves each asks for its own, as `room_for_a_thread` does.
+#[cfg(not(target_family = "wasm"))]
+fn spare_for_a_thread() -> std::io::Result<ThreadRoom> {
+    let (room, starts) = ThreadRoom::counted();
+    #[cfg(target_os = "linux")]
+    if starts > SPARED {
+        drop(Split::of(STARTED * starts)?);
+    } else {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.is_none() {
+            *spare = Some(Split::of(STARTED * SPARED)?);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = starts;
+    Ok(room)
+}
+
+/// The first memory this thread asks for, which maps it a heap: where the
+/// kernel has no mapping left for one, `SPARE` is given back for it. Asked for
+/// here, where a refusal can be answered: everywhere else it ends the process.
+#[cfg(not(target_family = "wasm"))]
+fn first_memory() {
+    let some = std::alloc::Layout::new::<[u64; 8]>();
+    // SAFETY: a layout of some bytes, given back below as it was asked for.
+    // Seen by the compiler as used, which else asks for none.
+    let two = [(); 2].map(|()| std::hint::black_box(unsafe { std::alloc::alloc(some) }));
+    // glibc answers a thread it can map no heap for with a mapping apiece,
+    // whose bytes begin sixteen past a page's. Two of a heap never both do.
+    let none = two.map(|p| p.is_null() || (cfg!(target_env = "gnu") && p as usize % 4096 == 16));
+    for p in two.into_iter().filter(|p| !p.is_null()) {
+        // SAFETY: as asked for above.
+        unsafe { std::alloc::dealloc(p, some) };
+    }
+    #[cfg(target_os = "linux")]
+    if none == [true; 2] {
+        // Unmapped under the lock: a second thread that finds it gone finds
+        // its mappings free.
+        drop(SPARE.lock().unwrap_or_else(|e| e.into_inner()).take());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = none;
+}
+
+#[cfg(not(target_family = "wasm"))]
+/// The stack of a thread `start_thread` makes: the standard library's own.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const THREAD_STACK: usize = 2 << 20;
+
+#[cfg(all(any(test, debug_assertions), not(target_family = "wasm")))]
+thread_local! {
+    /// The name `start_thread` gave the thread that asks.
+    static NAMED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// The name of the thread that asks, where `start_thread` made it. The
+/// standard library knows such a thread by no name.
+#[cfg(all(any(test, debug_assertions), not(target_family = "wasm")))]
+pub(crate) fn thread_name() -> Option<&'static str> {
+    NAMED.try_with(|n| n.get()).ok().flatten()
+}
+
+/// What wakes a thread `start_thread` made, whether it stands yet or not: a
+/// wake that comes before it does is its first sleep's.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Default)]
+pub(crate) struct ThreadWaker(std::sync::Arc<Stands>);
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Default)]
+struct Stands {
+    thread: std::sync::OnceLock<std::thread::Thread>,
+    /// Woken before `thread` was set, which is set under this lock.
+    owed: std::sync::Mutex<bool>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl ThreadWaker {
+    pub(crate) fn unpark(&self) {
+        match self.0.thread.get() {
+            Some(t) => t.unpark(),
+            None => self.owe(),
+        }
+    }
+
+    #[cold]
+    fn owe(&self) {
+        let mut owed = self.0.owed.lock().unwrap_or_else(|e| e.into_inner());
+        match self.0.thread.get() {
+            Some(t) => t.unpark(),
+            None => *owed = true,
+        }
+    }
+
+    /// This thread is the one to wake.
+    fn stands(&self) {
+        let me = std::thread::current();
+        let owed = self.0.owed.lock().unwrap_or_else(|e| e.into_inner());
+        if *owed {
+            me.unpark();
+        }
+        let _ = self.0.thread.set(me);
+    }
+}
+
+/// What a thread's body answered, or its panic.
+#[cfg(not(target_family = "wasm"))]
+type Ran<T> = std::sync::Mutex<Option<std::thread::Result<T>>>;
+
+/// The system's name for a thread, a pointer in some of its libraries.
+#[cfg(not(target_family = "wasm"))]
+struct ThreadId(libc::pthread_t);
+
+// SAFETY: a name nothing here looks behind, which the calls that take it take
+// on any thread.
+#[cfg(not(target_family = "wasm"))]
+unsafe impl Send for ThreadId {}
+// SAFETY: as `Send`: read alone where it is shared.
+#[cfg(not(target_family = "wasm"))]
+unsafe impl Sync for ThreadId {}
+
+/// A thread `start_thread` made, as `std::thread::JoinHandle` is one of the
+/// standard library's: dropped, the thread goes on and nobody joins it.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct ThreadHandle<T> {
+    /// Taken by the join, past which the id is another thread's to have.
+    id: Option<ThreadId>,
+    waker: ThreadWaker,
+    ran: std::sync::Arc<Ran<T>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<T> ThreadHandle<T> {
+    pub(crate) fn thread(&self) -> &ThreadWaker {
+        &self.waker
+    }
+
+    /// Whether the body has answered: the thread lets go of `ran` after.
+    pub(crate) fn is_finished(&self) -> bool {
+        std::sync::Arc::strong_count(&self.ran) == 1
+    }
+
+    pub(crate) fn join(mut self) -> std::thread::Result<T> {
+        if let Some(ThreadId(id)) = self.id.take() {
+            // SAFETY: a thread neither joined nor detached, by its one handle.
+            let rc = unsafe { libc::pthread_join(id, std::ptr::null_mut()) };
+            assert_eq!(rc, 0, "a store's thread is joined");
+        }
+        let answer = self.ran.lock().unwrap_or_else(|e| e.into_inner()).take();
+        answer.expect("a thread that ended has answered")
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<T> Drop for ThreadHandle<T> {
+    fn drop(&mut self) {
+        if let Some(ThreadId(id)) = self.id {
+            // SAFETY: a thread not joined, by its one handle.
+            unsafe { libc::pthread_detach(id) };
+        }
+    }
+}
+
+/// `body` on a thread of its own, named `name`, by the system's call. One the
+/// standard library starts maps a signal stack once it has begun, and ends
+/// the process where the kernel refuses it (`vm.max_map_count`).
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn start_thread<T: Send + 'static>(
+    name: &'static str,
+    stack: usize,
+    body: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<ThreadHandle<T>> {
+    let room = spare_for_a_thread()?;
+    let waker = ThreadWaker::default();
+    let ran: std::sync::Arc<Ran<T>> = Default::default();
+    let (stands, answer) = (waker.clone(), ran.clone());
+    let id = start_boxed(
+        name,
+        stack,
+        Box::new(move || {
+            stands.stands();
+            drop(room);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+            *answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        }),
+    )?;
+    let id = Some(ThreadId(id));
+    Ok(ThreadHandle { id, waker, ran })
+}
+
+/// A thread's name and what it runs, which raises no panic, until it runs it.
+#[cfg(not(target_family = "wasm"))]
+type Started = (&'static str, Option<Box<dyn FnOnce() + Send>>);
+
+/// `start_thread`'s call, once for every type of body.
+#[cfg(not(target_family = "wasm"))]
+#[cold]
+#[inline(never)]
+fn start_boxed(
+    name: &'static str,
+    stack: usize,
+    body: Box<dyn FnOnce() + Send>,
+) -> std::io::Result<libc::pthread_t> {
+    extern "C" fn run(started: *mut libc::c_void) -> *mut libc::c_void {
+        first_memory();
+        // Given back once the body has run. It is of the starter's heap: given
+        // back sooner, the body's first request of its size has it, and grows
+        // it under that heap's lock, which the starter waits for.
+        // SAFETY: the box below, given up to this thread alone.
+        let mut started = unsafe { Box::from_raw(started.cast::<Started>()) };
+        let (name, body) = (started.0, started.1.take());
+        #[cfg(any(test, debug_assertions))]
+        NAMED.set(Some(name));
+        // The system's name for the thread: fifteen bytes and a zero.
+        let mut said = [0u8; 16];
+        for (to, from) in said[..15].iter_mut().zip(name.bytes()) {
+            *to = from;
+        }
+        // SAFETY: a C string, and this thread.
+        unsafe {
+            #[cfg(target_os = "macos")]
+            libc::pthread_setname_np(said.as_ptr().cast());
+            #[cfg(not(target_os = "macos"))]
+            libc::pthread_setname_np(libc::pthread_self(), said.as_ptr().cast());
+        }
+        if let Some(body) = body {
+            body();
+        }
+        drop(started);
+        std::ptr::null_mut()
+    }
+    let started: *mut Started = Box::into_raw(Box::new((name, Some(body))));
+    let mut id = std::mem::MaybeUninit::<libc::pthread_t>::uninit();
+    let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
+    // SAFETY: attributes made, used and given back here.
+    let rc = unsafe {
+        match libc::pthread_attr_init(attr.as_mut_ptr()) {
+            0 => {
+                let rc = match libc::pthread_attr_setstacksize(attr.as_mut_ptr(), stack) {
+                    0 => libc::pthread_create(id.as_mut_ptr(), attr.as_ptr(), run, started.cast()),
+                    rc => rc,
+                };
+                libc::pthread_attr_destroy(attr.as_mut_ptr());
+                rc
+            }
+            rc => rc,
+        }
+    };
+    if rc != 0 {
+        // SAFETY: no thread was made, and the box is this call's still.
+        drop(unsafe { Box::from_raw(started) });
+        return Err(std::io::Error::from_raw_os_error(rc));
+    }
+    // SAFETY: a call that answered zero has written the id.
+    Ok(unsafe { id.assume_init() })
 }
 
 /// A file of the process's memory, gone with its last handle and its last
@@ -1982,6 +2370,288 @@ pub(crate) fn wait_for(what: &str, done: impl FnMut() -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Within a minute, on whatever thread it is asked.
+    #[cfg(not(target_family = "wasm"))]
+    const SOON: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// A wake before a thread stands is its first sleep's, as one after is.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_wake_before_a_thread_stands_is_its_first_sleeps() {
+        for (before, after) in [(true, false), (false, true), (true, true)] {
+            let (woken, slept) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                let w = ThreadWaker::default();
+                if before {
+                    w.clone().unpark();
+                }
+                w.stands();
+                if after {
+                    w.clone().unpark();
+                }
+                std::thread::park();
+                woken.send(()).unwrap();
+            });
+            let r = slept.recv_timeout(SOON);
+            assert!(r.is_ok(), "woken before {before}, after {after}");
+        }
+    }
+
+    /// A wake beside the thread's first steps is never lost, on whichever
+    /// side of them it falls.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_wake_beside_a_threads_first_steps_is_not_lost() {
+        for i in 0..2000u32 {
+            let (woken, slept) = std::sync::mpsc::channel::<()>();
+            let t = start_thread("supdb-woken", THREAD_STACK, move || {
+                std::thread::park();
+                woken.send(()).unwrap();
+            })
+            .unwrap();
+            for _ in 0..(i % 64) * 16 {
+                std::hint::spin_loop();
+            }
+            t.thread().unpark();
+            let r = slept.recv_timeout(SOON);
+            assert!(r.is_ok(), "the wake of round {i}");
+            t.join().unwrap();
+        }
+    }
+
+    /// A thread's body answers its join, by a value or by its panic, and says
+    /// it has finished once it has answered; its name is the system's and the
+    /// store's; its start is in flight no longer than it.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_started_thread_answers_its_join_by_its_value_or_its_panic() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let t = start_thread("supdb-of-a-long-name", THREAD_STACK, move || {
+            wait.recv().unwrap();
+            let mut said = [1u8; 16];
+            // SAFETY: this thread, and room for the longest name and its zero.
+            let rc = unsafe {
+                libc::pthread_getname_np(libc::pthread_self(), said.as_mut_ptr().cast(), said.len())
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(thread_name(), Some("supdb-of-a-long-name"));
+            said
+        })
+        .unwrap();
+        assert!(!t.is_finished(), "its body waits");
+        go.send(()).unwrap();
+        let t0 = std::time::Instant::now();
+        while !t.is_finished() {
+            assert!(t0.elapsed() < SOON, "the thread's end is said");
+            std::thread::yield_now();
+        }
+        assert_eq!(&t.join().unwrap(), b"supdb-of-a-long\0");
+        assert_eq!(thread_name(), None, "this thread is no store's");
+
+        let t = start_thread("supdb-panics", THREAD_STACK, || -> u32 {
+            std::panic::panic_any("a test's panic of a started thread")
+        })
+        .unwrap();
+        let p = t.join().unwrap_err();
+        let said = p.downcast_ref::<&str>();
+        assert_eq!(said, Some(&"a test's panic of a started thread"));
+    }
+
+    /// The mappings `all_but` has left to make once `most_mappings` is held.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    const FEW: usize = 1 << 12;
+
+    /// All but the last thousands of the mappings the kernel lets the process
+    /// have, by its own limit: a machine's may be sixteen times another's.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    fn most_mappings() -> Split {
+        let limit = std::fs::read_to_string("/proc/sys/vm/max_map_count").unwrap();
+        let limit: usize = limit.trim().parse().unwrap();
+        let some = FEW..=1 << 22;
+        assert!(some.contains(&limit), "premise: {limit} can be used up");
+        Split::of((limit - FEW / 2) / 2).unwrap()
+    }
+
+    /// Every mapping but `left` of the most the kernel lets the process have,
+    /// for as long as the answer is held: pages of nothing, one mapping each,
+    /// beside what `most_mappings` made.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    fn all_but(left: usize) -> Vec<Split> {
+        let page = |i: usize| {
+            let prot = [libc::PROT_NONE, libc::PROT_READ][i % 2];
+            let how = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+            // SAFETY: a page of nothing, anywhere.
+            let p = unsafe { libc::mmap(std::ptr::null_mut(), 4096, prot, how, -1, 0) };
+            let at = p as usize;
+            (p != libc::MAP_FAILED).then_some(Split { at, len: 4096 })
+        };
+        let mut pages = Vec::with_capacity(FEW);
+        pages.extend((0..FEW).map_while(page));
+        assert!(pages.len() < FEW, "premise: the kernel's limit is met");
+        pages.truncate(pages.len() - left);
+        pages
+    }
+
+    /// Whether this is the process of the test `name` alone; where it is not,
+    /// the test is run in one and passes there.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    fn alone(name: &str) -> bool {
+        const ALONE: &str = "SUPDB_TEST_BYTES_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let name = format!("bytes::tests::{name}");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--test-threads=1", "--nocapture"])
+            .env(ALONE, "")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "in a process of its own: {:?} {text}",
+            out.status
+        );
+        false
+    }
+
+    /// A started thread's body is given no block of its starter's heap: glibc
+    /// grows a block under the lock of the heap it is of, which the starter
+    /// then waits for. In a process of its own, whose few threads have a heap
+    /// each.
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_pointer_width = "64",
+        not(supdb_emulated)
+    ))]
+    #[test]
+    fn a_started_threads_body_is_given_none_of_its_starters_heap() {
+        if !alone("a_started_threads_body_is_given_none_of_its_starters_heap") {
+            return;
+        }
+        // A thread's heap is aligned to the most it may be, 64 MiB.
+        fn heap_of(block: *const u8) -> usize {
+            block as usize >> 26
+        }
+        let starter = std::thread::spawn(|| {
+            let own = heap_of(Vec::with_capacity(32).as_ptr());
+            let body = || {
+                let some = (1..=128)
+                    .map(|n| Vec::<u8>::with_capacity(8 * n))
+                    .collect::<Vec<_>>();
+                some.iter().map(|b| heap_of(b.as_ptr())).collect::<Vec<_>>()
+            };
+            let t = start_thread("supdb-heap", THREAD_STACK, body).unwrap();
+            (own, t.join().unwrap())
+        });
+        let (own, of) = starter.join().unwrap();
+        assert!(of.iter().any(|h| *h != own), "premise: a heap of its own");
+        let theirs: Vec<_> = (1..=128).filter(|n| of[n - 1] == own).collect();
+        assert!(
+            theirs.is_empty(),
+            "blocks of the starter's, in words: {theirs:?}"
+        );
+    }
+
+    /// Where the kernel has no mapping left, a start is refused, or its
+    /// thread has its first memory by the spare; the spare is made again
+    /// before another start, or that one is refused; and more starts at once
+    /// than it serves ask for their own. In a process of its own, whose
+    /// mappings it uses up.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    #[test]
+    fn a_thread_that_finds_no_mapping_left_begins_by_the_spare() {
+        if !alone("a_thread_that_finds_no_mapping_left_begins_by_the_spare") {
+            return;
+        }
+        let held = || SPARE.lock().unwrap().is_some();
+        // Each stands to the end, so that the next has a stack and a heap of
+        // its own to map.
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = std::sync::Arc::new(std::sync::Mutex::new(wait));
+        let mut made = Vec::with_capacity(16);
+        let mut start = || {
+            let (stood, stands) = std::sync::mpsc::channel::<usize>();
+            let wait = wait.clone();
+            let t = start_thread("supdb-late", THREAD_STACK, move || {
+                let some: Vec<_> = (0..100u64).map(Box::new).collect();
+                // Sixteen past a page's first byte: one mapped apiece, or one
+                // of a heap's in a page of them.
+                let at = some.iter().map(|b| &raw const **b as usize % 4096);
+                stood.send(at.filter(|at| *at == 16).count()).unwrap();
+                let _ = wait.lock().unwrap().recv();
+            })?;
+            let apart = stands.recv_timeout(SOON).expect("the thread begins");
+            assert!(apart <= 1, "{apart} of 100 mapped apiece: no heap");
+            made.push(t);
+            std::io::Result::Ok(())
+        };
+        start().unwrap();
+        assert!(held(), "from the first start on");
+        let _most = most_mappings();
+        {
+            let _full = all_but(0);
+            let rooms: Vec<_> = (0..SPARED).map(|_| spare_for_a_thread()).collect();
+            assert!(rooms.iter().all(|r| r.is_ok()), "the spare is theirs");
+            let e = spare_for_a_thread().err().expect("one more asks");
+            assert_eq!(e.raw_os_error(), Some(libc::ENOMEM));
+        }
+        let (mut refused, mut spared) = (0, 0);
+        for left in 0..8 {
+            let full = all_but(left);
+            let r = start();
+            let mut used = false;
+            if r.is_ok() && !held() {
+                used = true;
+                // Whatever the thread left of the spare's.
+                let _rest = all_but(0);
+                let e = start().expect_err("no spare to be had");
+                assert_eq!(e.raw_os_error(), Some(libc::ENOMEM));
+            }
+            drop(full);
+            refused += u32::from(r.is_err());
+            spared += u32::from(used);
+            start().unwrap();
+            assert!(held(), "made again");
+        }
+        assert!(
+            refused > 0 && spared > 0,
+            "refused {refused}, spared {spared}"
+        );
+        drop(go);
+        for t in made {
+            t.join().unwrap();
+        }
+    }
+
+    /// A handle dropped leaves its thread to run, and a start the system
+    /// refuses is an error that drops the body unrun.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_dropped_handles_thread_goes_on_and_a_refused_start_drops_its_body() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (done, ended) = std::sync::mpsc::channel::<()>();
+        drop(start_thread("supdb-alone", THREAD_STACK, move || {
+            wait.recv().unwrap();
+            done.send(()).unwrap();
+        }));
+        go.send(()).unwrap();
+        ended.recv_timeout(SOON).expect("the thread ran on");
+
+        let held = std::sync::Arc::new(());
+        let taken = held.clone();
+        let e = start_thread("supdb-refused", usize::MAX / 4, move || drop(taken))
+            .err()
+            .expect("no address space holds the stack");
+        assert!(e.raw_os_error().is_some(), "the system's own: {e}");
+        assert_eq!(
+            std::sync::Arc::strong_count(&held),
+            1,
+            "the body is dropped"
+        );
+    }
 
     /// What may be resident is the run touched, out to the ends of the large
     /// pages it lies in, and the large pages over the block's own ends, never

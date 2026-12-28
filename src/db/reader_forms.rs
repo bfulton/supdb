@@ -2,6 +2,7 @@
 //! the block cache -- built, brought up to date and given up.
 
 use super::*;
+use crate::bytes::misread;
 
 /// The partition of `parts` table `t`, which stood at place `p`, is over:
 /// at that place still, or where its last key says; none where a merge or
@@ -2892,6 +2893,15 @@ impl Reader {
         }
     }
 
+    /// The keys the window of a resumed walk takes from each source: the
+    /// `limit` left, or what `scan_blocks_resumed` said, which is taken, so
+    /// that a scan made inside the callback starts at its own.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn window_least_or(&self, limit: usize) -> usize {
+        self.fs().window_least.replace(0).max(limit)
+    }
+
     /// A cut window's resume key, just above its last key, kept in the
     /// forms state's buffer for the walk its turn ends
     /// (`Reader::scan_blocks`); false where the window holds no key.
@@ -4011,11 +4021,12 @@ impl Reader {
                         // (`Reader::batch_dropped_in`).
                         #[cfg(debug_assertions)]
                         if let Some(copied) = &copied {
-                            let again = ctx
-                                .copy_of_sources(src, table, b, unsealed)
-                                .expect("the block just read");
+                            let again = ctx.copy_of_sources(src, table, b, unsealed);
+                            assert!(misread() || again.is_ok(), "the block just read");
+                            let again = again.unwrap_or_default();
                             debug_assert!(
-                                copied.agrees(&again)
+                                misread()
+                                    || copied.agrees(&again)
                                     || (self.opts.rebase_recuts_sparse() && copied.emits_as(&again))
                                     || self.batch_dropped_in(seg, b),
                                 "a copy from the form disagrees with the build from the sources: block {b}, {}",
@@ -6501,18 +6512,18 @@ impl Reader {
                 // `SparseBlock::find_at_cut`.
                 let (i, found) = {
                     let at = sb.find_at_cut(c as u32, same, key);
-                    debug_assert_eq!(
-                        at,
-                        {
-                            let i = sb
-                                .ents
-                                .partition_point(|e| key_cmp(sb.key(e), key) == Ordering::Less);
-                            (
-                                i,
-                                i < sb.ents.len()
-                                    && key_cmp(sb.key(&sb.ents[i]), key) == Ordering::Equal,
-                            )
-                        },
+                    debug_assert!(
+                        misread()
+                            || at == {
+                                let i = sb
+                                    .ents
+                                    .partition_point(|e| key_cmp(sb.key(e), key) == Ordering::Less);
+                                (
+                                    i,
+                                    i < sb.ents.len()
+                                        && key_cmp(sb.key(&sb.ents[i]), key) == Ordering::Equal,
+                                )
+                            },
                         "a sparse form's entry by cut disagrees with its search by key"
                     );
                     at

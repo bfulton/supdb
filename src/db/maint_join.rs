@@ -1303,6 +1303,9 @@ impl Maint {
         let merged = match self.merged_set(ran, &inputs, began, why) {
             Ok(merged) => merged,
             Err(e) => {
+                for seg in self.segs() {
+                    seg.left.store(false, AtomicOrdering::Relaxed);
+                }
                 let no_room = no_room(&e);
                 if let Some(code) = no_room {
                     self.shared.put_off(code);
@@ -1383,7 +1386,14 @@ impl Maint {
         let kept: Vec<std::sync::Arc<Seg>> = self
             .segs()
             .iter()
-            .filter(|seg| !among.has(&seg.name))
+            .filter(|seg| {
+                let leaves = among.has(&seg.name);
+                // Not to one that stays, whose line the readers read.
+                if leaves {
+                    seg.left.store(true, AtomicOrdering::Relaxed);
+                }
+                !leaves
+            })
             .cloned()
             .collect();
         let mut merged = Vec::with_capacity(outputs.len() + kept.len());

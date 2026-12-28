@@ -267,7 +267,8 @@ library's to take.
 
 A store grows by adding partitions of `Options::partition_bytes`, 64 MiB by
 default. At rest each takes two of the process's memory mappings, four under a
-cipher, and one more while it has a second layout. A flush whose keys fall in
+cipher, and one more while it has a second layout; and the process keeps
+seventeen for the starts of its stores' threads. A flush whose keys fall in
 every partition holds about eight a partition at its peak, or twelve under a
 cipher. So by arithmetic Linux's default of 65,530 a process
 (`vm.max_map_count`) stops such a flush near 500 GiB, or 340 GiB under a cipher.
@@ -327,8 +328,13 @@ refused until the store is reopened.
   under a cipher keeps [a cache of its own](encryption.md).
 - **Threads.** `supdb-maint` while it is open, `supdb-upkeep` from its first
   commits on, and a third under a cipher, `supdb-pager`; `supdb-trim` from the
-  first time memory is found short; others while a seal, a merge or a layout is
-  made. Every name starts with `supdb-`, and at rest all sleep.
+  first time memory is found short; others for the length of an open, and while
+  a seal, a merge or a layout is made. Every name starts with `supdb-`, and is
+  the system's: a panic's message calls most of them `<unnamed>`. At rest
+  all sleep but `supdb-pager`, which wakes for a moment fifty times a second,
+  and looks at the process's memory in five of them. The stores of one process
+  share those looks, but for one whose memory you state, which reads its own
+  count of what it holds.
 - **Signals.** It installs no handler and blocks no signal. Its threads take the
   signal mask of the thread that makes them: the one that opens the store, and
   later the one that writes to it. A program that handles signals on one thread

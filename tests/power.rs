@@ -1954,9 +1954,7 @@ fn a_form_builds_failed_sync_in_one_file_fails_the_build_and_is_kept() {
     let failed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let f = failed.clone();
     s.fault(Box::new(move |w: &str, p: &Path| {
-        let builder = std::thread::current()
-            .name()
-            .is_some_and(|n| n.starts_with("supdb-zbuild"));
+        let builder = common::panics::on().is_some_and(|n| n.starts_with("supdb-zbuild"));
         (builder
             && w == "fdatasync"
             && p.ends_with("store.one")
@@ -3256,10 +3254,7 @@ fn a_seal_after_a_failed_form_stands_in_the_room_the_form_was_in() {
             if kept {
                 s.keep_pages();
             }
-            let builds = || {
-                let t = std::thread::current();
-                t.name().is_some_and(|n| n.starts_with("supdb-zbuild"))
-            };
+            let builds = || common::panics::on().is_some_and(|n| n.starts_with("supdb-zbuild"));
             let mut writes = 0;
             s.fault(Box::new(move |w: &str, p: &Path| {
                 if !named(p, "store.one") {
@@ -3464,7 +3459,7 @@ fn a_refused_sync_at_rest_is_kept_and_costs_a_one_file_store_no_commit_at_a_cut(
     // Every look's sync, by the thread that makes it: a seal's and a
     // merge's are on threads of their own.
     s.fault(Box::new(move |w: &str, p: &Path| {
-        let look = std::thread::current().name() == Some("supdb-maint");
+        let look = common::panics::on().as_deref() == Some("supdb-maint");
         (look && w == "fdatasync" && named(p, "store.one")).then_some(libc::EIO)
     }));
     for i in 0..2000 {
@@ -5764,7 +5759,7 @@ fn writes_to(w: &str) -> bool {
 /// Whether this is a merge's thread: a seal's writes an index of the same
 /// name.
 fn on_a_merge() -> bool {
-    std::thread::current().name() == Some("supdb-merge")
+    common::panics::on().as_deref() == Some("supdb-merge")
 }
 
 /// Whether the file at `p`, one a write has just been made to, is an ordered
@@ -8448,7 +8443,7 @@ fn this_thread() -> String {
 
 /// Whether this thread is one an open made and joins.
 fn an_opens_own() -> bool {
-    std::thread::current().name() == Some("supdb-open")
+    common::panics::on().as_deref() == Some("supdb-open")
 }
 
 /// The syncs of the log's files and of the directory in `trail` that
@@ -8723,7 +8718,12 @@ fn an_open_after_a_close_syncs_nothing_of_the_log() {
 #[test]
 fn an_open_refused_in_its_replay_waits_for_the_sync_beside_it() {
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
-    let opts = no_runs(every(1));
+    // One log file, no commit of which a slot covers: an open that needs none
+    // of a damaged file is right to go on.
+    let opts = Options {
+        seal_bytes: 1 << 20,
+        ..no_runs(every(1))
+    };
     let d = scratch("open-refused-waits");
     let mut db = Db::create(&d, opts.clone()).unwrap();
     for c in 0..300 {
@@ -8766,10 +8766,8 @@ fn an_open_refused_in_its_replay_waits_for_the_sync_beside_it() {
         })
     });
     let e = Db::open(&d, opts).err().expect("refused").to_string();
-    assert!(
-        e.contains("a page of the log says every commit below sequence"),
-        "{e}"
-    );
+    assert!(e.contains("a page of wal-"), "{e}");
+    assert!(e.contains(" says every commit below sequence "), "{e}");
     let (begun, over) = (begun.load(SeqCst), over.load(SeqCst));
     assert!(begun > 0, "premise: the open began a sync of the log");
     assert_eq!(over, begun, "each is over");

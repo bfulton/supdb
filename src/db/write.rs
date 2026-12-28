@@ -43,6 +43,26 @@ impl Drop for Leaving {
 /// it held any.
 const HEARD_MAX: usize = 16;
 
+/// The pieces an open renamed to their runs' temp names (`Db::take_back`),
+/// each with that name: named as they were found where the open refuses the
+/// store, which drops this.
+pub(super) struct TakenBack(Vec<(PathBuf, PathBuf)>);
+
+impl TakenBack {
+    /// The open has taken the store, and the runs keep their temp names.
+    pub(super) fn keep(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for TakenBack {
+    fn drop(&mut self) {
+        for (piece, tmp) in self.0.drain(..) {
+            let _ = vault::rename(&tmp, &piece);
+        }
+    }
+}
+
 impl Db {
     /// Buffered until `commit`; visible to this handle's reads immediately,
     /// so the writer reads its own writes.
@@ -555,7 +575,7 @@ impl Db {
                     );
                     vault::reworded(&e, words)
                 })?;
-                if !there || fell_back && !Db::holds_its_range(dir, n) {
+                if !there || fell_back && !Db::holds_its_range(dir, n)? {
                     return refused(&format!("which {} does not hold there", onefile::NAME));
                 }
                 if fell_back {
@@ -578,37 +598,37 @@ impl Db {
     /// its pieces' checksums and no other piece is read. A segment that does
     /// not open, or a key whose piece fails, is damage, which the store's own
     /// open or its reads answer as such; one with no key has none out of its
-    /// range.
-    fn holds_its_range(dir: &Path, name: &str) -> bool {
+    /// range. A file that cannot be mapped is the error.
+    fn holds_its_range(dir: &Path, name: &str) -> Result<bool> {
         Db::holds_keys_of(dir, name, |name, first, last| {
             Db::name_takes(name, first) && Db::name_reached(name, last)
         })
     }
 
     /// Whether the first and last keys of the segment named `name` are ones
-    /// `fits` takes, each read through its pieces' checksums. True where they
-    /// cannot be read, or it has none.
+    /// `fits` takes, each read through its pieces' checksums. True where the
+    /// file is no segment, its keys do not read or it has none; a file that
+    /// cannot be mapped is the error.
     pub(super) fn holds_keys_of(
         dir: &Path,
         name: &str,
         fits: impl Fn(&str, &[u8], &[u8]) -> bool,
-    ) -> bool {
+    ) -> Result<bool> {
         let unchecked = crate::blob::BlobOptions {
             verify_index: false,
             ..Default::default()
         };
-        let Ok(Ok(mut b)) = vault::map(dir.join(name)).map(|m| Blob::open_with(m, unchecked))
-        else {
-            return true;
+        let Ok(mut b) = Blob::open_with(vault::map(dir.join(name))?, unchecked) else {
+            return Ok(true);
         };
         if b.check_as_read(Default::default(), None).is_err() {
-            return true;
+            return Ok(true);
         }
         let last = b.keys().checked_sub(1).and_then(|r| b.key_at(r));
         let (Some(first), Some(last)) = (b.key_at(0), last) else {
-            return true;
+            return Ok(true);
         };
-        fits(name, first, last)
+        Ok(fits(name, first, last))
     }
 
     /// The open's refusal of a segment the slot it takes does not name,
@@ -643,18 +663,24 @@ impl Db {
     /// or a promotion's old name, and one that does not open is a file
     /// nothing reads. Not under a cipher, where an envelope no slot names
     /// has its key in no slot that can be read.
+    ///
+    /// Answers the pieces that are all a power cut left of the names of their
+    /// runs, for the open to take the runs by (`take_back`): with no slot
+    /// passed over (`fell_back`), nothing retired the temp name.
     pub(super) fn unnamed_refusals(
         dir: &Path,
         slot: &str,
+        fell_back: bool,
         sealed: u64,
         live: &[String],
         on_disk: &[String],
         listed: &[String],
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
+        let mut lost = Vec::new();
         let named = Among::of(live);
         let unnamed: Vec<&String> = on_disk.iter().filter(|n| !named.has(n)).collect();
         if unnamed.is_empty() {
-            return Ok(());
+            return Ok(lost);
         }
         let next_id = live
             .iter()
@@ -662,11 +688,15 @@ impl Db {
             .map(|i| i + 1)
             .max()
             .unwrap_or(0);
-        let runs: std::collections::HashSet<u64> =
+        let mut runs: std::collections::HashSet<u64> =
             listed.iter().filter_map(|n| Db::run_id(n)).collect();
         let covs: Vec<(u64, u64)> = listed.iter().filter_map(|n| Db::cov_range(n)).collect();
-        let whole =
-            |n: &str| -> Option<Blob<MmapBytes>> { Blob::open(vault::map(dir.join(n)).ok()?).ok() };
+        // One whose bytes are no segment's holds nothing a read could take. A
+        // file that cannot be mapped now is not known to be one: the error is
+        // the open's answer, since what is passed over here is swept.
+        let whole = |n: &str| -> Result<Option<Blob<MmapBytes>>> {
+            Ok(Blob::open(vault::map(dir.join(n))?).ok())
+        };
         let refused = |what: String| {
             err(&format!(
                 "refused: the manifest slot {slot} is not the store: {what}; nothing was \
@@ -695,9 +725,10 @@ impl Db {
             // What a segment that may hold writes past what the slot covers
             // says it is, in its first page: a run's piece, a merge's
             // output, or neither -- a seal's. Read only there, where the
-            // questions are asked; one that cannot be read says nothing.
+            // questions are asked; one too short for a note says nothing, and
+            // one whose read fails is the open's answer, as in `whole`.
             let head = if end >= sealed {
-                SegmentWriter::head_of(&dir.join(u)).unwrap_or_default()
+                SegmentWriter::head_of(&dir.join(u))?
             } else {
                 Vec::new()
             };
@@ -718,9 +749,20 @@ impl Db {
             // Nor is it refused where its run's range is noted (`write_cov`):
             // an open took the run into a piece of its own by then, and this
             // is a name from before it that the system would not remove.
+            //
+            // Nor where the open passed over no slot: the piece was named by
+            // none then, and its temp name retired by nobody. A run closes
+            // with that name behind no barrier where no sync by policy was
+            // due, and a filesystem may keep the later of two names it was
+            // told to sync neither of: the piece is the run.
             if end > sealed && run {
                 let noted = |s: u64| covs.iter().any(|&(a, b)| a <= s && s < b);
                 if runs.contains(&id) || run_start.is_some_and(noted) {
+                    continue;
+                }
+                if !fell_back {
+                    runs.insert(id);
+                    lost.push(u.to_string());
                     continue;
                 }
                 return Err(refused(format!(
@@ -752,7 +794,7 @@ impl Db {
             if end > sealed && !past {
                 continue;
             }
-            let Some(b) = whole(u) else {
+            let Some(b) = whole(u)? else {
                 continue;
             };
             if b.keys() == 0 {
@@ -766,11 +808,11 @@ impl Db {
                     if !Db::name_takes(n, k) {
                         continue;
                     }
-                    let h = opened.entry(n).or_insert_with(|| {
+                    if !opened.contains_key(n) {
                         vault::note("open_holder", dir.join(n));
-                        whole(n)
-                    });
-                    if h.as_ref().is_some_and(|h| h.lookup(k).is_some()) {
+                        opened.insert(n, whole(n)?);
+                    }
+                    if opened[n].as_ref().is_some_and(|h| h.lookup(k).is_some()) {
                         held = true;
                         break;
                     }
@@ -783,7 +825,32 @@ impl Db {
                 }
             }
         }
-        Ok(())
+        Ok(lost)
+    }
+
+    /// Each of `pieces`, which are all that is left of the names of their
+    /// runs (`unnamed_refusals`), renamed to its run's temp name, in the
+    /// directory and in the open's listings of it: from here the store is what
+    /// a crash that kept that name leaves, and the walk of the history says
+    /// what of the run stands.
+    pub(super) fn take_back(
+        dir: &Path,
+        pieces: Vec<String>,
+        on_disk: &mut Vec<String>,
+        listed: &mut Vec<String>,
+    ) -> Result<TakenBack> {
+        let mut back = TakenBack(Vec::new());
+        for piece in pieces {
+            let id = Db::name_id(&piece).expect("a piece's name has its run's id");
+            let (from, tmp) = (dir.join(&piece), Db::direct_tmp(dir, id));
+            vault::rename(&from, &tmp)?;
+            back.0.push((from, tmp));
+            on_disk.retain(|n| *n != piece);
+            listed.retain(|n| *n != piece);
+            listed.push(format!("direct-{id:08}.tmp"));
+        }
+        listed.sort_unstable();
+        Ok(back)
     }
 
     /// The files of `dir` whose bytes an open trusts because it reads them,
@@ -931,7 +998,7 @@ impl Db {
         }
         // A place a power cut left with what it held before may be another
         // segment, whole.
-        if !Db::holds_keys_of(dir, name, Db::name_fits) {
+        if !Db::holds_keys_of(dir, name, Db::name_fits)? {
             return Ok(Some(Err(Seg::refused(
                 dir,
                 name,
@@ -1158,10 +1225,16 @@ impl Db {
         // earlier open linked and no manifest named was removed before any
         // run was taken, and a name the manifest has
         // is a run this open does not finish -- so a file found there is
-        // refused and not replaced.
+        // the earlier open's still, whose removal the system refused: the
+        // piece takes the name over, as a copy renamed.
         // Where links are refused the piece is a copy, synced before it
         // has its name.
-        Db::name_run(dir, id, tmp, &name, None)?;
+        match Db::name_run(dir, id, tmp, &name, None) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !live.contains(&name) => {
+                Db::copy_run_over(dir, id, tmp, &name)?;
+            }
+            named => named?,
+        }
         vault::sync_dir(dir)?;
         // What the finish's pass over the keys composed, for this open's
         // own open of the piece (`Seg::open_landed`): the walk held every
@@ -1228,6 +1301,12 @@ impl Db {
                 format!("a run's segment has its name already: {}", to.display()),
             ));
         }
+        Db::copy_run_over(dir, id, tmp, name)
+    }
+
+    /// `copy_run` over whatever stands under the name.
+    fn copy_run_over(dir: &Path, id: u64, tmp: &Path, name: &str) -> Result<()> {
+        let to = dir.join(name);
         let at = dir.join(format!("seal-{id:08}.tmp"));
         (vault::copy_synced(tmp, &at).and_then(|_| vault::rename(&at, &to))).inspect_err(|_| {
             let _ = vault::remove_file(&at);
@@ -1252,11 +1331,8 @@ impl Db {
         covs: &[(u64, u64, Vec<u8>)],
     ) -> Result<RunWalks> {
         let mut walks = RunWalks::new();
-        // Each numbered run's start and its records, and the damaged runs
-        // by their starts, for the history's reach below.
-        let mut starts: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
+        // The numbered runs by their starts.
         let mut names: std::collections::BTreeMap<u64, &String> = std::collections::BTreeMap::new();
-        let mut damaged: Vec<(u64, std::io::Error)> = Vec::new();
         for name in listed {
             let Some(id) = Db::run_id(name) else {
                 continue;
@@ -1277,15 +1353,9 @@ impl Db {
             }
             let run = SegmentWriter::walk_run(&tmp)?;
             // A run whose markers name bytes the walk did not reach is
-            // damage where the history reaches it, and refused then; one
-            // the history does not reach stands past its end and is
-            // removed as it was. Decided below, before anything changes.
-            if let Err(e) = run.whole(&tmp) {
-                match SegmentWriter::run_start_of(&tmp)? {
-                    Some((start, _)) => damaged.push((start, e)),
-                    None => return Err(e),
-                }
-            }
+            // damage wherever it stands: the sync they name covered
+            // everything before the run as well (`run_left`).
+            run.whole(&tmp)?;
             // Taken by an open that wrote the slot naming its piece and
             // ended before it noted the range: the piece was synced ahead of
             // that slot and is of one commit at the least.
@@ -1299,7 +1369,6 @@ impl Db {
             }
             let placed = Db::run_placed(&tmp, listed, live, id, Some(&run))?;
             if let Some((start, _)) = placed {
-                starts.insert(start, run.len() as u64);
                 if let Some(other) = names.insert(start, name) {
                     return Err(err(&format!(
                         "refused: {other} and {name} are runs of ordered ingest that start at \
@@ -1320,63 +1389,20 @@ impl Db {
                     tmp.display()
                 )));
             }
+            // Its word is written behind the sync of its first commit, and a
+            // batch taken back out of a run with none before it takes the
+            // file to no byte (`SegmentWriter::empty_run`): no writer leaves
+            // the word over no commit.
+            if run.is_empty() && run.said_synced() {
+                return Err(err(&format!(
+                    "refused: the run of ordered ingest in {} says a sync of it returned, and \
+                     no commit of it reads: a durable commit is missing; nothing was removed",
+                    RunWalk::shown(&tmp)
+                )));
+            }
             walks.insert(id, run);
         }
-        if !damaged.is_empty() {
-            let reach = Db::history_reach(dir, listed, sealed, covs, &starts)?;
-            if let Some((_, e)) = damaged.into_iter().find(|(start, _)| *start <= reach) {
-                return Err(e);
-            }
-        }
         Ok(walks)
-    }
-
-    /// Where the history an open takes ends, worked out from what is read
-    /// and nothing written: the log's frames from `sealed` on, each gap in
-    /// their sequence filled from the ranges an earlier open noted and the
-    /// runs by their starts and their walks' records (`starts`), as the
-    /// open's own pass fills it (`fill_runs`).
-    pub(super) fn history_reach(
-        dir: &Path,
-        listed: &[String],
-        sealed: u64,
-        covs: &[(u64, u64, Vec<u8>)],
-        starts: &std::collections::BTreeMap<u64, u64>,
-    ) -> Result<u64> {
-        let mut fill = |mut next: u64, upto: u64| -> Result<u64> {
-            while next < upto {
-                if let Some(&(_, b, _)) = covs.iter().find(|&&(a, b, _)| a <= next && next < b) {
-                    next = b;
-                } else if let Some(&n) = starts.get(&next).filter(|&&n| n > 0) {
-                    next += n;
-                } else {
-                    break;
-                }
-            }
-            Ok(next)
-        };
-        let chain = Db::log_ids(listed);
-        let mut at = sealed;
-        for (i, &id) in chain.iter().enumerate() {
-            let (next, _, ended) = Wal::replay(
-                &Db::wal_path(dir, id),
-                id,
-                at,
-                at,
-                i == 0,
-                None,
-                None,
-                &mut None,
-                &Default::default(),
-                |_, _, _, _| {},
-                &mut fill,
-            )?;
-            at = next;
-            if ended {
-                return Ok(at);
-            }
-        }
-        fill(at, u64::MAX)
     }
 
     /// Where a run with no note to read starts, said by a piece name its
@@ -1422,34 +1448,48 @@ impl Db {
         Ok(Db::run_start_by_name(listed, id, walk).map(|s| (s, false)))
     }
 
-    /// What the runs the history did not take say of where it ends, `at`:
-    /// each by its start, whether it holds a commit and whether everything
-    /// before it was synced when it began. One of the last kind past the end
-    /// says what is missing before it was promised, a record lost and not a
-    /// tail a crash may take, as a gap at a chained file of the log is; one
-    /// inside the log's frames is no state a writer leaves, but where it
-    /// holds no commit and so claims no number: an open before this one
-    /// removed it and a cut lost the removal. Asked by the walk ahead and by
-    /// the open, of every run left before any is removed.
-    pub(super) fn runs_left(at: u64, left: impl Iterator<Item = (u64, bool, bool)>) -> Result<()> {
-        for (start, holds, chained) in left {
-            if start < at {
-                if holds {
-                    return Err(err(
-                        "a run of ordered ingest starts inside the sequence the log's frames hold",
-                    ));
-                }
-            } else if chained {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!(
-                        "a record is lost: the history ends at sequence {at}, and a run of \
-                         ordered ingest that began at {start} says everything before it was synced"
-                    ),
-                ));
+    /// What a run the history did not take says of where it ends, `at`: the
+    /// run in `tmp`, by its start, whether its note says everything before it
+    /// was synced when it began (`chained`), and its walk. A sync of the run
+    /// that returned says as much of the time it was made, since what a
+    /// policy acknowledges is every commit so far and `sync_run` is called
+    /// behind the sync of everything before the run (`owes_sync`): the run's
+    /// word and its markers name one (`RunWalk::names_a_sync`). One of either
+    /// kind past the end says what is missing before it was promised, a record
+    /// lost and not a tail a crash may take, as a gap at a chained file of the
+    /// log is; one inside the log's frames is no state a writer leaves, but
+    /// where it holds no commit and so claims no number: an open before this
+    /// one removed it and a cut lost the removal. Asked by the walk ahead and
+    /// by the open, of every run left before any is removed.
+    pub(super) fn run_left(
+        at: u64,
+        tmp: &Path,
+        start: u64,
+        chained: bool,
+        run: &RunWalk,
+    ) -> Result<()> {
+        if start < at {
+            if run.is_empty() {
+                return Ok(());
             }
+            return Err(err(&format!(
+                "a run of ordered ingest starts inside the sequence the log's frames hold: the \
+                 one in {} at sequence {start}, and the frames reach {at}",
+                RunWalk::shown(tmp)
+            )));
         }
-        Ok(())
+        if !chained && !run.names_a_sync() {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "a record is lost: the history ends at sequence {at}, and the run of ordered \
+                 ingest in {} that began at {start} says everything before it was synced: what \
+                 held the sequences from {at} up to {start} is gone",
+                RunWalk::shown(tmp)
+            ),
+        ))
     }
 
     /// Where a range that begins at `next` and stays short of `upto` ends:
@@ -1463,8 +1503,11 @@ impl Db {
 
     /// The refusal of a run that would reach past the frame after it.
     #[cold]
-    fn run_too_long() -> std::io::Error {
-        err("a run of ordered ingest holds more records than the log leaves it numbers")
+    fn run_too_long(tmp: &Path) -> std::io::Error {
+        err(&format!(
+            "the run of ordered ingest in {} holds more records than the log leaves it numbers",
+            RunWalk::shown(tmp)
+        ))
     }
 
     /// The walk of run `id` the open made before it changed anything
@@ -1553,7 +1596,7 @@ impl Db {
     /// everything before them was synced and begin past where a damaged
     /// run ends, a page header that names a commit past where the walk
     /// does (`Wal::named_past`), or a run left that says as much
-    /// (`runs_left`). The same where the open has something
+    /// (`run_left`). The same where the open has something
     /// else to remove or to write (`acts`). Nothing to do where neither is
     /// so; and a temp name that holds nothing is no run but the file made
     /// ahead of the next one (`Options::run_spare`), which the open leaves
@@ -1586,14 +1629,15 @@ impl Db {
             return Ok(false);
         }
         let chain = Db::log_ids(listed);
-        let mut named = 0u64;
+        // The furthest a header names, and the file it stands in.
+        let mut named = (0u64, 0u64);
         // The files before the slot's place are none of the walk's, here as
         // there (`Wal::walk_of`).
         for &id in chain.iter().filter(|&&id| place.is_none_or(|p| id >= p.id)) {
-            named = named.max(Wal::durable_named(&Db::wal_path(dir, id), id)?);
+            named = named.max((Wal::durable_named(&Db::wal_path(dir, id), id)?, id));
         }
         let mut covs: Vec<(u64, u64)> = covs.iter().map(|&(a, b, _)| (a, b)).collect();
-        let mut runs: std::collections::BTreeMap<u64, (u64, bool)> =
+        let mut runs: std::collections::BTreeMap<u64, (u64, bool, u64, PathBuf)> =
             std::collections::BTreeMap::new();
         for name in listed {
             let Some(id) = Db::run_id(name) else {
@@ -1617,7 +1661,7 @@ impl Db {
             if live.iter().any(|n| Db::name_id(n) == Some(id)) {
                 covs.push((start, start + len));
             } else {
-                runs.insert(start, (len, chained));
+                runs.insert(start, (len, chained, id, tmp));
             }
         }
         let mut fill = |mut next: u64, upto: u64| -> Result<u64> {
@@ -1628,8 +1672,10 @@ impl Db {
                 }
                 // As `fill_runs` takes it.
                 match runs.remove(&next) {
-                    Some((len, _)) if next + len > upto => return Err(Db::run_too_long()),
-                    Some((len, _)) if len > 0 => next += len,
+                    Some((len, .., tmp)) if next + len > upto => {
+                        return Err(Db::run_too_long(&tmp))
+                    }
+                    Some((len, ..)) if len > 0 => next += len,
                     _ => return Ok(next),
                 }
             }
@@ -1673,15 +1719,16 @@ impl Db {
         if !ended {
             at = fill(at, u64::MAX)?;
         }
-        if named > at {
+        if named.0 > at {
             return Err(Wal::named_past(named, at));
         }
         Wal::behind_mark(at, mark)?;
-        Db::runs_left(
-            at,
-            runs.iter()
-                .map(|(&s, &(len, chained))| (s, len > 0, chained)),
-        )?;
+        for (&start, (_, chained, id, tmp)) in &runs {
+            match walks.get(id) {
+                Some(run) => Db::run_left(at, tmp, start, *chained, run)?,
+                None => Db::run_left(at, tmp, start, *chained, &SegmentWriter::walk_run(tmp)?)?,
+            }
+        }
         Ok(true)
     }
 
@@ -1721,7 +1768,7 @@ impl Db {
             let run = Db::run_walked(walks, id, &tmp)?;
             let end = next + run.len() as u64;
             if end > upto {
-                return Err(Db::run_too_long());
+                return Err(Db::run_too_long(&tmp));
             }
             // A run that holds no commit, removed durably before the store
             // takes a write: the log's frames take its numbers from here,
@@ -3960,6 +4007,12 @@ impl Db {
     /// the name to nothing, and its landings' directory fsyncs carry it.
     #[inline(never)]
     pub(super) fn sync_run(&mut self) -> Result<()> {
+        // What the run's word and its markers say of this sync, an open holds
+        // of everything before the run (`run_left`).
+        debug_assert!(
+            self.direct.is_none() || !self.owes_sync(),
+            "a run is synced behind everything written before it"
+        );
         let Some(d) = self.direct.as_mut() else {
             return Ok(());
         };

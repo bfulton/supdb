@@ -33,11 +33,11 @@
 use super::zpages::{
     bind32, check_coded_group, check_entry, check_group, cmp_coded_key, coded_first, coded_header,
     coded_key_into, coded_rec, decode_group_more, decode_group_with, decode_record, fill_page,
-    filter_bytes, group_seek, open_group_partly_with, page_view, parse_page, record_group_seek,
-    seek_group_partly_with, verify_page_with, view_trusted, walk_group, Dec, FenceEntry,
-    FenceSearch, Fill, FillScratch, FillStats, GroupBuf, Images, KeyCodec, KeyShapeNo, NoPage,
-    PageView, PartGroup, SegIdent, SegImages, StrideLayout, StrideTrailer, Trailer, ZError, ZFence,
-    PART_STEP, STRIDE_KEY_MAX, STRIDE_MAGIC, STRIDE_W_MAX, ZCODING_BLOCK, ZCODING_RECORD,
+    filter_bytes, group_seek, open_group_partly_with, page_view, page_whole, parse_page,
+    record_group_seek, seek_group_partly_with, verify_page_with, view_trusted, walk_group, Dec,
+    FenceEntry, FenceSearch, Fill, FillScratch, FillStats, GroupBuf, Images, KeyCodec, KeyShapeNo,
+    NoPage, PageView, PartGroup, SegIdent, SegImages, StrideLayout, StrideTrailer, Trailer, ZError,
+    ZFence, PART_STEP, STRIDE_KEY_MAX, STRIDE_MAGIC, STRIDE_W_MAX, ZCODING_BLOCK, ZCODING_RECORD,
     ZGROUP_BYTES, ZMAX_GROUPS, ZNOPAGE, ZPAGE, ZTRAILER,
 };
 use super::zpages::{fence_tree_bytes, trailer_crc, trailer_magic};
@@ -5398,7 +5398,7 @@ impl ZFile {
                     }
                 };
                 if !pos.found {
-                    return Locate::Absent { decoded: false };
+                    return self.absent(p, j, pos.index, count, false);
                 }
                 return match decode_record(payload, count, pos.index, buf) {
                     Ok(rec) => Locate::Found {
@@ -5449,7 +5449,15 @@ impl ZFile {
                                     decoded: true,
                                 }
                             }
-                            None => Locate::Absent { decoded: true },
+                            // Whole, the walk may have passed the last
+                            // record: how far it came is not said.
+                            None => {
+                                let b = buf.bytes(s.len);
+                                let below = record_key(b, 0)
+                                    .is_some_and(|k| super::key_cmp(k, key) == KeyOrder::Greater);
+                                let at = [usize::from(!below), 2][usize::from(s.len == s.of)];
+                                self.absent(p, j, at, 2, true)
+                            }
                         };
                     }
                     // A stored group: opened where it lies.
@@ -5474,7 +5482,7 @@ impl ZFile {
             }
         };
         if !pos.found {
-            return Locate::Absent { decoded };
+            return self.absent(p, j, pos.index, count, decoded);
         }
         // The key's place for its next read, where the group is the
         // memo's now -- a hit, or a decode the memo took.
@@ -5489,6 +5497,39 @@ impl ZFile {
             page: p,
             decoded,
         }
+    }
+
+    /// A key not found among the `count` records of group `j` of page `p`,
+    /// whose search ended at record `index`: absent, where the group is the
+    /// one the key would be in. The page's directory said it was, by keys
+    /// nothing has held to the records since the page's first check
+    /// (`view_trusted`). A group beside the right one is one whose records
+    /// all lie to one side of the key, so a search that ended at an edge the
+    /// key may lie past reads the page's checksum again before it answers.
+    /// Where that fails the page leaves service, and the read is the raw
+    /// form's. A filter stands before the pages of most stores, and lets few
+    /// absent keys come here.
+    #[cold]
+    #[inline(never)]
+    fn absent<'a>(
+        &self,
+        p: usize,
+        j: usize,
+        index: usize,
+        count: usize,
+        decoded: bool,
+    ) -> Locate<'a> {
+        let page = self.page_bytes(p);
+        let past = || {
+            page.and_then(|page| view_trusted(page).ok())
+                .is_none_or(|v| j + 1 < v.groups())
+        };
+        let edge = index == 0 || index == count && past();
+        if edge && !page.is_some_and(|page| page_whole(page, self.bind)) {
+            self.fail(p);
+            return Locate::Fallback;
+        }
+        Locate::Absent { decoded }
     }
 
     /// `key`'s values in this partition, handed to `f` in the order the raw
@@ -12221,13 +12262,13 @@ pub fn read_budget(_usage: Usage) -> Option<Budget> {
 /// large buffers have mapped and not touched, which no reading of the
 /// process's memory sees until they are written (`blocks::mapped_bytes`
 /// less `blocks::mapped_resident_bytes`). `None` where the platform gives
-/// no reading.
+/// no reading. And the limit it was read under.
 #[cfg(feature = "cipher")]
-pub(crate) fn unreclaimable_slack(held: u64) -> Option<i64> {
+pub(crate) fn unreclaimable_slack(held: u64) -> Option<(i64, u64)> {
     let b = read_budget(Usage::Left)?;
     let coming =
         super::blocks::mapped_bytes().saturating_sub(super::blocks::mapped_resident_bytes());
-    Some(slack_of(&b, held, coming as u64))
+    Some((slack_of(&b, held, coming as u64), b.limit))
 }
 
 /// `unreclaimable_slack` over a reading: `coming` the bytes mapped and not
@@ -16570,6 +16611,69 @@ mod tests {
                     assert!(zfile.damaged(), "{name}: record {i}, read {read}");
                 }
             }
+        }
+    }
+
+    /// A group's key in the directory steers a search alone, and a page read
+    /// again from the device may give it changed: moved past the keys on either
+    /// side of it, it sends their reads to the group beside. A point read of
+    /// every key of the page finds it or leaves it to the segment, however the
+    /// group is opened, and none answers that the key is absent; and one of a
+    /// key that is absent says so over the page as it was.
+    #[test]
+    fn a_groups_key_that_changed_in_the_directory_hides_no_key() {
+        for (name, coding, memo) in [
+            ("astray-coded", ZCODING_RECORD, false),
+            ("astray-block", ZCODING_BLOCK, false),
+            ("astray-part", ZCODING_BLOCK, true),
+        ] {
+            let fx = Fixture::with_shape(name, odd_keys(1200), 256, coding, true);
+            let mut c = Changed::new(fx);
+            let part = |c: &mut Changed| {
+                c.fresh();
+                if memo {
+                    c.zfile = c.fx.attach().unwrap();
+                    c.fx.memo = ZMemo::new();
+                    c.fx.memo.point_part = true;
+                    let first = &c.fx.recs[c.first].0;
+                    assert_eq!(served(c.zfile.count(&c.fx.memo, first)), 1);
+                }
+            };
+            part(&mut c);
+            let keys: Vec<Vec<u8>> = (c.first..c.first + c.count)
+                .map(|r| c.fx.recs[r].0.clone())
+                .collect();
+            for key in &keys {
+                let none = [&key[..], b"-"].concat();
+                assert_eq!(served(c.zfile.count(&c.fx.memo, &none)), 0, "{name}");
+            }
+            assert!(!c.zfile.damaged(), "{name}: the page as it was");
+            let good = c.good[c.page * ZPAGE..(c.page + 1) * ZPAGE].to_vec();
+            let view = page_view(&good).unwrap();
+            assert!(
+                view.groups() > 2,
+                "{name}: premise: groups to stray between"
+            );
+            let mut left = [0; 2];
+            for j in 1..view.groups() {
+                let key = view.key(j).unwrap();
+                let last = key.as_ptr() as usize - good.as_ptr() as usize + key.len() - 1;
+                for (side, to) in [good[last] - 1, good[last] + 1].into_iter().enumerate() {
+                    for key in &keys {
+                        part(&mut c);
+                        c.set(last, to);
+                        match c.zfile.count(&c.fx.memo, key) {
+                            ZRead::Served { n: 1, .. } => assert!(!c.zfile.damaged()),
+                            ZRead::Fallback => {
+                                assert!(c.zfile.damaged(), "{name}: the page left in service");
+                                left[side] += 1;
+                            }
+                            r => panic!("{name}: group {j}, {to:#x}, {key:?}: {r:?}"),
+                        }
+                    }
+                }
+            }
+            assert!(left.iter().all(|&n| n > 0), "{name}: premise: {left:?}");
         }
     }
 

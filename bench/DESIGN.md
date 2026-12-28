@@ -905,7 +905,6 @@ comparator wins is an open target in `ROADMAP.md`.
   bound, a writer waits for its merges once the pieces standing cost more
   than one table's share (`Db::pieces_over`). It buys the pass, which the
   bound kills without it.
-
 - **The bursts and the update mix that keep scans ready.** Near scans, a
   commit files its writes into the block cache and builds the blocks they
   fell in (`Options::forms_settle_builds`), and in memory a syncing commit

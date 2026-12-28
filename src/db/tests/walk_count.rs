@@ -194,6 +194,18 @@ fn a_scan_asks_one_segment_whether_a_piece_stands() {
     assert!(parts[1] >= 8 * parts[0].max(1), "premise: {parts:?}");
 }
 
+/// Options of a store whose segment work advises no segment of its own
+/// accord, for the tests that do so by hand: over a platform that counts the
+/// page cache against a limit it leaves segments the kernel's advice in a
+/// stretch of commits (`Maint::quiet_look`), where a scan then lists none,
+/// and under a memory stated it reads no such limit (`Maint::fill_look`).
+fn advised_by_hand() -> Options {
+    Options {
+        memory_budget: Some(1 << 30),
+        ..Options::default()
+    }
+}
+
 /// A walk that asked the store's word in a phase of long scans, and found
 /// the phase ended by the time it holds the list, advises nothing and lists
 /// nothing: the look that puts back what is listed may have been and gone.
@@ -203,7 +215,7 @@ fn a_scan_asks_one_segment_whether_a_piece_stands() {
 fn a_phase_ended_before_the_list_is_held_advises_nothing() {
     let dir = crate::scratch::path("phase-late");
     let _ = std::fs::remove_dir_all(&dir);
-    let mut db = Db::create(&dir, Options::default()).unwrap();
+    let mut db = Db::create(&dir, advised_by_hand()).unwrap();
     db.append(b"key", b"v");
     db.commit().unwrap();
     db.flush().unwrap();
@@ -264,7 +276,7 @@ fn a_phase_ended_before_the_list_is_held_advises_nothing() {
 fn a_segment_put_back_is_let_go_outside_the_lists_lock() {
     let dir = crate::scratch::path("far-one");
     let _ = std::fs::remove_dir_all(&dir);
-    let mut db = Db::create(&dir, Options::default()).unwrap();
+    let mut db = Db::create(&dir, advised_by_hand()).unwrap();
     db.append(b"key", b"v");
     db.commit().unwrap();
     db.flush().unwrap();
@@ -294,7 +306,7 @@ fn a_quiet_stretchs_advice_goes_on_to_the_segment_that_replaces_one() {
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         publish_in_background: false,
-        ..Options::default()
+        ..advised_by_hand()
     };
     let mut db = Db::create(&dir, opts).unwrap();
     db.append(b"key", b"v");
@@ -402,7 +414,7 @@ fn advice_a_stretch_is_owed_keeps_the_segment_work_awake() {
     let opts = Options {
         zpages: ZPages::Off,
         publish_in_background: false,
-        ..Options::default()
+        ..advised_by_hand()
     };
     let mut db = Db::create(&dir, opts).unwrap();
     db.append(b"key", b"value");

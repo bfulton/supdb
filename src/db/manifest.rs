@@ -266,9 +266,8 @@ pub(super) fn in_order<J: Default + Send, T: Send>(
         let start = |_| {
             let stands = stands.clone();
             let named = thread_named("supdb-open");
-            named
-                .spawn_scoped(s, move || on_an_opens_thread(|| help(stands)))
-                .ok()
+            let helps = move || on_an_opens_thread(|| help(stands));
+            named.spawn_scoped(s, helps).ok()
         };
         helpers.extend((1..threads).map_while(start));
         for _ in &helpers {
@@ -485,16 +484,17 @@ mod open_in_order {
     }
 
     /// The list handed back has room for every job, however few were begun:
-    /// it was made before any of them.
+    /// it was made before any of them. Every job from the fourth on fails,
+    /// so that each thread ends at its first of them, however late it runs.
     #[test]
     fn the_answers_have_their_room_before_the_first_job() {
-        let third = |i| if i == 3 { Err(err("3")) } else { Ok(i) };
+        let fails = |i| if i >= 3 { Err(err("3")) } else { Ok(i) };
         for threads in [0, 1, 4] {
             let got = match threads {
-                0 => in_order_here(&jobs(1000), third),
-                n => in_order(n, &jobs(1000), third),
+                0 => in_order_here(&jobs(1000), fails),
+                n => in_order(n, &jobs(1000), fails),
             };
-            assert!(got.len() < 1000, "the premise: jobs not begun");
+            assert!(got.len() <= 3 + 4, "the premise: jobs not begun");
             assert!(got.capacity() >= 1000, "{threads}: {}", got.capacity());
         }
     }
@@ -2071,11 +2071,13 @@ pub(super) fn manifest_read_all(dir: &Path) -> Result<(Vec<Manifest>, [Option<va
         }
         match manifest_open(dir, &buf) {
             Ok(m) => valid.push(Manifest { slot: i, ..m }),
-            // A newer release's slot beside an older one is not a torn
-            // write: the older slot is the state before the newer
-            // release's publish, and taking it would be a misread.
-            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return Err(e),
-            Err(e) => torn = Some(e),
+            // Torn only by what its bytes say, each such refusal of kind
+            // `InvalidData`. A newer release's slot beside an older one is
+            // not a torn write: the older slot is the state before the newer
+            // release's publish, and taking it would be a misread. Nor is one
+            // whose cipher gave no answer.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => torn = Some(e),
+            Err(e) => return Err(e),
         }
     }
     valid.sort_by_key(|m| std::cmp::Reverse(m.seq));
@@ -2796,6 +2798,25 @@ mod store_format {
             block::crc32_resume(crc32(&file[q - 8..q]), &file[q + 12..q + 24])
                 == u32::from_le_bytes(file[q + 8..q + 12].try_into().unwrap())
         }));
+        // Nor where a cut before any sync of the file took its first page,
+        // and with it the note that says the seed.
+        let bare = fresh("format-run-forged-no-note");
+        for (n, b) in the_directory(&d) {
+            std::fs::write(bare.join(n), b).unwrap();
+        }
+        let bare_run = bare.join(run.file_name().unwrap());
+        let mut torn = file.clone();
+        torn[..crate::format::SUPER as usize].fill(0);
+        std::fs::write(&bare_run, &torn).unwrap();
+        let walk = SegmentWriter::walk_run(&bare_run).unwrap();
+        assert_eq!((walk.len(), walk.named, walk.seed), (0, 0, None));
+        drop(walk);
+        let db = Db::open(&bare, opts.clone()).expect("a run no sync had covered");
+        let mut held = 0;
+        db.scan(b"", usize::MAX, |_, _| held += 1).unwrap();
+        assert_eq!(held, 0);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&bare);
         let hole = RunWalk::BASE + (end - RunWalk::BASE) / 5;
         file[hole..hole + 512].fill(0);
         std::fs::write(&run, &file).unwrap();

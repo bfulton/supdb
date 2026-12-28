@@ -311,6 +311,9 @@ pub(super) struct State {
     /// paid 30% and 43% for forms nothing read.
     pub(super) scans: AtomicU64,
     pub(super) forms_bytes: AtomicUsize,
+    /// The bytes of the forms carried from this state into the one that
+    /// replaced it (`State::carry_published`): they wait with that one.
+    pub(super) forms_carried: AtomicUsize,
 }
 
 /// `State::forms_at` while no canonical form is kept: the position of no
@@ -448,11 +451,27 @@ impl State {
             }
         }
         next.forms_bytes = AtomicUsize::new(bytes);
+        self.forms_carried.store(bytes, AtomicOrdering::Relaxed);
         rebases
     }
 }
 
 impl State {
+    /// The bytes that wait with this state as it is handed over: its forms
+    /// but those the next was made with, and the files of the segments a
+    /// merge has replaced that no state handed over before it held
+    /// (`Seg::left`). Where another holds some of it still, the writer's
+    /// cache a form or a caller a segment, it is too high, and freeing the
+    /// state lets a reference go.
+    fn kept_alone(&self) -> usize {
+        let forms = self.forms_bytes.load(AtomicOrdering::Relaxed);
+        let carried = self.forms_carried.load(AtomicOrdering::Relaxed);
+        let left = |s: &&std::sync::Arc<Seg>| s.left.swap(false, AtomicOrdering::Relaxed);
+        let segs = self.segs.iter().filter(left).map(|s| s.file_bytes());
+        let segs = segs.sum::<u64>() as usize;
+        forms.saturating_sub(carried).saturating_add(segs)
+    }
+
     /// What of a state no pin holds takes long to free, handed over where it
     /// is past `room`, what is left of what its sweep frees itself
     /// (`FREED_HERE`), and taken off that where it is not: its forms, and
@@ -461,6 +480,11 @@ impl State {
     /// left once a state's went over, so a segment two states of a sweep
     /// hold goes over with both and is never the sweep's to let go last. The
     /// tables go with the state: a table's blocks are the next table's.
+    /// Nothing is handed over where as much waits as may (`GIVEN_MOST`) and
+    /// the partitions' bytes beside it, and the state goes whole where it was
+    /// found: a merge of the whole store leaves as much in one state, or a
+    /// freeze of a store scanned whole, and the state after it is not a
+    /// commit's to free for that.
     pub(super) fn hand_parts(&mut self, freer: &Freer, room: &mut usize) {
         #[cfg(test)]
         PARTS_READ.with(|n| n.set(n.get() + 1));
@@ -476,11 +500,14 @@ impl State {
                 return;
             }
         }
-        if !freer.ready() {
+        let waits = freer.states.given_bytes.load(AtomicOrdering::Relaxed);
+        let most = GIVEN_MOST.saturating_add(self.data_bytes as usize);
+        if waits >= most || !freer.ready() {
             return;
         }
         *room = 0;
         let parts = StateParts {
+            alone: self.kept_alone(),
             forms: StateForms(std::mem::take(&mut self.forms)),
             #[cfg(feature = "testing")]
             bytes,
@@ -493,6 +520,8 @@ impl State {
 /// What a state hands over of itself (`State::hand_parts`): its forms, of
 /// `bytes` for a test's census, and its segments.
 pub(super) struct StateParts {
+    /// The bytes that wait with it (`State::kept_alone`).
+    pub(super) alone: usize,
     pub(super) forms: StateForms,
     #[cfg(feature = "testing")]
     pub(super) bytes: usize,
@@ -899,7 +928,7 @@ pub(super) struct Shared {
     /// those that ended at each spawn, and the rest at the close
     /// (`Maint::stop`), so that none runs on past it. Taken by a merge's
     /// thread at a spawn and by the close, never by a foreground thread.
-    pub(super) z_finish_threads: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+    pub(super) z_finish_threads: std::sync::Mutex<Vec<crate::bytes::ThreadHandle<()>>>,
     /// Who waits for a slot for a build at a merge's finish, or for every
     /// such build to end (`z_finish_wait`): merges' threads and the
     /// segment work's, woken at each build's end.
@@ -1654,7 +1683,7 @@ pub(super) struct Shared {
     pub(super) fault_ns: AtomicU64,
     pub(super) trim_refills: std::sync::atomic::AtomicBool,
     pub(super) refill_due: std::sync::atomic::AtomicBool,
-    pub(super) trim_thread: std::sync::OnceLock<std::thread::Thread>,
+    pub(super) trim_thread: std::sync::OnceLock<crate::bytes::ThreadWaker>,
     /// The trim thread in flight, where whoever starts it puts it: the
     /// writer at the open of a store that fits its forms from the start,
     /// the segment work at the look that first finds the store short
@@ -2305,7 +2334,7 @@ impl Drop for AtUnwind<'_> {
 
 /// The trim thread in flight: its handle and the flag that stops it.
 pub(super) struct Trimmer {
-    pub(super) handle: Option<std::thread::JoinHandle<()>>,
+    pub(super) handle: Option<crate::bytes::ThreadHandle<()>>,
     pub(super) stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -2567,11 +2596,13 @@ pub(super) const FREED_HERE: usize = 1 << 20;
 /// writer's cache keeps any to give back, and each is a free all the same.
 pub(super) const FREED_LEAST: usize = 256;
 
-/// What one list has handed over and is not freed yet at most, in bytes of
-/// forms (`RetireList::given_bytes`), for a sweep to hand it more: past it a
+/// What one list has handed over and is not freed yet at most, in bytes
+/// (`RetireList::given_bytes`), for a sweep to hand it more: past it a
 /// sweep frees what it finds itself. The thread that frees also trims, for
 /// as long as that takes, and nothing else holds what waits for it to any
-/// bound.
+/// bound: forms in memory, and in the files of segments and of their forms
+/// room on the disk, which a store in one file grows by and keeps for what
+/// it writes later.
 pub(super) const GIVEN_MOST: usize = 32 << 20;
 
 /// Whom a sweep hands what it is not to free itself (`RetireList::see_off`):
@@ -2593,7 +2624,7 @@ impl Default for Freer {
         Freer {
             open: crate::sync::AtomicBool::new(false),
             store: std::sync::OnceLock::new(),
-            states: RetireList::new(),
+            states: RetireList::of_parts(),
         }
     }
 }
@@ -2767,8 +2798,14 @@ pub(super) struct RetireList<T> {
     /// What no pin holds, handed over to be freed (`Freer`): out of `len`,
     /// and in `bytes` until it is.
     pub(super) given: crate::sync::AtomicPtr<RetireNode<T>>,
-    /// What of `bytes` is there: garbage, and no pin's to hold.
+    /// What of `bytes` is there: garbage, and no pin's to hold. And of a
+    /// list that is not weighed, what its items there say of themselves
+    /// (`RetireList::bulk`).
     pub(super) given_bytes: AtomicUsize,
+    /// The bytes an item handed over keeps until it is freed, of a list
+    /// whose items are held to a bound there alone (`GIVEN_MOST`) and not
+    /// weighed (`RetireList::weight`): the same whenever it is asked.
+    pub(super) bulk: fn(&T) -> usize,
     /// How many were handed over and are not let go of yet, in `given` or in
     /// the hands of who frees them: what a settle waits for
     /// (`Shared::let_go`). Added to ahead of the hand-over and taken from
@@ -2945,6 +2982,17 @@ impl RetireList<RetiredZ> {
         let mut l: RetireList<RetiredZ> = RetireList::new();
         // SAFETY: the list's own until it drops it.
         l.cost = |r| unsafe { &*r.z }.file_bytes() as usize;
+        // Too high for a file another cell holds, whose hold alone goes.
+        l.bulk = l.cost;
+        l
+    }
+}
+
+impl RetireList<StateParts> {
+    /// What states handed over of themselves (`Freer::states`).
+    fn of_parts() -> RetireList<StateParts> {
+        let mut l: RetireList<StateParts> = RetireList::new();
+        l.bulk = |p| p.alone;
         l
     }
 }
@@ -2959,6 +3007,11 @@ impl<T> RetireList<T> {
             .store(std::ptr::null_mut(), AtomicOrdering::Relaxed);
         self.len.store(0, AtomicOrdering::Relaxed);
         self.given_len.store(0, AtomicOrdering::Relaxed);
+        // What a weighed list counts, its items' own words count with
+        // (`CountedBy`), and those are left as they are.
+        if self.bytes.load(AtomicOrdering::Relaxed) == 0 {
+            self.given_bytes.store(0, AtomicOrdering::Relaxed);
+        }
     }
 
     pub(super) fn new() -> RetireList<T> {
@@ -2969,6 +3022,7 @@ impl<T> RetireList<T> {
             bytes: Default::default(),
             given: crate::sync::AtomicPtr::new(std::ptr::null_mut()),
             given_bytes: AtomicUsize::new(0),
+            bulk: |_| 0,
             given_len: crate::sync::AtomicUsize::new(0),
             cost: |_| 0,
             part: |_, _, _| {},
@@ -3154,6 +3208,8 @@ impl<T> RetireList<T> {
     /// but where a later one has them: ahead of the word that says so, from
     /// which on such a one takes them back.
     fn count_given(&self, item: &T) {
+        let bulk = (self.bulk)(item);
+        self.given_bytes.fetch_add(bulk, AtomicOrdering::Relaxed);
         let bytes = (self.weight)(item);
         if bytes == 0 {
             return;
@@ -3311,10 +3367,14 @@ impl<T> RetireList<T> {
         let (mut p, mut n) = (first, 0);
         while !p.is_null() {
             // SAFETY: taken off the list by the swap, so this call's alone.
-            p = unsafe { &*p }.next;
+            let node = unsafe { &mut *p };
+            let next = std::mem::replace(&mut node.next, std::ptr::null_mut());
+            let bulk = (self.bulk)(&node._item);
+            self.free(p, None, &self.given_bytes);
+            self.given_bytes.fetch_sub(bulk, AtomicOrdering::Relaxed);
+            p = next;
             n += 1;
         }
-        self.free(first, None, &self.given_bytes);
         // Released, so that whoever reads none left finds them let go of.
         self.given_len.fetch_sub(n, AtomicOrdering::Release);
     }
@@ -3678,7 +3738,7 @@ impl Drop for Shared {
     fn drop(&mut self) {
         #[cfg(all(test, feature = "cipher"))]
         {
-            let on = std::thread::current().name().map(String::from);
+            let on = panics::on();
             *self.grace_hold.ended_on.lock().unwrap() = Some(on.unwrap_or_default());
         }
         self.unlist();
@@ -4254,7 +4314,7 @@ impl Shared {
     /// build one that `refuse_threads` names by `bit` asks for a stack no
     /// address space holds, so that the kernel refuses it as it does past a
     /// limit on threads or out of memory.
-    pub(super) fn store_thread(&self, name: &str, bit: u8) -> std::thread::Builder {
+    pub(super) fn store_thread(&self, name: &'static str, bit: u8) -> StoreThread {
         let builder = thread_named(name);
         #[cfg(test)]
         if self.refuse_threads.fetch_and(!bit, AtomicOrdering::AcqRel) & bit != 0 {

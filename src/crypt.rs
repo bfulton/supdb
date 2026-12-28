@@ -188,6 +188,12 @@ pub trait Aead {
     /// Verify `tag` over `aad` and `buf` and decrypt `buf` in place. `false`
     /// when the tag does not match, with `buf` left in any state: the caller
     /// here discards it.
+    ///
+    /// A cipher that cannot decrypt panics. A store under it catches that and
+    /// answers an error that carries the panic's words. In a read of a
+    /// segment or an index the failure is kept, as a tag that does not match
+    /// is: every call of the store answers it until the store is opened
+    /// again. An `open` it happens in is refused.
     #[must_use]
     fn decrypt(&self, nonce: &[u8; NONCE], aad: &[u8], buf: &mut [u8], tag: &[u8; TAG]) -> bool;
 }
@@ -216,7 +222,8 @@ impl<A: Aead + ?Sized> Aead for &A {
 /// says so with an error, and the store's `create`, `open` or rewrap
 /// answers it, in words that name the step, with the directory as it was.
 /// A wrap that does not open under this key, or was changed, is
-/// `Ok(false)`, which the store answers as a key that is wrong.
+/// `Ok(false)`, which the store answers as a key that is wrong. A panic of
+/// either call is caught, and answered as such an error is.
 ///
 /// Every `Aead` is one: it wraps by sealing the key under a nonce drawn
 /// from the operating system, `nonce | ciphertext | tag`, with `context`

@@ -361,7 +361,9 @@ fn an_idle_plan_is_made_again_past_a_refused_thread_and_a_failed_merge() {
     assert!(!planned(&mut db), "looked at");
     db.hold_merge_landing(false);
     let failed = db.with_maint(|m| {
-        let fails = std::thread::spawn(|| Err(err("the merge failed (injected)")));
+        let fails = thread_named("supdb-merge")
+            .spawn(|| Err(err("the merge failed (injected)")))
+            .unwrap();
         let made = std::mem::replace(&mut m.compacting[0].handle, fails);
         made.join().unwrap()?;
         let gen = m.state().gen;

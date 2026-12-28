@@ -425,6 +425,7 @@ impl Db {
             forms_complete: std::sync::atomic::AtomicBool::new(false),
             scans: AtomicU64::new(0),
             forms_bytes: AtomicUsize::new(0),
+            forms_carried: AtomicUsize::new(0),
             segs: cur.segs.clone(),
             mem: cur.mem.clone(),
             frozen: cur
@@ -1895,6 +1896,7 @@ impl Db {
         // Refused before the store is drained for it: a name to be made
         // under, in a directory that is there.
         let tmp = checkpoint_tmp(dest)?;
+        vault::takes_name(&tmp)?;
         if let Some(parent) = tmp.parent().filter(|p| !p.as_os_str().is_empty()) {
             vault::dir_exists(parent).map_err(|e| {
                 let what = format!("a checkpoint to {} needs its directory", dest.display());
@@ -2300,6 +2302,7 @@ impl Db {
             forms_complete: std::sync::atomic::AtomicBool::new(false),
             scans: AtomicU64::new(0),
             forms_bytes: AtomicUsize::new(0),
+            forms_carried: AtomicUsize::new(0),
             segs: cur.segs.clone(),
             mem: fresh.clone(),
             // Made again from `cur` on every retry, so a table a
@@ -2376,6 +2379,9 @@ impl Db {
         // SAFETY: the caller's alone until the swap below publishes it.
         unsafe { (*p).born = born };
         if !publish_over(&shared.state, cur_p, p) {
+            // SAFETY: the caller is pinned. What it had carried goes with `p`.
+            let carried = unsafe { &(*cur_p).forms_carried };
+            carried.store(0, AtomicOrdering::Relaxed);
             return false;
         }
         #[cfg(test)]
@@ -2739,6 +2745,7 @@ impl Db {
                 forms_complete: std::sync::atomic::AtomicBool::new(false),
                 scans: AtomicU64::new(0),
                 forms_bytes: AtomicUsize::new(0),
+                forms_carried: AtomicUsize::new(0),
                 segs: cur.segs.clone(),
                 mem: mem.clone(),
                 frozen: cur.frozen.clone(),

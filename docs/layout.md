@@ -560,7 +560,7 @@ The reader tries 2048, then 3072, and takes the first note whose kind is one of 
 Example: unchained, `start` 100, `seed` `0x0123456789ABCDEF`:
 `33 4e 55 52 44 50 55 53 64 00 00 00 00 00 00 00 ef cd ab 89 67 45 23 01 3b 24 a1 cf 00 00 00 00`.
 
-Once a sync that covered a commit of the run has returned, the writer puts a word at 2560. It is `kind u64 ‖ start u64 ‖ crc u64`, with kind `0x5355504452555359` (`RUN_SYNCED_MAGIC`, bytes `59 53 55 52 44 50 55 53`), the run's `start`, and the CRC-32C of bytes 0..16, zero-extended. The next sync of the file covers it, and the finish writes it again. An open refuses a run with no valid note that has this word, since the note was on the device before it.
+Once a sync that covered a commit of the run has returned, the writer puts a word at 2560. It is `kind u64 ‖ start u64 ‖ crc u64`, with kind `0x5355504452555359` (`RUN_SYNCED_MAGIC`, bytes `59 53 55 52 44 50 55 53`), the run's `start`, and the CRC-32C of bytes 0..16, zero-extended. The next sync of the file covers it, and the finish writes it again. An open refuses a run with no valid note that has this word, since the note was on the device before it, and one that starts past the end of the history, since what stood before the run was too (section 7.5).
 
 A merge note marks a merge's output. It is at 2048 only, and 3072 stays zero:
 
@@ -886,15 +886,15 @@ Example: with seed `0x0123456789ABCDEF`, `crc32c(seed)` is `0x65B0D823`. The rec
 
 ### 7.4 Search past the end
 
-If the walk stopped before the file's end, the open searches each byte offset `q` past the commit point for a marker: 8 bytes `00 00 00 00 53 55 50 45`, a `len ≤ q − 4288`, and a CRC that holds over the `len` bytes before `q`. Let `named` = the greatest `4288 + word@20` over the markers found. If `named` lies past the commit point, a commit that was durable is missing from the run. The open refuses if the history (section 5.6) reaches the run's `start`. If it does not, the run stands past the end of the history and is treated as section 7.5 says.
+If the walk stopped before the file's end, the open searches each byte offset `q` past the commit point for a marker: 8 bytes `00 00 00 00 53 55 50 45`, a `len ≤ q − 4288`, and a CRC that holds over the `len` bytes before `q`. Let `named` = the greatest `4288 + word@20` over the markers found. If `named` lies past the commit point, a commit that was durable is missing from the run. The open refuses, whether or not the history (section 5.6) reaches the run's `start`, but for a run whose records the named segments hold by its `start` or by a `cov-` range (section 3.6).
 
 ### 7.5 Sequence numbers
 
 A run's records take sequence numbers one each, from the note's `start`, in file order. A marker takes none. `start` is the log's next sequence when the run began, so a run's records follow the log's frames before it. Section 3.6 says which runs are already in the named segments. Any other run is the store's only where the walk of section 5.6 reaches its `start`:
 
-- A run that starts past the walk's end is not part of the store, and the open removes it. If its note is of the chained kind (section 6.3), everything before it was on the device, so a record is lost and the open refuses.
+- A run that starts past the walk's end is not part of the store, and the open removes it. It refuses instead, a record being lost, where the run says that everything before it was on the device: its note is of the chained kind (section 6.3), its word stands at 2560, or a marker anywhere in its file, held to its `len` and CRC as section 7.4 does, has a `named` that is not 0. A writer syncs what stands before a run ahead of the run's own first sync.
 - A run with records whose `start` falls inside the log's frames is damage. So are two runs with one `start`.
-- A run with no whole batch holds no records and fills nothing.
+- A run with no whole batch holds no records and fills nothing. Where its word stands at 2560 it held one that a sync covered, and the open refuses.
 
 ### 7.6 The run once it joins
 

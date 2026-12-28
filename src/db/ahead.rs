@@ -227,35 +227,27 @@ impl SnapBounds {
         let mut r = (b * CACHE_BLOCK).min(keys);
         let mut kbuf = Vec::new();
         let lost = std::cell::Cell::new(None);
-        // Through the form file where the handle reads it: each key's cut
-        // by the fence and one group, the group the memo holds after the
-        // first; over the heads and the raw records otherwise, each from
-        // the rank the key before it reached.
-        let via_z = rd.zc(seg).is_some();
+        // Over the heads and the raw records, each from the rank the key
+        // before it reached, also where a form file came since the look
+        // above: the ranks are the partition's and one in both.
         for i in lo..hi {
             let (k, _) = snap
                 .get(i)
                 .ok_or_else(|| err("block cache: a snapshot bound did not resolve"))?;
-            let same = if via_z {
-                let (c, at) = cut_reads(seg, rd.cache_cut(seg, r, keys, k))?;
-                r = c;
-                r < keys && at == Ordering::Equal
-            } else {
-                r = seg.ord.advance_below(r, k, |j| key_or_lost(seg, j, &lost));
-                r < keys
-                    && match seg.ord.whole_key_at(r, &mut kbuf) {
-                        Some(w) => w == k,
-                        None => match seg.raw().key_at(r) {
-                            Some(at) => at == k,
-                            // Where the walk did not ask, its head is
-                            // already past the key's.
-                            None => {
-                                bounds_read(seg, &lost)?;
-                                false
-                            }
-                        },
-                    }
-            };
+            r = seg.ord.advance_below(r, k, |j| key_or_lost(seg, j, &lost));
+            let same = r < keys
+                && match seg.ord.whole_key_at(r, &mut kbuf) {
+                    Some(w) => w == k,
+                    None => match seg.raw().key_at(r) {
+                        Some(at) => at == k,
+                        // Where the walk did not ask, its head is
+                        // already past the key's.
+                        None => {
+                            bounds_read(seg, &lost)?;
+                            false
+                        }
+                    },
+                };
             self.cuts[i - from].store(((r as u32) << 1) | same as u32, AtomicOrdering::Relaxed);
         }
         self.ready[b].store(true, AtomicOrdering::Release);
@@ -273,7 +265,7 @@ pub(super) type PieceRanks = Vec<Option<std::sync::Arc<Vec<u32>>>>;
 /// cover, and the keys written from there on, for the install to splice into
 /// them.
 pub(super) struct Ahead {
-    pub(super) handle: Option<std::thread::JoinHandle<()>>,
+    pub(super) handle: Option<crate::bytes::ThreadHandle<()>>,
     pub(super) rx: std::sync::mpsc::Receiver<Built>,
     /// The builder's word: zero to go on, `AHEAD_STOP`, or `AHEAD_REST`.
     pub(super) stop: std::sync::Arc<std::sync::atomic::AtomicU8>,

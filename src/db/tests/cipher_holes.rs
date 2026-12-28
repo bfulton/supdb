@@ -439,6 +439,55 @@ fn a_log_cut_short_of_the_slots_place_goes_on_past_it() {
 /// A place as a slot says it.
 type LogPlace = vault::Place;
 
+/// A record's tag, which the record or the file after it is linked to.
+type LogLink = vault::Link;
+
+/// A link of one byte throughout.
+fn link_of(byte: u8) -> LogLink {
+    [byte; vault::TAG_LEN]
+}
+
+/// A directory with a store's vault over it and no store in it, which stand
+/// as long as what is answered first, and the path of a file of its log.
+fn vault_and_log(name: &str) -> (impl Sized, PathBuf) {
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = crate::scratch::path(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let held = vault::Vault::create(&dir, &vault::tests::cipher(9)).unwrap();
+    let path = held.dir().join("wal-00000005");
+    ((held, Gone(dir)), path)
+}
+
+/// A file of the log for `path`, of one-put batches at the sequences given, a
+/// record each: its bytes, where each record ends, and the link of the last.
+fn sealed_log(
+    path: &Path,
+    id: u64,
+    kind: u8,
+    link: LogLink,
+    seqs: &[u64],
+) -> (Vec<u8>, Vec<usize>, LogLink) {
+    let (enc, mut file) = Wal::begin(path, id, kind, 0, link).unwrap();
+    let mut enc = enc.unwrap();
+    let mut ends = Vec::new();
+    for &seq in seqs {
+        let (mut frames, mut record) = (Vec::new(), Vec::new());
+        wal_frame(&mut frames, 0, seq, wal_seed(id), WAL_PUT, b"k", b"v");
+        wal_frame(&mut frames, 0, seq + 1, wal_seed(id), WAL_COMMIT, b"", b"");
+        enc.seal_into(wal_stream_at(file.len() as u64), &frames, &mut record)
+            .unwrap();
+        file.extend_from_slice(&record);
+        ends.push(file.len());
+    }
+    (file, ends, enc.next_link())
+}
+
 /// The end of a sealed log file as an open looks at it before it gives the
 /// file's pages back (`LogSyncs::owes`), its records' sequences under the
 /// cipher: what stands past the slot's place in the file it names, or in a
@@ -608,10 +657,10 @@ fn a_log_short_of_its_slots_place_opens_where_all_it_holds_is_covered() {
 
 /// What the open makes of each log file by the slot's place: the files
 /// before the place's are covered, that one is read from the place, and the
-/// ones after it whole, each the next of the one before. The place's own
-/// file alone may be gone, which the next is told; any other gap is a file
-/// of the history missing. No file is held to anything where the slot says
-/// no place.
+/// ones after it whole, each the next of the one before. Where the ids have
+/// a gap the file past it is told the one due, and with no link to tell it
+/// by the file is missing. No file is held to anything where the slot says no
+/// place.
 #[test]
 fn a_log_file_is_walked_by_where_the_slots_place_is() {
     let place = |exact: bool| vault::Place {
@@ -646,9 +695,9 @@ fn a_log_file_is_walked_by_where_the_slots_place_is() {
         }
         for prev in [None, Some(2), Some(3)] {
             assert_eq!(walk(prev, 4), (Ok("from"), begun(None)));
-            assert_eq!(walk(prev, 5), (Ok("whole"), begun(Some(4))));
-            let e = walk(prev, 6).0.unwrap_err();
-            assert!(e.contains("wal-00000004 is missing"), "{e}");
+            for id in [5, 6] {
+                assert_eq!(walk(prev, id), (Ok("whole"), begun(Some(4))));
+            }
         }
         assert_eq!(walk(Some(4), 5), (Ok("whole"), None));
         assert_eq!(walk(Some(7), 8), (Ok("whole"), None));
@@ -735,19 +784,8 @@ fn a_file_begun_after_a_covered_record_a_cut_took_ends_the_log() {
     let path = |id: u64| held.dir().join(format!("wal-{id:08}"));
     // A file of one-put batches at the sequences given, a record each, and
     // where each record ends.
-    let file = |id: u64, kind: u8, link: vault::Link, seqs: &[u64]| -> File {
-        let (enc, mut file) = Wal::begin(&path(id), id, kind, 0, link).unwrap();
-        let mut enc = enc.unwrap();
-        let mut ends = Vec::new();
-        for &seq in seqs {
-            let (mut frames, mut record) = (Vec::new(), Vec::new());
-            wal_frame(&mut frames, 0, seq, wal_seed(id), WAL_PUT, b"k", b"v");
-            wal_frame(&mut frames, 0, seq + 1, wal_seed(id), WAL_COMMIT, b"", b"");
-            enc.seal_into(wal_stream_at(file.len() as u64), &frames, &mut record)
-                .unwrap();
-            file.extend_from_slice(&record);
-            ends.push(file.len());
-        }
+    let file = |id: u64, kind: u8, link, seqs: &[u64]| -> File {
+        let (file, ends, _) = sealed_log(&path(id), id, kind, link, seqs);
         (file, ends)
     };
     let tag = |f: &File, i: usize| -> vault::Link {
@@ -1162,27 +1200,17 @@ fn a_slot_written_after_an_open_says_the_open_synced_the_log() {
 /// missing.
 #[test]
 fn a_log_file_begun_past_a_lost_covered_record_ends_the_log() {
-    let dir = crate::scratch::path("short");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let held = vault::Vault::create(&dir, &vault::tests::cipher(9)).unwrap();
-    let path = held.dir().join("wal-00000005");
-    let (at_place, lost) = ([7; vault::TAG_LEN], [8; vault::TAG_LEN]);
-    let walk = |kind: u8, begun: vault::Link, short: bool, gone: Option<u64>| {
-        let (enc, mut file) = Wal::begin(&path, 5, kind, 0, begun).unwrap();
-        let (mut frames, mut record) = (Vec::new(), Vec::new());
-        wal_frame(&mut frames, 0, 12, wal_seed(5), WAL_PUT, b"k", b"v");
-        wal_frame(&mut frames, 0, 13, wal_seed(5), WAL_COMMIT, b"", b"");
-        enc.unwrap()
-            .seal_into(wal_stream_at(file.len() as u64), &frames, &mut record)
-            .unwrap();
-        file.extend_from_slice(&record);
+    let (_vault, path) = vault_and_log("short");
+    let (at_place, lost) = (link_of(7), link_of(8));
+    let walk = |kind: u8, begun, short: bool, gone: Option<u64>| {
+        let (file, _, _) = sealed_log(&path, 5, kind, begun, &[12]);
         let mut applied = 0;
         let mut link = Some(After {
             link: at_place,
             linked: true,
             short,
             gone,
+            covered: None,
         });
         let r = Wal::replay_view(
             &path,
@@ -1218,8 +1246,52 @@ fn a_log_file_begun_past_a_lost_covered_record_ends_the_log() {
         assert!(e.contains("refused: wal-00000004 is missing"), "{e}");
         assert_eq!(applied, 0);
     }
-    drop(held);
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The end a walk says of the records it kept behind the slot's place where
+/// the slot covers every one (`After::covered`): in the place's own file and
+/// no other of its id, and none where a record is past what the slot covers
+/// or no record is kept.
+#[test]
+fn a_walk_says_the_end_of_the_covered_records_behind_the_place() {
+    let (_vault, path) = vault_and_log("covered-end");
+    let begun = link_of(7);
+    let (file, ends, last) = sealed_log(&path, 5, WAL_LOOSE, begun, &[12]);
+    let (head, _, _) = sealed_log(&path, 5, WAL_LOOSE, begun, &[]);
+    let head = head.len();
+    let walk = |file: &[u8], from: u64, own| {
+        let place = LogPlace {
+            id: 5,
+            own: Some(own),
+            at: wal_stream_at(head as u64),
+            tag: begun,
+            exact: false,
+            synced: false,
+        };
+        let mut link = None;
+        let walk = Wal::walk_of(Some(place), None, 5, &mut link).unwrap();
+        let (next, _, _) = Wal::replay_view(
+            &path,
+            file,
+            5,
+            from,
+            from,
+            true,
+            walk.place(),
+            &mut link,
+            &Default::default(),
+            |_, _, _, _| {},
+            |next, _| Ok(next),
+        )
+        .unwrap();
+        let after = link.unwrap();
+        (next, after.covered, after.link == last)
+    };
+    let end = wal_stream_at(ends[0] as u64);
+    assert_eq!(walk(&file, 14, begun), (14, Some(end), true));
+    assert_eq!(walk(&file, 14, link_of(8)), (14, None, true));
+    assert_eq!(walk(&file, 12, begun), (14, None, true));
+    assert_eq!(walk(&file[..head], 14, begun), (14, None, false));
 }
 
 /// The take of a record found past a failed one (`wal_take_past`): one
@@ -1487,6 +1559,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
             linked: due,
             short: false,
             gone: None,
+            covered: None,
         };
         let mut w = Wal::open_append(&path, None, 6, 10, 0, Some(after), 0).unwrap();
         w.append(b"k", b"v");
@@ -1520,6 +1593,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         linked: false,
         short: false,
         gone: None,
+        covered: None,
     });
     let bare = &old(5, 10)[..WAL_SEALED_LEN_V2];
     let path = held.dir().join("wal-00000005");
@@ -1592,6 +1666,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         linked: false,
         short: false,
         gone: Some(3),
+        covered: None,
     });
     let walked = Wal::replay_view(
         &new,
@@ -1624,6 +1699,35 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         ..after
     });
     walk(5, 12, None, &mut link).0.unwrap_err();
+    // Or past a file that is gone, whose records none of its own can name.
+    let mut link = Some(After {
+        gone: Some(4),
+        ..after
+    });
+    let e = walk(5, 12, None, &mut link).0.unwrap_err().to_string();
+    assert!(e.contains("wal-00000004 is missing"), "{e}");
+    // The file gone being the one the slot's place is in, of the old form as
+    // this is, the walk begins here, and the sequences alone say what it
+    // follows.
+    let mut link = Some(After {
+        gone: Some(4),
+        ..after
+    });
+    let mut applied = 0;
+    let walked = Wal::replay_view(
+        &held.dir().join("wal-00000005"),
+        &old(5, 12),
+        5,
+        12,
+        12,
+        true,
+        None,
+        &mut link,
+        &Default::default(),
+        |_, _, _, _| applied += 1,
+        |next, _| Ok(next),
+    );
+    assert_eq!((walked.unwrap().0, applied), (14, 1));
     drop(held);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1980,6 +2084,100 @@ fn a_file_whose_held_batches_were_dropped_hands_the_place_to_the_next() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Batches the log held at a table's freeze, written by a sync that comes
+/// between the slot that covers them and the word that it does: the slot says
+/// the place before their record, and the file holds nothing past it that the
+/// slot does not cover. An open that finds it so goes on from the record's
+/// end. With the file closed behind the record, the slot it writes, which
+/// lets the file go, says the head of the file it needs; with the file the
+/// live one, that slot says the record's end, there and lost with the tail a
+/// power cut takes. The opens after hold every commit.
+#[test]
+fn a_file_whose_held_batches_the_slot_covers_hands_the_place_to_the_next() {
+    for closed in [true, false] {
+        let dir = crate::scratch::path(&format!("place-written-{closed}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let n = 40;
+        let o = |l0_trigger| Options {
+            sync: SyncPolicy::Explicit,
+            seal_rotates_wal: false,
+            promote: false,
+            partition_on_flush: false,
+            l0_trigger,
+            ..opts()
+        };
+        let mut db = Db::create(&dir, o(3)).unwrap();
+        for c in 0..n {
+            db.put(&key(c), &val(c));
+            db.commit().unwrap();
+            if c % 20 == 19 {
+                let told = db.shared.log_covered.load(AtomicOrdering::Acquire);
+                db.seal().unwrap();
+                db.settle().unwrap();
+                // As it stood until the slot's sync had returned.
+                db.shared.log_covered.store(told, AtomicOrdering::Release);
+            }
+        }
+        let slot = |dir: &Path| manifest_read_all(dir).unwrap().0.remove(0);
+        let was = slot(&db.dir);
+        let p = was.place.unwrap();
+        let before = db.wal.written;
+        assert_eq!(
+            (p.id, p.exact, p.at),
+            (0, false, wal_stream_at(before)),
+            "the premise: noted over a hold"
+        );
+        db.sync().unwrap();
+        let end = db.wal.written;
+        assert!(end > before, "the premise: written behind the place");
+        if closed {
+            db.rotate_wal().unwrap();
+        }
+        assert_eq!(db.wal_held_done.0, 0, "the premise: none dropped");
+        db.crash();
+        let mut db = Db::open(&dir, o(2)).unwrap();
+        if closed {
+            opened_around_the_slot(db, &dir, o(64), n, (1, false));
+            let _ = std::fs::remove_dir_all(&dir);
+            continue;
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let now = slot(&db.dir);
+        assert!(now.seq > was.seq, "the premise: a slot was written");
+        assert_eq!((now.covered, now.needs_log), (was.covered, 0));
+        let q = now.place.unwrap();
+        assert_ne!(q.tag, p.tag, "the place is behind another record");
+        assert_eq!(
+            (q.id, q.own, q.at, q.exact),
+            (0, p.own, wal_stream_at(end), false),
+            "the slot says the end of what the file holds"
+        );
+        db.crash();
+        let log = Db::wal_path(&dir, 0);
+        let mut held = n;
+        for cut in [false, true] {
+            if cut {
+                // What the opens before committed goes with the tail.
+                let f = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
+                f.set_len(before).unwrap();
+                held = n;
+            }
+            for life in 0..3 {
+                let at = format!("cut {cut}, life {life}");
+                let mut db = Db::open(&dir, o(64)).unwrap_or_else(|e| panic!("{at}: {e}"));
+                holds(&db, held).unwrap_or_else(|e| panic!("{at}: {e}"));
+                db.put(&key(held), &val(held));
+                db.commit().unwrap();
+                db.sync().unwrap();
+                held += 1;
+                db.crash();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The head of every log file a slot may come to need is known, as the file's
 /// own header says it: of each file the store begins, and after an open of
 /// each it found past the slot's place, the live one with them, which is said
@@ -2093,4 +2291,115 @@ fn a_log_file_a_power_cut_left_empty_hands_the_place_to_the_next() {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A power cut at a rotation of v0.1.0's: the header of the file to come
+/// reached the device in a file that had retired, and the renames that give it
+/// its name did not. The file is another's under any marker, the one this
+/// release writes at its first open of the store included, whose bound the
+/// header's id is at and the file's own is not: each open after a kill reads
+/// what was committed. So is one of a rotation of this release's, a header
+/// from under the bound in a file named past it. One whose header and name
+/// are both past it is refused.
+#[test]
+fn a_header_of_v0_1_0s_under_a_retired_files_name_opens_each_time() {
+    let dir = crate::scratch::path("old-rotation");
+    let _ = std::fs::remove_dir_all(&dir);
+    let o = || Options {
+        seal_rotates_wal: false,
+        recycle_wal: false,
+        ..opts()
+    };
+    vault::OLD_FORM.with(|o| o.set(true));
+    let mut db = Db::create(&dir, o()).unwrap();
+    db.rotate_wal().unwrap();
+    for c in 0..5 {
+        db.put(&key(c), &val(c));
+        db.commit().unwrap();
+    }
+    db.sync().unwrap();
+    let v = vault::under(&db.dir).unwrap();
+    let next = Db::wal_path(&db.dir, 2);
+    let (_, head) = Wal::begin(&next, 2, WAL_CHAINED, 0, vault::NO_LINK).unwrap();
+    let marker = v.old_marker(&vault::tests::cipher(9));
+    let first = v.real_dir().join("wal-00000000");
+    drop(v);
+    db.crash();
+    vault::OLD_FORM.with(|o| o.set(false));
+    let mut retired = std::fs::read(&first).unwrap_or_default();
+    retired.resize(retired.len().max(head.len()), 0);
+    retired[..head.len()].copy_from_slice(&head);
+    std::fs::write(dir.join(vault::MARKER), &marker).unwrap();
+    for life in 0..3 {
+        // The kill of the life before came ahead of the file's removal.
+        std::fs::write(&first, &retired).unwrap();
+        let mut db = Db::open(&dir, o()).unwrap_or_else(|e| panic!("life {life}: {e}"));
+        holds(&db, 5 + life).unwrap_or_else(|e| panic!("life {life}: {e}"));
+        db.put(&key(5 + life), &val(5 + life));
+        db.commit().unwrap();
+        db.sync().unwrap();
+        db.crash();
+    }
+    let db = Db::open(&dir, o()).unwrap();
+    let v = vault::under(&db.dir).unwrap();
+    assert_eq!(v.log_bound(), 2, "premise: the files 0 and 1 were v0.1.0's");
+    let said = |of: u64, id: u64| {
+        let kind = WAL_CHAINED | WAL_PAGED;
+        let mut head = WAL_HEAD_SEALED_V2.to_vec();
+        head.push(kind);
+        head.extend_from_slice(&of.to_le_bytes());
+        head.extend_from_slice(v.log_begin_v2(of, kind).unwrap().1.bytes());
+        match Wal::sealed(&v, id, &head) {
+            Ok(Sealed::Open(..)) => "its own",
+            Ok(Sealed::Another) => "another's",
+            Ok(Sealed::Torn) => "torn",
+            Err(e) if e.to_string().contains("another history of the store") => "refused",
+            Err(e) => panic!("{of} under {id}: {e}"),
+        }
+    };
+    let pairs = [(1, 1), (2, 0), (1, 3), (2, 2), (2, 3), (3, 2)];
+    assert_eq!(
+        pairs.map(|(of, id)| said(of, id)),
+        [
+            "its own",
+            "another's",
+            "another's",
+            "refused",
+            "refused",
+            "refused"
+        ]
+    );
+    drop(v);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An open whose log's plaintext the kernel gives no memory for is refused
+/// by an error that says so, whichever of the open's buffers it is, and the
+/// open after it holds every commit.
+#[test]
+fn an_open_refused_the_memory_for_its_logs_plaintext_is_an_error() {
+    let (dir, _, _) = store("hole-no-memory", 14, 40);
+    let mut refused = 0;
+    loop {
+        pager::REFUSE_PLAIN.set(refused + 1);
+        let got = Db::open(&dir, opts());
+        let met = pager::REFUSE_PLAIN.replace(0) == 0;
+        match got {
+            Err(e) => {
+                let said = e.to_string();
+                assert!(met, "{said}");
+                assert_eq!(e.raw_os_error(), Some(libc::ENOMEM), "{said}");
+                assert!(said.contains("memory for a store's plaintext"), "{said}");
+                refused += 1;
+            }
+            Ok(db) => {
+                assert!(!met, "an open answered over a buffer it was refused");
+                holds(&db, 40).unwrap();
+                db.crash();
+                break;
+            }
+        }
+    }
+    assert!(refused > 0, "the premise: the open maps a buffer");
 }

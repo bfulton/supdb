@@ -2173,7 +2173,7 @@ fn the_encryption_side_naming_the_engine_fails() {
     )
     .expect_err("impl super::Db in the vault");
     assert!(
-        e.contains("src/db/vault.rs path out of the encryption modules code: 8 > 7"),
+        e.contains("src/db/vault.rs path out of the encryption modules code: 9 > 8"),
         "{e}"
     );
     assert!(
@@ -2186,7 +2186,7 @@ fn the_encryption_side_naming_the_engine_fails() {
     });
     let e = check(&src, &listed).expect_err("use super::{Options, Shared}");
     assert!(
-        e.contains("src/db/vault.rs path out of the encryption modules code: 9 > 7"),
+        e.contains("src/db/vault.rs path out of the encryption modules code: 10 > 8"),
         "{e}"
     );
     // A method given to a seam type by the pager, named by a form.
@@ -5541,11 +5541,151 @@ fn leg_errors(legs: &[&str], reds: usize) -> Vec<String> {
     errs
 }
 
+/// The test files no group of the `ci` tier runs: each is of a store under a
+/// cipher, which main's `cipher` and `stride` run.
+const MAIN_ALONE: &[&str] = &["cipher_pages", "cipher_waits", "keydump"];
+
+/// A script's commands, a line each: one carried on by a backslash is one, and
+/// a comment is none.
+fn command_lines(sh: &str) -> Vec<String> {
+    let whole = sh.replace("\\\n", " ");
+    let lines = whole.lines().map(str::trim);
+    lines
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// The first part of the unit tests, which is all but what the second runs.
+const UNIT_ONE: &str = "unit_tests unit \"$(printf -- ' --skip %s' $UNIT_TWO)\"";
+
+/// The commands of a script of checks that cannot fail, or leave a part out.
+fn loose_lines(sh: &str) -> Vec<String> {
+    let loose = |l: &String| {
+        let clippy = l.contains("cargo clippy ") || l.starts_with("clippy ");
+        l.contains("|| true")
+            || l.contains("|| :")
+            || l.contains("--skip") && !l.starts_with("UNIT_BUT=") && l != UNIT_ONE
+            || clippy && !l.starts_with("clippy()") && !l.contains(" -- -D warnings")
+            || l.contains("cargo clippy ") && !l.contains(" --locked ")
+            || l.contains("cargo doc") && !l.starts_with("RUSTDOCFLAGS=\"-D warnings\" ")
+    };
+    command_lines(sh).into_iter().filter(loose).collect()
+}
+
+/// What is wrong with the groups of scripts/check.sh as they are written: a
+/// command that cannot fail, a group of none, and a file of tests/ no group of
+/// the `ci` tier runs whole, in the shape a store has by default and on the
+/// build it is compiled in.
+fn group_errors(sh: &str) -> Vec<String> {
+    let mut errs: Vec<String> = (loose_lines(sh).iter())
+        .map(|l| format!("scripts/check.sh: not all of a check: {l}"))
+        .collect();
+    let all: BTreeSet<String> = (std::fs::read_dir(root().join("tests")).expect("tests/"))
+        .map(|f| f.expect("a test").file_name().into_string().unwrap())
+        .filter_map(|f| f.strip_suffix(".rs").map(str::to_string))
+        .collect();
+    let (mut plain, mut under) = (BTreeSet::new(), BTreeSet::new());
+    for g in check_groups(sh) {
+        let at = sh.find(&format!("\n    {g})\n")).expect("a group");
+        let body = sh[at..].split("\n      ;;\n").next().expect("its body");
+        let body = command_lines(&body[g.len() + 7..]);
+        if !body.iter().any(|l| !l.starts_with("say ")) {
+            errs.push(format!("the group {g} runs nothing"));
+        }
+        for l in body.iter().filter(|_| check_list(sh, "CI").contains(&g)) {
+            // A run of a few tests by name is none of the file.
+            let Some(l) = l.strip_prefix("cargo test ") else {
+                continue;
+            };
+            if l.contains(" -- ") {
+                continue;
+            }
+            let ran = match l.contains("--features cipher") {
+                true => &mut under,
+                false => &mut plain,
+            };
+            for b in l.split("--test ").skip(1) {
+                ran.extend(b.split(' ').next().map(str::to_string));
+            }
+            if let Some((_, but)) = l.split_once("$(targets_but") {
+                let but = but.split(')').next().unwrap_or("");
+                let but: BTreeSet<&str> = but.split(' ').chain(["source"]).collect();
+                ran.extend(all.iter().filter(|t| !but.contains(t.as_str())).cloned());
+            }
+        }
+    }
+    for t in &all {
+        let text = std::fs::read_to_string(root().join(format!("tests/{t}.rs"))).expect(t);
+        let cipher = |l: &str| l.starts_with("#![cfg(") && l.contains("feature = \"cipher\"");
+        let ran = match text.lines().any(cipher) {
+            true => under.contains(t),
+            false => plain.contains(t),
+        };
+        if ran == MAIN_ALONE.contains(&t.as_str()) {
+            errs.push(format!(
+                "tests/{t}.rs: run whole by the ci tier: {ran}, and in MAIN_ALONE: {ran}"
+            ));
+        }
+    }
+    errs
+}
+
+/// The tests of `files`, a path and its text each, that stand where nothing
+/// runs them: in a directory of tests/, which no group names; a browser test
+/// scripts/check.sh does not run; a fuzzer scripts/guided.sh does not; and one
+/// ignored for a reason that says no other way it runs.
+fn run_by_nothing(files: &BTreeMap<String, String>, check: &str, guided: &str) -> Vec<String> {
+    let runs = command_lines(check);
+    let mut out = Vec::new();
+    for (path, text) in files {
+        let mut parts = path.rsplit('/');
+        let (name, dir) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let run = if path.starts_with("tests/") && name == "main.rs" {
+            false
+        } else if name.ends_with(".test.mjs") {
+            let by = [format!("node {path}"), format!("node {path} ")];
+            runs.iter().any(|l| *l == by[0] || l.starts_with(&by[1]))
+        } else if path.starts_with("fuzz/") && dir == "targets" {
+            check_list(guided, "TARGETS").contains(name.trim_end_matches(".rs"))
+        } else {
+            true
+        };
+        if !run {
+            out.push(path.clone());
+        }
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        for (i, l) in lines.iter().enumerate() {
+            let maybe = l.starts_with("#[cfg_attr(") && l.contains("ignore");
+            if !l.starts_with("#[ignore") && !maybe {
+                continue;
+            }
+            let why = l.strip_prefix("#[ignore = \"").unwrap_or("");
+            let test = lines[i..].iter().find_map(|l| l.strip_prefix("fn "));
+            let test = test.and_then(|l| l.split('(').next()).unwrap_or("");
+            // The parent, or the group, that runs it by name.
+            let child = why
+                .strip_prefix("the child of ")
+                .and_then(|w| w.split('"').next());
+            let run = ["a measurement: ", "writes "]
+                .iter()
+                .any(|w| why.starts_with(w))
+                || child.is_some_and(|p| lines.contains(&&*format!("fn {p}() {{")))
+                || why.contains("scripts/check.sh ") && check.contains(&format!(" {test} \\\n"))
+                || why.contains("scripts/check.sh ") && check.contains(&format!(" {test}; do\n"));
+            if !run {
+                out.push(format!("{path}: {test}: {l}"));
+            }
+        }
+    }
+    out
+}
+
 /// What is wrong with the workflows, given as (name, text), over the texts of
 /// scripts/check.sh and scripts/cost-red.sh.
 fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
     let text = |n: &str| &files.iter().find(|(f, _)| *f == n).expect("a workflow").1;
-    let mut errs = Vec::new();
+    let mut errs = group_errors(sh);
     let known = check_groups(sh);
     let mut ran = BTreeSet::new();
     let mut requests = BTreeSet::new();
@@ -5691,11 +5831,14 @@ fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
     for want in [
         "\nUNIT_SECONDS=60\n",
         "tier ci 20 ",
-        "\nDEV=\"unit perf=5m\"\n",
+        "\nDEV=\"unit unit-two perf=5m\"\n",
         " perf=20m\"\n",
         // The library's tests, on the build with a cipher too, less these.
         "\nUNIT_BUT=\"--skip db::quiet_litmus:: --skip db::room_order::\"\n",
-        "\n      cargo test --profile checked --lib -- $UNIT_BUT\n",
+        "\n  cargo test --profile checked --lib -- $UNIT_BUT $2\n",
+        // In two parts, of one list: what the second names, and all else.
+        &format!("\n      {UNIT_ONE}\n"),
+        "\n      unit_tests unit-two \"$UNIT_TWO\"\n",
         "\n      cargo test --profile checked --features cipher --lib -- $UNIT_BUT\n",
     ] {
         if !sh.contains(want) {
@@ -5905,6 +6048,52 @@ fn the_guided_fuzzers_corpus_is_small_and_their_build_their_own() {
 }
 
 #[test]
+fn every_test_stands_where_something_runs_it() {
+    // A file not yet added is one too.
+    let out = std::process::Command::new("git")
+        .args([
+            "ls-files",
+            "-co",
+            "--exclude-standard",
+            "--",
+            "*.rs",
+            "*.mjs",
+        ])
+        .current_dir(root())
+        .output()
+        .unwrap();
+    let mut files = BTreeMap::new();
+    for p in String::from_utf8(out.stdout).unwrap().lines() {
+        // One taken out and not yet committed is none.
+        if let Ok(text) = std::fs::read_to_string(root().join(p)) {
+            files.insert(p.to_string(), text);
+        }
+    }
+    let script = |n: &str| std::fs::read_to_string(root().join("scripts").join(n)).unwrap();
+    let (check, guided) = (script("check.sh"), script("guided.sh"));
+    let of = |files: &BTreeMap<String, String>| run_by_nothing(files, &check, &guided);
+    assert_eq!(of(&files), Vec::<String>::new());
+    for (path, text) in [
+        ("tests/fresh/main.rs", ""),
+        ("web/fresh.test.mjs", ""),
+        ("fuzz/targets/fresh.rs", ""),
+        ("tests/a.rs", "#[ignore]\nfn t() {"),
+        ("tests/a.rs", "#[ignore = \"flaky\"]\nfn t() {"),
+        ("src/a.rs", "    #[cfg_attr(unix, ignore)]\n    fn t() {"),
+        ("tests/a.rs", "#[ignore = \"the child of gone\"]\nfn t() {"),
+        (
+            "tests/a.rs",
+            "#[ignore = \"needs it: scripts/check.sh fscrypt\"]\nfn t() {",
+        ),
+    ] {
+        let one = BTreeMap::from([(path.to_string(), text.to_string())]);
+        assert_eq!(of(&one).len(), 1, "{path}: {text}");
+    }
+    let dir = files.keys().filter(|p| p.ends_with(".test.mjs"));
+    assert!(dir.count() >= 6, "the browser's tests are read");
+}
+
+#[test]
 fn a_steps_exit_lost_to_a_pipe_is_seen() {
     let of = |run: &str| piped(&format!("jobs:\n  a:\n    steps:\n      - run: {run}\n"));
     for lost in [
@@ -5947,6 +6136,9 @@ fn every_check_runs_in_ci_and_a_red_one_stops_a_merge() {
     let (files, sh, red) = ci_as_it_stands();
     let errs = ci_errors(&files, &sh, &red);
     assert!(errs.is_empty(), "{}", errs.join("\n"));
+    let suite = std::fs::read_to_string(root().join("bench/scripts/check.sh")).unwrap();
+    assert_eq!(loose_lines(&suite), Vec::<String>::new());
+    assert!(!loose_lines(&suite.replace(" -- -D warnings", "")).is_empty());
 }
 
 #[test]
@@ -6365,10 +6557,69 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "cipher --lib -- $UNIT_BUT || true\n",
         ),
         ("--skip db::quiet_litmus::", "--skip db::"),
+        ("--lib -- $UNIT_BUT $2\n", "--lib -- $UNIT_BUT $2 || true\n"),
+        ("' --skip %s' $UNIT_TWO", "' --skip %s' $UNIT_TWO db::"),
+        ("unit-two \"$UNIT_TWO\"", "unit-two db::zfile::"),
+        ("CI=\"unit unit-two ", "CI=\"unit "),
     ] {
         assert!(sh.contains(from), "check.sh has no {from:?}");
         let errs = ci_errors(&files, &sh.replacen(from, to, 1), &red);
         assert!(!errs.is_empty(), "{to:?}");
+    }
+    // A group that checks less than it says.
+    for (from, to, want) in [
+        (
+            "--no-fail-fast\n      fuzz",
+            "--no-fail-fast || true\n      fuzz",
+            "not all of",
+        ),
+        ("signed.sh || exit 1", "signed.sh || :", "not all of"),
+        (
+            "--test power\n",
+            "--test power -- --skip a_cut\n",
+            "not all of",
+        ),
+        (
+            "--release --lib -- -D warnings",
+            "--release --lib",
+            "not all of",
+        ),
+        (
+            "clippy --locked --release --lib",
+            "clippy --release --lib",
+            "not all of",
+        ),
+        ("RUSTDOCFLAGS=\"-D warnings\" cargo", "cargo", "not all of"),
+        (
+            "\"test-fuzz\"\n      fuzz_ranges\n",
+            "\"test-fuzz\"\n",
+            "test-fuzz runs nothing",
+        ),
+        (
+            "power durable db)",
+            "power durable db zpages)",
+            "tests/zpages.rs",
+        ),
+        (
+            "--test durable --test db\n",
+            "--test durable\n",
+            "tests/db.rs",
+        ),
+        ("--test cipher --test", "--test", "tests/cipher.rs"),
+        (
+            "--test cipher --test",
+            "--test keydump --test cipher --test",
+            "tests/keydump.rs",
+        ),
+        (
+            "--test power\n",
+            "--test power a_cut -- --exact\n",
+            "tests/power.rs",
+        ),
+    ] {
+        assert!(sh.contains(from), "check.sh has no {from:?}");
+        let errs = group_errors(&sh.replacen(from, to, 1));
+        assert!(errs.iter().any(|e| e.contains(want)), "{want}: {errs:?}");
     }
     let longer = sh.replacen("tier ci 20 ", "tier ci 30 ", 1);
     assert!(
@@ -7296,11 +7547,14 @@ fn the_dev_tier_elsewhere_names_the_perf_it_left_out() {
     for elsewhere in ["Darwin arm64", "Darwin x86_64", "Linux aarch64"] {
         let said = run(elsewhere, "");
         assert!(
-            said.starts_with("dev 0 unit | perf, which runs on"),
+            said.starts_with("dev 0 unit unit-two | perf, which runs on"),
             "{said}"
         );
     }
-    assert_eq!(run("Linux x86_64", ""), "dev 0 unit perf=5m | None\n");
+    assert_eq!(
+        run("Linux x86_64", ""),
+        "dev 0 unit unit-two perf=5m | None\n"
+    );
     assert_eq!(run("Darwin arm64", "perf"), "dev 15 perf=5m | None\n");
     std::fs::remove_dir_all(&at).expect("removed");
 }
@@ -11153,6 +11407,9 @@ fn an_unlisted_sleep_fails_and_a_listed_one_passes() {
 /// waits for it instead.
 const THREADS: &[(&str, &str)] = &[
     ("src/db.rs", "Life::thread"),
+    // What makes the named threads of the scopes here.
+    ("src/db.rs", "StoreThread::spawn"),
+    ("src/db.rs", "StoreThread::spawn_scoped"),
     // Joined by its writer's finish, on a counted thread.
     ("src/db.rs", "WriterHelper::spawn"),
     // Joined before the call that makes them returns.
@@ -11180,7 +11437,8 @@ fn threads_made(src: &BTreeMap<String, String>) -> Vec<(String, String, usize)> 
         let ws = words(&s);
         for (k, (i, w)) in ws.iter().enumerate() {
             let l = &lines[line_of[*i]];
-            let made = (w == "spawn" || w == "spawn_scoped") && (k == 0 || ws[k - 1].1 != "fn");
+            let makes = ["spawn", "spawn_scoped", "start_thread"].contains(&&**w);
+            let made = makes && (k == 0 || ws[k - 1].1 != "fn");
             // `WriterHelper::spawn(..)` and its like are calls of the scopes
             // the list names.
             let called = k > 0 && ws[k - 1].1.ends_with("Helper");
@@ -11230,6 +11488,8 @@ fn a_thread_made_past_its_count_is_found() {
         "let _ = std::thread::Builder::new().spawn(|| {});",
         "let _ = b\n        .spawn(|| {});",
         "std::thread::scope(|s| { s.spawn(|| {}); });",
+        "let _ = crate::bytes::start_thread(\"supdb-x\", 1, || {});",
+        "let _ = thread_named(\"supdb-seal\").spawn(|| {});",
     ] {
         let src = edited("src/db/zselect.rs", |t| {
             format!("{t}\nfn planted() {{\n    {line}\n}}\n")
@@ -11248,11 +11508,20 @@ fn names_check(src: &BTreeMap<String, String>) -> Result<(), String> {
     for (f, text) in src.iter().filter(|(f, _)| lib(f)) {
         let raw: Vec<&str> = text.lines().collect();
         for (i, l) in regions(text).iter().enumerate().filter(|(_, l)| !l.test) {
-            let made = l.code.contains("thread::Builder::new()");
+            let made =
+                l.code.contains("thread::Builder::new()") || l.code.contains("start_thread(");
             let asked = l.code.contains(".store_thread(") || l.code.contains("thread_named(");
-            // The builders of the callers' names, and a scope's threads,
+            // The makers under the callers' names, and a scope's threads,
             // whose panic is the panic of the thread that made them.
-            let apart = ["Shared::store_thread", "thread_named", "on_threads"].contains(&&*l.scope);
+            let apart = [
+                "Shared::store_thread",
+                "thread_named",
+                "StoreThread::spawn",
+                "StoreThread::spawn_scoped",
+                "start_thread",
+                "on_threads",
+            ]
+            .contains(&&*l.scope);
             if !(made || asked) || apart {
                 continue;
             }
@@ -11299,6 +11568,7 @@ fn a_thread_by_another_name_is_found() {
         "    let b = shared.store_thread(\"other\", 1);",
         "    let b = thread_named(\"other\");",
         "    let b = thread_named(\"supdb-x\");",
+        "    let b = crate::bytes::start_thread(\"other\", 1, || ());",
     ] {
         let src = edited("src/db/zselect.rs", |t| {
             format!("{t}\nfn planted_name() {{\n{body}\n}}\n")
@@ -11309,6 +11579,56 @@ fn a_thread_by_another_name_is_found() {
             "{body}: {e}"
         );
     }
+}
+
+/// The asks of the standard library for this thread's name, by file and line,
+/// which it answers with none on a thread of the store's: a test that asks it
+/// whether it is on one is told no and passes. The system's name is
+/// `common::panics::on`'s.
+fn names_asked(src: &BTreeMap<String, String>) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    for (f, text) in src {
+        let (s, line_of) = joined(&regions(text), true);
+        let code: Vec<(usize, char)> = s.iter().copied().enumerate().collect();
+        let code: Vec<_> = code
+            .into_iter()
+            .filter(|(_, c)| !c.is_whitespace())
+            .collect();
+        let ask: Vec<char> = "thread::current().name()".chars().collect();
+        for w in code.windows(ask.len()) {
+            if w.iter().map(|(_, c)| c).eq(&ask) {
+                out.push((f.clone(), line_of[w[0].0] + 1));
+            }
+        }
+    }
+    out
+}
+
+/// The files that ask it of a thread the standard library made.
+const NAMES_ASKED: &[&str] = &[
+    // Of a thread a test made and named.
+    "src/db/handle.rs",
+    "tests/durable.rs",
+    // The one that asks the system next.
+    "src/db/tests/panics.rs",
+];
+
+#[test]
+fn no_test_asks_the_standard_library_for_a_stores_threads_name() {
+    let mut src = source_files(&root());
+    src.extend(test_sources(&root()));
+    let asked = names_asked(&src);
+    for f in NAMES_ASKED {
+        assert!(asked.iter().any(|(a, _)| a == f), "{f} asks no name");
+    }
+    let past: Vec<_> = asked
+        .iter()
+        .filter(|(f, _)| !NAMES_ASKED.contains(&&**f))
+        .collect();
+    assert!(past.is_empty(), "ask `common::panics::on`: {past:?}");
+    let of = "fn planted() {\n    let _ = std::thread::current()\n        .name();\n}\n";
+    src.insert("tests/planted.rs".into(), of.into());
+    assert!(names_asked(&src).contains(&("tests/planted.rs".into(), 2)));
 }
 
 /// Every test binary has the watch for panics on the store's threads,
@@ -11341,7 +11661,21 @@ fn a_thread_that_panics_unheard() {
     let Ok(red) = std::env::var(RED) else { return };
     let (name, words) = red.split_once('/').unwrap();
     let words = words.to_string();
-    let t = std::thread::Builder::new()
+    let b = std::thread::Builder::new();
+    // One the standard library knows by no name, as it does a store's own.
+    #[cfg(target_os = "linux")]
+    if let Some(name) = name.strip_prefix("system:") {
+        let name = std::ffi::CString::new(name).unwrap();
+        let named = move || {
+            // SAFETY: a C string, and this thread.
+            unsafe { libc::pthread_setname_np(libc::pthread_self(), name.as_ptr()) };
+            panic!("{words}")
+        };
+        let t: std::thread::JoinHandle<()> = b.spawn(named).unwrap();
+        assert!(t.join().is_err(), "the thread panicked");
+        return;
+    }
+    let t = b
         .name(name.into())
         .spawn(move || panic!("{words}"))
         .unwrap();
@@ -11367,6 +11701,14 @@ fn a_panic_on_a_stores_thread_fails_the_run() {
     assert_eq!(ran("supdb-red/a test's panic of this thread"), Some(0));
     assert_eq!(ran("supdb-x/a check of the store's"), Some(0));
     assert_eq!(ran("red/a check of the test's"), Some(0));
+    #[cfg(target_os = "linux")]
+    for (red, code) in [
+        ("system:supdb-red/a check of the store's", 101),
+        ("system:supdb-red/a test's panic of this thread", 0),
+        ("system:red/a check of the test's", 0),
+    ] {
+        assert_eq!(ran(red), Some(code), "{red}");
+    }
 }
 
 /// The texts that say where the engine runs say what the library's own

@@ -6,6 +6,7 @@
 #![deny(tail_expr_drop_order)]
 
 use super::*;
+use crate::bytes::misread;
 
 /// A commit the writer's upkeep is to be brought to, named by the writer
 /// at the commit: the state's generation, the log's length, the live
@@ -1980,7 +1981,7 @@ pub(super) fn merge_runs<'a>(
         let r = tree[1];
         let at = runs[r].0;
         debug_assert!(
-            cfg!(supdb_guided) || at + 1 >= runs[r].1 || held[at].0 < held[at + 1].0,
+            cfg!(supdb_guided) || misread() || at + 1 >= runs[r].1 || held[at].0 < held[at + 1].0,
             "a piece's keys over a block are in key order"
         );
         out.push(held[at]);
@@ -1997,7 +1998,7 @@ pub(super) fn merge_runs<'a>(
 
 /// The upkeep thread in flight: its handle and the flag that stops it.
 pub(super) struct Upkeeper {
-    pub(super) handle: Option<std::thread::JoinHandle<()>>,
+    pub(super) handle: Option<crate::bytes::ThreadHandle<()>>,
     /// Zero while the thread runs, `UPKEEP_STOP` to end it, and a test's
     /// `UPKEEP_FAIL`: one word, so that the loop's one test of it is all
     /// a pass pays for either.
@@ -3245,8 +3246,11 @@ impl Db {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn forms_waiting_trim(&self) -> usize {
+        // The asked first: both only grow, asked never past owed, and another
+        // thread may owe and ask between the two.
+        let asked = self.shared.trim_asked.load(AtomicOrdering::Acquire);
         let owed = self.shared.trim_owed.load(AtomicOrdering::Acquire);
-        (owed - self.shared.trim_asked.load(AtomicOrdering::Relaxed)) as usize
+        owed.saturating_sub(asked) as usize
     }
 
     /// The bytes of forms given up that a trim was asked for once no copy
