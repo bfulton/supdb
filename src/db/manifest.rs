@@ -486,16 +486,17 @@ mod open_in_order {
     }
 
     /// The list handed back has room for every job, however few were begun:
-    /// it was made before any of them.
+    /// it was made before any of them. Every job from the fourth on fails,
+    /// so that each thread ends at its first of them, however late it runs.
     #[test]
     fn the_answers_have_their_room_before_the_first_job() {
-        let third = |i| if i == 3 { Err(err("3")) } else { Ok(i) };
+        let fails = |i| if i >= 3 { Err(err("3")) } else { Ok(i) };
         for threads in [0, 1, 4] {
             let got = match threads {
-                0 => in_order_here(&jobs(1000), third),
-                n => in_order(n, &jobs(1000), third),
+                0 => in_order_here(&jobs(1000), fails),
+                n => in_order(n, &jobs(1000), fails),
             };
-            assert!(got.len() < 1000, "the premise: jobs not begun");
+            assert!(got.len() <= 3 + 4, "the premise: jobs not begun");
             assert!(got.capacity() >= 1000, "{threads}: {}", got.capacity());
         }
     }
