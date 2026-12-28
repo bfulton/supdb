@@ -449,7 +449,6 @@ say() { printf '\n=== %s ===\n' "$1"; }
 # One part of the unit tests, `$1`, of the tests `$2` picks: a minute at most,
 # of the tests and not of the build before them.
 unit_tests() {
-  say "$1"
   cargo test --profile checked --lib --no-run
   # Not the clock `date` reads, which can be set while the tests run.
   seconds="import time; print(int(time.monotonic()))"
@@ -590,10 +589,12 @@ for g in $groups; do
       supdev_tests
       ;;
     unit)
+      say "unit"
       # shellcheck disable=SC2086
       unit_tests unit "$(printf -- ' --skip %s' $UNIT_TWO)"
       ;;
     unit-two)
+      say "unit-two"
       unit_tests unit-two "$UNIT_TWO"
       ;;
     test-sync)
