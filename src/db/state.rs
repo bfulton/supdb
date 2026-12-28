@@ -3789,6 +3789,18 @@ impl Shared {
         (sum(blocks::Charge::bytes), sum(blocks::Charge::copy_held))
     }
 
+    /// Whether a table that `st` does not name stands: whether the tables'
+    /// bytes past those named are more than the copies past those named.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn landed_table_stands(&self, st: &State) -> bool {
+        let (named, their_copies) = Shared::named(st);
+        let room = self.table_pool.2.as_ref();
+        let copies = room.map_or(0, |r| r.copies.load(AtomicOrdering::Relaxed));
+        let beside = self.own().tables.load(AtomicOrdering::Relaxed);
+        beside.saturating_sub(named) > copies.saturating_sub(their_copies)
+    }
+
     /// What the store's files hold of the memory where they are memory
     /// files, and none where they are the page cache's.
     #[cold]

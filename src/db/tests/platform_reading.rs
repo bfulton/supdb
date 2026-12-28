@@ -1700,10 +1700,43 @@ fn a_table_of_deletes_seals_ahead_of_the_doubling_it_has_no_room_for() {
     assert!(ahead > 0, "a seal ahead of a doubling");
 }
 
+/// What stands past the tables a state names is a landed table by its bytes
+/// past the copies: one smaller than the copy of a table named is one, and a
+/// copy that outlived its table is none.
+#[test]
+fn a_landed_table_is_told_from_the_copies_standing() {
+    let dir = fresh("landed-or-copied");
+    let db = Db::create(&dir, Options::default()).unwrap();
+    let (own, at) = (db.shared.own(), AtomicOrdering::Relaxed);
+    let room = db.shared.table_pool.2.clone().unwrap();
+    let stands = || {
+        let _e = db.entered();
+        db.shared.landed_table_stands(db.state())
+    };
+    let live = {
+        let _e = db.entered();
+        db.state().mem.charge.clone()
+    };
+    assert!(!stands(), "the live table alone");
+    live.add_copy(8 << 20);
+    room.copies.fetch_add(8 << 20, at);
+    assert!(!stands(), "with its copy");
+    own.tables.fetch_add(4 << 20, at);
+    assert!(stands(), "a landed one, smaller than that copy");
+    room.copies.fetch_add(4 << 20, at);
+    assert!(!stands(), "and a copy of its size");
+    room.copies.fetch_sub(12 << 20, at);
+    own.tables.fetch_sub(4 << 20, at);
+    live.sub_copy(8 << 20);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A table is frozen, under a memory stated that holds no third one, once the
 /// one a landing replaced is gone: waited for while a thread of the store's
 /// holds it and no longer than `LET_GO_MOST`, and not where a caller does, where
-/// the memory holds a third, or where no landed table stands.
+/// the memory holds a third, where no landed table stands, or where what stands
+/// of one is its seal's copy, kept by the writer's own scan.
 #[test]
 fn a_freeze_waits_for_a_landed_table_the_memory_does_not_hold_beside_it() {
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1713,6 +1746,7 @@ fn a_freeze_waits_for_a_landed_table_the_memory_does_not_hold_beside_it() {
         ByACaller,
         WithRoom,
         Nothing,
+        ItsCopy,
     }
     for (held, stated) in [
         (Held::UntilWaitedFor, 28 << 20),
@@ -1720,6 +1754,7 @@ fn a_freeze_waits_for_a_landed_table_the_memory_does_not_hold_beside_it() {
         (Held::ByACaller, 28 << 20),
         (Held::WithRoom, 256 << 20),
         (Held::Nothing, 16 << 20),
+        (Held::ItsCopy, 16 << 20),
     ] {
         let dir = fresh(&format!("let-go-{held:?}"));
         let opts = Options {
@@ -1759,7 +1794,7 @@ fn a_freeze_waits_for_a_landed_table_the_memory_does_not_hold_beside_it() {
             let (pinned, over, waits) = (&pinned, &over, &waits);
             s.spawn(move || {
                 // The first table's, taken before its seal.
-                let pin = (held != Held::Nothing).then(|| reader.enter());
+                let pin = (!matches!(held, Held::Nothing | Held::ItsCopy)).then(|| reader.enter());
                 pinned.store(true, AtomicOrdering::Release);
                 crate::bytes::wait_for("the freeze's wait, or the end", || {
                     up(over) || held == Held::UntilWaitedFor && waits() > 0
@@ -1768,8 +1803,18 @@ fn a_freeze_waits_for_a_landed_table_the_memory_does_not_hold_beside_it() {
             });
             crate::bytes::wait_for("the pin", || up(pinned));
             let first = lives(&db);
+            let scan = |db: &Db| db.scan(b"", 5, |_: &[u8], _: &[u8]| {}).unwrap();
+            if held == Held::ItsCopy {
+                scan(&db);
+                db.hold_seal_landing(true);
+            }
             while lives(&db) == first {
                 commit(&mut db);
+            }
+            if held == Held::ItsCopy {
+                crate::bytes::wait_for("the seal's copy", || db.seal_snapshots() > 0);
+                scan(&db);
+                db.hold_seal_landing(false);
             }
             assert_eq!(waits(), 0, "{held:?}: nothing has landed");
             if held == Held::Nothing {
@@ -1784,9 +1829,26 @@ fn a_freeze_waits_for_a_landed_table_the_memory_does_not_hold_beside_it() {
                 Shared::named(db.state()).0
             };
             assert!(tables > named, "{held:?}: the first table stands, landed");
+            let room = shared.table_pool.2.as_ref().unwrap();
+            let copies = room.copies.load(AtomicOrdering::Relaxed);
+            if held == Held::ItsCopy {
+                assert_eq!(tables - named, copies, "its copy, and nothing else of it");
+            }
+            let mut short = false;
             while lives(&db) == first + 1 {
+                let table = {
+                    let _e = db.entered();
+                    db.state().mem.charge.bytes()
+                };
+                let next = (table + 2 * db.mem_bytes) as u64;
+                short = shared.own().total() + next > stated;
                 commit(&mut db);
             }
+            assert_eq!(
+                short,
+                held != Held::WithRoom,
+                "{held:?}: no room for a third"
+            );
             commit(&mut db);
             let total = shared.own().total();
             match held {

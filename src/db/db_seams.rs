@@ -1045,7 +1045,9 @@ impl Db {
     /// store's own threads are past it, which nothing here holds up; for
     /// `LET_GO_MOST` and no longer, so that no commit hangs on one of them.
     /// Not one a caller may hold: it is in the reading, and stands as long as
-    /// the caller likes.
+    /// the caller likes. Nor a seal's copy that outlived its table, which is
+    /// in the reading too, and which a scan's snapshot may hold, the writer's
+    /// own among them, for as long as it is not read again.
     #[cold]
     #[inline(never)]
     pub(super) fn landed_let_go(&mut self, memory: u64) {
@@ -1058,7 +1060,7 @@ impl Db {
             let (own, st) = (self.shared.own(), self.state());
             let next = (st.mem.charge.bytes() + 2 * self.mem_bytes) as u64;
             if own.total().saturating_add(next) <= memory
-                || own.tables.load(AtomicOrdering::Relaxed) <= Shared::named(st).0
+                || !self.shared.landed_table_stands(st)
                 || self.shared.readers.a_caller_holds()
                 || t.elapsed() >= LET_GO_MOST
             {
