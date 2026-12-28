@@ -18,11 +18,12 @@
 # A check defined in one place cannot be running in one of them and not the
 # other.
 #
-# A limit is a check: the unit tests over a minute, a `ci` job over 20 and
-# the timing job over 30, 20 of them measuring (scripts/tier.py), fail, and are made to fit by making something faster,
-# moving it to `main` or deleting it, never by a longer limit. The whole of
-# `ci` on one machine is longer than its limit, which is each CI job's, so
-# there it is timed and not limited.
+# A limit is a check: a part of the unit tests over a minute, a `ci` job over
+# 20 and the timing job over 30, 20 of them measuring (scripts/tier.py), fail,
+# and are made to fit by making something faster, moving it to `main` or
+# deleting it, never by a longer limit. The whole of `ci` on one machine is
+# longer than its limit, which is each CI job's, so there it is timed and not
+# limited.
 #
 # Groups:
 #   build    the crate, release, and the developer command (supdev/, a
@@ -43,15 +44,18 @@
 #            segment on its checks or returned none to the plain mapping;
 #            and the developer command's tests (supdev/), each verb held to
 #            its child's verdict by stand-in children
-#   unit     the library's unit tests but its litmus tests, which wait
-#            for a race to show and take minutes: the `dev` tier
+#   unit, unit-two
+#            the library's unit tests but its litmus tests, which wait
+#            for a race to show and take minutes: the `dev` tier. In two
+#            parts, for CI to run on two machines at once: the families
+#            UNIT_TWO names, and every other test, one added included
 #   test-sync, test-power, test-durable, test-rest, test-fuzz
 #            the test group in parts, each a CI job's worth: every sync
 #            failed in turn; the power cuts; the crash and store tests;
 #            every other target but the unit tests, one added included; and
 #            the fuzz's ranges
 #   unit-cipher
-#            the unit group's tests on the library built with its cipher,
+#            the tests of both on the library built with its cipher,
 #            some of which only that build has
 #   modes    the tests of each other shape a store is kept in, once: under
 #            a cipher, with the stride form forced and in one file, and a
@@ -365,10 +369,11 @@ cd "$(dirname "$0")/.."
 
 ALL="build test stride onefile lint wasm ships bench lists"
 # The tiers (scripts/tier.py runs one, with its limit in minutes).
-DEV="unit perf=5m"
+DEV="unit unit-two perf=5m"
 UNIT_SECONDS=60
 UNIT_BUT="--skip db::quiet_litmus:: --skip db::room_order::"
-CI="unit lint wasm ships lists test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-figures bench-test-lib bench-test-runs perf=20m"
+UNIT_TWO="db::blocks:: db::shared_table:: db::shared_tables:: db::wakes:: db::zfile:: db::zselect::"
+CI="unit unit-two lint wasm ships lists test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-figures bench-test-lib bench-test-runs perf=20m"
 MAIN="build test stride onefile firstread cipher lint wasm ships bench lists loom tsan asan miri msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
@@ -440,6 +445,25 @@ done
 groups=$picked
 
 say() { printf '\n=== %s ===\n' "$1"; }
+
+# One part of the unit tests, `$1`, of the tests `$2` picks: a minute at most,
+# of the tests and not of the build before them.
+unit_tests() {
+  say "$1"
+  cargo test --profile checked --lib --no-run
+  # Not the clock `date` reads, which can be set while the tests run.
+  seconds="import time; print(int(time.monotonic()))"
+  began=$(python3 -c "$seconds")
+  # shellcheck disable=SC2086
+  cargo test --profile checked --lib -- $UNIT_BUT $2
+  took=$(($(python3 -c "$seconds") - began))
+  echo "$1: $took s of $UNIT_SECONDS"
+  [ "$took" -le "$UNIT_SECONDS" ] || {
+    echo "$1: past its limit. Make a test faster, move it out of the library's" >&2
+    echo "unit tests or delete it; the limit does not move." >&2
+    exit 1
+  }
+}
 
 # The count that a group on the library built with its cipher ran the
 # tests of a store under one, under the group's own switches (its second
@@ -566,21 +590,11 @@ for g in $groups; do
       supdev_tests
       ;;
     unit)
-      say "unit"
-      # A minute at most, of the tests and not of the build before them.
-      cargo test --profile checked --lib --no-run
-      # Not the clock `date` reads, which can be set while the tests run.
-      seconds="import time; print(int(time.monotonic()))"
-      began=$(python3 -c "$seconds")
       # shellcheck disable=SC2086
-      cargo test --profile checked --lib -- $UNIT_BUT
-      took=$(($(python3 -c "$seconds") - began))
-      echo "unit: $took s of $UNIT_SECONDS"
-      [ "$took" -le "$UNIT_SECONDS" ] || {
-        echo "unit: past its limit. Make a test faster, move it out of the library's" >&2
-        echo "unit tests or delete it; the limit does not move." >&2
-        exit 1
-      }
+      unit_tests unit "$(printf -- ' --skip %s' $UNIT_TWO)"
+      ;;
+    unit-two)
+      unit_tests unit-two "$UNIT_TWO"
       ;;
     test-sync)
       say "test-sync"
@@ -1194,7 +1208,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-figures bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan miri loom machine enc cover fuzz guided msrv cipher" >&2
+      echo "groups: $ALL (the default), unit unit-two test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-figures bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan miri loom machine enc cover fuzz guided msrv cipher" >&2
       exit 2
       ;;
   esac

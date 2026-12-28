@@ -5556,13 +5556,16 @@ fn command_lines(sh: &str) -> Vec<String> {
         .collect()
 }
 
+/// The first part of the unit tests, which is all but what the second runs.
+const UNIT_ONE: &str = "unit_tests unit \"$(printf -- ' --skip %s' $UNIT_TWO)\"";
+
 /// The commands of a script of checks that cannot fail, or leave a part out.
 fn loose_lines(sh: &str) -> Vec<String> {
     let loose = |l: &String| {
         let clippy = l.contains("cargo clippy ") || l.starts_with("clippy ");
         l.contains("|| true")
             || l.contains("|| :")
-            || l.contains("--skip") && !l.starts_with("UNIT_BUT=")
+            || l.contains("--skip") && !l.starts_with("UNIT_BUT=") && l != UNIT_ONE
             || clippy && !l.starts_with("clippy()") && !l.contains(" -- -D warnings")
             || l.contains("cargo clippy ") && !l.contains(" --locked ")
             || l.contains("cargo doc") && !l.starts_with("RUSTDOCFLAGS=\"-D warnings\" ")
@@ -5828,11 +5831,14 @@ fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
     for want in [
         "\nUNIT_SECONDS=60\n",
         "tier ci 20 ",
-        "\nDEV=\"unit perf=5m\"\n",
+        "\nDEV=\"unit unit-two perf=5m\"\n",
         " perf=20m\"\n",
         // The library's tests, on the build with a cipher too, less these.
         "\nUNIT_BUT=\"--skip db::quiet_litmus:: --skip db::room_order::\"\n",
-        "\n      cargo test --profile checked --lib -- $UNIT_BUT\n",
+        "\n  cargo test --profile checked --lib -- $UNIT_BUT $2\n",
+        // In two parts, of one list: what the second names, and all else.
+        &format!("\n      {UNIT_ONE}\n"),
+        "\n      unit_tests unit-two \"$UNIT_TWO\"\n",
         "\n      cargo test --profile checked --features cipher --lib -- $UNIT_BUT\n",
     ] {
         if !sh.contains(want) {
@@ -6551,6 +6557,10 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "cipher --lib -- $UNIT_BUT || true\n",
         ),
         ("--skip db::quiet_litmus::", "--skip db::"),
+        ("--lib -- $UNIT_BUT $2\n", "--lib -- $UNIT_BUT $2 || true\n"),
+        ("' --skip %s' $UNIT_TWO", "' --skip %s' $UNIT_TWO db::"),
+        ("unit-two \"$UNIT_TWO\"", "unit-two db::zfile::"),
+        ("CI=\"unit unit-two ", "CI=\"unit "),
     ] {
         assert!(sh.contains(from), "check.sh has no {from:?}");
         let errs = ci_errors(&files, &sh.replacen(from, to, 1), &red);
@@ -7537,11 +7547,14 @@ fn the_dev_tier_elsewhere_names_the_perf_it_left_out() {
     for elsewhere in ["Darwin arm64", "Darwin x86_64", "Linux aarch64"] {
         let said = run(elsewhere, "");
         assert!(
-            said.starts_with("dev 0 unit | perf, which runs on"),
+            said.starts_with("dev 0 unit unit-two | perf, which runs on"),
             "{said}"
         );
     }
-    assert_eq!(run("Linux x86_64", ""), "dev 0 unit perf=5m | None\n");
+    assert_eq!(
+        run("Linux x86_64", ""),
+        "dev 0 unit unit-two perf=5m | None\n"
+    );
     assert_eq!(run("Darwin arm64", "perf"), "dev 15 perf=5m | None\n");
     std::fs::remove_dir_all(&at).expect("removed");
 }

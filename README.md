@@ -34,6 +34,8 @@ db.scan_prefix(b"user:", 100, |key, value| {
 db.close()?;
 ```
 
+`Db::create` makes a new store and refuses a directory that holds one, which `Db::open` opens.
+
 The [usage guide](docs/rust.md) covers transactions, reader threads, snapshots, checkpoints, errors, and what each sync policy promises. A store can be [encrypted](docs/encryption.md).
 
 ## Status
