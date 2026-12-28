@@ -516,6 +516,17 @@ impl KeyMap {
     }
 }
 
+/// The offsets a `Payload`'s values are drawn from, below its bound.
+#[derive(Clone, Copy)]
+pub struct Draws(usize);
+
+impl Draws {
+    #[inline]
+    pub fn next(self, rng: &mut Rng) -> usize {
+        (rng.next() as usize) % self.0
+    }
+}
+
 /// A pool of pre-generated value bytes.
 ///
 /// Values are handed out as slices at varying offsets, so the measured loop
@@ -560,9 +571,19 @@ impl Payload {
     /// A value-sized slice at a pseudo-random offset. No allocation, no copy.
     #[inline]
     pub fn get(&self, rng: &mut Rng) -> &[u8] {
-        let span = self.pool.len() - self.value_size;
-        let off = (rng.next() as usize) % span;
+        self.at(self.draws().next(rng))
+    }
+
+    /// The value at an offset `draws` gave.
+    #[inline]
+    pub fn at(&self, off: usize) -> &[u8] {
         &self.pool[off..off + self.value_size]
+    }
+
+    /// How `get` draws a value's offset.
+    #[inline]
+    pub fn draws(&self) -> Draws {
+        Draws(self.pool.len() - self.value_size)
     }
 
     pub fn value_size(&self) -> usize {

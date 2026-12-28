@@ -75,15 +75,21 @@ fn a_stream_laid_in_pages_reads_back_and_maps_both_ways() {
     }
 }
 
-/// What a walk of a log applied, record by record, and what it
-/// answered.
-type Frames = (
-    std::result::Result<(u64, u64, bool), String>,
-    Vec<(u8, u64, Vec<u8>, Vec<u8>)>,
-);
+/// What a walk of a log applied, and what it answered.
+type Frames = (std::result::Result<(u64, u64, bool), String>, Applied);
 
-fn frames_of(buf: &[u8], paged: bool, id: u64) -> Frames {
-    let mut got = Vec::new();
+/// Records applied, in their order: each one's kind, sequence number and
+/// lengths, and the bytes of their keys and values, one after another.
+#[derive(Debug, Default, PartialEq)]
+struct Applied {
+    records: Vec<(u8, u64, usize, usize)>,
+    bytes: Vec<u8>,
+}
+
+/// Into `got`, whose room it takes: a log is walked thousands of times.
+fn frames_of(buf: &[u8], paged: bool, id: u64, mut got: Applied) -> Frames {
+    got.records.clear();
+    got.bytes.clear();
     let r = Wal::replay_frames(
         buf,
         paged,
@@ -92,16 +98,20 @@ fn frames_of(buf: &[u8], paged: bool, id: u64) -> Frames {
         0,
         true,
         &Default::default(),
-        |k, q, key, v| got.push((k, q, key.to_vec(), v.to_vec())),
+        |k, q, key, v| {
+            got.records.push((k, q, key.len(), v.len()));
+            got.bytes.extend_from_slice(key);
+            got.bytes.extend_from_slice(v);
+        },
         |a, _| Ok(a),
     );
     (r.map_err(|e| e.to_string()), got)
 }
 
-/// The walk of a paged file's stream copied out whole (`wal_unlay`),
+/// The walk of a paged file's stream, copied out whole (`wal_unlay`),
 /// its length answered in the file's bytes.
-fn frames_as_stream(file: &[u8], head: usize, id: u64) -> Frames {
-    let (r, got) = frames_of(&wal_unlay(file, head), false, id);
+fn frames_as_stream(stream: &[u8], head: usize, id: u64, got: Applied) -> Frames {
+    let (r, got) = frames_of(stream, false, id, got);
     (
         r.map(|(next, valid, ended)| (next, wal_file_end(valid, head as u64), ended)),
         got,
@@ -207,7 +217,7 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
         );
 
         GATHERED.with(|g| g.set(0));
-        let whole = frames_of(&file, true, id);
+        let whole = frames_of(&file, true, id, Applied::default());
         assert_eq!(
             GATHERED.with(|g| g.get()),
             to_gather,
@@ -215,7 +225,7 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
         );
         assert_eq!(
             whole,
-            frames_as_stream(&file, head, id),
+            frames_as_stream(&stream, head, id, Applied::default()),
             "the whole log, batches {batches:?}"
         );
         assert_eq!(
@@ -223,48 +233,56 @@ fn a_paged_log_walked_where_it_lies_is_its_stream_walked() {
             Ok((seq, file.len() as u64, false)),
             "premise: every batch applies"
         );
-        applied += whole.1.len();
+        applied += whole.1.records.len();
 
         // Cut: every length of the last two pages, and lengths across
         // the rest.
         let last = file.len().saturating_sub(2 * WAL_PAGE as usize);
         let step = if file.len() > 100_000 { 331 } else { 97 };
+        let (mut lies, mut out) = (Applied::default(), Applied::default());
         for cut in (0..last).step_by(step).chain(last..file.len()) {
             let f = &file[..cut];
+            let stream = wal_unlay(f, head);
             let at = Laid {
                 buf: f,
                 paged: true,
             };
             assert_eq!(
                 at.left(head + WAL_PAGE_HEAD),
-                wal_unlay(f, head).len().saturating_sub(head),
+                stream.len().saturating_sub(head),
                 "cut at {cut}: the stream left behind the headers"
             );
             if cut < head {
                 continue;
             }
+            let got = frames_of(f, true, id, lies);
+            let want = frames_as_stream(&stream, head, id, out);
             assert_eq!(
-                frames_of(f, true, id),
-                frames_as_stream(f, head, id),
+                got,
+                want,
                 "cut at {cut} of {}, batches {batches:?}",
                 file.len()
             );
+            (lies, out) = (got.1, want.1);
             cuts += 1;
         }
         // A bit changed: in a frame, a length, a page header.
         for _ in 0..400 {
             let at = head + draw((file.len() - head) as u64) as usize;
-            let mut bad = file.clone();
-            bad[at] ^= 1 << draw(8);
-            let got = frames_of(&bad, true, id);
+            let bit = 1 << draw(8);
+            file[at] ^= bit;
+            let got = frames_of(&file, true, id, lies);
+            let want = frames_as_stream(&wal_unlay(&file, head), head, id, out);
             assert_eq!(
                 got,
-                frames_as_stream(&bad, head, id),
+                want,
                 "a bit of byte {at} of {} changed, batches {batches:?}",
                 file.len()
             );
             damaged += usize::from(got != whole);
             refused += usize::from(got.0.is_err());
+            file[at] ^= bit;
+            (lies, out) = (got.1, want.1);
         }
     }
     assert!(
@@ -309,7 +327,7 @@ fn a_log_header_the_device_refuses_is_an_error_and_a_short_one_is_not() {
 /// closed before it.
 #[test]
 fn a_loose_file_chained_names_the_commits_it_named() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-chain-named-{}", std::process::id()));
+    let dir = crate::scratch::path("chain-named");
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = Db::create(
         &dir,
@@ -345,7 +363,7 @@ fn a_loose_file_chained_names_the_commits_it_named() {
 /// last life's header stands under no log file's name.
 #[test]
 fn a_recycled_file_is_headed_before_it_is_named() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-walhead-{}", std::process::id()));
+    let dir = crate::scratch::path("walhead");
     let _ = std::fs::remove_dir_all(&dir);
     let (spare, path) = (dir.join("spare-00000001"), dir.join("wal-00000007"));
     // A directory under the log's name: the rename onto it fails.
@@ -370,10 +388,7 @@ fn a_recycled_file_is_headed_before_it_is_named() {
 /// takes the older file's tail leaves a gap before the new one.
 #[test]
 fn a_file_begun_past_an_older_loose_one_is_loose() {
-    let dir = std::env::temp_dir().join(format!(
-        "supdb-next-loose-past-empty-{}",
-        std::process::id()
-    ));
+    let dir = crate::scratch::path("loose-past-empty");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         sync: SyncPolicy::EveryN(u32::MAX),
@@ -395,6 +410,240 @@ fn a_file_begun_past_an_older_loose_one_is_loose() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A buffered store that seals nothing by itself, for the tests of what a
+/// rotation leaves loose.
+fn loose_store(name: &str, opts: Options) -> (PathBuf, Db) {
+    let dir = crate::scratch::path(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    let opts = Options {
+        sync: SyncPolicy::EveryN(u32::MAX),
+        one_file: false,
+        ..opts
+    };
+    let db = Db::create(&dir, opts).unwrap();
+    (dir, db)
+}
+
+/// A log file left loose is owed its sync until a landing retires it: a
+/// rotation while its name cannot be looked up, the store's directory
+/// away for a moment, forgets nothing, and the sync after makes the file
+/// durable before it answers.
+#[test]
+fn a_loose_file_whose_name_cannot_be_looked_up_is_still_synced() {
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let (dir, mut db) = loose_store("loose-lookup", opts);
+    let away = dir.with_extension("away");
+    let _ = std::fs::remove_dir_all(&away);
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    let first = db.wal_durable().0;
+    db.rotate_wal().unwrap();
+    assert_eq!(db.loose_wals.len(), 1, "premise: left loose");
+    // Another file's note, so that the rotation goes over what it holds.
+    db.shared.note_retired(&dir.join("direct-00000009.tmp"));
+    std::fs::rename(&dir, &away).unwrap();
+    let refused = db.rotate_wal();
+    std::fs::rename(&away, &dir).unwrap();
+    refused.expect_err("premise: no file is made in a directory that is away");
+    db.trace_wal_syncs(true);
+    db.sync().unwrap();
+    let synced = db.wal_syncs_traced();
+    assert!(
+        synced
+            .iter()
+            .any(|(p, len)| p.file_name() == first.file_name() && len.is_some()),
+        "{synced:?}"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A log file or a run left loose that a landing has retired since is
+/// owed nothing: the next sync makes no sync of it, though the writer
+/// holds a description of it still.
+#[test]
+fn a_sync_makes_none_of_a_loose_file_or_run_a_landing_retired() {
+    for run in [false, true] {
+        let opts = Options {
+            direct_ingest: run,
+            ..Options::default()
+        };
+        let (dir, mut db) = loose_store(&format!("loose-landed-{run}"), opts);
+        db.append(b"k", b"v");
+        db.commit().unwrap();
+        if !run {
+            db.rotate_wal().unwrap();
+        }
+        db.hold_seal_landing(true);
+        db.seal().unwrap();
+        let loose = (db.loose_wals.len(), db.loose_runs.len());
+        db.hold_seal_landing(false);
+        assert_eq!(loose, (usize::from(!run), usize::from(run)), "premise");
+        db.settle().unwrap();
+        let before = db.seal_waits().loose_synced;
+        db.sync().unwrap();
+        assert_eq!(db.seal_waits().loose_synced, before, "run {run}");
+        assert!(db.loose_wals.is_empty());
+        assert!(db.loose_runs.is_empty());
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A file begun while a run is still loose says so, though the log closed
+/// for it holds nothing: a power cut that takes the run's end leaves a gap
+/// before the new file.
+#[test]
+fn a_file_begun_past_a_loose_run_says_so() {
+    let (dir, mut db) = loose_store("loose-past-run", Options::default());
+    db.hold_seal_landing(true);
+    db.append(b"k", b"v");
+    db.commit().unwrap();
+    db.seal().unwrap();
+    let premise = (db.log_unsynced(), db.loose_runs.len(), db.loose_wals.len());
+    let rotated = db.rotate_wal();
+    let said = (db.wal.loose, db.wal.after_run);
+    db.hold_seal_landing(false);
+    assert_eq!(premise, (false, 1, 0), "premise: the run alone is loose");
+    rotated.unwrap();
+    assert_eq!(said, (true, true));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The first sync over a log file begun loose, and a run that closes loose
+/// before a file's first frame, write the file's header through the handle
+/// the log holds: neither looks the file up by its name, so neither asks
+/// for a descriptor.
+#[test]
+fn a_header_is_written_again_with_no_file_opened() {
+    for run in [false, true] {
+        let opts = Options {
+            direct_ingest: run,
+            ..Options::default()
+        };
+        let (dir, mut db) = loose_store(&format!("head-handle-{run}"), opts);
+        db.append(b"k", b"v");
+        db.commit().unwrap();
+        if !run {
+            db.rotate_wal().unwrap();
+        }
+        let path = db.wal_durable().0;
+        let away = path.with_extension("away");
+        std::fs::rename(&path, &away).unwrap();
+        let kind = || std::fs::read(&away).unwrap()[WAL_MAGIC.len() - 1];
+        db.hold_seal_landing(true);
+        let sealed = if run { db.seal() } else { Ok(()) };
+        let said = kind();
+        db.hold_seal_landing(false);
+        sealed.unwrap();
+        let loose = if run { WAL_LOOSE_RUN } else { WAL_LOOSE };
+        assert_eq!(said, loose | WAL_PAGED, "run {run}");
+        db.sync().unwrap();
+        assert_eq!(kind(), WAL_CHAINED | WAL_PAGED, "run {run}");
+        std::fs::rename(&away, &path).unwrap();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The log files closed unsynced hold no more than so many descriptors: past
+/// them the log stays on the file it has, with every commit answered, and
+/// goes on to the next once a landing has retired some.
+#[test]
+fn the_log_files_left_loose_hold_a_bounded_number_of_descriptors() {
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let (dir, mut db) = loose_store("loose-bound", opts);
+    // Each file asked as one that has reached its size.
+    let put = |db: &mut Db| {
+        db.put(b"k", b"v");
+        db.commit().unwrap();
+        let (id, written) = (db.wal_id, db.wal.written);
+        db.wal.written = db.opts.seal_bytes as u64;
+        db.rotate_wal_by_size();
+        if db.wal_id == id {
+            db.wal.written = written;
+        }
+    };
+    for _ in 0..Db::LOOSE_HELD + 3 {
+        put(&mut db);
+    }
+    assert_eq!(db.loose_wals.len(), Db::LOOSE_HELD);
+    let rotated = db.seal_waits().wal_rotations;
+    db.seal().unwrap();
+    db.settle().unwrap();
+    put(&mut db);
+    assert_eq!(db.seal_waits().wal_rotations, rotated + 1);
+    assert_eq!(db.loose_wals.len(), 1, "the retired ones let go");
+    // And short of the bound, by the rotation itself.
+    db.seal().unwrap();
+    db.settle().unwrap();
+    put(&mut db);
+    assert_eq!(db.loose_wals.len(), 1, "again, at a rotation");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run whose landing has retired it before the writer notes it loose is
+/// durable: it is listed nowhere, and nothing is kept as lost.
+#[test]
+fn a_run_retired_before_it_is_noted_loose_is_owed_nothing() {
+    let (dir, mut db) = loose_store("loose-landed-first", Options::default());
+    db.append(b"k", b"v");
+    db.commit().unwrap();
+    let h = db.reader().unwrap();
+    db.hold_loose_note(true);
+    let lifter = std::thread::spawn(move || {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let noted = || !h.shared.retired_names.lock().unwrap().is_empty();
+        while !noted() && std::time::Instant::now() < until {
+            std::thread::yield_now();
+        }
+        let landed = noted();
+        h.hold_loose_note(false);
+        landed
+    });
+    let sealed = db.seal();
+    assert!(lifter.join().unwrap(), "premise: retired before the note");
+    sealed.unwrap();
+    assert!(db.loose_runs.is_empty());
+    db.sync().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A flush that returned leaves no handle on a log file its landing
+/// retired, whose blocks the filesystem could not free for it.
+#[test]
+fn a_flush_lets_go_of_the_log_files_left_loose() {
+    let opts = Options {
+        direct_ingest: false,
+        ..Options::default()
+    };
+    let (dir, mut db) = loose_store("loose-flush", opts);
+    // A partition first: the flush that makes the store's first syncs the
+    // log itself.
+    db.put(b"a", b"v");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    for _ in 0..3 {
+        db.put(b"k", b"v");
+        db.commit().unwrap();
+        db.rotate_wal().unwrap();
+    }
+    assert_eq!(db.loose_wals.len(), 3, "premise");
+    db.flush().unwrap();
+    assert!(db.loose_wals.is_empty());
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An open of v0.1.0's sealed log cuts the frames it holds back to their
 /// last whole batch (`wal_whole_end`), a pass of checksums over every one
 /// of them, only where a record may stand past where the log's records
@@ -404,7 +653,7 @@ fn a_file_begun_past_an_older_loose_one_is_loose() {
 #[test]
 #[cfg(all(target_os = "linux", feature = "cipher"))]
 fn an_open_under_a_cipher_cuts_its_frames_only_where_a_record_may_stand_past() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-walcut-{}", std::process::id()));
+    let dir = crate::scratch::path("walcut");
     let opts = || Options {
         encryption: Encryption::Cipher(vault::tests::cipher(3)),
         direct_ingest: false,
@@ -542,7 +791,7 @@ fn a_record_written_in_one_reservation_is_the_frame_grown() {
 }
 
 fn held_log(name: &str) -> (PathBuf, Wal) {
-    let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+    let dir = crate::scratch::path(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("wal-00000007");
@@ -577,6 +826,94 @@ fn replayed(path: &Path, from: u64) -> Result<Vec<String>> {
     Ok(got)
 }
 
+/// The end of a log file as an open looks at it before it gives the file's
+/// pages back (`LogSyncs::owes`), a commit that ends at every place about a
+/// page's end: one of the slot's sequence or above is owed a sync and one
+/// below it none, across a page's header too; and a commit with a changed
+/// byte, or one of another file's, shows neither.
+#[cfg(all(target_os = "linux", not(supdb_emulated)))]
+#[test]
+fn a_log_files_end_shows_whether_the_slot_covers_its_last_commit() {
+    let dir = crate::scratch::path("wal-ends-owed");
+    let _ = std::fs::remove_dir_all(&dir);
+    Db::create(&dir, Options::default())
+        .unwrap()
+        .close()
+        .unwrap();
+    let mut slot = manifest_read_all(&dir).unwrap().0.remove(0);
+    let path = dir.join("wal-00000007");
+    let mut ends = std::collections::BTreeSet::new();
+    for n in 3_990..4_120 {
+        let _ = std::fs::remove_file(&path);
+        let mut w = Wal::create(&path, 7, WAL_CHAINED, 0, Default::default()).unwrap();
+        w.append(b"k", &vec![7u8; n]);
+        w.mark_commit();
+        w.write().unwrap();
+        drop(w);
+        let mut owes = |id, covered| {
+            slot.covered = covered;
+            LogSyncs::owes(id, &vault::open(&path).unwrap(), &slot, false)
+        };
+        // The put took sequence 0 and its commit 1.
+        for (covered, owed) in [(0, true), (1, true), (2, false), (9, false)] {
+            let what = format!("a value of {n} bytes, covered to {covered}");
+            assert_eq!(owes(7, covered), Some(owed), "{what}");
+        }
+        assert_eq!(owes(8, 0), None, "a value of {n} bytes, of another file");
+        let mut bytes = std::fs::read(&path).unwrap();
+        ends.insert(bytes.len() as u64 % WAL_PAGE);
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(owes(7, 0), None, "a value of {n} bytes, a byte changed");
+    }
+    // A commit's frame crosses into the page where it ends less than its own
+    // length past the page's header.
+    let head = WAL_PAGE_HEAD as u64;
+    let crossed =
+        (head + 1..head + (FRAME_HEADER + WAL_COMMIT_BODY) as u64 + 9).all(|e| ends.contains(&e));
+    assert!(crossed && ends.contains(&0), "premise: {ends:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The syncs an open begins beside its slots' are of each log file but those
+/// shown to be owed none, the oldest first; and none are begun where no file
+/// is shown to be owed one, or none holds a page.
+#[test]
+fn an_open_begins_the_sync_of_no_file_shown_to_be_owed_none() {
+    let dir = crate::scratch::path("wal-syncs-begun");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // As a directory's listing may give them, and a name that is no log's.
+    let files = |len: usize| -> Vec<Heard> {
+        let made = |name: &str| {
+            std::fs::write(dir.join(name), vec![1u8; len]).unwrap();
+            let f = vault::open(dir.join(name)).unwrap();
+            (name.to_string(), f.into())
+        };
+        [
+            "wal-00000004",
+            "seg-00000003",
+            "wal-00000002",
+            "wal-00000003",
+            "wal-00000001",
+        ]
+        .map(made)
+        .into()
+    };
+    let page = WAL_PAGE as usize;
+    let begun = |len: usize, owed: &[(u64, Option<bool>)]| -> Vec<(u64, u64)> {
+        LogSyncs::begin(&dir, &files(len), owed).answers().unwrap()
+    };
+    let len = page as u64;
+    let none = Some(false);
+    let owed = [(1, none), (2, None), (3, Some(true)), (4, Some(true))];
+    assert_eq!(begun(page, &owed), [(2, len), (3, len), (4, len)]);
+    assert_eq!(begun(page - 1, &owed), [], "no file holds a page");
+    let unclear = [(1, none), (2, None), (3, none), (4, None)];
+    assert_eq!(begun(page, &unclear), [], "none is shown to be owed one");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A log file whose header names a log of a kind this release does not
 /// read -- a newer release's, here, which any kind past this release's
 /// could be -- is refused as unsupported in words that allow the newer
@@ -585,7 +922,7 @@ fn replayed(path: &Path, from: u64) -> Result<Vec<String>> {
 /// Each kind after the ones this release writes, paged or not.
 #[test]
 fn a_log_of_a_kind_this_release_does_not_read_is_refused_as_maybe_a_newer_releases() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-wal-unread-{}", std::process::id()));
+    let dir = crate::scratch::path("wal-unread");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("wal-00000007");
@@ -667,7 +1004,7 @@ fn log_of(path: &Path, batches: &[&[Frame]]) -> Vec<u8> {
 /// is the log's end, as any byte there is.
 #[test]
 fn a_frame_of_a_kind_this_release_does_not_read_is_judged_by_its_batch() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-wal-kind-{}", std::process::id()));
+    let dir = crate::scratch::path("wal-kind");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("wal-00000007");
@@ -854,12 +1191,12 @@ fn a_word_of_what_is_covered_that_fails_is_laid_again() {
     }
 }
 
-/// A sync after an open covers what the open replayed, which the log's file
-/// was handed by a process before: the next write's page says so, and a
-/// loss of any of it is then refused and not read as the log's end.
+/// An open syncs what it replayed, which the log's file was handed by a
+/// process before, and names it: the next write's page says so, and a loss
+/// of any of it is then refused and not read as the log's end.
 #[test]
-fn a_sync_after_an_open_covers_what_it_replayed() {
-    let d = std::env::temp_dir().join(format!("supdb-next-wal-replayed-{}", std::process::id()));
+fn an_open_knows_durable_what_it_replayed() {
+    let d = crate::scratch::path("wal-replayed");
     let _ = std::fs::remove_dir_all(&d);
     let opts = || Options {
         sync: SyncPolicy::EveryN(1000),
@@ -873,7 +1210,8 @@ fn a_sync_after_an_open_covers_what_it_replayed() {
     }
     db.crash();
     let mut db = Db::open(&d, opts()).unwrap();
-    assert!(db.wal.durable < db.wal.seq, "premise: no sync covers them");
+    assert!(db.wal.seq > 0, "premise: it replayed the commits");
+    assert_eq!(db.wal.durable, db.wal.seq);
     db.sync().unwrap();
     assert_eq!(db.wal.durable, db.wal.seq);
     db.close().unwrap();
@@ -919,7 +1257,7 @@ fn a_holding_log_spills_at_its_cap_and_at_its_drop() {
         3,
         "the drop wrote what was held"
     );
-    let mut w = Wal::open_append(&path, 7, seq, WAL_CHAINED, false, 0, None, 0).unwrap();
+    let mut w = Wal::open_append(&path, None, 7, seq, 0, None, 0).unwrap();
     w.set_hold(16 << 20, true);
     w.append(b"d", b"4");
     w.mark_commit();
@@ -992,4 +1330,66 @@ fn a_holding_log_moves_what_it_holds_behind_a_larger_drop() {
     assert_eq!(replayed(&path, ends[1].0).unwrap().len(), 1);
     assert_eq!(w.pending.as_ptr(), at, "the buffer never reallocated");
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
+}
+
+/// A run release v0.1.0 wrote, whose note carries no seed, closed and its
+/// piece linked, killed before the landing took its temp name away, and the
+/// note unread since: the open places it by the piece's name, and the walk
+/// ahead of it as the open does, so that frames of the log chained behind
+/// the run follow it.
+#[test]
+fn a_run_with_no_seed_and_no_note_is_placed_by_its_piece_before_chained_frames() {
+    let d = crate::scratch::path("unseeded");
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        sync: SyncPolicy::Always,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.hold_seal_durable(true);
+    for b in 1..4u32 {
+        for j in 0..200 {
+            db.append(format!("k{:06}", b * 1_000 + j).as_bytes(), b"ordered");
+        }
+        db.commit().unwrap();
+    }
+    db.put(b"a", b"behind the run");
+    db.commit().unwrap();
+    let begins = |p: &str| {
+        std::fs::read_dir(&d)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .find(|n| n.starts_with(p) && std::fs::metadata(d.join(n)).unwrap().len() > 0)
+    };
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while begins("seg-00000000-")
+        .or(begins("pcs-00000000-"))
+        .is_none()
+    {
+        assert!(std::time::Instant::now() < end, "the run's piece links");
+        std::thread::yield_now();
+    }
+    db.crash();
+    let run = d.join(begins("direct-").expect("premise: the run's temp name stands"));
+    let mut bytes = std::fs::read(&run).unwrap();
+    let (_, _, seed) = seeded_note_of(&bytes).expect("premise: a seeded note");
+    let marks: Vec<usize> = (RunWalk::BASE..bytes.len() - DIRECT_MARK_LEN)
+        .filter(|&q| bytes[q..q + 4] == [0; 4] && bytes[q + 4..q + 8] == DIRECT_MARK_NAMED)
+        .collect();
+    assert_eq!(marks.len(), 3, "premise: a marker a commit");
+    for q in marks {
+        let crc = u32::from_le_bytes(bytes[q + 8..q + 12].try_into().unwrap()) ^ seed_crc(seed);
+        bytes[q + 8..q + 12].copy_from_slice(&crc.to_le_bytes());
+    }
+    for at in [RUN_NOTE_OFF, RUN_SYNCED_OFF, RUN_NOTE_COPY] {
+        bytes[at..at + RUN_NOTE_BYTES].fill(0);
+    }
+    std::fs::write(&run, &bytes).unwrap();
+    let db = Db::open(&d, opts).unwrap();
+    let mut n = 0;
+    db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| n += 1)
+        .unwrap();
+    assert_eq!(n, 601, "every commit of the run, and the one behind it");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }

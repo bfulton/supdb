@@ -146,7 +146,7 @@ pairing resolves: without it they read 0.98x-1.06x at three million keys,
 both guarantees, in order and shuffled (`bench/scripts/pair.sh rocksdb-tuned
 rocksdb-tuned-nowait 3000000 --passes load --reps 5`, and the same of
 `rocksdb-tuned-nosync`, at `90c9c0a5c`). Supdb's returns once its seals'
-segments are published, their fsyncs still to come (*What a `sync` leaves*).
+segments are written, their fsyncs still to come (*What a `sync` leaves*).
 Waiting for those too, `supdb-drainstrict` loads at ten, thirty and a
 hundred thousand keys at 0.91x and 1.00x, 0.95x and 0.93x, and 1.00x twice
 in order, and at 0.90x and 0.99x, 0.94x and 0.98x, and 1.05x twice shuffled
@@ -330,7 +330,7 @@ arm.
 constant of FASTER's class (`fold_over_snapshot`), and no option of the open
 or of the checkpoint chooses its other kind, the snapshot, which writes the
 log to a file of its own and leaves the records updated in place. The suite
-measures engines as released, so `faster` keeps the fold-over, and every
+changes no line of FASTER's source, so `faster` keeps the fold-over, and every
 pass begins with a store whose every record is read-only. Two settings
 beside it say what that costs. `faster-nocheckpoint`, opened by name, is
 `faster` whose `sync` does nothing, and so has put its load on no device.
@@ -399,7 +399,8 @@ reads uniform keys on one thread at 0.93x and 0.87x and loads at 0.84x-0.98x
 2`, at `90c9c0a5c`). Each is the worse somewhere, so both stand in the
 bounded roster. In core no read is of the device, and the two are one.
 
-Both arms are FASTER as released, and neither is F2, the store its authors
+Both arms are FASTER's released source with no line changed, its memory put on
+pages of 2 MiB from outside it, and neither is F2, the store its authors
 made of it for skewed data several times memory
 ([Kanellis et al., 2025](https://arxiv.org/abs/2305.01516)): a log of the
 records being written and a second of the rest, each under an index of its
@@ -562,9 +563,12 @@ nothing to scale but its map, sized at three times the records.
 
 **What a `sync` leaves.** Each engine's `sync` makes the store the reads
 after it read. supdb's default drains, sealing its live table, and answers
-once the seal's segments are published (`Options::drain_answers_readable`),
+once the seal's segments are written (`Options::drain_answers_readable`),
 with the seal's fsyncs, the directory's sync of their names and the manifest
-slot still to come in the segment work, durability resting on the log until
+slot still to come in the segment work; until those fsyncs answer, reads go
+on over the table, and some tens of them have the segment work copy the
+segment into memory, which the rest take it from
+(`Options::drain_lands_copied`). Durability rests on the log until
 that slot retires it (`load_seal_in_flight` and `shuffled_seal_in_flight`
 record whether that work was standing; the arm that waits for it,
 `supdb-drainstrict`, is in no roster). RocksDB's flushes its memtables,

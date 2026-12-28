@@ -1,12 +1,6 @@
 //! The key index.
 //!
-//! Uppend spent 402 bytes per key to record ten 30-bit file offsets, against
-//! an information-theoretic floor of 3.75 bytes -- 107x, and the single
-//! largest reason it lost the space axis on shallow keys. The cause was
-//! structural: every key was handed a minimum block of eight position slots
-//! plus a 24-byte header whether it held ten positions or one.
-//!
-//! So the common case is inlined. A key whose values fit in one sealed extent
+//! The common case is inlined. A key whose values fit in one sealed extent
 //! -- which is every key in a shallow workload -- carries that extent inline
 //! and allocates nothing else. Only a key that outgrows one extent gets a
 //! spilled vector.
@@ -19,13 +13,15 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct Ext {
+    /// The block's place in the file's table, or `INLINE`.
     pub block: u32,
+    /// Where in the block the run begins.
     pub off: u32,
+    /// The run's bytes.
     pub len: u32,
     /// Offset of the last record inside this extent. Without it, reading the
-    /// newest value means walking every record in the run -- 267 of them in
-    /// the deep shape, which is why read_last measured 105k/s against
-    /// Uppend's 363k. Four bytes buys an O(1) answer.
+    /// newest value means walking every record in the run. Four bytes buy an
+    /// O(1) answer.
     pub last: u32,
     /// How many records the run holds, with the top bit reserved as the
     /// tombstone flag (`Ext::TOMBSTONE`). Four more bytes per extent buy an
@@ -47,6 +43,7 @@ impl Ext {
     /// run as prefixed.
     pub const FIXED: u32 = 1 << 30;
 
+    /// Whether the run's values share one width (`FIXED`).
     #[inline]
     pub fn is_fixed(&self) -> bool {
         self.count & Ext::FIXED != 0
@@ -77,17 +74,40 @@ impl Ext {
 
     /// A `block` of this value means the run is INLINE: its bytes sit in the
     /// index record itself, after the extents, at `off` within that tail.
-    /// A read of such a run never consults the block table or a block --
-    /// two cache misses fewer per lookup at a million keys, which is what
-    /// the read lead needed past the arrangement ceiling.
-    /// Only the segment writer produces them; `Store` never does, and a
-    /// reader from before this extension errors on the block id rather
+    /// A read of such a run never consults the block table or a block, and
+    /// is spared their misses. Only the segment writer produces them, and a
+    /// reader that does not know the value errors on the block id rather
     /// than answering wrongly.
     pub const INLINE: u32 = u32::MAX;
 
+    /// Whether the run lies in its record (`INLINE`).
     #[inline]
     pub fn is_inline(&self) -> bool {
         self.block == Ext::INLINE
+    }
+
+    /// The run of this one's newest value alone, where this one says it
+    /// lies: `None` for a run of no value. `Err` names the damage.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn newest(&self) -> Result<Option<Ext>, &'static str> {
+        let n = self.records();
+        if n < 2 {
+            return Ok((n == 1).then_some(*self));
+        }
+        let at = if self.is_fixed() {
+            let w = self.fixed_width();
+            self.len - w.ok_or("fixed run's length is not a multiple of its count")? as u32
+        } else {
+            self.last
+        };
+        let len = self.len.checked_sub(at).filter(|&len| len > 0);
+        Ok(Some(Ext {
+            off: self.off.checked_add(at).ok_or("extent overflows")?,
+            len: len.ok_or("a run's newest value lies past its end")?,
+            last: 0,
+            count: self.count & (Ext::TOMBSTONE | Ext::FIXED) | 1,
+            ..*self
+        }))
     }
 
     /// Records in the run, without the flag.
@@ -96,6 +116,8 @@ impl Ext {
         self.count & !(Ext::TOMBSTONE | Ext::FIXED)
     }
 
+    /// Whether the run supersedes every older value of its key
+    /// (`TOMBSTONE`).
     #[inline]
     pub fn is_tombstone(&self) -> bool {
         self.count & Ext::TOMBSTONE != 0
@@ -108,7 +130,9 @@ impl Ext {
 /// Either reads as `[Ext]`.
 #[derive(Clone, Copy, Debug)]
 pub enum Exts<'a> {
+    /// The record's extents, where they lie in the file.
     Borrowed(&'a [Ext]),
+    /// A compact record's one extent, rebuilt.
     One(Ext),
 }
 
@@ -138,13 +162,17 @@ impl PartialEq<&[Ext]> for Exts<'_> {
 /// Extents of a single key. Inline until the key needs more than one.
 #[derive(Clone, Debug, Default)]
 pub enum Extents {
+    /// No extent.
     #[default]
     None,
+    /// One, inline.
     One(Ext),
+    /// Two or more.
     Many(Vec<Ext>),
 }
 
 impl Extents {
+    /// Add an extent after those there.
     pub fn push(&mut self, e: Ext) {
         match self {
             Extents::None => *self = Extents::One(e),
@@ -153,6 +181,7 @@ impl Extents {
         }
     }
 
+    /// The extents, in the order they were added.
     pub fn as_slice(&self) -> &[Ext] {
         match self {
             Extents::None => &[],
@@ -204,6 +233,14 @@ pub fn get_uvarint(buf: &[u8], pos: &mut usize) -> u64 {
     v
 }
 
+/// `get_uvarint` of a length: one past what a `usize` holds, as the browser's
+/// holds less, is the longest there is, which every caller refuses, and never
+/// a shorter one.
+#[inline]
+pub fn get_uvarint_len(buf: &[u8], pos: &mut usize) -> usize {
+    usize::try_from(get_uvarint(buf, pos)).unwrap_or(usize::MAX)
+}
+
 // FxHash was tried for the store's internal maps and made the write path ten
 // times slower: 411,000 puts per second became 38,000. The keys were decimal
 // strings of fixed width, nearly identical except in their last few digits,
@@ -217,6 +254,8 @@ pub fn get_uvarint(buf: &[u8], pos: &mut usize) -> u64 {
 /// [bytes]` repeated. The one decoder every reader shares, so the two
 /// encodings cannot drift apart between them. `Err` names the damage.
 pub fn each_value(run: &[u8], e: &Ext, f: &mut dyn FnMut(&[u8])) -> Result<u64, &'static str> {
+    #[cfg(test)]
+    tests::VALUES.with(|n| n.set(n.get() + u64::from(e.records())));
     if e.is_fixed() {
         let Some(w) = e.fixed_width() else {
             return Err("fixed run's length is not a multiple of its count");
@@ -234,7 +273,7 @@ pub fn each_value(run: &[u8], e: &Ext, f: &mut dyn FnMut(&[u8])) -> Result<u64, 
     let mut p = 0usize;
     let mut n = 0u64;
     while p < run.len() {
-        let len = get_uvarint(run, &mut p) as usize;
+        let len = get_uvarint_len(run, &mut p);
         let end = p.checked_add(len).ok_or("record length overflows")?;
         if end > run.len() {
             return Err("record runs past the end of its extent");
@@ -242,6 +281,9 @@ pub fn each_value(run: &[u8], e: &Ext, f: &mut dyn FnMut(&[u8])) -> Result<u64, 
         f(&run[p..end]);
         n += 1;
         p = end;
+    }
+    if n != u64::from(e.records()) {
+        return Err("a run holds other values than its extent counts");
     }
     Ok(n)
 }
@@ -269,7 +311,12 @@ pub fn encode_run(values: &[u8], lens: &[u32], out: &mut Vec<u8>) -> (u32, u32) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    thread_local! {
+        /// The values of the runs decoded, this thread's (`each_value`).
+        pub(crate) static VALUES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
     use super::Ext;
 
     fn fixed(len: u32, records: u32) -> Ext {

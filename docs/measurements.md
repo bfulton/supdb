@@ -41,6 +41,15 @@ commit's `bench`. In the commands:
 - An arm is a `supdb-` name. [`bench/ARMS.md`](../bench/ARMS.md) says what the
   suite's arms are, and `bench/src/engines.rs` at the cited commit has the rest.
   The *buffered arm* is `supdb-ingest`, and the *held arm* `supdb-heldnoframes`.
+- An arm may set an option that a program cannot. These of the options named
+  here are public behind the `testing` feature alone: `ahead_in_core_scans_div`,
+  `ahead_out_of_core_scans`, `merge_chains`, `merge_chains_writes`,
+  `merge_parallel`, `rebase_recuts_sparse`, `recycle_wal`, `scan_cache_auto`,
+  `scan_cache_auto_room`, `scan_cache_copies_fit`, `scan_forms_off_stale_writes`,
+  `upkeep_inline_bursts`, `zpages_ahead_builders`, `zpages_attach_eager`,
+  `zpages_build_at_finish`, `zpages_hot_raw`, `zpages_land_scans_far` and
+  `zpages_point_part`. Others the crate's documentation leaves out
+  (`#[doc(hidden)]`): they are the suite's too, and may change in any release.
 
 ## The segment
 
@@ -534,7 +543,8 @@ are near (`Options::zpages_land_scans_far`). Buying the form is then an attach
   --size 10000000 --bound 1342177280 --ops-div 30 --reps 1`, at `5648ab5`.
 - Two builders (`Options::zpages_ahead_builders`) read C 1.46x and 1.39x over
   one. `bench ab --arms supdb,supdb-zahead2gap --size 10000000 --bound 1342177280
-  --passes load,mixes --ops-div 1 --reps 2`, swapped, at `671ed1d`.
+  --passes load,mixes --ops-div 1 --reps 2`, swapped, at `671ed1d`. Beside a
+  load the second starts only once the first leaves landings waiting.
 
 ### Form files built at a merge's finish
 
@@ -633,7 +643,9 @@ still dirty by the kernel's count is owed again, six times at most.
 Where a partition's keys are a fixed prefix and a run of numbers, each with one
 value of one width, the stride form holds the values alone, so a point read
 computes its value's place and reads one or two pages. A build asks for it where
-the values fit the budget (`Options::zpages_stride_room`), and the segment work
+the values and the level-0 pieces fit the budget, or are past it by no more than
+the block form's decodes are worth, where the block form is no smaller, and
+where no budget can be read (`Options::zpages_stride_room`), and the segment work
 converts a partition once the saving would repay it
 (`Options::zpages_stride_convert`).
 
@@ -739,7 +751,50 @@ before the same command).
 
 In memory, a syncing commit made near reads returns once the upkeep thread
 trails by at most a quarter of a percent of the keys, or by one batch where that
-is more (`Options::upkeep_pace_syncs_bp`).
+is more (`Options::upkeep_pace_syncs_bp`). A commit that has waited fifty
+milliseconds returns with at most four times that behind. Where a scan is the
+likelier next operation it waits for the whole of its batch, a small one too. In
+all the commits are held for one second and a quarter of the time and no more
+(`PaceLeft`).
+
+A burst over one, ten and a hundred percent of three million keys, behind
+the writer's own scans, is held for up to 0.40, 0.16 and 1.7 s where nothing
+bounds it, and at any of its commits for at most 0.54 s past a quarter of its
+time so far, so the bound lets none of them go: the first scan after the
+full rewrite takes at most 2.1 ms with it and without. At ten million keys the
+bursts are held for up to 0.79, 1.0 and 3.7 s, and at most 0.58 s past the
+quarter: what comes back grows with the burst's time, so the second does not
+have to.
+`pace_probe 3000000 burst DIR` in `bench/`, and 10000000, three runs a side by
+turns, the bound's side at `47cfe35c6` and the other at `92d8ef64d` with the
+probe laid in.
+
+Beside a handle that scans without a pause no burst ends. Three shuffled
+passes over three million keys under a memory limit of 1,024 MiB, no memory
+stated, four runs a side by turns. `eee5b8bca` has the pace without the bound
+and gives it up for the compact form early in the load:
+
+| | `eee5b8bca` | `92d8ef64d`, no bound | the bound |
+|---|---|---|---|
+| values that do not compress, s | 20-23, one killed | 69-114 | 20-21 |
+| of them held, s | 6-8 | 52-80 | 5 |
+| scanned beside, million entries/s | 2-22 | 77-87 | 69-85 |
+| values all alike, s | all four killed | 41-120 | 25-56 |
+| of them held, s | | 19-79 | 5-6 |
+| scanned beside, million entries/s | | 8-19 | 5-6 |
+
+The bound is bought with those scans: where they are short and at random
+places they read about a third of what they did, by the medians.
+
+Over the same passes in the keys' own order the pace holds the commits for
+about 2 s in all three, and the bound costs and buys nothing: 8.3-11.1 s with it
+against 9.0-9.6 at `92d8ef64d` and 9.3-9.8 at `eee5b8bca` where the values do
+not compress, two runs a side, and 10.2-17.9 against 9.6-13.7 and 11.0-11.4
+where they are all alike, nine runs a side and two at `eee5b8bca`, medians 10.9
+and 10.4 s; the scans read 176-187 million entries/s against 188-223 and
+158-167, and 6.7-14.7 against 6.9-12.0 and 6.2-7.9.
+`pace_probe 3000000 random DIR`, `alike`, `random-ordered` and
+`alike-ordered`, the same commits, each run in a memory group of its own.
 
 - At three million keys under 1.25 GiB the pass after a full rewrite reads 3.29x
   and 2.43x, and the bursts pay 0.70-0.86x. With no bound, at a million and three
@@ -752,13 +807,37 @@ is more (`Options::upkeep_pace_syncs_bp`).
   supdb,supdb-pacesyncsraw --size 3000000 --bound 1342177280 --passes $ROW,lag
   --ops-div 10 --reps 3`, swapped, at `ac7a816`.
 
-### The upkeep pass does not yield to a scan
+### A small batch settled at its commit
 
-A pass that yields between its steps leaves the scan its work, so the writer
-waits it out (`Options::upkeep_yields` off). Yielding, the pass after a burst at
-three million keys under 1.25 GiB takes 0.82-1.20 s against 62-92 ms.
-`bench ab --arms supdb,supdb-passyield --size 3000000 --bound 1342177280 --passes
-load,lag --ops-div 10 --reps 2`, swapped, at `8fa06a4`.
+With a scan since the last commit, a commit that does not sync settles a small
+batch itself, so that the next scan finds it done, but only where the upkeep
+thread has filed all it was lent before (`Lend::caught_up`). Behind, the thread is
+most often in a pass, and the commit would wait that out and then settle
+everything the thread was behind by. The batch is lent there instead.
+
+A million keys, a burst of twenty thousand writes, a scan, a commit of a hundred
+writes and the next scan of 500 entries, three runs a side by turns: the small
+commit takes 4 µs against 52-56 ms, and the scan after it 49-51 µs against
+88-97. `pace_probe 1000000 behind DIR` in `bench/`, at `9aa391dae` and at
+`146963a90`, before the condition, with the probe laid in.
+
+A commit that seals hands its upkeep over a second time as one that does not
+sync, so a store that syncs every commit gains too. Three shuffled passes over
+three million keys with values all alike, beside one scanning handle under a
+memory limit of 1,024 MiB, five runs a side by turns:
+
+| | before | with the condition |
+|---|---|---|
+| commits waited for a pass, s | 0.5-4.7 | 0.0 |
+| commits over 200, 400 and 600 ms, in all | 12, 5, 4 | 16, 1, 0 |
+| longest commit, ms | 181-946 | 182-518 |
+| time in all, s | 18-39 | 19-44 |
+
+At a million keys under 330 MiB beside four handles it buys nothing that shows:
+9.4 s at the median before and 10.3 with it, the longest commit 1.0 and 1.2 s,
+three of 22 runs killed on each side. The commits there wait for merges.
+`pace_probe 3000000 alike DIR` and `pace_probe 1000000 alike DIR 4`, the same
+commits, each run in a memory group of its own.
 
 ## Crashes
 
@@ -854,16 +933,43 @@ conversion drops its file as it writes it and asks for it back
 14-22 MB to 9.3-9.7, and the two-thread reads read 1.30x and 1.19x.
 `pair.sh supdb-zstridealldropagaincdrop supdb-zstridealldropagain 10000000
 --bound 1073741824 --passes $ROW --reps 6 --ops-div 10`, at `9e47454`, read by
-`python3 scripts/groupmem.py`, whose head has the steps.
+today's `python3 scripts/groupmem.py`, whose head has the steps.
 
 ### Forms fitted when the store is short of memory
 
 The segment work asks once a second whether the partitions' raw bytes exceed the
 budget, and fits the forms only where they do (`Options::forms_fit_when_short`).
+The trim thread starts at the first look that finds it short.
 At ten million keys under 1.25 GiB E reads 1.11x and 1.31x and the point mixes do
 not resolve.
 `bench ab --arms supdb,supdb-fitshort --size 10000000 --bound 1342177280 --passes
 load,mixes --ops-div 1 --reps 2`, at `6658da4`.
+
+### A store loaded beside scans in a container
+
+Three million keys of 100-byte values, some 350 MB of records, in a memory group
+of the size named and no swap. In the first row the keys are written three times
+over at full speed, a commit a thousand, beside two handles that scan without a
+rest. In the other two they are loaded once and settled, and then keys drawn at
+random are written at full speed for 50 seconds, a commit two hundred, beside
+two handles that rest a millisecond between scans. So the first row is not to be
+compared with the others. The first two state nothing
+(`Options::memory_budget`), and the third states 128 MiB. Medians, with the
+range, over the runs that finished; the peak is of the process's own memory,
+anonymous and shared. `bench/examples/beside_scans.rs`, the first row at
+`4b7543413`, and the other two by turns at `bab8981e4`:
+
+| Group | Options | Runs | Killed | Peak, MiB | Commits/s | Scans/s | Longest commit, s |
+|---|---|---|---|---|---|---|---|
+| 1,024 MiB | `passes 3000000 3 0 DIR 1000 2 0 0` | 24 | 0 | 804 (688-968) | 594 (479-698) | 8,899 (4,318-23,954) | 0.074 (0.052-0.378) |
+| 276 MiB | `writes 3000000 50 0 DIR` | 24 | 4 | 247 (216-270) | 612 (381-768) | 215 (173-451) | 0.50 (0.43-0.74) |
+| 276 MiB | `writes 3000000 50 128 DIR` | 24 | 5 | 258 (188-269) | 1,010 (863-1,165) | 90 (79-185) | 0.44 (0.10-0.57) |
+
+None killed in 24 runs still allows a rate of up to about one in eight. Under
+276 MiB a statement is not shown to change how often a run is killed: earlier
+sittings of 24 runs lost none with nothing stated, at `4b7543413`, and three
+with 128 MiB, at `bab8981e4`. It does move the work: the writer commits 1.65
+times as fast, and the scans run at 0.42 of the rate.
 
 ### The block cache's budget grows into the room
 
@@ -989,49 +1095,50 @@ at `49db8b5`.
 ### Beside LMDB and RocksDB at four times the bound
 
 Ten million keys of 116 bytes are 1.16 GB, 4.3 times a bound of 256 MiB. The
-suite's values are half a repeated phrase, which the compact form compresses,
-so the comparison is made twice: at those values, and at values that do not
-compress (`--compress 0`). Each cell is supdb over the comparator, the
-geometric mean of three rounds, above one where supdb is ahead; for the p99 it
-is the comparator's latency over ours.
+suite's values are half a repeated phrase, which the compact form compresses, so
+the comparison is made twice: at those values, and at values that do not
+compress (`--compress 0`). Each cell is supdb over the comparator, the geometric
+mean of six rounds in two sittings, above one where supdb is ahead; for the p99
+it is the comparator's latency over ours.
 
 | | LMDB | RocksDB | RocksDB, LZ4 | LMDB, `--compress 0` | RocksDB, `--compress 0` | RocksDB, LZ4, `--compress 0` |
 |---|---|---|---|---|---|---|
-| Point reads, 1 thread | 0.94 | 1.02 | 1.03 | 1.02 | 1.16 | 1.17 |
-| Point reads, 2 threads | 1.01 | 1.18 | 1.14 | 1.03 | 1.20 | 1.26 |
-| Point reads, 3 threads | 1.06 | 1.32 | 1.27 | 1.02 | 1.25 | 1.27 |
-| Point read p99 | 0.85 | 0.72 | 0.87 | 0.96 | 0.83 | 0.85 |
-| Scans of 100, 1 thread | 1.46 | 1.60 | 1.52 | 1.21 | 1.34 | 1.37 |
-| Scans of 100, 2 threads | 1.80 | 1.85 | 1.82 | 2.54 | 2.59 | 2.74 |
-| Scans of 100, 3 threads | 1.79 | 1.82 | 1.79 | 2.35 | 2.49 | 2.46 |
-| Mix A, hot keys adjacent | 2.96 | 1.70 | 1.68 | 3.34 | 1.62 | 1.78 |
-| Mix B, hot keys adjacent | 1.15 | 1.50 | 1.56 | 1.20 | 1.48 | 1.45 |
-| Mix C, hot keys adjacent | 1.18 | 1.47 | 1.57 | 1.06 | 1.43 | 1.37 |
-| Mix D, uniform | 0.98 | 1.41 | 1.62 | 1.02 | 1.38 | 1.36 |
-| Mix E, hot keys adjacent | 1.25 | 4.84 | 5.01 | 1.17 | 4.40 | 4.21 |
-| Mix F, hot keys adjacent | 1.60 | 1.57 | 1.62 | 1.70 | 1.50 | 1.66 |
-| Mix A | 2.95 | 1.58 | 1.65 | 2.78 | 1.39 | 1.53 |
-| Mix B | 1.07 | 1.41 | 1.58 | 1.16 | 1.35 | 1.59 |
-| Mix C | 0.99 | 1.44 | 1.57 | 1.03 | 1.50 | 1.70 |
-| Mix D | 1.22 | 1.44 | 1.60 | 1.08 | 1.45 | 1.43 |
-| Mix E | 1.09 | 1.62 | 1.68 | 1.05 | 1.56 | 1.61 |
-| Mix F | 1.90 | 1.60 | 1.66 | 1.54 | 1.44 | 1.53 |
+| Point reads, 1 thread | 0.90 | 1.39 | 1.32 | 1.01 | 1.45 | 1.45 |
+| Point reads, 2 threads | 1.02 | 1.75 | 1.63 | 1.01 | 1.65 | 1.68 |
+| Point reads, 3 threads | 1.06 | 1.91 | 1.70 | 1.00 | 1.70 | 1.70 |
+| Point read p99 | 1.03 | 1.28 | 1.23 | 0.95 | 1.18 | 1.25 |
+| Scans of 100, 1 thread | 1.49 | 1.30 | 1.27 | 1.18 | 0.90 | 0.97 |
+| Scans of 100, 2 threads | 1.82 | 1.53 | 1.45 | 2.43 | 1.97 | 1.95 |
+| Scans of 100, 3 threads | 1.78 | 1.49 | 1.36 | 2.38 | 1.89 | 1.91 |
+| Mix A, hot keys adjacent | 3.52 | 1.80 | 1.69 | 3.55 | 1.76 | 1.77 |
+| Mix B, hot keys adjacent | 1.31 | 1.79 | 1.72 | 1.27 | 1.69 | 1.75 |
+| Mix C, hot keys adjacent | 1.12 | 1.58 | 1.56 | 1.17 | 1.66 | 1.72 |
+| Mix D, uniform | 1.00 | 1.64 | 1.56 | 1.06 | 1.67 | 1.78 |
+| Mix E, hot keys adjacent | 1.19 | 3.28 | 3.50 | 1.20 | 3.35 | 3.26 |
+| Mix F, hot keys adjacent | 1.85 | 1.83 | 1.65 | 1.97 | 1.88 | 1.85 |
+| Mix A | 2.79 | 1.70 | 1.67 | 2.81 | 1.52 | 1.71 |
+| Mix B | 1.00 | 1.77 | 1.70 | 1.10 | 1.74 | 1.80 |
+| Mix C | 0.96 | 1.79 | 1.84 | 1.06 | 1.87 | 1.85 |
+| Mix D | 1.08 | 1.57 | 1.73 | 1.09 | 1.45 | 1.55 |
+| Mix E | 1.09 | 1.25 | 1.30 | 1.07 | 1.16 | 1.19 |
+| Mix F | 1.69 | 1.74 | 1.78 | 1.76 | 1.74 | 1.78 |
 
-The first pass of reads runs beside the form builds the load left: at the
-suite's values supdb reads 260 to 320 MB in the background during its
-one-thread pass, and its faults wait 56 to 64 µs against LMDB's 38 to 48. That
-pass's p99, and its rate beside LMDB at the suite's values, are behind for it
+The first pass of reads, on one thread, runs beside the form builds the load
+left. At the suite's values supdb reads 262 to 391 MB in the background during
+it, its faults wait 40 to 55 µs against LMDB's 28 to 36, and its rate is behind
+LMDB's in all six rounds. At values that do not compress it reads 473 to 603 MB
+there and is level, so the builds are not shown to be the whole cause
 (`ROADMAP.md`). A read takes fewer major faults than LMDB's at either value,
-0.78 and 0.81 against 0.84.
+0.78 and 0.80 against 0.84. The p99 is taken in a pass after it, and beside LMDB
+is resolved at neither value.
 
-Both RocksDB arms are here without a retired log kept to write over. The
-arms keep one, and run mix F faster for it ([the
-pairing](../bench/EVIDENCE.md#recycled-logs-under-a-memory-limit)).
+One-thread scans of values that do not compress are behind `rocksdb-tuned`'s in
+four rounds of six, from 0.67 to 1.18, which is not resolved.
 
 `sh bench/scripts/ooc.sh 268435456 --top 10000000 --bottom 10000000 --reps 3
 --arms supdb,lmdb-nordahead,rocksdb-tuned,rocksdb-tuned-lz4 --passes
 read,read-threaded,scan,scan-threaded,mixes,mixes-scrambled`, and with
-`--compress 0`, at `f4ea9119`.
+`--compress 0`, each run twice, at `4b7543413`.
 
 ### Beside LMDB over random ids
 

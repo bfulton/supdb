@@ -121,18 +121,22 @@ pub struct Handle {
     durable: bool,
 }
 
+/// The suite's own, one definition of where a long value goes.
+#[path = "../../../src/sink.rs"]
+mod sink;
+
 const VALUE_SIZE: usize = 100;
 const SINK_FIXED: usize = 256;
 
 thread_local! {
     static SINK_BUF: std::cell::UnsafeCell<[u8; SINK_FIXED]> =
         const { std::cell::UnsafeCell::new([0u8; SINK_FIXED]) };
-    static SINK: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SINK: std::cell::RefCell<sink::Sink> = const { std::cell::RefCell::new(sink::Sink::new()) };
 }
 
 /// The suite's `consume`, line for line: a value of the suite's size copied
 /// at a constant length into the thread's fixed buffer, any other at its
-/// own length there or into the thread's vector past it.
+/// own length there or into the thread's `Sink` past it.
 #[inline]
 fn consume(v: &[u8]) -> usize {
     if v.len() == VALUE_SIZE {
@@ -164,9 +168,8 @@ fn consume_any(v: &[u8]) {
     } else {
         SINK.with(|s| {
             let mut s = s.borrow_mut();
-            s.clear();
-            s.extend_from_slice(v);
-            std::hint::black_box(s.as_slice());
+            s.take(v);
+            std::hint::black_box(s.holds());
         });
     }
 }
@@ -389,6 +392,19 @@ pub unsafe extern "C" fn v0_close(h: *mut Handle) {
     drop(Box::from_raw(h));
 }
 
+/// Where in its page a value past the fixed buffer is copied to, from each
+/// thread's next one on.
+#[no_mangle]
+pub extern "C" fn v0_sink_start(place: usize) {
+    sink::start_at(place);
+}
+
+/// Where this thread's last such value was copied to: a test's.
+#[no_mangle]
+pub extern "C" fn v0_sink_at() -> usize {
+    SINK.with(|s| s.borrow().holds().as_ptr() as usize)
+}
+
 /// Whether this thread's buffer holds the `n` bytes at `p`, as `consume`
 /// of them leaves it: a test's, to hold the copy to having been made.
 ///
@@ -400,7 +416,7 @@ pub unsafe extern "C" fn v0_sink_holds(p: *const u8, n: usize) -> i32 {
     let holds = if v.len() <= SINK_FIXED {
         SINK_BUF.with(|s| (&(*s.get()))[..v.len()] == *v)
     } else {
-        SINK.with(|s| s.borrow().as_slice() == v)
+        SINK.with(|s| s.borrow().holds() == v)
     };
     i32::from(holds)
 }

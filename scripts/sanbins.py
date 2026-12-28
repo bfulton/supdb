@@ -20,7 +20,8 @@ checksum of its name, so each test is of one. `red` is scripts/tsan.sh's word.
 CI's legs are .github/workflows/main.yml's, which tests/source.rs holds to
 every binary once. By hand, SAN_LEG="settle share" is those two.
 
-A binary fails by a report, by its exit, and by running no test ("did not
+A binary fails by a report, by a line that says the sanitizer's own runtime
+failed (DIED), by its exit, and by running no test ("did not
 run" is a failure, not a pass), and a part of one by running another number
 of tests than are its own. Two run at a time, each in a TMPDIR of its own,
 which is removed after it. What a failed one's log says is printed
@@ -47,9 +48,19 @@ from said import said
 HANG = 50 * 60
 
 
+# What a sanitizer's runtime writes as it ends a process on a failure of its
+# own, or on a signal. In a child that a test forked it is the one sign: the
+# child's exit is what the options make it, and nothing after was checked.
+DIED = re.compile(r"FATAL: \w*Sanitizer|\w*Sanitizer(?:: CHECK failed|:DEADLYSIGNAL)")
+
+
 def said_of(log, report):
     """The log's words, a line each, below the verdict that names it."""
-    return "\n" + "\n".join(said(log.read_text(errors="replace"), report))
+    text = log.read_text(errors="replace")
+    died = DIED.search(text)
+    if died and report not in text:
+        report = died[0]
+    return "\n" + "\n".join(said(text, report))
 
 
 def crate():
@@ -175,12 +186,15 @@ def run(name, path, skips, part, report, log):
         shutil.rmtree(tmp, ignore_errors=True)
     text = log.read_text(errors="replace")
     reports = text.count(report)
+    died = len(DIED.findall(text))
     res = re.search(r"^test result: (\w+)\. (\d+) passed(?:; \d+ failed; (\d+) ignored)?", text, re.M)
     passed = int(res[2]) if res else 0
     ended = f"{name}: {passed} passed in {time.monotonic() - began:.0f} s"
     wrong = None
     if reports:
         wrong = f"{name}: {reports} reports ({log})"
+    elif died:
+        wrong = f"{name}: the sanitizer's own runtime failed, {died} times ({log})"
     elif not res:
         wrong = f"{name}: did not run to its end (exit {code}; {log})"
     elif code != 0:

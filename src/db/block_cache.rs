@@ -2,10 +2,38 @@
 
 use super::*;
 
-/// PROTOTYPE: records of one partition block a scan reads over unsealed
-/// keys. Both the block's own records and the unsealed keys that fall in
-/// its key range, each key once with its live values, in order, so a scan
-/// over the block walks this and merges nothing.
+/// Which retirement of a form its bytes are counted with, by the address of
+/// the slot's entry it retired (`CanonicalForm`), and `COUNT_GIVEN` in its low
+/// bit once that one was handed over to be freed; none is zero. Two states
+/// that publish one form retire it each, and it is one form's memory. A copy
+/// of a form is another form.
+pub(super) struct CountedBy(pub(super) AtomicUsize);
+
+/// `CountedBy`'s bit.
+pub(super) const COUNT_GIVEN: usize = 1;
+
+impl CountedBy {
+    pub(super) const fn new() -> CountedBy {
+        CountedBy(AtomicUsize::new(0))
+    }
+}
+
+impl Default for CountedBy {
+    fn default() -> CountedBy {
+        CountedBy::new()
+    }
+}
+
+impl Clone for CountedBy {
+    fn clone(&self) -> CountedBy {
+        CountedBy::new()
+    }
+}
+
+/// Records of one partition block a scan reads over unsealed keys. Both the
+/// block's own records and the unsealed keys that fall in its key range, each
+/// key once with its live values, in order, so a scan over the block walks
+/// this and merges nothing.
 #[derive(Default, Clone)]
 pub(super) struct CachedBlock {
     pub(super) keys: Vec<u8>,
@@ -63,6 +91,7 @@ pub(super) struct CachedBlock {
     /// and `values_i`, which answer for either shape, or has the block
     /// unpacked first.
     pub(super) fixed: Option<(u32, u32)>,
+    pub(super) counted_by: CountedBy,
 }
 
 /// A copy as its build fills it: every key once, then its values
@@ -119,6 +148,7 @@ impl CopyBuild {
                     Vec::with_capacity(ents)
                 },
                 identity: false,
+                counted_by: CountedBy::new(),
                 identity_of,
                 wide: false,
                 dead: 0,
@@ -467,12 +497,12 @@ impl CachedBlock {
             key_cmp(self.key_i(i), from) == Ordering::Less
         })
     }
-    /// PROTOTYPE: pull the entries and the keys toward the core, and the
-    /// first lines of the values, ahead of a walk. After a pass over
-    /// hundreds of megabytes of blocks a copy's three buffers are cold,
-    /// and the lower bound over its entries is six dependent misses into
-    /// two of them; issued together they cost one, and the values stream
-    /// behind the walk once its first lines are in.
+    /// Pull the entries and the keys toward the core, and the first lines of
+    /// the values, ahead of a walk. After a pass over hundreds of megabytes
+    /// of blocks a copy's three buffers are cold, and the lower bound over
+    /// its entries is six dependent misses into two of them; issued together
+    /// they cost one, and the values stream behind the walk once its first
+    /// lines are in.
     pub(super) fn prefetch(&self) {
         // A copy kept past the wide bound holds thousands of entries, and a
         // walk into it from the block before starts at its first: its
@@ -605,8 +635,8 @@ pub(super) fn key_eq(a: &[u8], b: &[u8]) -> bool {
     }
 }
 
-/// PROTOTYPE: a hint to the core to fetch the lines of a buffer, none of
-/// which it waits for; on any other architecture, nothing.
+/// A hint to the core to fetch the lines of a buffer, none of which it waits
+/// for; on any other architecture, nothing.
 #[inline]
 pub(crate) fn prefetch_lines(ptr: *const u8, bytes: usize) {
     #[cfg(target_arch = "x86_64")]
@@ -619,6 +649,8 @@ pub(crate) fn prefetch_lines(ptr: *const u8, bytes: usize) {
         // every address here is inside the buffer.
         let mut off = 0usize;
         while off + 256 <= bytes {
+            // SAFETY: a prefetch faults on no address, and `off + 256 <= bytes`
+            // keeps each of these inside the buffer, as `add` asks.
             unsafe {
                 _mm_prefetch(ptr.add(off) as *const i8, _MM_HINT_T0);
                 _mm_prefetch(ptr.add(off + 64) as *const i8, _MM_HINT_T0);
@@ -628,6 +660,7 @@ pub(crate) fn prefetch_lines(ptr: *const u8, bytes: usize) {
             off += 256;
         }
         while off < bytes {
+            // SAFETY: as above, `off < bytes`.
             unsafe { _mm_prefetch(ptr.add(off) as *const i8, _MM_HINT_T0) };
             off += 64;
         }
@@ -658,15 +691,6 @@ pub(crate) fn select_lower_bound(n: usize, below: impl Fn(usize) -> bool) -> usi
     lo + usize::from(len == 1 && below(lo))
 }
 
-/// PROTOTYPE: the lines a walk of block `b` from rank `from` for `n`
-/// entries touches first, by the block's form: a copy's or a sparse
-/// block's buffers, and the partition's records a sparse or clean walk
-/// streams. Nothing is waited for, and a block not yet built has nothing
-/// to fetch.
-/// PROTOTYPE: a form's own buffers pulled toward the core, without the
-/// partition's records a walk would also want: what a splice needs,
-/// whose lower bound over the entries and the keys is six dependent
-/// misses into two cold allocations.
 /// The wide form in a slot, for writing, and `None` for any other form or
 /// an empty slot. The slot is looked at through a shared borrow first:
 /// `Arc::make_mut` proves its uniqueness with a locked exchange on the
@@ -681,6 +705,10 @@ pub(super) fn wide_mut(slot: &mut Option<std::sync::Arc<Cached>>) -> Option<&mut
     }
 }
 
+/// A form's own buffers pulled toward the core, without the
+/// partition's records a walk would also want: what a splice needs,
+/// whose lower bound over the entries and the keys is six dependent
+/// misses into two cold allocations.
 pub(super) fn prefetch_form(form: &Cached) {
     match form {
         Cached::Block(blk) => blk.prefetch(),
@@ -689,10 +717,6 @@ pub(super) fn prefetch_form(form: &Cached) {
     }
 }
 
-/// A copy's claim to be its block's records answers for the key sequence of
-/// the partition its build read and no other (`KeySeq`): the walk's start takes the entry by its rank on
-/// that answer alone (`Reader::splice_run`'s compare covers the patch, so no
-/// store state the tests build tells the two apart there).
 /// A scan that ends at a key walks a page at a time and stops in the page
 /// its end is in: what it walks past the end is counted, since its answer is
 /// the same however far it goes on.
@@ -702,7 +726,7 @@ mod range_walk {
 
     #[test]
     fn a_scan_stops_in_the_page_its_end_is_in() {
-        let d = std::env::temp_dir().join(format!("supdb-next-rangewalk-{}", std::process::id()));
+        let d = crate::scratch::path("rangewalk");
         let _ = std::fs::remove_dir_all(&d);
         let mut db = Db::create(&d, Options::default()).unwrap();
         let key = |i: u32| format!("k{i:06}").into_bytes();
@@ -884,7 +908,7 @@ pub(super) fn prefetch_block(
     }
 }
 
-/// PROTOTYPE: what the cache knows about a block.
+/// What the cache knows about a block.
 #[derive(Clone)]
 pub(super) enum Cached {
     /// No unsealed key falls in it: the partition's own records are the
@@ -901,28 +925,27 @@ pub(super) enum Cached {
     Sparse(SparseBlock),
     /// Dense with unsealed keys: one merged copy, walked without a merge.
     Block(CachedBlock),
-    /// PROTOTYPE: too many keys above the partition to hold as either --
-    /// the last block of the last partition, whose range is open above
-    /// and collects every key inserted past the end -- or more bytes of
-    /// values than a form copies (`form_room`, `FORM_RUN_MAX`). Its sources are
-    /// sorted already, so a scan seeks each of them to its start and
-    /// merges only the entries it walks; the block keeps just the filed
-    /// keys in key order, and a write never drops it, since it holds no
-    /// value. Before this the block was a copy of every such key, rebuilt
-    /// after every inserting commit: 7 MB and 12 ms a rebuild by the end
-    /// of ycsb-E on a store of three million keys.
+    /// Too many keys above the partition to hold as either -- the last block
+    /// of the last partition, whose range is open above and collects every
+    /// key inserted past the end -- or more bytes of values than a form
+    /// copies (`form_room`, `FORM_RUN_MAX`). Its sources are sorted already,
+    /// so a scan seeks each of them to its start and merges only the entries
+    /// it walks; the block keeps just the filed keys in key order, and a
+    /// write never drops it, since it holds no value. Before this the block
+    /// was a copy of every such key, rebuilt after every inserting commit: 7
+    /// MB and 12 ms a rebuild by the end of ycsb-E on a store of three
+    /// million keys.
     Wide(WideBlock),
 }
 
-/// PROTOTYPE: a wide block's filed keys in key order, and how many of
-/// the block's filed entries that order covers; the rest are merged in
-/// at the next walk.
+/// A wide block's filed keys in key order, and how many of the block's filed
+/// entries that order covers; the rest are merged in at the next walk.
 #[derive(Default, Clone)]
 pub(super) struct WideBlock {
     pub(super) sorted: Vec<(u32, u32)>,
     pub(super) seen: usize,
-    /// PROTOTYPE: wide by the covered rule rather than by its count of
-    /// keys, so a second touch copies it; and the touches so far.
+    /// Wide by the covered rule rather than by its count of keys, so a second
+    /// touch copies it; and the touches so far.
     pub(super) covered: bool,
     pub(super) walks: u32,
     /// The keys the walks so far merged: the rent a copy is weighed
@@ -932,12 +955,13 @@ pub(super) struct WideBlock {
     /// (`FORM_RUN_MAX`, `form_room`), so no count of walks buys a copy.
     pub(super) heavy: bool,
     /// Wide, and `heavy`, because the handle had no room for a form
-    /// (`Reader::no_room`): built once it has (`Reader::room_now`).
+    /// (`Reader::short_of_room`): built once it has (`Reader::room_now`).
     pub(super) short: bool,
+    pub(super) counted_by: CountedBy,
 }
 
-/// PROTOTYPE: keys above the partition, as `overlay_count` counts them,
-/// past which a block is walked as a merge instead of built.
+/// Keys above the partition, as `overlay_count` counts them, past which a
+/// block is walked as a merge instead of built.
 pub(super) const WIDE: usize = 4 * CACHE_BLOCK;
 
 /// The blocks a caller's handle has to have room for before it builds any
@@ -948,15 +972,16 @@ pub(super) const SHARE_BLOCKS: usize = 4;
 /// budget comes to, the one in this many it builds a form of.
 pub(super) const SHARE_TURNS: u32 = 8;
 
-/// PROTOTYPE: a sparse block's keys above the partition, resolved once:
-/// each key's bytes, where it cuts the walk, and its values as (source,
-/// position) pairs read from the source at walk time -- the partition or
-/// a piece by rank, a memtable by value offset. The values were copied
-/// into the block before; measured against references on one store of
-/// three million keys, the copies bought a sparse block nothing and cost
-/// a seventh of the cache. The dense copy keeps its bytes: there,
-/// references cost the hot region most of a microsecond a scan. A walk
-/// over the block touches three allocations however many keys it has.
+/// The least the forms kept for pins may come to where the cache has no
+/// budget (`Reader::held_forms_past`).
+pub(super) const HELD_FORMS_LEAST: usize = 4 << 20;
+
+/// A sparse block's keys above the partition, resolved once: each key's
+/// bytes, where it cuts the walk, and its values, copied at the build from
+/// the partition, a piece or a memtable. The form names no source, so it
+/// holds over a state in which a merge has replaced the piece a value came
+/// from (`Reader::carry_tables`). A walk over the block touches three
+/// allocations however many keys it has.
 #[derive(Default, Clone)]
 pub(super) struct SparseBlock {
     pub(super) keys: Vec<u8>,
@@ -964,6 +989,12 @@ pub(super) struct SparseBlock {
     /// Every delta's values, each behind a u32 length, as `CachedBlock`
     /// holds its runs.
     pub(super) vals: Vec<u8>,
+    /// The deltas and the bytes of their values the form held when a copy of
+    /// its block came to more than a form holds; none where no copy was
+    /// refused over the records the form's cuts name
+    /// (`SparseBlock::refuse_copy`).
+    pub(super) refused: Option<(u32, u32)>,
+    pub(super) counted_by: CountedBy,
 }
 
 /// Room for `need` more in a buffer that is full, for a form kept to fit
@@ -978,10 +1009,10 @@ pub(super) fn fit_room<T>(v: &mut Vec<T>, need: usize) {
     }
 }
 
-/// PROTOTYPE: one key of a sparse block: where its key sits in the
-/// block's keys, the first rank of the partition's records not below it,
-/// whether that rank is the key itself -- whose values are then in the
-/// run already and which the walk steps over -- and its run in `vals`.
+/// One key of a sparse block: where its key sits in the block's keys, the
+/// first rank of the partition's records not below it, whether that rank is
+/// the key itself -- whose values are then in the run already and which the
+/// walk steps over -- and its run in `vals`.
 #[derive(Clone, Copy)]
 pub(super) struct DeltaEnt {
     pub(super) key: (u32, u32),
@@ -1048,7 +1079,30 @@ impl SparseBlock {
             keys: Vec::with_capacity(n * key_len.max(16)),
             ents: Vec::with_capacity(n),
             vals: Vec::with_capacity((n * (run_len + 8)).min(FORM_HEADROOM).max(run_len)),
+            refused: None,
+            counted_by: CountedBy::new(),
         }
+    }
+    /// The deltas held and the bytes of their runs, a replaced run's not
+    /// counted.
+    fn holds(&self) -> (u32, u32) {
+        let bytes = self.ents.iter().map(|e| e.run.1).sum();
+        (self.ents.len() as u32, bytes)
+    }
+    /// A copy of the block came to more than a form holds: none is asked
+    /// for again until one could come to less (`copy_refused`).
+    pub(super) fn refuse_copy(&mut self) {
+        self.refused = Some(self.holds());
+    }
+    /// Whether a copy of the block was refused for its bytes and would be
+    /// again: the form holds the keys it held then, in as many bytes or
+    /// more. A key more may mask a longer record, and a rewrite of the
+    /// partition clears the refusal with the cuts (`Reader::recut_sparse`).
+    pub(super) fn copy_refused(&self) -> bool {
+        self.refused.is_some_and(|(ents, bytes)| {
+            let now = self.holds();
+            now.0 == ents && now.1 >= bytes
+        })
     }
     /// Room for one more delta of a key and a run like these: a buffer
     /// that is full grows to the dense count at once, and past it by
@@ -1077,9 +1131,9 @@ impl SparseBlock {
         self.ents.shrink_to_fit();
         self.vals.shrink_to_fit();
     }
-    /// PROTOTYPE: the block's three buffers toward the core ahead of a
-    /// walk, as a copy's; the lower bound over the deltas is the same
-    /// dependent misses into two of them.
+    /// The block's three buffers toward the core ahead of a walk, as a
+    /// copy's; the lower bound over the deltas is the same dependent misses
+    /// into two of them.
     pub(super) fn prefetch(&self) {
         prefetch_lines(
             self.ents.as_ptr() as *const u8,
@@ -1090,6 +1144,14 @@ impl SparseBlock {
     }
     pub(super) fn key(&self, e: &DeltaEnt) -> &[u8] {
         &self.keys[e.key.0 as usize..(e.key.0 + e.key.1) as usize]
+    }
+    /// The value of a key that holds one alone, the common key: known by one
+    /// compare, its length against the bytes left of its run.
+    #[inline(always)]
+    pub(super) fn one_value(&self, e: &DeltaEnt) -> Option<&[u8]> {
+        let run = &self.vals[e.run.0 as usize..(e.run.0 + e.run.1) as usize];
+        let (len, value) = run.split_first_chunk()?;
+        (u32::from_le_bytes(*len) as usize == value.len()).then_some(value)
     }
     pub(super) fn each_value<F: FnMut(&[u8])>(&self, e: &DeltaEnt, mut f: F) {
         let run = &self.vals[e.run.0 as usize..(e.run.0 + e.run.1) as usize];
@@ -1130,7 +1192,18 @@ impl Cached {
         }
     }
 
-    /// PROTOTYPE: what the block holds beyond its slot, for the budget.
+    /// Which retirement the form's bytes are counted with: none of its own
+    /// for `Clean`, which has no bytes.
+    pub(super) fn counted_by(&self) -> Option<&CountedBy> {
+        match self {
+            Cached::Clean => None,
+            Cached::Sparse(b) => Some(&b.counted_by),
+            Cached::Block(b) => Some(&b.counted_by),
+            Cached::Wide(w) => Some(&w.counted_by),
+        }
+    }
+
+    /// What the block holds beyond its slot, for the budget.
     pub(super) fn bytes(&self) -> usize {
         match self {
             Cached::Clean => 0,
@@ -1212,27 +1285,48 @@ pub(super) fn form_room(entries: usize) -> usize {
         .saturating_mul(1 << 10)
         .clamp(FORM_BYTES_MIN, FORM_BYTES_MAX)
 }
-const FORM_BYTES_MIN: usize = 2 << 20;
+pub(super) const FORM_BYTES_MIN: usize = 2 << 20;
 const FORM_BYTES_MAX: usize = 1 << 30;
 // Twice the bound, and the length word a value gains where a packed copy is
 // unpacked beside at least a byte of its record, stay under 4 GiB.
 const _: () = assert!(FORM_BYTES_MAX as u64 * 2 + FORM_RUN_MAX as u64 <= u32::MAX as u64);
 
+/// Of the block cache's budget, the one part in this many the copy of a
+/// block past the wide bound may stay at, built and as patches grow it
+/// (`Reader::copy_part`).
+pub(super) const COPY_PART: usize = 8;
+
+/// The most a wide block's copy takes an entry it merges while it is built
+/// (`BuildCtx::materialize`), given back when it is, but for values longer
+/// than the room for them: the overlay's entry and its piece's key, and the
+/// copy's key, place and values, the values twice where a packed copy is
+/// unpacked (`CopyBuild`, whose buffers `BuildCtx::copy_block` sizes). The
+/// lists the overlay is merged from come to less, and are gone by then.
+pub(super) const COPY_ENTRY_PEAK: usize = size_of::<Over<'_>>()
+    + size_of::<(&[u8], usize, usize, u32)>()
+    + 16
+    + size_of::<[u32; 4]>()
+    + 2 * 128;
+
+/// The most keys of a wide block a scan's walk assembles at once: a scan
+/// of more goes on from the last of them, as past any window cut short
+/// (`Overlay::cut`).
+pub(super) const WIDE_WINDOW: usize = 4096;
+
 /// The headroom, in bytes, a sparse form's values are given for runs still
 /// to come: sixteen of a long run is room no form will fill.
 const FORM_HEADROOM: usize = 64 << 10;
 
-/// PROTOTYPE: overlay keys in a block from which a merged copy pays;
-/// below it the block is resolved deltas over the partition's own walk.
-/// Measured on ycsb-E at 300k keys: copying every block with an unsealed
-/// key held 31 MB and ran slower than copying only the blocks with eight
-/// or more, since a block the Zipfian tail touches once or twice never
-/// repays its copy, and copying by touch count instead was slower still.
-/// At thirty million, on the store A, F and D leave -- 82 pieces, most
-/// blocks with a few overlay keys and a tenth with eight or more --
-/// sixteen built E's first pass 6-13% faster than eight at half the
-/// memory and tied its second; sixty-four lost 10% on the first and a
-/// quarter on the second, a walk cut every few keys costing more than
+/// Overlay keys in a block from which a merged copy pays; below it the block
+/// is resolved deltas over the partition's own walk. Measured on ycsb-E at
+/// 300k keys: copying every block with an unsealed key held 31 MB and ran
+/// slower than copying only the blocks with eight or more, since a block the
+/// Zipfian tail touches once or twice never repays its copy, and copying by
+/// touch count instead was slower still. At thirty million, on the store A, F
+/// and D leave -- 82 pieces, most blocks with a few overlay keys and a tenth
+/// with eight or more -- sixteen built E's first pass 6-13% faster than eight
+/// at half the memory and tied its second; sixty-four lost 10% on the first
+/// and a quarter on the second, a walk cut every few keys costing more than
 /// the copy it saves. Rounds interleaved, one machine.
 pub(super) const CACHE_DENSE: usize = 16;
 
@@ -1290,15 +1384,13 @@ pub(super) struct Keep {
     pub(super) bytes: u64,
 }
 
-/// PROTOTYPE: records a block spans. A scan of the suite's length touches
-/// one or two.
+/// Records a block spans. A scan of the suite's length touches one or two.
 pub(super) const CACHE_BLOCK: usize = 64;
 
-/// PROTOTYPE: one key of a block's overlay, the sources above the
-/// partition that hold it: the memtables (`sk`, folded from the
-/// snapshot's runs) and
-/// level-0 pieces (`pieces`: the piece's index among the store's level-0
-/// segments, oldest first, and the key's rank in it).
+/// One key of a block's overlay, the sources above the partition that hold
+/// it: the memtables (`sk`, folded from the snapshot's runs) and level-0
+/// pieces (`pieces`: the piece's index among the store's level-0 segments,
+/// oldest first, and the key's rank in it).
 pub(super) struct Over<'a> {
     pub(super) key: &'a [u8],
     pub(super) sk: Option<UKey>,
@@ -1311,7 +1403,7 @@ pub(super) struct Over<'a> {
     pub(super) pieces: std::ops::Range<u32>,
 }
 
-/// PROTOTYPE: a block's keys above the partition, in order, and the piece
+/// A block's keys above the partition, in order, and the piece
 /// entries they refer to, in one list so a key allocates nothing.
 pub(super) struct Overlay<'a> {
     pub(super) over: Vec<Over<'a>>,
@@ -1328,29 +1420,28 @@ pub(super) struct Overlay<'a> {
     pub(super) cut: bool,
 }
 
-/// PROTOTYPE: what emitting an overlay key needs beyond the key: whether
-/// any source holds a tombstone, and a scratch buffer for memtable chains.
+/// What emitting an overlay key needs beyond the key: whether any source
+/// holds a tombstone, and a scratch buffer for memtable chains.
 pub(super) struct Emit {
     pub(super) tombs: bool,
     pub(super) scratch: Vec<usize>,
 }
 
-/// PROTOTYPE: what a block is built from: its partition and the store's
-/// level-0 pieces, oldest first.
+/// What a block is built from: its partition and the store's level-0 pieces,
+/// oldest first.
 #[derive(Clone, Copy)]
 pub(super) struct Sources<'a> {
     pub(super) seg: &'a Seg,
     pub(super) l0: &'a [std::sync::Arc<Seg>],
 }
 
-/// PROTOTYPE: a partition's block cache, with what every block's build
-/// needs found once for the whole partition instead of by seeks per
-/// block: where the level-0 pieces' keys and the snapshot's fall against
-/// the block boundaries, and the keys created since the snapshot, filed
-/// by block as they are written.
+/// A partition's block cache, with what every block's build needs found once
+/// for the whole partition instead of by seeks per block: where the level-0
+/// pieces' keys and the snapshot's fall against the block boundaries, and the
+/// keys created since the snapshot, filed by block as they are written.
 pub(super) struct BlockTable {
     /// Each block's form, shared with every handle that took it from the
-    /// forms table (`SharedForms`) and made this handle's own by a
+    /// forms table (`StateForms`) and made this handle's own by a
     /// copy-on-write the first time a settle touches it.
     pub(super) slots: Vec<Option<std::sync::Arc<Cached>>>,
     /// The same block held a second way, as a merged copy. No
@@ -1402,7 +1493,7 @@ pub(super) struct BlockTable {
     /// Blocks built or patched since the last publish.
     pub(super) dirty: Vec<bool>,
     /// The blocks the writer has dropped a form of and marked in the state
-    /// as a reader's to build (`Reader::retract_block`), for as long as it
+    /// as a reader's to build (`Reader::let_go`), for as long as it
     /// holds no form of them again. The slot may be empty all the same: a
     /// landing that had copied it before the mark went in has replaced the
     /// state since. An empty slot of tables called complete is a clean
@@ -1413,6 +1504,10 @@ pub(super) struct BlockTable {
     /// again while this table stands (`Reader::block_not_made`), and a
     /// scan that walks one reads it and answers the damage.
     pub(super) unbuildable: Vec<u32>,
+    /// The blocks a filed key may stand in that no record which reads places,
+    /// each with the first of the partition's records it may be: a build of
+    /// one answers that record's damage (`Reader::unplaced`).
+    pub(super) unplaced: Vec<(u32, u32)>,
     /// The layout (`State::layout`) and the blob this table was built
     /// over: carried to a later state's partition of the same layout, and
     /// rebased where the blob is another -- a merge's rewrite over the
@@ -1426,7 +1521,7 @@ pub(super) struct BlockTable {
     /// rewrote the partition over its keys (`Options::identity_by_keys`).
     pub(super) keyseq: KeySeq,
     /// The table's per-block vectors, counted with every handle's
-    /// (`Shared::tables_bytes`) while it stands.
+    /// (`StoreBytes::block_tables`) while it stands.
     pub(super) _charge: TableCharge,
 }
 
@@ -1440,7 +1535,7 @@ pub(super) const TABLE_BYTES_A_BLOCK: u64 = (2
     + 2 * std::mem::size_of::<bool>()
     + std::mem::size_of::<Vec<(u32, u32)>>()) as u64;
 
-/// A block table's bytes counted in `Shared::tables_bytes` from its making
+/// A block table's bytes counted in `StoreBytes::block_tables` from its making
 /// to its drop.
 pub(super) struct TableCharge {
     pub(super) to: std::sync::Arc<AtomicU64>,
@@ -1464,6 +1559,38 @@ impl Drop for TableCharge {
     }
 }
 
+/// The bytes the build of a wide block's copy may take, counted in
+/// `Shared::copies_building` until it is dropped (`Reader::copy_room`).
+pub(super) struct CopyRoom {
+    to: std::sync::Arc<AtomicUsize>,
+    bytes: usize,
+}
+
+impl CopyRoom {
+    /// `bytes` more in the count, unless that takes it past `most`.
+    pub(super) fn take(
+        to: &std::sync::Arc<AtomicUsize>,
+        bytes: usize,
+        most: usize,
+    ) -> Option<CopyRoom> {
+        let (set, get) = (AtomicOrdering::Relaxed, AtomicOrdering::Relaxed);
+        to.try_update(set, get, |held| {
+            held.checked_add(bytes).filter(|&all| all <= most)
+        })
+        .ok()?;
+        Some(CopyRoom {
+            to: to.clone(),
+            bytes,
+        })
+    }
+}
+
+impl Drop for CopyRoom {
+    fn drop(&mut self) {
+        self.to.fetch_sub(self.bytes, AtomicOrdering::Relaxed);
+    }
+}
+
 impl BlockTable {
     /// Whether a fill found block `b` damaged. One test of an empty list
     /// in every store with no damage.
@@ -1472,10 +1599,28 @@ impl BlockTable {
         !self.unbuildable.is_empty() && self.unbuildable.contains(&(b as u32))
     }
 
-    /// PROTOTYPE: nothing above the partition anywhere in its range: no
-    /// piece meets it, the snapshot's run over it is empty, and nothing
-    /// was filed since. A scan then walks the partition's records as the
-    /// bulk walk does, with no block touched.
+    /// The keys filed since a snapshot that a newer one holds let go, and what
+    /// was kept about them.
+    pub(super) fn unfile(&mut self) {
+        for list in &mut self.added {
+            list.clear();
+        }
+        self.filed = 0;
+        self.unplaced.clear();
+    }
+
+    /// The lost record that keeps block `b` from being built, where a key filed
+    /// may stand in the block and none says so (`unplaced`).
+    #[inline]
+    pub(super) fn lost_over(&self, b: usize) -> Option<usize> {
+        let at = self.unplaced.iter().find(|&&(u, _)| u as usize == b)?;
+        Some(at.1 as usize)
+    }
+
+    /// Nothing above the partition anywhere in its range: no piece meets it,
+    /// the snapshot's run over it is empty, and nothing was filed since. A
+    /// scan then walks the partition's records as the bulk walk does, with no
+    /// block touched.
     pub(super) fn clean_throughout(&self) -> bool {
         self.pieces.is_empty()
             && self.filed == 0
@@ -1580,15 +1725,15 @@ impl TableBounds {
     }
 }
 
-/// PROTOTYPE: where a sorted source's positions fall against a
-/// partition's block boundaries: the first position not below each
-/// block's lower bound, and last the first not below the partition's
-/// upper fence, so block `b` holds positions `at[b]..at[b + 1]`. The two
-/// fences are answered by `seek`; between them the source is walked with
-/// `advance`, the first position at or past the given one not below a
-/// boundary key, reading each boundary key of the partition once. An open
-/// fence is the source's start or end, never a compare against an empty
-/// slice.
+/// Where a sorted source's positions fall against a partition's block
+/// boundaries: the first position not below each block's lower bound, and
+/// last the first not below the partition's upper fence, so block `b` holds
+/// positions `at[b]..at[b + 1]`. The two fences are answered by `seek`;
+/// between them the source is walked with `advance`, the first position from
+/// the one given not below a boundary key, or the end given or the source's
+/// where none before it is, reading each boundary key of the partition once.
+/// An open fence is the source's start or end, never a compare against an
+/// empty slice.
 ///
 /// With `by_heads` (`Options::bounds_by_heads`) a boundary whose head is
 /// not the whole of its key is placed by the head where the head is
@@ -1599,18 +1744,20 @@ impl TableBounds {
 /// both name, with no record read. Only where a key of the source falls
 /// inside the bracket -- the boundary's own key written again, or a key
 /// that shares its head -- is the record read, and the walk goes on from
-/// the lower position. The store's counters take the boundaries placed
-/// by the head and the boundary records read, whichever way the walk
-/// goes: with the option off every boundary whose head is not its key is
-/// a record, and with it on only the ties are, so two walks of one store
-/// read `records` against `placed + records`.
+/// the lower position. Whether one does is asked of the key at that position
+/// alone: a head many keys of both sides share spans many boundaries, and a
+/// walk to the upper from each is a walk of them all. The store's counters
+/// take the boundaries placed by the head and the boundary records read,
+/// whichever way the walk goes: with the option off every boundary whose
+/// head is not its key is a record, and with it on only the ties are, so two
+/// walks of one store read `records` against `placed + records`.
 pub(super) fn block_bounds_of(
     seg: &Seg,
     nblocks: usize,
     len: usize,
     (by_heads, counts): (bool, &AskCounts),
     seek: impl Fn(&[u8]) -> usize,
-    advance: impl Fn(usize, &[u8]) -> usize,
+    advance: impl Fn(usize, usize, &[u8]) -> usize,
     key_at: impl Fn(usize, &mut Vec<u8>) -> bool,
 ) -> Result<Vec<u32>> {
     counts.bounds_walks.fetch_add(1, AtomicOrdering::Relaxed);
@@ -1636,31 +1783,26 @@ pub(super) fn block_bounds_of(
             // the record is a cold line per block for every source the
             // table maps, the top level is in memory.
             if seg.ord.whole_key_at(rank, &mut kbuf).is_some() {
-                i = advance(i, &kbuf).min(len);
+                i = advance(i, len, &kbuf);
             } else if by_heads && seg.ord.head_bracket(rank, &mut kbuf, &mut above) {
-                // Below `lo`, below the key; from `hi` on, above it.
-                let lo = advance(i, &kbuf).min(len);
-                let hi = if lo < len {
-                    advance(lo, &above).min(len)
-                } else {
-                    lo
-                };
-                if lo == hi {
+                // Before `i`, below the key; from the first not below
+                // `above` on, above it.
+                i = advance(i, len, &kbuf);
+                if advance(i, i + 1, &above) == i {
                     placed += 1;
-                    i = lo;
                 } else {
                     records += 1;
                     if !key_at(rank, &mut kbuf) {
                         return Err(err("block cache: a rank did not resolve"));
                     }
-                    i = advance(lo, &kbuf).min(len);
+                    i = advance(i, len, &kbuf);
                 }
             } else {
                 records += 1;
                 if !key_at(rank, &mut kbuf) {
                     return Err(err("block cache: a rank did not resolve"));
                 }
-                i = advance(i, &kbuf).min(len);
+                i = advance(i, len, &kbuf);
             }
         }
         at.push(i as u32);
@@ -1688,6 +1830,21 @@ pub(super) fn block_bounds_of(
 /// the list is full.
 pub(super) const FROZEN_CAP: usize = 3;
 
+/// What the frozen list is short of where it has no room for the live table
+/// (`Db::frozen_room`): a place in it, a merge of the pieces standing, or the
+/// tables' bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Short {
+    Count,
+    Pieces,
+    Bytes,
+}
+
+/// The longest a freeze waits for a landed table to go
+/// (`Db::landed_let_go`), and how often it looks.
+pub(super) const LET_GO_MOST: std::time::Duration = std::time::Duration::from_millis(100);
+pub(super) const LET_GO_LOOK: std::time::Duration = std::time::Duration::from_micros(100);
+
 /// A settle's asks for the heads ahead of its resolves
 /// (`OrdIndex::willneed_heads`). Where a batch is dense in a partition --
 /// each key's page the one before's or the next -- the asks are runs of
@@ -1705,6 +1862,14 @@ pub(super) const FROZEN_CAP: usize = 3;
 pub(super) const SETTLE_RUN: usize = 8192;
 pub(super) const SETTLE_LEAD: usize = 65536;
 pub(super) const SETTLE_AHEAD: usize = 64;
+/// The writes over forms a settle for a caller's handle resolves to their cuts
+/// out of core, each a record's page where it is not in memory: some twenty
+/// milliseconds of the device. Past them the form is dropped, and the next walk
+/// of its block builds it.
+pub(super) const HANDLE_EXACT_MOST: u32 = 256;
+/// The major faults that say a handle's settle reads records which are not in
+/// memory (`Reader::resolves_fault`).
+pub(super) const HANDLE_FAULTS_MOST: u64 = 32;
 /// The settle's planned seeks kept at once (`Options::settle_seek_ahead`,
 /// which is held under it): a ring over the batch's positions.
 pub(super) const SETTLE_PLANS: usize = 16;
@@ -1779,6 +1944,52 @@ mod room_tests {
             b.begin(b"k");
             (0..40).for_each(|_| b.push(&[7u8; 128 << 10]));
             assert!(b.blk.vals.len() <= form_room(0) && b.refused > 0);
+        }
+    }
+}
+
+/// A delta's values as the walk of a sparse block hands them out, one alone
+/// by a compare and any other number by the loop, against the loop.
+#[cfg(test)]
+mod delta_values_tests {
+    use super::*;
+
+    /// Runs of no value, of one, of an empty one and of several, among them
+    /// two whose first is empty or as long as the other with its length: only
+    /// the lone ones are answered by the compare, with what the loop hands out.
+    #[test]
+    fn a_delta_of_one_value_alone_is_answered_by_the_compare() {
+        let runs: [&[&[u8]]; 9] = [
+            &[b"abc" as &[u8]],
+            &[],
+            &[b""],
+            &[b"abc", b"de"],
+            &[b"", b""],
+            &[b"", b"abcd"],
+            &[b"12345678", b"1234"],
+            &[&[7; 300]],
+            &[&[0; 4]],
+        ];
+        let mut blk = SparseBlock::with_room(1, 8, true);
+        for (i, run) in runs.iter().enumerate() {
+            let from = blk.vals.len() as u32;
+            for v in *run {
+                blk.vals.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                blk.vals.extend_from_slice(v);
+            }
+            blk.ents.push(DeltaEnt {
+                key: (0, 0),
+                cut: i as u32,
+                same: true,
+                run: (from, blk.vals.len() as u32 - from),
+            });
+        }
+        for (e, run) in blk.ents.iter().zip(runs) {
+            let lone = blk.one_value(e);
+            assert_eq!(lone, (run.len() == 1).then(|| run[0]), "{run:?}");
+            let mut looped = Vec::new();
+            blk.each_value(e, |v| looped.push(v.to_vec()));
+            assert_eq!(looped, run, "{run:?}");
         }
     }
 }

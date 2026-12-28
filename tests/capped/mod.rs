@@ -131,6 +131,17 @@ pub fn piece_in(db: &mut Db, fences: &Fences, ranges: &[usize], keys: &[Vec<u8>]
     db.seal().unwrap();
 }
 
+/// The seal handed last landed and its plan made, that and every plan owed
+/// before it: `made` plans since `plans`, the count read before the seal.
+/// A seal is counted out of flight ahead of the plan its landing makes
+/// (`Db::in_flight`), and that plan, met by a hold set for a later one,
+/// stands at it with the merge in flight uncollected.
+pub fn until_planned(db: &Db, plans: u64, made: u64) {
+    until("the seal's landing and its plan", &|| {
+        !db.in_flight().0 && db.seal_waits().plans >= plans + made
+    });
+}
+
 pub fn until(what: &str, f: &dyn Fn() -> bool) {
     wait_for(what, f);
 }

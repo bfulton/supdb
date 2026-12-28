@@ -13,6 +13,19 @@ impl Drop for Tracked {
     }
 }
 
+/// Pins that are one oldest epoch, with no end, answered by a function,
+/// and never remembered.
+struct Oldest<F>(F);
+
+impl<F: Fn() -> u64> super::PinTable for Oldest<F> {
+    fn stands(&self, _by: usize, _at: u64, _born: u64) -> bool {
+        false
+    }
+    fn pins_for(&self, _lowest: u64) -> super::Pins {
+        super::Pins::open((self.0)(), 0)
+    }
+}
+
 /// Four threads push while two sweep with an oldest epoch that moves
 /// forward: nothing is dropped before the epoch passes it, nothing
 /// twice, and everything by the last sweep or the list's own drop. The
@@ -33,7 +46,7 @@ fn a_retire_list_frees_each_item_once_and_never_early() {
                 let id = t * PER + i;
                 // Epochs from 1 up, so the item for `id` may go once
                 // the oldest pinned epoch reaches `i + 1`.
-                list.push(i as u64 + 1, Tracked(drops.clone(), id));
+                list.push(0, i as u64 + 1, Tracked(drops.clone(), id));
                 if (i + 1) % (PER / 8) == 0 {
                     beside.through();
                 }
@@ -49,7 +62,7 @@ fn a_retire_list_frees_each_item_once_and_never_early() {
             let mut sweeps = 0;
             while !stop.load(SeqCst) {
                 let o = oldest.load(SeqCst);
-                list.sweep(|_| o);
+                list.sweep(&Oldest(|| o));
                 // Nothing retired past what this sweep was told is
                 // dropped, by it or by another sweep told less.
                 for (id, d) in drops.iter().enumerate() {
@@ -77,7 +90,7 @@ fn a_retire_list_frees_each_item_once_and_never_early() {
     for s in sweepers {
         assert!(s.join().unwrap() > 0, "a sweeper swept nothing");
     }
-    list.sweep(|_| PER as u64 / 2);
+    list.sweep(&Oldest(|| PER as u64 / 2));
     let live = list.len();
     let dropped = drops.iter().filter(|d| d.load(SeqCst) == 1).count();
     assert_eq!(
@@ -106,7 +119,7 @@ fn a_sweep_looks_again_where_another_came_while_it_held_the_list() {
     let wait = std::time::Duration::from_secs(60);
     let drops: Arc<Vec<AtomicU8>> = Arc::new(vec![AtomicU8::new(0)]);
     let list = Arc::new(super::RetireList::<Tracked>::new());
-    list.push(5, Tracked(drops.clone(), 0));
+    list.push(0, 5, Tracked(drops.clone(), 0));
     // The one reader, pinned at 4: before the item's epoch.
     let pinned = Arc::new(AtomicBool::new(true));
     fn oldest(pinned: &AtomicBool) -> u64 {
@@ -122,7 +135,7 @@ fn a_sweep_looks_again_where_another_came_while_it_held_the_list() {
     let first = {
         let (list, pinned, looks) = (list.clone(), pinned.clone(), looks.clone());
         std::thread::spawn(move || {
-            list.sweep(|_| {
+            list.sweep(&Oldest(|| {
                 let seen = oldest(&pinned);
                 // Held with the list in hand and the pins read, at
                 // the first look alone.
@@ -131,7 +144,7 @@ fn a_sweep_looks_again_where_another_came_while_it_held_the_list() {
                     gone.recv_timeout(wait).expect("let go");
                 }
                 seen
-            });
+            }));
         })
     };
     is_held
@@ -139,7 +152,7 @@ fn a_sweep_looks_again_where_another_came_while_it_held_the_list() {
         .expect("the first sweep read the pins");
     // The reader leaves, and sweeps for itself.
     pinned.store(false, SeqCst);
-    list.sweep(|_| oldest(&pinned));
+    list.sweep(&Oldest(|| oldest(&pinned)));
     assert_eq!(
         (list.len(), drops[0].load(SeqCst)),
         (1, 0),
@@ -158,6 +171,34 @@ fn a_sweep_looks_again_where_another_came_while_it_held_the_list() {
         (0, 1),
         "the item is freed, with no sweep after the two"
     );
+}
+
+/// A sweep that takes what was pushed while another has the rest in its
+/// hands says that an item it asks of may be left: the other's are in the
+/// list as much as its own, whether it kept what it took or freed it.
+#[test]
+fn a_sweep_answers_for_what_another_has_in_its_hands() {
+    for (pin, what) in [(4, "kept"), (u64::MAX, "freed")] {
+        let drops: Arc<Vec<AtomicU8>> = Arc::new((0..2).map(|_| AtomicU8::new(0)).collect());
+        let list = super::RetireList::<Tracked>::new();
+        list.push(0, 5, Tracked(drops.clone(), 0));
+        let (looks, first) = (AtomicU8::new(0), |t: &Tracked| t.1 == 0);
+        list.sweep(&Oldest(|| {
+            // The first item in this sweep's hands, at its first look.
+            if looks.fetch_add(1, SeqCst) == 0 {
+                list.push(0, 5, Tracked(drops.clone(), 1));
+                assert!(
+                    list.sweep_holding(&Oldest(|| pin), first),
+                    "the second item {what}, the first in another's hands"
+                );
+                assert_eq!(drops[1].load(SeqCst), u8::from(pin > 5), "premise: {what}");
+            }
+            4
+        }));
+        assert_eq!(drops[0].load(SeqCst), 0, "premise: the first is held");
+        assert!(list.sweep_holding(&Oldest(|| 4), first), "in the list");
+        assert!(!list.sweep_holding(&Oldest(|| u64::MAX), first), "freed");
+    }
 }
 
 /// Four threads look up and fill the same ids at once: every lookup

@@ -8,10 +8,14 @@
 #   sh scripts/main-green.sh --self-test
 #
 # Main is as green as the last `main` run on it that ended with a verdict: a
-# run under way is not waited for, and one cancelled for a newer merge gave
-# none, as one a person started against a base of their choosing gave none:
-# against the head itself a regression reads level. A request labelled `fixes-main` (a fix, a revert, a noisy check
-# fixed or deleted) merges over a red main, or main could never turn green.
+# run under way is not waited for, and one cancelled for a newer merge before
+# it began gave none. One cancelled after a job of it began is red, since that
+# is how GitHub ends a run with a job past its limit (`timeout-minutes`), its
+# other jobs red or not; a run a person stops is run again. One a person
+# started against a base of their choosing gave none: against the head itself
+# a regression reads level. A request labelled `fixes-main` (a fix, a revert,
+# a noisy check fixed or deleted) merges over a red main, or main could never
+# turn green.
 #
 # `base` is the commit of the last green run, never the merge before: against
 # the merge before, a regression is red once and is then what the next merge
@@ -37,9 +41,29 @@ asked() {
   all=$(runs) || exit 2
   printf '%s' "$all" | jq -e '.workflow_runs | type == "array"' >/dev/null || exit 2
 }
+# A run that gave a verdict by its conclusion alone.
+SAID='(.conclusion != "cancelled" and .conclusion != "skipped")'
+# The cancelled runs newer than the last such verdict, by id.
+cancelled() {
+  jq -r '[.workflow_runs[] | select('"$OWN"')]
+    | ([.[] | select('"$SAID"') | .created_at] | max // "") as $said
+    | .[] | select(.conclusion == "cancelled" and .created_at > $said) | .id'
+}
+# Takes each of those of which a job began for a failure, in `all`.
+began() {
+  ids=$(printf '%s' "$all" | cancelled)
+  for id in $ids; do
+    began=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs?per_page=100" \
+      --jq 'any(.jobs[]; (.steps | length) > 0)') || exit 2
+    [ "$began" = true ] || continue
+    echo "main-green: run $id was cancelled after it began, which is red"
+    all=$(printf '%s' "$all" | jq --arg id "$id" \
+      '(.workflow_runs[] | select("\(.id)" == $id)).conclusion = "failure"')
+  done
+}
 # The last verdict, `success` or `failure`; empty where no run gave one.
 verdict() {
-  jq -r '[.workflow_runs[] | select('"$OWN"' and .conclusion != "cancelled" and .conclusion != "skipped")]
+  jq -r '[.workflow_runs[] | select('"$OWN"' and '"$SAID"')]
     | sort_by(.created_at) | last | if . == null then "" elif .conclusion == "success" then "success" else "failure" end'
 }
 green_sha() {
@@ -59,6 +83,7 @@ state() { # verdict labelled
 case "${1:-}" in
   post)
     asked
+    began
     v=$(printf '%s' "$all" | verdict)
     echo "main-green: the last verdict is ${v:-none}"
     open=$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100")
@@ -92,7 +117,7 @@ case "${1:-}" in
     red=$(run failure b 2026-01-02)
     old=$(run success a 2026-01-01)
     cut=$(run cancelled c 2026-01-03)
-    is "$(r "$cut,$red,$old" | verdict)" failure "a cancelled run is no verdict"
+    is "$(r "$cut,$red,$old" | verdict)" failure "a run cancelled before it began is no verdict"
     is "$(r "$cut,$red,$old" | green_sha)" a "the base stays at the last green"
     is "$(r "$(run timed_out d 2026-01-04),$old" | verdict)" failure "a run out of time is red"
     is "$(r "$old,$red,$(run success e 2026-01-05)" | verdict)" success "the newest verdict"
@@ -104,14 +129,39 @@ case "${1:-}" in
     is "$(state failure true | cut -d' ' -f1)" success "the label passes"
     is "$(state "" false | cut -d' ' -f1)" success "the first merge passes"
     is "$(INPUT_BASE=x sh "$0" base 2>/dev/null)" SUPDB_BASE=x "a dispatch's base"
-    # An ask GitHub refused is no verdict.
+    # Asked of a GitHub that answers from files, and refuses where there is none.
     d=$(mktemp -d)
-    printf '#!/bin/sh\ncase "$*" in *main.yml/runs*) exit 1 ;; *) echo true ;; esac\n' >"$d/gh"
+    cat >"$d/gh" <<GH
+#!/bin/sh
+case "\$*" in
+  *main.yml/runs*) cat "$d/runs" 2>/dev/null || exit 1 ;;
+  */jobs*) for a; do f=\$a; done; jq -r "\$f" "$d/jobs" 2>/dev/null || exit 1 ;;
+  */pulls*) echo '[]' ;;
+  *) echo true ;;
+esac
+GH
     chmod +x "$d/gh"
-    st=0
-    PATH=$d:$PATH GITHUB_REPOSITORY=o/r GITHUB_REF=refs/heads/main INPUT_BASE='' sh "$0" base >/dev/null 2>&1 || st=$?
-    rm -rf "$d"
+    ask() {
+      st=0
+      out=$(PATH=$d:$PATH GITHUB_REPOSITORY=o/r GITHUB_REF=refs/heads/main INPUT_BASE='' sh "$0" "$1" 2>/dev/null) || st=$?
+    }
+    ask base
     is "$st" 2 "a refused ask"
+    # A run with a job past its limit, as GitHub gives it, over a green one.
+    r "$(run cancelled c 2026-01-03 | sed 's/^{/{"id":7,/'),$old" >"$d/runs"
+    ask post
+    is "$st" 2 "a cancelled run whose jobs GitHub does not give"
+    echo '{"jobs":[{"steps":[]},{"steps":[{"name":"x"}]}]}' >"$d/jobs"
+    ask post
+    is "$(printf '%s\n' "$out" | tail -n 1)" "main-green: the last verdict is failure" "a run cancelled after it began is red"
+    echo '{"jobs":[{"steps":[]}]}' >"$d/jobs"
+    ask post
+    is "$out" "main-green: the last verdict is success" "one cancelled before it began is none"
+    r "$old,$(run cancelled c 2025-12-31 | sed 's/^{/{"id":7,/')" >"$d/runs"
+    echo '{"jobs":[{"steps":[{"name":"x"}]}]}' >"$d/jobs"
+    ask post
+    is "$out" "main-green: the last verdict is success" "one older than the last verdict is not asked about"
+    rm -rf "$d"
     echo "main-green: self-test passed"
     ;;
   *)

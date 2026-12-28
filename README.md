@@ -52,9 +52,9 @@ Look elsewhere, or read [the design](docs/design.md) first:
 - For many threads or several processes writing: a store has [one writer and one process](docs/design.md#the-data-model-and-the-api).
 - Where a restart must be quick: an open reads [every key section](docs/design.md#the-segment).
 - Where [disk space](docs/design.md#amplification) matters more than reads.
-- Where a store is several times the size of memory: point reads there are [level with LMDB's](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound), and their tail is longer.
+- Where a store is several times the size of memory: point reads there are [about as fast as LMDB's](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound), and a tenth slower on one thread.
 - For readers beside a steady writer: FASTER [reads faster](#results) in memory, and LMDB many times faster in a store of about a third of its memory limit.
-- In a container whose memory is a small fraction of the store: at ten times its limit a mixed load [has been killed](ROADMAP.md#evidence).
+- In a container with less memory than the records take, for a writer at full speed beside scans: at four fifths of what they take [a few of the runs measured were killed](docs/measurements.md#a-store-loaded-beside-scans-in-a-container).
 - Where a media error must not end the process: files are [read through mappings](docs/design.md#reading-through-a-mapping), and one arrives as `SIGBUS`.
 
 ## Results
@@ -155,6 +155,8 @@ These are the kinds of cell it loses more than half of, and the rates and latenc
 
 RocksDB's stored bytes hold the 4 MiB it allocates for its manifest and gives back when it closes. Without them it would be ahead in 6 more cells.
 
+The ordered load is the only one whose bytes written these rows count. For the shuffled load and random updates, [pairings beside RocksDB](docs/measurements.md#bytes-the-device-writes-beside-rocksdb) do.
+
 In no count is the memory a held snapshot makes it keep: up to 2.4 bytes for each byte stored, where a competitor kept at most 0.007.
 
 <!-- /printed -->
@@ -227,10 +229,10 @@ Every change goes through [one loop](CONTRIBUTING.md#how-a-change-lands), which 
 
 - **Crashes:** a writer is [killed](tests/kill.rs) mid-commit, and [power is cut](tests/power.rs) at every step of a store's history, with whatever no sync covered lost or torn. Every commit its sync policy had made durable must be there after, and none in part.
 - **Answers:** a [differential fuzz](tests/fuzz.rs) drives random operations over random configurations against a model.
-- **Damage:** a segment [altered with its checksums recomputed](tests/forged.rs) must make no segment reader panic or hang. [Files built to mislead](tests/hostile.rs) must be read right or refused, by each of them.
+- **Damage:** a segment [altered with its checksums recomputed](tests/forged.rs) must make no segment reader panic or hang. Each file of [a set built to mislead](tests/hostile.rs) must be read right or refused by each of them. A checksum finds damage, not a hand that makes it anew: records altered on purpose [can be read without an error](docs/layout.md#66-records), but for a store under [a cipher you supply](docs/encryption.md#what-a-change-to-the-directory-does).
 - **Concurrency:** the [thread](scripts/tsan.sh) and [address](scripts/asan.sh) sanitizers run over most of the tests, the [loom](src/db/loom_models.rs) model checker over the pins, the publish, the retire lists, a shared table's stripes and a close, and the whole suite on ARM, whose memory order is weaker.
 - **Unsafe code:** reading through `mmap` and sharing memory between threads without locks take a lot of it. The address sanitizer sees the heap and not what is mapped, and [Miri](scripts/miri.sh) checks the key index, the block decoder and a segment's reads.
-- **Format:** a [second reader](scripts/layout.py) in Python, written from the [layout document](docs/layout.md) alone, reads every checked-in store in the clear, those 0.1.0 wrote among them, and must find in each the keys and values that were written.
+- **Format:** a [second reader](scripts/layout.py) in Python, written from the [layout document](docs/layout.md) alone, reads checked-in stores in the clear, some of them 0.1.0's, and must find in each the keys and values that were written.
 
 ## Prior work
 

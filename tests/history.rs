@@ -570,7 +570,7 @@ fn read_beside(name: &str, own: Range<u64>, o: impl Fn(&mut Draw) -> Options) {
 fn a_history_read_on_the_default_options() {
     read_beside("default", 0..3, |d| Options {
         sync: SyncPolicy::EveryN(1 + d.below(1000) as u32),
-        ..Options::default()
+        ..common::defaults()
     });
 }
 
@@ -581,7 +581,7 @@ fn small(d: &mut Draw) -> Options {
         seal_bytes: 16 << 10 << d.below(4),
         partition_bytes: Some(16 << 10 << (2 * d.below(3))),
         l0_trigger: 1 + d.below(4) as usize,
-        ..Options::default()
+        ..common::defaults()
     }
 }
 
@@ -1157,7 +1157,7 @@ fn handles_that_write_lose_nothing() {
         upkeep: Upkeep::Inline,
         direct_ingest: false,
         seal_bytes: 64 << 10 << (2 * d.below(4)),
-        ..Options::default()
+        ..common::defaults()
     });
 }
 

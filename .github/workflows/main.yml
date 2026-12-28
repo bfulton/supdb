@@ -157,8 +157,10 @@ jobs:
     # building both. ci.yml runs twenty minutes of the same order.
     # The base is the last commit this workflow passed at, or the dispatch's.
     runs-on: ubuntu-24.04
-    # A share took 20 to 47 minutes of measuring, and the builds three.
-    timeout-minutes: 90
+    # The builds take three minutes, and the measuring as many as the tests
+    # that do not settle need: a share is long where several fall into it.
+    # Twice the longest a share has a reason to take is a hang.
+    timeout-minutes: 150
     permissions:
       contents: read
       actions: read
@@ -201,10 +203,11 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.runner }}
-    # A leg builds the comparators and runs the whole roster eight times
-    # over at four rungs, the reads beside an offered rate two seconds an
-    # arm of it; a job with no limit runs to GitHub's six hours.
-    timeout-minutes: 180
+    # A leg builds the comparators and runs the whole roster six times over
+    # at four rungs, a warmup and five reps, the reads beside an offered rate
+    # two seconds an arm of it, and one hosted machine takes half as long
+    # again as another; a job with no limit runs to GitHub's six hours.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -559,6 +562,27 @@ jobs:
       - name: Every test on the library built with its cipher
         run: sh scripts/check.sh cipher
 
+  firstread:
+    # Every test again with the stores' key sections checked as they are
+    # read (`KeyCheck::AtFirstRead`), on each Linux architecture: a segment
+    # goes from its checks to the plain mapping beside the reads, on the
+    # segment work's thread.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    # The `cipher` job's build and binaries, and three ranges of the fuzz.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The pinned toolchain
+        run: sh scripts/toolchain.sh
+      - name: Every test with the key sections checked as they are read
+        run: sh scripts/check.sh firstread
+
   msrv:
     # The crates built with the oldest toolchain the manifests say they
     # support (`rust-version`): the library with its tests and examples,
@@ -641,5 +665,10 @@ jobs:
 
   fuzz:
     uses: ./.github/workflows/fuzz.yml
+    with:
+      minutes: '30'
+
+  guided:
+    uses: ./.github/workflows/guided.yml
     with:
       minutes: '30'
