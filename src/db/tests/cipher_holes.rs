@@ -439,6 +439,55 @@ fn a_log_cut_short_of_the_slots_place_goes_on_past_it() {
 /// A place as a slot says it.
 type LogPlace = vault::Place;
 
+/// A record's tag, which the record or the file after it is linked to.
+type LogLink = vault::Link;
+
+/// A link of one byte throughout.
+fn link_of(byte: u8) -> LogLink {
+    [byte; vault::TAG_LEN]
+}
+
+/// A directory with a store's vault over it and no store in it, which stand
+/// as long as what is answered first, and the path of a file of its log.
+fn vault_and_log(name: &str) -> (impl Sized, PathBuf) {
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = crate::scratch::path(name);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let held = vault::Vault::create(&dir, &vault::tests::cipher(9)).unwrap();
+    let path = held.dir().join("wal-00000005");
+    ((held, Gone(dir)), path)
+}
+
+/// A file of the log for `path`, of one-put batches at the sequences given, a
+/// record each: its bytes, where each record ends, and the link of the last.
+fn sealed_log(
+    path: &Path,
+    id: u64,
+    kind: u8,
+    link: LogLink,
+    seqs: &[u64],
+) -> (Vec<u8>, Vec<usize>, LogLink) {
+    let (enc, mut file) = Wal::begin(path, id, kind, 0, link).unwrap();
+    let mut enc = enc.unwrap();
+    let mut ends = Vec::new();
+    for &seq in seqs {
+        let (mut frames, mut record) = (Vec::new(), Vec::new());
+        wal_frame(&mut frames, 0, seq, wal_seed(id), WAL_PUT, b"k", b"v");
+        wal_frame(&mut frames, 0, seq + 1, wal_seed(id), WAL_COMMIT, b"", b"");
+        enc.seal_into(wal_stream_at(file.len() as u64), &frames, &mut record)
+            .unwrap();
+        file.extend_from_slice(&record);
+        ends.push(file.len());
+    }
+    (file, ends, enc.next_link())
+}
+
 /// The end of a sealed log file as an open looks at it before it gives the
 /// file's pages back (`LogSyncs::owes`), its records' sequences under the
 /// cipher: what stands past the slot's place in the file it names, or in a
@@ -735,19 +784,8 @@ fn a_file_begun_after_a_covered_record_a_cut_took_ends_the_log() {
     let path = |id: u64| held.dir().join(format!("wal-{id:08}"));
     // A file of one-put batches at the sequences given, a record each, and
     // where each record ends.
-    let file = |id: u64, kind: u8, link: vault::Link, seqs: &[u64]| -> File {
-        let (enc, mut file) = Wal::begin(&path(id), id, kind, 0, link).unwrap();
-        let mut enc = enc.unwrap();
-        let mut ends = Vec::new();
-        for &seq in seqs {
-            let (mut frames, mut record) = (Vec::new(), Vec::new());
-            wal_frame(&mut frames, 0, seq, wal_seed(id), WAL_PUT, b"k", b"v");
-            wal_frame(&mut frames, 0, seq + 1, wal_seed(id), WAL_COMMIT, b"", b"");
-            enc.seal_into(wal_stream_at(file.len() as u64), &frames, &mut record)
-                .unwrap();
-            file.extend_from_slice(&record);
-            ends.push(file.len());
-        }
+    let file = |id: u64, kind: u8, link, seqs: &[u64]| -> File {
+        let (file, ends, _) = sealed_log(&path(id), id, kind, link, seqs);
         (file, ends)
     };
     let tag = |f: &File, i: usize| -> vault::Link {
@@ -1162,21 +1200,10 @@ fn a_slot_written_after_an_open_says_the_open_synced_the_log() {
 /// missing.
 #[test]
 fn a_log_file_begun_past_a_lost_covered_record_ends_the_log() {
-    let dir = crate::scratch::path("short");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let held = vault::Vault::create(&dir, &vault::tests::cipher(9)).unwrap();
-    let path = held.dir().join("wal-00000005");
-    let (at_place, lost) = ([7; vault::TAG_LEN], [8; vault::TAG_LEN]);
-    let walk = |kind: u8, begun: vault::Link, short: bool, gone: Option<u64>| {
-        let (enc, mut file) = Wal::begin(&path, 5, kind, 0, begun).unwrap();
-        let (mut frames, mut record) = (Vec::new(), Vec::new());
-        wal_frame(&mut frames, 0, 12, wal_seed(5), WAL_PUT, b"k", b"v");
-        wal_frame(&mut frames, 0, 13, wal_seed(5), WAL_COMMIT, b"", b"");
-        enc.unwrap()
-            .seal_into(wal_stream_at(file.len() as u64), &frames, &mut record)
-            .unwrap();
-        file.extend_from_slice(&record);
+    let (_vault, path) = vault_and_log("short");
+    let (at_place, lost) = (link_of(7), link_of(8));
+    let walk = |kind: u8, begun, short: bool, gone: Option<u64>| {
+        let (file, _, _) = sealed_log(&path, 5, kind, begun, &[12]);
         let mut applied = 0;
         let mut link = Some(After {
             link: at_place,
@@ -1219,8 +1246,6 @@ fn a_log_file_begun_past_a_lost_covered_record_ends_the_log() {
         assert!(e.contains("refused: wal-00000004 is missing"), "{e}");
         assert_eq!(applied, 0);
     }
-    drop(held);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The end a walk says of the records it kept behind the slot's place where
@@ -1229,23 +1254,13 @@ fn a_log_file_begun_past_a_lost_covered_record_ends_the_log() {
 /// or no record is kept.
 #[test]
 fn a_walk_says_the_end_of_the_covered_records_behind_the_place() {
-    let dir = crate::scratch::path("covered-end");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let held = vault::Vault::create(&dir, &vault::tests::cipher(9)).unwrap();
-    let path = held.dir().join("wal-00000005");
-    let begun = [7; vault::TAG_LEN];
-    let (enc, mut file) = Wal::begin(&path, 5, WAL_LOOSE, 0, begun).unwrap();
-    let head = file.len();
-    let (mut frames, mut record) = (Vec::new(), Vec::new());
-    wal_frame(&mut frames, 0, 12, wal_seed(5), WAL_PUT, b"k", b"v");
-    wal_frame(&mut frames, 0, 13, wal_seed(5), WAL_COMMIT, b"", b"");
-    let mut enc = enc.unwrap();
-    enc.seal_into(wal_stream_at(head as u64), &frames, &mut record)
-        .unwrap();
-    file.extend_from_slice(&record);
-    let walk = |file: &[u8], from: u64, own: vault::Link| {
-        let place = vault::Place {
+    let (_vault, path) = vault_and_log("covered-end");
+    let begun = link_of(7);
+    let (file, ends, last) = sealed_log(&path, 5, WAL_LOOSE, begun, &[12]);
+    let (head, _, _) = sealed_log(&path, 5, WAL_LOOSE, begun, &[]);
+    let head = head.len();
+    let walk = |file: &[u8], from: u64, own| {
+        let place = LogPlace {
             id: 5,
             own: Some(own),
             at: wal_stream_at(head as u64),
@@ -1270,15 +1285,13 @@ fn a_walk_says_the_end_of_the_covered_records_behind_the_place() {
         )
         .unwrap();
         let after = link.unwrap();
-        (next, after.covered, after.link == enc.next_link())
+        (next, after.covered, after.link == last)
     };
-    let end = wal_stream_at(file.len() as u64);
+    let end = wal_stream_at(ends[0] as u64);
     assert_eq!(walk(&file, 14, begun), (14, Some(end), true));
-    assert_eq!(walk(&file, 14, [8; vault::TAG_LEN]), (14, None, true));
+    assert_eq!(walk(&file, 14, link_of(8)), (14, None, true));
     assert_eq!(walk(&file, 12, begun), (14, None, true));
     assert_eq!(walk(&file[..head], 14, begun), (14, None, false));
-    drop(held);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The take of a record found past a failed one (`wal_take_past`): one
