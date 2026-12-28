@@ -193,7 +193,7 @@ The symbols of the [cost tables](design.md#amplification):
 - **rotation.** The live log file swapped for the next one, by size
   (`Db::rotate_wal`).
 - **recycle, spare.** A retired log file is kept as a *spare* and written
-  over as a later log file, so a commit's sync finds its blocks already
+  over as a later log file, so a sync finds its blocks already
   allocated (`Options::wal_ahead_bytes`).
 - **loose, chained.** A log file is *chained* when everything before it was
   synced as it began, and *loose* when it was not. The kind byte after its

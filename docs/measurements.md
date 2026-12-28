@@ -55,12 +55,13 @@ piece at a time is the same example built over the engine at `b3a043d`.
 
 ## Writing
 
-### Recycled log files, written ahead a run of small commits at a time
+### Recycled log files, written ahead a run of small syncs at a time
 
 A sync of a log that overwrites blocks it already has changes no file size, so
 nothing goes through the journal. A retired log file is therefore taken again
-(`Options::recycle_wal`), and a run of small commits writes a mebibyte of zeros
-ahead of itself (`Options::wal_ahead_bytes`). A commit over 32 KiB appends.
+(`Options::recycle_wal`), and a run of small syncs writes a mebibyte of zeros
+ahead of itself (`Options::wal_ahead_bytes`), whoever asks for them. A sync of
+more than 32 KiB appends.
 
 - The device: a log written ahead takes commits of 4-24 KB at 1.4-1.8x of an
   appended one, 32-40 KB at 1.1-1.3x, 56-64 KB at 0.92-0.97x, and 80 KB and up
@@ -77,6 +78,13 @@ ahead of itself (`Options::wal_ahead_bytes`). A commit over 32 KiB appends.
 - Writing ahead of every commit instead costs B 0.32-0.57x at ten to thirty
   thousand keys and the full rewrite's burst 0.76-0.86x. The same command at
   `f33f68b`.
+- Whoever asks: a commit of one 256-byte value and its sync takes 77 us where
+  it took 116 under `SyncPolicy::Explicit`, and 82 where it took 117 with a
+  caller that syncs a store never at its own count (`EveryN(u32::MAX)`). At every
+  fourth commit it takes 23 a commit where it took 40, and under `Always`, which
+  wrote ahead before, 72 and 74. Medians of six runs a side, by turns.
+  `cargo run --release --example sync_policy -- 10000 3 256`, at `f08d151ea`; the
+  other side is the same example built over the engine at `26a5185c7`.
 
 ### A log held in the process
 

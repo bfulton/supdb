@@ -129,6 +129,9 @@ the open, and refuses a newer one by its version.
   worker, and arguments out of range are refused.
 - `lz4_flex` is asked for without its `frame` feature, so a dependent builds
   one crate fewer.
+- A store that writes little between syncs keeps its log file up to a mebibyte
+  longer than what it holds, whoever asks for the syncs: the caller, or
+  `SyncPolicy::EveryN`. Each sync then costs it less.
 
 ### Removed or renamed
 

@@ -97,10 +97,10 @@ that directory and the figures alone.
 Code, tests and the design notes (`docs/design.md`, `docs/measurements.md`)
 here; the suite, its rows and its figures under `bench/`. `examples/basic.rs`,
 `cipher_store.rs` and `crypt.rs` show the crate in use; `crypt_cost.rs`,
-`second_sync.rs` and `verify_rate.rs` beside them, and `bench/examples/`, are
-the probes a measurement cites by command. `ships/` tests the library as a
-dependant builds it, and `experiments/` holds trials that nothing ships or
-checks.
+`second_sync.rs`, `sync_policy.rs` and `verify_rate.rs` beside them, and
+`bench/examples/`, are the probes a measurement cites by command. `ships/`
+tests the library as a dependant builds it, and `experiments/` holds trials that
+nothing ships or checks.
 
 Keep `README.md` and the crate docs to what is true now and likely to stay so.
 No figure stands in the README but those `bench readme` holds to named rows, and
