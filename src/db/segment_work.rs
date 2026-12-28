@@ -1469,13 +1469,14 @@ pub(super) struct Maint {
     /// only once it covers that sequence (`slot_needs_log`).
     pub(super) retiring_wals: Vec<RetiringWal>,
     /// The log file the next slot needs (`Manifest::needs_log`): the one
-    /// after (`RetiringWal::next`) every log file that has retired or waits to behind a slot that
-    /// covers its records, raised at each slot's write before the
-    /// retirement that slot licenses (`slot_needs_log`). Left below one a
-    /// slot licenses, an open after the retirement would refuse the store
-    /// that slot is. Raised past a file whose records the slot does not
-    /// cover -- one the open left, its replayed table not yet sealed --
-    /// the slot hands the walk on to a file after it, and the file is held
+    /// after (`RetiringWal::next`) every log file that has retired or waits
+    /// to behind a slot that covers its records, raised at each slot's
+    /// write before the retirement that slot licenses (`slot_needs_log`).
+    /// Left below one a slot licenses, an open after the retirement would
+    /// refuse the store that slot is. Raised past a file whose records the
+    /// slot does not cover -- one the open left, its replayed table not yet
+    /// sealed -- the slot hands the walk on to a file after it, and
+    /// the file is held
     /// to the history walked before it, which a lost removal and a spare
     /// taken leave as another file's: the open refused a store the engine
     /// wrote (seed 20010071 under a cipher).

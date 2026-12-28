@@ -1549,3 +1549,31 @@ scan_at_probe::scans
 # more: what the memory copies are of, by their callers. The landing they are
 # in counts 10,017 fewer.
 +land_many: __memcpy_avx_unaligned_erms 29.2
+# A thread's start asks first for the mappings the thread takes, since the
+# standard library ends the process where the kernel refuses one it has begun.
+# Once a thread started; about half of it stood in `spawn_seal` and
+# `spawn_merge`.
++load_buffered: supdb::db::StoreThread::start 0.0405
++load_buffered: supdb::bytes::room_for_a_thread 0.0199
++commit_durable: supdb::db::StoreThread::start 0.00267
++commit_durable: supdb::bytes::room_for_a_thread 0.00133
++commit_buffered: supdb::db::StoreThread::start 0.0137
++commit_buffered: supdb::bytes::room_for_a_thread 0.0067
++merge: supdb::db::StoreThread::start 0.0176
++land: supdb::db::StoreThread::start 0.0124
++land: supdb::bytes::room_for_a_thread 0.0067
++land_many: supdb::db::StoreThread::start 0.0247
++land_many: supdb::bytes::room_for_a_thread 0.0133
+# A landing marks each segment that leaves (`Seg::left`), so that what replaced
+# states hold is counted once.
++land_many: core::iter::adapters::cloned::Cloned::next (over the engine) 1.01
+# How the compiler lays out what several changes make together: each of them
+# counted level alone, and the instructions move both ways within each function,
+# to one a scan, 0.5% of a block's copy, 1.7% of a landing's publish over many
+# partitions and 12 a call of `settle_due`, whose source is as it was.
++scan,scan_long: supdb::db::Reader::scan_blocks 1 adds
++land: supdb::db::BuildCtx::copy_block 0.367 adds
++land_many: supdb::db::BuildCtx::copy_block 0.746 adds
++land_many: supdb::db::BuildCtx::deltas_for 0.0078 adds
++land_many: supdb::db::Maint::publish_segs_with 0.278 adds
++land: supdb::db::Reader::settle_due 0.00107
