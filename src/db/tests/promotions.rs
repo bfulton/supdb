@@ -1387,7 +1387,19 @@ fn a_run_left_only_its_pieces_name_is_taken_by_it() {
                 run(&mut db);
             }
             let piece = new().remove(0);
+            // Its ordered index written, so that nothing of the directory
+            // moves under the copy, and in the copy as the cut may leave it:
+            // half of it, under its temp name.
+            let index = Db::ord_name_for(&piece).unwrap();
+            if !one_file {
+                crate::bytes::wait_for("the piece's index", || d.join(&index).exists());
+            }
             copy_files(&d, &c);
+            if !one_file {
+                let half = std::fs::read(c.join(&index)).unwrap();
+                std::fs::write(c.join(format!("{index}.tmp")), &half[..half.len() / 2]).unwrap();
+                std::fs::remove_file(c.join(&index)).unwrap();
+            }
             db.hold_seal_durable(false);
             db.settle().unwrap();
             let opens = |c: &Path, how: &str| {
@@ -1413,11 +1425,21 @@ fn a_run_left_only_its_pieces_name_is_taken_by_it() {
             std::fs::remove_file(&tmp).expect("premise: the run has both names");
             assert!(c.join(&piece).exists(), "{what}, premise: {piece} a file");
             let cut = files(&c);
+            // Off Linux, where the kernel keeps the pages of every file, the
+            // temp names, which are nobody's, go ahead of the last refusals
+            // (`vault::remove_temps`).
+            let found = || {
+                let mut found = files(&c);
+                if cfg!(not(target_os = "linux")) {
+                    found.retain(|n, _| !n.ends_with(".oidx.tmp"));
+                }
+                found
+            };
             let refused = |words: &str| {
-                let was = files(&c);
+                let was = found();
                 let e = Db::open(&c, o.clone()).err().expect(words).to_string();
                 assert!(e.contains(words), "{what}: {e}");
-                assert!(files(&c) == was, "{what}: a refusal changed the store");
+                assert!(found() == was, "{what}: a refusal changed the store");
             };
             if below && !one_file {
                 // A segment the slot names, cut short.
