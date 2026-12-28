@@ -940,9 +940,9 @@ pub(crate) fn start_thread<T: Send + 'static>(
     Ok(ThreadHandle { id, waker, ran })
 }
 
-/// A thread's name and what it runs, which raises no panic.
+/// A thread's name and what it runs, which raises no panic, until it runs it.
 #[cfg(not(target_family = "wasm"))]
-type Started = (&'static str, Box<dyn FnOnce() + Send>);
+type Started = (&'static str, Option<Box<dyn FnOnce() + Send>>);
 
 /// `start_thread`'s call, once for every type of body.
 #[cfg(not(target_family = "wasm"))]
@@ -955,8 +955,12 @@ fn start_boxed(
 ) -> std::io::Result<libc::pthread_t> {
     extern "C" fn run(started: *mut libc::c_void) -> *mut libc::c_void {
         first_memory();
+        // Given back once the body has run. It is of the starter's heap: given
+        // back sooner, the body's first request of its size has it, and grows
+        // it under that heap's lock, which the starter waits for.
         // SAFETY: the box below, given up to this thread alone.
-        let (name, body) = *unsafe { Box::from_raw(started.cast::<Started>()) };
+        let mut started = unsafe { Box::from_raw(started.cast::<Started>()) };
+        let (name, body) = (started.0, started.1.take());
         #[cfg(any(test, debug_assertions))]
         NAMED.set(Some(name));
         // The system's name for the thread: fifteen bytes and a zero.
@@ -971,10 +975,13 @@ fn start_boxed(
             #[cfg(not(target_os = "macos"))]
             libc::pthread_setname_np(libc::pthread_self(), said.as_ptr().cast());
         }
-        body();
+        if let Some(body) = body {
+            body();
+        }
+        drop(started);
         std::ptr::null_mut()
     }
-    let started: *mut Started = Box::into_raw(Box::new((name, body)));
+    let started: *mut Started = Box::into_raw(Box::new((name, Some(body))));
     let mut id = std::mem::MaybeUninit::<libc::pthread_t>::uninit();
     let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
     // SAFETY: attributes made, used and given back here.
@@ -2473,6 +2480,68 @@ mod tests {
         pages
     }
 
+    /// Whether this is the process of the test `name` alone; where it is not,
+    /// the test is run in one and passes there.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    fn alone(name: &str) -> bool {
+        const ALONE: &str = "SUPDB_TEST_BYTES_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            return true;
+        }
+        let name = format!("bytes::tests::{name}");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name, "--test-threads=1", "--nocapture"])
+            .env(ALONE, "")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success() && text.contains("1 passed"),
+            "in a process of its own: {:?} {text}",
+            out.status
+        );
+        false
+    }
+
+    /// A started thread's body is given no block of its starter's heap: glibc
+    /// grows a block under the lock of the heap it is of, which the starter
+    /// then waits for. In a process of its own, whose few threads have a heap
+    /// each.
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_pointer_width = "64",
+        not(supdb_emulated)
+    ))]
+    #[test]
+    fn a_started_threads_body_is_given_none_of_its_starters_heap() {
+        if !alone("a_started_threads_body_is_given_none_of_its_starters_heap") {
+            return;
+        }
+        // A thread's heap is aligned to the most it may be, 64 MiB.
+        fn heap_of(block: *const u8) -> usize {
+            block as usize >> 26
+        }
+        let starter = std::thread::spawn(|| {
+            let own = heap_of(Vec::with_capacity(32).as_ptr());
+            let body = || {
+                let some = (1..=128)
+                    .map(|n| Vec::<u8>::with_capacity(8 * n))
+                    .collect::<Vec<_>>();
+                some.iter().map(|b| heap_of(b.as_ptr())).collect::<Vec<_>>()
+            };
+            let t = start_thread("supdb-heap", THREAD_STACK, body).unwrap();
+            (own, t.join().unwrap())
+        });
+        let (own, of) = starter.join().unwrap();
+        assert!(of.iter().any(|h| *h != own), "premise: a heap of its own");
+        let theirs: Vec<_> = (1..=128).filter(|n| of[n - 1] == own).collect();
+        assert!(
+            theirs.is_empty(),
+            "blocks of the starter's, in words: {theirs:?}"
+        );
+    }
+
     /// Where the kernel has no mapping left, a start is refused, or its
     /// thread has its first memory by the spare; the spare is made again
     /// before another start, or that one is refused; and more starts at once
@@ -2481,20 +2550,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(supdb_emulated)))]
     #[test]
     fn a_thread_that_finds_no_mapping_left_begins_by_the_spare() {
-        const ALONE: &str = "SUPDB_TEST_BYTES_ALONE";
-        if std::env::var_os(ALONE).is_none() {
-            let name = "bytes::tests::a_thread_that_finds_no_mapping_left_begins_by_the_spare";
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", name, "--test-threads=1", "--nocapture"])
-                .env(ALONE, "")
-                .output()
-                .unwrap();
-            let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
-            assert!(
-                out.status.success() && text.contains("1 passed"),
-                "in a process of its own: {:?} {text}",
-                out.status
-            );
+        if !alone("a_thread_that_finds_no_mapping_left_begins_by_the_spare") {
             return;
         }
         let held = || SPARE.lock().unwrap().is_some();

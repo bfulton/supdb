@@ -189,11 +189,14 @@ fork="the sanitizer ends a child forked beside threads where it starts one or le
 long="it does not end in a quarter hour, and tests/fuzz.rs reads the same forms"
 locked="it asks the kernel to lock its pages, and the sanitizer answers that call itself"
 full="it uses up the mappings a process may have, and the sanitizer's runtime maps memory of its own as it runs"
+heap="it asks which of the C library's heaps a block is of, and the sanitizer has its own allocator"
 set -- \
   "source=it reads the tree's text and runs nothing of the engine" \
   "keydump=it reads its own core, and finds a key in the sanitizer's shadow of it" \
   "lib::db::blocks::tests::a_block_the_kernel_will_not_unmap_gives_its_pages_back=$full" \
   "maplimit=$full" \
+  "lib::bytes::tests::a_thread_that_finds_no_mapping_left_begins_by_the_spare=$full" \
+  "lib::bytes::tests::a_started_threads_body_is_given_none_of_its_starters_heap=$heap" \
   "lib::db::*litmus::*=$litmus" \
   "lib::db::pager::tests::pairs::*=$litmus" \
   "lib::db::pager::tests::the_child_reads_through_a_cache_of_locked_pages=$locked" \
