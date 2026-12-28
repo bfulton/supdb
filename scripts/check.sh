@@ -372,7 +372,7 @@ ALL="build test stride onefile lint wasm ships bench lists"
 DEV="unit unit-two perf=5m"
 UNIT_SECONDS=60
 UNIT_BUT="--skip db::quiet_litmus:: --skip db::room_order::"
-UNIT_TWO="db::blocks:: db::shared_table:: db::shared_tables:: db::wakes:: db::zfile:: db::zselect::"
+UNIT_TWO="db::blocks:: db::held_part:: db::segment_walks:: db::shared_table:: db::shared_tables:: db::snapshot_ends:: db::wakes:: db::zfile:: db::zselect::"
 CI="unit unit-two lint wasm ships lists test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-figures bench-test-lib bench-test-runs perf=20m"
 MAIN="build test stride onefile firstread cipher lint wasm ships bench lists loom tsan asan miri msrv cost perf"
 tier() { # name minutes its-groups [group...]
