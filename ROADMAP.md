@@ -253,12 +253,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **Where the factor over RocksDB comes from.** At a million keys in memory
   Supdb's point reads on one thread run at 5.8 times RocksDB's rate, its scans at
   8.7 and mix E with adjacent hot keys at about a hundred times
-  (`bench/runs/full/20261219T134122Z-4c44eb6.json`), and nothing accounts for it.
-  Done when `docs/measurements.md` gives a point read, a scan of a hundred and a
-  scan inside mix E, for Supdb, LMDB and RocksDB, in instructions, simulated
-  misses, sorted runs visited, keys stepped over and bytes copied
-  (`bench/examples/read_cost.rs` runs each alone), and says whether the parts
-  give the measured ratio.
+  (`bench/runs/full/20261219T134122Z-4c44eb6.json`). The instructions, the
+  misses and the keys RocksDB steps over are
+  [counted](docs/measurements.md#beside-rocksdb-and-lmdb-in-memory), and give
+  each factor's direction and not its size. Done when the bytes each engine
+  copies stand beside them (`bench/examples/read_cost.rs` runs each read
+  alone), and the parts give the measured ratio or the text says what is left.
 - **A row from one dedicated machine.** The rows come from virtual machines of
   three CPU models, with no hardware counters and no more than three reader
   threads. Most of their stores in memory are smaller than the host's shared
@@ -589,8 +589,8 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   tables are cut at the floor of 1 MiB, the pieces pile up, the scan over them
   is longer and holds more, and a commit waits on the seals: with 128 MiB stated
   and no limit on the group the longest was 2.4 to 11.0 s over six runs, past 3
-  s in five (`bench/examples/beside_scans.rs load 3000000 3 128 DIR`, at the
-  commit that adds this item). In the second load below, with 128 stated, all
+  s in five (`bench/examples/beside_scans.rs load 3000000 3 128 DIR`, at
+  `f41445e5b`). In the second load below, with 128 stated, all
   130 commits over 200 ms of twelve runs waited for a seal to land, the longest
   0.73 s, by stacks sampled with a program that is not in this tree (at
   `bab8981e4`); what the seal waits for was not sampled. The term cannot simply
