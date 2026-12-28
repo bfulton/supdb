@@ -1559,9 +1559,11 @@ impl Reader {
         mems.extend(st.replaced().iter().map(|m| (3, m.clone())));
         let mut rets = FormTally::default();
         let mut rets_n = 0u64;
+        // Acquire, as of the state in place: a thread pinned at a state may
+        // publish into it past its retirement.
         let mut of_state = |seen: &mut CensusSeen, forms: &[Box<[AtomicPtr<CanonicalForm>]>]| {
             for slot in forms.iter().flat_map(|f| f.iter()) {
-                let p = slot.load(AtomicOrdering::Relaxed);
+                let p = slot.load(AtomicOrdering::Acquire);
                 if p.is_null() {
                     continue;
                 }
@@ -1579,7 +1581,7 @@ impl Reader {
         self.shared.retired.census(rd, |b| {
             rets_n += 1;
             of_state(&mut seen, &b.forms);
-            let sp = b.snap.load(AtomicOrdering::Relaxed);
+            let sp = b.snap.load(AtomicOrdering::Acquire);
             if !sp.is_null() && seen.snaps.insert(sp as usize) {
                 // SAFETY: as the state's forms above.
                 unsafe { &*sp }.census(&mut seen, &mut snaps[2]);
