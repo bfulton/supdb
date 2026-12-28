@@ -10614,6 +10614,8 @@ fn a_partition_asked_for_or_released_raw_is_not_dropped_again() {
         (1, 0, c0.raw_redrops),
         "{what}: asked for, a step short of the second: {c:?}"
     );
+    // The looks' clock is the test's and the ask's read is the device's.
+    common::wait_for("the raw pages asked for are in", || db.zpage_hot_asks_in());
     // The second is up: every served partition's index goes but the one
     // asked for, which the looks after find released.
     for _ in 0..25 {
@@ -19667,6 +19669,9 @@ fn a_settle_asks_no_form_file_back_of_a_partition_served_raw() {
         common::wait_for("the rewarm's asks answered", || {
             files.iter().all(|f| cached(f) > 0)
         });
+        // To the last page: one still on its way is left by the release's
+        // drop, and comes in after it.
+        files.iter().for_each(common::reads_landed);
     };
     // Both looks in turn: every file asked for before two are released, and
     // one that serves asked for after.
