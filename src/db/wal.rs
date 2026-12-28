@@ -285,8 +285,8 @@ pub(super) struct Wal {
     /// the length the pre-write stops at (`Options::wal_ahead_bytes`);
     /// zero for none.
     pub(super) ahead: u64,
-    /// What the run of small writes in progress has written: only a run
-    /// of small writes pre-writes, once it has written `ahead` itself.
+    /// What the run of small syncs in progress has covered: only a run
+    /// of small syncs pre-writes, once it has covered `ahead` itself.
     pub(super) ahead_run: u64,
     pub(super) cap: u64,
     /// The pre-writes this file made, and the time the writer spent on
@@ -296,13 +296,12 @@ pub(super) struct Wal {
 }
 
 /// The pre-write ahead of the log's tail and the length it stops at, where
-/// the store recycles its WAL, pre-writes it as the commits reach it and
-/// syncs every commit (`Options::wal_ahead_bytes`); none otherwise. The
+/// the store recycles its WAL and pre-writes it as the commits reach it
+/// (`Options::wal_ahead_bytes`); none otherwise. The
 /// stop is a pre-write's reach past the rotation's size, since the commit
 /// that crosses it writes its batch before the log rotates.
 pub(super) fn wal_ahead(opts: &Options) -> Option<(u64, u64)> {
-    if !opts.recycle_wal() || opts.wal_ahead_bytes == 0 || !matches!(opts.sync, SyncPolicy::Always)
-    {
+    if !opts.recycle_wal() || opts.wal_ahead_bytes == 0 {
         return None;
     }
     // No further than the rotation's own size: a store that rotates at a
@@ -343,8 +342,9 @@ pub(super) fn wal_hold(opts: &Options) -> Option<(usize, bool)> {
     matches!(opts.sync, SyncPolicy::Explicit).then_some((opts.wal_hold_bytes, opts.held_frames))
 }
 
-/// The largest commit that pre-writes, and that counts toward a run
-/// (`Wal::put_out`). Six mebibytes of commits of one
+/// The largest sync that pre-writes, and that counts toward a run
+/// (`Wal::put_out`): one commit under `SyncPolicy::Always`, and under the
+/// other policies the commits since the last sync. Six mebibytes of commits of one
 /// size, appended against pre-written a megabyte at a step
 /// (`bench/examples/walsync.rs`), read the pre-written log ahead up to
 /// forty kilobytes a commit in two sittings, 1.1-1.8x, level at
@@ -352,7 +352,7 @@ pub(super) fn wal_hold(opts: &Options) -> Option<(usize, bool)> {
 /// 0.6-0.85x of the appended log from eighty up; a write mix's commit of
 /// a hundred writes is seventeen kilobytes and a load's of a thousand a
 /// hundred and thirty.
-pub(super) const WAL_AHEAD_COMMIT: u64 = 32 << 10;
+pub(super) const WAL_AHEAD_SYNC: u64 = 32 << 10;
 
 /// The WAL file starts with eight bytes, this name and a kind byte, so a
 /// file from before frames carried a kind byte, before CRCs were seeded by
@@ -1500,8 +1500,8 @@ impl Wal {
 
     /// Pre-write the file `ahead` past a write's end, up to `cap`
     /// (`Options::wal_ahead_bytes`), padding writes: at a small write that
-    /// does not fit what is pre-written once its run of small writes has
-    /// written `ahead` (`Wal::put_out`).
+    /// does not fit what is pre-written once a run of small syncs has
+    /// covered `ahead` (`Wal::put_out`).
     pub(super) fn set_ahead(&mut self, ahead: u64, cap: u64) {
         self.ahead = ahead;
         self.cap = cap;
@@ -2037,20 +2037,14 @@ impl Wal {
             self.written + bytes
         };
         let pages = self.heads.len() as u64;
-        let grow = if self.ahead == 0 {
-            false
-        } else if (self.pending.len() - from) as u64 > WAL_AHEAD_COMMIT {
-            // A large write appends, pre-writes nothing and ends the run.
-            self.ahead_run = 0;
-            false
-        } else {
-            // A small write counts toward its run, and one that grows the
-            // file, and so pays the journal commit either way, pre-writes
-            // a reach once the run has written one itself: what it writes
-            // to the file, its page headers among it.
-            self.ahead_run += end - self.written;
-            end > self.extent && self.ahead_run >= self.ahead
-        };
+        // A write that grows the file, whose sync pays the journal commit
+        // either way, pre-writes a reach once a run of small syncs has
+        // covered one (`Wal::sync`), and the sync to come is small as well as
+        // far as it is known: a large one appends.
+        let grow = self.ahead > 0
+            && end > self.extent
+            && self.ahead_run >= self.ahead
+            && self.unsynced() + bytes <= WAL_AHEAD_SYNC;
         if grow && self.extent < self.cap {
             let to = ((end + self.ahead).min(self.cap) + zselect::PAGE - 1) & !(zselect::PAGE - 1);
             let t = std::time::Instant::now();
@@ -2576,6 +2570,11 @@ impl Wal {
         }
     }
 
+    /// What was written to the file and no sync has covered.
+    fn unsynced(&self) -> u64 {
+        self.written.saturating_sub(self.synced.max(self.head))
+    }
+
     /// The file synced, its held batches written first by the caller
     /// (`Db::sync_wal`, which spills them and answers a failed write apart
     /// from a failed sync): a sync acknowledges every commit before it,
@@ -2586,6 +2585,14 @@ impl Wal {
             "a log synced with batches held and not written"
         );
         self.file.plain().sync_data_at(&self.path, self.written)?;
+        // A large sync ends the run of small ones, which counts what it wrote
+        // to the file, its page headers among it.
+        let covered = self.unsynced();
+        self.ahead_run = if covered > WAL_AHEAD_SYNC {
+            0
+        } else {
+            self.ahead_run + covered
+        };
         self.synced = self.written;
         // Said again to the slots that may come to say this file's head: a
         // header lost past here is no power cut's (`Db::log_refusal`).

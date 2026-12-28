@@ -1218,20 +1218,21 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub recycle_wal: bool,
-    /// Under `recycle_wal`, where every commit syncs
-    /// (`SyncPolicy::Always`), how far past a commit's end a file not yet
+    /// Under `recycle_wal`, how far past a commit's end a file not yet
     /// written through is pre-written at once, and never further than
     /// `seal_bytes`, the size the log rotates at: zeros in page-sized
-    /// writes, which the commit's fdatasync flushes with its frames, one
-    /// journal commit for the file's growth where every append paid one
-    /// (a commit of at most 32 KiB, once its run of such commits has
-    /// written the reach itself; a larger one appends). Zero
+    /// writes, which the next fdatasync flushes with the frames, one
+    /// journal commit for the file's growth where every sync of an append
+    /// paid one. Only for a run of small syncs, each of at most 32 KiB --
+    /// one commit under `SyncPolicy::Always`, those since the last sync
+    /// under the other policies -- once the run has covered as much as the
+    /// reach itself; a larger one appends, and so does a store that commits
+    /// and does not sync. Zero
     /// pre-writes the whole file to `seal_bytes` when it is made, the live
     /// file and a spare at `Db::create` and a file at a rotation that
     /// finds no spare, the shape first priced: 64 MiB written and synced
     /// to create a store, and 32 MiB at rest in every store however
-    /// little it holds. Under any other policy only the retired files are
-    /// recycled, whose blocks their last life wrote.
+    /// little it holds.
     #[doc(hidden)]
     pub wal_ahead_bytes: usize,
     /// Whether the store keeps merged copies of the partition blocks that

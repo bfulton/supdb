@@ -6102,11 +6102,11 @@ fn a_syncing_store_pre_writes_its_wal_ahead_of_the_tail_and_not_whole() {
     // `wal_ahead_bytes`: nothing pre-written whole and no spare at create,
     // the live file pre-written a reach past a commit's end and no further
     // than the rotation's size and a reach, the frames after a reopen
-    // landing at the tail and not past the zeros, and a store whose commits
-    // do not sync pre-writing nothing. Only a run of small commits: a commit of
+    // landing at the tail and not past the zeros. Only a run of small
+    // commits: a commit of
     // at most thirty-two kibibytes counts toward a run, and one that does
     // not fit what is pre-written pre-writes a reach once the run has
-    // written a reach itself, so the run's first commits append; a commit
+    // covered a reach itself, so the run's first commits append; a commit
     // over thirty-two kibibytes appends, pre-writes nothing and ends the
     // run; a reopened store begins a run; and a run goes on across a
     // rotation. Without the option, the whole reach past every commit from
@@ -6160,8 +6160,8 @@ fn a_syncing_store_pre_writes_its_wal_ahead_of_the_tail_and_not_whole() {
         db.commit().unwrap();
     };
     // Small commits until the file has been pre-written `reaches` times,
-    // each commit's file held to the rule: `run` is what the run has
-    // written and `extent` what is pre-written. Answers how many commits
+    // each commit's file held to the rule: `run` is what the run's syncs
+    // have covered and `extent` what is pre-written. Answers how many commits
     // appended before the first pre-write.
     let small_run = |db: &mut Db,
                      round: &mut u32,
@@ -6181,11 +6181,11 @@ fn a_syncing_store_pre_writes_its_wal_ahead_of_the_tail_and_not_whole() {
             let len = std::fs::metadata(&live).unwrap().len();
             assert_eq!(synced, written, "round {round}: the commit synced");
             assert!(written - before < 32 << 10, "round {round}: a small commit");
-            *run += written - before;
             if written > *extent && *run >= ahead {
                 *extent = page(written + ahead);
                 reached += 1;
             }
+            *run += written - before;
             assert_eq!(
                 len,
                 (*extent).max(written),
@@ -6282,23 +6282,79 @@ fn a_syncing_store_pre_writes_its_wal_ahead_of_the_tail_and_not_whole() {
     );
     drop(db);
 
-    let d = scratch("wal-ahead-buffered");
-    let opts = Options {
-        sync: supdb::SyncPolicy::EveryN(u32::MAX),
-        wal_ahead_bytes: ahead as usize,
-        ..common::options()
-    };
-    let mut db = Db::create(&d, opts).unwrap();
-    for round in 0u32..10 {
-        write(&mut db, round, &mut HashMap::new());
+    // The rule is the syncs' and not the policy's: whoever asks for them, a
+    // run of small ones pre-writes. Syncs of more than thirty-two kibibytes,
+    // eight of these commits, pre-write nothing, and neither does a store that
+    // commits on and never syncs, however small its commits.
+    use supdb::SyncPolicy::{EveryN, Explicit};
+    let (never, own) = (EveryN(u32::MAX), u32::MAX);
+    for (name, sync, sync_after, ahead_of) in [
+        ("never", never, own, false),
+        ("own", never, 1, true),
+        ("own-of-four", never, 4, true),
+        ("own-of-eight", never, 8, false),
+        ("every-four", EveryN(4), own, true),
+        ("every-eight", EveryN(8), own, false),
+        ("held", Explicit, 1, true),
+        ("held-of-eight", Explicit, 8, false),
+    ] {
+        let d = scratch(&format!("wal-ahead-{name}"));
+        let opts = Options {
+            sync,
+            wal_ahead_bytes: ahead as usize,
+            ..common::options()
+        };
+        let mut model = HashMap::new();
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let mut longest = 0;
+        for round in 0u32..96 {
+            write(&mut db, round, &mut model);
+            if (round + 1) % sync_after.min(96) == 0 && sync_after != own {
+                db.sync().unwrap();
+            }
+            let (live, _, written) = db.wal_durable();
+            let len = std::fs::metadata(&live).unwrap().len();
+            assert!(len >= written, "{name}: round {round}");
+            longest = longest.max(len - written);
+        }
+        let (_, _, written) = db.wal_durable();
+        assert!(
+            written > ahead + (64 << 10),
+            "{name}: premise: past a reach"
+        );
+        assert_eq!(
+            longest > 0,
+            ahead_of,
+            "{name}: {longest} bytes past the tail"
+        );
+        assert!(
+            longest <= ahead + 4096,
+            "{name}: {longest} bytes past the tail"
+        );
+        // Who stops asking for syncs has the zeros written over and no more
+        // put ahead: the sync to come is a large one by then. Two reaches of
+        // these commits, and none of a store that syncs by itself.
+        for round in 96u32..256 {
+            write(&mut db, round, &mut model);
+        }
+        let (live, synced, written) = db.wal_durable();
+        if name.starts_with("own") {
+            assert!(written - synced > 2 * ahead, "{name}: premise: not synced");
+            assert_eq!(
+                std::fs::metadata(&live).unwrap().len(),
+                written,
+                "{name}: nothing past the tail of what no sync has covered"
+            );
+        }
+        assert_eq!(spares(&d), 0, "{name}");
+        // The zeros past the tail read as the log's end.
+        db.sync().unwrap();
+        drop(db);
+        let db = Db::open(&d, opts).unwrap();
+        for (k, want) in &model {
+            assert_eq!(&read_vec(&db, k), want, "{name}: after the crash");
+        }
     }
-    let (live, _, written) = db.wal_durable();
-    assert_eq!(
-        std::fs::metadata(&live).unwrap().len(),
-        written,
-        "a store whose commits do not sync pre-writes nothing"
-    );
-    assert_eq!(spares(&d), 0);
 }
 
 #[test]
