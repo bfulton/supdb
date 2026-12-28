@@ -7,11 +7,13 @@ machine's files go with it, so what they say is printed.
 REPORT is the text a report begins with, a sanitizer's or Miri's. Where the
 log has one, the first is printed whole, from its first line to its end, behind
 the words of the panics ahead of it, which a fuzzer's report of an abort does
-not repeat, and the further ones by their SUMMARY lines. Where it has none, the tests that
-failed and each panic's words; where no test did, the log from its first
-`error`, and its last lines where it has none. At most LINES of a log, each
-cut at WIDTH characters, and set in, so that no line of a log reads as the
-verdict's.
+not repeat, and the further ones by their SUMMARY lines. Where it has none, the
+tests that failed and each panic's words, the same words in the same place
+once, with how many more there were: a test that has threads panic on purpose,
+a hundred times over, pushed out the words of the panic that failed it. Where
+no test did, the log from its first `error`, and its last lines where it has
+none. At most LINES of a log, each cut at WIDTH characters, and set in, so that
+no line of a log reads as the verdict's.
 """
 import re
 import sys
@@ -53,15 +55,22 @@ def report_of(lines, report):
 
 
 def failures(lines):
-    """The tests that failed, and each panic's words."""
+    """The tests that failed, and each panic's words, the same words once."""
     out = [line for line in lines if FAILED.search(line)]
+    panics = {}
     for i, line in enumerate(lines):
-        if PANIC.search(line):
-            out.append(line)
-            for words in lines[i + 1 : i + 13]:
-                if PAST.search(words):
+        if at := PANIC.search(line):
+            words = []
+            for more in lines[i + 1 : i + 13]:
+                if PAST.search(more):
                     break
-                out.append(words)
+                words.append(more)
+            # Not by the thread's name or number, which each has of its own.
+            panics.setdefault((line[at.start() :], *words), []).append([line, *words])
+    for same in panics.values():
+        out += same[0]
+        if len(same) > 1:
+            out.append(f"... {len(same) - 1} more of the same words")
     return out
 
 
@@ -109,6 +118,9 @@ def self_test():
     words = ["test b ... FAILED", *panic.splitlines()[:3]]
     assert go(fail) == words and go(fail, red) == words
     assert go("a\nPANIC on the store's thread x: y\n") == ["PANIC on the store's thread x: y"]
+    # Panics a test makes on purpose leave room for the one that failed it.
+    meant = "".join(f"thread '<unnamed>' ({i}) panicked at t.rs:4:5:\nmeant\n" for i in range(LINES))
+    assert go(meant + fail) == [words[0], *meant.splitlines()[:2], f"... {LINES - 1} more of the same words", *words[1:]]
     # A watchdog that ended the run after a test failed.
     hung = "watchdog: c never ended"
     assert go(f"{fail}{hung}\n") == [*words, hung]

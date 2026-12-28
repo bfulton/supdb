@@ -386,6 +386,7 @@ src/db.rs	manifest_open	vault::under	code	1	S6	open_manifest + adopt_all (tokens
 src/db.rs	merge_keys	MergeRest/NoRest	code	1	R4	R: MergeRest
 src/db.rs	merge_open_inputs	MergeRest/NoRest	code	1	R4	R: MergeRest: the walk's rest opens its inputs (MergeRest::open_input)
 src/db.rs	merge_open_inputs	vault::shown	code	1	stays	a merge's input that does not open is named by its label under a cipher, since its own name carries its fences
+src/db.rs	input_failed	vault::check	code	1	stays	a merge's failed input answers the cache's failure first, as a segment's failed open does: a chunk that failed reads as bytes not there
 src/db.rs	merge_ranks	MergeRest/NoRest	code	1	R4	R: MergeRest
 src/db.rs	mod cipher_looks	cipher	test	1	stays	cipher_looks: the plain/cipher look words of the plumbing
 src/db.rs	mod dirkey	dirkey	code	1	stays	module declaration
