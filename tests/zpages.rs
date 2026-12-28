@@ -5310,6 +5310,13 @@ fn point_reads_are_read_around_while_the_page_cache_has_room_for_their_files() {
             let keys: Vec<Vec<u8>> = (0..n).map(spaced_key).collect();
             let compact = drive_to(&db, &r, &keys, &inject, &mut 0, 640, 1, 3, 400);
             assert!(compact, "premise: {:?}", db.zpage_counts());
+            // The form serves once half its files are there and the rest of
+            // the records are in memory: the last files come after it.
+            assert!(
+                tick_until_built(&db, all_served),
+                "{what}: every file attached: {:?}",
+                db.zpage_counts()
+            );
         }
         let suffix = if form { ".zpg" } else { ".sup" };
         let files: Vec<PathBuf> = common::store_paths(&dir)
