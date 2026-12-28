@@ -346,8 +346,7 @@ pub(super) fn thread_named(name: &'static str) -> StoreThread {
     }
 }
 
-/// `thread_named`'s. A start asks first for the mappings it takes, and a
-/// refusal names the thread.
+/// `thread_named`'s. A refusal names the thread.
 pub(super) struct StoreThread {
     name: &'static str,
     stack: usize,
@@ -379,7 +378,7 @@ impl StoreThread {
     ) -> std::io::Result<std::thread::ScopedJoinHandle<'s, T>> {
         let b = std::thread::Builder::new().name(self.name.into());
         let b = b.stack_size(self.stack);
-        crate::bytes::room_for_a_thread(crate::bytes::STD_STARTED)
+        crate::bytes::room_for_a_thread()
             .and_then(|room| b.spawn_scoped(s, room.then(body)))
             .map_err(|e| not_started(self.name, &e))
     }
@@ -392,8 +391,8 @@ impl StoreThread {
 fn not_started(name: &str, e: &std::io::Error) -> std::io::Error {
     let limits = match e.kind() {
         std::io::ErrorKind::WouldBlock => {
-            "; the limits are the user's (`ulimit -u`), the container's (`pids.max`) and the \
-             memory for its stack"
+            "; the limits are the user's (`ulimit -u`), the container's (`pids.max`), the memory \
+             for its stack and the process's mappings (`vm.max_map_count`)"
         }
         _ => "",
     };

@@ -1954,9 +1954,7 @@ fn a_form_builds_failed_sync_in_one_file_fails_the_build_and_is_kept() {
     let failed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let f = failed.clone();
     s.fault(Box::new(move |w: &str, p: &Path| {
-        let builder = std::thread::current()
-            .name()
-            .is_some_and(|n| n.starts_with("supdb-zbuild"));
+        let builder = common::panics::on().is_some_and(|n| n.starts_with("supdb-zbuild"));
         (builder
             && w == "fdatasync"
             && p.ends_with("store.one")

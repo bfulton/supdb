@@ -198,10 +198,10 @@ fn threads() -> usize {
     std::fs::read_dir("/proc/self/task").unwrap().count()
 }
 
-/// A create and a commit in a process with from almost no mappings left to
-/// all they take answer: no thread of the store's is started where the kernel
-/// has none for what it maps as it begins, which ends the process. The store
-/// does without the thread, or is refused.
+/// A create and a commit in a process with from no mapping left to all they
+/// take answer: no thread of the store's begins where the kernel has none for
+/// its first memory, which ends the process. The store does without the
+/// thread, or is refused.
 #[test]
 fn a_thread_the_kernel_has_no_mappings_for_is_refused_and_ends_no_process() {
     if let Ok(what) = std::env::var(CHILD) {

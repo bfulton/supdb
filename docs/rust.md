@@ -267,7 +267,8 @@ library's to take.
 
 A store grows by adding partitions of `Options::partition_bytes`, 64 MiB by
 default. At rest each takes two of the process's memory mappings, four under a
-cipher, and one more while it has a second layout. A flush whose keys fall in
+cipher, and one more while it has a second layout; and the process keeps
+seventeen for the starts of its stores' threads. A flush whose keys fall in
 every partition holds about eight a partition at its peak, or twelve under a
 cipher. So by arithmetic Linux's default of 65,530 a process
 (`vm.max_map_count`) stops such a flush near 500 GiB, or 340 GiB under a cipher.

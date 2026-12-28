@@ -11581,6 +11581,56 @@ fn a_thread_by_another_name_is_found() {
     }
 }
 
+/// The asks of the standard library for this thread's name, by file and line,
+/// which it answers with none on a thread of the store's: a test that asks it
+/// whether it is on one is told no and passes. The system's name is
+/// `common::panics::on`'s.
+fn names_asked(src: &BTreeMap<String, String>) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    for (f, text) in src {
+        let (s, line_of) = joined(&regions(text), true);
+        let code: Vec<(usize, char)> = s.iter().copied().enumerate().collect();
+        let code: Vec<_> = code
+            .into_iter()
+            .filter(|(_, c)| !c.is_whitespace())
+            .collect();
+        let ask: Vec<char> = "thread::current().name()".chars().collect();
+        for w in code.windows(ask.len()) {
+            if w.iter().map(|(_, c)| c).eq(&ask) {
+                out.push((f.clone(), line_of[w[0].0] + 1));
+            }
+        }
+    }
+    out
+}
+
+/// The files that ask it of a thread the standard library made.
+const NAMES_ASKED: &[&str] = &[
+    // Of a thread a test made and named.
+    "src/db/handle.rs",
+    "tests/durable.rs",
+    // The one that asks the system next.
+    "src/db/tests/panics.rs",
+];
+
+#[test]
+fn no_test_asks_the_standard_library_for_a_stores_threads_name() {
+    let mut src = source_files(&root());
+    src.extend(test_sources(&root()));
+    let asked = names_asked(&src);
+    for f in NAMES_ASKED {
+        assert!(asked.iter().any(|(a, _)| a == f), "{f} asks no name");
+    }
+    let past: Vec<_> = asked
+        .iter()
+        .filter(|(f, _)| !NAMES_ASKED.contains(&&**f))
+        .collect();
+    assert!(past.is_empty(), "ask `common::panics::on`: {past:?}");
+    let of = "fn planted() {\n    let _ = std::thread::current()\n        .name();\n}\n";
+    src.insert("tests/planted.rs".into(), of.into());
+    assert!(names_asked(&src).contains(&("tests/planted.rs".into(), 2)));
+}
+
 /// Every test binary has the watch for panics on the store's threads,
 /// which comes with `tests/common`.
 #[test]
