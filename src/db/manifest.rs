@@ -2071,11 +2071,13 @@ pub(super) fn manifest_read_all(dir: &Path) -> Result<(Vec<Manifest>, [Option<va
         }
         match manifest_open(dir, &buf) {
             Ok(m) => valid.push(Manifest { slot: i, ..m }),
-            // A newer release's slot beside an older one is not a torn
-            // write: the older slot is the state before the newer
-            // release's publish, and taking it would be a misread.
-            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => return Err(e),
-            Err(e) => torn = Some(e),
+            // Torn only by what its bytes say, each such refusal of kind
+            // `InvalidData`. A newer release's slot beside an older one is
+            // not a torn write: the older slot is the state before the newer
+            // release's publish, and taking it would be a misread. Nor is one
+            // whose cipher gave no answer.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => torn = Some(e),
+            Err(e) => return Err(e),
         }
     }
     valid.sort_by_key(|m| std::cmp::Reverse(m.seq));

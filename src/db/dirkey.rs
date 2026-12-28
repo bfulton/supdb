@@ -758,6 +758,7 @@ mod sys {
 /// What the kernel says of the directory at `dir`.
 pub fn state(dir: impl AsRef<Path>) -> crate::Result<DirState> {
     let dir = dir.as_ref();
+    super::vault::takes_name(dir)?;
     sys::state(dir)
 }
 
@@ -784,6 +785,7 @@ pub fn state(dir: impl AsRef<Path>) -> crate::Result<DirState> {
 /// last has closed.
 pub fn lock(dir: impl AsRef<Path>, key: &DirKey) -> crate::Result<bool> {
     let dir = dir.as_ref();
+    super::vault::takes_name(dir)?;
     sys::lock(dir, key)
 }
 

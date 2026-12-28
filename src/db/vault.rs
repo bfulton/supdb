@@ -257,6 +257,8 @@ use super::pager::Pager;
 pub use super::pager::PagerCounts;
 #[cfg(feature = "cipher")]
 use super::pager::PlainBuf;
+#[cfg(feature = "cipher")]
+use super::pager::Seen;
 use super::pager::{self, SecretAead};
 #[cfg(feature = "cipher")]
 use crate::bytes::Paging;
@@ -420,7 +422,8 @@ impl StoreCipher {
     /// group's limit or the machine's) less what the process itself
     /// holds, less a margin, read again as the store runs, shared between
     /// the stores of the process that follow it, and sixty-four mebibytes
-    /// at least; or, where the caller states the memory
+    /// at least, or an eighth of the limit where that is less; or, where the
+    /// caller states the memory
     /// (`Options::memory_budget`), what that leaves beside the store's
     /// tables and its block cache's share. Plaintext the store holds is memory the kernel cannot
     /// take back, where a store in the clear's page cache gives way to
@@ -902,27 +905,6 @@ impl Nonces {
     }
 }
 
-/// What `write`, which encrypts under the caller's cipher, answers, with a
-/// panic of that cipher (`Aead::encrypt`) the failure of what was to be
-/// written: it has no other way to say one, and an unwind through a commit
-/// would pass every step that takes a failed write back (`Wal::put_back`),
-/// leaving the batch it closed at the head of the next commit's, whose
-/// checksum no replay then finds.
-#[cfg(feature = "cipher")]
-fn caught<T>(write: impl FnOnce() -> Result<T>) -> Result<T> {
-    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(write));
-    ran.unwrap_or_else(|p| {
-        let why = p
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| p.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "a panic".to_string());
-        Err(Error::other(format!(
-            "the store's cipher panicked as it encrypted: {why}"
-        )))
-    })
-}
-
 /// `plain` sealed under `aead`: `nonce | ciphertext | tag`.
 #[cfg(feature = "cipher")]
 fn seal(aead: &DynAead, nonce: [u8; NONCE], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
@@ -930,24 +912,31 @@ fn seal(aead: &DynAead, nonce: [u8; NONCE], aad: &[u8], plain: &[u8]) -> Result<
     let mut out = crypt::Wiped(Vec::with_capacity(NONCE + plain.len() + TAG));
     out.0.extend_from_slice(&nonce);
     out.0.extend_from_slice(plain);
-    let tag = caught(|| Ok(aead.encrypt(&nonce, aad, &mut out.0[NONCE..])))?;
+    let tag = pager::caught("encrypted", || {
+        Ok(aead.encrypt(&nonce, aad, &mut out.0[NONCE..]))
+    })?;
     out.0.extend_from_slice(&tag);
     Ok(std::mem::take(&mut out.0))
 }
 
 /// What `seal` sealed, or nothing where the tag does not hold: zeroed
 /// where it is dropped, since what is sealed is keys, and a manifest that
-/// names the store's files by their fences.
+/// names the store's files by their fences. A cipher that panics says
+/// neither, and is an error.
 #[cfg(feature = "cipher")]
-fn unseal(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Option<crypt::Wiped> {
-    let body = sealed.len().checked_sub(NONCE + TAG)?;
+fn unseal(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Result<Option<crypt::Wiped>> {
+    let Some(body) = sealed.len().checked_sub(NONCE + TAG) else {
+        return Ok(None);
+    };
     let nonce: [u8; NONCE] = sealed[..NONCE].try_into().unwrap();
     let tag: [u8; TAG] = sealed[NONCE + body..].try_into().unwrap();
     // Whatever the cipher leaves there on a failure is nobody's to see,
     // and goes zeroed with it.
     let mut plain = crypt::Wiped(sealed[NONCE..NONCE + body].to_vec());
-    aead.decrypt(&nonce, aad, &mut plain.0, &tag)
-        .then_some(plain)
+    let holds = pager::caught("decrypted", || {
+        Ok(aead.decrypt(&nonce, aad, &mut plain.0, &tag))
+    })?;
+    Ok(holds.then_some(plain))
 }
 
 /// The key `seal` sealed, or nothing where the tag does not hold or what
@@ -965,9 +954,10 @@ fn unseal_key(aead: &DynAead, aad: &[u8], sealed: &[u8]) -> Result<Option<Key>> 
     // else; a key that does not open drops there, zeroed.
     let mut key = Key::zeroed()?;
     key.0.copy_from_slice(&sealed[NONCE..NONCE + KEY]);
-    Ok(aead
-        .decrypt(&nonce, aad, &mut key.0[..], &tag)
-        .then_some(key))
+    let holds = pager::caught("decrypted", || {
+        Ok(aead.decrypt(&nonce, aad, &mut key.0[..], &tag))
+    })?;
+    Ok(holds.then_some(key))
 }
 
 // ---------------------------------------------------------------- marker --
@@ -1111,9 +1101,10 @@ pub fn store_id(dir: impl AsRef<Path>) -> crate::Result<Option<[u8; 16]>> {
 /// where it could not answer, in words that name the step.
 fn marker_unwrap(m: &Marker, under: &DynWrap) -> Result<Key> {
     let mut key = Key::zeroed()?;
-    let opened = under
-        .unwrap(&m.wrap, &m.head, &mut key.0[..])
-        .map_err(|e| step_failed("could not unwrap the store's key", e))?;
+    let opened = pager::caught("unwrapped the store's key", || {
+        under.unwrap(&m.wrap, &m.head, &mut key.0[..])
+    })
+    .map_err(|e| step_failed("could not unwrap the store's key", e))?;
     pager::secret::scrub_stack();
     if !opened {
         return Err(Error::new(
@@ -1141,9 +1132,8 @@ fn marker_bytes(
     step: &str,
 ) -> Result<Vec<u8>> {
     let head = marker_head(cipher.key_id, store_id, bound);
-    let wrap = cipher
-        .master()?
-        .wrap(&key.0[..], &head)
+    let master = cipher.master()?;
+    let wrap = pager::caught("wrapped the store's key", || master.wrap(&key.0[..], &head))
         .map_err(|e| step_failed(step, e))?;
     pager::secret::scrub_stack();
     if wrap.is_empty() || wrap.len() > MARKER_WRAP_MAX {
@@ -2032,19 +2022,28 @@ struct PlatformRoom(Option<StoreRoom>, Arc<Coming>);
 
 #[cfg(feature = "cipher")]
 impl super::pager::Room for PlatformRoom {
-    fn read(&self, held: u64) -> Option<u64> {
-        let room = match &self.0 {
-            Some((_, room)) => room(held)?,
-            None => PlatformRoom::platform(held)?,
+    fn read(&self, who: &Pager, within: std::time::Duration) -> Option<Seen> {
+        // Before what is coming is read, so that a file announced between
+        // the two is taken off twice until the next reading and never not.
+        let said = self.1.said.load(Ordering::Relaxed);
+        let mut seen = match &self.0 {
+            Some((_, room)) => Seen {
+                at: std::time::Instant::now(),
+                claimed: 0,
+                room: room(who.held())?,
+            },
+            None => READINGS.share(who, within, &mut PlatformRoom::platform)?,
         };
+        seen.claimed = seen.claimed.saturating_add(said);
         // Less what this store's own writers have said is coming: each
         // store's off its own share.
-        Some(room.saturating_sub(self.1.bytes()))
+        seen.room = seen.room.saturating_sub(self.1.bytes());
+        Some(seen)
     }
     fn floor(&self) -> u64 {
         match &self.0 {
             Some((least, _)) => *least,
-            None => ROOM_FLOOR,
+            None => room_floor(PLATFORM_LIMIT.load(Ordering::Relaxed)),
         }
     }
     /// What the cache gives way to at once: this store's announcements,
@@ -2064,32 +2063,150 @@ impl super::pager::Room for PlatformRoom {
 
 #[cfg(feature = "cipher")]
 impl PlatformRoom {
-    /// The platform's room for a store that holds `held`.
+    /// The platform read now, for the caches `followers` lists, or for
+    /// `who` alone where none is registered: a store reads its room before
+    /// it is.
     #[cfg(feature = "cipher")]
-    fn platform(held: u64) -> Option<u64> {
-        // The platform's room is the process's, and every store of the
-        // process that follows it takes an equal share of what is left of
-        // it: what the store holds, and its share of how much more the
-        // process may hold, or less by its share of what has to go.
-        let (mut all, mut sharing) = (0u64, 0i64);
-        for p in followers() {
-            all += p.held();
-            sharing += 1;
-        }
-        // A store reads its room before it is registered: itself alone.
-        let (all, sharing) = if sharing == 0 {
-            (held, 1)
-        } else {
-            (all, sharing)
+    fn platform(who: &Pager) -> Option<Taken> {
+        let (at, claimed) = (std::time::Instant::now(), super::zfile::buffers_mapped());
+        let caches = followers();
+        let held: Vec<_> = caches
+            .iter()
+            .map(|p| (Arc::downgrade(p), p.held()))
+            .collect();
+        let all = match held.is_empty() {
+            true => who.held(),
+            false => held.iter().map(|&(_, h)| h).sum(),
         };
-        let slack = super::zfile::unreclaimable_slack(all)?;
-        let room = i64::try_from(held)
-            .unwrap_or(i64::MAX)
-            .saturating_add(slack / sharing);
+        let (slack, limit) = super::zfile::unreclaimable_slack(all)?;
+        PLATFORM_LIMIT.store(limit, Ordering::Relaxed);
+        PLATFORM_ROOMS.fetch_add(1, Ordering::Relaxed);
         if room_traced() {
             trace_room(slack);
         }
-        Some(u64::try_from(room).unwrap_or(0))
+        let r = Reading {
+            at,
+            claimed,
+            slack,
+            held,
+        };
+        Some((r, caches))
+    }
+}
+
+/// The readings of the platform's room taken by this process.
+#[cfg(feature = "cipher")]
+static PLATFORM_ROOMS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "cipher")]
+pub(crate) fn platform_rooms() -> u64 {
+    PLATFORM_ROOMS.load(Ordering::Relaxed)
+}
+
+/// One reading of the platform's room, which is the process's, with what
+/// each cache that follows it held then.
+#[cfg(feature = "cipher")]
+struct Reading {
+    at: std::time::Instant,
+    /// The buffers the process had mapped (`Room::claimed`).
+    claimed: u64,
+    /// How much more the process might hold (`zfile::unreclaimable_slack`).
+    slack: i64,
+    held: Vec<(std::sync::Weak<Pager>, u64)>,
+}
+
+#[cfg(feature = "cipher")]
+impl Reading {
+    /// What the reading leaves a cache that held `held` at it: every cache
+    /// that follows the platform's room takes an equal share of what is left
+    /// of it, so what the cache held, and its share of how much more the
+    /// process might hold, or less by its share of what had to go.
+    fn leaves(&self, held: u64) -> Seen {
+        let sharing = i64::try_from(self.held.len()).unwrap_or(i64::MAX).max(1);
+        let room = i64::try_from(held)
+            .unwrap_or(i64::MAX)
+            .saturating_add(self.slack / sharing);
+        Seen {
+            room: u64::try_from(room).unwrap_or(0),
+            at: self.at,
+            claimed: self.claimed,
+        }
+    }
+}
+
+/// A reading, and the caches that followed the room when it was taken.
+#[cfg(feature = "cipher")]
+type Taken = (Reading, Vec<Arc<Pager>>);
+
+/// The last reading of the platform's room, for every cache of the process
+/// that follows it. A reading is of every such cache, so one for each cache
+/// each time would cost a process the square of its stores; and each cache still
+/// comes for its own, and takes no other's word that the room has moved.
+///
+/// The lock is held to look and to keep, never while the platform is read: a
+/// reading waits for the lists it is taken of, and a `fork` takes this lock
+/// before those (`hold_registered`).
+#[cfg(feature = "cipher")]
+struct Readings(Mutex<Last>);
+
+#[cfg(feature = "cipher")]
+struct Last {
+    reading: Option<Reading>,
+    /// When the reading being taken was begun; none where none is.
+    begun: Option<std::time::Instant>,
+}
+
+#[cfg(feature = "cipher")]
+static READINGS: Readings = Readings::new();
+
+#[cfg(feature = "cipher")]
+impl Readings {
+    const fn new() -> Readings {
+        Readings(Mutex::new(Last {
+            reading: None,
+            begun: None,
+        }))
+    }
+
+    /// What the last reading leaves the cache `who`, where it is less than
+    /// `within` old and counted the cache, and what a new one by `read` does
+    /// otherwise. A cache that comes while another's reading is taken has
+    /// the last one still, less than twice `within` old: each that came
+    /// would take one of its own. A reading begun `within` ago is waited on
+    /// no more, as whoever began it may have ended without it.
+    fn share(
+        &self,
+        who: &Pager,
+        within: std::time::Duration,
+        read: &mut dyn FnMut(&Pager) -> Option<Taken>,
+    ) -> Option<Seen> {
+        // A cache is known by its place, which a `Weak` to it keeps from
+        // being another's.
+        let counted = |r: &Reading| {
+            let at = r.held.iter().find(|(p, _)| std::ptr::eq(p.as_ptr(), who));
+            at.map(|&(_, held)| r.leaves(held))
+        };
+        let mut last = lock(&self.0);
+        let begun = last.begun.is_some_and(|b| b.elapsed() < within);
+        let old = within.saturating_mul(1 + u32::from(begun));
+        let young = last.reading.as_ref().filter(|r| r.at.elapsed() < old);
+        if let Some(seen) = young.and_then(counted) {
+            return Some(seen);
+        }
+        last.begun = Some(std::time::Instant::now());
+        drop(last);
+        let taken = read(who);
+        let mut last = lock(&self.0);
+        last.begun = None;
+        // The caches are let go of past the lock: one may be the last hold
+        // on its cache, whose evictor may be waiting here.
+        let (r, _caches) = taken?;
+        let seen = counted(&r).unwrap_or_else(|| r.leaves(who.held()));
+        if last.reading.as_ref().is_none_or(|l| l.at <= r.at) {
+            last.reading = Some(r);
+        }
+        drop(last);
+        Some(seen)
     }
 }
 
@@ -2259,9 +2376,17 @@ fn trace_room(slack: i64) {
 }
 
 /// The least a cache that follows the platform's room is given: sixty-four
-/// mebibytes.
+/// mebibytes, or an eighth of the limit where that is less. A least the
+/// limit does not hold beside the tables and a merge's output is one the
+/// cache keeps while the process is killed for it.
 #[cfg(feature = "cipher")]
-const ROOM_FLOOR: u64 = 64 << 20;
+fn room_floor(limit: u64) -> u64 {
+    (64 << 20).min(limit / 8)
+}
+
+/// The limit the platform's room was last read under (`room_floor`).
+#[cfg(feature = "cipher")]
+static PLATFORM_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -2294,17 +2419,23 @@ pub(crate) struct Registered(
     MutexGuard<'static, Vec<VaultArc>>,
     MutexGuard<'static, Vec<Arc<One>>>,
     #[cfg(feature = "cipher")] MutexGuard<'static, Vec<std::sync::Weak<Pager>>>,
+    #[cfg(feature = "cipher")] MutexGuard<'static, Last>,
 );
 
-/// The lists held, `LEFT` behind `REGISTRY`, as whoever takes both does. No
+/// The lists held, `LEFT` behind `REGISTRY`, as whoever takes both does, and
+/// both behind the last reading of the room. No
 /// thread that holds one waits for `db::forked`'s list of the stores open,
 /// which is taken before them.
 pub(crate) fn hold_registered() -> Registered {
+    #[cfg(feature = "cipher")]
+    let reading = lock(&READINGS.0);
     Registered(
         lock(&REGISTRY),
         lock(&ONES),
         #[cfg(feature = "cipher")]
         lock(&LEFT),
+        #[cfg(feature = "cipher")]
+        reading,
     )
 }
 
@@ -2328,6 +2459,8 @@ impl Registered {
             #[cfg(feature = "cipher")]
             self.2.set_len(0);
         }
+        #[cfg(feature = "cipher")]
+        std::mem::forget((self.3.reading.take(), self.3.begun.take()));
         VAULTS.store(0, Ordering::Release);
     }
 }
@@ -3311,7 +3444,7 @@ impl Vault {
             return Ok(None);
         };
         let aead = self.sealer(salt.try_into().unwrap())?;
-        Ok(unseal(&*aead, aad, &sealed[SALT..]))
+        unseal(&*aead, aad, &sealed[SALT..])
     }
 
     /// A key wrapped under the store's, bound to what it is the key of.
@@ -4644,7 +4777,7 @@ impl Vault {
             .get(SLOT_HEAD..SLOT_HEAD + len)
             .ok_or_else(|| refused("manifest is truncated"))?;
         let body = if v1 {
-            unseal(self.store_v2()?, &slot_aad(seq), sealed)
+            unseal(self.store_v2()?, &slot_aad(seq), sealed)?
         } else {
             self.unseal_store(&slot_aad(seq), sealed)?
         }
@@ -5383,7 +5516,7 @@ impl LogCipher {
         out.extend_from_slice(&nonce);
         out.extend_from_slice(plain);
         let (aad, n) = self.aad(at, len, &self.last);
-        let tag = caught(|| {
+        let tag = pager::caught("encrypted", || {
             Ok(self
                 .aead
                 .encrypt(&nonce, &aad[..n], &mut out[RECORD_HEAD..]))
@@ -5407,28 +5540,34 @@ impl LogCipher {
         from: usize,
         after: Link,
         plain: &mut PlainBuf,
-    ) -> Opened {
+    ) -> Result<Opened> {
         let mut o = Opened {
             ends: Vec::new(),
             stop: from,
             tag: after,
             last: None,
         };
-        self.open_on_from(file, &mut o, plain);
-        o
+        self.open_on_from(file, &mut o, plain)?;
+        Ok(o)
     }
 
     /// `open_records`' walk gone on from `o.stop`, `o` extended to where
     /// it ends.
-    fn open_on_from(&self, file: &LogStream<'_>, o: &mut Opened, plain: &mut PlainBuf) {
+    fn open_on_from(
+        &self,
+        file: &LogStream<'_>,
+        o: &mut Opened,
+        plain: &mut PlainBuf,
+    ) -> Result<()> {
         let mut p = o.stop;
-        while let Some(end) = self.open_record(file, p, &o.tag, plain) {
+        while let Some(end) = self.open_record(file, p, &o.tag, plain)? {
             o.ends.push((plain.len(), end as u64));
             o.last = Some(p);
             o.tag = file.tag_before(end);
             p = end;
         }
         o.stop = p;
+        Ok(())
     }
 
     /// Whether the file's records, walked from its first at `head`, reach
@@ -5443,11 +5582,11 @@ impl LogCipher {
         head: usize,
         at: usize,
         header: &[u8],
-    ) -> (bool, PlainBuf) {
-        let mut plain = PlainBuf::with(header, header.len() + file.len());
+    ) -> Result<(bool, PlainBuf)> {
+        let mut plain = PlainBuf::with(header, header.len() + file.len())?;
         let after = self.link.unwrap_or(NO_LINK);
-        let stop = self.open_records(file, head, after, &mut plain).stop;
-        (stop >= at, plain)
+        let stop = self.open_records(file, head, after, &mut plain)?.stop;
+        Ok((stop >= at, plain))
     }
 
     /// Past the record `o` ended at, the first record of this file's
@@ -5475,7 +5614,7 @@ impl LogCipher {
                     o.last = Some(end - TAG - (plain.len() - at) - RECORD_HEAD);
                     o.stop = end;
                     o.tag = file.tag_before(end);
-                    self.open_on_from(file, o, plain);
+                    self.open_on_from(file, o, plain)?;
                     return Ok(true);
                 }
                 Some(false) => break,
@@ -5499,20 +5638,25 @@ impl LogCipher {
         p: usize,
         prev: &Link,
         plain: &mut PlainBuf,
-    ) -> Option<usize> {
-        let end = record_end(file, p)?;
+    ) -> Result<Option<usize>> {
+        let Some(end) = record_end(file, p) else {
+            return Ok(None);
+        };
         let body = p + RECORD_HEAD;
         let len = (end - TAG - body) as u32;
         let nonce: [u8; NONCE] = file.get(p + 4);
         let tag: [u8; TAG] = file.get(end - TAG);
         let at = plain.len();
+        plain.reserve(end - TAG - body)?;
         file.extend(body, end - TAG, &mut |b| plain.extend_from_slice(b));
         let (aad, n) = self.aad(p as u64, len, prev);
-        if !self.aead.decrypt(&nonce, &aad[..n], &mut plain[at..], &tag) {
+        let holds = pager::caught("decrypted", || {
+            Ok(self.aead.decrypt(&nonce, &aad[..n], &mut plain[at..], &tag))
+        });
+        if !matches!(holds, Ok(true)) {
             plain.truncate(at);
-            return None;
         }
-        Some(end)
+        Ok(holds?.then_some(end))
     }
 
     /// The first record at `p` or past it, along the chain the lengths
@@ -5529,7 +5673,7 @@ impl LogCipher {
     ) -> Result<Option<usize>> {
         while let Some(e) = record_end(file, p) {
             spend(e - p)?;
-            if self.open_record(file, p, &NO_LINK, plain).is_some() {
+            if self.open_record(file, p, &NO_LINK, plain)?.is_some() {
                 return Ok(Some(e));
             }
             p = e;
@@ -5633,7 +5777,7 @@ impl LogCipher {
             {
                 if let Some(e) = record_end(&flat, q) {
                     spend(e - q)?;
-                    if self.open_record(&flat, q, &NO_LINK, plain).is_some() {
+                    if self.open_record(&flat, q, &NO_LINK, plain)?.is_some() {
                         #[cfg(test)]
                         LOOK_TOOK.with(|t| t.borrow_mut().push(q));
                         return Ok(Some(e));
@@ -5668,7 +5812,7 @@ impl LogCipher {
                 if c == next || (c > after && &file[q + 4..q + 12] == prefix) {
                     if let Some(e) = record_end(flat, q) {
                         spend(e - q)?;
-                        if self.open_record(flat, q, &NO_LINK, plain).is_some() {
+                        if self.open_record(flat, q, &NO_LINK, plain)?.is_some() {
                             LOOK_TOOK.with(|t| t.borrow_mut().push(q));
                             return Ok(Some(e));
                         }
@@ -7703,6 +7847,21 @@ fn copy_synced_at(from: &Path, to: &Path) -> Result<u64> {
             ErrorKind::Unsupported,
             "a copy of a file of a store under a cipher",
         )),
+    }
+}
+
+/// Whether the system takes `path` for a name at all, asked of a path a
+/// caller gives before anything is made under it: its refusal of one too
+/// long, in words. What stands there, or that nothing does, is not said.
+/// The door's own calls take a name of the engine's, which it keeps within
+/// what a directory holds (`behind`).
+pub(crate) fn takes_name(path: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if crate::error::raw_code(&e) == Some(libc::ENAMETOOLONG) => {
+            let words = format!("{} is too long a name for the system: {e}", path.display());
+            Err(reworded(&e, words))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -10749,7 +10908,8 @@ pub(crate) mod tests {
         coming.expect(&mem, 1 << 30);
         let own = cipher(7).within(stated()).room;
         let room = PlatformRoom(own, coming);
-        assert_eq!((room.read(8), room.floor()), (Some(0), 3 << 20));
+        let read = room.read(&Pager::new(0), std::time::Duration::ZERO);
+        assert_eq!((read.map(|s| s.room), room.floor()), (Some(0), 3 << 20));
         assert!(cipher(7).cache_bytes(1).within(stated()).room.is_none());
         let given = cipher(7).cache_room(|_| None).within(stated()).room;
         assert_eq!(given.map(|(least, _)| least), Some(0));
@@ -10796,6 +10956,140 @@ pub(crate) mod tests {
         }
     }
 
+    /// The least of a cache that follows the platform's room is a share of a
+    /// small limit, of the one its room was last read under.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn the_least_of_a_following_cache_is_a_share_of_a_small_limit() {
+        use super::super::pager::Room;
+        const MIB: u64 = 1 << 20;
+        for (limit, least) in [(192, 24), (256, 32), (512, 64), (4096, 64)] {
+            assert_eq!(room_floor(limit * MIB), least * MIB, "{limit} MiB");
+        }
+        let room = PlatformRoom(None, Arc::default());
+        assert!(room
+            .read(&Pager::new(0), std::time::Duration::ZERO)
+            .is_some());
+        let limit = PLATFORM_LIMIT.load(Ordering::Relaxed);
+        assert_ne!(limit, u64::MAX, "a reading that left no limit");
+        assert_eq!(room.floor(), room_floor(limit));
+    }
+
+    /// No child is forked while the last reading of the room is held: its copy
+    /// of the lock would be held for good, and the store it opens reads its
+    /// room.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_fork_waits_for_the_last_reading_of_the_room() {
+        let held = hold_registered();
+        assert!(READINGS.0.try_lock().is_err(), "the child's copy held");
+        drop(held);
+    }
+
+    /// One reading of the platform serves each cache it counted that comes
+    /// while it is young, as of when it was taken: what the cache held then
+    /// and its share of the slack, the time its next is due by, and what the
+    /// process had claimed. A cache it did not count, and one it is too old
+    /// for, has one taken; where the platform says nothing the last stands.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn a_reading_of_the_room_serves_every_cache_it_counted_while_it_is_young() {
+        use std::time::{Duration, Instant};
+        const HOUR: Duration = Duration::from_secs(3600);
+        let caches = [Pager::new(0), Pager::new(0), Pager::new(0)];
+        let born = Instant::now();
+        let taken = std::cell::Cell::new(0u64);
+        // The nth reading, of the first two caches, taken an hour since.
+        let mut read = |_: &Pager| {
+            let n = taken.get() + 1;
+            taken.set(n);
+            let r = Reading {
+                at: born - HOUR,
+                claimed: 100 * n,
+                slack: -20,
+                held: vec![
+                    (Arc::downgrade(&caches[0]), 1000 * n),
+                    (Arc::downgrade(&caches[1]), 5),
+                ],
+            };
+            Some((r, Vec::new()))
+        };
+        let says = |room, n: u64| {
+            let (at, claimed) = (born - HOUR, 100 * n);
+            Some(Seen { room, at, claimed })
+        };
+        let all = Readings::new();
+        let mut ask = |i: usize, within| all.share(&caches[i], within, &mut read);
+        assert_eq!(ask(0, 9 * HOUR), says(990, 1));
+        assert_eq!(ask(0, 9 * HOUR), says(990, 1), "the same, and none taken");
+        assert_eq!(
+            ask(1, 9 * HOUR),
+            says(0, 1),
+            "the other's, no less than none"
+        );
+        assert_eq!(taken.get(), 1);
+        assert_eq!(ask(1, HOUR), says(0, 2), "too old for one that asks sooner");
+        assert_eq!(ask(0, 9 * HOUR), says(1990, 2), "which serves the first");
+        assert_eq!(ask(2, 9 * HOUR), says(0, 3), "one no reading counted");
+        assert_eq!(taken.get(), 3);
+        let none = &mut |_: &Pager| None;
+        assert_eq!(all.share(&caches[0], HOUR, none), None);
+        assert_eq!(all.share(&caches[0], 9 * HOUR, none), says(2990, 3));
+        caches.iter().for_each(|p| p.stop());
+    }
+
+    /// While a reading is taken nobody waits for it: a cache the last one
+    /// counted has the last, less than twice as old as it asks, one it did
+    /// not count takes its own, and the lock is free to a `fork`. The later
+    /// of two is kept; and one begun too long ago is not waited on.
+    #[test]
+    #[cfg(feature = "cipher")]
+    fn nobody_waits_for_a_reading_of_the_room_being_taken() {
+        use std::time::{Duration, Instant};
+        const HOUR: Duration = Duration::from_secs(3600);
+        let caches = [Pager::new(0), Pager::new(0)];
+        let born = Instant::now();
+        // A reading of the first cache alone, taken `ago`.
+        let of = |ago: Duration, held: u64| {
+            let r = Reading {
+                at: born - ago,
+                claimed: 0,
+                slack: 0,
+                held: vec![(Arc::downgrade(&caches[0]), held)],
+            };
+            Some((r, Vec::new()))
+        };
+        let room = |s: Option<Seen>| s.map(|s| s.room);
+        let none = &mut |_: &Pager| -> Option<Taken> { panic!("a reading taken") };
+        let all = Readings::new();
+        let first = all.share(&caches[0], HOUR, &mut |_| of(3 * HOUR, 1));
+        assert_eq!(room(first), Some(1));
+        let mut inside = |_: &Pager| {
+            assert!(all.0.try_lock().is_ok(), "the lock held over a reading");
+            assert_eq!(room(all.share(&caches[0], 2 * HOUR, none)), Some(1));
+            // Three hours are more than twice one: too old even so. Its own
+            // reading, the later, is the one kept.
+            let own = all.share(&caches[0], HOUR, &mut |_| of(HOUR, 2));
+            assert_eq!(room(own), Some(2));
+            of(2 * HOUR, 3)
+        };
+        let outer = all.share(&caches[0], 2 * HOUR, &mut inside);
+        assert_eq!(room(outer), Some(3), "whoever took it has its own");
+        assert_eq!(room(all.share(&caches[0], 2 * HOUR, none)), Some(2));
+        // None is being taken any more, so one as old as it asks is too old.
+        let next = all.share(&caches[0], HOUR, &mut |_| of(HOUR, 4));
+        assert_eq!(room(next), Some(4));
+        // Begun by one that ended without it.
+        lock(&all.0).begun = Some(born - HOUR);
+        let next = all.share(&caches[0], HOUR, &mut |_| of(HOUR, 5));
+        assert_eq!(room(next), Some(5));
+        // And a cache the last did not count takes its own beside another's.
+        lock(&all.0).begun = Some(Instant::now());
+        let own = all.share(&caches[1], 2 * HOUR, &mut |_| of(HOUR, 6));
+        assert_eq!(room(own), Some(0));
+        caches.iter().for_each(|p| p.stop());
+    }
+
     /// A room gives way at once to what its store announces: the bytes
     /// said, every one ever, are what the cache's budget is lowered by
     /// between two readings (`Room::claimed`), a test's room carrying its
@@ -10809,12 +11103,18 @@ pub(crate) mod tests {
         let mem = Arc::new(Descriptor::new(memfile().unwrap()));
         let fixed: StoreRoom = (7 << 20, Arc::new(|_| Some(1 << 30)));
         let room = PlatformRoom(Some(fixed), coming.clone());
+        let who = Pager::new(0);
+        let read = || {
+            let seen = room.read(&who, std::time::Duration::ZERO)?;
+            assert_eq!(seen.claimed, room.claimed());
+            Some(seen.room)
+        };
         assert_eq!(room.floor(), 7 << 20, "the room's own least");
         assert_eq!(room.claimed(), 0);
-        assert_eq!(room.read(0), Some(1 << 30));
+        assert_eq!(read(), Some(1 << 30));
         coming.expect(&mem, 5 << 20);
         assert_eq!(room.claimed(), 5 << 20);
-        assert_eq!(room.read(0), Some((1 << 30) - (5 << 20)));
+        assert_eq!(read(), Some((1 << 30) - (5 << 20)));
         // Beside the platform's room: over a room with nothing announced
         // by exactly what was, read where the buffers stood still.
         let (plat, bare) = (
@@ -10839,7 +11139,7 @@ pub(crate) mod tests {
         // The file gone, nothing is coming, and what was said was said.
         drop(mem);
         assert_eq!(coming.bytes(), 0);
-        assert_eq!(room.read(0), Some(1 << 30));
+        assert_eq!(read(), Some(1 << 30));
         assert_eq!(room.claimed(), 5 << 20);
     }
 
@@ -11548,6 +11848,10 @@ pub(crate) mod tests {
             ends.push(file.len() as u64);
         }
         assert!(!holds(&file, b"second"));
+        // And one longer than a page, for the buffers that grow.
+        let long = vec![3u8; 3 * crate::bytes::os_page_size()];
+        log.seal_into(file.len() as u64, &long, &mut rec).unwrap();
+        let grown = [&file[..], &rec[..]].concat();
         let log = v
             .log_resume(4, 5, 4, Some([7; TAG]), wrapped.bytes())
             .unwrap()
@@ -11559,27 +11863,40 @@ pub(crate) mod tests {
             Some(4),
             "the key wrapped as of the chained kind"
         );
-        let mut plain = PlainBuf::with(b"HEAD", 0);
+        let mut plain = PlainBuf::with(b"HEAD", 0).unwrap();
         let got = log
             .open_records(&LogStream::whole(&file), 68, [7; TAG], &mut plain)
+            .unwrap()
             .ends;
         assert_eq!(&*plain, b"HEADfirst batchthe second, longer batch3");
         assert_eq!(got, vec![(15, ends[0]), (39, ends[1]), (40, ends[2])]);
+        // A buffer refused as it is first mapped, and as it grows past a
+        // page: an error, and not the log's end.
+        for nth in [1, 2] {
+            let mut plain = PlainBuf::with(&[], 0).unwrap();
+            pager::REFUSE_PLAIN.set(nth);
+            let got = log.open_records(&LogStream::whole(&grown), 68, [7; TAG], &mut plain);
+            assert_eq!(pager::REFUSE_PLAIN.replace(0), 0, "the premise: a mapping");
+            let e = got.err().expect("the end of the log");
+            assert_eq!(e.kind(), ErrorKind::OutOfMemory, "{e}");
+        }
         // Any byte of the second record changed: the first alone.
         for at in ends[0] as usize..ends[1] as usize {
             let mut bad = file.clone();
             bad[at] ^= 1;
-            let mut plain = PlainBuf::with(&[], 0);
+            let mut plain = PlainBuf::with(&[], 0).unwrap();
             let got = log
                 .open_records(&LogStream::whole(&bad), 68, [7; TAG], &mut plain)
+                .unwrap()
                 .ends;
             assert_eq!((&*plain, got.len()), (&b"first batch"[..], 1), "byte {at}");
         }
         // Cut anywhere: the records whole before the cut.
         for cut in 68..file.len() {
-            let mut plain = PlainBuf::with(&[], 0);
+            let mut plain = PlainBuf::with(&[], 0).unwrap();
             let got = log
                 .open_records(&LogStream::whole(&file[..cut]), 68, [7; TAG], &mut plain)
+                .unwrap()
                 .ends;
             assert_eq!(
                 got.len(),
@@ -11594,8 +11911,9 @@ pub(crate) mod tests {
                 &LogStream::whole(&moved),
                 68,
                 [7; TAG],
-                &mut PlainBuf::with(&[], 0)
+                &mut PlainBuf::with(&[], 0).unwrap()
             )
+            .unwrap()
             .ends
             .is_empty());
         // Another file's cipher, and another file's wrapped key.
@@ -11615,8 +11933,9 @@ pub(crate) mod tests {
                 &LogStream::whole(&file),
                 68,
                 [7; TAG],
-                &mut PlainBuf::with(&[], 0)
+                &mut PlainBuf::with(&[], 0).unwrap()
             )
+            .unwrap()
             .ends
             .is_empty());
         // Zeroes, as a file's unwritten tail reads, are not a record.
@@ -11627,8 +11946,9 @@ pub(crate) mod tests {
                 &LogStream::whole(&zeros),
                 68,
                 [7; TAG],
-                &mut PlainBuf::with(&[], 0)
+                &mut PlainBuf::with(&[], 0).unwrap()
             )
+            .unwrap()
             .ends
             .len(),
             3
@@ -11688,8 +12008,8 @@ pub(crate) mod tests {
             OLD_LOOK.with(|c| c.set(old));
             LOOK_TOOK.with(|t| t.borrow_mut().clear());
             let src = LogStream::whole(f);
-            let mut plain = PlainBuf::with(&[], 0);
-            let mut o = log.open_records(&src, HEAD, NO_LINK, &mut plain);
+            let mut plain = PlainBuf::with(&[], 0).unwrap();
+            let mut o = log.open_records(&src, HEAD, NO_LINK, &mut plain).unwrap();
             while log
                 .open_past(&src, &mut o, &mut |_| Ok(()), &mut plain, |_| Some(true))
                 .unwrap()
@@ -11810,8 +12130,8 @@ pub(crate) mod tests {
         // What each reader opens a file's records to, and what it finds
         // past where they stop, every record found taken.
         let opened = |src: &LogStream<'_>| {
-            let mut plain = PlainBuf::with(&[], 0);
-            let mut o = log.open_records(src, HEAD, NO_LINK, &mut plain);
+            let mut plain = PlainBuf::with(&[], 0).unwrap();
+            let mut o = log.open_records(src, HEAD, NO_LINK, &mut plain).unwrap();
             let first = (plain.to_vec(), o.ends.clone());
             let mut found = 0;
             while log
@@ -12197,8 +12517,10 @@ pub(crate) mod tests {
         let (a, b) = (life(b"one life"), life(b"another!"));
         let third = a.len() - (RECORD_HEAD + 5 + TAG);
         let opened = |file: &[u8]| {
-            let mut plain = PlainBuf::with(&[], file.len());
-            let o = enc.open_records(&LogStream::whole(file), 0, NO_LINK, &mut plain);
+            let mut plain = PlainBuf::with(&[], file.len()).unwrap();
+            let o = enc
+                .open_records(&LogStream::whole(file), 0, NO_LINK, &mut plain)
+                .unwrap();
             (o.stop, plain.to_vec())
         };
         assert_eq!(opened(&b), (b.len(), b"firstanother!third".to_vec()));
@@ -12319,7 +12641,9 @@ pub(crate) mod tests {
             assert!(v.unwrap(b"another", w.bytes()).unwrap().is_none());
         }
         let slot = v.seal_store(b"slot", b"a slot's bytes").unwrap();
-        assert!(unseal(v.store_v2().unwrap(), b"slot", &slot[SALT..]).is_none());
+        assert!(unseal(v.store_v2().unwrap(), b"slot", &slot[SALT..])
+            .unwrap()
+            .is_none());
         assert_eq!(
             v.unseal_store(b"slot", &slot).unwrap().unwrap().0,
             b"a slot's bytes"
