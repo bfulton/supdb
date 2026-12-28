@@ -3256,10 +3256,7 @@ fn a_seal_after_a_failed_form_stands_in_the_room_the_form_was_in() {
             if kept {
                 s.keep_pages();
             }
-            let builds = || {
-                let t = std::thread::current();
-                t.name().is_some_and(|n| n.starts_with("supdb-zbuild"))
-            };
+            let builds = || common::panics::on().is_some_and(|n| n.starts_with("supdb-zbuild"));
             let mut writes = 0;
             s.fault(Box::new(move |w: &str, p: &Path| {
                 if !named(p, "store.one") {
@@ -3464,7 +3461,7 @@ fn a_refused_sync_at_rest_is_kept_and_costs_a_one_file_store_no_commit_at_a_cut(
     // Every look's sync, by the thread that makes it: a seal's and a
     // merge's are on threads of their own.
     s.fault(Box::new(move |w: &str, p: &Path| {
-        let look = std::thread::current().name() == Some("supdb-maint");
+        let look = common::panics::on().as_deref() == Some("supdb-maint");
         (look && w == "fdatasync" && named(p, "store.one")).then_some(libc::EIO)
     }));
     for i in 0..2000 {
@@ -5764,7 +5761,7 @@ fn writes_to(w: &str) -> bool {
 /// Whether this is a merge's thread: a seal's writes an index of the same
 /// name.
 fn on_a_merge() -> bool {
-    std::thread::current().name() == Some("supdb-merge")
+    common::panics::on().as_deref() == Some("supdb-merge")
 }
 
 /// Whether the file at `p`, one a write has just been made to, is an ordered
@@ -8448,7 +8445,7 @@ fn this_thread() -> String {
 
 /// Whether this thread is one an open made and joins.
 fn an_opens_own() -> bool {
-    std::thread::current().name() == Some("supdb-open")
+    common::panics::on().as_deref() == Some("supdb-open")
 }
 
 /// The syncs of the log's files and of the directory in `trail` that

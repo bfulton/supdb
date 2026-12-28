@@ -973,7 +973,7 @@ pub(crate) struct Pager {
     told: Flag,
     woken: Condvar,
     stop: AtomicBool,
-    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    thread: Mutex<Option<crate::bytes::ThreadHandle<()>>>,
     /// The system's refusal to make the evictor's thread, until the store
     /// that would have it asks (`started`).
     refused: Mutex<Option<Error>>,
@@ -1107,16 +1107,13 @@ impl Pager {
         });
         p.set_budget(limit);
         let weak = Arc::downgrade(&p);
-        let builder = std::thread::Builder::new().name("supdb-pager".into());
+        let stack = crate::bytes::THREAD_STACK;
         #[cfg(test)]
-        let builder = match REFUSE_EVICTOR.take() {
-            true => builder.stack_size(usize::MAX / 4),
-            false => builder,
+        let stack = match REFUSE_EVICTOR.take() {
+            true => usize::MAX / 4,
+            false => stack,
         };
-        // As every thread of a store's is (`StoreThread`).
-        let room = crate::bytes::room_for_a_thread();
-        let begin = |room: crate::bytes::ThreadRoom| builder.spawn(room.then(|| Pager::run(weak)));
-        match room.and_then(begin) {
+        match crate::bytes::start_thread("supdb-pager", stack, || Pager::run(weak)) {
             Ok(t) => *lock(&p.thread) = Some(t),
             Err(e) => *lock(&p.refused) = Some(e),
         }
@@ -1246,8 +1243,7 @@ impl Pager {
             return;
         };
         #[cfg(test)]
-        while f.held.load(Ordering::SeqCst) && std::thread::current().name() == Some("supdb-pager")
-        {
+        while f.held.load(Ordering::SeqCst) && crate::bytes::thread_name() == Some("supdb-pager") {
             std::thread::sleep(Duration::from_millis(1));
         }
         let mut at = lock(&f.at);

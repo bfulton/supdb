@@ -265,7 +265,7 @@ pub(super) type PieceRanks = Vec<Option<std::sync::Arc<Vec<u32>>>>;
 /// cover, and the keys written from there on, for the install to splice into
 /// them.
 pub(super) struct Ahead {
-    pub(super) handle: Option<std::thread::JoinHandle<()>>,
+    pub(super) handle: Option<crate::bytes::ThreadHandle<()>>,
     pub(super) rx: std::sync::mpsc::Receiver<Built>,
     /// The builder's word: zero to go on, `AHEAD_STOP`, or `AHEAD_REST`.
     pub(super) stop: std::sync::Arc<std::sync::atomic::AtomicU8>,

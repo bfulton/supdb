@@ -479,7 +479,7 @@ type Synced = Result<Vec<(u64, u64)>>;
 /// it has returned.
 #[derive(Default)]
 pub(super) struct LogSyncs {
-    thread: Option<std::thread::JoinHandle<Synced>>,
+    thread: Option<crate::bytes::ThreadHandle<Synced>>,
 }
 
 impl LogSyncs {
@@ -520,10 +520,9 @@ impl LogSyncs {
             }
             Ok(synced)
         };
-        let made = thread_named("supdb-open")
-            .start(|b, room| b.spawn(room.then(|| on_an_opens_thread(syncs))));
-        // The open goes on to map files, and a thread whose signal stack the
-        // kernel then has no mapping for ends the process (`in_order`).
+        let made = thread_named("supdb-open").spawn(|| on_an_opens_thread(syncs));
+        // The open goes on to map files, and a thread whose first memory the
+        // kernel then has no mapping for ends the process.
         if made.is_ok() {
             let _ = stood.recv();
         }

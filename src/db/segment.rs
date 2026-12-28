@@ -638,7 +638,7 @@ impl ZFinish {
         let (trace, epoch, label) = (self.trace, self.epoch, name.to_string());
         // The slot given back once, wherever the closure is dropped: after
         // the job's return, through its unwind, or unrun where the spawn
-        // fails, std dropping the closure it could not start
+        // fails, which drops the closure it could not start
         // (`ZFinishEnd`).
         let ended = ZFinishEnd {
             shared: shared.clone(),
@@ -895,8 +895,8 @@ pub(super) fn z_finish_wait_slow(shared: &Shared) {
 /// What the builder's thread is running: a build, or a warm of an attached
 /// form file (`Options::zpages_warm`).
 pub(super) enum ZJob {
-    Build(std::thread::JoinHandle<Result<zfile::Outcome>>),
-    Warm(std::thread::JoinHandle<Result<zfile::Warm>>),
+    Build(crate::bytes::ThreadHandle<Result<zfile::Outcome>>),
+    Warm(crate::bytes::ThreadHandle<Result<zfile::Warm>>),
 }
 
 impl ZJob {

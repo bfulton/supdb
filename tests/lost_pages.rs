@@ -398,7 +398,7 @@ fn a_look_and_a_writer_both_waiting_for_a_landing_get_it() {
 fn names_a_segment(d: &Path, p: &Path) -> bool {
     p == d
         && matches!(
-            std::thread::current().name(),
+            common::panics::on().as_deref(),
             Some("supdb-maint" | "supdb-names")
         )
         && !common::seg_names(d).is_empty()
@@ -848,8 +848,7 @@ fn a_tables_flush_syncs_its_names_apart_and_a_runs_does_not() {
             let (by, d) = (by.clone(), d.clone());
             Arc::new(move |_: &str, p: &Path| {
                 if names_a_segment(&d, p) {
-                    let t = std::thread::current();
-                    by.lock().unwrap().push(t.name().unwrap().to_string());
+                    by.lock().unwrap().push(common::panics::on().unwrap());
                 }
             })
         });
@@ -1237,7 +1236,7 @@ fn a_segment_no_copy_is_taken_of_waits_for_its_sync() {
         s.before_sync({
             let apart = apart.clone();
             Arc::new(move |_: &str, _: &Path| {
-                let names = std::thread::current().name() == Some("supdb-names");
+                let names = common::panics::on().as_deref() == Some("supdb-names");
                 apart.fetch_add(u64::from(names), SeqCst);
             })
         });

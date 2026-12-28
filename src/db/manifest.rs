@@ -267,9 +267,7 @@ pub(super) fn in_order<J: Default + Send, T: Send>(
             let stands = stands.clone();
             let named = thread_named("supdb-open");
             let helps = move || on_an_opens_thread(|| help(stands));
-            named
-                .start(|b, room| b.spawn_scoped(s, room.then(helps)))
-                .ok()
+            named.spawn_scoped(s, helps).ok()
         };
         helpers.extend((1..threads).map_while(start));
         for _ in &helpers {

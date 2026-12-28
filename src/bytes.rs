@@ -636,15 +636,12 @@ struct Mapped {
 
 /// The process's thread starts asked for (`room_for_a_thread`) whose threads
 /// have not begun.
-#[cfg(not(target_family = "wasm"))]
 static STARTING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// One start of `STARTING`, dropped by its thread as it begins, when what its
 /// start maps is mapped, or with the closure of a start the system refused.
-#[cfg(not(target_family = "wasm"))]
 pub(crate) struct ThreadRoom(());
 
-#[cfg(not(target_family = "wasm"))]
 impl ThreadRoom {
     /// What the thread runs: `body`, the start no longer in flight.
     pub(crate) fn then<R>(self, body: impl FnOnce() -> R) -> impl FnOnce() -> R {
@@ -655,23 +652,21 @@ impl ThreadRoom {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl Drop for ThreadRoom {
     fn drop(&mut self) {
         STARTING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
-/// The mappings a thread's start takes, made and given back: its stack, the
-/// signal stack the standard library makes for it and the heap libc does, each
-/// beside pages of no access. As many again for each start in flight, which
-/// may have mapped none of its own yet. The kernel's refusal where it has not
-/// as many left for the process (`vm.max_map_count`). A thread that is no
-/// start may take them in the few calls between.
-#[cfg(not(target_family = "wasm"))]
+/// The mappings a thread's start takes, made and given back: `pairs` of them,
+/// each beside pages of no access (`STARTED`, `STD_STARTED`). As many again
+/// for each start in flight, which may have mapped none of its own yet. The
+/// kernel's refusal where it has not as many left for the process
+/// (`vm.max_map_count`). A thread that is no start may take them in the few
+/// calls between.
 #[cold]
 #[inline(never)]
-pub(crate) fn room_for_a_thread() -> std::io::Result<ThreadRoom> {
+pub(crate) fn room_for_a_thread(pairs: usize) -> std::io::Result<ThreadRoom> {
     // Counted first: of two that ask at once, one at least asks for both.
     let starts = STARTING.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
     let room = ThreadRoom(());
@@ -679,7 +674,7 @@ pub(crate) fn room_for_a_thread() -> std::io::Result<ThreadRoom> {
     {
         // Pages the kernel keeps in sections of 64 KiB at the most.
         const PAGE: usize = 64 << 10;
-        let pairs = 3 * starts;
+        let pairs = STD_STARTED * (starts - 1) + pairs;
         let len = (2 * pairs + 1) * PAGE;
         // SAFETY: a new mapping of pages nothing touches.
         let p = unsafe {
@@ -709,8 +704,221 @@ pub(crate) fn room_for_a_thread() -> std::io::Result<ThreadRoom> {
         split?;
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = starts;
+    let _ = (starts, pairs);
     Ok(room)
+}
+
+/// The mappings of a start by the system's call (`start_thread`): a stack and
+/// a heap, each beside pages of no access.
+#[cfg(not(target_family = "wasm"))]
+const STARTED: usize = 2;
+
+/// And of one by the standard library, which makes a signal stack too.
+pub(crate) const STD_STARTED: usize = 3;
+
+/// The stack of a thread `start_thread` makes: the standard library's own.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const THREAD_STACK: usize = 2 << 20;
+
+#[cfg(all(any(test, debug_assertions), not(target_family = "wasm")))]
+thread_local! {
+    /// The name `start_thread` gave the thread that asks.
+    static NAMED: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// The name of the thread that asks, where `start_thread` made it. The
+/// standard library knows such a thread by no name.
+#[cfg(all(any(test, debug_assertions), not(target_family = "wasm")))]
+pub(crate) fn thread_name() -> Option<&'static str> {
+    NAMED.try_with(|n| n.get()).ok().flatten()
+}
+
+/// What wakes a thread `start_thread` made, whether it stands yet or not: a
+/// wake that comes before it does is its first sleep's.
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Default)]
+pub(crate) struct ThreadWaker(std::sync::Arc<Stands>);
+
+#[cfg(not(target_family = "wasm"))]
+#[derive(Default)]
+struct Stands {
+    thread: std::sync::OnceLock<std::thread::Thread>,
+    /// Woken before `thread` was set, which is set under this lock.
+    owed: std::sync::Mutex<bool>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl ThreadWaker {
+    pub(crate) fn unpark(&self) {
+        match self.0.thread.get() {
+            Some(t) => t.unpark(),
+            None => self.owe(),
+        }
+    }
+
+    #[cold]
+    fn owe(&self) {
+        let mut owed = self.0.owed.lock().unwrap_or_else(|e| e.into_inner());
+        match self.0.thread.get() {
+            Some(t) => t.unpark(),
+            None => *owed = true,
+        }
+    }
+
+    /// This thread is the one to wake.
+    fn stands(&self) {
+        let me = std::thread::current();
+        let owed = self.0.owed.lock().unwrap_or_else(|e| e.into_inner());
+        if *owed {
+            me.unpark();
+        }
+        let _ = self.0.thread.set(me);
+    }
+}
+
+/// What a thread's body answered, or its panic.
+#[cfg(not(target_family = "wasm"))]
+type Ran<T> = std::sync::Mutex<Option<std::thread::Result<T>>>;
+
+/// The system's name for a thread, a pointer in some of its libraries.
+#[cfg(not(target_family = "wasm"))]
+struct ThreadId(libc::pthread_t);
+
+// SAFETY: a name nothing here looks behind, which the calls that take it take
+// on any thread.
+#[cfg(not(target_family = "wasm"))]
+unsafe impl Send for ThreadId {}
+// SAFETY: as `Send`: read alone where it is shared.
+#[cfg(not(target_family = "wasm"))]
+unsafe impl Sync for ThreadId {}
+
+/// A thread `start_thread` made, as `std::thread::JoinHandle` is one of the
+/// standard library's: dropped, the thread goes on and nobody joins it.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) struct ThreadHandle<T> {
+    /// Taken by the join, past which the id is another thread's to have.
+    id: Option<ThreadId>,
+    waker: ThreadWaker,
+    ran: std::sync::Arc<Ran<T>>,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<T> ThreadHandle<T> {
+    pub(crate) fn thread(&self) -> &ThreadWaker {
+        &self.waker
+    }
+
+    /// Whether the body has answered: the thread lets go of `ran` after.
+    pub(crate) fn is_finished(&self) -> bool {
+        std::sync::Arc::strong_count(&self.ran) == 1
+    }
+
+    pub(crate) fn join(mut self) -> std::thread::Result<T> {
+        if let Some(ThreadId(id)) = self.id.take() {
+            // SAFETY: a thread neither joined nor detached, by its one handle.
+            let rc = unsafe { libc::pthread_join(id, std::ptr::null_mut()) };
+            assert_eq!(rc, 0, "a store's thread is joined");
+        }
+        let answer = self.ran.lock().unwrap_or_else(|e| e.into_inner()).take();
+        answer.expect("a thread that ended has answered")
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<T> Drop for ThreadHandle<T> {
+    fn drop(&mut self) {
+        if let Some(ThreadId(id)) = self.id {
+            // SAFETY: a thread not joined, by its one handle.
+            unsafe { libc::pthread_detach(id) };
+        }
+    }
+}
+
+/// `body` on a thread of its own, named `name`, by the system's call. One the
+/// standard library starts maps a signal stack once it has begun, and ends
+/// the process where the kernel refuses it (`vm.max_map_count`).
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn start_thread<T: Send + 'static>(
+    name: &'static str,
+    stack: usize,
+    body: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<ThreadHandle<T>> {
+    let room = room_for_a_thread(STARTED)?;
+    let waker = ThreadWaker::default();
+    let ran: std::sync::Arc<Ran<T>> = Default::default();
+    let (stands, answer) = (waker.clone(), ran.clone());
+    let id = start_boxed(
+        name,
+        stack,
+        Box::new(move || {
+            stands.stands();
+            // This thread's heap has been asked for by now.
+            drop(room);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+            *answer.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        }),
+    )?;
+    let id = Some(ThreadId(id));
+    Ok(ThreadHandle { id, waker, ran })
+}
+
+/// A thread's name and what it runs, which raises no panic.
+#[cfg(not(target_family = "wasm"))]
+type Started = (&'static str, Box<dyn FnOnce() + Send>);
+
+/// `start_thread`'s call, once for every type of body.
+#[cfg(not(target_family = "wasm"))]
+#[cold]
+#[inline(never)]
+fn start_boxed(
+    name: &'static str,
+    stack: usize,
+    body: Box<dyn FnOnce() + Send>,
+) -> std::io::Result<libc::pthread_t> {
+    extern "C" fn run(started: *mut libc::c_void) -> *mut libc::c_void {
+        // SAFETY: the box below, given up to this thread alone.
+        let (name, body) = *unsafe { Box::from_raw(started.cast::<Started>()) };
+        #[cfg(any(test, debug_assertions))]
+        NAMED.set(Some(name));
+        // The system's name for the thread: fifteen bytes and a zero.
+        let mut said = [0u8; 16];
+        for (to, from) in said[..15].iter_mut().zip(name.bytes()) {
+            *to = from;
+        }
+        // SAFETY: a C string, and this thread.
+        unsafe {
+            #[cfg(target_os = "macos")]
+            libc::pthread_setname_np(said.as_ptr().cast());
+            #[cfg(not(target_os = "macos"))]
+            libc::pthread_setname_np(libc::pthread_self(), said.as_ptr().cast());
+        }
+        body();
+        std::ptr::null_mut()
+    }
+    let started: *mut Started = Box::into_raw(Box::new((name, body)));
+    let mut id = std::mem::MaybeUninit::<libc::pthread_t>::uninit();
+    let mut attr = std::mem::MaybeUninit::<libc::pthread_attr_t>::uninit();
+    // SAFETY: attributes made, used and given back here.
+    let rc = unsafe {
+        match libc::pthread_attr_init(attr.as_mut_ptr()) {
+            0 => {
+                let rc = match libc::pthread_attr_setstacksize(attr.as_mut_ptr(), stack) {
+                    0 => libc::pthread_create(id.as_mut_ptr(), attr.as_ptr(), run, started.cast()),
+                    rc => rc,
+                };
+                libc::pthread_attr_destroy(attr.as_mut_ptr());
+                rc
+            }
+            rc => rc,
+        }
+    };
+    if rc != 0 {
+        // SAFETY: no thread was made, and the box is this call's still.
+        drop(unsafe { Box::from_raw(started) });
+        return Err(std::io::Error::from_raw_os_error(rc));
+    }
+    // SAFETY: a call that answered zero has written the id.
+    Ok(unsafe { id.assume_init() })
 }
 
 /// A file of the process's memory, gone with its last handle and its last
@@ -2076,6 +2284,120 @@ pub(crate) fn wait_for(what: &str, done: impl FnMut() -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Within a minute, on whatever thread it is asked.
+    #[cfg(not(target_family = "wasm"))]
+    const SOON: std::time::Duration = std::time::Duration::from_secs(60);
+
+    /// A wake before a thread stands is its first sleep's, as one after is.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_wake_before_a_thread_stands_is_its_first_sleeps() {
+        for (before, after) in [(true, false), (false, true), (true, true)] {
+            let (woken, slept) = std::sync::mpsc::channel::<()>();
+            std::thread::spawn(move || {
+                let w = ThreadWaker::default();
+                if before {
+                    w.clone().unpark();
+                }
+                w.stands();
+                if after {
+                    w.clone().unpark();
+                }
+                std::thread::park();
+                woken.send(()).unwrap();
+            });
+            let r = slept.recv_timeout(SOON);
+            assert!(r.is_ok(), "woken before {before}, after {after}");
+        }
+    }
+
+    /// A wake beside the thread's first steps is never lost, on whichever
+    /// side of them it falls.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_wake_beside_a_threads_first_steps_is_not_lost() {
+        for i in 0..2000u32 {
+            let (woken, slept) = std::sync::mpsc::channel::<()>();
+            let t = start_thread("supdb-woken", THREAD_STACK, move || {
+                std::thread::park();
+                woken.send(()).unwrap();
+            })
+            .unwrap();
+            for _ in 0..(i % 64) * 16 {
+                std::hint::spin_loop();
+            }
+            t.thread().unpark();
+            let r = slept.recv_timeout(SOON);
+            assert!(r.is_ok(), "the wake of round {i}");
+            t.join().unwrap();
+        }
+    }
+
+    /// A thread's body answers its join, by a value or by its panic, and says
+    /// it has finished once it has answered; its name is the system's and the
+    /// store's; its start is in flight no longer than it.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_started_thread_answers_its_join_by_its_value_or_its_panic() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let t = start_thread("supdb-of-a-long-name", THREAD_STACK, move || {
+            wait.recv().unwrap();
+            let mut said = [1u8; 16];
+            // SAFETY: this thread, and room for the longest name and its zero.
+            let rc = unsafe {
+                libc::pthread_getname_np(libc::pthread_self(), said.as_mut_ptr().cast(), said.len())
+            };
+            assert_eq!(rc, 0);
+            assert_eq!(thread_name(), Some("supdb-of-a-long-name"));
+            said
+        })
+        .unwrap();
+        assert!(!t.is_finished(), "its body waits");
+        go.send(()).unwrap();
+        let t0 = std::time::Instant::now();
+        while !t.is_finished() {
+            assert!(t0.elapsed() < SOON, "the thread's end is said");
+            std::thread::yield_now();
+        }
+        assert_eq!(&t.join().unwrap(), b"supdb-of-a-long\0");
+        assert_eq!(thread_name(), None, "this thread is no store's");
+
+        let t = start_thread("supdb-panics", THREAD_STACK, || -> u32 {
+            std::panic::panic_any("a test's panic of a started thread")
+        })
+        .unwrap();
+        let p = t.join().unwrap_err();
+        let said = p.downcast_ref::<&str>();
+        assert_eq!(said, Some(&"a test's panic of a started thread"));
+    }
+
+    /// A handle dropped leaves its thread to run, and a start the system
+    /// refuses is an error that drops the body unrun.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_dropped_handles_thread_goes_on_and_a_refused_start_drops_its_body() {
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (done, ended) = std::sync::mpsc::channel::<()>();
+        drop(start_thread("supdb-alone", THREAD_STACK, move || {
+            wait.recv().unwrap();
+            done.send(()).unwrap();
+        }));
+        go.send(()).unwrap();
+        ended.recv_timeout(SOON).expect("the thread ran on");
+
+        let held = std::sync::Arc::new(());
+        let taken = held.clone();
+        let e = start_thread("supdb-refused", usize::MAX / 4, move || drop(taken))
+            .err()
+            .expect("no address space holds the stack");
+        assert!(e.raw_os_error().is_some(), "the system's own: {e}");
+        assert_eq!(
+            std::sync::Arc::strong_count(&held),
+            1,
+            "the body is dropped"
+        );
+    }
 
     /// What may be resident is the run touched, out to the ends of the large
     /// pages it lies in, and the large pages over the block's own ends, never

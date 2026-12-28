@@ -1202,7 +1202,7 @@ pub(super) const RUN_STOCKS_FROM: u64 = 2 << STREAM_SHIFT;
 /// ends the hashing where it is, and the finish reads the rest itself.
 pub(super) struct WriterHelper {
     pub(super) shared: std::sync::Arc<HelperShared>,
-    pub(super) thread: Option<std::thread::JoinHandle<()>>,
+    pub(super) thread: Option<crate::bytes::ThreadHandle<()>>,
     /// The forks behind the process that spawned it: a child of it has a
     /// copy of all this and no thread (`db::forked`).
     pub(super) forks: u64,
@@ -1470,7 +1470,7 @@ impl WriterHelper {
             let _covered = vault::counted("joined by its writer's finish, on a counted thread");
             WriterHelper::run::<SEAMED>(&s, &dup, seams.as_ref())
         };
-        let thread = thread_named("supdb-helper").start(|b, room| b.spawn(room.then(helps)))?;
+        let thread = thread_named("supdb-helper").spawn(helps)?;
         Ok(WriterHelper {
             shared,
             thread: Some(thread),

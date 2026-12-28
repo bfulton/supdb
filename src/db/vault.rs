@@ -7211,7 +7211,8 @@ fn door_asked(what: &'static str) {
         return;
     }
     let t = std::thread::current();
-    if let Some(name) = t.name().filter(|n| n.starts_with("supdb-")) {
+    let name = crate::bytes::thread_name().or(t.name());
+    if let Some(name) = name.filter(|n| n.starts_with("supdb-")) {
         panic!(
             "the thread {name} is a store's and {what} with no count a crash waits for \
              (`Life`) and no word of what covers it (`vault::counted`)"

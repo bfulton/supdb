@@ -11407,6 +11407,9 @@ fn an_unlisted_sleep_fails_and_a_listed_one_passes() {
 /// waits for it instead.
 const THREADS: &[(&str, &str)] = &[
     ("src/db.rs", "Life::thread"),
+    // What makes the named threads of the scopes here.
+    ("src/db.rs", "StoreThread::spawn"),
+    ("src/db.rs", "StoreThread::spawn_scoped"),
     // Joined by its writer's finish, on a counted thread.
     ("src/db.rs", "WriterHelper::spawn"),
     // Joined before the call that makes them returns.
@@ -11434,7 +11437,8 @@ fn threads_made(src: &BTreeMap<String, String>) -> Vec<(String, String, usize)> 
         let ws = words(&s);
         for (k, (i, w)) in ws.iter().enumerate() {
             let l = &lines[line_of[*i]];
-            let made = (w == "spawn" || w == "spawn_scoped") && (k == 0 || ws[k - 1].1 != "fn");
+            let makes = ["spawn", "spawn_scoped", "start_thread"].contains(&&**w);
+            let made = makes && (k == 0 || ws[k - 1].1 != "fn");
             // `WriterHelper::spawn(..)` and its like are calls of the scopes
             // the list names.
             let called = k > 0 && ws[k - 1].1.ends_with("Helper");
@@ -11484,6 +11488,8 @@ fn a_thread_made_past_its_count_is_found() {
         "let _ = std::thread::Builder::new().spawn(|| {});",
         "let _ = b\n        .spawn(|| {});",
         "std::thread::scope(|s| { s.spawn(|| {}); });",
+        "let _ = crate::bytes::start_thread(\"supdb-x\", 1, || {});",
+        "let _ = thread_named(\"supdb-seal\").spawn(|| {});",
     ] {
         let src = edited("src/db/zselect.rs", |t| {
             format!("{t}\nfn planted() {{\n    {line}\n}}\n")
@@ -11502,11 +11508,20 @@ fn names_check(src: &BTreeMap<String, String>) -> Result<(), String> {
     for (f, text) in src.iter().filter(|(f, _)| lib(f)) {
         let raw: Vec<&str> = text.lines().collect();
         for (i, l) in regions(text).iter().enumerate().filter(|(_, l)| !l.test) {
-            let made = l.code.contains("thread::Builder::new()");
+            let made =
+                l.code.contains("thread::Builder::new()") || l.code.contains("start_thread(");
             let asked = l.code.contains(".store_thread(") || l.code.contains("thread_named(");
-            // The builders of the callers' names, and a scope's threads,
+            // The makers under the callers' names, and a scope's threads,
             // whose panic is the panic of the thread that made them.
-            let apart = ["Shared::store_thread", "thread_named", "on_threads"].contains(&&*l.scope);
+            let apart = [
+                "Shared::store_thread",
+                "thread_named",
+                "StoreThread::spawn",
+                "StoreThread::spawn_scoped",
+                "start_thread",
+                "on_threads",
+            ]
+            .contains(&&*l.scope);
             if !(made || asked) || apart {
                 continue;
             }
@@ -11553,6 +11568,7 @@ fn a_thread_by_another_name_is_found() {
         "    let b = shared.store_thread(\"other\", 1);",
         "    let b = thread_named(\"other\");",
         "    let b = thread_named(\"supdb-x\");",
+        "    let b = crate::bytes::start_thread(\"other\", 1, || ());",
     ] {
         let src = edited("src/db/zselect.rs", |t| {
             format!("{t}\nfn planted_name() {{\n{body}\n}}\n")
@@ -11595,7 +11611,21 @@ fn a_thread_that_panics_unheard() {
     let Ok(red) = std::env::var(RED) else { return };
     let (name, words) = red.split_once('/').unwrap();
     let words = words.to_string();
-    let t = std::thread::Builder::new()
+    let b = std::thread::Builder::new();
+    // One the standard library knows by no name, as it does a store's own.
+    #[cfg(target_os = "linux")]
+    if let Some(name) = name.strip_prefix("system:") {
+        let name = std::ffi::CString::new(name).unwrap();
+        let named = move || {
+            // SAFETY: a C string, and this thread.
+            unsafe { libc::pthread_setname_np(libc::pthread_self(), name.as_ptr()) };
+            panic!("{words}")
+        };
+        let t: std::thread::JoinHandle<()> = b.spawn(named).unwrap();
+        assert!(t.join().is_err(), "the thread panicked");
+        return;
+    }
+    let t = b
         .name(name.into())
         .spawn(move || panic!("{words}"))
         .unwrap();
@@ -11621,6 +11651,14 @@ fn a_panic_on_a_stores_thread_fails_the_run() {
     assert_eq!(ran("supdb-red/a test's panic of this thread"), Some(0));
     assert_eq!(ran("supdb-x/a check of the store's"), Some(0));
     assert_eq!(ran("red/a check of the test's"), Some(0));
+    #[cfg(target_os = "linux")]
+    for (red, code) in [
+        ("system:supdb-red/a check of the store's", 101),
+        ("system:supdb-red/a test's panic of this thread", 0),
+        ("system:red/a check of the test's", 0),
+    ] {
+        assert_eq!(ran(red), Some(code), "{red}");
+    }
 }
 
 /// The texts that say where the engine runs say what the library's own

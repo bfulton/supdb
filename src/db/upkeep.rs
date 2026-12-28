@@ -1998,7 +1998,7 @@ pub(super) fn merge_runs<'a>(
 
 /// The upkeep thread in flight: its handle and the flag that stops it.
 pub(super) struct Upkeeper {
-    pub(super) handle: Option<std::thread::JoinHandle<()>>,
+    pub(super) handle: Option<crate::bytes::ThreadHandle<()>>,
     /// Zero while the thread runs, `UPKEEP_STOP` to end it, and a test's
     /// `UPKEEP_FAIL`: one word, so that the loop's one test of it is all
     /// a pass pays for either.

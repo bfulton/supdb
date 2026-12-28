@@ -55,9 +55,9 @@ fn kind(root: &Path, writer: std::thread::ThreadId, what: &str, p: &Path) -> Opt
             .take_while(|c| c.is_ascii_alphabetic() || *c == '.')
             .collect()
     };
-    let t = std::thread::current();
-    let who = match t.name() {
-        _ if t.id() == writer => "writer",
+    let name = common::panics::on();
+    let who = match name.as_deref() {
+        _ if std::thread::current().id() == writer => "writer",
         Some(n) if n.starts_with("supdb-") => n,
         _ => "worker",
     };
@@ -1704,7 +1704,7 @@ fn a_sync_in_flight_across_another_descriptions_failed_writeback_covers_what_it_
         ..common::options()
     };
     let one = |p: &Path| p.file_name().is_some_and(|n| n == "store.one");
-    let on_seal = || std::thread::current().name() == Some("supdb-seal");
+    let on_seal = || common::panics::on().as_deref() == Some("supdb-seal");
     // The first fdatasync of the data file by a seal's thread is held in
     // flight until the test lets it go, and its thread is the first
     // seal's: every other seal's thread is told from it.

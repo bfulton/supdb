@@ -2472,7 +2472,9 @@ fn on_threads<T: Send>(parts: Vec<T>, work: impl Fn(T) + Sync) {
             let builder = std::thread::Builder::new();
             #[cfg(test)]
             let builder = refused_thread::builder(builder, i);
-            if builder.spawn_scoped(sc, move || run(i)).is_err() {
+            let room = crate::bytes::room_for_a_thread(crate::bytes::STD_STARTED);
+            let made = room.and_then(|r| builder.spawn_scoped(sc, r.then(move || run(i))));
+            if made.is_err() {
                 run(i);
             }
         }

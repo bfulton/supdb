@@ -14,8 +14,8 @@ pub(super) enum MaintHome {
 /// The segment work's own thread, and the channel its jobs go down.
 pub(super) struct MaintAway {
     pub(super) tx: Option<std::sync::mpsc::Sender<MaintJob>>,
-    pub(super) thread: Option<std::thread::Thread>,
-    pub(super) handle: Option<std::thread::JoinHandle<()>>,
+    pub(super) thread: Option<crate::bytes::ThreadWaker>,
+    pub(super) handle: Option<crate::bytes::ThreadHandle<()>>,
 }
 
 impl MaintAway {
@@ -50,7 +50,7 @@ pub(super) struct SealReadable {
     pub(super) blocks_sum: std::sync::Arc<std::sync::OnceLock<u32>>,
     /// Every sync of the named segments has returned `Ok`.
     pub(super) synced: std::sync::atomic::AtomicBool,
-    pub(super) wake: Option<std::thread::Thread>,
+    pub(super) wake: Option<crate::bytes::ThreadWaker>,
     /// The seal's job has returned or unwound: set on its thread, then
     /// the waits woken (`SealEnd`). Its handle reads finished only after
     /// the thread's exit, which a wake made from the thread precedes, so
@@ -91,13 +91,13 @@ impl SealReadable {
 pub(super) type SealThread = Box<dyn FnOnce() -> Result<Vec<String>> + Send + 'static>;
 
 /// A seal's thread, as `Db::spawn_seal` starts it and the landing joins it.
-pub(super) type SealHandle = std::thread::JoinHandle<Result<Vec<String>>>;
+pub(super) type SealHandle = crate::bytes::ThreadHandle<Result<Vec<String>>>;
 
 /// A merge's job, boxed where it is built, for `Db::spawn_merge`.
 pub(super) type MergeThread = Box<dyn FnOnce() -> Result<MergeOut> + Send + 'static>;
 
 /// A merge's thread, as `Db::spawn_merge` starts it and its landing joins it.
-pub(super) type MergeHandle = std::thread::JoinHandle<Result<MergeOut>>;
+pub(super) type MergeHandle = crate::bytes::ThreadHandle<Result<MergeOut>>;
 
 /// A seal thread's end, returned or unwound, said where it is dropped:
 /// `SealReadable::ended` set, then the segment work's thread and the
@@ -342,17 +342,15 @@ pub(super) fn thread_named(name: &'static str) -> StoreThread {
     debug_assert!(name.starts_with("supdb-"), "a store's thread named {name}");
     StoreThread {
         name,
-        builder: std::thread::Builder::new().name(name.into()),
+        stack: crate::bytes::THREAD_STACK,
     }
 }
 
-/// `thread_named`'s. A start is asked for behind the mappings it takes
-/// (`bytes::room_for_a_thread`): one that has begun is ended by the standard
-/// library, and the process with it, where the kernel has none left for its
-/// signal stack. A refusal names the thread.
+/// `thread_named`'s. A start asks first for the mappings it takes, and a
+/// refusal names the thread.
 pub(super) struct StoreThread {
     name: &'static str,
-    builder: std::thread::Builder,
+    stack: usize,
 }
 
 impl StoreThread {
@@ -360,19 +358,30 @@ impl StoreThread {
     /// the start.
     #[cfg(test)]
     pub(super) fn stack_size(mut self, bytes: usize) -> StoreThread {
-        self.builder = self.builder.stack_size(bytes);
+        self.stack = bytes;
         self
     }
 
-    /// The thread `make` makes of the builder, by `spawn` or in a scope, to
-    /// run what the room makes of its body (`ThreadRoom::then`).
-    pub(super) fn start<T>(
+    /// The thread, running `body` (`bytes::start_thread`).
+    pub(super) fn spawn<T: Send + 'static>(
         self,
-        make: impl FnOnce(std::thread::Builder, crate::bytes::ThreadRoom) -> std::io::Result<T>,
-    ) -> std::io::Result<T> {
-        let room = crate::bytes::room_for_a_thread();
-        let made = room.and_then(|room| make(self.builder, room));
-        made.map_err(|e| not_started(self.name, &e))
+        body: impl FnOnce() -> T + Send + 'static,
+    ) -> std::io::Result<crate::bytes::ThreadHandle<T>> {
+        crate::bytes::start_thread(self.name, self.stack, body)
+            .map_err(|e| not_started(self.name, &e))
+    }
+
+    /// The thread in a scope, which is the standard library's to make.
+    pub(super) fn spawn_scoped<'s, T: Send + 's>(
+        self,
+        s: &'s std::thread::Scope<'s, '_>,
+        body: impl FnOnce() -> T + Send + 's,
+    ) -> std::io::Result<std::thread::ScopedJoinHandle<'s, T>> {
+        let b = std::thread::Builder::new().name(self.name.into());
+        let b = b.stack_size(self.stack);
+        crate::bytes::room_for_a_thread(crate::bytes::STD_STARTED)
+            .and_then(|room| b.spawn_scoped(s, room.then(body)))
+            .map_err(|e| not_started(self.name, &e))
     }
 }
 
@@ -420,9 +429,9 @@ impl Life {
         self: &std::sync::Arc<Life>,
         builder: StoreThread,
         body: impl FnOnce() -> R + Send + 'static,
-    ) -> std::io::Result<std::thread::JoinHandle<R>> {
+    ) -> std::io::Result<crate::bytes::ThreadHandle<R>> {
         let live = self.job();
-        builder.start(|b, room| b.spawn(room.then(move || live.run(body))))
+        builder.spawn(move || live.run(body))
     }
 
     /// Whether the store was crashed. A counted thread that reads it so
@@ -464,11 +473,9 @@ impl Life {
     /// out. One that never ends is stuck, or waits on something only the
     /// store's writer would have given it, and is named rather than
     /// waited for without end.
-    pub(super) fn end(&self, wake: [Option<&std::thread::Thread>; 2]) {
+    pub(super) fn end(&self, wake: impl FnOnce()) {
         self.dead.store(true, AtomicOrdering::SeqCst);
-        for t in wake.into_iter().flatten() {
-            t.unpark();
-        }
+        wake();
         let began = std::time::Instant::now();
         loop {
             let n = self.jobs.load(AtomicOrdering::SeqCst);
@@ -766,7 +773,7 @@ pub(super) const MAINT_POLL: std::time::Duration = std::time::Duration::from_mil
 /// (`Maint::names_begin`), and what it answered once it is joined. Joined
 /// where it is dropped, so that no path leaves it behind.
 pub(super) struct NamesSync {
-    pub(super) thread: Option<std::thread::JoinHandle<Result<()>>>,
+    pub(super) thread: Option<crate::bytes::ThreadHandle<Result<()>>>,
     pub(super) answer: Result<()>,
     /// The spare run file made ahead of it (`Maint::run_spare_make`).
     pub(super) spare: Option<u64>,
@@ -1011,7 +1018,7 @@ pub(super) fn slept(what: &'static str, d: std::time::Duration) {
 #[inline(always)]
 pub(super) fn thread_joined<T>(
     what: &'static str,
-    h: std::thread::JoinHandle<T>,
+    h: crate::bytes::ThreadHandle<T>,
 ) -> std::thread::Result<T> {
     pager::holds_nothing(what);
     h.join()
@@ -1931,13 +1938,13 @@ pub(super) struct Maint {
     pub(super) z_rewarm_life: u64,
     pub(super) z_rewarm_quiet: Option<std::time::Duration>,
     pub(super) z_rewarm_due: bool,
-    pub(super) z_rewarm: Option<std::thread::JoinHandle<()>>,
+    pub(super) z_rewarm: Option<crate::bytes::ThreadHandle<()>>,
 }
 
 /// A sample job in flight (`zfile::sample` over the live partitions, on a
 /// thread of its own).
 pub(super) struct ZSampling {
-    pub(super) handle: std::thread::JoinHandle<Vec<ZSampled>>,
+    pub(super) handle: crate::bytes::ThreadHandle<Vec<ZSampled>>,
     pub(super) generation: u64,
     pub(super) started: std::time::Instant,
 }

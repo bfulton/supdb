@@ -200,8 +200,8 @@ fn threads() -> usize {
 
 /// A create and a commit in a process with from almost no mappings left to
 /// all they take answer: no thread of the store's is started where the kernel
-/// has none for its signal stack, which the standard library ends the process
-/// for. The store does without the thread.
+/// has none for what it maps as it begins, which ends the process. The store
+/// does without the thread, or is refused.
 #[test]
 fn a_thread_the_kernel_has_no_mappings_for_is_refused_and_ends_no_process() {
     if let Ok(what) = std::env::var(CHILD) {
@@ -231,9 +231,8 @@ fn a_thread_the_kernel_has_no_mappings_for_is_refused_and_ends_no_process() {
         );
         said(&text, "threads").map(|n| n.parse::<usize>().unwrap())
     };
-    // From where libc's own heap can grow no more, which ends any program, to
-    // where all of it is made.
-    let threads: Vec<_> = (10..40).map(each).collect();
+    // From none left to where all of it is made.
+    let threads: Vec<_> = (0..40).map(each).collect();
     let made = threads.iter().flatten();
     let (least, most) = (made.clone().min(), made.max());
     assert!(least < most, "the premise: a thread refused: {threads:?}");

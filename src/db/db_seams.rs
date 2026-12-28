@@ -805,7 +805,7 @@ impl Reader {
     /// checked profile, an overflow -- left a test green beside it with no
     /// forms installed. Not while that thread is already unwinding, where a
     /// second panic aborts.
-    pub(super) fn join_builder(&self, h: std::thread::JoinHandle<()>) {
+    pub(super) fn join_builder(&self, h: crate::bytes::ThreadHandle<()>) {
         if let Err(p) = self.builder_joined(h) {
             raise_builders(p);
         }
@@ -816,7 +816,7 @@ impl Reader {
     /// borrowed, by the upkeep thread's pass, the writer's operation or a
     /// handle's outermost read (`bounds_rest`). Inside a read's callback what
     /// that read is lent is held, and the builder's rest is a breath's.
-    fn builder_joined(&self, h: std::thread::JoinHandle<()>) -> std::thread::Result<()> {
+    fn builder_joined(&self, h: crate::bytes::ThreadHandle<()>) -> std::thread::Result<()> {
         if self.understudy || self.depth_plain() >= WRITER_OP || self.outermost() {
             return self.unlent(|| thread_joined("joins a builder", h));
         }
@@ -3054,7 +3054,14 @@ impl Db {
         // The trim thread by its own word, and none started from here by a
         // handle's sweep.
         me.shared.end_trimmer();
-        me.shared.life.end([maint, me.shared.upkeep.thread.get()]);
+        me.shared.life.end(|| {
+            if let Some(t) = maint {
+                t.unpark();
+            }
+            if let Some(t) = me.shared.upkeep.thread.get() {
+                t.unpark();
+            }
+        });
         // No landing comes from here: a handle that outlives the store and
         // looks at its segments waits for none.
         me.shared.landing_paid();

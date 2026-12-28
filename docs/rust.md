@@ -328,7 +328,8 @@ refused until the store is reopened.
 - **Threads.** `supdb-maint` while it is open, `supdb-upkeep` from its first
   commits on, and a third under a cipher, `supdb-pager`; `supdb-trim` from the
   first time memory is found short; others for the length of an open, and while
-  a seal, a merge or a layout is made. Every name starts with `supdb-`. At rest
+  a seal, a merge or a layout is made. Every name starts with `supdb-`, and is
+  the system's: a panic's message calls most of them `<unnamed>`. At rest
   all sleep but `supdb-pager`, which wakes for a moment fifty times a second,
   and looks at the process's memory in five of them. The stores of one process
   share those looks, but for one whose memory you state, which reads its own

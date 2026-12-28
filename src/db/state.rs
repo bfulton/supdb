@@ -928,7 +928,7 @@ pub(super) struct Shared {
     /// those that ended at each spawn, and the rest at the close
     /// (`Maint::stop`), so that none runs on past it. Taken by a merge's
     /// thread at a spawn and by the close, never by a foreground thread.
-    pub(super) z_finish_threads: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>,
+    pub(super) z_finish_threads: std::sync::Mutex<Vec<crate::bytes::ThreadHandle<()>>>,
     /// Who waits for a slot for a build at a merge's finish, or for every
     /// such build to end (`z_finish_wait`): merges' threads and the
     /// segment work's, woken at each build's end.
@@ -1683,7 +1683,7 @@ pub(super) struct Shared {
     pub(super) fault_ns: AtomicU64,
     pub(super) trim_refills: std::sync::atomic::AtomicBool,
     pub(super) refill_due: std::sync::atomic::AtomicBool,
-    pub(super) trim_thread: std::sync::OnceLock<std::thread::Thread>,
+    pub(super) trim_thread: std::sync::OnceLock<crate::bytes::ThreadWaker>,
     /// The trim thread in flight, where whoever starts it puts it: the
     /// writer at the open of a store that fits its forms from the start,
     /// the segment work at the look that first finds the store short
@@ -2334,7 +2334,7 @@ impl Drop for AtUnwind<'_> {
 
 /// The trim thread in flight: its handle and the flag that stops it.
 pub(super) struct Trimmer {
-    pub(super) handle: Option<std::thread::JoinHandle<()>>,
+    pub(super) handle: Option<crate::bytes::ThreadHandle<()>>,
     pub(super) stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -3738,7 +3738,7 @@ impl Drop for Shared {
     fn drop(&mut self) {
         #[cfg(all(test, feature = "cipher"))]
         {
-            let on = std::thread::current().name().map(String::from);
+            let on = panics::on();
             *self.grace_hold.ended_on.lock().unwrap() = Some(on.unwrap_or_default());
         }
         self.unlist();
