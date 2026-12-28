@@ -1481,9 +1481,14 @@ Work on what holds the engine, not on the engine itself.
 - **A machine that times one build's sync apart from the other's.** One hosted
   machine took longer for the writer's sync of an ordered run in one build than
   in the other, in every run of three tests, the calls on the file being the
-  same in both. It has not come again, and no build has been read against itself
-  on such a machine. Done when a duet that meets one says whether the machine or
-  the build does it, by a second process of the base in the same runs.
+  same in both. Another read the shuffled load of `supdb-ingest:load:30000` 15.0%
+  slower over 40 runs and 10.5% over 12 more, its CPU level, for `f703cb943`
+  against `84e2f1306`. Both make the same calls to the device there (`strace -f
+  -c`), and twelve machines after it, three of that processor, read from 4.5%
+  slower to 8.3% faster (`pair.yml` at `405408c15`, its `base` `84e2f1306`). No
+  build has been read against itself on such a machine. Done when a duet that
+  meets one says whether the machine or the build does it, and `main` is not red
+  for a machine.
 - **What a duet cannot time.** `perf` runs both builds on one CPU ([The
   duet](bench/DESIGN.md#the-duet)), so nothing fails a merge that slows
   threads that contend, readers beside a writer, a cold read, a cold open or a
