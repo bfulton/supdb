@@ -190,6 +190,7 @@ long="it does not end in a quarter hour, and tests/fuzz.rs reads the same forms"
 locked="it asks the kernel to lock its pages, and the sanitizer answers that call itself"
 full="it uses up the mappings a process may have, and the sanitizer's runtime maps memory of its own as it runs"
 heap="it asks which of the C library's heaps a block is of, and the sanitizer has its own allocator"
+copied="it copies the process past every handler of a fork, and a lock of the sanitizer's that another thread holds is held in the copy for good"
 set -- \
   "source=it reads the tree's text and runs nothing of the engine" \
   "keydump=it reads its own core, and finds a key in the sanitizer's shadow of it" \
@@ -202,6 +203,7 @@ set -- \
   "lib::db::pager::tests::the_child_reads_through_a_cache_of_locked_pages=$locked" \
   "lib::db::pager::tests::a_process_that_locks_its_memory_gets_the_caches_back=$locked" \
   "lib::db::room_order::*=$litmus" \
+  "lib::db::vault::tests::a_state_resumed_twice_seals_under_nonces_of_its_own=$copied" \
   "lib::db::threading::a_forked_childs_drop_waits_for_no_lock_held_at_the_fork=$fork" \
   "lib::db::threading::a_forked_child_frees_nothing_its_parent_had_replaced=$fork" \
   "lib::db::threading::a_forked_childs_drop_leaves_the_memo_and_a_handed_table=$fork" \

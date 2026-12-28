@@ -44,8 +44,9 @@ from pathlib import Path
 from said import said
 
 # A binary still running after this many seconds is a hang, and named as one
-# before the job that runs it is at its limit (main.yml).
-HANG = 50 * 60
+# before the job that runs it is at its limit (main.yml), one that waited for
+# another to end included: the longest takes 21 minutes, behind a build of 9.
+HANG = 40 * 60
 
 
 # What a sanitizer's runtime writes as it ends a process on a failure of its
