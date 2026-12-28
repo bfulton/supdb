@@ -8538,6 +8538,13 @@ fn an_open_syncs_what_it_replays_under_every_policy() {
                 if long { "-long" } else { "" }
             );
             let more = if long { 400 } else { 8 };
+            // A long life seals nothing: the kill would come inside a seal
+            // or not by the machine's speed, and leave the open more to act
+            // on than a log.
+            let made = Options {
+                seal_bytes: if long { 1 << 20 } else { made.seal_bytes },
+                ..made.clone()
+            };
             let reopen = if always {
                 Options {
                     sync: SyncPolicy::Always,
@@ -8601,6 +8608,12 @@ fn an_open_syncs_what_it_replays_under_every_policy() {
             let mut db = Db::open(&d, made.clone()).unwrap();
             commits(&mut db, 5, more);
             db.crash();
+            let left = names(&d);
+            let logs = left.iter().filter(|n| n.starts_with("wal-")).count();
+            assert_eq!(
+                logs, 1,
+                "{name}: premise: no seal took the log on: {left:?}"
+            );
             let dead = unmap_the_dead(&d);
             assert!(
                 dead > 0 || name.contains("cipher"),
