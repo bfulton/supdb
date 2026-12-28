@@ -2892,6 +2892,15 @@ impl Reader {
         }
     }
 
+    /// The keys the window of a resumed walk takes from each source: the
+    /// `limit` left, or what `scan_blocks_resumed` said, which is taken, so
+    /// that a scan made inside the callback starts at its own.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn window_least_or(&self, limit: usize) -> usize {
+        self.fs().window_least.replace(0).max(limit)
+    }
+
     /// A cut window's resume key, just above its last key, kept in the
     /// forms state's buffer for the walk its turn ends
     /// (`Reader::scan_blocks`); false where the window holds no key.
