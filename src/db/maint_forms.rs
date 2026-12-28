@@ -2431,8 +2431,9 @@ impl Maint {
             }
             (held, back)
         };
+        let stall = self.ask_stall();
         let ((mut best, mut back), mut stalls) = (look(&maps), 0u32);
-        while !back && t.elapsed() < ASK_JOIN_CAP && stalls < ASK_JOIN_STALLS {
+        while !back && t.elapsed() < ASK_JOIN_CAP && stalls < stall {
             self.r
                 .unlent(|| slept("waits for a raw form's pages", ASK_JOIN_POLL));
             let (now, all) = look(&maps);
@@ -2452,6 +2453,16 @@ impl Maint {
         }
         drop(maps);
         self.raw_map();
+    }
+
+    /// The looks in a row with no page more that end a settle's wait for
+    /// the files it asked for: `ASK_JOIN_STALLS`, or none under a test's
+    /// seam (`ZInject::outlast_stalls`).
+    fn ask_stall(&self) -> u32 {
+        match self.opts.inject() {
+            Some(i) if i.outlasts_stalls() => u32::MAX,
+            _ => ASK_JOIN_STALLS,
+        }
     }
 
     /// What a settle's ask brought back, mapped: the record region and the
@@ -2614,6 +2625,7 @@ impl Maint {
         } else {
             0
         };
+        let stall = self.ask_stall();
         let t0 = std::time::Instant::now();
         let first = resident();
         let (mut polls, mut now, mut best) = (1u64, first, first);
@@ -2628,7 +2640,7 @@ impl Maint {
                     ask_again();
                     reasks += 1;
                     stalls = 0;
-                } else if stalls >= ASK_JOIN_STALLS {
+                } else if stalls >= stall {
                     break;
                 }
             }

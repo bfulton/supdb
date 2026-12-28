@@ -11040,6 +11040,9 @@ pub struct ZInject {
     /// Looks of a settle's wait for the raw files that read a count going
     /// up and down, counted down by the looks (`ZInject::swing_raw`).
     pub raw_swings: AtomicU64,
+    /// Nonzero: a settle's waits for the files it asked for do not end at
+    /// the looks a stall is (`ZInject::outlast_stalls`).
+    pub stalls_outlasted: AtomicU64,
     /// Second drops of an ordered index whose count after is read as every
     /// page the cache held under writeback, counted down by the drops
     /// (`ZInject::redrop_busy`): the kernel's answer under another
@@ -11089,6 +11092,7 @@ impl Default for ZInject {
             convert_price_ns: AtomicU64::new(0),
             drop_skips: AtomicU64::new(0),
             raw_swings: AtomicU64::new(0),
+            stalls_outlasted: AtomicU64::new(0),
             redrop_busies: AtomicU64::new(0),
             room_limit: AtomicU64::new(0),
             room_others: AtomicU64::new(0),
@@ -11231,6 +11235,19 @@ impl ZInject {
     pub(super) fn take_raw_swing(&self) -> Option<u64> {
         let left = self.raw_swings.load(Ordering::Acquire);
         take_one(&self.raw_swings).then_some((1 + left % 2) * 4096)
+    }
+
+    /// A settle's waits for the files it asked for end with them back, or
+    /// at the longest they take, and not at the looks with no page more a
+    /// stall is: for a test of what an ask brings back, on a disk that may
+    /// give nothing for as long as those looks take.
+    pub fn outlast_stalls(&self) {
+        self.stalls_outlasted.store(1, Ordering::Release);
+    }
+
+    /// Whether a settle's waits outlast a stall (`outlast_stalls`).
+    pub(super) fn outlasts_stalls(&self) -> bool {
+        self.stalls_outlasted.load(Ordering::Acquire) != 0
     }
 
     /// A settle's ask for the raw form's files names its first file
@@ -11465,6 +11482,9 @@ impl ZInject {
         match *self {}
     }
     pub(super) fn take_raw_swing(&self) -> Option<u64> {
+        match *self {}
+    }
+    pub(super) fn outlasts_stalls(&self) -> bool {
         match *self {}
     }
     pub(super) fn take_asked_hold(&self) -> bool {

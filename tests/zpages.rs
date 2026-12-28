@@ -12735,9 +12735,16 @@ fn the_crossing_asks_for_what_the_budget_holds() {
         (1, 0),
         "the files asked for waited out: {c:?}"
     );
-    let (_, warm) = resident_under(&dir, "zpg-");
+    // The settle waits for more than the budget lets the ask name, and ends
+    // at a stall: what was asked for lands when the disk gives it.
+    let warm = || resident_under(&dir, "zpg-").1;
+    common::wait_for_with(
+        || warm() >= asked * 9 / 10,
+        || format!("the files asked for in: {} of {asked}", warm()),
+    );
+    let warm = warm();
     assert!(
-        warm >= asked * 9 / 10 && warm <= asked + (64 << 10),
+        warm <= asked + (64 << 10),
         "the files asked for and no other in: {warm} of {asked}"
     );
     db.close().unwrap();
@@ -14356,7 +14363,10 @@ fn a_settle_waits_for_the_form_files_the_store_asked_for() {
             by_file(),
             form_files(&dir)
         );
-        if !matches!(case, Case::Evicted | Case::Short) {
+        if matches!(case, Case::Evicted | Case::Short) {
+            // The files, and not how long the disk takes over them.
+            inject.outlast_stalls();
+        } else {
             inject.hold_asked(100);
         }
         if case == Case::Held {
@@ -14524,6 +14534,7 @@ fn a_settle_brings_in_the_form_files_of_partitions_merged_since_the_ask() {
     let (size, out) = resident_under(&dir, "zpg-");
     assert!(size > 0 && out * 4 < size, "{what}: out: {out} of {size}");
     inject.set_budget(1 << 30);
+    inject.outlast_stalls();
     db.settle().unwrap();
     let c = db.zpage_counts();
     let (size, resident) = resident_under(&dir, "zpg-");
@@ -18321,9 +18332,14 @@ fn a_settle_maps_the_raw_files_it_asked_back() {
             recs < 0.1 && ord < 0.1,
             "{what}: the files out of the page tables: records {recs:.2}, indexes {ord:.2}"
         );
-        // The first file asked, an ordered index, read in after the rest
-        // and inside the wait's stall limit: the wait that ended once the
-        // asked bytes together were back left it unmapped.
+        // What comes back is the test's, and how long the disk takes over it
+        // is not; the looks a stall is are `Room::AllSwinging`'s.
+        if room != Room::AllSwinging {
+            inject.outlast_stalls();
+        }
+        // The first file asked, an ordered index, read in after the rest:
+        // the wait that ended once the asked bytes together were back left
+        // it unmapped.
         if room == Room::AllLate {
             inject.ask_first_late(80);
         }
@@ -18782,6 +18798,7 @@ fn a_settle_asks_for_the_cold_raw_files_and_the_scans_after_a_quiet_stretch_do_n
         // A settle is a rest: it asks for the cold raw files within the
         // room and returns with them back, with nothing to wait for after.
         let mut db = db;
+        inject.outlast_stalls();
         db.settle().unwrap();
         let c = db.zpage_counts();
         let warm = raw_resident(&dir).1;
@@ -18832,6 +18849,7 @@ fn a_settles_raw_rewarm_under_a_cipher_asks_for_the_envelopes_and_decrypts_nothi
         let inject = std::sync::Arc::new(supdb::ZInject::new());
         inject.set_budget(1 << 30);
         inject.set_slack(room);
+        inject.outlast_stalls();
         let opts = || Options {
             zpages_inject: Some(inject.clone()),
             partition_bytes: Some(400 << 10),
