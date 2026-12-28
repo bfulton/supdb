@@ -2458,8 +2458,24 @@ mod tests {
         assert_eq!(said, Some(&"a test's panic of a started thread"));
     }
 
+    /// The mappings `all_but` has left to make once `most_mappings` is held.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    const FEW: usize = 1 << 12;
+
+    /// All but the last thousands of the mappings the kernel lets the process
+    /// have, by its own limit: a machine's may be sixteen times another's.
+    #[cfg(all(target_os = "linux", not(supdb_emulated)))]
+    fn most_mappings() -> Split {
+        let limit = std::fs::read_to_string("/proc/sys/vm/max_map_count").unwrap();
+        let limit: usize = limit.trim().parse().unwrap();
+        let some = FEW..=1 << 22;
+        assert!(some.contains(&limit), "premise: {limit} can be used up");
+        Split::of((limit - FEW / 2) / 2).unwrap()
+    }
+
     /// Every mapping but `left` of the most the kernel lets the process have,
-    /// for as long as the answer is held: pages of nothing, one mapping each.
+    /// for as long as the answer is held: pages of nothing, one mapping each,
+    /// beside what `most_mappings` made.
     #[cfg(all(target_os = "linux", not(supdb_emulated)))]
     fn all_but(left: usize) -> Vec<Split> {
         let page = |i: usize| {
@@ -2470,12 +2486,9 @@ mod tests {
             let at = p as usize;
             (p != libc::MAP_FAILED).then_some(Split { at, len: 4096 })
         };
-        let mut pages = Vec::with_capacity(1 << 18);
-        pages.extend((0..1 << 18).map_while(page));
-        assert!(
-            pages.len() < 1 << 18,
-            "premise: a kernel that counts mappings"
-        );
+        let mut pages = Vec::with_capacity(FEW);
+        pages.extend((0..FEW).map_while(page));
+        assert!(pages.len() < FEW, "premise: the kernel's limit is met");
         pages.truncate(pages.len() - left);
         pages
     }
@@ -2577,6 +2590,7 @@ mod tests {
         };
         start().unwrap();
         assert!(held(), "from the first start on");
+        let _most = most_mappings();
         {
             let _full = all_but(0);
             let rooms: Vec<_> = (0..SPARED).map(|_| spare_for_a_thread()).collect();
