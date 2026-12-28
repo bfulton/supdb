@@ -1183,6 +1183,7 @@ fn a_log_file_begun_past_a_lost_covered_record_ends_the_log() {
             linked: true,
             short,
             gone,
+            covered: None,
         });
         let r = Wal::replay_view(
             &path,
@@ -1487,6 +1488,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
             linked: due,
             short: false,
             gone: None,
+            covered: None,
         };
         let mut w = Wal::open_append(&path, None, 6, 10, 0, Some(after), 0).unwrap();
         w.append(b"k", b"v");
@@ -1520,6 +1522,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         linked: false,
         short: false,
         gone: None,
+        covered: None,
     });
     let bare = &old(5, 10)[..WAL_SEALED_LEN_V2];
     let path = held.dir().join("wal-00000005");
@@ -1592,6 +1595,7 @@ fn a_log_of_the_old_form_where_the_slot_names_a_link_is_refused() {
         linked: false,
         short: false,
         gone: Some(3),
+        covered: None,
     });
     let walked = Wal::replay_view(
         &new,
@@ -2007,6 +2011,100 @@ fn a_file_whose_held_batches_were_dropped_hands_the_place_to_the_next() {
     let db = Db::open(&dir, o(2)).unwrap();
     opened_around_the_slot(db, &dir, o(64), n, (1, false));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Batches the log held at a table's freeze, written by a sync that comes
+/// between the slot that covers them and the word that it does: the slot says
+/// the place before their record, and the file holds nothing past it that the
+/// slot does not cover. An open that finds it so goes on from the record's
+/// end. With the file closed behind the record, the slot it writes, which
+/// lets the file go, says the head of the file it needs; with the file the
+/// live one, that slot says the record's end, there and lost with the tail a
+/// power cut takes. The opens after hold every commit.
+#[test]
+fn a_file_whose_held_batches_the_slot_covers_hands_the_place_to_the_next() {
+    for closed in [true, false] {
+        let dir = crate::scratch::path(&format!("place-written-{closed}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let n = 40;
+        let o = |l0_trigger| Options {
+            sync: SyncPolicy::Explicit,
+            seal_rotates_wal: false,
+            promote: false,
+            partition_on_flush: false,
+            l0_trigger,
+            ..opts()
+        };
+        let mut db = Db::create(&dir, o(3)).unwrap();
+        for c in 0..n {
+            db.put(&key(c), &val(c));
+            db.commit().unwrap();
+            if c % 20 == 19 {
+                let told = db.shared.log_covered.load(AtomicOrdering::Acquire);
+                db.seal().unwrap();
+                db.settle().unwrap();
+                // As it stood until the slot's sync had returned.
+                db.shared.log_covered.store(told, AtomicOrdering::Release);
+            }
+        }
+        let slot = |dir: &Path| manifest_read_all(dir).unwrap().0.remove(0);
+        let was = slot(&db.dir);
+        let p = was.place.unwrap();
+        let before = db.wal.written;
+        assert_eq!(
+            (p.id, p.exact, p.at),
+            (0, false, wal_stream_at(before)),
+            "the premise: noted over a hold"
+        );
+        db.sync().unwrap();
+        let end = db.wal.written;
+        assert!(end > before, "the premise: written behind the place");
+        if closed {
+            db.rotate_wal().unwrap();
+        }
+        assert_eq!(db.wal_held_done.0, 0, "the premise: none dropped");
+        db.crash();
+        let mut db = Db::open(&dir, o(2)).unwrap();
+        if closed {
+            opened_around_the_slot(db, &dir, o(64), n, (1, false));
+            let _ = std::fs::remove_dir_all(&dir);
+            continue;
+        }
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let now = slot(&db.dir);
+        assert!(now.seq > was.seq, "the premise: a slot was written");
+        assert_eq!((now.covered, now.needs_log), (was.covered, 0));
+        let q = now.place.unwrap();
+        assert_ne!(q.tag, p.tag, "the place is behind another record");
+        assert_eq!(
+            (q.id, q.own, q.at, q.exact),
+            (0, p.own, wal_stream_at(end), false),
+            "the slot says the end of what the file holds"
+        );
+        db.crash();
+        let log = Db::wal_path(&dir, 0);
+        let mut held = n;
+        for cut in [false, true] {
+            if cut {
+                // What the opens before committed goes with the tail.
+                let f = std::fs::OpenOptions::new().write(true).open(&log).unwrap();
+                f.set_len(before).unwrap();
+                held = n;
+            }
+            for life in 0..3 {
+                let at = format!("cut {cut}, life {life}");
+                let mut db = Db::open(&dir, o(64)).unwrap_or_else(|e| panic!("{at}: {e}"));
+                holds(&db, held).unwrap_or_else(|e| panic!("{at}: {e}"));
+                db.put(&key(held), &val(held));
+                db.commit().unwrap();
+                db.sync().unwrap();
+                held += 1;
+                db.crash();
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The head of every log file a slot may come to need is known, as the file's

@@ -2504,6 +2504,8 @@ impl Db {
         // sequence the first of them there ends below (`Wal::note_heads`).
         #[cfg(feature = "cipher")]
         let mut heads: Vec<(u64, u64)> = Vec::new();
+        #[cfg(feature = "cipher")]
+        let mut moved = None;
         for (i, &id) in wal_ids.iter().enumerate() {
             let walk = Wal::walk_of(place, i.checked_sub(1).map(|b| wal_ids[b]), id, &mut link)?;
             if matches!(walk, LogWalk::Covered) {
@@ -2599,6 +2601,18 @@ impl Db {
                     heads.push((id, end));
                 }
             }
+            // The slot's place moved past the records behind it that the slot
+            // covers. The file after this one follows the last of them, so a
+            // slot that lets this file go can say that file's head only where
+            // the place is behind them (`vault::Places::of_slot`). It is as
+            // little exact as it was, since a cut may have taken others.
+            #[cfg(feature = "cipher")]
+            if let (LogWalk::From(mut p), Some(after)) = (walk, link) {
+                if let Some(at) = after.covered {
+                    (p.at, p.tag) = (at, after.link);
+                    moved = Some((from, p));
+                }
+            }
             // A file the log ended at answers no frame of its own applied
             // (`replay_frames`), and the sequence the fill reached.
             applied.push(next != from && !ended);
@@ -2675,6 +2689,10 @@ impl Db {
         // of this layout may be written before it, which a build of that
         // release passes over or refuses.
         if let Some(v) = vault::under(dir) {
+            #[cfg(feature = "cipher")]
+            if let Some((seq, p)) = moved {
+                v.note_place(seq, p);
+            }
             v.finish_open()?;
         }
         // After the replay, whose refusals leave every file as found, and

@@ -443,6 +443,13 @@ pub(super) struct After {
     /// goes on at holds the history alone where it was begun after the link.
     #[cfg(feature = "cipher")]
     pub(super) gone: Option<u64>,
+    /// Where the walk's last record ends in the stream of the file the
+    /// slot's place is in, with nothing applied: every record it kept there
+    /// the slot covers, batches the log held when the place was taken
+    /// (`vault::Place::exact`), written after the slot that says it. None
+    /// where it kept none.
+    #[cfg(feature = "cipher")]
+    pub(super) covered: Option<u64>,
 }
 
 /// A file of the log or a run an open found, by its name, and the open's one
@@ -3517,6 +3524,7 @@ impl Wal {
                 linked: enc.link().is_some(),
                 short: next == from && follows.is_some_and(|w| w.short),
                 gone: None,
+                covered: kept.filter(|_| placed.is_some() && next == from),
             };
             *link = match kept {
                 Some(end) => Some(on(buf.tag_before(end as usize))),
@@ -3561,6 +3569,8 @@ impl Wal {
                 short: !p.exact,
                 #[cfg(feature = "cipher")]
                 gone: None,
+                #[cfg(feature = "cipher")]
+                covered: None,
             });
         }
         if id != due {
