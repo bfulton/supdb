@@ -17677,10 +17677,29 @@ fn reader_threads_over_blocks_tuned(
     // store's timing -- one run in thirty, a look refused at the flush's
     // last landing dropped them, every commit after filed writes, and
     // the quiet writer below had published no form at all.
+    //
+    // The forms are given up first, whatever the threads left: a commit does
+    // so where the writer has waited for the thread longer than building them
+    // takes, with point reads since and too few scans to pay for it
+    // (`Stats::upkeep_abandons_unscanned`), and those waits are the machine's:
+    // on a slow one the last commit below could be the one that does, and the
+    // reader's scan after it finds no form at its commit. The scans after a
+    // giving up take the forms back, and a commit after them owes nothing for
+    // what came before.
     let mut sink = 0usize;
+    let r = db.reader().unwrap();
+    assert_eq!(read_vec(&r, &key(0)).len(), 1);
+    db.add_upkeep_wait(3_600_000_000_000);
+    db.put(&key(0), b"901");
+    db.commit().unwrap();
+    quiet(&mut db);
+    assert_eq!(
+        db.upkeep_outran(),
+        upkeep != supdb::Upkeep::Inline,
+        "the commit after an hour's wait gives the forms up"
+    );
     db.scan(b"", usize::MAX, kv(&mut |_k, v| sink += v.len()))
         .unwrap();
-    let r = db.reader().unwrap();
     r.scan(&key(0), 500, kv(&mut |_k, v| sink += v.len()))
         .unwrap();
     for k in (1..keys).step_by(11) {
@@ -18440,6 +18459,9 @@ fn a_scan_snapshot_stands_across_a_publish_that_leaves_the_memtables() {
             ..common::options()
         };
         let mut db = Db::create(&d, opts).unwrap();
+        // The machine's waits for the upkeep thread are not counted: enough
+        // of them give the forms up, and a scan then sorts for itself.
+        db.add_upkeep_wait(0);
         let mut m = ScanModel::default();
         let key = |k: u32| format!("key-{k:06}");
         let between = |k: u32, i: u32| format!("key-{k:06}x{i}");
@@ -21799,6 +21821,9 @@ fn a_carried_order_that_names_a_dropped_key_is_not_the_seals() {
         ..common::options()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
+    // The machine's waits for the upkeep thread are not counted: enough of
+    // them give the forms up, and the seal then carries no order.
+    db.add_upkeep_wait(0);
     let mut m = ScanModel::default();
     for k in 0..3000u32 {
         m.append(&mut db, &format!("key-{k:05}"), "p");
