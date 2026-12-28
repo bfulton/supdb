@@ -1223,6 +1223,64 @@ fn a_log_file_begun_past_a_lost_covered_record_ends_the_log() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The end a walk says of the records it kept behind the slot's place where
+/// the slot covers every one (`After::covered`): in the place's own file and
+/// no other of its id, and none where a record is past what the slot covers
+/// or no record is kept.
+#[test]
+fn a_walk_says_the_end_of_the_covered_records_behind_the_place() {
+    let dir = crate::scratch::path("covered-end");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let held = vault::Vault::create(&dir, &vault::tests::cipher(9)).unwrap();
+    let path = held.dir().join("wal-00000005");
+    let begun = [7; vault::TAG_LEN];
+    let (enc, mut file) = Wal::begin(&path, 5, WAL_LOOSE, 0, begun).unwrap();
+    let head = file.len();
+    let (mut frames, mut record) = (Vec::new(), Vec::new());
+    wal_frame(&mut frames, 0, 12, wal_seed(5), WAL_PUT, b"k", b"v");
+    wal_frame(&mut frames, 0, 13, wal_seed(5), WAL_COMMIT, b"", b"");
+    let mut enc = enc.unwrap();
+    enc.seal_into(wal_stream_at(head as u64), &frames, &mut record)
+        .unwrap();
+    file.extend_from_slice(&record);
+    let walk = |file: &[u8], from: u64, own: vault::Link| {
+        let place = vault::Place {
+            id: 5,
+            own: Some(own),
+            at: wal_stream_at(head as u64),
+            tag: begun,
+            exact: false,
+            synced: false,
+        };
+        let mut link = None;
+        let walk = Wal::walk_of(Some(place), None, 5, &mut link).unwrap();
+        let (next, _, _) = Wal::replay_view(
+            &path,
+            file,
+            5,
+            from,
+            from,
+            true,
+            walk.place(),
+            &mut link,
+            &Default::default(),
+            |_, _, _, _| {},
+            |next, _| Ok(next),
+        )
+        .unwrap();
+        let after = link.unwrap();
+        (next, after.covered, after.link == enc.next_link())
+    };
+    let end = wal_stream_at(file.len() as u64);
+    assert_eq!(walk(&file, 14, begun), (14, Some(end), true));
+    assert_eq!(walk(&file, 14, [8; vault::TAG_LEN]), (14, None, true));
+    assert_eq!(walk(&file, 12, begun), (14, None, true));
+    assert_eq!(walk(&file[..head], 14, begun), (14, None, false));
+    drop(held);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The take of a record found past a failed one (`wal_take_past`): one
 /// whose batch begins above what the records before the failed one
 /// hold and at the floor or below is taken, one above the floor
