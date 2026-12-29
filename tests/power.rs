@@ -11056,6 +11056,108 @@ fn a_slot_torn_inside_a_drain_beside_a_merge_reopens_to_every_acknowledged_write
     }
 }
 
+/// The most a history over thin pieces keeps in one partition, above every key
+/// the histories write (`gathered_history`).
+const BALLAST: usize = 1200;
+
+/// A history of `n` commits, a delete among every six (`write`), each sealed
+/// and landed, over a partition none of them is a quarter of: every merge is of
+/// their pieces with each other (`Options::gather_share`), and the partition
+/// stands. The commits returned before the cut, and the steps the layer had
+/// taken when the partition was made, before which no cut is taken.
+fn gathered_history(d: &Path, opts: &Options, s: &cutfs::Session, n: usize) -> (usize, usize, u64) {
+    let mut db = Db::create(d, opts.clone()).unwrap();
+    for i in 0..BALLAST {
+        db.append(format!("z{i:05}").as_bytes(), &[b'z'; 60]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.levels(), (1, 0), "premise: one partition");
+    let from = s.steps();
+    let (mut acked, mut done) = (0, 0);
+    for c in 0..n {
+        write(&mut db, c);
+        if db.commit().is_err() {
+            break;
+        }
+        done = c + 1;
+        if !s.taken() {
+            acked = done;
+        }
+        if db.seal().and_then(|()| db.settle()).is_err() {
+            break;
+        }
+    }
+    let waits = db.seal_waits();
+    assert!(
+        s.taken() || (waits.gathers >= 3 && db.levels().0 == 1 && db.levels().1 < n / 2),
+        "premise: the pieces merged with each other: {} gathers, {:?}",
+        waits.gathers,
+        db.levels()
+    );
+    s.cut_now();
+    gone(db, opts);
+    (acked, done, from)
+}
+
+/// The pieces of a range merged with each other, and their tombstones kept over
+/// the partition beneath: cut at every step from the first seal to past the
+/// last merge, each state dropped, torn, and torn at a slot, in each form a
+/// store is kept in, and the store reopens to every commit acknowledged, whole
+/// and in order.
+#[test]
+fn every_step_of_pieces_merged_with_each_other_reopens_to_what_returned() {
+    let commits = 14;
+    let shape = |o: Options| Options {
+        partition_bytes: Some(1 << 20),
+        seal_bytes: 1 << 20,
+        l0_trigger: 3,
+        ..o
+    };
+    for (form, opts) in forms().into_iter().map(|(f, o)| (f, shape(o))) {
+        let name = format!("cut-gather-{form}");
+        let d = scratch(&name);
+        let s = cutfs::watch(&[&d]);
+        let (_, _, from) = gathered_history(&d, &opts, &s, commits);
+        let total = s.steps();
+        s.restore(Mode::Drop);
+        let (mut cuts, mut short) = (0u64, 0u64);
+        let mut fails = Vec::new();
+        for at in from + 1..=total + 1 {
+            for mode in [
+                Mode::Drop,
+                Mode::Tear(at * 131),
+                Mode::TearSlot(at * 131 + 1),
+            ] {
+                clear(&d);
+                s.restore(Mode::Drop);
+                s.cut_at(at);
+                let (acked, done, _) = gathered_history(&d, &opts, &s, commits);
+                let cut = s.cut_step();
+                let trail = s.trail();
+                s.restore(mode);
+                cuts += 1;
+                match holds_a_prefix(&d, &opts, acked, done) {
+                    Ok(k) => short += u64::from(k < done),
+                    Err(e) => fails.push(format!(
+                        "{name}: cut before step {at} ({cut:?}), {mode:?}: {e}\n  {}",
+                        trail.join("\n  ")
+                    )),
+                }
+            }
+            if fails.len() >= most_fails() {
+                break;
+            }
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(fails.is_empty(), "{}", fails.join("\n\n"));
+        eprintln!("{name}: {cuts} cuts from step {from}, {short} short of the commits made");
+        assert!(short > 0, "{name}: premise: a cut lost a commit");
+    }
+}
+
 /// A checkpoint where a link is refused copies each file and syncs it
 /// through the handle that wrote the copy (`vault::copy_synced`): with the
 /// writeback of a copy's write failed (`cutfs::WbFault`), that description

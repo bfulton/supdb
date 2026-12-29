@@ -7766,6 +7766,20 @@ fn ss_commit_answer(db: &mut Db) -> supdb::Error {
     answer.expect("the commit that answered")
 }
 
+/// The two merges a range's thin pieces may be given (`Options::gather_share`):
+/// into their partition, whatever it holds, and with each other.
+fn merge_kinds() -> [(&'static str, u64); 2] {
+    [("into", 0), ("gather", base().gather_share)]
+}
+
+/// `base`, every merge into a partition.
+fn into_partitions() -> Options {
+    Options {
+        gather_share: 0,
+        ..base()
+    }
+}
+
 /// A store of one partition over 400,000 keys and two pieces over keys it
 /// holds, so that the second piece's durable landing starts a merge of the
 /// range, as `tests/db.rs`'s held-landing tests build it. `before_second`
@@ -7808,6 +7822,8 @@ fn ss_store_with_a_merge_due(
         wait_for("the seal's landing", || !db.in_flight().0);
     }
     wait_for("the merge's start", || db.in_flight().1);
+    let gathers = db.seal_waits().gathers;
+    assert_eq!(gathers > 0, opts.gather_share > 0, "{gathers} gathers");
     (db, opts)
 }
 
@@ -7854,12 +7870,21 @@ fn ss_named_by_no_manifest(d: &Path, piece: &str, why: &str) {
 /// the piece's acknowledged writes.
 #[test]
 fn a_seal_whose_directory_fsync_failed_is_named_by_no_manifest() {
-    let d = scratch("dur-ss-dirsync");
+    for (kind, share) in merge_kinds() {
+        ss_directory_fsync_failed(kind, share);
+    }
+}
+
+fn ss_directory_fsync_failed(kind: &str, share: u64) {
+    let d = scratch(&format!("dur-ss-dirsync-{kind}"));
     let mut model = SsModel::new();
     // A store of files: it removes a segment by its name.
-    let (mut db, opts) = ss_store_with_a_merge_due(&d, common::files(base()), &mut model, |db| {
-        db.hold_merge_landing(true)
-    });
+    let base = Options {
+        gather_share: share,
+        ..common::files(base())
+    };
+    let (mut db, opts) =
+        ss_store_with_a_merge_due(&d, base, &mut model, |db| db.hold_merge_landing(true));
     // The merge's outputs written and their directory fsynced, before the
     // third piece exists: no directory fsync after this succeeds.
     wait_for("the merge at its landing hold", || {
@@ -7918,13 +7943,20 @@ fn a_seal_whose_directory_fsync_failed_is_named_by_no_manifest() {
 /// and the stop.
 #[test]
 fn a_merge_a_close_joined_leaves_orphans_the_next_open_removes() {
-    let d = scratch("dur-close-merge-orphans");
+    for (kind, share) in merge_kinds() {
+        close_joins_a_merge(kind, share);
+    }
+}
+
+fn close_joins_a_merge(kind: &str, share: u64) {
+    let d = scratch(&format!("dur-close-merge-orphans-{kind}"));
     let mut model = SsModel::new();
     let opts = Options {
         seal_bytes: 1 << 20,
         partition_bytes: Some(64 << 20),
         l0_trigger: 2,
         publish_in_background: false,
+        gather_share: share,
         ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -8002,7 +8034,13 @@ fn a_merge_a_close_joined_leaves_orphans_the_next_open_removes() {
 /// (`a_settle_after_a_drain_that_owed_leaves_nothing_owed`, tests/db.rs).
 #[test]
 fn a_drop_between_a_flushs_drain_and_the_merges_landing_drops_what_was_owed() {
-    let d = scratch("dur-drop-owed-flush");
+    for (kind, share) in merge_kinds() {
+        drop_owed(kind, share);
+    }
+}
+
+fn drop_owed(kind: &str, share: u64) {
+    let d = scratch(&format!("dur-drop-owed-flush-{kind}"));
     let mut model = SsModel::new();
     let opts = Options {
         seal_bytes: 1 << 20,
@@ -8010,6 +8048,7 @@ fn a_drop_between_a_flushs_drain_and_the_merges_landing_drops_what_was_owed() {
         l0_trigger: 2,
         publish_in_background: false,
         partition_on_flush: false,
+        gather_share: share,
         ..common::files(base())
     };
     assert!(
@@ -8131,11 +8170,24 @@ fn a_drop_between_a_flushs_drain_and_the_merges_landing_drops_what_was_owed() {
 /// failure is the seal's own and is not tried again: the queue stops.
 #[test]
 fn a_seal_whose_data_fsync_failed_is_published_to_nobody_and_named_by_no_manifest() {
-    let d = scratch("dur-ss-datasync");
+    for (kind, share) in merge_kinds() {
+        ss_data_fsync_failed(kind, share);
+    }
+}
+
+fn ss_data_fsync_failed(kind: &str, share: u64) {
+    let d = scratch(&format!("dur-ss-datasync-{kind}"));
     let mut model = SsModel::new();
     // A store of files: it cuts the seal's piece by its name.
-    let (mut db, opts) = ss_store_with_a_merge_due(&d, common::files(base()), &mut model, |db| {
-        db.hold_merge_landing(true)
+    let base = Options {
+        gather_share: share,
+        ..common::files(base())
+    };
+    let (mut db, opts) =
+        ss_store_with_a_merge_due(&d, base, &mut model, |db| db.hold_merge_landing(true));
+    // Its output has its name before the store's are listed.
+    wait_for("the merge at its landing hold", || {
+        db.merge_waits_at_landing()
     });
     assert_eq!(db.levels(), (1, 2));
     let pieces_before = seg_names(&d);
@@ -8300,11 +8352,22 @@ fn a_later_seal_names_no_seal_whose_fsync_failed_and_retires_none_of_its_log() {
 #[test]
 #[cfg(feature = "cipher")]
 fn a_seal_whose_envelope_failed_under_a_cipher_is_made_durable_by_no_manifest() {
-    let d = scratch("dur-ss-cipher");
+    for (kind, share) in merge_kinds() {
+        ss_envelope_failed(kind, share);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[cfg(feature = "cipher")]
+fn ss_envelope_failed(kind: &str, share: u64) {
+    let d = scratch(&format!("dur-ss-cipher-{kind}"));
     let mut model = SsModel::new();
-    let (mut db, opts) = ss_store_with_a_merge_due(&d, under_cipher(), &mut model, |db| {
-        db.hold_merge_landing(true)
-    });
+    let base = Options {
+        gather_share: share,
+        ..under_cipher()
+    };
+    let (mut db, opts) =
+        ss_store_with_a_merge_due(&d, base, &mut model, |db| db.hold_merge_landing(true));
     assert_eq!(db.levels(), (1, 2));
     let late_before = db.cipher_counts().unwrap().late;
     db.hold_seal_sync(true);
@@ -10084,12 +10147,19 @@ impl SsWatchdog {
 /// none after it.
 #[test]
 fn a_presync_that_fails_before_its_seals_publish_stops_every_manifest() {
-    let d = scratch("dur-ss-presync-early");
+    for (kind, share) in merge_kinds() {
+        ss_presync_failed(kind, share);
+    }
+}
+
+fn ss_presync_failed(kind: &str, share: u64) {
+    let d = scratch(&format!("dur-ss-presync-early-{kind}"));
     let mut model = SsModel::new();
     // The records' presync is the close on the seal thread's, where a run
     // is not closed readable on the writer (`Options::close_readable_inline`).
     let base = Options {
         close_readable_inline: false,
+        gather_share: share,
         ..base()
     };
     let (mut db, opts) =
@@ -10574,8 +10644,9 @@ fn a_settle_after_the_logs_failed_sync_answers_it() {
 fn a_merge_finished_beside_a_failing_seal_is_held_in_the_same_look() {
     let d = scratch("dur-ss-same-look");
     let mut model = SsModel::new();
-    let (mut db, opts) =
-        ss_store_with_a_merge_due(&d, base(), &mut model, |db| db.hold_merge_landing(true));
+    let (mut db, opts) = ss_store_with_a_merge_due(&d, into_partitions(), &mut model, |db| {
+        db.hold_merge_landing(true)
+    });
     wait_for("the merge at its landing hold", || {
         db.merge_waits_at_landing()
     });
@@ -16813,7 +16884,7 @@ fn a_merge_whose_helper_sync_failed_lands_nothing() {
             helper_fault: Some(fault.clone()),
             ..Default::default()
         },
-        ..base()
+        ..into_partitions()
     };
     let mut model = SsModel::new();
     let armed = fault.clone();
@@ -18295,8 +18366,9 @@ fn a_commit_of_a_life_with_no_close_is_named_by_the_life_after() {
 fn a_paused_segment_work_lands_nothing_until_it_goes_on() {
     let d = scratch("dur-tidy-pause");
     let mut model = SsModel::new();
-    let (db, _) =
-        ss_store_with_a_merge_due(&d, base(), &mut model, |db| db.hold_merge_landing(true));
+    let (db, _) = ss_store_with_a_merge_due(&d, into_partitions(), &mut model, |db| {
+        db.hold_merge_landing(true)
+    });
     wait_for("the merge at its landing hold", || {
         db.merge_waits_at_landing()
     });
@@ -18379,8 +18451,9 @@ fn a_pause_asked_inside_a_landing_returns_after_it() {
     use std::sync::Arc;
     let d = scratch("dur-tidy-pause-inside");
     let mut model = SsModel::new();
-    let (db, _) =
-        ss_store_with_a_merge_due(&d, base(), &mut model, |db| db.hold_merge_landing(true));
+    let (db, _) = ss_store_with_a_merge_due(&d, into_partitions(), &mut model, |db| {
+        db.hold_merge_landing(true)
+    });
     wait_for("the merge at its landing hold", || {
         db.merge_waits_at_landing()
     });

@@ -774,3 +774,47 @@ fn a_gather_takes_the_pieces_not_much_larger_than_those_after_them() {
         assert_eq!(run, want, "{newest_first:?}");
     }
 }
+
+/// What the rule costs a store whose table has stopped growing: pieces of about
+/// one size over a partition of many. A byte is merged a few times over, into a
+/// gather or a partition, where a merge at every four pieces wrote a quarter of
+/// the partition for each piece's worth, and a dozen pieces stand over a range
+/// at most (docs/design.md, **Write.**).
+#[test]
+fn a_byte_is_merged_a_few_times_however_large_its_partition() {
+    // The partitions of 100 GiB and of 1 TiB, in the pieces a table is cut to.
+    for (part, most) in [(136, 7.0), (1316, 9.0)] {
+        let part = part * 1000u64;
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let (mut new, mut merged, mut stood) = (0, 0, 0);
+        let mut over: Vec<u64> = Vec::new();
+        for _ in 0..50_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let piece = 750 + x % 500;
+            new += piece;
+            over.insert(0, piece);
+            stood = stood.max(over.len());
+            if over.len() < 4 {
+                continue;
+            }
+            let bytes: u64 = over.iter().sum();
+            if bytes * gather::GATHER_SHARE >= part {
+                merged += part + bytes;
+                over.clear();
+                continue;
+            }
+            let n = gather::gather_run(over.iter().copied());
+            if n >= 4 {
+                let bytes = over.drain(..n).sum();
+                merged += bytes;
+                over.insert(0, bytes);
+            }
+        }
+        let per = merged as f64 / new as f64;
+        assert!(per <= most, "{part}: {per:.2} bytes merged a new one");
+        assert!(per > most - 1.0, "{part}: {per:.2}, less than the doc says");
+        assert!(stood <= 12, "{part}: {stood} pieces");
+    }
+}

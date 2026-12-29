@@ -18587,11 +18587,18 @@ fn a_commit_that_syncs_lends_its_burst_to_the_thread() {
 /// wrong by ten.
 #[test]
 fn a_piece_kept_across_a_merge_is_ranked_against_the_partition_it_meets() {
-    let d = scratch("kept-piece-ranks");
+    // The two pieces into their partition, and with each other.
+    kept_piece_ranks("into", 0, (1, 1));
+    kept_piece_ranks("gather", common::options().gather_share, (1, 2));
+}
+
+fn kept_piece_ranks(kind: &str, gather_share: u64, after: (usize, usize)) {
+    let d = scratch(&format!("kept-piece-ranks-{kind}"));
     let opts = Options {
         seal_bytes: 1 << 20,
         partition_bytes: Some(64 << 20),
         l0_trigger: 2,
+        gather_share,
         ..common::options()
     };
     let mut db = Db::create(&d, opts).unwrap();
@@ -18658,8 +18665,8 @@ fn a_piece_kept_across_a_merge_is_ranked_against_the_partition_it_meets() {
     db.settle().unwrap();
     assert_eq!(
         db.levels(),
-        (1, 1),
-        "a new partition, and the third piece kept over it"
+        after,
+        "the two pieces merged, and the third kept"
     );
     let mut seen: BTreeMap<Vec<u8>, Vec<Vec<u8>>> = BTreeMap::new();
     db.scan(
@@ -18715,12 +18722,20 @@ fn a_piece_kept_across_a_merge_is_ranked_against_the_partition_it_meets() {
 /// the snapshot that stood.
 #[test]
 fn a_scan_snapshot_stands_across_a_publish_that_leaves_the_memtables() {
-    for (label, block_cache) in [("stands", false), ("stands-cache", true)] {
+    let share = common::options().gather_share;
+    // The merge into the partition, and of the pieces with each other.
+    for (label, block_cache, gather_share) in [
+        ("stands", false, 0),
+        ("stands-cache", true, 0),
+        ("stands-gather", false, share),
+        ("stands-gather-cache", true, share),
+    ] {
         let d = scratch(&format!("snap-stands-{label}"));
         let opts = Options {
             seal_bytes: 1 << 20,
             partition_bytes: Some(64 << 20),
             l0_trigger: 2,
+            gather_share,
             scan_block_cache: block_cache,
             // The builds counted below are the scans' own.
             forms_settle_backlog_pct: 0,
@@ -18831,7 +18846,7 @@ fn a_scan_snapshot_stands_across_a_publish_that_leaves_the_memtables() {
         // the gate's load.
         wait_for_with(
             || {
-                if !db.in_flight().1 && db.levels() == (1, 0) {
+                if !db.in_flight().1 && db.levels() == (1, usize::from(gather_share > 0)) {
                     return true;
                 }
                 db.commit().unwrap();
@@ -18846,12 +18861,13 @@ fn a_scan_snapshot_stands_across_a_publish_that_leaves_the_memtables() {
             builds,
             "{label}: nothing sorted again across the merge's landing"
         );
-        // The handle's look has no tables to carry; the writer's has
-        // them with the cache and carries the snapshot with them.
-        let want = if block_cache { 1 } else { 2 };
+        // The handle's look has no tables to carry. The writer's has them with
+        // the cache and carries the snapshot with them, and without it takes
+        // the live table's order, which is no build, where a commit since the
+        // landing let go of its hold.
         assert!(
-            db.snapshots_stood() >= stood + want,
-            "{label}: the snapshot stood for the writer and the handle: {} from {stood}",
+            db.snapshots_stood() > stood,
+            "{label}: the snapshot stood for the handle: {} from {stood}",
             db.snapshots_stood()
         );
         // Writes after it: updates of keys the snapshot holds and keys
@@ -21247,11 +21263,18 @@ fn a_failed_landing_stops_the_seals_behind_it_and_a_reopen_replays_them() {
 
 #[test]
 fn a_merge_that_finishes_while_a_seal_is_between_its_phases_lands_after_it() {
-    let d = scratch("held-landing");
+    // The two pieces into their partition, and with each other.
+    held_landing("into", 0, (1, 1));
+    held_landing("gather", common::options().gather_share, (1, 2));
+}
+
+fn held_landing(kind: &str, gather_share: u64, after: (usize, usize)) {
+    let d = scratch(&format!("held-landing-{kind}"));
     let opts = Options {
         seal_bytes: 1 << 20,
         partition_bytes: Some(64 << 20),
         l0_trigger: 2,
+        gather_share,
         ..common::options()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -21286,6 +21309,7 @@ fn a_merge_that_finishes_while_a_seal_is_between_its_phases_lands_after_it() {
         wait_for("the seal's landing", || !db.in_flight().0);
     }
     wait_for("the merge's start", || db.in_flight().1);
+    assert_eq!(db.seal_waits().gathers > 0, gather_share > 0);
     assert_eq!(db.levels(), (1, 2));
     let manifest_before = manifest_bytes(&d);
     // The third piece, held between its phases: published, not durable.
@@ -21324,8 +21348,8 @@ fn a_merge_that_finishes_while_a_seal_is_between_its_phases_lands_after_it() {
     assert_eq!(db.in_flight(), (false, false));
     assert_eq!(
         db.levels(),
-        (1, 1),
-        "the merge landed after the seal: a new partition, the third piece kept"
+        after,
+        "the merge landed after the seal, the third piece kept"
     );
     let manifest_after = manifest_bytes(&d);
     assert_ne!(manifest_after, manifest_before, "the landings wrote it");
@@ -21343,7 +21367,7 @@ fn a_merge_that_finishes_while_a_seal_is_between_its_phases_lands_after_it() {
     check(&db, "after the landings");
     drop(db);
     let db = Db::open(&d, opts).unwrap();
-    assert_eq!(db.levels(), (1, 1), "the manifest names both landings");
+    assert_eq!(db.levels(), after, "the manifest names both landings");
     check(&db, "reopened");
 }
 
