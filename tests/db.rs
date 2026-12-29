@@ -8522,6 +8522,13 @@ fn pieces_are_not_merged_with_one_whose_keys_share_a_blocks_bytes() {
         db.seal().unwrap();
         db.settle()
     };
+    db.close().unwrap();
+    // The close would merge the one piece.
+    let alone = Options {
+        compact: false,
+        ..o.clone()
+    };
+    let mut db = Db::open(&d, alone).unwrap();
     thin(&mut db, 100).unwrap();
     assert_eq!(db.levels(), (1, 1), "premise: a partition and a piece");
     db.close().unwrap();
@@ -8536,7 +8543,11 @@ fn pieces_are_not_merged_with_one_whose_keys_share_a_blocks_bytes() {
         assert_eq!(sec[from + 8..from + 12], 2_000u32.to_le_bytes(), "premise");
         sec.copy_within(from..from + 20, to);
     });
-    let mut db = Db::open(&d, o).unwrap();
+    let merging = Options {
+        key_check: supdb::KeyCheck::AtOpen,
+        ..o
+    };
+    let mut db = Db::open(&d, merging).unwrap();
     let said = thin(&mut db, 200).expect_err("a gather of a forged piece");
     assert!(db.seal_waits().gathers > 0, "premise");
     assert!(
