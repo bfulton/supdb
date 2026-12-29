@@ -498,7 +498,9 @@ impl Reader {
             self.shared.readers.page_back_at(self.own());
         }
         self.log_moved(self.state());
-        if self.fs().scan_keys.borrow().is_none() && self.fs().nested_keys.borrow().is_none() {
+        let fs = self.fs();
+        let held = [&fs.scan_keys, &fs.order, &fs.nested_keys];
+        if held.iter().all(|h| h.borrow().is_none()) {
             self.attn.set(self.attn.get() & !ATTN_LISTS);
             self.attn_open.set(self.attn_open.get() & !ATTN_LISTS);
         }

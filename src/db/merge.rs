@@ -333,7 +333,7 @@ pub(super) fn compact_job(plan: MergePlan) -> Result<MergeOut> {
 /// took registers the loop then paid for at every key (the merge probe,
 /// +400,008 over 200,000 keys against 0476edb57; none with this).
 #[inline(never)]
-fn merge_landing(seg: vault::File, ord: Option<OrdAhead>) -> Result<()> {
+pub(super) fn merge_landing(seg: vault::File, ord: Option<OrdAhead>) -> Result<()> {
     sync_landing(vec![(seg, ord)], || ())
 }
 
@@ -1858,7 +1858,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         slicer.push(k);
         Ok(())
     })
-    .map_err(|e| UnreadInput::named(e, &dir, &inputs))?;
+    .map_err(|e| UnreadInput::named(e, "compact", &dir, &inputs))?;
     let Some((slices, given, total)) = slicer.finish() else {
         return Ok(MergeOut::default());
     };
@@ -1955,9 +1955,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
                 ));
             };
             if !blocks[i].takes_all(&exts) {
-                let why = "supdb: two keys name the same bytes of a block";
-                let e = std::io::Error::new(std::io::ErrorKind::InvalidData, why);
-                return Err(input_read_failed(&dir, &inputs[i], e));
+                return Err(input_read_failed(&dir, &inputs[i], bytes_of_two()));
             }
             if exts.iter().any(|e| e.is_tombstone()) {
                 start = j;
@@ -1985,7 +1983,7 @@ pub(super) fn compact_run<R: MergeRest>(plan: MergePlan, rest: R) -> Result<Merg
         records.clear();
         put
     })
-    .map_err(|e| UnreadInput::named(e, &dir, &inputs))?;
+    .map_err(|e| UnreadInput::named(e, "compact", &dir, &inputs))?;
     steps.step("values");
     if let Some(c) = &counts {
         c.merge_syncs.fetch_add(em.syncs, AtomicOrdering::Relaxed);
@@ -2046,10 +2044,19 @@ impl InputDamage {
     }
 }
 
+/// An input in which two keys name the same bytes of a block
+/// (`RunsApart::takes_all`).
+#[cold]
+#[inline(never)]
+pub(super) fn bytes_of_two() -> std::io::Error {
+    let why = "supdb: two keys name the same bytes of a block";
+    std::io::Error::new(std::io::ErrorKind::InvalidData, why)
+}
+
 /// An input's record that a merge's walk of the keys could not read: the
 /// input's place among the walk's, which knows no names, and the reason.
 #[derive(Debug)]
-struct UnreadInput(usize, std::io::Error);
+pub(super) struct UnreadInput(usize, std::io::Error);
 
 impl UnreadInput {
     #[cold]
@@ -2058,13 +2065,18 @@ impl UnreadInput {
         std::io::Error::new(why.kind(), UnreadInput(i, why))
     }
 
-    /// `e`, or where it is one of these the failed read of the input it
-    /// names (`input_read_failed`).
+    /// `e`, or where it is one of these the failed read by `what` of the
+    /// input it names (`input_failed`).
     #[cold]
     #[inline(never)]
-    fn named(e: std::io::Error, dir: &Path, inputs: &[String]) -> std::io::Error {
+    pub(super) fn named(
+        e: std::io::Error,
+        what: &str,
+        dir: &Path,
+        inputs: &[String],
+    ) -> std::io::Error {
         match e.downcast::<UnreadInput>() {
-            Ok(UnreadInput(i, why)) => input_read_failed(dir, &inputs[i], why),
+            Ok(UnreadInput(i, why)) => input_failed(dir, what, &inputs[i], why),
             Err(e) => e,
         }
     }

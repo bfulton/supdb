@@ -295,7 +295,7 @@ impl GatherJob {
         // An input that did not read as it was written has made an output
         // short of it: refused before the outputs are named (`compact_run`).
         vault::check(&self.dir)?;
-        vault::persist(&self.dir, || Db::with_ords(&names))?;
+        rest.unheld(|| vault::persist(&self.dir, || Db::with_ords(&names)))?;
         Ok(names)
     }
 
@@ -327,36 +327,45 @@ impl GatherJob {
         if announced > 0 {
             vault::expect(&tmp, announced);
         }
+        let failed = |i: usize, e| input_failed(&self.dir, "gather", &f.inputs[i], e);
+        let mut blocks = vec![crate::flatindex::RunsApart::default(); blobs.len()];
+        // Each input's record of the key, parsed once (`compact_run`).
+        let mut records = Vec::with_capacity(blobs.len());
         merge_ranks(&blobs, rest, |k, tied| {
             let (mut start, mut dead) = (0usize, false);
             for (j, &(i, rank)) in tied.iter().enumerate() {
-                let Some((_, exts)) = blobs[i].exts_at(rank) else {
-                    return Err(err("segment key walk: a rank the index does not have"));
+                let Some((_, exts, tail)) = blobs[i].exts_at_full(rank) else {
+                    return Err(failed(i, blobs[i].unread_record(rank)));
                 };
+                if !blocks[i].takes_all(&exts) {
+                    return Err(failed(i, bytes_of_two()));
+                }
                 if exts.iter().any(|e| e.is_tombstone()) {
                     (start, dead) = (j, true);
                 }
+                records.push((i, exts, tail));
             }
             w.begin(k)?;
-            for &(i, rank) in &tied[start..] {
-                blobs[i]
-                    .values_at(rank, |v| w.value(v))
-                    .map_err(|e| input_failed(&self.dir, "gather", &f.inputs[i], e.into()))?;
+            for (i, exts, tail) in &records[start..] {
+                blobs[*i]
+                    .values_of(exts, tail, |v| w.value(v))
+                    .map_err(|e| failed(*i, e))?;
             }
+            // None is held across a step, at which the walk may rest.
+            records.clear();
             w.end_with(dead)
-        })?;
+        })
+        .map_err(|e| UnreadInput::named(e, "gather", &self.dir, &f.inputs))?;
         w.set_merge_output(f.end_seq)?;
         let (lo, hi) = &f.fence;
         let name = fenced_name(NAME_PCS, id, f.end_seq, lo, hi.as_deref());
-        // The index ahead of the piece's sync, as a merge's in a store kept in
-        // one file (`Emitter::finish_piece`), and as well placed in a store of
-        // files.
+        w.count_held_in(&self.ids);
         let (seg, ord) = w
             .finish_unsynced()
             .map_err(|e| vault::context(e, "gather finish"))?;
-        write_ord(&self.dir, &name, &ord)?;
-        seg.sync_all()
-            .map_err(|e| vault::context(e, "gather finish"))?;
+        // No call waits for a gather (`MergePlan::waited`).
+        let ord = self.ids.home(&self.dir).merge_ord(false, &name, &ord)?;
+        merge_landing(seg, ord).map_err(|e| vault::context(e, "gather finish"))?;
         vault::rename(&tmp, self.dir.join(&name))?;
         Ok(name)
     }

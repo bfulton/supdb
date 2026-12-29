@@ -4448,6 +4448,8 @@ impl Reader {
     /// are of: carried where they stand in it, dropped where they do not.
     #[inline(never)]
     pub(super) fn log_moved(&self, st: &State) {
+        // Whatever else is carried.
+        self.drop_orders(st);
         if self.rebase_tables(st) {
             return;
         }
