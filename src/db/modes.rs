@@ -94,10 +94,7 @@ use super::*;
 // batch is read by no handle and written by no later call, and the next
 // commit commits (`Db::unwrite_run_batch`). Under a cipher the same holds of
 // a write of the log that was to carry the run's batch. Nothing of a refused
-// write is held for a later commit or sync, but under `Explicit`, whose run
-// holds its commits for a whole write: a call that finds the device refusing
-// them, a commit's own batch aside, puts them back for the next to write
-// (`Options::held_runs_whole`). A step of the cut that fails is
+// write is held for a later commit or sync; a step of the cut that fails is
 // kept as a failed sync is. A failed fdatasync of the run's file, the
 // commit's own or the one a thread makes behind the writer, or a writeback
 // that thread waited for and the device refused, is kept as the log's is, and
@@ -185,12 +182,9 @@ pub enum SyncPolicy {
     /// and the frames whose records a seal has made durable meanwhile, in
     /// a segment a manifest on the device names, are dropped and never
     /// written, so a store that seals as it goes and is flushed at its
-    /// end writes its log to no file at all. A run of ordered ingest holds
-    /// its commits too, in its table, until two mebibytes of its records are
-    /// there to be written at once (`SegmentOptions::write_piece`), and
-    /// writes the rest to its own file at a `sync`, where the run ends and
-    /// where the store is dropped; it stands or falls with the frames before
-    /// it.
+    /// end writes its log to no file at all. A run of ordered ingest
+    /// writes each commit to its own file as it does under `EveryN`,
+    /// unsynced, and stands or falls with the frames before it.
     ///
     /// Its failures are the other policies' wherever the log is written.
     /// A write of the held batches the device refuses is put back: every

@@ -81,11 +81,10 @@ the open, and refuses a newer one by its version.
 - A `put` of a key above every key in the store is written as an append is,
   once, to the file it stays in, where its value is at most
   `Options::inline_bytes` and the store is in the clear.
-- Under `SyncPolicy::Explicit` keys appended in order wait in the process for a
-  write of 2 MiB, as other commits under it wait for a `sync`. A process killed
-  before one loses the last of them, whole commits from the end; 0.1.0's lost
-  none that had been written in order. Reads of the file they go to are faster in
-  a store of a million keys or more.
+- Keys appended in order under `SyncPolicy::EveryN` and `SyncPolicy::Explicit` go
+  to a file whose pages in memory are of 2 MiB, on Linux where the filesystem has
+  such pages, and point reads of it are faster. While it is written the file is up
+  to 6 MiB longer than what is in it.
 - `settle` also merges what a delete made due and makes again work that was put
   off, so it may take longer, and it answers `Err` where one of them cannot be
   done. `commit` no longer answers a merge or a promotion that only wanted room:

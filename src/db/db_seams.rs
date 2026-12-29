@@ -2260,15 +2260,6 @@ impl Db {
         self.run_fault(RUN_FAULT_WRITE);
     }
 
-    /// A test's: the next two writes of the direct run's file (as
-    /// `fail_next_run_write` names it) fail having written nothing: the
-    /// second is the one the first's failure is answered by.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub fn fail_next_two_run_writes(&mut self) {
-        self.run_fault(RUN_FAULT_TWICE);
-    }
-
     /// A test's: the next write of the direct run's file (as
     /// `fail_next_run_write` names it) writes half of its first part and
     /// then fails, as a short write and an error would.
@@ -2370,6 +2361,16 @@ impl Db {
             let held = w.batch_buf.len() + w.out.buf.len() + w.out.stream_held();
             (w.out.written, held as u64)
         })
+    }
+
+    /// A test's: the pages of 2 MiB made ahead of the open direct run's
+    /// writes (`Options::run_pages_ahead`), and the length its file has for
+    /// them, zero before any. `None` with no run open.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn run_pages_made(&self) -> Option<(u64, u64)> {
+        let out = &self.direct.as_ref()?.w.0.out;
+        Some((out.pages.load(AtomicOrdering::Relaxed), out.long))
     }
 
     /// A test's: whether the open direct run's writer asks a call with

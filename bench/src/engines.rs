@@ -910,10 +910,11 @@ pub struct Supdb {
     /// under any other policy, where the engine lends them
     /// (`Options::held_bursts_lend` off). `supdb-heldfiles`.
     heldfiles: bool,
-    /// Under the held log, a run of ordered ingest writing each commit to
-    /// its file as it returns, where the engine keeps them for a whole
-    /// write piece (`Options::held_runs_whole` off). `supdb-heldrunout`.
-    heldrunout: bool,
+    /// A run of ordered ingest whose file is left to the pages its commits'
+    /// writes make, where the engine's helper makes ones of 2 MiB ahead of
+    /// them (`Options::run_pages_ahead` off). `supdb-heldsmallpages` and
+    /// `supdb-ingestsmallpages`.
+    smallpages: bool,
     /// The store's open fixes the process's mmap threshold at 128 KB
     /// (`Options::malloc_mmap_threshold`, refuted), so every buffer of
     /// that size or more is mapped and unmapped at its free.
@@ -1492,10 +1493,11 @@ struct Policy {
     /// under any other policy, where the engine lends them
     /// (`Options::held_bursts_lend` off). `supdb-heldfiles`.
     heldfiles: bool,
-    /// Under the held log, a run of ordered ingest writing each commit to
-    /// its file as it returns, where the engine keeps them for a whole
-    /// write piece (`Options::held_runs_whole` off). `supdb-heldrunout`.
-    heldrunout: bool,
+    /// A run of ordered ingest whose file is left to the pages its commits'
+    /// writes make, where the engine's helper makes ones of 2 MiB ahead of
+    /// them (`Options::run_pages_ahead` off). `supdb-heldsmallpages` and
+    /// `supdb-ingestsmallpages`.
+    smallpages: bool,
     /// The store's open fixes the process's mmap threshold at 128 KB
     /// (`Options::malloc_mmap_threshold`, refuted), so every buffer of
     /// that size or more is mapped and unmapped at its free.
@@ -1932,7 +1934,7 @@ impl Default for Policy {
             asympin: false,
             inlinemaint: false,
             heldfiles: false,
-            heldrunout: false,
+            smallpages: false,
             mmapthr: false,
             nofitshort: false,
             bglow: false,
@@ -4461,7 +4463,7 @@ impl Supdb {
             asympin,
             inlinemaint,
             heldfiles,
-            heldrunout,
+            smallpages,
             mmapthr,
             nofitshort,
             bglow,
@@ -4644,7 +4646,7 @@ impl Supdb {
             // The upkeep where the arm puts it, or where the engine does.
             upkeep: upkeep.unwrap_or(supdb::Options::default().upkeep),
             held_bursts_lend: !heldfiles,
-            held_runs_whole: !heldrunout,
+            run_pages_ahead: !smallpages,
             malloc_mmap_threshold: if mmapthr { 128 << 10 } else { 0 },
             forms_fit_when_short: !nofitshort,
             background_io: if bglow {
@@ -4986,7 +4988,7 @@ impl Supdb {
             asympin,
             inlinemaint,
             heldfiles,
-            heldrunout,
+            smallpages,
             mmapthr,
             nofitshort,
             bglow,
@@ -5873,8 +5875,8 @@ impl Engine for Supdb {
                     "supdb-heldnoshare"
                 } else if self.heldfiles {
                     "supdb-heldfiles"
-                } else if self.heldrunout {
-                    "supdb-heldrunout"
+                } else if self.smallpages {
+                    "supdb-heldsmallpages"
                 } else if self.ownhandle {
                     "supdb-heldhandle"
                 } else if self.shared && self.sharedbig && self.sharedcapindex {
@@ -6336,6 +6338,9 @@ impl Engine for Supdb {
             } else {
                 "supdb-ingestruncreate"
             };
+        }
+        if self.smallpages {
+            return "supdb-ingestsmallpages";
         }
         if self.formsoffbuilt == Some(true) {
             return "supdb-formsoffbuilt";
@@ -10849,6 +10854,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-ingesttimers"
         | "supdb-ingestsyncbeside"
         | "supdb-ingestruncreate"
+        | "supdb-ingestsmallpages"
         | "supdb-ingesttofit"
         | "supdb-ingestpiece256"
         | "supdb-ingestnoalert"
@@ -10897,7 +10903,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-heldnoshare"
         | "supdb-heldhandle"
         | "supdb-heldfiles"
-        | "supdb-heldrunout"
+        | "supdb-heldsmallpages"
         | "proto-shared"
         | "faster"
         | "faster-readcache"
@@ -11411,10 +11417,9 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             },
             dir,
         )?,
-        // The roster's arm with each commit of a run of ordered ingest
-        // written to the run's file as it returns, as under any policy that
-        // is not the held log (`Options::held_runs_whole` off).
-        "supdb-heldrunout" => supdb_arm(
+        // Its run's file in the pages its commits' writes make
+        // (`Options::run_pages_ahead` off), for each log whose commits wait for no sync.
+        "supdb-heldsmallpages" => supdb_arm(
             |d| {
                 Supdb::with_policy(
                     d,
@@ -11423,7 +11428,21 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
                         durable: false,
                         held: true,
                         noframes: true,
-                        heldrunout: true,
+                        smallpages: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-ingestsmallpages" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        smallpages: true,
                         ..Policy::default()
                     },
                 )

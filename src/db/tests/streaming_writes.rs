@@ -381,6 +381,193 @@ fn a_run_of_unsynced_commits_finds_its_next_block_made() {
     }
 }
 
+/// A read of a file's hole through a mapping that asks for large pages leaves
+/// the bytes as they are, those written before it and those written after, and
+/// says no of a range the file does not reach, which it does not touch.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_page_made_ahead_changes_no_byte_and_ends_with_the_file() {
+    const PAGE: usize = PAGE_AHEAD as usize;
+    let dir = fresh("page-made");
+    let file = vault::create_rw(dir.join("file")).unwrap();
+    let bytes = |from: usize, n: usize| (from..from + n).map(|i| i as u8 | 1).collect::<Vec<_>>();
+    let mut want = bytes(0, PAGE + 5000);
+    file.write_all_at(&want, 0).unwrap();
+    assert!(!file.page_made(2 * PAGE as u64), "past the file's end");
+    assert!(!file.page_made(PAGE as u64), "past its end in part");
+    file.set_len(3 * PAGE as u64).unwrap();
+    for at in [0, PAGE, 2 * PAGE] {
+        file.page_made(at as u64);
+    }
+    want.resize(3 * PAGE, 0);
+    let read = |want: &[u8]| {
+        let mut got = vec![7; want.len()];
+        file.read_exact_at(&mut got, 0).unwrap();
+        assert!(got == want);
+    };
+    read(&want);
+    want[2 * PAGE + 100..2 * PAGE + 9000].copy_from_slice(&bytes(100, 8900));
+    file.write_all_at(&bytes(100, 8900), 2 * PAGE as u64 + 100)
+        .unwrap();
+    read(&want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The length of the one segment a store of a single run has.
+#[cfg(target_os = "linux")]
+fn only_segment(dir: &Path) -> u64 {
+    let names = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap());
+    let segs: Vec<_> = names
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".sup"))
+        .collect();
+    assert_eq!(segs.len(), 1, "{segs:?}");
+    segs[0].metadata().unwrap().len()
+}
+
+/// A run whose commits wait for no sync has the pages its file comes to made
+/// by its helper ahead of its writes, where the filesystem keeps files in
+/// pages of that size, and its commits' records are in them; its file is
+/// longer for them than what is written. Closed, it is as long as one with
+/// none made, wherever its records and its index end among the pages; killed,
+/// it holds every commit. One whose commits are synced has none made, nor one
+/// whose length the system will not set.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_of_unsynced_commits_has_its_files_pages_made() {
+    // Where a file of this directory comes in such pages at all.
+    let dir = fresh("run-pages-premise");
+    let file = vault::create_rw(dir.join("file")).unwrap();
+    file.set_len(PAGE_AHEAD).unwrap();
+    let kept = file.page_made(0);
+    let _ = std::fs::remove_dir_all(&dir);
+    let load = |db: &mut Db, to: u64| {
+        let mut n = 0u64;
+        while db.run_written_and_held().is_none_or(|(w, _)| w < to) {
+            for _ in 0..500 {
+                db.put(&n.to_be_bytes(), &[n as u8; 100]);
+                n += 1;
+            }
+            db.commit().unwrap();
+        }
+        n
+    };
+    let holds = |db: &Db, n: u64, what: &str| {
+        let mut k = 0u64;
+        db.scan(b"", usize::MAX, |key, value| {
+            assert_eq!(key, k.to_be_bytes(), "{what}");
+            assert_eq!(value, [k as u8; 100], "{what}: {k}");
+            k += 1;
+        })
+        .unwrap();
+        assert_eq!(k, n, "{what}: every commit");
+    };
+    let every = SyncPolicy::EveryN(u32::MAX);
+    // The records' end a little into a page, where the index ends in the same
+    // one, and late in one, where it ends in the next.
+    for mb10 in [83, 99, 119] {
+        let mut lens = Vec::new();
+        for (name, sync, on, refuse) in [
+            ("none", every, false, 0),
+            ("buffered", every, true, 0),
+            ("held", SyncPolicy::Explicit, true, 0),
+            ("synced", SyncPolicy::Always, true, 0),
+            ("refused", every, true, 1),
+        ] {
+            let what = format!("{name} at {mb10}");
+            let made = on && refuse == 0 && sync != SyncPolicy::Always;
+            for kill in [false, true] {
+                let dir = fresh(&format!("run-pages-{name}-{mb10}-{kill}"));
+                let fault = std::sync::Arc::new(HelperFault::default());
+                fault.refuse_lengths(refuse);
+                let mut opts = Options {
+                    sync,
+                    run_pages_ahead: on,
+                    ..Options::default()
+                };
+                opts.segment.helper_fault = Some(fault.clone());
+                let mut db = Db::create(&dir, opts.clone()).unwrap();
+                let n = load(&mut db, mb10 * (1 << 20) / 10);
+                assert_eq!(fault.lengths_to_refuse(), 0, "{what}: premise");
+                let tmp = db.direct.as_ref().expect("a run is open").tmp.clone();
+                let (written, _) = db.run_written_and_held().unwrap();
+                let (_, long) = db.run_pages_made().unwrap();
+                let len = vault::len(&tmp).unwrap();
+                if made {
+                    assert_eq!((long % PAGE_AHEAD, len), (0, long), "{what}");
+                    assert!(long > written, "{what}: {long} over {written}");
+                    if kept {
+                        crate::bytes::wait_for("a page made", || {
+                            db.run_pages_made().is_some_and(|(n, _)| n > 0)
+                        });
+                    }
+                } else {
+                    assert_eq!(db.run_pages_made(), Some((0, 0)), "{what}");
+                    assert_eq!(len, written, "{what}");
+                }
+                if kill {
+                    db.crash();
+                } else {
+                    db.flush().unwrap();
+                    holds(&db, n, &what);
+                    lens.push((what.clone(), only_segment(&dir)));
+                    drop(db);
+                }
+                let db = Db::open(&dir, opts).unwrap();
+                holds(&db, n, &format!("{what}, kill {kill}, reopened"));
+                drop(db);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        assert!(lens.iter().all(|l| l.1 == lens[0].1), "{lens:?}");
+    }
+}
+
+/// A run's file whose length cannot be set as the finish begins is cut to it
+/// at the end; and one that cannot be cut there either is a failed finish,
+/// kept as any is, and no segment.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_runs_file_that_cannot_be_cut_to_its_end_is_no_segment() {
+    for refuse in [1, 2] {
+        let dir = fresh(&format!("run-pages-cut-{refuse}"));
+        let fault = std::sync::Arc::new(HelperFault::default());
+        let mut opts = Options {
+            sync: SyncPolicy::EveryN(u32::MAX),
+            ..Options::default()
+        };
+        opts.segment.helper_fault = Some(fault.clone());
+        let mut db = Db::create(&dir, opts.clone()).unwrap();
+        let mut n = 0u64;
+        while db.run_pages_made().is_none_or(|(_, long)| long == 0) {
+            for _ in 0..500 {
+                db.put(&n.to_be_bytes(), &[7; 100]);
+                n += 1;
+            }
+            db.commit().unwrap();
+        }
+        fault.refuse_lengths(refuse);
+        let r = db.flush();
+        assert_eq!(fault.lengths_to_refuse(), 0, "premise: refused {refuse}");
+        assert_eq!(r.is_ok(), refuse == 1, "{refuse}: {r:?}");
+        assert_eq!(db.sync().is_ok(), refuse == 1, "{refuse}: kept");
+        if refuse == 1 {
+            let (seg, long) = (only_segment(&dir), n * 100);
+            assert!(seg > long && seg < 2 * long, "{seg} of {long}");
+        }
+        drop(db);
+        let db = Db::open(&dir, opts).unwrap();
+        let mut left = 0..n;
+        db.scan(b"", usize::MAX, |key, value| {
+            let k = left.next().expect("no more than was written");
+            assert!(key == k.to_be_bytes() && value == [7; 100]);
+        })
+        .unwrap();
+        assert!(left.is_empty(), "{refuse}: reopened, {left:?} lost");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A commit that waits for no sync starts the device on nothing once the run
 /// has a helper, since it may be made to wait: the helper starts it, and a
 /// sync. Ahead of the helper it does, and one that is synced starts each whole
@@ -1073,6 +1260,12 @@ fn a_look_past_a_torn_run_hashes_a_bounded_stretch_a_place() {
     );
     marker(&mut buf, true);
     assert_eq!(look(&buf).0, base as u64 + 4321, "the good one behind them");
+    // Room made ahead of the run's writes, whatever its length: the marker's
+    // own last bytes are zeroes too.
+    for room in [1, 7, 8, 4096, (4 << 20) + 3] {
+        buf.resize(buf.len() + room, 0);
+        assert_eq!(look(&buf).0, base as u64 + 4321, "{room} more of room");
+    }
 
     let mut sums = PrefixSums::new(&buf[..40_000]);
     for (from, to) in [

@@ -1552,9 +1552,6 @@ impl Drop for Db {
         // (`SyncPolicy::Explicit`), so a store flushed and closed writes
         // none of what its flush made durable.
         self.log_trim();
-        // And what an open run's commits left for a whole piece goes to the
-        // run's file (`Options::held_runs_whole`), behind a kept failure too.
-        let _ = self.run_tail_out();
         // The guards of this store's names are its files' now: the next
         // open finds them beside their files and keeps them again.
         vault::forget_guards(&self.dir);

@@ -32,14 +32,6 @@ fn options() -> Options {
     }
 }
 
-/// `options` with a run's commits each on its file as it returns.
-fn each_written() -> Options {
-    Options {
-        held_runs_whole: false,
-        ..options()
-    }
-}
-
 /// `options` with the memory stated: for a test that holds a landing while
 /// the writer goes on.
 fn stated() -> Options {
@@ -788,15 +780,14 @@ fn a_run_of_ordered_ingest_closes_for_a_handle_that_asks() {
 /// as the look closes the run: the batch is dropped, and the call that
 /// looked -- a commit, or a claim of a handle that writes -- answers it,
 /// once. With a commit in the run before it and with none, where the
-/// run's first write is the one that fails. Each commit on its file as it
-/// returns (`Options::held_runs_whole` off).
+/// run's first write is the one that fails.
 #[test]
 fn a_batch_the_look_at_the_handles_drops_is_that_commits_error() {
     let _w = Watchdog::arm("the dropped batch's test waited a minute");
     for (before, claim) in [(true, false), (false, false), (true, true)] {
         let what = format!("a commit before: {before}, a claim: {claim}");
         let d = common::scratch("look-drops");
-        let mut db = Db::create(&d, each_written()).unwrap();
+        let mut db = Db::create(&d, options()).unwrap();
         if before {
             db.append(&key(0), b"a");
             db.commit().unwrap();
@@ -830,54 +821,6 @@ fn a_batch_the_look_at_the_handles_drops_is_that_commits_error() {
     }
 }
 
-/// A handle asks, and the run's file refuses what the run's commits left for
-/// a whole piece (`Options::held_runs_whole`) as the look closes it: the
-/// batch staged behind it is committed, and with the one before it stays in
-/// the run, which the look leaves open. The commit that looked, a claim's
-/// too, answers `Ok`, and the next one the refusal, once. Nothing is lost:
-/// the run closes at a later look, and the store reopens with every batch.
-#[test]
-fn a_held_runs_tail_refused_at_the_look_is_the_next_commits_error() {
-    let _w = Watchdog::arm("the refused tail's test waited a minute");
-    for claim in [false, true] {
-        let d = common::scratch("look-tail");
-        let mut db = Db::create(&d, options()).unwrap();
-        db.append(&key(0), b"a");
-        db.commit().unwrap();
-        assert!(db.run_attends().is_some(), "premise: a run is open");
-        let r = db.reader().unwrap();
-        assert!(!r.put(b"handle", b"v").unwrap(), "premise: refused");
-        db.append(&key(1), b"x");
-        let was = db.seal_waits().batches_dropped;
-        db.fail_next_run_write();
-        let got = if claim {
-            db.writer().map(drop)
-        } else {
-            db.commit()
-        };
-        assert!(!db.fail_no_run_write(), "claim {claim}: the write failed");
-        got.expect("the batch is committed in the run");
-        db.commit().expect_err("the refused write");
-        assert_eq!(db.seal_waits().batches_dropped, was, "claim {claim}");
-        assert!(db.run_attends().is_some(), "claim {claim}: the run is open");
-        let holds = |db: &Db, at: &str| {
-            assert_eq!(values(db, &key(0)), [b"a".to_vec()], "{at}: {claim}");
-            assert_eq!(values(db, &key(1)), [b"x".to_vec()], "{at}: {claim}");
-        };
-        holds(&db, "refused");
-        write(&mut db, || r.put(b"handle", b"v"));
-        assert!(db.live_shared(), "claim {claim}: a later look closed it");
-        drop(r);
-        db.sync().unwrap();
-        db.crash();
-        let db = Db::open(&d, options()).unwrap();
-        holds(&db, "reopened");
-        assert_eq!(values(&db, b"handle"), [b"v".to_vec()], "claim {claim}");
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-}
-
 /// A handle asks, and the look's close of the run meets a failure the store
 /// keeps, once the batch staged behind it is in the run and once not: the
 /// batch it committed is committed, which the commit answers, and the one
@@ -888,7 +831,7 @@ fn a_batch_the_look_commits_is_answered_ok_beside_a_failure_the_store_keeps() {
     let _w = Watchdog::arm("the committed batch's test waited a minute");
     for committed in [true, false] {
         let d = common::scratch("look-commits");
-        let mut db = Db::create(&d, each_written()).unwrap();
+        let mut db = Db::create(&d, options()).unwrap();
         db.append(&key(0), b"a");
         db.commit().unwrap();
         assert!(db.run_attends().is_some(), "premise: a run is open");

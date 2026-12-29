@@ -1653,12 +1653,7 @@ fn a_log_with_no_frames_writes_nothing_and_its_sync_drains() {
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);
 
-    // And behind a drain the run says so, and stands, where its commit is on
-    // its file as it returns.
-    let opts = || Options {
-        held_runs_whole: false,
-        ..opts()
-    };
+    // And behind a drain the run says so, and stands.
     let d = scratch("frameless-chained");
     let mut db = Db::create(&d, opts()).unwrap();
     logged_batch(&mut db, 4);
@@ -5048,13 +5043,9 @@ fn a_hole_past_what_a_sync_covered_is_a_tail_and_damage_before_it_refused() {
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 
-    // A sync behind the sixth commit, and six more with none, each on the
-    // file as it returned.
+    // A sync behind the sixth commit, and six more with none.
     let d = scratch("run-hole-explicit");
-    let opts = Options {
-        held_runs_whole: false,
-        ..torn(explicit())
-    };
+    let opts = torn(explicit());
     let mut db = Db::create(&d, opts.clone()).unwrap();
     db.hold_seal_landing(true);
     for b in 0..commits {
