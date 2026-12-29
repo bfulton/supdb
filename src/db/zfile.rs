@@ -11889,6 +11889,9 @@ impl ZInject {
     pub(crate) fn clock(&self) -> Option<Duration> {
         match *self {}
     }
+    pub(crate) fn faults(&self) -> Option<u64> {
+        match *self {}
+    }
     pub(super) fn thread_reads(&self) -> Option<ThreadReads> {
         match *self {}
     }

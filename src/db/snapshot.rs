@@ -47,6 +47,7 @@ pub(super) struct SnapRun {
 // SAFETY: a pointer into a vector the run's own count holds and nothing
 // writes once it is in a run; its entries are plain data.
 unsafe impl Send for SnapRun {}
+// SAFETY: as `Send`: what it points at is read alone.
 unsafe impl Sync for SnapRun {}
 
 impl Default for SnapRun {
