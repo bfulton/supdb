@@ -618,7 +618,7 @@ fn a_snapshots_scans_look_at_what_is_replaced_in_place_and_keep_its_end() {
     let end = r.upto.get();
     sees(&r, 1);
     {
-        let cache = r.fs().scan_keys.borrow();
+        let cache = r.fs().order.borrow();
         let (gen, own) = cache.as_ref().expect("premise: a snapshot of its own");
         assert!(!own.frozen_copied() && !r.state().frozen.is_empty());
         assert!(!r.seal_snapshot_ahead(*gen, cache.as_ref()));
