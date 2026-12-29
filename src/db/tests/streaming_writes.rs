@@ -456,6 +456,7 @@ fn a_held_runs_pieces_are_written_behind_its_commits() {
             );
         }
         assert_eq!(behind_held(&db, tag), n, "{tag}: read as they wait");
+        assert_eq!(fault.waits(), 0, "{tag}: a commit waited");
         fault.hold_writes(false);
         let (written, held) = db.run_pieces_written().unwrap();
         if refuse != 1 {
@@ -509,6 +510,7 @@ fn a_sync_and_a_full_hold_wait_for_the_pieces_behind_them() {
             db.run_written_and_held().unwrap().0 < PIECE,
             "{by}: premise"
         );
+        assert_eq!(fault.waits(), 0, "{by}: a commit waited sooner");
         let returned = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -518,8 +520,9 @@ fn a_sync_and_a_full_hold_wait_for_the_pieces_behind_them() {
                 }
                 returned.store(true, AtomicOrdering::Release);
             });
-            // Long enough for either to return if it waited for nothing.
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            crate::bytes::wait_for("the writer to wait or return", || {
+                fault.waits() > 0 || returned.load(AtomicOrdering::Acquire)
+            });
             assert!(
                 !returned.load(AtomicOrdering::Acquire),
                 "{by}: did not wait"

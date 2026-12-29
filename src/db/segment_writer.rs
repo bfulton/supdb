@@ -65,7 +65,7 @@ pub(super) struct AlignedWriter {
     /// them up (`set_gives_up`): the helper keeps the next ones there.
     pub(super) stock: Option<std::sync::Arc<blocks::BlockPool>>,
     /// The most bytes of the stream that wait for the helper to write them
-    /// (`write_behind`), for a run whose commits promise nothing until a sync:
+    /// (`left_behind`), for a run whose commits promise nothing until a sync:
     /// it writes the whole pieces, and the writer what a sync or the close
     /// finds left. Zero for a writer that writes its own.
     pub(super) behind: u64,
@@ -466,8 +466,11 @@ impl AlignedWriter {
     /// thread ended, writes no more.
     pub(super) fn take_in(&mut self, least: u64) {
         let Some(h) = &self.helper else { return };
-        let asked = h.shared.asked.load(AtomicOrdering::Relaxed);
-        let (landed, refused) = h.shared.wrote(least.min(asked));
+        let least = least.min(h.shared.asked.load(AtomicOrdering::Relaxed));
+        if let Some(f) = &self.helper_fault {
+            f.taken_in(h.shared.landed.load(AtomicOrdering::Acquire) < least);
+        }
+        let (landed, refused) = h.shared.wrote(least);
         if let Some(n) = landed.checked_sub(self.written) {
             self.written = landed;
             self.held_from += n as usize;
@@ -5574,6 +5577,7 @@ pub struct HelperFault {
     pub(super) refused: AtomicU64,
     pub(super) writes: AtomicU64,
     pub(super) hold_write: std::sync::atomic::AtomicBool,
+    pub(super) waits: AtomicU64,
     pub(super) failed: AtomicU64,
     pub(super) after_stop: std::sync::atomic::AtomicBool,
     pub(super) refuse_thread: std::sync::atomic::AtomicBool,
@@ -5603,6 +5607,9 @@ impl HelperFault {
         match *self {}
     }
     pub(super) fn refuses_write(&self) -> bool {
+        match *self {}
+    }
+    pub(super) fn taken_in(&self, _: bool) {
         match *self {}
     }
     pub(super) fn helper_sync(&self, _: &vault::File) -> std::io::Result<()> {
@@ -5691,10 +5698,17 @@ impl HelperFault {
         self.hold_write.store(on, AtomicOrdering::Release);
     }
 
+    /// How often a writer came to wait for a piece its helper had not written.
+    pub fn waits(&self) -> u64 {
+        self.waits.load(AtomicOrdering::Acquire)
+    }
+
+    pub(super) fn taken_in(&self, waits: bool) {
+        self.waits.fetch_add(waits as u64, AtomicOrdering::AcqRel);
+    }
+
     pub(super) fn refuses_write(&self) -> bool {
-        while self.hold_write.load(AtomicOrdering::Acquire) {
-            std::thread::yield_now();
-        }
+        Self::wait(&self.hold_write, false);
         let one = |n: u64| n.checked_sub(1);
         let (set, get) = (AtomicOrdering::AcqRel, AtomicOrdering::Acquire);
         self.writes.try_update(set, get, one).is_ok()

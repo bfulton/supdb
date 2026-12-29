@@ -7604,7 +7604,7 @@ fn a_run_gives_its_blocks_up_behind_their_writeback() {
             n
         };
         (0..30).for_each(|_| _ = commit(&mut db, 1000));
-        let (written, _) = db.run_written_and_held().unwrap();
+        let (written, _) = db.run_pieces_written().unwrap();
         assert!(written >= 6 << 20, "{tag}: premise: {written} bytes");
         // Each commit gives up what the helper has waited for so far.
         let mut last = 0;

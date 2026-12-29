@@ -2009,8 +2009,11 @@ pub(crate) fn processors() -> usize {
             return n;
         }
     }
-    // Refused: more processors than the set has room for, or another system.
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+    // Refused, for more processors than the set has room for, or on another
+    // system: those that are on.
+    // SAFETY: a query with no side effect.
+    let n = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) };
+    usize::try_from(n).unwrap_or(1).max(1)
 }
 
 /// The pages of `page` bytes that hold a byte of the addresses `at`, whole.
