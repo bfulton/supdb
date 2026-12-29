@@ -5,7 +5,7 @@ apart from the crate (`supdb::STORE_FORMAT`): a release opens every store
 from `STORE_FORMAT_OLDEST` to its own, brings an older one up to its own at
 the open, and refuses a newer one by its version.
 
-## Unreleased
+## 0.2.0 (2026-12-29)
 
 ### Store format
 
