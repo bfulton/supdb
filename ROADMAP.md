@@ -1318,14 +1318,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   `tests/zpages.rs`). No drop is repeated without end (`DROP_ASKS`,
   `REDROP_ASKS`). Done when the look counts what is on its way, and a count
   under a bound says whether what the drops leave is worth taking.
-- **Four tests of a settle want a disk that keeps answering.** A settle's wait
-  for the files it asked for ends at ten looks, 20 ms apart, that find no page
-  more (`ASK_JOIN_STALLS`), and the tests that it returns with them back
-  (`a_settle_maps_the_raw_files_it_asked_back`,
-  `the_crossing_asks_for_what_the_budget_holds` and two beside them in
-  `tests/zpages.rs`) fail where the disk gives nothing for as long: here with
-  the engine's reads held to 0.7 MB a second, on no hosted machine yet. Done
-  when the test moves the looks (`ZInject`) and not the disk.
 - **The free lists count against a stated memory.** Beside handles that scan, a
   store of a stated memory holds up to its half again and more in the
   allocator's free lists between two trims: 250 MiB resident for 128 stated, 78

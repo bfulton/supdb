@@ -2061,12 +2061,18 @@ pub(super) fn input_read_failed(dir: &Path, name: &str, e: std::io::Error) -> st
 /// `input_read_failed`, for the work `what` names: a merge's read, or a
 /// promotion's open of a segment under its new name. The words name it as the
 /// store's messages do (`vault::shown`), and the damage by its own name.
+/// Under a cipher a chunk that did not decrypt reads as bytes that are not
+/// there, and the reader's complaint about them is no damage of the input's:
+/// the cache's failure is the answer, as an open's is (`Seg::refused`).
 pub(super) fn input_failed(
     dir: &Path,
     what: &str,
     name: &str,
     e: std::io::Error,
 ) -> std::io::Error {
+    if let Err(failed) = vault::check(dir) {
+        return failed;
+    }
     let input = format!("{what} input {}", vault::shown(dir, name));
     if e.kind() == std::io::ErrorKind::InvalidData && !vault::is_sync_failure(&e) {
         InputDamage::error(name, format!("{input}: {e}"))

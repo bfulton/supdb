@@ -293,10 +293,16 @@ fn every_decrypt(doing: Doing) {
             db.flush().unwrap();
             db.settle().unwrap();
             db.close().unwrap();
+            // A writer's are its commit's, its seal's and then its merges', a
+            // few hundred: thinner, and to the last.
+            let (most, thin) = match doing {
+                Doing::Writer => (i64::MAX, 12),
+                _ => (60, 20),
+            };
             let (mut nth, mut fired) = (1, 0);
-            while nth <= 60 && one(&dir, &mut model, doing, form, how, nth) {
+            while nth <= most && one(&dir, &mut model, doing, form, how, nth) {
                 fired += 1;
-                nth += 1 + nth / 20;
+                nth += 1 + nth / thin;
             }
             println!("{doing:?} {form:?} {how:?}: {fired} failed, to the {nth}th");
             assert!(fired > 0, "{doing:?} {form:?}: the premise, a decrypt");
@@ -328,6 +334,75 @@ fn a_transaction_whose_cipher_fails_leaves_no_read_wrong() {
 #[test]
 fn a_writer_whose_cipher_fails_leaves_no_read_wrong() {
     every_decrypt(Doing::Writer);
+}
+
+/// A merge with nothing beside it, each of its decrypts failing in turn, its
+/// opens of its inputs first: the flush that made it answers with the
+/// cipher's words, and never that an input is damaged, which it would be by
+/// what the reader finds where a chunk did not decrypt. Or the merge is made:
+/// the decrypt that failed was of what its output is opened without. Either
+/// way the store opens whole after it.
+#[test]
+fn a_merge_whose_cipher_panics_says_so_at_every_decrypt() {
+    let kept = common::scratch("cipher-panics-merge");
+    let dir = common::scratch("cipher-panics-merge-at");
+    let armed = Arc::new(Armed {
+        left: AtomicI64::new(0),
+        how: Fails::ByPanic,
+        anyone: true,
+    });
+    // No merge but the one the flush asks for.
+    let opts = || Options {
+        l0_trigger: 64,
+        merge_plan_idle: false,
+        ..options(&armed)
+    };
+    let open = |what: &str| Db::open(&dir, opts()).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let mut model = Model::new();
+    let mut db = Db::create(&kept, opts()).unwrap();
+    written(&mut db, &mut model, 1, 2000).unwrap();
+    db.flush().unwrap();
+    written(&mut db, &mut model, 2, 500).unwrap();
+    db.seal().unwrap();
+    common::wait_for("the seal's landing", || !db.in_flight().0);
+    // Dropped: a close would merge.
+    drop(db);
+    let (mut refused, mut made) = (0, 0);
+    for nth in 1.. {
+        let what = format!("at {nth}");
+        let _ = std::fs::remove_dir_all(&dir);
+        common::copy_dir(&kept, &dir);
+        let mut db = open(&what);
+        let (parts, pieces) = db.levels();
+        assert!(parts > 1 && pieces > 0, "premise: {parts} and {pieces}");
+        armed.left.store(nth, SeqCst);
+        let ran = db.flush();
+        let fired = armed.left.swap(0, SeqCst) <= 0;
+        match &ran {
+            Ok(()) => assert_eq!(db.levels().1, 0, "{what}: Ok, and pieces not merged"),
+            Err(e) => {
+                let said = e.to_string();
+                assert!(fired, "{what}, no decrypt failed: {said}");
+                assert!(said.contains("the caller's cipher"), "{what}: {said}");
+            }
+        }
+        drop(db);
+        let db = open(&what);
+        assert!(scanned(&db).unwrap() == model, "{what}: opened, not whole");
+        assert!(
+            ran.is_err() || db.levels().1 == 0,
+            "{what}: Ok, and not merged"
+        );
+        if !fired {
+            break;
+        }
+        *(if ran.is_ok() { &mut made } else { &mut refused }) += 1;
+    }
+    println!("a merge's decrypts: {refused} refused it, {made} did not");
+    assert!(refused > 10, "premise: {refused} decrypts of a merge's");
+    for d in [kept, dir] {
+        let _ = std::fs::remove_dir_all(d);
+    }
 }
 
 /// An open whose cipher panics is refused in words that say so, whichever
