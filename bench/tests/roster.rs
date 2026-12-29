@@ -30,10 +30,12 @@ fn todays() -> BTreeSet<(String, String, bool)> {
     assert!(status.success(), "{status}");
     let row = rows(&out.join("quick")).remove(0);
     let _ = std::fs::remove_dir_all(&out);
-    // Linux alone says a process's anonymous bytes.
+    // Linux alone says a process's anonymous bytes, and the last-level cache
+    // a machine has, which the cold reads are made past.
     let untold = (["load", "read", "scan", "mix"].iter())
-        .filter(|_| !cfg!(target_os = "linux"))
-        .map(|p| ("memory".into(), format!("anon_peak_bytes_{p}"), false));
+        .map(|p| ("memory".into(), format!("anon_peak_bytes_{p}"), false))
+        .chain([("read-cold".into(), "reads_per_s".into(), false)])
+        .filter(|_| !cfg!(target_os = "linux"));
     row.measurements
         .iter()
         .filter(|m| m.size.is_some())

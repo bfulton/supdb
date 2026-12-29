@@ -6,7 +6,7 @@ use super::*;
 /// (`kept_keys`), whatever the output the cut finished took.
 #[test]
 fn the_output_a_cut_opens_keeps_the_mark_of_the_key_it_is_cut_ahead_of() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-cut-fresh-{}", std::process::id()));
+    let dir = crate::scratch::path("cut-fresh");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let db = Db::create(&dir, Options::default()).unwrap();
@@ -18,8 +18,6 @@ fn the_output_a_cut_opens_keeps_the_mark_of_the_key_it_is_cut_ahead_of() {
         opts: &opts,
         sync_every: Options::default().seal_sync_every,
         inline_max: 256,
-        ord_durable: true,
-        index_first: false,
         pieces: vec![Piece {
             from: 0,
             to: 2,
@@ -42,6 +40,7 @@ fn the_output_a_cut_opens_keeps_the_mark_of_the_key_it_is_cut_ahead_of() {
         fresh: 0,
         kept_keys: Vec::new(),
         zfinish: None,
+        waited: false,
         syncs: 0,
         helpers: 0,
     };

@@ -13,6 +13,7 @@ left out, which the verdict says did not run. Exit 1 for a failed group, 3 for a
 past its limit.
 """
 
+import itertools
 import os
 import re
 import signal
@@ -28,17 +29,19 @@ FINISHED = re.compile(r"^test result: .* finished in ([\d.]+)s")
 
 
 def run(name, minutes, groups, command, out=sys.stdout):
-    start = float(os.environ.get("SUPDB_TIER_START") or time.time())
+    # The wall clock is read for a start handed in alone: it can be set.
+    handed = os.environ.get("SUPDB_TIER_START")
+    start = time.monotonic() - (time.time() - float(handed) if handed else 0)
     deadline = start + minutes * 60 if minutes else None
     took, binaries, failed = [], [], []
     late = False
     for g in groups:
-        left = deadline - time.time() if deadline else None
+        left = deadline - time.monotonic() if deadline else None
         if left is not None and left <= 0:
             late = True
             took.append((0.0, g + " (not started)"))
             continue
-        began = time.time()
+        began = time.monotonic()
         p = subprocess.Popen(
             command + [g],
             stdout=subprocess.PIPE,
@@ -73,12 +76,12 @@ def run(name, minutes, groups, command, out=sys.stdout):
         finally:
             if timer:
                 timer.cancel()
-        took.append((time.time() - began, g + (" (killed at the limit)" if killed.is_set() else "")))
+        took.append((time.monotonic() - began, g + (" (killed at the limit)" if killed.is_set() else "")))
         if killed.is_set():
             late = True
         elif code != 0:
             failed.append(g)
-    total = time.time() - start
+    total = time.monotonic() - start
     late = late or (deadline is not None and total > minutes * 60)
     print(f"\n=== tier {name}: {total / 60:.1f} min" + (f" of {minutes:g}" if minutes else "") + " ===", file=out)
     for secs, what in sorted(took, reverse=True):
@@ -119,14 +122,20 @@ def self_test():
     assert code == 0 and "8 s  ok: tests/a.rs" in said, (code, said)
     code, said = go(1, "bad", "ok")
     assert code == 1 and "failed: bad" in said and "ok: tests/a.rs" in said, (code, said)
-    began = time.time()
+    began = time.monotonic()
     code, said = go(0.01, "slow", "ok")
     assert code == 3 and "slow (killed at the limit)" in said, (code, said)
-    assert "ok (not started)" in said and time.time() - began < 10, said
+    assert "ok (not started)" in said and time.monotonic() - began < 10, said
     # Set-up before the runner counts, and no limit is no limit.
     os.environ["SUPDB_TIER_START"] = str(time.time() - 61)
     assert go(1, "ok")[0] == 3
     assert go(0, "ok")[0] == 0
+    # A clock set an hour on while a group runs is no hour of it.
+    del os.environ["SUPDB_TIER_START"]
+    wall, hours = time.time, itertools.count()
+    time.time = lambda: wall() + 3600 * next(hours)
+    assert go(1, "ok")[0] == 0
+    time.time = wall
     # What was left out is said of a green tier and of a red one.
     assert "did not run" not in go(0, "ok")[1]
     os.environ["SUPDB_TIER_LEFT"] = "that"

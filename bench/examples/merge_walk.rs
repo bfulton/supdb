@@ -32,12 +32,18 @@ fn opts(pieces: usize) -> Options {
     }
 }
 
+/// The store at `from` copied to `to`, each file on the device before the
+/// open that follows: an open gives back each file's cached pages and looks
+/// again at those still dirty (`vault::drop_pages_but`), so its count would
+/// follow whether the kernel had written the copies back by then.
 fn copy_dir(from: &Path, to: &Path) {
     let _ = std::fs::remove_dir_all(to);
     std::fs::create_dir_all(to).unwrap();
     for e in std::fs::read_dir(from).unwrap().flatten() {
         if e.file_type().unwrap().is_file() {
-            std::fs::copy(e.path(), to.join(e.file_name())).unwrap();
+            let copy = to.join(e.file_name());
+            std::fs::copy(e.path(), &copy).unwrap();
+            std::fs::File::open(&copy).unwrap().sync_all().unwrap();
         }
     }
 }

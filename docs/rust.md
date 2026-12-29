@@ -102,9 +102,7 @@ program with many call sites pays in build time and size. Passed as a
 Under `Isolation::Latest` and `Isolation::Snapshot` a scan or a cursor sees each
 commit whole or not at all, however long it runs. Under `Isolation::Dirty` it
 sees the writer's staged batch as far as it had come when the read began, and
-nothing staged after. It may miss some of that batch, and never a committed key,
-where the writer, on another thread, leaves an ordered load or takes the batch
-back while the read is under way.
+nothing staged after, and keeps what a rollback drops while it is under way.
 
 ## What a store promises
 
@@ -114,7 +112,8 @@ back while the read is under way.
   segment's that the batch is written into. One that begins a new log file also
   syncs the directory. A batch goes into a segment where its keys arrive above
   the store's greatest, by `append` or by `put`, with values of at most
-  `Options::inline_bytes` (256 by default), while the live table is empty and
+  `Options::inline_bytes` (256 by default), while the live table holds
+  nothing and
   the store is in the clear. Batches are atomic, and `Txn` builds one.
 - Beside scans, a commit may also wait for the store's own thread to file recent
   writes for them (`Options::upkeep`).
@@ -124,11 +123,17 @@ back while the read is under way.
   staged. A failed sync is the exception: no read returns that batch again
   until the store is reopened, and only then is it known whether the device
   holds it.
+- An `Err` of `sync` or `flush` does not say whether the staged batch was
+  committed before it or dropped. A caller that must know calls `commit` before
+  either: an `Err` of that is the batch's, and after its `Ok` an `Err` of the
+  `sync` or the `flush` leaves the batch committed.
 - A failed sync of any of the store's files, a seal that fails, and a write that
   cannot be put back are kept: from then on the store refuses every commit,
   `sync`, `flush`, `settle` and `close`, in the failure's own words, until it is
   reopened, a commit before anything of its batch reaches the log. Reads go on,
-  and the reopen replays every log no manifest covers.
+  and the reopen replays every log no manifest covers. The first open once a
+  failing device is well may answer the device's error once more, which the
+  system tells late; the open after it goes on.
 - `Options::sync` says when a commit is durable. `Always`, the default, has
   synced it when the call returns. `EveryN(n)` syncs once in `n` commits, so
   a machine's crash takes at most the last `n - 1` that returned. `Explicit`
@@ -156,10 +161,11 @@ back while the read is under way.
   `open`, with the directory as found, and so is a log cut short of a commit that
   a page it kept names. Damage among the commits of the last sync reads as the
   log's end, as a torn write does.
-- Damage that takes a commit together with everything written after it, such as a
-  file cut short or its end zeroed, reads as the end as well: the open answers
-  `Ok` without those commits, acknowledged ones among them, since nothing left on
-  the disk says they were there.
+- Damage that takes a commit together with everything written after it, such as
+  a file cut short, its end zeroed, or one sector lost that the last two commits
+  share, reads as the end as well: the open answers `Ok` without those commits,
+  acknowledged ones among them, since nothing left on the disk that can be
+  checked says they were there.
 - Both hold for the log and for the file an ordered load writes.
 - The manifest's second slot is there for a slot torn by a crash, and is no
   second copy against damage. Where the newer slot is damaged later, the open
@@ -167,7 +173,17 @@ back while the read is under way.
   Once a merge has folded one of those segments away, or the store has retired
   one of those log files, the open is refused, with the directory as found.
 - A store's data blocks and key index are checksummed: a damaged key index fails
-  the open, and a damaged block fails the read that reaches it.
+  the open, and a damaged block fails the first read that reaches it. Each
+  checksum is verified once while the store is open, not each time the system
+  reads a page in again. So where the device later returns other bytes for a page
+  it gave whole before, with no error, a read may answer a wrong value or miss a
+  key. Under a cipher what is read from a segment is checked each time it is
+  decrypted.
+- In a store in the clear, no file says which store it belongs to. A whole,
+  undamaged file of another store, or of an older copy of the same one, put in
+  place of a file of the same name is taken without an error wherever its range
+  and its place fit, and reads then answer from it. A segment that holds no key
+  fits any range.
 
 [The design](design.md#crashes) says how.
 
@@ -182,17 +198,31 @@ so v0.1.0 then refuses the store: keep a copy if you may go back. A store of any
 other version, older or newer, is refused at the open with an error that names
 its version and the versions this release reads, before anything in its
 directory is swept, replayed or written.
+
+That open checks every key index before it writes. Where a kill had left the
+older slot a second way to the records of a segment, by the log or by a merge's
+inputs, it reads that segment whole as well, except under `KeyCheck::Never`. A
+segment that fails either check refuses the open, with every file as it was.
+
 Each file also carries a magic that moves whenever an older reader would
 misread it, so a reader refuses the file rather than serving wrong bytes.
 
 ### One open at a time
 
-A store is open in one place at a time. A second open, from another process
-or from the same one, fails at once while the first holds the store's
-`LOCK`. A close gives the lock up at once, whether or not a child the process
-forked still holds a copy of its descriptors. A process that dies without a
-close gives it up as it ends, unless a child it forked is still running: the
-lock is then held until that child ends or calls `exec`.
+A store is open in one place at a time. A second open, from another process or
+from the same one, fails at once while the first holds the store's `LOCK` and
+the lock on its directory. The lock on the directory keeps a second open out
+where `LOCK` was removed by hand. An open waits up to three seconds for another
+holder of the directory's lock, since a program that sweeps old files, as
+`systemd-tmpfiles` does in `/tmp`, holds it for a moment, and is refused where
+that one holds on. A program that holds the directory locked shared (`flock`)
+does not keep the store from opening: the store then asks for that lock again at
+each log file or run it closes and at each flush, and has `LOCK` alone until it
+gets it. A filesystem that locks no directory, and a store under a cipher, have
+the first alone. A close gives both up at once, whether or not a child the
+process forked still holds a copy of its descriptors. A process that dies
+without a close gives them up as it ends, unless a child it forked is still
+running: they are then held until that child ends or calls `exec`.
 
 A store does not cross a `fork`. In the child, every call of an inherited
 `Db` that promises durability (`commit`, `sync`, `flush`, `seal`, `settle`,
@@ -214,6 +244,9 @@ umask leaves, as any program does: under the usual one, 022, every user of
 the machine can read them, a store under the kernel's key among them while
 the kernel holds the key. Where others use the machine, make the directory
 first with mode 0700 and create the store in it, or set the umask to 077.
+Whoever can read the directory or its `LOCK` can also [keep the store from
+opening](#one-open-at-a-time), by an exclusive `flock` on either, or on `LOCK`
+alone where the store is under a cipher; the same mode prevents it.
 
 ### A store's files
 
@@ -234,11 +267,15 @@ library's to take.
 
 A store grows by adding partitions of `Options::partition_bytes`, 64 MiB by
 default. At rest each takes two of the process's memory mappings, four under a
-cipher, and one more while it has a second layout. A flush whose keys fall in
+cipher, and one more while it has a second layout; and the process keeps
+seventeen for the starts of its stores' threads. A flush whose keys fall in
 every partition holds about eight a partition at its peak, or twelve under a
 cipher. So by arithmetic Linux's default of 65,530 a process
-(`vm.max_map_count`) stops such a flush near 500 GiB, or 340 GiB under a cipher,
-and a store at rest between one and two TiB. Past it a `flush` or a `close`
+(`vm.max_map_count`) stops such a flush near 500 GiB, or 340 GiB under a cipher.
+A store at rest reaches it near 2 TiB where its partitions are full, and from 0.9
+TiB where they are half full, past which small ones are joined; under a cipher at
+half of those or less, and in the clear with second layouts at two thirds or
+less. Past it a `flush` or a `close`
 answers an error, and nothing committed is lost. Raise the setting, or the
 partitions' size, before that.
 
@@ -253,14 +290,15 @@ Of the filesystem it is on and of the kernel, a store asks:
 
 - a rename within a directory that is atomic, replaces the file of that name, and
   is let through while the file is open;
-- `flock` on a file, and under a cipher on the directory, seen by every process
-  that can open the store;
+- `flock` on a file, and under a cipher on the directory, where the writers of
+  its marker take turns by it, seen by every process that can open the store;
 - files that can be mapped, shared, for reading;
 - `fdatasync` and `fsync` of a file and `fsync` of a directory that return once
   the device holds what they cover. Every promise under *Commits* rests on these,
   and a network filesystem's often do not mean it;
-- under a cipher, memory files (`memfd_create`) and the kernel's random bytes
-  (`getrandom`).
+- under a cipher, memory files (`memfd_create`), their pages [taken
+  back](encryption.md#under-a-cipher-you-supply) (`madvise` with `MADV_REMOVE`), and the
+  kernel's random bytes (`getrandom`).
 
 `Db::create` makes each of these calls but the rename of an open file before it
 returns. Where one is refused it answers an error that names the call and leaves
@@ -280,7 +318,8 @@ refused until the store is reopened.
   the store](design.md#amplification) past that, and up to three more being
   sealed. A cache of merged scan results, the writer's, and as much again for
   the handles that scan, or twice that while some sit idle
-  (`Options::scan_cache_bytes`). The tables being sealed and the cache each
+  (`Options::scan_cache_bytes`). Up to 16 MiB of ordered indexes on their way to
+  their files. The tables being sealed and the cache each
   start from an eighth of the memory, and the cache grows into what the store's
   files leave free. The memory is the limit of the process's control group, or
   the machine's where it has none. State `Options::memory_budget` where the
@@ -289,8 +328,13 @@ refused until the store is reopened.
   under a cipher keeps [a cache of its own](encryption.md).
 - **Threads.** `supdb-maint` while it is open, `supdb-upkeep` from its first
   commits on, and a third under a cipher, `supdb-pager`; `supdb-trim` from the
-  first time memory is found short; others while a seal, a merge or a layout is
-  made. Every name starts with `supdb-`, and at rest all sleep.
+  first time memory is found short; others for the length of an open, and while
+  a seal, a merge or a layout is made. Every name starts with `supdb-`, and is
+  the system's: a panic's message calls most of them `<unnamed>`. At rest
+  all sleep but `supdb-pager`, which wakes for a moment fifty times a second,
+  and looks at the process's memory in five of them. The stores of one process
+  share those looks, but for one whose memory you state, which reads its own
+  count of what it holds.
 - **Signals.** It installs no handler and blocks no signal. Its threads take the
   signal mask of the thread that makes them: the one that opens the store, and
   later the one that writes to it. A program that handles signals on one thread
@@ -303,7 +347,7 @@ refused until the store is reopened.
 
 Every call of a store answers with `supdb::Error`, whose `kind()` is what a
 program matches on. Where the system refused a step, `raw_os_error()` has its
-code, and the text may be the system's words alone, with no file named:
+code, and the text says what the store was doing and to which file:
 
 | `ErrorKind` | What happened |
 |---|---|
@@ -386,9 +430,10 @@ fn beside() -> supdb::Result<()> {
 
 A checkpoint: the store as of the call, made a store of its own at a path
 that does not exist yet. The segments are hard-linked where the path is on
-the store's filesystem and that filesystem has hard links, so it costs a flush
-and takes no space until the live store's merges retire what the two share;
-elsewhere, and from a store kept in one file, they are copied.
+the store's filesystem and that filesystem has hard links, so it costs a
+flush and takes no space until the live store's merges retire what the two
+share; elsewhere they are copied, and so is what a store kept in one file
+holds in that file.
 A checkpoint is of a store in the clear: under either encryption it is
 refused, and the store is [copied while it is
 closed](encryption.md#backing-up-an-encrypted-store).
@@ -402,6 +447,17 @@ fn back_up(db: &mut Db) -> supdb::Result<()> {
     Ok(())
 }
 ```
+
+To restore one, open the checkpoint where it is, or copy it into a new or
+emptied directory. Copied over a store that still has its files, it is not the
+backup: the store's newer files stand beside it and win, or the two histories
+mix, and the open may say nothing.
+
+Never write to a checkpoint's files, and never copy them over the store they
+came from. The two directories hold the same files under two names, so a tool
+that writes a file in place destroys the store and the backup together. A
+checkpoint on the store's own disk is also lost with that disk, so copy one that
+must outlive it to another.
 
 ## A write-once segment
 

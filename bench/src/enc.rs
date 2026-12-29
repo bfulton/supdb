@@ -567,7 +567,7 @@ mod tests {
     ///     --target-dir target-enc --lib enc::tests::a_write_transaction \
     ///     -- --ignored --nocapture
     #[test]
-    #[ignore = "a probe of the comparator, a minute and a half; run by name"]
+    #[ignore = "a measurement: of the comparator, a minute and a half; run it by name"]
     fn a_write_transaction_over_two_thousand_chunks() {
         fn load(dir: &Path, enc: bool, n: usize, batch: usize) -> Res<()> {
             let _ = std::fs::remove_dir_all(dir);

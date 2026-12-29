@@ -5,7 +5,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 /// threads: the call that wanted it answers and never panics, and what it
 /// leaves is a store that still says what it holds.
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-refused-{name}-{}", std::process::id()));
+    let d = crate::scratch::path(&format!("refused-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     d
 }
@@ -298,45 +298,42 @@ fn a_scan_whose_builder_ahead_is_refused_answers() {
 #[test]
 fn a_seal_past_a_table_with_no_seal_is_refused() {
     for background in [true, false] {
-        for pending in [false, true] {
-            let what = format!("background {background}, pending {pending}");
-            let d = scratch("past");
-            let opts = Options {
-                sync: SyncPolicy::Always,
-                direct_ingest: false,
-                publish_in_background: background,
-                manifest_pending: pending,
-                memory_budget: Some(table_ends::ROOM),
-                ..Options::default()
-            };
-            let mut db = Db::create(&d, opts).unwrap();
-            for i in (0..100).rev() {
-                db.append(&key(i), b"A");
-            }
-            db.commit().unwrap();
-            {
-                let _op = db.op();
-                db.freeze().unwrap();
-            }
-            for i in (0..100).rev() {
-                db.append(&key(i), b"B");
-            }
-            db.commit().unwrap();
-            db.seal().unwrap();
-            let e = db.settle().expect_err(&what);
-            assert_eq!(e.kind(), crate::ErrorKind::Kept, "{what}: {e}");
-            assert!(e.to_string().contains("out of its order"), "{what}: {e}");
-            for i in 0..100 {
-                assert_eq!(values(&db, &key(i)), [b"A", b"B"], "{what}: live {i}");
-            }
-            drop(db);
-            let db = Db::open(&d, Options::default()).unwrap();
-            for i in 0..100 {
-                assert_eq!(values(&db, &key(i)), [b"A", b"B"], "{what}: reopened {i}");
-            }
-            drop(db);
-            let _ = std::fs::remove_dir_all(&d);
+        let what = format!("background {background}");
+        let d = scratch("past");
+        let opts = Options {
+            sync: SyncPolicy::Always,
+            direct_ingest: false,
+            publish_in_background: background,
+            memory_budget: Some(table_ends::ROOM),
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, opts).unwrap();
+        for i in (0..100).rev() {
+            db.append(&key(i), b"A");
         }
+        db.commit().unwrap();
+        {
+            let _op = db.op();
+            db.freeze().unwrap();
+        }
+        for i in (0..100).rev() {
+            db.append(&key(i), b"B");
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        let e = db.settle().expect_err(&what);
+        assert_eq!(e.kind(), crate::ErrorKind::Kept, "{what}: {e}");
+        assert!(e.to_string().contains("out of its order"), "{what}: {e}");
+        for i in 0..100 {
+            assert_eq!(values(&db, &key(i)), [b"A", b"B"], "{what}: live {i}");
+        }
+        drop(db);
+        let db = Db::open(&d, Options::default()).unwrap();
+        for i in 0..100 {
+            assert_eq!(values(&db, &key(i)), [b"A", b"B"], "{what}: reopened {i}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
@@ -350,7 +347,16 @@ fn a_store_whose_segment_works_thread_is_refused_is_not_made_or_opened() {
         REFUSE_AT_MAKING.set(REFUSE_MAINT);
         let r = f();
         REFUSE_AT_MAKING.set(0);
-        r.err().expect("refused")
+        let e = r.err().expect("refused");
+        let words = e.to_string();
+        assert!(words.contains("starts no thread supdb-maint: "), "{words}");
+        assert_eq!(e.kind(), crate::ErrorKind::Io, "{words}");
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(e.raw_os_error(), Some(libc::EAGAIN), "{words}");
+            let limits = words.contains("`ulimit -u`") && words.contains("`pids.max`");
+            assert!(limits, "{words}");
+        }
     };
     let names = |d: &Path| {
         let mut v: Vec<_> = std::fs::read_dir(d)

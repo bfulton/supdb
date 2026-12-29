@@ -41,6 +41,25 @@ pub fn fails(name: Option<&str>, words: &str) -> bool {
     name.is_some_and(|n| n.starts_with(STORES) && n != ASKING) && !words.starts_with(ASKED)
 }
 
+/// The name of the thread that asks. A thread the store made has it of the
+/// system, the standard library knowing it by none; a thread a store's thread
+/// made and did not name has its maker's.
+#[allow(dead_code)]
+pub fn on() -> Option<String> {
+    if let Some(name) = std::thread::current().name() {
+        return Some(name.to_string());
+    }
+    let mut said = [0u8; 64];
+    // SAFETY: this thread, and room for the longest name and its zero.
+    let rc = unsafe {
+        libc::pthread_getname_np(libc::pthread_self(), said.as_mut_ptr().cast(), said.len())
+    };
+    assert_eq!(rc, 0, "the system names every thread");
+    let end = said.iter().position(|b| *b == 0).unwrap();
+    let name = String::from_utf8_lossy(&said[..end]).into_owned();
+    name.starts_with(STORES).then_some(name)
+}
+
 extern "C" fn watch() {
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -51,8 +70,8 @@ extern "C" fn watch() {
             .copied()
             .or_else(|| p.downcast_ref::<String>().map(String::as_str))
             .unwrap_or("");
-        let thread = std::thread::current();
-        if fails(thread.name(), words) {
+        let thread = on();
+        if fails(thread.as_deref(), words) {
             SEEN.fetch_add(1, Ordering::SeqCst);
             // Past the test harness, which keeps what `eprintln` says under a
             // test and drops it where the test passes.
@@ -60,7 +79,7 @@ extern "C" fn watch() {
                 std::io::stderr(),
                 "\nPANIC on the store's thread {} at {}: {words}\n\
                  No test asked for it: this process will end with 101.",
-                thread.name().unwrap_or(""),
+                thread.as_deref().unwrap_or(""),
                 info.location().map_or(String::new(), |l| l.to_string()),
             );
         }

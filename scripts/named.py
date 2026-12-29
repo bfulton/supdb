@@ -27,9 +27,22 @@ rows and figures. `docs/design.md` is also held to its length, WORDS at
 most, and its table "The source by file" to naming each file under `src/`
 once and no file that is gone.
 
+`docs/encryption.md` says under "What a change to the directory does" which
+test holds each row of its table. Each row names one at least, and each test
+it names is a test of a file the words above the table name.
+
 Two more are held to what they repeat: `CITATION.cff` to the newest release
 `CHANGELOG.md` dates and to the licence and repository of `Cargo.toml`, and
 `THIRD-PARTY.md` to naming every crate a tracked manifest depends on.
+
+`docs/measurements.md` names options the suite's arms set. Those of them that
+are public behind the `testing` feature alone are the ones its bullet "An arm
+may set an option that a program cannot" lists, no more and no fewer.
+
+`README.md` says that the losses chosen are listed in `bench/DESIGN.md`: every
+arm and pass that `bench/scripts/slower.txt` declares a loss of is in a code span
+of *Acceptable losses* there, as `ARM:PASS`; an arm like another's, `ARM-more` or
+`ARM-*`, is the other's.
 
 And the Rust examples of the guides (`GUIDES`), which the tests compile with the
 `testing` feature on, to naming nothing that is public behind it alone.
@@ -43,7 +56,11 @@ import sys
 
 DOCS = ("docs/glossary.md", "docs/design.md")
 DESIGN = "docs/design.md"
-GUIDES = ("docs/rust.md", "docs/encryption.md", "web/README.md")
+ENCRYPTION = "docs/encryption.md"
+MEASURED = "docs/measurements.md"
+SEAMS = re.compile(r"^- An arm may set an option that a program cannot\..*?alone:(.*?)\. Others", re.M | re.S)
+SLOWER, LOSSES = "bench/scripts/slower.txt", "bench/DESIGN.md"
+GUIDES = ("docs/rust.md", ENCRYPTION, "web/README.md")
 RUST = re.compile(r"^```rust[^\n]*\n(.*?)^```", re.M | re.S)
 WORDS = 6500
 GENERATED = ("bench/runs/", "docs/figures/")
@@ -54,10 +71,25 @@ IDENT = r"[A-Za-z_][A-Za-z0-9_]*"
 ITEM = re.compile(rf"^{IDENT}(::{IDENT})+(\(\))?$")
 ONE = re.compile(rf"^{IDENT}(\(\))?$")
 HOLE = re.compile(r"<[^>]*>|\*|…|\.\.\.")
+HELD = "What a change to the directory does"
+TEST = re.compile(r"#\[test\]\n(?:\s*(?:#\[|//)[^\n]*\n)*\s*fn (\w+)\(")
+TESTLIKE = re.compile(r"^[a-z0-9]+(_[a-z0-9]+){2,}$")
 # A public item; and the attribute that leaves it out of the crate as shipped.
 PUBLIC = r"^[ \t]*pub (?:unsafe )?(?:(?:fn|struct|enum|trait|const|static|type|mod|union) {n}\b|{n}:).*$"
 SEAM = re.compile(r"#\[cfg\((?!not\b).*feature = \"testing\"")
 PATHLIKE = re.compile(r"^[\w./-]*(/|\.(rs|md|sh|py|txt|toml|yml|mjs|json))[\w./-]*$")
+
+
+def lines_with(name, text):
+    """The lines of `text` that hold `name`, which are the ones a pattern
+    of it is searched for in: over a whole file it tries every line."""
+    out, at = [], text.find(name)
+    while at >= 0:
+        end = text.find("\n", at)
+        end = len(text) if end < 0 else end
+        out.append(text[text.rfind("\n", 0, at) + 1:end])
+        at = text.find(name, end)
+    return "\n".join(out)
 
 
 class Source:
@@ -81,7 +113,7 @@ class Source:
             rf"\b(?:fn|struct|enum|trait|const|static|type|mod|union)\s+{n}\b"
             rf"|^\s*(?:pub(?:\([^)]*\))?\s+)?{n}\s*:"
             + (rf"|^\s*{n}\s*(?:,|\(|\{{|=|$)" if name[:1].isupper() else ""),
-            text,
+            lines_with(name, text),
             re.M,
         )
 
@@ -211,6 +243,26 @@ def check_length(name, text):
     return n, ([f"named: {name}: {n} words, past {WORDS}"] if n > WORDS else [])
 
 
+def check_held(name, text, src):
+    """Each row of the table under HELD names a test, and one of a file the
+    words above the table name: a path, or a module of the source."""
+    m = re.search(rf"^#+ {HELD}\n(.*?)(?=^#|\Z)", text, re.M | re.S)
+    head, _, table = m.group(1).partition("\n|---") if m else ("", "", "")
+    lines = [ln[2:] for ln in table.split("\n") if ln.startswith("| ")]
+    if not lines:
+        return [f"named: {name}: no table under \"{HELD}\""]
+    files = [p for s in SPAN.findall(head) for p in ([s] if s in src.rust else src.module(s))]
+    tests = {t for p in files for t in TEST.findall(src.rust[p])}
+    out = []
+    for line in lines:
+        said = [s for s in SPAN.findall(line) if TESTLIKE.match(s)]
+        what = " ".join(line.split())[:60]
+        if not said:
+            out.append(f"named: {name}: no test holds \"{what}\"")
+        out += [f"named: {name}: `{s}` is no test of {', '.join(files)}" for s in said if s not in tests]
+    return out
+
+
 def check_citation(cff, log, manifest):
     """The citation's version and date are the newest release's, and its
     licence and repository the manifest's."""
@@ -230,6 +282,37 @@ def check_guide(name, text, src):
     words = dict.fromkeys(w for block in RUST.findall(text) for w in re.findall(IDENT, block))
     return [f"named: {name}: an example names `{w}`, public behind the `testing` feature alone"
             for w in words if public.get(w) and all(SEAM.search(a) for a in public[w])]
+
+
+def check_seams(name, text, src):
+    """The options the text names that only the `testing` feature makes public
+    are those its list of them has."""
+    m = SEAMS.search(text)
+    if not m:
+        return [f"named: {name}: no list of the options a program cannot set"]
+    listed = set(SPAN.findall(m[1]))
+    named = {s.removeprefix("Options::") for s in spans(text) if s.startswith("Options::")}
+    seams = {n for n in named if src.public().get(n) and all(SEAM.search(a) for a in src.public()[n])}
+    out = [f"named: {name}: `Options::{n}` is public behind the `testing` feature alone, and is not listed so" for n in sorted(seams - listed)]
+    return out + [f"named: {name}: `{n}` is listed as an option a program cannot set, and is none the text names" for n in sorted(listed - seams)]
+
+
+def check_losses(slower, text):
+    """Every arm and pass a loss is declared of is in *Acceptable losses*."""
+    m = re.search(r"^## Acceptable losses\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    if not m:
+        return [f"named: {LOSSES}: no section \"Acceptable losses\""]
+    listed = set(spans(m[1]))
+    out = []
+    for line in slower.splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        arm, _, rest = line.split("\t")[0].partition(":")
+        of = rest.partition(":")[0]
+        parts = arm.split("-")
+        if not any("-".join(parts[:n]) + ":" + of in listed for n in range(len(parts), 0, -1)):
+            out.append(f"named: {LOSSES}: the loss {SLOWER} declares of `{arm}:{of}` is not among the acceptable losses")
+    return list(dict.fromkeys(out))
 
 
 def check_parts(text, manifests):
@@ -302,6 +385,24 @@ def red():
         if got != want:
             print(f"named red: {what}: {got} lines, not {want}", file=sys.stderr)
             return 1
+    held = f"#### {HELD}\n\nEach held by a test (`src/lib.rs`, or `alpha`'s own):\n\n| What | Test |\n|---|---|\n"
+    tests = Source({"src/lib.rs": "#[test]\nfn it_is_so() {}\nfn it_is_not_one() {}\n",
+                    "src/alpha.rs": "#[test]\n#[cfg(unix)]\nfn that_is_so() {}\n",
+                    "src/beta.rs": "#[test]\nfn it_is_elsewhere() {}\n"})
+    cases = [
+        ("each line held", held + "| one | `it_is_so` |\n| two | `that_is_so` |\n", 0),
+        ("a line that names no test", held + "| one | `it_is_so` |\n| `two` | |\n", 1),
+        ("a test of a file the words do not name", held + "| one | `it_is_elsewhere` |\n", 1),
+        ("a function that is no test", held + "| one | `it_is_not_one` |\n", 1),
+        ("a test that is gone beside one that is not", held + "| one | `it_is_so`, `it_was_so_once` |\n", 1),
+        ("no row", held, 1),
+        ("no section", "#### Another\n\n| What | Test |\n|---|---|\n| one | `it_is_so` |\n", 1),
+    ]
+    for what, text, want in cases:
+        got = len(check_held("red", text, tests))
+        if got != want:
+            print(f"named red: {what}: {got} lines, not {want}", file=sys.stderr)
+            return 1
     if check_length("red", "word " * WORDS)[1] or not check_length("red", "word " * (WORDS + 1))[1]:
         print("named red: the length is not held at WORDS", file=sys.stderr)
         return 1
@@ -335,6 +436,27 @@ def red():
         if got != want:
             print(f"named red: a guide with {what}: {got} lines, not {want}", file=sys.stderr)
             return 1
+    opened = "- An arm may set an option that a program cannot. These stand alone: "
+    for what, text, want in (("its seam listed", opened + "`hidden`. Others\n\n`Options::hidden` `Options::plain`", 0),
+                             ("a seam not listed", opened + "`none`. Others\n\n`Options::hidden`", 2),
+                             ("one listed that ships", opened + "`hidden`, `plain`. Others\n\n`Options::hidden` `Options::plain`", 1),
+                             ("one listed that nothing names", opened + "`hidden`. Others\n", 1),
+                             ("no list", "`Options::plain`", 1)):
+        got = len(check_seams("measured", text, src))
+        if got != want:
+            print(f"named red: measurements with {what}: {got} lines, not {want}", file=sys.stderr)
+            return 1
+    kept = "## Acceptable losses\n\n- `a:p` and `a-b:q`\n\n## Next\n\n`a:r`\n"
+    for line, want in (("a:p:10\trate\t-5%\twhy", 0), ("a-c*:p:*\trate\t-5%\twhy", 0), ("a-b:q:10\tr\t-5%\twhy", 0),
+                       ("a:q:10\tr\t-5%\twhy", 1), ("a:r:10\tr\t-5%\twhy", 1), ("ab:p:10\tr\t-5%\twhy", 1),
+                       ("# a:r:10\n\n", 0), ("a:r:10\tr\t-1%\tw\na:r:30\tr\t-1%\tw", 1)):
+        got = len(check_losses(line, kept))
+        if got != want:
+            print(f"named red: the loss {line!r}: {got} lines, not {want}", file=sys.stderr)
+            return 1
+    if not check_losses("", "## Next\n"):
+        print("named red: a design with no acceptable losses is let through", file=sys.stderr)
+        return 1
     if not check_parts("`one`", ["[package]\n"]):
         print("named red: manifests with no dependency are let through", file=sys.stderr)
         return 1
@@ -362,11 +484,17 @@ def main():
         with open(name, encoding="utf-8") as f:
             bad += check_guide(name, f.read(), src)
     held = {}
-    for p in ("CITATION.cff", "CHANGELOG.md", "Cargo.toml", "THIRD-PARTY.md"):
+    for p in ("CITATION.cff", "CHANGELOG.md", "Cargo.toml", "THIRD-PARTY.md", MEASURED, SLOWER, LOSSES):
         with open(p, encoding="utf-8") as f:
             held[p] = f.read()
     bad += check_citation(held["CITATION.cff"], held["CHANGELOG.md"], held["Cargo.toml"])
+    bad += check_seams(MEASURED, held[MEASURED], src) + check_losses(held[SLOWER], held[LOSSES])
     bad += check_parts(held["THIRD-PARTY.md"], [t for p, t in src.files.items() if p == "Cargo.toml" or p.endswith("/Cargo.toml")])
+    if os.path.exists(ENCRYPTION):
+        with open(ENCRYPTION, encoding="utf-8") as f:
+            bad += check_held(ENCRYPTION, f.read(), src)
+    else:
+        bad.append(f"named: {ENCRYPTION} is not there")
     for line in bad:
         print(line, file=sys.stderr)
     if not bad:

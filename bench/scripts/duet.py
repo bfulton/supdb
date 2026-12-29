@@ -10,7 +10,8 @@
 A test is ARM:PASS:SIZE. A run is one process of each build, both held to one
 CPU, meeting where each pass starts and ending it together (`src/duet.rs`):
 the kernel alternates them every few milliseconds, so what a neighbour of the
-host takes from one it takes from the other. A run's ratio is head's rate over
+host takes from one it takes from the other. The two processes of a pass of
+TURNS run one after the other instead. A run's ratio is head's rate over
 base's. BASE and HEAD are a binary each, or a directory of one build linked in
 many orders (`cc-layouts.sh`), of which each run takes the next.
 
@@ -62,6 +63,7 @@ import fnmatch
 import glob
 import importlib.util
 import io
+import itertools
 import json
 import math
 import os
@@ -108,6 +110,18 @@ SPREAD = 0.004
 PASSES = (
     "scan lag scan-threaded scan-mixed read read-absent mixes beside mixes-scrambled load load-put recover multi"
 ).split()
+# Those whose two sides run one after the other, and meet nowhere. An open
+# starts with a wait for its log to be written back, the same few megabytes on
+# either side: two that open at one moment share the device, the side it serves
+# second waits for both writes, and one build against itself reads as two
+# shapes, one below level and one above. A load syncs: two at one moment wait
+# out each other's bytes, and the side that writes more is timed no slower.
+TURNS = ("recover", "load")
+# Those that open store after store in one process, whose two sides keep every
+# thread's blocks in one heap: which of its heaps an allocator gives a new
+# thread hangs on the order the last store's threads ended in, and one whose
+# pages went back to the kernel reads slower for that alone.
+ONE_HEAP = ("multi",)
 # The suite's others (`Passes::NAMES`, src/run.rs), each with why not.
 # `threads-held` is no name of a pass: it is the threaded mixes a row runs for
 # FASTER's guarantee alone, whose arms no build of a duet has.
@@ -132,7 +146,7 @@ LOADS_CPU = re.compile(r"^load(-shuffled|-put)? cpu_us_per_op$")
 # it between them.
 # So is the CPU of a burst, and of readers and writers an operation of both.
 UNPAIRED = re.compile(
-    r"^scan-lag updates_per_s|^(beside-rewrite|multi) reads_per_s(_1t)?$|^(lag-burst|beside-rewrite|multi) cpu_"
+    r"^scan-lag updates_per_s|^beside-rewrite reads_per_s(_1t)?$|^(lag-burst|beside-rewrite|multi) cpu_"
 )
 # Read off the store and the calls it made. One build's runs agree on each to
 # within the hundredth that `verdict` lets pass, but for one that follows time:
@@ -224,7 +238,8 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
     a `LeftOut` for one that a side says it has no value for.
 
     Run `i` says which starts first, which takes which place, and where the
-    blocks of both lie in memory (`duet::scatter`).
+    blocks of both lie in memory (`duet::scatter`). The one that starts first
+    of a pass of TURNS has ended before the other starts.
     """
     first, places = i % 2, (0, 1) if i // 2 % 2 else (1, 0)
     arm, passes, size = test.split(":")
@@ -233,7 +248,7 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
         page = os.path.join(root, "page")
         with open(page, "wb") as f:
             f.write(bytes(4096))
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("SUPDB_", "BENCH_DUET"))}
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("SUPDB_", "BENCH_DUET", "MALLOC_"))}
         procs = [None, None]
         for side in (first, 1 - first):
             d = os.path.join(root, str(places[side]))
@@ -245,18 +260,23 @@ def run(bins, test, cpu, i, reps=REPS, pass_ms=PASS_MS):
             args = [started, "run", "--scale", "quick", "--reps", str(reps)]
             args += ["--min-pass-ms", str(pass_ms), "--arms", arm, "--top", size]
             args += ["--bottom", size, "--passes", passes, "--out", d]
+            meets = {} if passes in TURNS else {"BENCH_DUET": f"{page}:{places[side]}"}
+            heaps = {"MALLOC_ARENA_MAX": "1"} if passes in ONE_HEAP else {}
             with open(os.path.join(d, "err"), "wb") as err:
                 procs[side] = subprocess.Popen(
                     ["taskset", "-c", str(cpu)] + args,
                     env=dict(
                         env,
                         TMPDIR=os.path.join(d, "tmp"),
-                        BENCH_DUET=f"{page}:{places[side]}",
                         BENCH_DUET_RUN=str(i),
+                        **meets,
+                        **heaps,
                     ),
                     stdout=subprocess.DEVNULL,
                     stderr=err,
                 )
+            if not meets:
+                procs[side].wait()
         ends = [p.wait() for p in procs]
         got, left = [], []
         for side, end in enumerate(ends):
@@ -639,10 +659,10 @@ def perf(a, sample=run, pause=time.sleep):
     if not a.tests:
         lately = failed_lately()
         tests = in_order(tests, lately, seed())
-    began = time.time()
+    began = time.monotonic()
 
     def left():
-        return math.inf if a.seconds is None else began + a.seconds - time.time()
+        return math.inf if a.seconds is None else began + a.seconds - time.monotonic()
 
     def over():
         return left() <= 0
@@ -660,9 +680,9 @@ def perf(a, sample=run, pause=time.sleep):
         # Against a base slower by what the change declares. `ran` is given
         # each rate's runs in their order.
         def pairs(i):
-            at = time.time()
+            at = time.monotonic()
             got = sample([build(a.base, i), build(a.head, i)], test, a.cpu, i)
-            lengths.ran(test, time.time() - at)
+            lengths.ran(test, time.monotonic() - at)
             for q, xs in got.items():
                 if isinstance(xs, LeftOut):
                     alone.setdefault((test, q), []).append((xs.side, xs.why))
@@ -697,8 +717,8 @@ def perf(a, sample=run, pause=time.sleep):
 
     def sit_again():
         since, test, slow = owed.pop(0)
-        pause(max(0, since + a.gap - time.time()))
-        at, ran = time.time(), {}
+        pause(max(0, since + a.gap - time.monotonic()))
+        at, ran = time.monotonic(), {}
         held, thin = again(runs_of(test, ran), slow, over)
         slower.extend((test, q, v) for q, v in held.items())
         unheld.extend((test, q) for q in sorted(thin))
@@ -707,20 +727,20 @@ def perf(a, sample=run, pause=time.sleep):
         cells = ", ".join(f"{q} {shown(test, q, m)} over {n} runs" for q, (m, n) in held.items())
         cells = ", ".join(filter(None, [cells, *(f"{q} not measured" for q in sorted(thin))]))
         word = "SLOWER" if held else "DID NOT RUN" if thin else "not again"
-        print(f"{word:11} {test}  second sitting, {time.time() - at:.0f} s: {cells or 'level'}", flush=True)
+        print(f"{word:11} {test}  second sitting, {time.monotonic() - at:.0f} s: {cells or 'level'}", flush=True)
         by_run(ran, [q for q in slow if q in ran])
 
     for n, test in enumerate(tests):
         # A test is passed over for one that may fit, and never for none.
         others = lambda: any(lengths.fits(t) for t in tests[n + 1 :])
-        while owed and time.time() - owed[0][0] >= a.gap:
+        while owed and time.monotonic() - owed[0][0] >= a.gap:
             sit_again()
         if n and over():
             break
         if not lengths.fits(test) and others():
             passed.append(test)
             continue
-        at, ran = time.time(), {}
+        at, ran = time.monotonic(), {}
         # The first is carried to its end, a verdict or its last run: whether a
         # run measured anything is then not the machine's speed to say.
         ends = over if n else lambda: False
@@ -732,7 +752,7 @@ def perf(a, sample=run, pause=time.sleep):
         # A rate already settled as slower when the clock stopped is slower.
         slow = [(q, v) for q, v in said.items() if v[0] == "slower"]
         if slow:
-            owed.append((time.time(), test, [q for q, _ in slow]))
+            owed.append((time.monotonic(), test, [q for q, _ in slow]))
         if stopped and not slow:
             cut = test
             break
@@ -748,12 +768,12 @@ def perf(a, sample=run, pause=time.sleep):
             for d in meant(a.declared, test, q) if n_runs else ():
                 came[d].append(m + allowed(test, q))
         runs = max(v[2] for v in said.values())
-        print(f"{word:11} {test}  {runs} runs, {time.time() - at:.0f} s: {cells}", flush=True)
+        print(f"{word:11} {test}  {runs} runs, {time.monotonic() - at:.0f} s: {cells}", flush=True)
         by_run(ran, [q for q, _ in slow])
     # Past the clock only while no test has failed: the verdict is in then.
     while owed and not (slower and over()):
         sit_again()
-    print(f"\nperf: {len(done)} of {len(tests)} tests in {(time.time() - began) / 60:.1f} min, {len(slower)} rates slower")
+    print(f"\nperf: {len(done)} of {len(tests)} tests in {(time.monotonic() - began) / 60:.1f} min, {len(slower)} rates slower")
     if bare:
         print(
             f"perf: no cpu_us_per_op beside the rates of {len(bare)} tests, {bare[0]} the first: "
@@ -840,9 +860,9 @@ def collect(a):
     with open(a.out, "a") as out:
         for i in range(a.start, a.start + a.runs):
             for test in a.tests:
-                began = time.time()
+                began = time.monotonic()
                 got = run([build(a.base, i), build(a.head, i)], test, a.cpu, i)
-                line = {"test": test, "run": i, "secs": round(time.time() - began, 2), "pairs": got}
+                line = {"test": test, "run": i, "secs": round(time.monotonic() - began, 2), "pairs": got}
                 out.write(json.dumps(line) + "\n")
                 out.flush()
     return 0
@@ -1044,7 +1064,8 @@ def self_test():
                     f"#!{sys.executable}\nimport json, os, sys\na = sys.argv\n"
                     "if '--print-plan' in a: print('arms lmdb,supdb\\nrungs 30000,10000'); sys.exit()\n"
                     f"if {code}: sys.exit('broke')\n"
-                    "assert os.environ['BENCH_DUET'] and len(os.sched_getaffinity(0)) == 1\n"
+                    f"meets = a[a.index('--passes') + 1] not in {TURNS!r}\n"
+                    "assert ('BENCH_DUET' in os.environ) == meets and len(os.sched_getaffinity(0)) == 1\n"
                     f"m = [dict(arm='supdb', workload='{workload}', quantity='{quantity}', samples=[{rate}, {rate}])]\n"
                     f"if {cpu}: m += [dict(m[0], quantity='cpu_us_per_op', samples=[{cpu}, {cpu}])]\n"
                     f"if {cpu}: m += [dict(m[1], workload='load')]\n"
@@ -1089,6 +1110,44 @@ def self_test():
         numbered = stand_in("numbered", "100 + int(os.environ['BENCH_DUET_RUN'])")
         assert run([numbered] * 2, "supdb:scan:10000", 0, 7) == {"scan entries_per_s": [0.0, 0.0]}
         assert math.isclose(run([a, numbered], "supdb:scan:10000", 0, 7)["scan entries_per_s"][0], math.log(1.07))
+        # Both sides of a pass that opens store after store have one heap, and
+        # those of every other as many as a user's program, whatever this
+        # process was told.
+        assert ONE_HEAP == ("multi",)
+        heaps = stand_in("heaps", "100 + int(os.environ.get('MALLOC_ARENA_MAX', '0'))")
+        with unittest.mock.patch.dict(os.environ, MALLOC_ARENA_MAX="9"):
+            for name in PASSES:
+                by = math.log(1.01) if name in ONE_HEAP else 0
+                for bins, sign in ((a, heaps), 1), ((heaps, a), -1):
+                    ratio = run(bins, f"supdb:{name}:10000", 0, 0)["scan entries_per_s"][0]
+                    assert math.isclose(ratio, sign * by, abs_tol=1e-9), (name, sign, ratio)
+        # An open's two sides and a load's run one after the other, base first
+        # and head first by turns, and those of every other pass at one moment.
+        assert TURNS == ("recover", "load")
+        seen, there = os.path.join(d, "seen"), os.path.join(d, "there")
+        with open(os.path.join(d, "turned"), "w") as f:
+            f.write(
+                f"#!{sys.executable}\nimport json, os, sys, time\na = sys.argv\n"
+                f"seen, there, turns = {seen!r}, {there!r}, {TURNS!r}\n"
+                "os.makedirs(os.path.join(there, str(os.getpid())))\n"
+                "end = time.monotonic() + (0.1 if a[a.index('--passes') + 1] in turns else 10)\n"
+                "while (most := len(os.listdir(there))) < 2 and time.monotonic() < end: time.sleep(0.002)\n"
+                "with open(seen, 'a') as f: f.write(f'{most}{os.environ[\"BENCH_DUET_RUN\"]} ')\n"
+                "while most > 1 and open(seen).read().count(' ') < 2: time.sleep(0.002)\n"
+                "os.rmdir(os.path.join(there, str(os.getpid())))\n"
+                "m = [dict(arm='supdb', workload='scan', quantity='entries_per_s', samples=[os.path.getsize(seen)])]\n"
+                "json.dump({'measurements': m}, open(a[a.index('--out') + 1] + '/r.json', 'w'))\n"
+            )
+        os.chmod(f.name, 0o755)
+        for i, name in itertools.product(range(4), PASSES):
+            os.makedirs(there, exist_ok=True)
+            open(seen, "w").close()
+            ratio = run([f.name] * 2, f"supdb:{name}:10000", 0, i)["scan entries_per_s"][0]
+            with open(seen) as was:
+                assert was.read() == f"{1 if name in TURNS else 2}{i} " * 2, (name, i)
+            # The side that ended first read half of what the other did.
+            by = math.log(2) * (-1) ** i if name in TURNS else 0
+            assert math.isclose(ratio, by, abs_tol=1e-9), (name, i, ratio)
         # The same rate on more CPU is slower, and on less is not.
         lean, busy = stand_in("lean", 100, cpu=10.0), stand_in("busy", 100, cpu=11.0)
         code, said = go(lean, busy, "supdb:scan:10000", cpu=True)
@@ -1258,7 +1317,7 @@ def self_test():
             clock[0] += 1
             return {"scan entries_per_s": [-0.05]}
 
-        with unittest.mock.patch.object(time, "time", lambda: clock[0]):
+        with unittest.mock.patch.object(time, "monotonic", lambda: clock[0]):
             code, said = go(a, b, "supdb:scan:10000", "supdb:lag:10000", seconds=41, gap=1000, sample=slow_and_long)
         assert code == 1 and "SLOWER      supdb:scan:10000  second sitting" in said, said
         assert "in its one sitting, the clock spent: supdb:lag:10000" in said, said
@@ -1302,7 +1361,7 @@ def self_test():
         every = len(every_test(b))
         with unittest.mock.patch.object(sys.modules[__name__], "failed_lately", lambda: [*late, "gone:scan:1"]):
             for seconds, had in ((1, 1), (long := settled_in(level), 1), (long + 1, 1), (2 * long, 2)):
-                with unittest.mock.patch.object(time, "time", lambda: clock[0]):
+                with unittest.mock.patch.object(time, "monotonic", lambda: clock[0]):
                     code, said = go(a, b, seconds=seconds, sample=level_and_long)
                 named = re.findall(r"^perf: NO VERDICT, and it failed a run lately: (\S+)$", said, re.M)
                 assert code == 0 and named == late[had:], (seconds, said)
@@ -1326,7 +1385,7 @@ def self_test():
             began.clear()
             tests = tests and [ahead, *tests]
             seconds = seconds and seconds + first * lasts(*ahead.split(":"))
-            with unittest.mock.patch.object(time, "time", lambda: clock[0]):
+            with unittest.mock.patch.object(time, "monotonic", lambda: clock[0]):
                 code, said = go(a, b, *tests, seconds=seconds, sample=lasting(lasts))
             if tests:
                 assert began[:first] == [ahead] * first, began
@@ -1364,7 +1423,7 @@ def self_test():
                 # Level at the median of each look, and too wide to settle.
                 return {"scan ops_per_s": [0.5 * (-1) ** i]} if ":ycsb:" in test else level()
 
-            with unittest.mock.patch.object(time, "time", lambda: clock[0]):
+            with unittest.mock.patch.object(time, "monotonic", lambda: clock[0]):
                 code, said = go(a, b, *tests, seconds=seconds, sample=sample)
             return code, said, dict(collections.Counter(began))
 

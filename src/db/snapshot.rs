@@ -2,6 +2,13 @@
 
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    /// A test's: the entries this thread's extensions copied out of the
+    /// runs they carried forward.
+    pub(super) static ENTRIES_CARRIED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// One key of the unsealed snapshot a scan merges: where the key sits in
 /// the snapshot's arena, and which entry of its table it is, so emitting it
 /// is an indexed chain walk and not a hash probe per table. The table is
@@ -226,16 +233,15 @@ impl SlotSet {
 pub(super) static NO_SNAPSHOT: std::sync::LazyLock<Snapshot> =
     std::sync::LazyLock::new(Snapshot::default);
 
-/// PROTOTYPE: the arena a snapshot's key bytes and copied runs live in,
-/// shared by every version of one snapshot and appended to by whichever
-/// thread extends or files into one: the run keeper on its own thread, a
-/// handle carrying a published snapshot forward at a scan, a handle
-/// filing its own keys. A version names bytes by offset, and an offset
-/// once written never moves or changes, so a version is a set of entries
-/// over an arena that outlives it -- which is what lets an extension
-/// append the batch alone where the version before it copied every key
-/// and every run of the base into a fresh pair of vectors first, 1.4 MB
-/// at ten thousand keys, for every batch.
+/// The arena a snapshot's key bytes and copied runs live in, shared by every
+/// version of one snapshot and appended to by whichever thread extends or
+/// files into one: the run keeper on its own thread, a handle carrying a
+/// published snapshot forward at a scan, a handle filing its own keys. A
+/// version names bytes by offset, and an offset once written never moves or
+/// changes, so a version is a set of entries over an arena that outlives it
+/// -- which is what lets an extension append the batch alone where the
+/// version before it copied every key and every run of the base into a fresh
+/// pair of vectors first, 1.4 MB at ten thousand keys, for every batch.
 ///
 /// Blocks double from a base sized at the build, so the block an offset
 /// falls in is arithmetic and not a search. A reservation is one
@@ -505,10 +511,9 @@ impl SnapArena {
         self.tail.load(AtomicOrdering::Relaxed)
     }
 
-    /// PROTOTYPE: the whole chain of `e` appended, oldest chunk first,
-    /// as a count and then each chunk's memtable offset, its length and,
-    /// for a value, its bytes, in one contiguous reservation. Returns
-    /// where the run starts.
+    /// The whole chain of `e` appended, oldest chunk first, as a count and
+    /// then each chunk's memtable offset, its length and, for a value, its
+    /// bytes, in one contiguous reservation. Returns where the run starts.
     pub(super) fn copy_run(
         &self,
         mem: &MemTable,
@@ -623,22 +628,20 @@ impl Drop for SnapArena {
 /// records instead of a pointer chase.
 #[derive(Clone, Default)]
 pub(super) struct Snapshot {
-    /// The keys' bytes, and the runs. PROTOTYPE, the runs: each key's
-    /// whole chain from the live table and from the frozen one, copied
-    /// here when the snapshot is built or extended -- oldest chunk
-    /// first, each with the arena offset it has in the memtable and its
-    /// length, a tombstone by `TOMB_LEN` -- so a read of an overlaid key
-    /// streams the copy instead of chasing the entry, the chain and the
-    /// value through the memtable's own layout, two or three dependent
-    /// misses a key that were a third of a block's build and of a wide
-    /// walk on the store the lag sweep's last point leaves. A reader
-    /// under a watermark honours it here as it does on the chain, by
-    /// the chunk offsets; a key written again after the copy is found
-    /// through the handle's stale set, fed from the write log past
-    /// `log_at`, and read from the chain as before.
+    /// The keys' bytes, and the runs: each key's whole chain from the live
+    /// table and from the frozen one, copied here when the snapshot is built
+    /// or extended -- oldest chunk first, each with the arena offset it has
+    /// in the memtable and its length, a tombstone by `TOMB_LEN` -- so a read
+    /// of an overlaid key streams the copy instead of chasing the entry, the
+    /// chain and the value through the memtable's own layout, two or three
+    /// dependent misses a key that were a third of a block's build and of a
+    /// wide walk on the store the lag sweep's last point leaves. A reader
+    /// under a watermark honours it here as it does on the chain, by the
+    /// chunk offsets; a key written again after the copy is found through the
+    /// handle's stale set, fed from the write log past `log_at`, and read
+    /// from the chain as before.
     pub(super) arena: std::sync::Arc<SnapArena>,
-    /// PROTOTYPE: whether the runs were copied at all; a filed key has
-    /// none either way.
+    /// Whether the runs were copied at all; a filed key has none either way.
     pub(super) runs: bool,
     /// The frozen tables' own snapshots (`FrozenSnaps`), where the state
     /// this one is of has frozen tables -- one a table, oldest first --
@@ -769,15 +772,30 @@ impl Snapshot {
     /// frozen key is read through the memtable's chains for as long as
     /// the seal runs.
     pub(super) fn rank(&self) -> (bool, usize, usize) {
-        (self.frozen_copied(), self.live_len, self.log_at)
+        self.rank_over(&self.bases)
+    }
+    /// `rank` of this snapshot's live runs over `bases` (`with_bases`).
+    pub(super) fn rank_over(&self, bases: &[std::sync::Arc<Snapshot>]) -> (bool, usize, usize) {
+        (self.copied_over(bases), self.live_len, self.log_at)
+    }
+    /// Whether the live runs are `other`'s, neither with a key filed since:
+    /// the two differ in their bases at most.
+    pub(super) fn live_as(&self, other: &Snapshot) -> bool {
+        std::sync::Arc::ptr_eq(&self.arena, &other.arena)
+            && std::sync::Arc::ptr_eq(&self.bounds, &other.bounds)
+            && (self.live_len, self.log_at) == (other.live_len, other.log_at)
+            && (self.filed, other.filed) == (0, 0)
     }
     /// Whether every frozen entry a read meets carries its run: every
     /// base's, or for a snapshot with none its own.
     pub(super) fn frozen_copied(&self) -> bool {
-        if self.bases.is_empty() {
+        self.copied_over(&self.bases)
+    }
+    fn copied_over(&self, bases: &[std::sync::Arc<Snapshot>]) -> bool {
+        if bases.is_empty() {
             self.runs
         } else {
-            self.bases.iter().all(|b| b.runs)
+            bases.iter().all(|b| b.runs)
         }
     }
     /// A snapshot of `ents`, whose keys are in `arena`, and of nothing else.
@@ -1269,6 +1287,8 @@ impl Snapshot {
             self.live_len > 0 || self.ents.is_empty(),
             "an extension is of live runs; a frozen table's own is a base"
         );
+        #[cfg(test)]
+        ENTRIES_CARRIED.with(|n| n.set(n.get() + self.ents.len() as u64));
         let from = self.live_len;
         // The log's length first, then the chains: a write that lands
         // between is logged past this mark and read from its chain.
@@ -1369,11 +1389,11 @@ impl Snapshot {
             .map(|e| (self.arena.slice(e.off, e.len), e))
     }
     /// The first index at or past `from` whose key is not below `key`, or
-    /// the length: a table's walk over the main run against a partition's
-    /// block boundaries, a few keys per boundary.
-    pub(super) fn advance_below(&self, from: usize, key: &[u8]) -> usize {
+    /// `end`, or the length where that is less: a table's walk over the main
+    /// run against a partition's block boundaries, a few keys per boundary.
+    pub(super) fn advance_below(&self, from: usize, end: usize, key: &[u8]) -> usize {
         let mut i = from;
-        while let Some(e) = self.ents.get(i) {
+        while let Some(e) = self.ents[..end.min(self.ents.len())].get(i) {
             if self.arena.slice(e.off, e.len) >= key {
                 break;
             }
@@ -1401,7 +1421,7 @@ impl Snapshot {
         self.ents.partition_point(|e| key(e) < from)
     }
 
-    /// PROTOTYPE: the run at `off` as a read under `wm` sees it, the way
+    /// The run at `off` as a read under `wm` sees it, the way
     /// `MemTable::live_offs_into` sees a chain: chunks at or past the
     /// mark are not there, and everything older than the newest visible
     /// tombstone is dead. Returns the arena range of the live values'

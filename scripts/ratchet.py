@@ -214,9 +214,32 @@ def sleeps(text, path):
     return out
 
 
+def cost_hot(text, path):
+    # What scripts/cost-diff.py lets a function off, a key a probe: taken out
+    # (`!`, `@`), one; under a bound of its own (`~`), the bound in
+    # ten-thousandths of an instruction, a whole number as every count here.
+    # A `+` line is a declaration itself, and is spent as one of raises.txt's.
+    out = {}
+    for n, l in enumerate(text.splitlines(), 1):
+        if l[:1] not in ("!", "@", "~"):
+            continue
+        m = re.match(r"(.)(?:([\w,]+): +)?(.+?)(?: +(\d+)(?:\.(\d{1,4}))?)?$", l.rstrip())
+        if (m[4] is None) == (m[1] == "~"):
+            raise ValueError(f"{path} line {n}: no path, or no bound of four places at most: {l}")
+        least = int(m[4] + (m[5] or "").ljust(4, "0")) if m[4] else 1
+        for p in (m[2] or "").split(","):
+            k = m[1] + (p and p + ": ") + m[3]
+            out[k] = max(out.get(k, 0), least)
+    return out
+
+
 # Every list that only goes down: its path, how a line's key and number are
 # read, and why it is held.
 REGISTRY = {
+    "scripts/cost-hot.txt": (
+        cost_hot,
+        "the cost job (scripts/cost-diff.py): each function taken out of the count or given a bound can gain unseen",
+    ),
     "tests/data/couplings.txt": (
         couplings,
         "the wall (tests/source.rs): each coupling between the forms and the encryption modules is the owner's to raise",
@@ -259,6 +282,9 @@ NOT_HELD = {
     "tests/data/v0.1.0/onefile-cipher/store/LOCK": "a store v0.1.0 wrote, read by tests/v010.rs; no list",
     "tests/data/v0.1.0/onefile-clear/expected.txt": "what a store v0.1.0 wrote holds, read by tests/v010.rs; no list",
     "tests/data/v0.1.0/onefile-clear/store/LOCK": "a store v0.1.0 wrote, read by tests/v010.rs; no list",
+    "tests/data/v0.1.0/pending/cipher/LOCK": "a store v0.1.0 wrote, read by tests/v010.rs; no list",
+    "tests/data/v0.1.0/pending/clear/LOCK": "a store v0.1.0 wrote, read by tests/v010.rs; no list",
+    "tests/data/v0.1.0/pending/clear/direct-00000001.tmp": "a store v0.1.0 wrote, read by tests/v010.rs; no list",
     "tests/data/v4/COMMIT": "the commit whose engine wrote the format-4 and 5 stores (tests/v4.rs); no list",
     "tests/data/v4/files-clean/expected.txt": "what a store of format 4 or 5 holds, read by tests/v4.rs and scripts/layout.py; no list",
     "tests/data/v4/files-clean/segments.txt": "what each segment of a store of format 4 holds, read by tests/v4.rs, web/fixture.test.mjs and scripts/layout.py; no list",
@@ -376,8 +402,11 @@ def main(root, base):
         if registered(h.read(), "the tree") != set(REGISTRY):
             raise ValueError(f"{REGISTRY_FILE}: the registry's reader (registered) does not read this file's REGISTRY as Python does")
     held = at_base(root, mb, REGISTRY_FILE)
+    # A file the base held as no list is new as one: what it had grown by then
+    # nothing asked of it.
+    listed = set(REGISTRY) if held is None else registered(held, "the base")
     if held is not None:
-        for p in sorted(registered(held, "the base") - set(REGISTRY)):
+        for p in sorted(listed - set(REGISTRY)):
             red.append(f"{p}: the base's registry ({REGISTRY_FILE}) holds it and the tree's does not: a list that only goes down is not let go of, by NOT_HELD or by deleting its entry")
     for f in text_files(root):
         if f not in REGISTRY and f not in NOT_HELD:
@@ -397,7 +426,7 @@ def main(root, base):
             red.append(f"{path}: the base has it and the tree does not: a list that only goes down is not taken away")
             continue
         tv = read(t, path)
-        if b is None:
+        if b is None or path not in listed:
             print(f"  {path}: new since the base, nothing to hold yet ({len(tv)} keys)")
             new.add(path)
             continue

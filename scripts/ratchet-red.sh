@@ -48,6 +48,11 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 R=$(mktemp -d "${TMPDIR:-/tmp}/supdb-ratchet-red.XXXXXX")
 trap 'rm -rf "$R"' EXIT
+# Whole, since a `file://` of a path has it whole, and one clone is by that.
+R=$(cd "$R" && pwd -P)
+# The fixtures' commits are signed by no key, whatever the person's own
+# setting asks: it can want a key, a program or a network that is not here.
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=false
 mkdir "$R/out"
 BAD=0
 N=0
@@ -159,6 +164,7 @@ mkdir -p "$L/tests/data" "$L/scripts"
 git init -q "$L"
 cp "$ROOT"/tests/data/couplings.txt "$ROOT"/tests/data/door.txt "$ROOT"/tests/data/cost-entries.txt \
   "$ROOT"/tests/data/unreached.txt "$ROOT"/tests/data/hidden.txt "$ROOT"/tests/data/sleeps.txt "$ROOT"/tests/data/crypt-v2.bin "$L/tests/data/"
+cp "$ROOT/scripts/cost-hot.txt" "$L/scripts/"
 # A file of each path the tree's NOT_HELD names, since the fixture runs the
 # tree's registry and a path it names that is not there is red.
 python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import ratchet; print("\n".join(ratchet.NOT_HELD))' \
@@ -279,6 +285,30 @@ held_every l_raise_every_file $cpl
 at "$c1"; : >"$R/keys"; every "$L/tests/data/door.txt" 4 "1 2 3" 1 2
 expect l_door_every_file 1 check "$c1"
 held_every l_door_every_file tests/data/door.txt
+# What the cost count lets a function off: out of it, or a bound made wider.
+HOT=$L/scripts/cost-hot.txt
+at "$c1"; printf '!a::f\n@p,q: a::g\n~q: a::h 0.5\n' >>"$HOT"
+expect l_hot_new 1 check "$c1"
+for k in '!a::f: 0 -> 1' '@p: a::g: 0 -> 1' '@q: a::g: 0 -> 1' '~q: a::h: 0 -> 5000'; do
+  has l_hot_new "scripts/cost-hot.txt: $k"
+done
+commit "$L" "bounds"; hot=$(git -C "$L" rev-parse HEAD)
+sed 's/^~q: a::h 0.5$/~q: a::h 0.51/' "$HOT" >"$HOT.t" && mv "$HOT.t" "$HOT"
+expect l_hot_wider 1 check "$hot"
+has l_hot_wider "~q: a::h: 5000 -> 5100"
+decl scripts/cost-hot.txt '~q: a::h' 5000 5100 "a bound measured again"
+expect l_hot_declared 0 check "$hot"
+at "$hot"; printf '+p: a::h 7\n' >>"$HOT"
+expect l_hot_gain 0 check "$hot"
+# A base whose registry has no such list holds none of it.
+at "$hot"
+sed '/^    "scripts\/cost-hot.txt": ($/,/^    ),$/d' "$L/scripts/ratchet.py" >"$L/scripts/r" && mv "$L/scripts/r" "$L/scripts/ratchet.py"
+commit "$L" "no such list"; nohot=$(git -C "$L" rev-parse HEAD)
+git -C "$L" checkout -q "$hot" -- scripts/ratchet.py; printf '!a::j\n' >>"$HOT"
+expect l_hot_first 0 check "$nohot"
+has l_hot_first "scripts/cost-hot.txt: new since the base, nothing to hold yet"
+at "$hot"; printf '~q: a::i\n' >>"$HOT"
+expect l_hot_no_bound 2 check "$hot"
 at "$c1"; printf 'fopen\tsays it touches no file\n' >>"$L/tests/data/door-libc.txt"
 expect l_libc_new 1 check "$c1"
 has l_libc_new "tests/data/door-libc.txt: fopen: 0 -> 1"

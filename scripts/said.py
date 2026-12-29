@@ -5,12 +5,15 @@ machine's files go with it, so what they say is printed.
     python3 scripts/said.py --self-test
 
 REPORT is the text a report begins with, a sanitizer's or Miri's. Where the
-log has one, the first is printed whole, from its first line to its end, and
-the further ones by their SUMMARY lines. Where it has none, the tests that
-failed and each panic's words; where no test did, the log from its first
-`error`, and its last lines where it has none. At most LINES of a log, each
-cut at WIDTH characters, and set in, so that no line of a log reads as the
-verdict's.
+log has one, the first is printed whole, from its first line to its end, behind
+the words of the panics ahead of it, which a fuzzer's report of an abort does
+not repeat, and the further ones by their SUMMARY lines. Where it has none, the
+tests that failed and each panic's words, the same words in the same place
+once, with how many more there were: a test that has threads panic on purpose,
+a hundred times over, pushed out the words of the panic that failed it. Where
+no test did, the log from its first `error`, and its last lines where it has
+none. At most LINES of a log, each cut at WIDTH characters, and set in, so that
+no line of a log reads as the verdict's.
 """
 import re
 import sys
@@ -21,7 +24,7 @@ WIDTH = 300
 # The last line of a sanitizer's report, and of Miri's.
 END = re.compile(r"^SUMMARY: |^error: aborting due to ")
 FAILED = re.compile(r"^test (\S.*) \.\.\. FAILED")
-PANIC = re.compile(r"panicked at |^PANIC on ")
+PANIC = re.compile(r"panicked at |^PANIC on |^watchdog: ")
 # An error's first line: at its start, or after the test's name, which libtest
 # writes with no newline before the test runs on its own thread.
 ERROR = re.compile(r"^(test \S.* \.\.\. )?error(\[|:)")
@@ -52,15 +55,22 @@ def report_of(lines, report):
 
 
 def failures(lines):
-    """The tests that failed, and each panic's words."""
+    """The tests that failed, and each panic's words, the same words once."""
     out = [line for line in lines if FAILED.search(line)]
+    panics = {}
     for i, line in enumerate(lines):
-        if PANIC.search(line):
-            out.append(line)
-            for words in lines[i + 1 : i + 13]:
-                if PAST.search(words):
+        if at := PANIC.search(line):
+            words = []
+            for more in lines[i + 1 : i + 13]:
+                if PAST.search(more):
                     break
-                out.append(words)
+                words.append(more)
+            # Not by the thread's name or number, which each has of its own.
+            panics.setdefault((line[at.start() :], *words), []).append([line, *words])
+    for same in panics.values():
+        out += same[0]
+        if len(same) > 1:
+            out.append(f"... {len(same) - 1} more of the same words")
     return out
 
 
@@ -68,6 +78,9 @@ def said(text, report=None):
     """The lines of `text` that say what failed."""
     lines = text.splitlines()
     out = report_of(lines, report) if report else []
+    if out:
+        ahead = next(i for i, line in enumerate(lines) if report in line)
+        out = [*failures(lines[:ahead])[:LINES], *out]
     if not out:
         out = failures(lines)[:LINES]
     if not out:
@@ -95,12 +108,22 @@ def self_test():
     assert go("error: Undefined Behavior: x\n --> a\nerror: aborting due to 1 previous error\nb\n", "error: Undefined")[-1:] == [
         "error: aborting due to 1 previous error"
     ]
+    # The panic a fuzzer's report of an abort comes after.
+    fuzz = "thread '<unnamed>' (7) panicked at a.rs:1:2:\nsparse and whole\nnote: run with\n"
+    dead = "==7== ERROR: libFuzzer: deadly signal\n    #0 f\nSUMMARY: libFuzzer: deadly signal\n"
+    assert go("#1 NEW\n" + fuzz + dead, "ERROR: ") == [*fuzz.splitlines()[:2], *dead.splitlines()]
     # No report: the tests that failed and why.
     panic = "thread 'b' (7) panicked at src/a.rs:1:2:\nassertion failed\n  left: 1\nnote: run with\n"
     fail = f"test a ... ok\ntest b ... FAILED\n---- b stdout ----\n\n{panic}\nfailures:\n    b\n"
     words = ["test b ... FAILED", *panic.splitlines()[:3]]
     assert go(fail) == words and go(fail, red) == words
     assert go("a\nPANIC on the store's thread x: y\n") == ["PANIC on the store's thread x: y"]
+    # Panics a test makes on purpose leave room for the one that failed it.
+    meant = "".join(f"thread '<unnamed>' ({i}) panicked at t.rs:4:5:\nmeant\n" for i in range(LINES))
+    assert go(meant + fail) == [words[0], *meant.splitlines()[:2], f"... {LINES - 1} more of the same words", *words[1:]]
+    # A watchdog that ended the run after a test failed.
+    hung = "watchdog: c never ended"
+    assert go(f"{fail}{hung}\n") == [*words, hung]
     # No test: the build's error, or the log's end.
     assert go("a\nerror[E1]: x\n --> y\n") == ["error[E1]: x", " --> y"]
     stopped = "test a ... error: unsupported operation: x\n --> f\nerror: aborting due to 1 previous error\n"

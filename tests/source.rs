@@ -62,7 +62,7 @@ const SEAM: &[&str] = &["src/bytes.rs", "src/db/onefile.rs"];
 /// `io::Error`: the error every public function answers with, its kinds,
 /// its `Result`, and the module that holds them, whose constructors the
 /// encryption side calls to mark a kind (`error::marked`); and what the
-/// litmus tests of both sides share (`litmus`). A path to one of these items
+/// tests of both sides share (`litmus`, `scratch`). A path to one of these items
 /// counts on neither side. A list of the items, not a pattern: any other
 /// path from either side is judged as it was.
 const NEUTRAL: &[&str] = &[
@@ -71,11 +71,12 @@ const NEUTRAL: &[&str] = &[
     "crate::Result",
     "crate::error",
     "crate::litmus",
+    "crate::scratch",
 ];
 
 /// The files of those items, held the other way: they name nothing of
 /// either side, so that neither reaches the other through them.
-const NEUTRAL_FILES: &[&str] = &["src/error.rs", "src/litmus.rs"];
+const NEUTRAL_FILES: &[&str] = &["src/error.rs", "src/litmus.rs", "src/scratch.rs"];
 
 /// `NEUTRAL` as module paths, for the walk of a path (`paths_out`).
 fn neutral_paths() -> Vec<Vec<String>> {
@@ -139,6 +140,7 @@ const FORM: &[&str] = &[
     "src/block.rs",
     "src/db.rs",
     "src/db/blocks.rs",
+    "src/db/guided.rs",
     "src/db/loom_models.rs",
     "src/db/zfile.rs",
     "src/db/zlz4.rs",
@@ -184,18 +186,26 @@ const DOOR: &[&str] = &[
     "open_append",
     "open_slot",
     "map",
+    "map_copied",
+    "lends_copied",
     "rename",
+    "put_aside",
     "hard_link",
     "Linked",
     "takes_no_link",
     "remove_file",
+    "remove_temps",
+    "remove_emptied",
     "remove_dir",
     "names",
     "len",
     "exists",
     "is_file",
+    "is_dir",
     "read",
     "sync_dir",
+    "sync_dir_alone",
+    "mark_dir_lost",
     "copy",
     "dir_exists",
     "open_rw",
@@ -204,9 +214,9 @@ const DOOR: &[&str] = &[
     "sync_file",
     "sync_slot",
     "sync_made",
-    "from_device",
-    "from_device_but",
-    "Taken",
+    "drop_pages",
+    "drop_pages_but",
+    "copy_held",
     "try_exists",
     "hold_one",
     "one_under",
@@ -219,15 +229,20 @@ const DOOR: &[&str] = &[
     "guard",
     "guarded",
     "renew_entry",
+    "made_anew",
+    "unguard",
     "adopt_guard",
     "forget_guards",
     "GUARD_SUFFIX",
+    "guard_path",
+    "DIR_LOST_MARK",
     "note",
     "note_file",
     "trace_io",
     "traced_descriptors",
     "HeldDir",
     "hold_dir",
+    "lock_dir",
     "Watch",
     "watch",
     "mark_failed",
@@ -235,6 +250,7 @@ const DOOR: &[&str] = &[
     "sync_failed",
     "is_sync_failure",
     "context",
+    "said",
     "damaged",
     "reworded",
     "copied",
@@ -2157,7 +2173,7 @@ fn the_encryption_side_naming_the_engine_fails() {
     )
     .expect_err("impl super::Db in the vault");
     assert!(
-        e.contains("src/db/vault.rs path out of the encryption modules code: 8 > 7"),
+        e.contains("src/db/vault.rs path out of the encryption modules code: 9 > 8"),
         "{e}"
     );
     assert!(
@@ -2170,7 +2186,7 @@ fn the_encryption_side_naming_the_engine_fails() {
     });
     let e = check(&src, &listed).expect_err("use super::{Options, Shared}");
     assert!(
-        e.contains("src/db/vault.rs path out of the encryption modules code: 9 > 7"),
+        e.contains("src/db/vault.rs path out of the encryption modules code: 10 > 8"),
         "{e}"
     );
     // A method given to a seam type by the pager, named by a form.
@@ -2883,9 +2899,11 @@ fn door_cfg(name: &str, value: Option<&str>, testing: bool) -> Option<bool> {
     match (name, value) {
         ("feature", Some("testing" | "cipher")) => Some(testing),
         ("debug_assertions" | "unix", None) => Some(true),
-        ("test" | "windows" | "doc" | "miri" | "loom" | "supdb_emulated" | "supdb_tsan", None) => {
-            Some(false)
-        }
+        (
+            "test" | "windows" | "doc" | "miri" | "loom" | "supdb_emulated" | "supdb_tsan"
+            | "supdb_guided",
+            None,
+        ) => Some(false),
         (k, Some(v)) => {
             let have = match k {
                 "target_os" => "linux",
@@ -3668,23 +3686,21 @@ fn a_new_allow_of_the_door_fails_in_each_spelling() {
 #[test]
 fn an_allow_moved_or_taken_away_fails_until_the_list_follows() {
     let listed = door_listed(&root());
-    // `thread_reads`'s allow moved onto `drop_written`.
+    // `reads_of`'s allow moved onto `drop_written`.
     let src = edited("src/db/zfile.rs", |t| {
         let t = t.replacen(
             "fn drop_written(",
             "#[allow(clippy::disallowed_methods)]\nfn drop_written(",
             1,
         );
-        let at = t
-            .find("\npub(super) fn thread_reads(")
-            .expect("thread_reads");
-        let allow = t[..at].rfind("#[allow(").expect("thread_reads's allow");
+        let at = t.find("\nfn reads_of(").expect("reads_of");
+        let allow = t[..at].rfind("#[allow(").expect("reads_of's allow");
         let end = allow + t[allow..].find('\n').unwrap() + 1;
         format!("{}{}", &t[..allow], &t[end..])
     });
     let e = door_check(&src, &listed).expect_err("a move");
     assert!(e.contains("drop_written: 1 > 0"), "{e}");
-    assert!(e.contains("thread_reads: 0 < 1 listed: lower"), "{e}");
+    assert!(e.contains("reads_of: 0 < 1 listed: lower"), "{e}");
 }
 
 #[test]
@@ -4184,6 +4200,7 @@ fn a_cfg_predicate_is_read_as_the_doors_build_reads_it() {
         ("supdb_emulated", Some(false)),
         ("supdb_tsan", Some(false)),
         ("loom", Some(false)),
+        ("supdb_guided", Some(false)),
         ("all(target_arch = \"x86_64\", not(supdb_tsan))", Some(true)),
         ("target_family = \"unix\"", Some(true)),
         ("target_family = \"windows\"", Some(false)),
@@ -5128,6 +5145,7 @@ const CI_HELD: &[&str] = &[
     "main-green.yml",
     "cost.yml",
     "fuzz.yml",
+    "guided.yml",
 ];
 
 /// When ci.yml and main-green.yml run, whole: a branch or a path named under
@@ -5287,6 +5305,18 @@ const CI_LINES: &[(&str, &str, &str, &str)] = &[
         "fuzz",
         "          FUZZ_RUN: ${{ github.run_id }}",
         "a run's number counts from one in each workflow, and its seeds repeat",
+    ),
+    (
+        "guided.yml",
+        "targets",
+        "          targets=$(sh scripts/guided.sh targets | jq -R . | jq -sc .)",
+        "a target the script gains is one the workflow runs",
+    ),
+    (
+        "guided.yml",
+        "guided",
+        "        target: ${{ fromJSON(needs.targets.outputs.targets) }}",
+        "as the line above",
     ),
 ];
 
@@ -5512,11 +5542,151 @@ fn leg_errors(legs: &[&str], reds: usize) -> Vec<String> {
     errs
 }
 
+/// The test files no group of the `ci` tier runs: each is of a store under a
+/// cipher, which main's `cipher` and `stride` run.
+const MAIN_ALONE: &[&str] = &["cipher_pages", "cipher_waits", "keydump"];
+
+/// A script's commands, a line each: one carried on by a backslash is one, and
+/// a comment is none.
+fn command_lines(sh: &str) -> Vec<String> {
+    let whole = sh.replace("\\\n", " ");
+    let lines = whole.lines().map(str::trim);
+    lines
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// The first part of the unit tests, which is all but what the second runs.
+const UNIT_ONE: &str = "unit_tests unit \"$(printf -- ' --skip %s' $UNIT_TWO)\"";
+
+/// The commands of a script of checks that cannot fail, or leave a part out.
+fn loose_lines(sh: &str) -> Vec<String> {
+    let loose = |l: &String| {
+        let clippy = l.contains("cargo clippy ") || l.starts_with("clippy ");
+        l.contains("|| true")
+            || l.contains("|| :")
+            || l.contains("--skip") && !l.starts_with("UNIT_BUT=") && l != UNIT_ONE
+            || clippy && !l.starts_with("clippy()") && !l.contains(" -- -D warnings")
+            || l.contains("cargo clippy ") && !l.contains(" --locked ")
+            || l.contains("cargo doc") && !l.starts_with("RUSTDOCFLAGS=\"-D warnings\" ")
+    };
+    command_lines(sh).into_iter().filter(loose).collect()
+}
+
+/// What is wrong with the groups of scripts/check.sh as they are written: a
+/// command that cannot fail, a group of none, and a file of tests/ no group of
+/// the `ci` tier runs whole, in the shape a store has by default and on the
+/// build it is compiled in.
+fn group_errors(sh: &str) -> Vec<String> {
+    let mut errs: Vec<String> = (loose_lines(sh).iter())
+        .map(|l| format!("scripts/check.sh: not all of a check: {l}"))
+        .collect();
+    let all: BTreeSet<String> = (std::fs::read_dir(root().join("tests")).expect("tests/"))
+        .map(|f| f.expect("a test").file_name().into_string().unwrap())
+        .filter_map(|f| f.strip_suffix(".rs").map(str::to_string))
+        .collect();
+    let (mut plain, mut under) = (BTreeSet::new(), BTreeSet::new());
+    for g in check_groups(sh) {
+        let at = sh.find(&format!("\n    {g})\n")).expect("a group");
+        let body = sh[at..].split("\n      ;;\n").next().expect("its body");
+        let body = command_lines(&body[g.len() + 7..]);
+        if !body.iter().any(|l| !l.starts_with("say ")) {
+            errs.push(format!("the group {g} runs nothing"));
+        }
+        for l in body.iter().filter(|_| check_list(sh, "CI").contains(&g)) {
+            // A run of a few tests by name is none of the file.
+            let Some(l) = l.strip_prefix("cargo test ") else {
+                continue;
+            };
+            if l.contains(" -- ") {
+                continue;
+            }
+            let ran = match l.contains("--features cipher") {
+                true => &mut under,
+                false => &mut plain,
+            };
+            for b in l.split("--test ").skip(1) {
+                ran.extend(b.split(' ').next().map(str::to_string));
+            }
+            if let Some((_, but)) = l.split_once("$(targets_but") {
+                let but = but.split(')').next().unwrap_or("");
+                let but: BTreeSet<&str> = but.split(' ').chain(["source"]).collect();
+                ran.extend(all.iter().filter(|t| !but.contains(t.as_str())).cloned());
+            }
+        }
+    }
+    for t in &all {
+        let text = std::fs::read_to_string(root().join(format!("tests/{t}.rs"))).expect(t);
+        let cipher = |l: &str| l.starts_with("#![cfg(") && l.contains("feature = \"cipher\"");
+        let ran = match text.lines().any(cipher) {
+            true => under.contains(t),
+            false => plain.contains(t),
+        };
+        if ran == MAIN_ALONE.contains(&t.as_str()) {
+            errs.push(format!(
+                "tests/{t}.rs: run whole by the ci tier: {ran}, and in MAIN_ALONE: {ran}"
+            ));
+        }
+    }
+    errs
+}
+
+/// The tests of `files`, a path and its text each, that stand where nothing
+/// runs them: in a directory of tests/, which no group names; a browser test
+/// scripts/check.sh does not run; a fuzzer scripts/guided.sh does not; and one
+/// ignored for a reason that says no other way it runs.
+fn run_by_nothing(files: &BTreeMap<String, String>, check: &str, guided: &str) -> Vec<String> {
+    let runs = command_lines(check);
+    let mut out = Vec::new();
+    for (path, text) in files {
+        let mut parts = path.rsplit('/');
+        let (name, dir) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let run = if path.starts_with("tests/") && name == "main.rs" {
+            false
+        } else if name.ends_with(".test.mjs") {
+            let by = [format!("node {path}"), format!("node {path} ")];
+            runs.iter().any(|l| *l == by[0] || l.starts_with(&by[1]))
+        } else if path.starts_with("fuzz/") && dir == "targets" {
+            check_list(guided, "TARGETS").contains(name.trim_end_matches(".rs"))
+        } else {
+            true
+        };
+        if !run {
+            out.push(path.clone());
+        }
+        let lines: Vec<&str> = text.lines().map(str::trim).collect();
+        for (i, l) in lines.iter().enumerate() {
+            let maybe = l.starts_with("#[cfg_attr(") && l.contains("ignore");
+            if !l.starts_with("#[ignore") && !maybe {
+                continue;
+            }
+            let why = l.strip_prefix("#[ignore = \"").unwrap_or("");
+            let test = lines[i..].iter().find_map(|l| l.strip_prefix("fn "));
+            let test = test.and_then(|l| l.split('(').next()).unwrap_or("");
+            // The parent, or the group, that runs it by name.
+            let child = why
+                .strip_prefix("the child of ")
+                .and_then(|w| w.split('"').next());
+            let run = ["a measurement: ", "writes "]
+                .iter()
+                .any(|w| why.starts_with(w))
+                || child.is_some_and(|p| lines.contains(&&*format!("fn {p}() {{")))
+                || why.contains("scripts/check.sh ") && check.contains(&format!(" {test} \\\n"))
+                || why.contains("scripts/check.sh ") && check.contains(&format!(" {test}; do\n"));
+            if !run {
+                out.push(format!("{path}: {test}: {l}"));
+            }
+        }
+    }
+    out
+}
+
 /// What is wrong with the workflows, given as (name, text), over the texts of
 /// scripts/check.sh and scripts/cost-red.sh.
 fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
     let text = |n: &str| &files.iter().find(|(f, _)| *f == n).expect("a workflow").1;
-    let mut errs = Vec::new();
+    let mut errs = group_errors(sh);
     let known = check_groups(sh);
     let mut ran = BTreeSet::new();
     let mut requests = BTreeSet::new();
@@ -5662,11 +5832,14 @@ fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
     for want in [
         "\nUNIT_SECONDS=60\n",
         "tier ci 20 ",
-        "\nDEV=\"unit perf=5m\"\n",
+        "\nDEV=\"unit unit-two perf=5m\"\n",
         " perf=20m\"\n",
         // The library's tests, on the build with a cipher too, less these.
         "\nUNIT_BUT=\"--skip db::quiet_litmus:: --skip db::room_order::\"\n",
-        "\n      cargo test --profile checked --lib -- $UNIT_BUT\n",
+        "\n  cargo test --profile checked --lib -- $UNIT_BUT $2\n",
+        // In two parts, of one list: what the second names, and all else.
+        &format!("\n      {UNIT_ONE}\n"),
+        "\n      unit_tests unit-two \"$UNIT_TWO\"\n",
         "\n      cargo test --profile checked --features cipher --lib -- $UNIT_BUT\n",
     ] {
         if !sh.contains(want) {
@@ -5749,16 +5922,18 @@ fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
             }
         }
     }
-    let minutes = main_jobs.get("fuzz").and_then(|b| {
-        b.iter().find_map(|l| {
-            l.strip_prefix("      minutes: '")?
-                .strip_suffix('\'')?
-                .parse()
-                .ok()
-        })
-    });
-    if minutes.is_none_or(|m: u32| m == 0) {
-        errs.push(format!("main.yml: the fuzz is given {minutes:?} minutes"));
+    for job in ["fuzz", "guided"] {
+        let minutes = main_jobs.get(job).and_then(|b| {
+            b.iter().find_map(|l| {
+                l.strip_prefix("      minutes: '")?
+                    .strip_suffix('\'')?
+                    .parse()
+                    .ok()
+            })
+        });
+        if minutes.is_none_or(|m: u32| m == 0) {
+            errs.push(format!("main.yml: {job} is given {minutes:?} minutes"));
+        }
     }
     // The shares of the duets, first to last.
     let shards = main_jobs.get("perf").and_then(|b| {
@@ -5830,6 +6005,95 @@ fn ci_errors(files: &[(String, String)], sh: &str, red: &str) -> Vec<String> {
     errs
 }
 
+/// What the coverage-guided fuzzers start from (fuzz/corpus) is small and
+/// there, with a red input, for every target scripts/guided.sh names; and the
+/// build of theirs in which every checksum matches is one nothing but that
+/// script and the lint of it asks for.
+#[test]
+fn the_guided_fuzzers_corpus_is_small_and_their_build_their_own() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let sh = std::fs::read_to_string(root.join("scripts/guided.sh")).unwrap();
+    let targets = sh
+        .lines()
+        .find_map(|l| l.strip_prefix("TARGETS=\""))
+        .unwrap();
+    let mut bytes = 0;
+    let mut named = 0;
+    for t in targets.trim_end_matches('"').split(' ') {
+        named += 1;
+        let files: Vec<u64> = std::fs::read_dir(root.join("fuzz/corpus").join(t))
+            .unwrap_or_else(|e| panic!("fuzz/corpus/{t}: {e}"))
+            .map(|f| f.unwrap().metadata().unwrap().len())
+            .collect();
+        assert!(!files.is_empty(), "fuzz/corpus/{t} is empty");
+        bytes += files.iter().sum::<u64>();
+        assert!(root.join("fuzz/red").join(t).is_file(), "fuzz/red/{t}");
+        assert!(root.join(format!("fuzz/targets/{t}.rs")).is_file(), "{t}");
+    }
+    assert!(named >= 3, "{targets}");
+    assert!(bytes < 1_000_000, "fuzz/corpus holds {bytes} bytes");
+    // Every file a build is configured in, whatever the spelling: the two
+    // manifests name the word to the lint of unknown ones, and the module's
+    // red input is told of the build by what it reads.
+    let out = std::process::Command::new("git")
+        .args(["grep", "-l", "supdb_guided", "--"])
+        .args(["*.toml", "*.sh", "*.yml", "*.mjs", "*build.rs", ":!src"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    let asks = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(
+        asks,
+        "Cargo.toml\nfuzz/Cargo.toml\nscripts/check.sh\nscripts/guided.sh\nweb/forged.test.mjs\n"
+    );
+}
+
+#[test]
+fn every_test_stands_where_something_runs_it() {
+    // A file not yet added is one too.
+    let out = std::process::Command::new("git")
+        .args([
+            "ls-files",
+            "-co",
+            "--exclude-standard",
+            "--",
+            "*.rs",
+            "*.mjs",
+        ])
+        .current_dir(root())
+        .output()
+        .unwrap();
+    let mut files = BTreeMap::new();
+    for p in String::from_utf8(out.stdout).unwrap().lines() {
+        // One taken out and not yet committed is none.
+        if let Ok(text) = std::fs::read_to_string(root().join(p)) {
+            files.insert(p.to_string(), text);
+        }
+    }
+    let script = |n: &str| std::fs::read_to_string(root().join("scripts").join(n)).unwrap();
+    let (check, guided) = (script("check.sh"), script("guided.sh"));
+    let of = |files: &BTreeMap<String, String>| run_by_nothing(files, &check, &guided);
+    assert_eq!(of(&files), Vec::<String>::new());
+    for (path, text) in [
+        ("tests/fresh/main.rs", ""),
+        ("web/fresh.test.mjs", ""),
+        ("fuzz/targets/fresh.rs", ""),
+        ("tests/a.rs", "#[ignore]\nfn t() {"),
+        ("tests/a.rs", "#[ignore = \"flaky\"]\nfn t() {"),
+        ("src/a.rs", "    #[cfg_attr(unix, ignore)]\n    fn t() {"),
+        ("tests/a.rs", "#[ignore = \"the child of gone\"]\nfn t() {"),
+        (
+            "tests/a.rs",
+            "#[ignore = \"needs it: scripts/check.sh fscrypt\"]\nfn t() {",
+        ),
+    ] {
+        let one = BTreeMap::from([(path.to_string(), text.to_string())]);
+        assert_eq!(of(&one).len(), 1, "{path}: {text}");
+    }
+    let dir = files.keys().filter(|p| p.ends_with(".test.mjs"));
+    assert!(dir.count() >= 6, "the browser's tests are read");
+}
+
 #[test]
 fn a_steps_exit_lost_to_a_pipe_is_seen() {
     let of = |run: &str| piped(&format!("jobs:\n  a:\n    steps:\n      - run: {run}\n"));
@@ -5873,6 +6137,9 @@ fn every_check_runs_in_ci_and_a_red_one_stops_a_merge() {
     let (files, sh, red) = ci_as_it_stands();
     let errs = ci_errors(&files, &sh, &red);
     assert!(errs.is_empty(), "{}", errs.join("\n"));
+    let suite = std::fs::read_to_string(root().join("bench/scripts/check.sh")).unwrap();
+    assert_eq!(loose_lines(&suite), Vec::<String>::new());
+    assert!(!loose_lines(&suite.replace(" -- -D warnings", "")).is_empty());
 }
 
 #[test]
@@ -6291,10 +6558,69 @@ fn a_check_that_stops_running_in_ci_is_seen() {
             "cipher --lib -- $UNIT_BUT || true\n",
         ),
         ("--skip db::quiet_litmus::", "--skip db::"),
+        ("--lib -- $UNIT_BUT $2\n", "--lib -- $UNIT_BUT $2 || true\n"),
+        ("' --skip %s' $UNIT_TWO", "' --skip %s' $UNIT_TWO db::"),
+        ("unit-two \"$UNIT_TWO\"", "unit-two db::zfile::"),
+        ("CI=\"unit unit-two ", "CI=\"unit "),
     ] {
         assert!(sh.contains(from), "check.sh has no {from:?}");
         let errs = ci_errors(&files, &sh.replacen(from, to, 1), &red);
         assert!(!errs.is_empty(), "{to:?}");
+    }
+    // A group that checks less than it says.
+    for (from, to, want) in [
+        (
+            "--no-fail-fast\n      fuzz",
+            "--no-fail-fast || true\n      fuzz",
+            "not all of",
+        ),
+        ("signed.sh || exit 1", "signed.sh || :", "not all of"),
+        (
+            "--test power\n",
+            "--test power -- --skip a_cut\n",
+            "not all of",
+        ),
+        (
+            "--release --lib -- -D warnings",
+            "--release --lib",
+            "not all of",
+        ),
+        (
+            "clippy --locked --release --lib",
+            "clippy --release --lib",
+            "not all of",
+        ),
+        ("RUSTDOCFLAGS=\"-D warnings\" cargo", "cargo", "not all of"),
+        (
+            "\"test-fuzz\"\n      fuzz_ranges\n",
+            "\"test-fuzz\"\n",
+            "test-fuzz runs nothing",
+        ),
+        (
+            "power durable db)",
+            "power durable db zpages)",
+            "tests/zpages.rs",
+        ),
+        (
+            "--test durable --test db\n",
+            "--test durable\n",
+            "tests/db.rs",
+        ),
+        ("--test cipher --test", "--test", "tests/cipher.rs"),
+        (
+            "--test cipher --test",
+            "--test keydump --test cipher --test",
+            "tests/keydump.rs",
+        ),
+        (
+            "--test power\n",
+            "--test power a_cut -- --exact\n",
+            "tests/power.rs",
+        ),
+    ] {
+        assert!(sh.contains(from), "check.sh has no {from:?}");
+        let errs = group_errors(&sh.replacen(from, to, 1));
+        assert!(errs.iter().any(|e| e.contains(want)), "{want}: {errs:?}");
     }
     let longer = sh.replacen("tier ci 20 ", "tier ci 30 ", 1);
     assert!(
@@ -6857,6 +7183,39 @@ echo 'the pin let go'; echo; echo 'test result: FAILED. 1 passed; 1 failed'; exi
     std::fs::remove_dir_all(&at).expect("removed");
 }
 
+/// A line that says the sanitizer's own runtime failed is red though the
+/// binary's tests pass and it ends well, as where a test's forked child died,
+/// and is printed; a refused allocation's warning is not one.
+#[test]
+fn a_sanitizers_own_failure_is_red() {
+    let at = common::scratch("sandied");
+    let run = |line: &str| {
+        let body = format!(
+            "echo 'test a ... ok'; echo '{line}'; echo '  #0 the_child'
+echo 'test result: ok. 1 passed; 0 failed'"
+        );
+        stand_in_build(&at, &[("lib", body)]);
+        sanbins(&at, "", &["san", "WARNING: ThreadSanitizer: ", "logs"])
+    };
+    for line in [
+        "ThreadSanitizer: CHECK failed: registry.cpp:364 (tid=7)",
+        "FATAL: ThreadSanitizer: unexpected memory mapping",
+        "==7==FATAL: ThreadSanitizer: starting new threads",
+        "test b ... AddressSanitizer: CHECK failed: asan.cpp:1",
+        "AddressSanitizer:DEADLYSIGNAL",
+    ] {
+        let (code, said) = run(line);
+        assert_eq!(code, Some(1), "{line}: {said}");
+        let words = "san: lib: the sanitizer's own runtime failed, 1 times (";
+        assert!(said.contains(words), "{line}: {said}");
+        let printed = format!("\n  | {line}\n  |   #0 the_child\n");
+        assert!(said.contains(&printed), "{line}: {said}");
+    }
+    let (code, said) = run("==7==WARNING: AddressSanitizer failed to allocate 0x40 bytes");
+    assert_eq!(code, Some(0), "{said}");
+    std::fs::remove_dir_all(&at).expect("removed");
+}
+
 /// The legs of a sanitizer's run build what they name, run each test once
 /// between them, and say which they were and how many tests; one that would
 /// run nothing, or another number of tests than its own, is red.
@@ -7189,11 +7548,14 @@ fn the_dev_tier_elsewhere_names_the_perf_it_left_out() {
     for elsewhere in ["Darwin arm64", "Darwin x86_64", "Linux aarch64"] {
         let said = run(elsewhere, "");
         assert!(
-            said.starts_with("dev 0 unit | perf, which runs on"),
+            said.starts_with("dev 0 unit unit-two | perf, which runs on"),
             "{said}"
         );
     }
-    assert_eq!(run("Linux x86_64", ""), "dev 0 unit perf=5m | None\n");
+    assert_eq!(
+        run("Linux x86_64", ""),
+        "dev 0 unit unit-two perf=5m | None\n"
+    );
     assert_eq!(run("Darwin arm64", "perf"), "dev 15 perf=5m | None\n");
     std::fs::remove_dir_all(&at).expect("removed");
 }
@@ -8920,13 +9282,21 @@ fn the_sequence_locks_copies_are_atomic_on_both_sides() {
 /// and then its read, all four sequentially consistent. The release half
 /// has a processor test that fails without it (`db::quiet_litmus`); the
 /// look half has none, nor a model, so its orderings are held here by
-/// their text: each site's one ordering, by name. Every model of the `loom`
-/// group passes with any one of the four weakened.
+/// their text: each site's one ordering, by name. And the accesses a
+/// snapshot's end rests on: the bump each publish and retirement makes, and
+/// the end set, taken away and moved, which fence on x86-64 and under loom's
+/// mapping whatever a weaker spelling of the load beside each store says.
 const SB_RELEASE_SITES: &[&str] = &[
     "Readers::unpin_snapshot",
     "RetireList::len_quiet",
     "RetireList::push",
     "Readers::read_in_flight",
+    "Readers::bump",
+    "Readers::close_at",
+    "Readers::reopen_at",
+    "Readers::pin_ahead",
+    "Readers::pin_past",
+    "Readers::move_up_at",
 ];
 
 /// Where a site of the pair names an ordering other than `SeqCst`, or
@@ -9014,7 +9384,8 @@ fn a_quiet_look_without_its_barrier_fails() {
     assert!(e.contains("no barrier before the look"), "{e}");
 }
 
-/// The check's red inputs: each of the four sites weakened in turn, the
+/// The check's red inputs: each of the pair's four sites and three of a
+/// snapshot's end weakened in turn, the
 /// failure naming that site.
 #[test]
 fn a_weakened_access_of_the_release_and_look_pair_fails_by_its_site() {
@@ -9039,6 +9410,21 @@ fn a_weakened_access_of_the_release_and_look_pair_fails_by_its_site() {
             "Readers::read_in_flight",
             "            let e = s.epoch.load(AtomicOrdering::SeqCst);\n            e != 0 && e != u64::MAX && e < below && !snapshot(i)",
             "            let e = s.epoch.load(AtomicOrdering::Relaxed);\n            e != 0 && e != u64::MAX && e < below && !snapshot(i)",
+        ),
+        (
+            "Readers::bump",
+            "self.epoch.fetch_add(1, AtomicOrdering::SeqCst) + 1",
+            "self.epoch.fetch_add(1, AtomicOrdering::AcqRel) + 1",
+        ),
+        (
+            "Readers::close_at",
+            "        s.upto.store(e, AtomicOrdering::SeqCst);",
+            "        s.upto.store(e, AtomicOrdering::Release);",
+        ),
+        (
+            "Readers::reopen_at",
+            "        let _ = self.epoch.load(AtomicOrdering::SeqCst);",
+            "        let _ = self.epoch.load(AtomicOrdering::Acquire);",
         ),
     ];
     for (scope, from, to) in swaps {
@@ -9114,7 +9500,7 @@ fn a_plain_copy_at_a_sequence_locks_site_fails() {
 /// made, one each, and a test's proof in test code alone. A key made
 /// anywhere else is a second writer of some store's tables, which the
 /// key's type is there to rule out.
-const WRITER_KEYS_AT: &[&str] = &["Db::create", "Db::open"];
+const WRITER_KEYS_AT: &[&str] = &["Db::create_in", "Db::open_in"];
 
 fn writer_keys_check(db_rs: &str) -> Result<(), String> {
     let mut bad = Vec::new();
@@ -9185,7 +9571,7 @@ fn a_writers_key_made_elsewhere_fails() {
     assert_eq!(text.matches(open).count(), 1, "the open's key");
     let twice = text.replacen(open, &format!("{open}{open}"), 1);
     let e = writer_keys_check(&twice).expect_err("two keys in the open");
-    assert!(e.contains("Db::open makes 2 keys, not one"), "{e}");
+    assert!(e.contains("Db::open_in makes 2 keys, not one"), "{e}");
 }
 
 // ---------------------------------------------- a read's end under a cipher --
@@ -9207,15 +9593,17 @@ fn a_writers_key_made_elsewhere_fails() {
 //   through;
 // - the ends are what they are taken for: `Reader::end_slow` asks the
 //   cache's check, and `Entered::finish` goes to it through the end's
-//   look (`Entered::look`), as the cursor's `Entered::finish_apart` does.
+//   look (`Entered::look`), as the cursor's `Entered::finish_apart` does,
+//   and `Reader::end_below`, the end of a read a write is made over, by
+//   itself.
 //
 // What it cannot see: a read written with none of the listed functions,
 // one that walks the segments itself and hands nothing to a callback, and
 // whether the answer returned is the one the end gave back.
 
 /// The functions of `Reader` that read a key's records from the store's
-/// sources for a caller's answer: the point read's, the scan's and the
-/// count's. Each is a fn of `src/db.rs` by this name, once.
+/// sources for a caller's answer: the point read's, the scan's, the count's
+/// and a condition's. Each is a fn of `src/db.rs` by this name, once.
 const RECORD_READS: &[&str] = &[
     "read_all_in",
     "read_shared_records",
@@ -9227,6 +9615,7 @@ const RECORD_READS: &[&str] = &[
     "read_sources",
     "scan_in",
     "count_in",
+    "newest_in",
 ];
 
 /// A caller of a record read whose end is the read's own, with the words
@@ -9301,7 +9690,9 @@ fn read_ends_check(db_rs: &str) -> Result<(), String> {
         live.iter().any(|(i, l, s)| {
             s == scope
                 && *i >= from
-                && (l.flat.contains(".end_slow(")
+                && ([".end_slow(", ".end_below("]
+                    .iter()
+                    .any(|end| l.flat.contains(end))
                     || guards.iter().any(|g| {
                         ["finish", "finish_apart"]
                             .iter()
@@ -9405,13 +9796,26 @@ fn read_ends_check(db_rs: &str) -> Result<(), String> {
             bad.push(format!("{scope} is on READS_THROUGH and not in src/db.rs"));
         }
     }
-    if !has("Reader::end_slow", ".check()") {
-        bad.push("Reader::end_slow does not ask the cache's check".to_string());
+    // The read's end and the page a cursor hands over before it ask the
+    // same (`Reader::stands`).
+    for (asks, of) in [
+        ("Reader::end_slow", ".stands("),
+        ("Reader::page_stands", ".stands("),
+        ("Cursor::fill_page", ".page_stands("),
+    ] {
+        if !has(asks, of) {
+            bad.push(format!("{asks} does not go to Reader::stands"));
+        }
+    }
+    if !has("Reader::stands", ".check()") {
+        bad.push("Reader::stands does not ask the cache's check".to_string());
     }
     // `Entered::finish` and the cursor's `Entered::finish_apart` share
     // the end's look (`Entered::look`), which goes to it.
-    if !has("Entered::look", ".end_slow(") {
-        bad.push("Entered::look does not go to Reader::end_slow".to_string());
+    for end in ["Entered::look", "Reader::end_below"] {
+        if !has(end, ".end_slow(") {
+            bad.push(format!("{end} does not go to Reader::end_slow"));
+        }
     }
     for end in ["Entered::finish", "Entered::finish_apart"] {
         if !has(end, ".look(") {
@@ -9449,7 +9853,22 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
         (
             "            self.end_slow(read)\n",
             "            read\n",
+            "Reader::end_below does not go to Reader::end_slow",
+        ),
+        (
+            "        self.end_below(read).map(|_| ())\n",
+            "        read.map(|_| ())\n",
             "Reader::read_values: line ",
+        ),
+        (
+            "            if (self.end_below(n)? > 0)",
+            "            if (n? > 0)",
+            "Reader::cond_shared: line ",
+        ),
+        (
+            "        let n = entered.finish(n)?;\n",
+            "        drop(entered);\n        let n = n?;\n",
+            "Reader::holds_newest: line ",
         ),
         (
             "        let r = entered.r.scan_in(from, limit, f);\n        entered.finish(r).map_err(crate::Error::from)\n",
@@ -9469,7 +9888,17 @@ fn a_read_that_does_not_end_in_the_caches_check_fails() {
         (
             "            Some(p) => p.check().and(r),\n            None => r,\n        }\n    }\n\n    /// The slow half of the outermost operation's end",
             "            Some(_) => r,\n            None => r,\n        }\n    }\n\n    /// The slow half of the outermost operation's end",
-            "Reader::end_slow does not ask the cache's check",
+            "Reader::stands does not ask the cache's check",
+        ),
+        (
+            "        self.stands(r)\n",
+            "        r\n",
+            "Reader::end_slow does not go to Reader::stands",
+        ),
+        (
+            "            if let Err(e) = r.page_stands() {\n",
+            "            if let Err(e) = Ok(()) {\n",
+            "Cursor::fill_page does not go to Reader::stands",
         ),
         (
             "                    return self.read_all_paged(key, f);\n",
@@ -9780,6 +10209,21 @@ const REWORDED_EXEMPT: &[(&str, &str, &str, usize, &str)] = &[
         "the library's mark of a kind, which carries the caught error whole",
     ),
     (
+        "src/db.rs",
+        "error",
+        "UnreadInput(i, why)",
+        1,
+        "a merge's input by its place, around the damage a walk found in a record, which no sync answered; it carries the error whole, and `named` takes it out",
+    ),
+    (
+        "src/error.rs",
+        "of_file",
+        "OfFile { words, cause }",
+        1,
+        "a file's name before the system's answer, which it carries whole; a failed sync's goes \
+         through `vault::said`, which keeps the mark",
+    ),
+    (
         "src/db/vault.rs",
         "sync_failed",
         "SyncFailed(e)",
@@ -10003,7 +10447,7 @@ mod tests {
 // (scripts/ratchet.py): a new hidden item is growth, declared or refused.
 
 /// The classes a row of `tests/data/hidden.txt` may give.
-/// A count the suite reads has none: it is a field of `Stats` or
+/// A new count the suite reads needs none: it is a field of `Stats` or
 /// `ReaderStats`, documented, or a test's under the feature.
 const HIDDEN_CLASSES: [&str; 3] = ["arm", "suite", "internal"];
 
@@ -10666,6 +11110,137 @@ fn every_sleep_in_a_test_is_listed_with_its_reason() {
     }
 }
 
+/// The syncs of a directory that leave no `dir-lost` where they fail, by file
+/// and scope, how many there are, and why none is owed. Every other is
+/// `vault::sync_dir` or `vault::HeldDir::sync`, which leave it.
+const UNMARKED_DIR_SYNCS: &[(&str, &str, usize, &str)] = &[
+    (
+        "src/db.rs",
+        "Db::create_in",
+        4,
+        "a creation whose sync fails is put back and is no store",
+    ),
+    (
+        "src/db.rs",
+        "sync_name",
+        2,
+        "a creation's directory, and those above it, before the store has a slot",
+    ),
+    (
+        "src/db.rs",
+        "put_back",
+        1,
+        "that creation's, which marks the directory itself where a store may stand after all",
+    ),
+    (
+        "src/db.rs",
+        "manifest_make_slots",
+        1,
+        "a creation's slots; an open's call marks",
+    ),
+    (
+        "src/db.rs",
+        "Db::dir_barrier",
+        1,
+        "each name the barrier was for gets a guard, and the guards' own sync marks",
+    ),
+    (
+        "src/db.rs",
+        "Maint::checkpoint_fill",
+        1,
+        "a checkpoint not yet under its name, removed where this fails",
+    ),
+    (
+        "src/db.rs",
+        "Maint::checkpoint_into",
+        2,
+        "the directory a checkpoint is in, which is the caller's and no store's",
+    ),
+    ("src/db/vault.rs", "HeldDir::sync", 1, "the call that marks"),
+    (
+        "src/db/vault.rs",
+        "HeldDir::sync_unmarked",
+        1,
+        "the words of the failure",
+    ),
+    (
+        "src/db/vault.rs",
+        "dir_sync_failed",
+        1,
+        "the words of the failure",
+    ),
+    ("src/db/vault.rs", "sync_dir", 1, "the call that marks"),
+    (
+        "src/db/vault.rs",
+        "sync_dir_alone",
+        1,
+        "the words of the failure",
+    ),
+    (
+        "src/db/vault.rs",
+        "write_marker",
+        1,
+        "a creation's; one over a marker that stands marks (`replace_marker`)",
+    ),
+];
+
+/// The words that say a directory is synced with no mark for a failure: the
+/// door's two functions, its sync of a filesystem for a directory's name, and
+/// the wording of a directory's failed fsync, which each call of the system's
+/// own is given.
+const UNMARKED: [&str; 5] = [
+    "sync_dir_alone",
+    "sync_unmarked",
+    "sync_made",
+    "dir_sync_failed",
+    "DIR_SYNCS",
+];
+
+/// The syncs of a directory in `src` with no mark for a failure
+/// (`UNMARKED`), by file and scope, outside the tests.
+fn unmarked_dir_syncs(src: &BTreeMap<String, String>) -> BTreeMap<(String, String), usize> {
+    let mut out = BTreeMap::new();
+    for (f, text) in src.iter().filter(|(f, _)| f.ends_with(".rs")) {
+        let lines = regions(text);
+        let (s, line_of) = joined(&lines, true);
+        let ws = words(&s);
+        for (k, (i, w)) in ws.iter().enumerate() {
+            let l = &lines[line_of[*i]];
+            let defined = k > 0 && ["fn", "const"].contains(&ws[k - 1].1.as_str());
+            if UNMARKED.contains(&w.as_str()) && !l.test && !defined {
+                *out.entry((f.clone(), l.scope.clone())).or_insert(0) += 1;
+            }
+        }
+    }
+    out
+}
+
+/// A sync of a store's directory that fails leaves `dir-lost`, whoever asks
+/// for it, or is listed with why it leaves none: without it the next open
+/// takes the names the failure was for as made, and acknowledges commits a
+/// power cut takes with them.
+#[test]
+fn every_sync_of_a_directory_that_leaves_no_mark_is_listed_with_its_reason() {
+    let src = sources(&root());
+    let have = unmarked_dir_syncs(&src);
+    let listed: BTreeMap<_, _> = UNMARKED_DIR_SYNCS
+        .iter()
+        .map(|(f, s, n, _)| ((f.to_string(), s.to_string()), *n))
+        .collect();
+    assert_eq!(have, listed, "left what the source has, right the list");
+    assert!(UNMARKED_DIR_SYNCS.iter().all(|l| !l.3.is_empty()));
+    // The count sees one made anywhere, by either name.
+    for call in [
+        "vault::sync_dir_alone(dir)",
+        "self.dir_held.sync_unmarked()",
+    ] {
+        let mut src = src.clone();
+        let text = src.get_mut("src/db.rs").unwrap();
+        text.push_str(&format!("\nfn another() {{ let _ = {call}; }}\n"));
+        assert_ne!(unmarked_dir_syncs(&src), listed, "{call}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The scratch directory: one helper (`tests/common`'s `scratch`), unique by
 // construction. No other file under `tests/` names the temp directory or
@@ -10701,6 +11276,36 @@ fn scratch_copies(src: &BTreeMap<String, String>) -> Vec<String> {
 fn the_tests_make_scratch_places_through_the_one_helper() {
     let copies = scratch_copies(&test_sources(&root()));
     assert!(copies.is_empty(), "{}", copies.join("\n"));
+}
+
+/// The lines of `src` that spell a store's scratch name outside the unit
+/// tests' one helper.
+fn unit_scratch_copies(src: &BTreeMap<String, String>) -> Vec<String> {
+    let home = "src/scratch.rs";
+    let prefix = ["supdb", "next-"].join("-");
+    let mut out = Vec::new();
+    for (f, text) in src.iter().filter(|(f, _)| *f != home) {
+        for (i, _) in text.lines().enumerate().filter(|l| l.1.contains(&prefix)) {
+            out.push(format!(
+                "{f}:{}: a scratch name spelled by hand: make it with crate::scratch::path",
+                i + 1
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn the_unit_tests_make_scratch_places_through_the_one_helper() {
+    let mut src = sources(&root());
+    let copies = unit_scratch_copies(&src);
+    assert!(copies.is_empty(), "{}", copies.join("\n"));
+    let prefix = ["supdb", "next-"].join("-");
+    let home = &src["src/scratch.rs"];
+    assert!(home.contains(&prefix), "premise: the helper is read");
+    let text = src.get_mut("src/blob.rs").expect("a source file");
+    text.push_str(&format!("\nfn d() -> &'static str {{ \"{prefix}x\" }}\n"));
+    assert_eq!(unit_scratch_copies(&src).len(), 1);
 }
 
 #[test]
@@ -10803,20 +11408,21 @@ fn an_unlisted_sleep_fails_and_a_listed_one_passes() {
 /// waits for it instead.
 const THREADS: &[(&str, &str)] = &[
     ("src/db.rs", "Life::thread"),
-    // Counted by the job (`LifeJob::run`), and joined by its owner's drop.
-    ("src/db.rs", "SyncHelper::spawn"),
+    // What makes the named threads of the scopes here.
+    ("src/db.rs", "StoreThread::spawn"),
+    ("src/db.rs", "StoreThread::spawn_scoped"),
     // Joined by its writer's finish, on a counted thread.
     ("src/db.rs", "WriterHelper::spawn"),
-    // Touches no file, and joined by the close (`Db::stop_trimmer`).
-    ("src/db.rs", "start_trimmer"),
     // Joined before the call that makes them returns.
     ("src/db.rs", "in_order"),
+    // Joined by the open it is of, whichever way that ends.
+    ("src/db.rs", "LogSyncs::begin"),
     ("src/flatindex.rs", "on_threads"),
     // Holds the cache weakly, and joined where the cache is dropped.
     ("src/db/pager.rs", "Pager::make"),
     // The tests' seams, each joined by the test that asks for it.
     ("src/db.rs", "Db::release_seal_landing_once_taken"),
-    ("src/db.rs", "Db::release_seal_durable_after"),
+    ("src/db.rs", "Db::release_seal_after"),
     ("src/db.rs", "Db::look_after_a_landing"),
     ("src/db.rs", "Db::release_trim_after"),
 ];
@@ -10832,8 +11438,9 @@ fn threads_made(src: &BTreeMap<String, String>) -> Vec<(String, String, usize)> 
         let ws = words(&s);
         for (k, (i, w)) in ws.iter().enumerate() {
             let l = &lines[line_of[*i]];
-            let made = (w == "spawn" || w == "spawn_scoped") && (k == 0 || ws[k - 1].1 != "fn");
-            // `SyncHelper::spawn(..)` and its like are calls of the scopes
+            let makes = ["spawn", "spawn_scoped", "start_thread"].contains(&&**w);
+            let made = makes && (k == 0 || ws[k - 1].1 != "fn");
+            // `WriterHelper::spawn(..)` and its like are calls of the scopes
             // the list names.
             let called = k > 0 && ws[k - 1].1.ends_with("Helper");
             if made && !called && !l.test {
@@ -10882,6 +11489,8 @@ fn a_thread_made_past_its_count_is_found() {
         "let _ = std::thread::Builder::new().spawn(|| {});",
         "let _ = b\n        .spawn(|| {});",
         "std::thread::scope(|s| { s.spawn(|| {}); });",
+        "let _ = crate::bytes::start_thread(\"supdb-x\", 1, || {});",
+        "let _ = thread_named(\"supdb-seal\").spawn(|| {});",
     ] {
         let src = edited("src/db/zselect.rs", |t| {
             format!("{t}\nfn planted() {{\n    {line}\n}}\n")
@@ -10900,11 +11509,20 @@ fn names_check(src: &BTreeMap<String, String>) -> Result<(), String> {
     for (f, text) in src.iter().filter(|(f, _)| lib(f)) {
         let raw: Vec<&str> = text.lines().collect();
         for (i, l) in regions(text).iter().enumerate().filter(|(_, l)| !l.test) {
-            let made = l.code.contains("thread::Builder::new()");
+            let made =
+                l.code.contains("thread::Builder::new()") || l.code.contains("start_thread(");
             let asked = l.code.contains(".store_thread(") || l.code.contains("thread_named(");
-            // The builders of the callers' names, and a scope's threads,
+            // The makers under the callers' names, and a scope's threads,
             // whose panic is the panic of the thread that made them.
-            let apart = ["Shared::store_thread", "thread_named", "on_threads"].contains(&&*l.scope);
+            let apart = [
+                "Shared::store_thread",
+                "thread_named",
+                "StoreThread::spawn",
+                "StoreThread::spawn_scoped",
+                "start_thread",
+                "on_threads",
+            ]
+            .contains(&&*l.scope);
             if !(made || asked) || apart {
                 continue;
             }
@@ -10951,6 +11569,7 @@ fn a_thread_by_another_name_is_found() {
         "    let b = shared.store_thread(\"other\", 1);",
         "    let b = thread_named(\"other\");",
         "    let b = thread_named(\"supdb-x\");",
+        "    let b = crate::bytes::start_thread(\"other\", 1, || ());",
     ] {
         let src = edited("src/db/zselect.rs", |t| {
             format!("{t}\nfn planted_name() {{\n{body}\n}}\n")
@@ -10961,6 +11580,56 @@ fn a_thread_by_another_name_is_found() {
             "{body}: {e}"
         );
     }
+}
+
+/// The asks of the standard library for this thread's name, by file and line,
+/// which it answers with none on a thread of the store's: a test that asks it
+/// whether it is on one is told no and passes. The system's name is
+/// `common::panics::on`'s.
+fn names_asked(src: &BTreeMap<String, String>) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    for (f, text) in src {
+        let (s, line_of) = joined(&regions(text), true);
+        let code: Vec<(usize, char)> = s.iter().copied().enumerate().collect();
+        let code: Vec<_> = code
+            .into_iter()
+            .filter(|(_, c)| !c.is_whitespace())
+            .collect();
+        let ask: Vec<char> = "thread::current().name()".chars().collect();
+        for w in code.windows(ask.len()) {
+            if w.iter().map(|(_, c)| c).eq(&ask) {
+                out.push((f.clone(), line_of[w[0].0] + 1));
+            }
+        }
+    }
+    out
+}
+
+/// The files that ask it of a thread the standard library made.
+const NAMES_ASKED: &[&str] = &[
+    // Of a thread a test made and named.
+    "src/db/handle.rs",
+    "tests/durable.rs",
+    // The one that asks the system next.
+    "src/db/tests/panics.rs",
+];
+
+#[test]
+fn no_test_asks_the_standard_library_for_a_stores_threads_name() {
+    let mut src = source_files(&root());
+    src.extend(test_sources(&root()));
+    let asked = names_asked(&src);
+    for f in NAMES_ASKED {
+        assert!(asked.iter().any(|(a, _)| a == f), "{f} asks no name");
+    }
+    let past: Vec<_> = asked
+        .iter()
+        .filter(|(f, _)| !NAMES_ASKED.contains(&&**f))
+        .collect();
+    assert!(past.is_empty(), "ask `common::panics::on`: {past:?}");
+    let of = "fn planted() {\n    let _ = std::thread::current()\n        .name();\n}\n";
+    src.insert("tests/planted.rs".into(), of.into());
+    assert!(names_asked(&src).contains(&("tests/planted.rs".into(), 2)));
 }
 
 /// Every test binary has the watch for panics on the store's threads,
@@ -10993,7 +11662,21 @@ fn a_thread_that_panics_unheard() {
     let Ok(red) = std::env::var(RED) else { return };
     let (name, words) = red.split_once('/').unwrap();
     let words = words.to_string();
-    let t = std::thread::Builder::new()
+    let b = std::thread::Builder::new();
+    // One the standard library knows by no name, as it does a store's own.
+    #[cfg(target_os = "linux")]
+    if let Some(name) = name.strip_prefix("system:") {
+        let name = std::ffi::CString::new(name).unwrap();
+        let named = move || {
+            // SAFETY: a C string, and this thread.
+            unsafe { libc::pthread_setname_np(libc::pthread_self(), name.as_ptr()) };
+            panic!("{words}")
+        };
+        let t: std::thread::JoinHandle<()> = b.spawn(named).unwrap();
+        assert!(t.join().is_err(), "the thread panicked");
+        return;
+    }
+    let t = b
         .name(name.into())
         .spawn(move || panic!("{words}"))
         .unwrap();
@@ -11019,4 +11702,249 @@ fn a_panic_on_a_stores_thread_fails_the_run() {
     assert_eq!(ran("supdb-red/a test's panic of this thread"), Some(0));
     assert_eq!(ran("supdb-x/a check of the store's"), Some(0));
     assert_eq!(ran("red/a check of the test's"), Some(0));
+    #[cfg(target_os = "linux")]
+    for (red, code) in [
+        ("system:supdb-red/a check of the store's", 101),
+        ("system:supdb-red/a test's panic of this thread", 0),
+        ("system:red/a check of the test's", 0),
+    ] {
+        assert_eq!(ran(red), Some(code), "{red}");
+    }
+}
+
+/// The texts that say where the engine runs say what the library's own
+/// refusals do (`src/lib.rs`): 64-bit machines alone.
+#[test]
+fn every_text_that_names_the_platform_says_64_bit() {
+    for f in ["README.md", "docs/design.md", "docs/rust.md", "src/lib.rs"] {
+        let text = std::fs::read_to_string(f).unwrap().replace("//!", " ");
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let said = text.matches("64-bit little-endian Unix").count();
+        assert_eq!(said, 1, "{f}");
+        assert_eq!(text.matches("little-endian Unix").count(), said, "{f}");
+    }
+}
+
+// ---- the names a doc comment gives ----------------------------------------
+
+/// Names that doc comments of src/ give and no code of the repository has:
+/// other systems' own, and a formula's.
+const NAMED_ELSEWHERE: &[&str] = &[
+    // Linux: signals, limits, calls, sysctls and what `stat` files say.
+    "SIGBUS",
+    "RLIMIT_AS",
+    "RLIMIT_MEMLOCK",
+    "FS_IOC_ADD_ENCRYPTION_KEY",
+    "FS_IOC_GET_ENCRYPTION_KEY_STATUS",
+    "FS_IOC_GET_ENCRYPTION_POLICY_EX",
+    "FS_IOC_REMOVE_ENCRYPTION_KEY",
+    "FS_IOC_SET_ENCRYPTION_POLICY",
+    "MEMBARRIER_CMD_PRIVATE_EXPEDITED",
+    "MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED",
+    "brk",
+    "dirty_expire_centisecs",
+    "dirty_writeback_centisecs",
+    "force_page_cache_ra",
+    "rss_huge",
+    "wbt_lat_usec",
+    // Instructions, tools, libraries and the browser's.
+    "AtomicCell",
+    "FileSystemSyncAccessHandle",
+    "assert_not_impl_any",
+    "ldapr",
+    "ldar",
+    "ldr",
+    "multiprocessing",
+    "static_assertions",
+    "stlr",
+    "strace",
+    "xchg",
+    // The terms of a formula its comment writes out.
+    "C_build",
+    "W_z",
+    "crc_i",
+    "n_i",
+    "r_i",
+    "start_i",
+    "start_n",
+];
+
+/// How the line this part of the file begins at names it.
+const OWN: &str = "the names a doc comment gives";
+
+/// The words of every file of code under the repository but this part of this
+/// one, whose list and fixtures would define what they name: a Rust file's
+/// outside its comments, another's outside the lines that are one.
+fn code_words(root: &Path) -> BTreeSet<String> {
+    fn walk(dir: &Path, out: &mut BTreeSet<String>) {
+        for e in std::fs::read_dir(dir).expect("a directory of the repository lists") {
+            let p = e.expect("an entry").path();
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            if p.is_dir() {
+                // What a build or a run left, and what no code is in.
+                if !name.starts_with("target")
+                    && !["node_modules", "runs", "data"].contains(&&*name)
+                {
+                    walk(&p, out);
+                }
+                continue;
+            }
+            // A file's own name is one too, as a module's or a binary's.
+            let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, ""));
+            let mark = match ext {
+                "rs" => "//",
+                "c" | "cc" | "h" | "js" | "mjs" => "//",
+                "sh" | "toml" | "yml" | "py" => "#",
+                _ => continue,
+            };
+            out.insert(stem.to_string());
+            let mut text = String::from_utf8_lossy(&std::fs::read(&p).unwrap()).into_owned();
+            if p.ends_with("tests/source.rs") {
+                let own = text
+                    .find(&format!("// ---- {OWN} "))
+                    .expect("this part begins");
+                text.truncate(own);
+            }
+            for l in text.lines() {
+                let l = l.trim_start();
+                let code = if ext == "rs" {
+                    l.split(" // ").next().unwrap_or("")
+                } else {
+                    l
+                };
+                if !l.starts_with(mark) && !l.starts_with("* ") {
+                    let code: Vec<char> = code.chars().collect();
+                    out.extend(words(&code).into_iter().map(|(_, w)| w));
+                }
+            }
+        }
+    }
+    let mut out = BTreeSet::new();
+    for d in [
+        "src", "tests", "bench", "examples", "fuzz", "scripts", "ships", "supdev", "web",
+    ] {
+        walk(&root.join(d), &mut out);
+    }
+    let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+    let manifest: Vec<char> = manifest.chars().collect();
+    out.extend(words(&manifest).into_iter().map(|(_, w)| w));
+    out
+}
+
+/// The names between backticks in the doc comments of `text`, each with the
+/// line its comment begins at: an identifier or a path of them, with a call's
+/// parentheses or a macro's mark or neither. An example's code is no name.
+fn doc_names(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let (mut doc, mut from, mut fenced) = (String::new(), 0, false);
+    for (n, l) in text.lines().chain([""]).enumerate() {
+        let l = l.trim_start();
+        let Some(t) = l.strip_prefix("///").or_else(|| l.strip_prefix("//!")) else {
+            for q in doc.split('`').skip(1).step_by(2) {
+                let q = q.split_whitespace().collect::<Vec<_>>().join(" ");
+                let bare = q.strip_suffix("()").or(q.strip_suffix('!')).unwrap_or(&q);
+                let named = bare.split("::").all(|p| {
+                    p.chars().all(is_word) && p.chars().next().is_some_and(|c| !c.is_numeric())
+                });
+                // A commit's id is a name of no code.
+                let id = bare.len() > 6
+                    && bare.chars().all(|c| c.is_ascii_hexdigit())
+                    && bare.chars().any(|c| c.is_ascii_digit());
+                if named && !id {
+                    out.push((from, bare.to_string()));
+                }
+            }
+            doc.clear();
+            continue;
+        };
+        if doc.is_empty() {
+            (from, fenced) = (n + 1, false);
+        }
+        if t.trim_start().starts_with("```") {
+            fenced = !fenced;
+        } else if !fenced {
+            doc.push_str(t);
+        }
+        doc.push('\n');
+    }
+    out
+}
+
+/// Every name the doc comments of `src` give is in `code` or in `elsewhere`,
+/// each part of a path; and `elsewhere` holds none that needs no place there.
+fn check_doc_names(
+    src: &BTreeMap<String, String>,
+    code: &BTreeSet<String>,
+    elsewhere: &[&str],
+) -> Result<(), String> {
+    let (mut bad, mut used, mut read) = (Vec::new(), BTreeSet::new(), 0);
+    for (file, text) in src.iter().filter(|(f, _)| f.ends_with(".rs")) {
+        for (line, name) in doc_names(text) {
+            read += 1;
+            for part in name.split("::").filter(|p| !code.contains(*p)) {
+                match elsewhere.iter().find(|e| **e == part) {
+                    Some(e) => drop(used.insert(*e)),
+                    None => bad.push(format!(
+                        "{file}: the doc comment at line {line} names `{name}`, and no code has \
+                         `{part}`: name what the code has, or list another system's name in \
+                         NAMED_ELSEWHERE"
+                    )),
+                }
+            }
+        }
+    }
+    for e in elsewhere.iter().filter(|e| !used.contains(*e)) {
+        bad.push(format!(
+            "NAMED_ELSEWHERE lists `{e}`, which no doc comment gives or the code has"
+        ));
+    }
+    if read < 1_000 {
+        bad.push(format!("{read} names read: the doc comments were not"));
+    }
+    if bad.is_empty() {
+        Ok(())
+    } else {
+        Err(bad.join("\n"))
+    }
+}
+
+#[test]
+fn a_doc_comment_names_what_the_code_has() {
+    let root = root();
+    let (src, code) = (source_files(&root), code_words(&root));
+    if let Err(e) = check_doc_names(&src, &code, NAMED_ELSEWHERE) {
+        panic!("the names doc comments give:\n{e}");
+    }
+    // Red where a comment names what nothing has, a path's last part or its
+    // first, across a line's end or not; where the list holds what it need
+    // not; and not for a commit's id or an example's code.
+    let with = |doc: &str| {
+        let mut src = src.clone();
+        src.get_mut("src/index.rs").unwrap().push_str(doc);
+        check_doc_names(&src, &code, NAMED_ELSEWHERE)
+    };
+    for (doc, part) in [
+        ("\n/// See `nothing_has_this()`.\n", "nothing_has_this"),
+        ("\n/// See `Db::nothing_has_this`.\n", "nothing_has_this"),
+        ("\n/// See `NothingHasThis::commit`.\n", "NothingHasThis"),
+        (
+            "\n/// See `Blob` and\n/// `nothing_has_that!`.\n",
+            "nothing_has_that",
+        ),
+    ] {
+        let e = with(doc).expect_err(doc);
+        assert!(e.contains(&format!("no code has `{part}`")), "{e}");
+        assert_eq!(e.lines().count(), 1, "{e}");
+    }
+    for doc in [
+        "\n/// At `0f1e2d3c`, and `a + nothing_adds_this`.\n",
+        "\n/// ```\n/// let s = `nothing_has_this`;\n/// ```\n",
+        "\n// See `nothing_has_this`.\n",
+    ] {
+        assert_eq!(with(doc), Ok(()), "{doc}");
+    }
+    let mut more = NAMED_ELSEWHERE.to_vec();
+    more.push("commit");
+    let e = check_doc_names(&src, &code, &more).unwrap_err();
+    assert!(e.contains("NAMED_ELSEWHERE lists `commit`"), "{e}");
 }

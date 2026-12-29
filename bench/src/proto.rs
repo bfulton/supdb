@@ -193,6 +193,12 @@ fn get(t: &Table, key: &[u8]) -> Res<usize> {
     })
 }
 
+/// Whether the value the last get left here is `value`: `Engine::holds`, for
+/// a get that answered as many bytes.
+fn out_holds(value: &[u8]) -> bool {
+    OUT.with(|o| o.borrow().get(..value.len()) == Some(value))
+}
+
 /// The table as an engine of the suite's, so a probe drives it as it drives
 /// FASTER.
 pub struct Hot {
@@ -256,6 +262,9 @@ impl Engine for Hot {
     }
     fn get(&mut self, key: &[u8]) -> Res<usize> {
         get(&self.t, key)
+    }
+    fn holds(&mut self, key: &[u8], value: &[u8]) -> Res<bool> {
+        Ok(self.get(key)? == value.len() && out_holds(value))
     }
     fn range(&mut self, _from: &[u8], _n: usize) -> Res<usize> {
         Err("the probe's table has no ordered scan".to_string())
@@ -518,6 +527,9 @@ impl Engine for Logged {
     }
     fn get(&mut self, key: &[u8]) -> Res<usize> {
         packed_get(&self.t, key)
+    }
+    fn holds(&mut self, key: &[u8], value: &[u8]) -> Res<bool> {
+        Ok(self.get(key)? == value.len() && out_holds(value))
     }
     fn range(&mut self, _from: &[u8], _n: usize) -> Res<usize> {
         Err("the probe's table has no ordered scan".to_string())
@@ -1101,6 +1113,9 @@ impl Engine for Shared {
     }
     fn get(&mut self, key: &[u8]) -> Res<usize> {
         shared_get(&self.live, &self.base, key)
+    }
+    fn holds(&mut self, key: &[u8], value: &[u8]) -> Res<bool> {
+        Ok(self.get(key)? == value.len() && out_holds(value))
     }
     fn range(&mut self, _from: &[u8], _n: usize) -> Res<usize> {
         Err("the probe's table has no ordered scan".to_string())

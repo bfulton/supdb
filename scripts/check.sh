@@ -18,11 +18,12 @@
 # A check defined in one place cannot be running in one of them and not the
 # other.
 #
-# A limit is a check: the unit tests over a minute, a `ci` job over 20 and
-# the timing job over 30, 20 of them measuring (scripts/tier.py), fail, and are made to fit by making something faster,
-# moving it to `main` or deleting it, never by a longer limit. The whole of
-# `ci` on one machine is longer than its limit, which is each CI job's, so
-# there it is timed and not limited.
+# A limit is a check: a part of the unit tests over a minute, a `ci` job over
+# 20 and the timing job over 30, 20 of them measuring (scripts/tier.py), fail,
+# and are made to fit by making something faster, moving it to `main` or
+# deleting it, never by a longer limit. The whole of `ci` on one machine is
+# longer than its limit, which is each CI job's, so there it is timed and not
+# limited.
 #
 # Groups:
 #   build    the crate, release, and the developer command (supdev/, a
@@ -43,15 +44,18 @@
 #            segment on its checks or returned none to the plain mapping;
 #            and the developer command's tests (supdev/), each verb held to
 #            its child's verdict by stand-in children
-#   unit     the library's unit tests but its litmus tests, which wait
-#            for a race to show and take minutes: the `dev` tier
+#   unit, unit-two
+#            the library's unit tests but its litmus tests, which wait
+#            for a race to show and take minutes: the `dev` tier. In two
+#            parts, for CI to run on two machines at once: the families
+#            UNIT_TWO names, and every other test, one added included
 #   test-sync, test-power, test-durable, test-rest, test-fuzz
 #            the test group in parts, each a CI job's worth: every sync
 #            failed in turn; the power cuts; the crash and store tests;
 #            every other target but the unit tests, one added included; and
 #            the fuzz's ranges
 #   unit-cipher
-#            the unit group's tests on the library built with its cipher,
+#            the tests of both on the library built with its cipher,
 #            some of which only that build has
 #   modes    the tests of each other shape a store is kept in, once: under
 #            a cipher, with the stride form forced and in one file, and a
@@ -92,6 +96,19 @@
 #            segment on its checks. The stride group's binaries. Its
 #            own group for the stride group's reason: a switch only a
 #            hand ran holds nothing between two hand runs
+#   firstread
+#            on the library built with its cipher, as stride is: the tests
+#            again with their stores' key sections checked as they are read
+#            (`KeyCheck::AtFirstRead`): every test that takes its options
+#            from tests/common, under SUPDB_TEST_FIRST_READ, but the tests
+#            of a check made at the open, which say so; held to a count that
+#            a store of tests/db.rs's and one of tests/durable.rs's opened on
+#            its checks; and bounded seed ranges of the differential fuzz
+#            with the `z` store checked so (ZFUZZ_KEYCHECK), in the block
+#            form, in the stride form and as the shapes are drawn, each
+#            failing a range whose reopens left no segment on its checks or
+#            returned none to the plain mapping. The test group's binaries. Not in the
+#            default set: it runs after a merge
 #   lint     clippy at -D warnings, for this host and for the macOS target,
 #            each with the cipher and without, for the library over musl, and
 #            for the library as it ships, without the tests' seams and
@@ -143,7 +160,8 @@
 #            every test, hours of them on one machine, which main.yml shares
 #            among several (PERF_SHARD). Linux on x86-64 alone, not in the
 #            default set, and a timing run: it needs the machine to itself
-#   lists    the lists that only go down (tests/data's, registered in
+#   lists    the lists that only go down (tests/data's and
+#            what scripts/cost-hot.txt lets off, registered in
 #            scripts/ratchet.py) held against the commit the change is made
 #            on: scripts/ratchet-red.sh (the check shown red and green on
 #            scratch repositories), then scripts/ratchet.sh, which fails a
@@ -330,6 +348,14 @@
 #            and stores are kept under target/fuzz and the group is red. Not
 #            in the default set: it runs for as long as it is given.
 #            .github/workflows/fuzz.yml runs it after a merge and by hand, a job a set
+#   guided   the coverage-guided fuzzers of the readers (scripts/guided.sh,
+#            fuzz/targets), over a build in which every checksum matches:
+#            GUIDED_TARGET, or every one in turn, for GUIDED_MINUTES each,
+#            its red inputs (a copy of the tree with a check gone) first.
+#            Not in the default set: it runs for as long as it is given and
+#            needs the tsan group's nightly and cargo-fuzz (`sh
+#            scripts/deps.sh guided`). .github/workflows/guided.yml runs it
+#            after a merge and by hand, a job a target
 #
 # A check that compares the tree with the commit the change is made on (the
 # lists, the cost) takes that commit from scripts/base.sh alone, which
@@ -343,11 +369,12 @@ cd "$(dirname "$0")/.."
 
 ALL="build test stride onefile lint wasm ships bench lists"
 # The tiers (scripts/tier.py runs one, with its limit in minutes).
-DEV="unit perf=5m"
+DEV="unit unit-two perf=5m"
 UNIT_SECONDS=60
 UNIT_BUT="--skip db::quiet_litmus:: --skip db::room_order::"
-CI="unit lint wasm ships lists test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-figures bench-test-lib bench-test-runs perf=20m"
-MAIN="build test stride onefile cipher lint wasm ships bench lists loom tsan asan miri msrv cost perf"
+UNIT_TWO="db::blocks:: db::held_part:: db::segment_walks:: db::shared_table:: db::shared_tables:: db::snapshot_ends:: db::wakes:: db::zfile:: db::zselect::"
+CI="unit unit-two lint wasm ships lists test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-figures bench-test-lib bench-test-runs perf=20m"
+MAIN="build test stride onefile firstread cipher lint wasm ships bench lists loom tsan asan miri msrv cost perf"
 tier() { # name minutes its-groups [group...]
   name=$1 limit=$2 has=$3
   shift 3
@@ -418,6 +445,24 @@ done
 groups=$picked
 
 say() { printf '\n=== %s ===\n' "$1"; }
+
+# One part of the unit tests, `$1`, of the tests `$2` picks: a minute at most,
+# of the tests and not of the build before them.
+unit_tests() {
+  cargo test --profile checked --lib --no-run
+  # Not the clock `date` reads, which can be set while the tests run.
+  seconds="import time; print(int(time.monotonic()))"
+  began=$(python3 -c "$seconds")
+  # shellcheck disable=SC2086
+  cargo test --profile checked --lib -- $UNIT_BUT $2
+  took=$(($(python3 -c "$seconds") - began))
+  echo "$1: $took s of $UNIT_SECONDS"
+  [ "$took" -le "$UNIT_SECONDS" ] || {
+    echo "$1: past its limit. Make a test faster, move it out of the library's" >&2
+    echo "unit tests or delete it; the limit does not move." >&2
+    exit 1
+  }
+}
 
 # The count that a group on the library built with its cipher ran the
 # tests of a store under one, under the group's own switches (its second
@@ -545,18 +590,12 @@ for g in $groups; do
       ;;
     unit)
       say "unit"
-      # A minute at most, of the tests and not of the build before them.
-      cargo test --profile checked --lib --no-run
-      began=$(date +%s)
       # shellcheck disable=SC2086
-      cargo test --profile checked --lib -- $UNIT_BUT
-      took=$(($(date +%s) - began))
-      echo "unit: $took s of $UNIT_SECONDS"
-      [ "$took" -le "$UNIT_SECONDS" ] || {
-        echo "unit: past its limit. Make a test faster, move it out of the library's" >&2
-        echo "unit tests or delete it; the limit does not move." >&2
-        exit 1
-      }
+      unit_tests unit "$(printf -- ' --skip %s' $UNIT_TWO)"
+      ;;
+    unit-two)
+      say "unit-two"
+      unit_tests unit-two "$UNIT_TWO"
       ;;
     test-sync)
       say "test-sync"
@@ -590,7 +629,8 @@ for g in $groups; do
     modes)
       say "modes"
       cargo test --profile checked --features cipher --no-fail-fast \
-        --test cipher --test cipher_fds --test crypt --test dirkey --test refused
+        --test cipher --test cipher_fds --test cipher_panics --test crypt --test dirkey \
+        --test refused --test room_readings
       # docs/encryption.md's examples, which need the feature.
       cargo test --profile checked --features cipher --doc
       cipher_ran modes ""
@@ -608,7 +648,9 @@ for g in $groups; do
       # On the library built with its cipher (`cipher`): the test group runs
       # every test on the library as it ships, and this group and onefile
       # are where the tests of a store under a cipher run, each held to
-      # having run (`cipher_ran`).
+      # having run (`cipher_ran`). The library's own tests take no option
+      # from the switch: they are here for macOS, where no other group runs
+      # them on that build.
       # shellcheck disable=SC2046
       SUPDB_TEST_STRIDE=1 cargo test --profile checked --features cipher --no-fail-fast \
         --lib $(targets_but)
@@ -639,8 +681,10 @@ for g in $groups; do
       # store's directory. A group that fails leaves its stores to be read.
       one_tmp=$(mktemp -d "${TMPDIR:-/tmp}/supdb-onefile.XXXXXX")
       one_tmp=$(cd "$one_tmp" && pwd -P)
+      # The library's own tests take no option from the switch.
+      # shellcheck disable=SC2046
       TMPDIR="$one_tmp" SUPDB_TEST_ONEFILE=1 \
-        cargo test --profile checked --features cipher --no-fail-fast --lib $(targets_but)
+        cargo test --profile checked --features cipher --no-fail-fast $(targets_but)
       # The fault binary builds on a helper of its own (tests/durable.rs,
       # `base`), its one link to the switch: its count that a store it
       # builds is in one file, asked for by name, so a helper gone back to
@@ -668,28 +712,77 @@ for g in $groups; do
       cipher_ran onefile "TMPDIR=$one_tmp SUPDB_TEST_ONEFILE=1"
       rm -rf "$one_tmp"
       ;;
+    firstread)
+      say "firstread"
+      # On the library built with its cipher, as the stride group is.
+      # The library's own tests take no option from the switch.
+      # shellcheck disable=SC2046
+      SUPDB_TEST_FIRST_READ=1 cargo test --profile checked --features cipher --no-fail-fast \
+        $(targets_but fuzz)
+      # The count that the switch reached the two helpers the tests build
+      # their stores on (tests/common, and tests/durable.rs's `base`), asked
+      # for by name, so a helper gone back to the default fails here and not
+      # by holding nothing.
+      out=$(SUPDB_TEST_FIRST_READ=1 cargo test --profile checked --features cipher \
+        --test db --test durable the_stores_here_are_checked_as_they_are_read_under_the_switch \
+        -- --exact 2>&1) || {
+        printf '%s\n' "$out"
+        exit 1
+      }
+      [ "$(printf '%s\n' "$out" |
+        grep -c "^test the_stores_here_are_checked_as_they_are_read_under_the_switch \.\.\. ok")" = 2 ] || {
+        echo "firstread: the two counts of stores opened on their checks did not run" >&2
+        exit 1
+      }
+      fuzz_seeds fuzz_range cipher ZFUZZ_KEYCHECK=1 ZFUZZ_FROM=0 ZFUZZ_TO=24
+      fuzz_seeds fuzz_range cipher ZFUZZ_KEYCHECK=1 ZFUZZ_ZPAGES=1 \
+        ZFUZZ_FROM=0 ZFUZZ_TO=24
+      fuzz_seeds fuzz_range cipher ZFUZZ_KEYCHECK=1 ZFUZZ_ZPAGES=1 ZFUZZ_STRIDE=1 \
+        ZFUZZ_FROM=0 ZFUZZ_TO=24
+      cipher_ran firstread SUPDB_TEST_FIRST_READ=1
+      ;;
     lint)
       say "lint"
-      cargo clippy --release --all-targets -- -D warnings
+      cargo clippy --locked --release --all-targets -- -D warnings
       # And built with its cipher (`cipher`), every target: the stand-ins of
       # the build without it are the other side of every guard.
-      cargo clippy --release --all-targets --features cipher -- -D warnings
+      cargo clippy --locked --release --all-targets --features cipher -- -D warnings
       # The library as it ships: no tests' seams (the `testing` feature,
       # which every target above turns on through the crate's dev-dependency
       # on itself), and no read of its environment, by clippy's disallowed
       # methods under a configuration of its own (scripts/shipped).
       say "lint: the library as it ships"
-      CLIPPY_CONF_DIR="$PWD/scripts/shipped" cargo clippy --release --lib -- -D warnings
-      CLIPPY_CONF_DIR="$PWD/scripts/shipped" cargo clippy --release --lib --features cipher -- -D warnings
+      CLIPPY_CONF_DIR="$PWD/scripts/shipped" cargo clippy --locked --release --lib -- -D warnings
+      CLIPPY_CONF_DIR="$PWD/scripts/shipped" cargo clippy --locked --release --lib --features cipher -- -D warnings
       # The workload that links it so (ships/, the ships group), both ways.
       say "lint: ships/"
-      cargo clippy --release --manifest-path ships/Cargo.toml --target-dir target/ships -- -D warnings
-      cargo clippy --release --manifest-path ships/Cargo.toml --target-dir target/ships-cipher \
+      cargo clippy --locked --release --manifest-path ships/Cargo.toml --target-dir target/ships -- -D warnings
+      cargo clippy --locked --release --manifest-path ships/Cargo.toml --target-dir target/ships-cipher \
         --features cipher -- -D warnings
       # The developer command (supdev/), every target.
       say "lint: supdev/"
-      cargo clippy --release --all-targets --manifest-path supdev/Cargo.toml \
+      cargo clippy --locked --release --all-targets --manifest-path supdev/Cargo.toml \
         --target-dir target/supdev -- -D warnings
+      # The library as the coverage-guided fuzzers build it (fuzz/, the
+      # guided group): a cfg no other build sets. And their three targets
+      # type-checked over it, which nothing else before main's tier builds.
+      say "lint: the fuzzers' build"
+      RUSTFLAGS="${RUSTFLAGS:-} --cfg supdb_guided" cargo clippy --locked --release --lib \
+        --features testing,cipher --target-dir target/guided/lint -- -D warnings
+      (cd fuzz && RUSTFLAGS="${RUSTFLAGS:-} --cfg supdb_guided" cargo check --locked \
+        --target-dir ../target/guided/lint)
+      # A target the engine does not run on is refused by its words, asked
+      # of this host's compiler with the target's own cfg set.
+      say "lint: the targets refused"
+      mkdir -p target
+      for t in 'target_endian="big"' 'target_pointer_width="32"'; do
+        rustc --edition 2021 --crate-type lib --emit metadata -o target/refused.rmeta \
+          -A explicit_builtin_cfgs_in_flags --cfg "$t" src/lib.rs 2>&1 |
+          grep -q "^error: supdb's engine runs on" || {
+          echo "lint: a build for $t is not refused" >&2
+          exit 1
+        }
+      done
       # The macOS side of the tree's cfg guards, type-checked: every target
       # -- the library, its binaries, its unit and integration tests, its
       # examples -- as the macOS leg of CI lints them, which no Linux lint
@@ -715,18 +808,18 @@ for g in $groups; do
         }
         CC_aarch64_apple_darwin="$cc_mac" \
           CFLAGS_aarch64_apple_darwin="-ffreestanding -I$PWD/scripts/macos-headers" \
-          cargo clippy --release --all-targets --target "$mac" -- -D warnings
+          cargo clippy --locked --release --all-targets --target "$mac" -- -D warnings
         CC_aarch64_apple_darwin="$cc_mac" \
           CFLAGS_aarch64_apple_darwin="-ffreestanding -I$PWD/scripts/macos-headers" \
-          cargo clippy --release --all-targets --features cipher --target "$mac" -- -D warnings
-        cargo clippy --release --all-targets --manifest-path supdev/Cargo.toml \
+          cargo clippy --locked --release --all-targets --features cipher --target "$mac" -- -D warnings
+        cargo clippy --locked --release --all-targets --manifest-path supdev/Cargo.toml \
           --target-dir target/supdev --target "$mac" -- -D warnings
       fi
       # The library over musl, whose calls and constants in the `libc` crate
       # are fewer than glibc's: no other check compiles it so.
       say "lint: musl"
-      cargo clippy --release --lib --target x86_64-unknown-linux-musl -- -D warnings
-      cargo clippy --release --lib --features cipher --target x86_64-unknown-linux-musl -- -D warnings
+      cargo clippy --locked --release --lib --target x86_64-unknown-linux-musl -- -D warnings
+      cargo clippy --locked --release --lib --features cipher --target x86_64-unknown-linux-musl -- -D warnings
       sh scripts/fmt.sh --check
       # The crate's docs, built with rustdoc's warnings denied: a link from
       # a public item's doc to a private one, or to a name that is gone,
@@ -758,6 +851,12 @@ for g in $groups; do
       # sizes; the check is that the module still links, and builds clean.
       # Its red input first: a build that leaves no artifact fails it.
       sh web/build-red.sh || exit 1
+      # The module whose checksums all match, for web/forged.test.mjs below,
+      # in a target directory of its own; and then the one that ships, which
+      # takes its place at web/supdb.wasm.
+      CARGO_TARGET_DIR="$PWD/target/guided/web" \
+        RUSTFLAGS="${RUSTFLAGS:-} --cfg supdb_guided" sh web/build.sh || exit 1
+      mv web/supdb.wasm target/guided/web/guided.wasm || exit 1
       sh web/build.sh
       # The envelope's layout is written down in src/crypt.rs and again in
       # web/crypt.mjs; tests/data/crypt-v2.bin is what holds the two to one
@@ -779,6 +878,8 @@ for g in $groups; do
       }
       node web/hostile.test.mjs web/supdb.wasm "$hd" || exit 1
       rm -rf "$hd"
+      # And to files whose bytes were changed and whose checksums match.
+      node web/forged.test.mjs target/guided/web/guided.wasm fuzz/corpus/segment || exit 1
       # The browser reader held to the stores of this release's formats
       # checked in under tests/data/v4: every segment of a store of files
       # read against the list the engine's reader made of it.
@@ -938,10 +1039,10 @@ for g in $groups; do
       # (scripts/costs.py).
       python3 scripts/costs.py --red || exit 1
       python3 scripts/costs.py || exit 1
-      # The second reader, written from docs/layout.md alone, reads every
-      # checked-in store in the clear to what its expected.txt says, its red
-      # inputs (a segment's key section, or its extension, damaged) first
-      # (scripts/layout.py).
+      # The second reader, written from docs/layout.md alone, reads each
+      # checked-in store in the clear that has an expected.txt to what that
+      # says, its red inputs (a segment's key section, or its extension,
+      # damaged) first (scripts/layout.py).
       for f in tests/data/v4/*/ tests/data/v0.1.0/*-clear/; do
         python3 scripts/layout.py --red "$f" || exit 1
         python3 scripts/layout.py "$f" || exit 1
@@ -959,6 +1060,10 @@ for g in $groups; do
     fuzz)
       say "fuzz"
       sh scripts/fuzz.sh || exit 1
+      ;;
+    guided)
+      say "guided"
+      sh scripts/guided.sh || exit 1
       ;;
     cipher)
       say "cipher"
@@ -1104,7 +1209,7 @@ for g in $groups; do
       ;;
     *)
       echo "unknown group: $g" >&2
-      echo "groups: $ALL (the default), unit test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-figures bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan miri loom machine enc cover fuzz msrv cipher" >&2
+      echo "groups: $ALL (the default), unit unit-two test-sync test-power test-durable test-rest test-fuzz unit-cipher modes bench-lint bench-figures bench-test-lib bench-test-runs cache-suite perf cost cost-red cost-count fscrypt cross-arm tsan asan miri loom machine enc cover fuzz guided msrv cipher" >&2
       exit 2
       ;;
   esac

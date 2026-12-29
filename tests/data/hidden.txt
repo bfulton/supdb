@@ -21,10 +21,57 @@ Blob::raw_read_span	internal	called across the crate's modules and by the tests
 Blob::record_region_bytes	internal	called across the crate's modules and by the tests
 Blob::record_region_place	internal	called across the crate's modules and by the tests
 Blob::verify_key_pieces	internal	called across the crate's modules and by the tests
-Blob::z_records_len	internal	called across the crate's modules and by the tests
 Blob::z_source_facts	internal	called across the crate's modules and by the tests
+Db::block_pool_counts	suite	a count the suite reads beside its passes
+Db::blocks_built	suite	a count the suite reads beside its passes
+Db::build_kinds	suite	a count the suite reads beside its passes
+Db::canonical_tries	suite	a count the suite reads beside its passes
+Db::convert_us	suite	a count the suite reads beside its passes
+Db::copy_packs	suite	a count the suite reads beside its passes
+Db::copy_patches	suite	a count the suite reads beside its passes
+Db::copy_starts	suite	a count the suite reads beside its passes
 Db::crash	suite	the suite's recovery workloads end a store's process with it
+Db::dir_prefetches	suite	a count the suite reads beside its passes
+Db::form_takes	suite	a count the suite reads beside its passes
+Db::forms_by_partition	suite	a count the suite reads beside its passes
+Db::forms_cloned	suite	a count the suite reads beside its passes
+Db::forms_events	suite	a count the suite reads beside its passes
+Db::forms_off_counts	suite	a count the suite reads beside its passes
+Db::forms_off_stale_exits	suite	a count the suite reads beside its passes
+Db::forms_walks	suite	a count the suite reads beside its passes
+Db::frozen_sorts	suite	a count the suite reads beside its passes
+Db::heads_owned_counts	suite	a count the suite reads beside its passes
+Db::in_flight	suite	a count the suite reads beside its passes
+Db::lazy_cuts	suite	a count the suite reads beside its passes
+Db::mapped_by_length	suite	a count the suite reads beside its passes
+Db::mapped_by_site	suite	a count the suite reads beside its passes
+Db::mapped_bytes	suite	a count the suite reads beside its passes
+Db::memory_census	suite	a count the suite reads beside its passes
+Db::patch_asks	suite	a count the suite reads beside its passes
 Db::piece_pool_counts	internal	called across the crate's modules and by the tests
+Db::puts_in_place	suite	a count the suite reads beside its passes
+Db::reader_scans	suite	a count the suite reads beside its passes
+Db::retired_states	suite	a count the suite reads beside its passes
+Db::scan_phases	suite	a count the suite reads beside its passes
+Db::seal_waits	suite	a count the suite reads beside its passes
+Db::seeks_planned	suite	a count the suite reads beside its passes
+Db::settle_ahead_asks	suite	a count the suite reads beside its passes
+Db::settle_built	suite	a count the suite reads beside its passes
+Db::settle_density	suite	a count the suite reads beside its passes
+Db::settle_refusals	suite	a count the suite reads beside its passes
+Db::settle_shed	suite	a count the suite reads beside its passes
+Db::share_counts	suite	a count the suite reads beside its passes
+Db::share_populated	suite	a count the suite reads beside its passes
+Db::shares	suite	a count the suite reads beside its passes
+Db::snapshot_builds	suite	a count the suite reads beside its passes
+Db::snapshot_extends	suite	a count the suite reads beside its passes
+Db::snapshot_refreshes	suite	a count the suite reads beside its passes
+Db::snapshots_stood	suite	a count the suite reads beside its passes
+Db::sweep_shortcuts	suite	a count the suite reads beside its passes
+Db::upkeep_counts	suite	a count the suite reads beside its passes
+Db::wal_ahead_counts	suite	a count the suite reads beside its passes
+Db::wal_held	suite	a count the suite reads beside its passes
+Db::wide_walks	suite	a count the suite reads beside its passes
 Db::zpages_settle	suite	the suite settles the compact form before an arm's timed reads with it
 Options::adaptive_shape	arm	supdb-ingestshape, supdb-shapeidle
 Options::asym_pins	arm	supdb-asympin, supdb-heldshared, supdb-heldsharedbig
@@ -35,6 +82,7 @@ Options::copy_prefetch_span	arm	supdb-copyspan, supdb-ingestcopyspan
 Options::direct_ingest	arm	supdb-advicerandom, supdb-cipher, supdb-cipher64
 Options::direct_puts	arm	supdb-putlog
 Options::drain_answers_readable	arm	supdb-drainstrict
+Options::drain_lands_copied	internal	called across the crate's modules and by the tests
 Options::drain_syncs_beside	arm	supdb-ingestsyncbeside
 Options::flush_schedules	arm	supdb-ingestleave
 Options::forms_convert_from	arm	supdb-convert16, supdb-densefrom, supdb-ingestconvert16
@@ -59,13 +107,12 @@ Options::idle_sleep	suite	set by the suite from SUPDB_IDLE_SLEEP=off: the count'
 Options::index_populated	arm	supdb-heldindexzeropage, supdb-indexzeropage
 Options::land_bounds_read	arm	supdb-boundsold, supdb-landboundsalways
 Options::malloc_mmap_threshold	arm	supdb-ingestmmapthr, supdb-mmapthr
-Options::manifest_pending	internal	set by the tests alone: its arms are gone from the suite, and it goes next
 Options::merge_ahead_shares	arm	supdb-cipherautoaheadflat
 Options::merge_parallel_quiet	arm	supdb-quiet0
 Options::merge_plan_idle	arm	supdb-ingestnoidleplan, supdb-noidleplan
 Options::merge_read_ahead_cipher	arm	supdb-cipherautomergeapart
 Options::one_file	arm	supdb-cipheronefile, supdb-ingestcipherautoonefile
-Options::ord_durable	internal	set by the tests alone: its arms are gone from the suite, and it goes next
+Options::ords_behind	internal	called across the crate's modules and by the tests
 Options::out_of_core_installed	arm	supdb-oocz
 Options::point_via_ord	arm	supdb-nocacheordread
 Options::publish_in_background	arm	supdb-ingestinline, supdb-inlinemaint
@@ -95,7 +142,6 @@ Options::shared_writers	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsha
 Options::snapshot_carry	arm	supdb-snapcarry
 Options::upkeep_alert	arm	supdb-heldinline, supdb-heldnoalert, supdb-ingestnoalert
 Options::upkeep_pace_syncs_bp	arm	supdb-nopacesyncs, supdb-pacesyncs5
-Options::upkeep_yields	internal	set by the tests alone: its arm is gone from the suite, and it goes next
 Options::wal_ahead_bytes	arm	supdb-walprefill
 Options::zpages_ask_dropped	arm	supdb-zaskdropped, supdb-zloadend, supdb-znoaskdropped
 Options::zpages_build_eager	arm	supdb-nocacheautozpageseager
@@ -134,11 +180,35 @@ Options::zpages_stride_step_direct	arm	supdb-zsparsebuildstep
 Options::zpages_under_cipher	arm	supdb-cipherautoaheadflat, supdb-cipherautolandmodel, supdb-ciphernoauto
 Options::zpages_warm	arm	supdb-nocachezpagesnowarm
 Options::zpages_writer_census	arm	supdb-cache64tofitautozpagesdropnowritercensus
+Reader::block_cache_bytes	suite	a count the suite reads beside its passes
+Reader::canonical_forms	suite	a count the suite reads beside its passes
+Reader::dir_prefetches	suite	a count the suite reads beside its passes
+Reader::forms_by_partition	suite	a count the suite reads beside its passes
+Reader::memory_census	suite	a count the suite reads beside its passes
+Reader::merge_ahead	suite	a count the suite reads beside its passes
+Reader::merge_key_sources	suite	a count the suite reads beside its passes
+Reader::ord_point_reads	suite	a count the suite reads beside its passes
+Reader::pieces_aligned	suite	a count the suite reads beside its passes
+Reader::point_lean_reads	suite	a count the suite reads beside its passes
+Reader::point_live_ended_reads	suite	a count the suite reads beside its passes
+Reader::point_placed_reads	suite	a count the suite reads beside its passes
+Reader::seal_threshold	suite	a count the suite reads beside its passes
+Reader::zpage_counts	suite	a count the suite reads beside its passes
+Reader::zpage_heat	suite	a count the suite reads beside its passes
 SegmentOptions::job_buffers	internal	where a store's job gets its writers' buffers, mapped or kept; set by the store, never by a caller, whose default is the allocator's
 StoreCipher::merges_beside_cache	arm	supdb-cipherautomergestream
 blob::ZSource	internal	what a form file's build reads of a segment (Blob::z_source_facts), named across the crate's modules
 db::JobBuffers	internal	the type of SegmentOptions::job_buffers, which a public struct carries, its fields the crate's
 db::ZCounts	internal	the compact form's counts the suite reads (Reader::zpage_counts)
 db::ZStride	internal	the type of Options::zpages_stride, an arm's
+db::IdleWakes	internal	the type of Db::idle_counts, which the tests read
+db::SealWaits	internal	the type of Db::seal_waits, which the suite reads
+db::WakeCounts	internal	the type of Db::wake_counts, which the suite reads
+db::WalHeld	internal	the type of Db::wal_held, which the suite reads
+db::idle_process_sleeps	internal	a count the suite's probes hold to zero
+db::STORE_FORMAT_ONE	internal	the version of a store in one file, which no documented option makes
+db::zselect	internal	the selector's module, whose types the suite and the tests name
+db::ZHeat	internal	the type of Reader::zpage_heat, which the suite reads
+db::MERGE_AHEAD_WINDOW	internal	the default of Options::merge_read_ahead_cipher, an arm's
 db::zlz4	internal	the compact form's codec, which the suite's probes call
 db::zpages	internal	the compact form's module, whose types the suite and the tests name

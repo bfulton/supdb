@@ -29,6 +29,7 @@
 use crate::engines::{Batch, Engine};
 use crate::run::now;
 use crate::workload::{fnv64, id_key_into, KeyDist, KeyGen, Payload, Rng};
+use crate::wrote::Wrote;
 
 /// The workloads' prefix in a row, `ycsb1-A` and its kin: one operation a
 /// commit.
@@ -36,6 +37,7 @@ pub const FAMILY: &str = "ycsb1";
 
 /// One workload: its operations in a hundred, those these leave being
 /// updates, and what it draws keys from.
+#[derive(Clone, Copy)]
 pub struct Mix {
     pub letter: char,
     read: u32,
@@ -115,6 +117,8 @@ pub struct Store<'a> {
     inserted: u64,
     /// `tail_of` the records loaded.
     tail: u64,
+    /// What the workloads wrote.
+    wrote: Wrote<'a>,
 }
 
 /// A workload's operations, and their seconds.
@@ -175,6 +179,7 @@ impl<'a> Store<'a> {
             payload,
             inserted: 0,
             tail: tail_of(size),
+            wrote: Wrote::new(size, payload),
         }
     }
 
@@ -252,7 +257,20 @@ impl<'a> Store<'a> {
             }
         };
         self.hold(m, &got)?;
+        let m = *m;
+        self.wrote
+            .owe(move |wrote| writes(&m, there, count, ops, wrote));
         Ok(Ran { ops, secs })
+    }
+
+    /// Holds some hundreds of the records the workloads wrote to the values
+    /// last written, once no workload is left to run on the store.
+    pub fn hold_values(&mut self) -> Result<usize, String> {
+        self.wrote.hold(self.e, self.arm, self.loaded, FAMILY, |n| {
+            let mut kb = [0u8; 16];
+            key_into(n, &mut kb);
+            kb.to_vec()
+        })
     }
 
     /// Holds a workload's answers to what the store holds: a value for
@@ -292,6 +310,42 @@ impl<'a> Store<'a> {
             return wrong("scans", got.scan_bytes, want);
         }
         Ok(())
+    }
+}
+
+/// What `ops` operations of `m` wrote over a store of `before` records,
+/// drawn again as `Store::run` draws them.
+fn writes(m: &Mix, before: u64, count: u64, ops: u64, wrote: &mut Wrote) {
+    let space = match m.dist {
+        KeyDist::Scrambled => before + 2 * (count * u64::from(m.insert) / 100),
+        _ => before,
+    };
+    let mut keys = KeyGen::new(m.dist, space, 0x1C5B ^ m.letter as u64);
+    let mut pick = Rng::new(0x15EED ^ m.letter as u64);
+    let mut vrng = Rng::new(0xE3);
+    let draws = wrote.draws();
+    let mut there = before;
+    for _ in 0..ops {
+        let roll = pick.below(100) as u32;
+        if roll < m.insert {
+            wrote.put((there, draws.next(&mut vrng)));
+            there += 1;
+            if m.dist == KeyDist::Latest {
+                keys.set_keys(there);
+            }
+            continue;
+        }
+        let n = loop {
+            let n = keys.next();
+            if n < there {
+                break n;
+            }
+        };
+        let roll = roll - m.insert;
+        // Neither a scan nor a read that no write follows.
+        if roll >= m.scan && roll - m.scan >= m.read {
+            wrote.put((n, draws.next(&mut vrng)));
+        }
     }
 }
 
@@ -520,6 +574,7 @@ mod tests {
                 payload: &p,
                 inserted: 0,
                 tail: tail_of(SIZE),
+                wrote: Wrote::new(SIZE, &p),
             };
             s.run(of(letter), 4_000, 0.0, f64::INFINITY).map(|r| r.ops)
         };

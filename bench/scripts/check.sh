@@ -63,7 +63,7 @@ plain_cargo() {
 # script compiles nothing where it is told of a directory with the library.
 # In a target directory of its own, or the next build would compile RocksDB
 # again.
-clippy() { ROCKSDB_LIB_DIR=/nonexistent cargo clippy --target-dir target/lint "$@"; }
+clippy() { ROCKSDB_LIB_DIR=/nonexistent cargo clippy --locked --target-dir target/lint "$@"; }
 
 # The suite under clippy, every way it is built, for the host or for the
 # target the arguments name.
@@ -171,7 +171,7 @@ for g in $groups; do
       # is linted with: its own build is the compiler its directory names
       # (scripts/v0.sh), which installs no clippy. A target of its own,
       # since it is a workspace of its own.
-      cargo clippy --release --manifest-path vendor/v0/Cargo.toml --target-dir target/v0-lint -- -D warnings
+      cargo clippy --locked --release --manifest-path vendor/v0/Cargo.toml --target-dir target/v0-lint -- -D warnings
       sh scripts/fmt.sh --check
       sh scripts/workflows.sh
       python3 scripts/policy_defaults.py
@@ -205,7 +205,7 @@ for g in $groups; do
       # the engine's cipher (`cipher`): the roster's `supdb-cipher` is the
       # engine under one, which a build without it refuses.
       cargo build --release --no-default-features --features enc,cipher --target-dir target-enc --bin bench
-      cargo clippy --release --no-default-features --features enc,cipher --target-dir target-enc --lib --bins -- -D warnings
+      cargo clippy --locked --release --no-default-features --features enc,cipher --target-dir target-enc --lib --bins -- -D warnings
       out=$(cargo test --profile checked --no-default-features --features enc,cipher,testing --target-dir target-enc --lib enc:: 2>&1) || {
         printf '%s\n' "$out"
         exit 1

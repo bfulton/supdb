@@ -196,13 +196,12 @@ impl Txn<'_> {
     /// Whether `key`'s newest value as this transaction sees it is
     /// `expect`.
     pub(super) fn holds_newest(&self, key: &[u8], expect: Option<&[u8]>) -> Result<bool> {
-        let mut newest: Option<Vec<u8>> = None;
-        self.read_all(key, |v| {
-            let n = newest.get_or_insert_with(Vec::new);
-            n.clear();
-            n.extend_from_slice(v);
-        })?;
-        Ok(newest.as_deref() == expect)
+        let staged = self.staged.get_or_init(|| Staged::build(&self.ops));
+        match staged.keys.get(key) {
+            Some(e) if e.last != STAGED_END => Ok(self.ops[e.last as usize].1.as_deref() == expect),
+            Some(e) if e.deleted => Ok(expect.is_none()),
+            _ => self.db.holds_newest(key, expect),
+        }
     }
 
     /// Staged operations so far, a [`Txn::put`] counted as two: the end of
@@ -211,6 +210,7 @@ impl Txn<'_> {
         self.ops.len()
     }
 
+    /// Whether nothing is staged.
     pub fn is_empty(&self) -> bool {
         self.ops.is_empty()
     }
@@ -291,13 +291,13 @@ impl Txn<'_> {
     pub fn abort(self) {}
 }
 
-/// PROTOTYPE: per level-0 piece meeting a partition's range, its index in
-/// the level and the first rank not below each block's lower bound, as
-/// `BlockTable::pieces` holds them.
+/// Per level-0 piece meeting a partition's range, its index in the level and
+/// the first rank not below each block's lower bound, as `BlockTable::pieces`
+/// holds them.
 pub(super) type PieceBounds = Vec<(usize, std::sync::Arc<Vec<u32>>)>;
-/// PROTOTYPE: a piece's run over one block, as a build merges it: the
-/// piece's index in the level, the run of its ranks, and its ranks
-/// against the partition when it has them.
+/// A piece's run over one block, as a build merges it: the piece's index in
+/// the level, the run of its ranks, and its ranks against the partition when
+/// it has them.
 pub(super) type PieceRun<'a> = (usize, std::ops::Range<usize>, Option<&'a [u32]>);
 /// Where a sorted source's positions fall against a partition's block
 /// boundaries, by the partition's blob id: what a piece keeps against

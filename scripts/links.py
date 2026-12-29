@@ -8,8 +8,9 @@ A link is any of these outside a code block or a code span, in any tracked
 `.md` file outside the generated ones, its text on one line or several:
 `[text](target)`, an image's or one with an image for its text included;
 `[name]: target`, and a `[text][name]` is held to such a line; and an HTML
-tag's `href`, `src` or `srcset`. A target
-with a scheme (`https:`, `mailto:`) is not followed. Any other is a path
+tag's `href`, `src` or `srcset`; and in a Rust file, a full URL alone. A target
+with a scheme (`https:`, `mailto:`) is not followed, but this repository's own at
+`main` (`HERE`), which is the path behind it. Any other is a path
 relative to the file, which must be in the tree, and where it carries a
 fragment and names a Markdown file, the fragment must be a heading of that
 file as GitHub makes its anchor: lowercased, punctuation dropped, spaces to
@@ -26,6 +27,9 @@ import subprocess
 import sys
 
 GENERATED = ("bench/runs/", "docs/figures/")
+# This repository's files as a page elsewhere links them.
+HERE = "https://github.com/bfulton/supdb/blob/main/"
+WHOLE = re.compile(re.escape(HERE) + r"[^\s)>\"`]*")
 # A target holds a pair of parentheses, one deep.
 LINK = re.compile(r"\]\(\s*(?:<([^>\n]*)>|((?:[^()\s]|\([^()\s]*\))+))")
 DEFINED = re.compile(r"^ {0,3}\[([^\]^][^\]]*)\]:\s*<?([^\s>]+)", re.M)
@@ -77,13 +81,16 @@ def targets(text):
 
 def broken(name, text, read, exists):
     """A line for each link of `text`, a file at `name`, that does not resolve."""
-    found, undefined = targets(text)
+    found, undefined = targets(text) if name.endswith(".md") else (WHOLE.findall(text), [])
     out = [f"links: {name}: [{n}] is defined by no line of the file" for n in undefined]
     for target in found:
+        at = os.path.dirname(name)
+        if target.startswith(HERE):
+            at, target = "", target[len(HERE):]
         if re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*:", target):
             continue
         path, _, frag = target.partition("#")
-        dest = os.path.normpath(os.path.join(os.path.dirname(name), path)) if path else name
+        dest = os.path.normpath(os.path.join(at, path)) if path else name
         if dest.startswith(".."):
             out.append(f"links: {name}: ({target}) leaves the tree")
         elif not exists(dest):
@@ -113,6 +120,8 @@ def red():
         ("a heading as GitHub names it", "[t](x.md#a-b-c-d) [u](#one-two)", 0),
         ("a heading repeated", "[t](x.md#twice-1)", 0),
         ("a link with a scheme", "[t](https://example.invalid/x)", 0),
+        ("this repository's own by its whole URL", f"[t]({HERE}a/x.md#twice)", 0),
+        ("the same, of a file and of a heading that are not there", f"[t]({HERE}gone.md) <a href={HERE}a/x.md#three>", 2),
         ("a link inside code", "`[t](gone.md)`\n\n```\n[t](gone.md)\n```\n", 0),
         ("a file that is not there", "[t](gone.md)", 1),
         ("an image that is not there", "![t](gone.svg)", 1),
@@ -147,6 +156,10 @@ def red():
         if got != want:
             print(f"links red: {what}: {got} broken, not {want}", file=sys.stderr)
             return 1
+    rust = f"//! [t]({HERE}a/x.md) [t]({HERE}gone.md)\n//! [t](gone.md) `a[0][1]`\n"
+    if len(broken("a/y.rs", rust, read, exists)) != 1:
+        print("links red: a Rust file's full URL to no file", file=sys.stderr)
+        return 1
     lists = [
         ("a list", "- One. Two.\n- `three`. Four.\n", 0),
         ("a list run together", "- One. Two. - Three. Four. - `five`. Six.\n", 2),
@@ -179,8 +192,9 @@ def main():
     def exists(p):
         return p in tracked or p.rstrip("/") in dirs or p == "."
 
-    names = sorted(p for p in tracked if p.endswith(".md") and not p.startswith(GENERATED))
-    bad = [line for n in names for line in broken(n, read(n), read, exists) + run_on(n, read(n))]
+    names = sorted(p for p in tracked if p.endswith((".md", ".rs")) and not p.startswith(GENERATED))
+    bad = [line for n in names for line in broken(n, read(n), read, exists)]
+    bad += [line for n in names if n.endswith(".md") for line in run_on(n, read(n))]
     for line in bad:
         print(line, file=sys.stderr)
     if not bad:
