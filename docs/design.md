@@ -254,6 +254,16 @@ ranges, up to 64 MiB of partitions at a time. A seal's landing starts one,
 a merge's the next while the store is scanned, or a range holds eight pieces
 or is due by its deletes. `flush` merges every range with a piece.
 
+A merge writes its partitions again whole. Where a due range's pieces bring
+less than a quarter of its partition's bytes and of its keys, they are merged
+with each other and the partition is left: a **gather**. It takes the newest
+pieces as far back as each is no larger, by more than a quarter, than those
+newer than it together, so the pieces left over a range about double in size
+from each to the next older, and a dozen may stand there. Its piece stands
+where the newest it took stood and keeps their tombstones, which still end what
+older pieces and the partition hold. When a range's pieces come to that quarter,
+a merge takes them all.
+
 Pieces may overlap, so a read considers each piece over its key, newest first.
 Each has a [blocked Bloom filter](https://doi.org/10.1007/978-3-540-72845-0_9)
 held in memory, of 10 bits a key and 4 probes in one 64-byte block, so a piece
@@ -335,7 +345,8 @@ Measured beside the table, an ordered load of three million keys:
 <!-- rows: bench/runs/full/20261219T180759Z-4c44eb6.json -->
 
 **Read.** A range is merged at four pieces, so there are normally up to three,
-and more while merges are behind. The standard formula for a blocked filter of
+and more while merges are behind or where the pieces are small beside their
+partition. The standard formula for a blocked filter of
 this shape gives a false-positive rate near 1.3%, so a piece without the key is
 rarely read, and one that has it costs what a partition does.
 

@@ -655,7 +655,7 @@ fn a_plan_takes_the_ranges_with_the_most_pieces_and_no_more_than_a_merge_may() {
     }
     sealed(&mut db);
     db.hold_merge_landing(true);
-    db.with_maint(|m| m.start_compact(None)).unwrap();
+    db.with_maint(|m| m.start_compact(None, false)).unwrap();
     for round in 8..12 {
         write_thin(&mut db, &mut model, round);
         sealed(&mut db);

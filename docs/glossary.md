@@ -167,6 +167,9 @@ The symbols of the [cost tables](design.md#amplification):
 - **merge.** A compaction: pieces and the partitions under them rewritten
   into new partitions, for the ranges that are due (`MergePlan`,
   `Merging`).
+- **gather.** Pieces over one range merged into one piece, the partition
+  under them left, while they bring less than a quarter of it
+  (`Maint::thin_out`, `GATHER_SHARE`).
 - **promotion.** A trivial move: a piece whose keys all lie above its
   partition's last key becomes a partition by rename
   (`Maint::promote_ranges`).

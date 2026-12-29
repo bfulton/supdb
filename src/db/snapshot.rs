@@ -821,6 +821,12 @@ impl Snapshot {
         let arena = SnapArena::with_capacity(mem.key_bytes(), true, mem.block_pool());
         Snapshot::of(std::sync::Arc::new(arena), false, SnapRun::default())
     }
+    /// The first `n` entries of `mem`, sorted.
+    pub(super) fn first_of(mem: &MemTable, n: usize) -> std::io::Result<Snapshot> {
+        let mut snap = Snapshot::empty_of(mem);
+        snap.ents = Snapshot::ordered(&snap.arena, mem, 0..n)?.into();
+        Ok(snap)
+    }
     /// How many of the live table's entries the snapshot holds, which are
     /// the first ones: those of its main run, and those filed since.
     #[inline(always)]

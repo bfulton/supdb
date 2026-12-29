@@ -889,7 +889,7 @@ impl Reader {
     #[inline(never)]
     pub(super) fn zcensus_again(&self) {
         let mut w = self.zwin.get();
-        w.f0 = self.zcensus_faults().unwrap_or(u64::MAX);
+        w.r0 = self.zcensus_reads();
         w.counting = true;
         self.attn_open.set(self.attn_open.get() | ATTN_COUNTING);
         (w.c0, w.t0) = zstamp();

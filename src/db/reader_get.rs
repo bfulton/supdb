@@ -1512,7 +1512,7 @@ impl Reader {
         f: &mut F,
     ) -> Result<usize> {
         if self.zc(seg).is_some() {
-            whole_run(self.part_scan_z(seg, rank, n, f)?, n)
+            whole_run(seg, self.part_scan_z(seg, rank, n, f)?, n)
         } else {
             self.raw_run(seg, rank, n, f)
         }
@@ -1528,7 +1528,7 @@ impl Reader {
         f: &mut F,
     ) -> Result<usize> {
         seg.hot_scan(n);
-        whole_run(self.raw_scan(seg, rank, n, f)?, n)
+        whole_run(seg, self.raw_scan(seg, rank, n, f)?, n)
     }
 
     /// A walk of `n` of the partition's raw records from `rank`, with its
@@ -3245,9 +3245,7 @@ impl Reader {
         self.shared
             .snap_lean_builds
             .fetch_add(1, AtomicOrdering::Relaxed);
-        let mut snap = Snapshot::empty_of(mem);
-        snap.ents = Snapshot::ordered(&snap.arena, mem, 0..n)?.into();
-        Ok(snap)
+        Snapshot::first_of(mem, n)
     }
 
     /// The keys from `from` on, in key order, at most `limit` of them, each

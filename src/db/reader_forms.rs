@@ -2623,8 +2623,10 @@ impl Reader {
     /// held to.
     #[cfg(debug_assertions)]
     fn unsealed_of(&self, st: &State) -> std::io::Result<Snapshot> {
-        let live = self.build_over(Some((&st.mem, st.mem.len())), None, 0)?;
-        let base = |f| self.build_over(None, Some(f), 0).map(std::sync::Arc::new);
+        let live = Snapshot::first_of(&st.mem, st.mem.len())?;
+        let base = |f: &MemTable| {
+            Snapshot::first_of(f, f.len()).map(|s| std::sync::Arc::new(s.of_frozen()))
+        };
         let bases = st
             .frozen
             .iter()

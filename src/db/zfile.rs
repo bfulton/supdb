@@ -2871,12 +2871,12 @@ pub(super) fn system_pages(pages: &std::ops::Range<usize>, unit: usize) -> usize
 /// A test's: an ask made of a form file (`ZFile::ask_next`): the file, the
 /// pages asked for, and the pages of it that had been read by then.
 #[cfg(test)]
-pub(super) type Asked = (usize, std::ops::Range<usize>, Vec<usize>);
+pub(super) type AskMade = (usize, std::ops::Range<usize>, Vec<usize>);
 
 #[cfg(test)]
 thread_local! {
     /// A test's: every ask this thread made.
-    pub(super) static ASKED: RefCell<Vec<Asked>> = const { RefCell::new(Vec::new()) };
+    pub(super) static ASKED: RefCell<Vec<AskMade>> = const { RefCell::new(Vec::new()) };
 }
 
 /// The memo's slots, its cap on the decoded bytes it holds, and the
@@ -3500,10 +3500,6 @@ impl Memo {
             index,
             tag,
         };
-        match self.keys.get_mut(i) {
-            Some(k) => *k = at,
-            None => self.first_key(i, at),
-        }
     }
 
     /// The key table made at the first key, where the memo's memory has room
@@ -15396,7 +15392,7 @@ mod tests {
         // Four of the most a memo may hold, in groups of a slot's bytes.
         const GROUP: usize = ZMEMO_BYTES / ZMEMO_SLOTS;
         let room = MemoRoom::of(4 * ZMEMO_BYTES);
-        let make = || Memo::within(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(&room));
+        let make = || Memo::in_room(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(&room));
         let fill = |m: &mut Memo, pages: std::ops::Range<u32>| {
             for page in pages {
                 let group = Arc::new(GroupBuf::new());
@@ -15417,7 +15413,7 @@ mod tests {
             assert_eq!(sizes(m), most, "a quarter of the room is a whole memo");
         }
         assert_eq!(room.users.load(Ordering::Relaxed), 4);
-        assert!(memos[0].bytes > ZMEMO_BYTES / 2, "the premise: filled");
+        assert!(memos[0].bytes.total() > ZMEMO_BYTES / 2, "the premise: filled");
         // A fifth: the first is fitted at its next put, and what it held is
         // gone with the slots it was in.
         memos[4].admit(1, 0, 0);
@@ -15425,7 +15421,7 @@ mod tests {
         assert_eq!((memos[0].n, memos[0].cap), (most.0, most.1), "not before");
         fill(&mut memos[0], 9_000..9_001);
         assert_eq!((memos[0].n, memos[0].cap), (most.0 >> 1, most.1 >> 1));
-        assert_eq!(memos[0].bytes, GROUP, "emptied, and the group put");
+        assert_eq!(memos[0].bytes.total(), GROUP, "emptied, and the group put");
         assert!(memos[0].holds(1, 9_000, 0, true));
         assert_eq!(memos[0].key_at(1, 9_000 << 40), Some((9_000, 0, 0)));
         // All of them: a sixty-fourth of the room each, and no more together
@@ -15438,15 +15434,15 @@ mod tests {
         }
         for m in &memos {
             assert_eq!(sizes(m), halved(4));
-            assert!(m.bytes <= m.cap && m.bytes > m.cap / 2, "{}", m.bytes);
+            assert!(m.bytes.total() <= m.cap && m.bytes.total() > m.cap / 2, "{}", m.bytes.total());
         }
-        assert!(memos.iter().map(|m| m.bytes).sum::<usize>() <= 4 * ZMEMO_BYTES);
+        assert!(memos.iter().map(|m| m.bytes.total()).sum::<usize>() <= 4 * ZMEMO_BYTES);
         // One fewer gives nobody more, nor the same one back less: what a
         // larger share takes is a fifth fewer than have it.
         memos.truncate(32);
         fill(&mut memos[0], 0..1);
         assert_eq!(sizes(&memos[0]), halved(4), "a share twice the size, just");
-        assert!(memos[0].bytes > GROUP, "and nothing emptied");
+        assert!(memos[0].bytes.total() > GROUP, "and nothing emptied");
         memos.truncate(25);
         fill(&mut memos[0], 0..1);
         assert_eq!(memos[0].halved, 3, "and with a quarter more of them");
@@ -15459,7 +15455,7 @@ mod tests {
         // One that comes and goes beside a few takes of each once, and not
         // every time.
         let room = MemoRoom::of(2 * ZMEMO_BYTES);
-        let make = || Memo::within(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(&room));
+        let make = || Memo::in_room(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(&room));
         let (mut a, mut b) = (make(), make());
         fill(&mut a, 0..100);
         fill(&mut b, 0..100);
@@ -15476,7 +15472,7 @@ mod tests {
             if round == 0 {
                 fill(&mut a, 0..100);
             }
-            assert!(a.bytes >= 100 * GROUP, "round {round}: emptied again");
+            assert!(a.bytes.total() >= 100 * GROUP, "round {round}: emptied again");
         }
         drop(b);
         fill(&mut a, 0..1);
@@ -15497,7 +15493,7 @@ mod tests {
             put(&mut a, page);
         }
         assert_eq!((a.halved, a.slots.len()), (1, ZMEMO_SLOTS / 2));
-        assert!(a.bytes <= a.cap && a.bytes > a.cap / 2, "{}", a.bytes);
+        assert!(a.bytes.total() <= a.cap && a.bytes.total() > a.cap / 2, "{}", a.bytes.total());
         // However many there are, a memo is no smaller than the least.
         assert_eq!(ZMEMO_BYTES >> room.halvings(1 << 40), ZMEMO_SHARE_LEAST);
         assert_eq!(MemoRoom::of(0).halvings(1), room.halvings(1 << 40));
@@ -15512,13 +15508,13 @@ mod tests {
         let cell = memo_cell_bytes(ZGROUP_BYTES).expect("a cell for the shipped cut");
         for slab in [0, cell] {
             let room = MemoRoom::of(ZMEMO_BYTES);
-            let mut m = Memo::within(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(&room));
+            let mut m = Memo::in_room(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(&room));
             m.slab_cell = slab;
             let group = Arc::new(m.take_free());
             assert_eq!(group.is_cell(), slab != 0);
             m.put(1, 0, 0, true, group, 100, 0, 1);
             let (held, ..) = m.get(1, 0, 0, true).expect("just put");
-            let mut other = Memo::within(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(&room));
+            let mut other = Memo::in_room(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(&room));
             other.admit(1, 0, 0);
             let group = Arc::new(m.take_free());
             m.put(1, 1, 0, true, group, 100, 0, 1);
@@ -15538,7 +15534,7 @@ mod tests {
     #[test]
     fn a_memo_fitted_lets_the_slab_it_had_go() {
         let room = MemoRoom::of(ZMEMO_BYTES);
-        let mut m = Memo::within(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(&room));
+        let mut m = Memo::in_room(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(&room));
         m.slab_cell = memo_cell_bytes(ZGROUP_BYTES).expect("a cell for the shipped cut");
         let decode = |m: &mut Memo| {
             let group = Arc::new(m.take_free());
@@ -15553,7 +15549,7 @@ mod tests {
         );
         let mapped = m.slab.as_ref().expect("made for the first").watch();
         let group = decode(&mut m);
-        let mut other = Memo::within(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(&room));
+        let mut other = Memo::in_room(ZMEMO_SLOTS, ZMEMO_BYTES, Arc::clone(&room));
         other.admit(1, 0, 0);
         m.put(1, 1, 0, true, group, 100, 0, 1);
         assert!(!mapped(), "a group in a cell of the slab it left is kept");
@@ -15891,7 +15887,7 @@ mod tests {
         const MB: u64 = 1 << 20;
         let own = Arc::new(StoreBytes::default());
         let held = || own.memos.load(Ordering::Relaxed);
-        let memo = || ZMemo::sized(ZMEMO_BYTES).within(Some(own.clone()));
+        let memo = || ZMemo::new().within(Some(own.clone()));
         // `n` groups read twice each and put as a decode puts them, and the
         // memo's bytes as they came to be.
         let fill = |z: &ZMemo, n: u32| {
