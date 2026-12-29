@@ -81,7 +81,8 @@ impl Maint {
     /// the ranges with the most pieces first and up to the bytes a gather takes
     /// (`GATHER_PART`). A range with neither is left for a later plan. All of
     /// `due` is worth it where a piece is cut at no partition's fences, since
-    /// only a merge into partitions cuts it.
+    /// only a merge into partitions cuts it, and at a trigger of one, which
+    /// asks for ranges no piece stands over.
     pub(super) fn thin_out(&self, due: Vec<Fence>, trigger: usize) -> Parted {
         let share = self.opts.gather_share();
         let st = self.state();
@@ -91,7 +92,7 @@ impl Maint {
             gathers: Vec::new(),
             gathers_most: 0,
         };
-        if share == 0 || !st.l0_aligned {
+        if share == 0 || trigger < 2 || !st.l0_aligned {
             out.worth = due;
             return out;
         }
@@ -114,7 +115,7 @@ impl Maint {
                 continue;
             }
             let n = gather_run(over.iter().rev().map(|s| s.data));
-            if n < trigger.max(2) {
+            if n < trigger {
                 continue;
             }
             let taken = &over[over.len() - n..];

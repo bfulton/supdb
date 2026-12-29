@@ -62,7 +62,7 @@ literal	src/db/zfile.rs	budget_from	4	/proc meminfo, cgroup, mountinfo and statu
 # Threads, until S1.
 thread	src/bytes.rs	*	4	the store's threads are made here by the system's call: the thread's handle to wake it by, and what its join answers (S1: pin::)
 thread	src/crypt.rs	*	1	a reader sleeps while another thread fills its chunk from a slow source (S1: pin::)
-thread	src/db.rs	*	72	the engine's threads, waits and sleeps (S1: pin::)
+thread	src/db.rs	*	71	the engine's threads, waits and sleeps (S1: pin::)
 thread	src/db/loom_models.rs	*	7	the upkeep thread and whoever waits for it, as the models of the lend make them: loom's threads, in the loom build alone
 thread	src/db/pager.rs	*	7	the cache's evictor and the waits for it (R1 lets the pager spawn and wait)
 thread	src/db/vault.rs	*	2	the door reads the name of the thread at it, under debug assertions, to ask a store's thread for its count; and a writer of the marker sleeps between its tries of the directory's lock
@@ -86,7 +86,7 @@ cfgout	src/db.rs	prefetch_lines	1	not x86_64: no prefetch
 cfgout	src/db/zfile.rs	<file>	2	not Linux: drop_behind and ask_ahead do nothing
 cfgout	src/db/zfile.rs	ask_file	1	not Linux: nothing asked
 cfgout	src/db/zfile.rs	drop_written_range	1	not Linux: nothing dropped
-cfgout	src/db/zfile.rs	major_faults_of	1	not Linux: no count of faults
+cfgout	src/db/zfile.rs	reads_of	1	not Linux: no count of faults
 cfgout	src/db/zfile.rs	read_budget	1	not Linux: the machine's memory (blocks::machine_memory), or none
 cfgout	src/db/zfile.rs	swap_ahead	1	not Linux: nothing swapped
 cfgout	src/db/zlz4.rs	fast_turn	1	not x86_64: the wide decodes' arm falls to the flat loop

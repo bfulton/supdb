@@ -346,30 +346,32 @@ pub(super) fn merge_dir_sync(counts: Option<&Shared>, dir_held: &mut vault::Held
     dir_held.sync()
 }
 
-/// A test's hold before a merge reads anything (`Db::hold_merge_start`):
-/// its inputs are named already. In a store that was crashed the hold
-/// stands (`Life::held`).
-pub(super) fn merge_start_hold(held: &Shared) {
-    while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0 {
-        held.life
-            .held_while(|| held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0);
+/// The wait of a merge's thread while a test holds it at `bit` of
+/// `Shared::merge_hold`. In a store that was crashed the hold stands
+/// (`Life::held`).
+pub(super) fn merge_held(held: &Shared, bit: u8) {
+    let on = || held.merge_hold.load(AtomicOrdering::Acquire) & bit != 0;
+    while on() {
+        held.life.held_while(on);
         std::thread::park_timeout(MAINT_LAND_POLL);
     }
+}
+
+/// A test's hold before a merge reads anything (`Db::hold_merge_start`):
+/// its inputs are named already.
+pub(super) fn merge_start_hold(held: &Shared) {
+    merge_held(held, MERGE_HOLD_START);
 }
 
 /// A test's hold before a merge's landing (`Db::hold_merge_landing`), its
 /// outputs written and their directory fsynced.
 pub(super) fn merge_landing_hold(held: &Shared) {
-    let on = || held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0;
-    if !on() {
+    if held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING == 0 {
         return;
     }
     held.merge_hold
         .fetch_or(MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
-    while on() {
-        held.life.held_while(on);
-        std::thread::park_timeout(MAINT_LAND_POLL);
-    }
+    merge_held(held, MERGE_HOLD_LANDING);
     held.merge_hold
         .fetch_and(!MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
 }

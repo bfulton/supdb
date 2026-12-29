@@ -339,10 +339,11 @@ src/db.rs	a_merge_writing_an_envelope_holds_nothing_of_the_cache	crypt	test	2	st
 src/db.rs	a_merge_writing_an_envelope_holds_nothing_of_the_cache	envelope	test	4	stays	cipher_looks: a merge parked at its output's envelope, the cache read through its own handle while it stands there
 src/db.rs	a_merge_writing_an_envelope_holds_nothing_of_the_cache	pager	test	7	stays	cipher_looks: a merge parked at its output's envelope, the cache read through its own handle while it stands there
 src/db.rs	a_merge_writing_an_envelope_holds_nothing_of_the_cache	vault::tests	test	4	stays	cipher_looks: a merge parked at its output's envelope, the cache read through its own handle while it stands there
-src/db.rs	a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they_wrote	cipher	test	5	stays	cipher_looks: a merge and a seal parked at an envelope while the directory is marked failed, each held to hearing of it through its own handle on the directory
-src/db.rs	a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they_wrote	crypt	test	2	stays	cipher_looks: a merge and a seal parked at an envelope while the directory is marked failed, each held to hearing of it through its own handle on the directory
-src/db.rs	a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they_wrote	envelope	test	3	stays	cipher_looks: a merge and a seal parked at an envelope while the directory is marked failed, each held to hearing of it through its own handle on the directory
-src/db.rs	a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they_wrote	vault::tests	test	5	stays	cipher_looks: a merge and a seal parked at an envelope while the directory is marked failed, each held to hearing of it through its own handle on the directory
+src/db.rs	a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they_wrote	cipher	test	1	stays	cipher_looks: a merge and a seal parked at an envelope while the directory is marked failed, each held to hearing of it through its own handle on the directory
+src/db.rs	a_merge_and_a_seal_hear	cipher	test	4	stays	cipher_looks: a merge and a seal parked at an envelope while the directory is marked failed, each held to hearing of it through its own handle on the directory
+src/db.rs	a_merge_and_a_seal_hear	crypt	test	2	stays	cipher_looks: a merge and a seal parked at an envelope while the directory is marked failed, each held to hearing of it through its own handle on the directory
+src/db.rs	a_merge_and_a_seal_hear	envelope	test	3	stays	cipher_looks: a merge and a seal parked at an envelope while the directory is marked failed, each held to hearing of it through its own handle on the directory
+src/db.rs	a_merge_and_a_seal_hear	vault::tests	test	5	stays	cipher_looks: a merge and a seal parked at an envelope while the directory is marked failed, each held to hearing of it through its own handle on the directory
 src/db.rs	a_page_that_hands_nothing_ends_every_walk_under_a_cipher	cipher	test	4	stays	cipher_looks: the walks of a store under a cipher that rest between pages, over a page that hands nothing over
 src/db.rs	a_page_that_hands_nothing_ends_every_walk_under_a_cipher	crypt	test	2	stays	cipher_looks: the walks of a store under a cipher that rest between pages, over a page that hands nothing over
 src/db.rs	a_page_that_hands_nothing_ends_every_walk_under_a_cipher	vault::tests	test	1	stays	cipher_looks: the walks of a store under a cipher that rest between pages, over a page that hands nothing over
@@ -798,6 +799,14 @@ src/db.rs	the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache	c
 src/db.rs	the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache	vault::tests	test	1	stays	the writer's own waits for the upkeep it lent, over a store under a cipher
 src/db.rs	ordered_keys	MergeRest/NoRest	code	1	stays	a merge's walk from the count of inputs at which it keeps them in the order of their keys rests as the walk it takes over from
 src/db.rs	ordered_ranks	MergeRest/NoRest	code	1	stays	a merge's walk from the count of inputs at which it keeps them in the order of their keys rests as the walk it takes over from
+src/db.rs	GatherJob::names	MergeRest/NoRest	code	1	R4	R: MergeRest
+src/db.rs	GatherJob::names	vault::check	code	1	S6	a merge of pieces with each other, on a thread of its own as a merge into partitions is: an input that did not read as it was written is refused before the outputs are named (compact_run)
+src/db.rs	GatherJob::names	vault::persist	code	1	S6	a merge of pieces with each other, on a thread of its own as a merge into partitions is: its outputs, their names and their directory made durable together (compact_run)
+src/db.rs	GatherJob::names	vault::persist_one	code	1	S6	a merge of pieces with each other, on a thread of its own as a merge into partitions is: each output as it is written, so that no more than one range's is held in memory
+src/db.rs	GatherJob::one	MergeRest/NoRest	code	1	R4	R: MergeRest
+src/db.rs	GatherJob::one	vault::expect	code	1	S6	a merge's output said to the store's cache where it is opened (vault::expect); the door's call, nothing for a plain store
+src/db.rs	GatherJob::run	MergeRest/NoRest	code	1	R4	the hold picks MergeRest: the lease
+src/db.rs	GatherJob::run	vault::hold	code	1	S6	the merge's hold of the cache its inputs are read through (compact_job)
 src/db.rs	GivesBack::<item>	MergeRest/NoRest	test	1	stays	a test's rest of a merge's walk, which has the cache give back all it can as the hold is let go
 src/db.rs	the_two_walks_by_the_clock	MergeRest/NoRest	test	1	stays	the measurement of a merge's two walks, in the clear and under a cipher
 src/db.rs	a_walk_goes_on_past_what_its_hold_let_go_of	cipher	test	4	stays	a merge's walk under a cipher asks again for the keys it holds across what lets go of its hold
@@ -836,3 +845,6 @@ src/db.rs	wal_place_may_be	sealed log/manifest	code	1	S6	a place a slot says is 
 src/db.rs	a_walk_that_joins_inputs_at_their_first_key_is_the_walk_over_every_input	vault::leave_unsynced	test	1	stays	the test counts reads, forms or a walk's order over hundreds of small files and reads nothing a crash leaves: it names its store's directory to the door, whose syncs there answer Ok
 src/db.rs	empty	vault::leave_unsynced	test	1	stays	the test counts reads, forms or a walk's order over hundreds of small files and reads nothing a crash leaves: it names its store's directory to the door, whose syncs there answer Ok
 src/db.rs	fixture	vault::leave_unsynced	test	1	stays	the test counts reads, forms or a walk's order over hundreds of small files and reads nothing a crash leaves: it names its store's directory to the door, whose syncs there answer Ok
+src/db.rs	stores	cipher	test	3	stays	the model test of a gather reads the same writes from a store in the clear, in one file and under a cipher
+src/db.rs	stores	crypt	test	2	stays	the model test of a gather reads the same writes from a store in the clear, in one file and under a cipher
+src/db.rs	stores	vault::tests	test	1	stays	the model test of a gather reads the same writes from a store in the clear, in one file and under a cipher

@@ -7772,7 +7772,7 @@ fn the_coverage_run_is_the_test_groups_with_the_cipher() {
     let from = (check.iter().position(|l| l == "fuzz_ranges() {")).expect("fuzz_ranges");
     let len = (check[from..].iter().position(|l| l == "}")).expect("its end");
     let test = of(&check[from..from + len], "fuzz_seeds fuzz_range ");
-    assert_eq!(test.len(), 4, "{test:?}");
+    assert_eq!(test.len(), 5, "{test:?}");
     assert_eq!(of(&cover, "range "), test);
 }
 

@@ -9,7 +9,7 @@ type Model = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
 const KEYS: u32 = 4000;
 
 fn scratch(name: &str) -> PathBuf {
-    let d = std::env::temp_dir().join(format!("supdb-next-gather-{name}-{}", std::process::id()));
+    let d = crate::scratch::path(&format!("gather-{name}"));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
@@ -587,6 +587,27 @@ fn a_store_deleted_a_little_at_a_time_gives_back_its_room() {
     assert!(db.seal_waits().gathers > 0, "premise: thin at first");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Where every piece makes its range due, each goes into its partition,
+/// however little it holds: no other stands to merge it with.
+#[test]
+fn a_trigger_of_one_leaves_no_piece_over_a_partition() {
+    let d = scratch("trigger-one");
+    let one = Options {
+        l0_trigger: 1,
+        ..opts()
+    };
+    let (mut db, mut model) = store(&d, one);
+    for round in 1..4u32 {
+        write_one(&mut db, &mut model, 7 * round, round, 0);
+        landed(&mut db);
+        assert_eq!(db.levels().1, 0, "round {round}: pieces");
+    }
+    assert_eq!(db.seal_waits().gathers, 0);
+    holds(&db.reader().unwrap(), &model, "at the end");
+    drop(db);
+    std::fs::remove_dir_all(&d).unwrap();
 }
 
 /// What a plan takes, of a store no plan merges.

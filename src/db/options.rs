@@ -405,8 +405,10 @@ pub struct Options {
     /// to hold near a small budget states `partition_bytes` as a share of it.
     pub memory_budget: Option<u64>,
     /// How many overlapping level-0 segments a range takes before a
-    /// partitioning merge, 4 by default. Fewer are merged where the deletes
-    /// in them come to a quarter of the range's keys.
+    /// merge, 4 by default: into its partition, or with each other while they
+    /// hold less than a quarter of it, which 1 does not leave them to. Fewer
+    /// are merged where the deletes in them come to a quarter of the range's
+    /// keys.
     pub l0_trigger: usize,
     /// The measurement instrument: false keeps every segment in the
     /// unrouted L0 fan, which is milestone 3's behaviour exactly.

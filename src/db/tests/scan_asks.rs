@@ -65,7 +65,7 @@ impl Watched {
     /// `db` with `load` run over it and its partitions' form files built, in
     /// the form `opts` names.
     fn new(name: String, opts: Options, apart: bool, load: impl FnOnce(&mut Watched)) -> Watched {
-        let dir = std::env::temp_dir().join(format!("supdb-next-{name}-{}", std::process::id()));
+        let dir = crate::scratch::path(&name);
         let _ = std::fs::remove_dir_all(&dir);
         let stride = opts.zpages_stride;
         let opts = Options {
@@ -671,7 +671,7 @@ fn a_scan_whose_form_file_goes_out_of_service_reads_on_and_asks_no_more() {
 #[cfg(all(target_os = "linux", not(supdb_emulated)))]
 #[test]
 fn a_raw_partitions_asks_count_for_the_census_and_its_pieces_do_not() {
-    let dir = std::env::temp_dir().join(format!("supdb-next-asks-raw-{}", std::process::id()));
+    let dir = crate::scratch::path("asks-raw");
     let _ = std::fs::remove_dir_all(&dir);
     let opts = || Options {
         zpages: ZPages::Off,

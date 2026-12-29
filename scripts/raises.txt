@@ -904,3 +904,13 @@ tests/data/couplings.txt	src/db.rs vault::tests test	62	63	the test of a rotatio
 tests/data/sleeps.txt	tests/trims.rs a_cache_that_sheds_forms_gives_the_allocator_back_its_pages	0	1	moved from tests/db.rs, whose row goes: the arms that must not trim are waited out, since no count stands for an ask never made
 tests/data/door.txt	thread src/bytes.rs *	0	4	a store's thread is made by the system's call (bytes::start_thread), whose handle stands in place of the standard library's: the engine's own count falls by 22
 tests/data/couplings.txt	src/db.rs vault::check code	4	5	a merge's failed input asks the cache for its failure before it is called damaged (input_failed), as a segment's failed open does
+tests/data/door.txt	cfgout src/db/zfile.rs reads_of	0	1	not Linux: the arm of major_faults_of, whose line is gone
+tests/data/couplings.txt	src/db.rs MergeRest/NoRest code	14	17	a merge of pieces with each other rests in its walk as a merge into partitions does: the hold picks the rest once (GatherJob::run), and the walk is compiled for each
+tests/data/couplings.txt	src/db.rs vault::check code	5	6	a merge of pieces with each other writes, names and syncs its outputs as a merge into partitions does, through the same door: its inputs are checked before the outputs are named
+tests/data/couplings.txt	src/db.rs vault::expect code	2	3	a merge of pieces with each other writes, names and syncs its outputs as a merge into partitions does, through the same door: each output is said to the store's cache where it is opened
+tests/data/couplings.txt	src/db.rs vault::hold code	2	3	a merge of pieces with each other writes, names and syncs its outputs as a merge into partitions does, through the same door: its walk holds the cache its inputs are read through
+tests/data/couplings.txt	src/db.rs vault::persist code	3	4	a merge of pieces with each other writes, names and syncs its outputs as a merge into partitions does, through the same door
+tests/data/couplings.txt	src/db.rs vault::persist_one code	1	2	a merge of pieces with each other writes, names and syncs its outputs as a merge into partitions does, through the same door
+tests/data/couplings.txt	src/db.rs cipher test	171	174	the model test of a gather reads the same writes from a store in the clear, in one file and under a cipher
+tests/data/couplings.txt	src/db.rs crypt test	107	109	the model test of a gather reads the same writes from a store in the clear, in one file and under a cipher
+tests/data/couplings.txt	src/db.rs vault::tests test	63	64	the model test of a gather reads the same writes from a store in the clear, in one file and under a cipher

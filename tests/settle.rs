@@ -733,6 +733,8 @@ fn a_sparse_forms_cuts_are_resolved_again_across_its_partitions_rewrite() {
                 upkeep: Upkeep::Inline,
                 scan_block_cache: true,
                 l0_trigger: 2,
+                // Its two pieces hold two keys, and the rewrite is the point.
+                gather_share: 0,
                 rebase_recuts_sparse: recut,
                 ..common::options()
             },

@@ -542,8 +542,7 @@ struct Merging(Option<Db>, PathBuf);
 
 impl Merging {
     fn new(name: &str, direct_ingest: bool) -> Merging {
-        let name = format!("supdb-next-order-{name}-{}", std::process::id());
-        let dir = std::env::temp_dir().join(name);
+        let dir = crate::scratch::path(&format!("order-{name}"));
         let _ = std::fs::remove_dir_all(&dir);
         let opts = Options {
             direct_ingest,
