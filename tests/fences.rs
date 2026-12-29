@@ -1779,8 +1779,9 @@ fn due_ranges_are_each_merged_once_before_any_is_merged_twice() {
 /// scanned and holds a form for every block its pieces overlay leaves the
 /// second range to the seals' plans; one whose store was never scanned, has
 /// no block cache or files none at its commits, has a budget given or its
-/// own bound, has given its forms up for the merge path, or has a point
-/// read near, chains as before.
+/// own bound, has given its forms up for the merge path, or has made as many
+/// point reads as the burst makes writes, chains as before; one that has made
+/// a single point read does not.
 #[test]
 fn a_burst_the_writers_forms_cover_is_not_chained_through() {
     #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1792,7 +1793,10 @@ fn a_burst_the_writers_forms_cover_is_not_chained_through() {
         BudgetGiven,
         BudgetBound,
         FormsOff,
-        /// Covered, and a point read made before the burst.
+        /// Covered, and as many point reads made before the burst as it
+        /// makes writes.
+        PointReads,
+        /// Covered, and one, which the burst's writes soon outnumber.
         PointRead,
         /// A shared live table (`Options::share_on_write`), a handle that
         /// writes alive through the burst: no form is kept over one, so no
@@ -1807,7 +1811,8 @@ fn a_burst_the_writers_forms_cover_is_not_chained_through() {
         (Store::BudgetGiven, 0, 2),
         (Store::BudgetBound, 0, 2),
         (Store::FormsOff, 0, 2),
-        (Store::PointRead, 0, 2),
+        (Store::PointReads, 0, 2),
+        (Store::PointRead, 2, 1),
         (Store::Shared, 0, 2),
     ] {
         let d = scratch(&format!("chain-covered-true-{store:?}"));
@@ -1885,8 +1890,13 @@ fn a_burst_the_writers_forms_cover_is_not_chained_through() {
             scan(&db);
         }
         // A point read probes every piece over its key, forms or none.
-        if store == Store::PointRead {
-            assert_eq!(db.count(&key(7)).unwrap(), 1);
+        let points = match store {
+            Store::PointReads => 1000,
+            Store::PointRead => 1,
+            _ => 0,
+        };
+        for k in 0..points {
+            assert_eq!(db.count(&key(k)).unwrap(), 1);
         }
         // The handle whose write shares the table, held to the test's end
         // and writing through the burst.

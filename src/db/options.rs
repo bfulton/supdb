@@ -1448,8 +1448,8 @@ pub struct Options {
     /// the bound had pushed out, 410-520 ms where the arm with no budget
     /// read it in 30 and LMDB in 23-35. A point read needs the records a
     /// copy does not replace, so the grant waits for a store far from them
-    /// (`Shared::points_far`: none in its life, or two stores' worth of
-    /// writes since the last) and is taken back at the first that comes,
+    /// (`Shared::points_far`: none in its life, or as many writes since the
+    /// last as there were of them) and is taken back at the first that comes,
     /// the budget returning to what it was before the grant. Off, a
     /// test's: the budget binds beside the raw form.
     #[cfg(feature = "testing")]
@@ -1819,6 +1819,21 @@ pub struct Options {
     /// the arm.
     #[doc(hidden)]
     pub held_bursts_lend: bool,
+    /// Under the held log (`SyncPolicy::Explicit`), a run of ordered ingest
+    /// writes its file in whole pieces of `HELD_RUN_PIECE`: a commit's
+    /// records stay in the run's table until their piece is whole, as its
+    /// frames would stay in the log, and what is left of a piece goes to the
+    /// file at a `sync`, where the run closes and where the store is dropped.
+    /// The page cache keeps a file in pages the size of the writes that made
+    /// it, so a run written a commit at a time is read through pages of 4 KiB
+    /// and one written so through pages of 2 MiB, a table entry each, which a
+    /// point read of a store larger than the processor's own tables pays for
+    /// twice (`docs/measurements.md`, "Beside FASTER in memory"). Not a run
+    /// under a cipher, whose file is one of memory until it closes. Off:
+    /// every commit written as it returns, as under `EveryN`;
+    /// `supdb-heldrunout` is the arm.
+    #[doc(hidden)]
+    pub held_runs_whole: bool,
     /// A syncing commit's batch of a burst lent and paced, within this
     /// share of the store's keys in basis points, while the store is in
     /// core: the commit returns, after its fsync, once the upkeep thread
@@ -4546,6 +4561,7 @@ impl Default for Options {
             #[cfg(feature = "testing")]
             upkeep_inline_bursts: true,
             held_bursts_lend: true,
+            held_runs_whole: true,
             upkeep_pace_syncs_bp: 25,
             out_of_core_installed: false,
             scan_timers: false,

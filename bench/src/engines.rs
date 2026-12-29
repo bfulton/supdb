@@ -910,6 +910,10 @@ pub struct Supdb {
     /// under any other policy, where the engine lends them
     /// (`Options::held_bursts_lend` off). `supdb-heldfiles`.
     heldfiles: bool,
+    /// Under the held log, a run of ordered ingest writing each commit to
+    /// its file as it returns, where the engine keeps them for a whole
+    /// write piece (`Options::held_runs_whole` off). `supdb-heldrunout`.
+    heldrunout: bool,
     /// The store's open fixes the process's mmap threshold at 128 KB
     /// (`Options::malloc_mmap_threshold`, refuted), so every buffer of
     /// that size or more is mapped and unmapped at its free.
@@ -1488,6 +1492,10 @@ struct Policy {
     /// under any other policy, where the engine lends them
     /// (`Options::held_bursts_lend` off). `supdb-heldfiles`.
     heldfiles: bool,
+    /// Under the held log, a run of ordered ingest writing each commit to
+    /// its file as it returns, where the engine keeps them for a whole
+    /// write piece (`Options::held_runs_whole` off). `supdb-heldrunout`.
+    heldrunout: bool,
     /// The store's open fixes the process's mmap threshold at 128 KB
     /// (`Options::malloc_mmap_threshold`, refuted), so every buffer of
     /// that size or more is mapped and unmapped at its free.
@@ -1924,6 +1932,7 @@ impl Default for Policy {
             asympin: false,
             inlinemaint: false,
             heldfiles: false,
+            heldrunout: false,
             mmapthr: false,
             nofitshort: false,
             bglow: false,
@@ -4452,6 +4461,7 @@ impl Supdb {
             asympin,
             inlinemaint,
             heldfiles,
+            heldrunout,
             mmapthr,
             nofitshort,
             bglow,
@@ -4634,6 +4644,7 @@ impl Supdb {
             // The upkeep where the arm puts it, or where the engine does.
             upkeep: upkeep.unwrap_or(supdb::Options::default().upkeep),
             held_bursts_lend: !heldfiles,
+            held_runs_whole: !heldrunout,
             malloc_mmap_threshold: if mmapthr { 128 << 10 } else { 0 },
             forms_fit_when_short: !nofitshort,
             background_io: if bglow {
@@ -4975,6 +4986,7 @@ impl Supdb {
             asympin,
             inlinemaint,
             heldfiles,
+            heldrunout,
             mmapthr,
             nofitshort,
             bglow,
@@ -5861,6 +5873,8 @@ impl Engine for Supdb {
                     "supdb-heldnoshare"
                 } else if self.heldfiles {
                     "supdb-heldfiles"
+                } else if self.heldrunout {
+                    "supdb-heldrunout"
                 } else if self.ownhandle {
                     "supdb-heldhandle"
                 } else if self.shared && self.sharedbig && self.sharedcapindex {
@@ -9679,11 +9693,25 @@ fn faster_table(keys: u64) -> u64 {
 
 /// The bytes of FASTER's index for `keys` under a bound, and the least `arm`
 /// takes whatever its index: its two overflow pages and its smallest log,
-/// and as much as that log again for a read cache.
+/// and as much as that log again for a read cache, whose arm takes its index
+/// and a page of its overflow a second time as it syncs (`faster_copy`).
 pub fn faster_least(arm: &str, keys: u64) -> (u64, u64) {
-    let logs = 1 + u64::from(arm == FASTER_CACHED);
-    let least = FASTER_OVERFLOW + logs * (FASTER_HEAD_PAGES + 2) * FASTER_PAGE;
-    (faster_table(keys) * FASTER_BUCKET, least)
+    let index = faster_table(keys) * FASTER_BUCKET;
+    let log = (FASTER_HEAD_PAGES + 2) * FASTER_PAGE;
+    if arm == FASTER_CACHED {
+        return (2 * index, FASTER_OVERFLOW + 2 * log + FASTER_OVERFLOW / 2);
+    }
+    (index, FASTER_OVERFLOW + log)
+}
+
+/// What a checkpoint of a store with a read cache holds while it writes: a
+/// copy of the index's `table` buckets, and one of each page of overflow
+/// buckets in use, the first of its two at an index of a bucket to two or three
+/// keys. FASTER takes the cache's addresses out of the copies
+/// (`InternalHashTable::Checkpoint`, `MallocFixedPageSize::Checkpoint`); with
+/// no cache it writes the index from where it stands.
+fn faster_copy(table: u64) -> u64 {
+    table * FASTER_BUCKET + FASTER_OVERFLOW / 2
 }
 
 /// FASTER's sizes for a store of `keys` keys: its hash index's buckets, the
@@ -9744,19 +9772,22 @@ pub fn faster_sizes(keys: u64, bound: Option<u64>) -> Res<(u64, u64, f64)> {
     Ok((table, pages * PAGE, mutable))
 }
 
-/// `faster_sizes`' store with a third of its log's pages given to the read
-/// cache, or the six it takes at the least: the sizes with the log less
-/// them, and the cache's bytes. Refused where the log would be left short of
-/// its own six.
+/// `faster_sizes`' store with the copy a checkpoint takes (`faster_copy`) left
+/// free, and a third of the log's pages then given to the read cache, or the
+/// six it takes at the least: the sizes with the log less them, and the
+/// cache's bytes. Refused where the log would be left short of its own six.
 #[cfg_attr(not(faster), allow(dead_code))]
 fn faster_cache_sizes((table, log, _): (u64, u64, f64)) -> Res<((u64, u64, f64), u64)> {
     let least = FASTER_HEAD_PAGES + 2;
-    let pages = log / FASTER_PAGE;
+    let copy = faster_copy(table);
+    let pages = log.saturating_sub(copy) / FASTER_PAGE;
     let cache = (pages / 3).max(least);
     let left = pages.saturating_sub(cache);
     if left < least {
         return Err(format!(
-            "FASTER's {pages} log pages leave none for a read cache of {cache}"
+            "FASTER's {pages} log pages, the {} MiB its checkpoint copies left free, leave none \
+             for a read cache of {cache}",
+            copy >> 20
         ));
     }
     let mutable = 0.9f64.min(((left - FASTER_HEAD_PAGES) as f64 + 0.5) / left as f64);
@@ -10866,6 +10897,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-heldnoshare"
         | "supdb-heldhandle"
         | "supdb-heldfiles"
+        | "supdb-heldrunout"
         | "proto-shared"
         | "faster"
         | "faster-readcache"
@@ -11373,6 +11405,25 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
                         held: true,
                         noframes: true,
                         heldfiles: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        // The roster's arm with each commit of a run of ordered ingest
+        // written to the run's file as it returns, as under any policy that
+        // is not the held log (`Options::held_runs_whole` off).
+        "supdb-heldrunout" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        partition: false,
+                        durable: false,
+                        held: true,
+                        noframes: true,
+                        heldrunout: true,
                         ..Policy::default()
                     },
                 )
@@ -13680,17 +13731,28 @@ mod tests {
         // A bound with no room for six pages beside the index is refused.
         assert!(faster_sizes(10_000_000, Some(400 * MIB)).is_err());
         assert!(faster_sizes(1_000_000, Some(200 * MIB)).is_err());
-        // Of the same memory, a third of the log's to the read cache, or the
-        // six pages it takes at the least, and none taken from the rest.
-        for (bound, left, cache) in [(1024 * MIB, 10, 6), (1280 * MIB, 16, 7)] {
-            let whole = faster_sizes(10_000_000, Some(bound)).unwrap();
+        // Of the same memory, the copy its checkpoint makes of the index and
+        // of a page of its overflow is left free, and a third of the rest of
+        // the log's is the read cache's, or the six pages it takes at the
+        // least, none of it taken from the eighth.
+        for (keys, bound, left, cache) in [
+            (10_000_000, 1280 * MIB, 7, 6),
+            (3_000_000, 1024 * MIB, 12, 6),
+            (3_000_000, 1280 * MIB, 17, 8),
+        ] {
+            let whole = faster_sizes(keys, Some(bound)).unwrap();
             let ((t, log, f), c) = faster_cache_sizes(whole).unwrap();
-            assert_eq!((t, log + c), (whole.0, whole.1), "{bound}");
+            assert_eq!(t, whole.0, "{bound}");
             assert_eq!((log, c), (left * 32 * MIB, cache * 32 * MIB), "{bound}");
             assert_eq!((f * left as f64) as u64, left - 4, "{bound}");
+            let copied = t * 64 + 64 * MIB;
+            let took = t * 64 + 128 * MIB + log + c + copied + bound / 8;
+            assert!(took <= bound && bound - took < 64 * MIB, "{keys}: {took}");
         }
-        let small = faster_sizes(10_000_000, Some(768 * MIB)).unwrap();
-        assert!(faster_cache_sizes(small).is_err());
+        for bound in [768 * MIB, 1024 * MIB] {
+            let small = faster_sizes(10_000_000, Some(bound)).unwrap();
+            assert!(faster_cache_sizes(small).is_err(), "{bound}");
+        }
     }
 
     /// An engine says of a key whether it holds a value, wherever its get
@@ -16960,6 +17022,11 @@ mod tests {
         let why = no_room("faster-readcache", &rungs[1..], between).unwrap();
         assert!(why.contains("leave none for a read cache"), "{why}");
         assert_eq!(no_room("faster-readcache", &rungs, five), None);
+        let gib = Some(1 << 30);
+        assert_eq!(no_room("faster-readcache", &rungs[..1], gib), None);
+        let why = no_room("faster-readcache", &rungs, gib).unwrap();
+        assert!(why.starts_with("at 10000000 keys"), "{why}");
+        assert!(why.contains("the 320 MiB its checkpoint copies"), "{why}");
         assert_eq!(no_room("faster-readcache", &rungs, None), None);
     }
 

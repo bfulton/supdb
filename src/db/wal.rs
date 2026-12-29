@@ -4406,7 +4406,20 @@ pub(super) struct Direct {
     /// may be the first to hear of a failed writeback. `None` for a logged
     /// run, whose file is a memory file and never loose.
     pub(super) watch: Option<vault::Watch>,
+    /// Whether a commit leaves its records in the table until their write
+    /// piece is whole (`Options::held_runs_whole`): what stands between the
+    /// file's end and the last commit's marker is written by `Db::run_tail_out`.
+    pub(super) whole: bool,
+    /// Of such a run, where the last commit that answered `Ok` ends in the
+    /// table's record stream: what of a batch whose commit failed the writer
+    /// holds is past it (`Db::run_commit_failed`).
+    pub(super) kept_to: usize,
 }
+
+/// The least write piece of a run whose commits wait for one
+/// (`Options::held_runs_whole`): the page the processor maps with one entry of
+/// its second level.
+pub(super) const HELD_RUN_PIECE: usize = 2 << 20;
 
 /// The file made ahead for the next run of ordered ingest
 /// (`Options::run_spare`), by the segment id reserved for that run. The

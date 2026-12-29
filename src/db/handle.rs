@@ -1493,11 +1493,10 @@ pub struct Db {
     /// writes committed since it last moved.
     pub(super) upkeep_log: (u64, usize),
     /// The live table and its committed log at the last look for point
-    /// reads, the count of them then, and the writes since it last moved
+    /// reads, and how long the store reads as near them
     /// (`Db::points_far_now`).
     pub(super) points_log: (u64, usize),
-    pub(super) points_seen: u64,
-    pub(super) since_point: u64,
+    pub(super) points_near: PointsNear,
     pub(super) upkeep_life: u64,
     pub(super) upkeep_since_scan: u64,
     pub(super) unscanned: Unscanned,

@@ -2260,6 +2260,15 @@ impl Db {
         self.run_fault(RUN_FAULT_WRITE);
     }
 
+    /// A test's: the next two writes of the direct run's file (as
+    /// `fail_next_run_write` names it) fail having written nothing: the
+    /// second is the one the first's failure is answered by.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn fail_next_two_run_writes(&mut self) {
+        self.run_fault(RUN_FAULT_TWICE);
+    }
+
     /// A test's: the next write of the direct run's file (as
     /// `fail_next_run_write` names it) writes half of its first part and
     /// then fails, as a short write and an error would.

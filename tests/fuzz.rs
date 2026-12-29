@@ -680,6 +680,10 @@ struct Cfg {
     /// (`Options::held_bursts_lend` off): in a quarter of the seeds under
     /// `ZFUZZ_OPTVARY`, the side generator's next draw.
     held_files: bool,
+    /// A held log's run writing each commit to its file as it returns
+    /// (`Options::held_runs_whole` off): in a quarter of the seeds under
+    /// `ZFUZZ_OPTVARY`, from a generator of its own.
+    held_run_out: bool,
     /// A settle's conversion that leaves the fill no walk
     /// (`Options::settle_convert_fills` off): in a quarter of the seeds
     /// under `ZFUZZ_OPTVARY`, the side generator's draw after those.
@@ -1222,6 +1226,7 @@ fn pick_cfg(rng: &mut Rng, want_cache: bool) -> Cfg {
         identity_keys: !(vary && identity_blob),
         copy_packed: !vary || copy_packed,
         held_files: vary && held_files,
+        held_run_out: vary && Rng::new(rng.0 ^ 0x5791_DE57_0000_0005).chance(25),
         settle_quiet: vary && settle_quiet,
         // A generator of its own, as `stride`'s, so that no draw moves.
         flush_partitions: !(vary && Rng::new(rng.0 ^ 0x5791_DE57_0000_0003).chance(25)),
@@ -1382,6 +1387,7 @@ fn opts_z(c: &Cfg) -> Options {
     // from what its directory holds.
     o = with_cipher(o);
     o.held_bursts_lend = !c.held_files;
+    o.held_runs_whole = !c.held_run_out;
     o.settle_convert_fills = !c.settle_quiet;
     // Last, over whatever the flags set: the overwrite and what it needs.
     if c.in_place {

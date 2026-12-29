@@ -10805,6 +10805,11 @@ fn a_scanned_stores_cache_takes_the_raw_records_place() {
             if case == Case::HandleBefore {
                 let h = db.reader().unwrap();
                 assert_eq!(h.count(b"key-02999").unwrap(), 1);
+            } else if case == Case::WriterBefore {
+                // As many as the writes below, which they stay near through.
+                for k in 0..480u32 {
+                    assert_eq!(db.count(key(2000 + k).as_bytes()).unwrap(), 1);
+                }
             } else {
                 assert_eq!(db.count(b"key-02999").unwrap(), 1);
             }
@@ -11005,13 +11010,18 @@ fn the_records_place_holds_no_copy_of_a_served_partition() {
     );
 }
 
-/// Point reads are near from the first, the writer's or a handle's, until
-/// two stores' worth of writes have come since the last
-/// (`Db::points_far`), as scans are read; a scan brings none near.
+/// Point reads are near from the first, the writer's or a handle's
+/// (`Db::points_far`). The writer's stay near until as many writes have come
+/// since the last as there were of them, a sixteenth of the store at the
+/// least; a handle's, which says that it read and not how often, for two
+/// stores' worth. A scan brings none near.
 #[test]
-fn point_reads_are_near_until_two_stores_of_writes_since_the_last() {
-    for handle in [false, true] {
-        let d = scratch(&format!("points-far-{handle}"));
+fn point_reads_are_near_until_the_writes_since_outnumber_them() {
+    // The point reads, and the writes they stay near for after the commit
+    // that finds them.
+    for (handle, reads, near) in [(false, 1u32, 50), (false, 400, 400), (true, 1, 2000)] {
+        let name = format!("handle {handle}, {reads} reads");
+        let d = scratch(&format!("points-far-{handle}-{reads}"));
         let mut db = Db::create(
             &d,
             Options {
@@ -11033,38 +11043,39 @@ fn point_reads_are_near_until_two_stores_of_writes_since_the_last() {
         db.append(&key(1), b"w");
         db.commit().unwrap();
         assert!(db.points_far(), "a scan is no point read");
-        if handle {
-            let h = db.reader().unwrap();
-            assert_eq!(h.count(&key(3)).unwrap(), 1);
-        } else {
-            assert_eq!(db.count(&key(3)).unwrap(), 1);
+        for k in 0..reads {
+            if handle {
+                let h = db.reader().unwrap();
+                assert_eq!(h.count(&key(3 + k)).unwrap(), 1);
+            } else {
+                assert_eq!(db.count(&key(3 + k)).unwrap(), 1);
+            }
+            assert!(!db.points_far(), "{name}: near before any commit");
         }
-        assert!(
-            !db.points_far(),
-            "handle {handle}: near at the read, before any commit"
-        );
-        // The commit that finds the read, and two stores' worth of writes
-        // after it and no more: still near.
-        for round in 0..3u32 {
-            for k in 0..1000u32 {
-                db.append(&key(k), format!("r{round}").as_bytes());
+        // Fifty writes a commit, the first of which finds the reads.
+        let write = |db: &mut Db, round: u32| {
+            for k in 0..50 {
+                db.append(&key((round * 50 + k) % 1000), b"r");
             }
             db.commit().unwrap();
-            assert!(
-                !db.points_far(),
-                "handle {handle}: near {} writes past the commit that found the read",
-                round * 1000
-            );
+        };
+        write(&mut db, 0);
+        let mut past = 0;
+        while !db.points_far() {
+            write(&mut db, past / 50 + 1);
+            past += 50;
+            assert!(past <= 4000, "{name}: near for good");
         }
-        db.append(&key(0), b"over");
-        db.commit().unwrap();
-        assert!(
-            db.points_far(),
-            "handle {handle}: far past two stores' worth of writes"
+        // Far at the commit that brings the writes to it, a sixteenth of a
+        // thousand keys being sixty-two.
+        let at = near.max(62u32).next_multiple_of(50);
+        assert_eq!(
+            past, at,
+            "{name}: the writes past the commit that found them"
         );
         // And near again at the next.
         assert!(db.count(&key(4)).unwrap() > 0);
-        assert!(!db.points_far(), "handle {handle}: near again");
+        assert!(!db.points_far(), "{name}: near again");
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }

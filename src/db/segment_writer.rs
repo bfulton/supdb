@@ -295,11 +295,12 @@ impl AlignedWriter {
     /// cache a write leaves is sized by the write, and twenty-two writes of
     /// a commit's batch at the offsets they fell on left ten times the
     /// folios the buffer's whole pieces did. A commit writes what it holds
-    /// short of a whole piece all the same now, whatever the policy
-    /// (`SegmentWriter::write_out`, `Db::commit_direct`): held for the
-    /// piece, up to a megabyte of acknowledged commits went with a killed
-    /// process, and the reads' trail did not show again when the write at
-    /// every commit was paired against the held tail.
+    /// short of a whole piece all the same now under every policy that
+    /// promises anything of it (`SegmentWriter::write_out`,
+    /// `Db::commit_direct`): held for the piece, up to a megabyte of
+    /// acknowledged commits went with a killed process. Under the held log,
+    /// which promises nothing of a commit until a sync, it is held for the
+    /// piece (`Options::held_runs_whole`).
     pub(super) fn stream_hash(&mut self, from: usize, to: usize) -> std::io::Result<u32> {
         if !self.buf.is_empty() {
             // The file's head, ahead of the stream's first byte.
@@ -435,6 +436,14 @@ impl AlignedWriter {
     /// Bytes of the stream hashed and not yet on the file.
     pub(super) fn stream_held(&self) -> usize {
         self.held_to - self.held_from
+    }
+
+    /// What is held of the stream from its offset `to` on let go, never to be
+    /// written by this writer: a batch its run's commit failed on, hashed into
+    /// the writer's rows, so that the writer is good for writing what it holds
+    /// before it and for nothing after (`Db::run_commit_failed`).
+    pub(super) fn let_go_past(&mut self, to: usize) {
+        self.held_to = self.held_to.min(to).max(self.held_from);
     }
 
     /// The file offset the stream's first byte landed at, once hashed.
@@ -5257,7 +5266,9 @@ pub struct SegmentOptions {
     /// that makes it, so this is the folio's size too: at 2 MiB a mapping
     /// takes a folio with one page-table entry, and the kernel needs a whole
     /// free block of 2 MiB for each. A mebibyte by default. From 4 KiB to
-    /// 64 MiB; an open refuses any other.
+    /// 64 MiB; an open refuses any other. A run of ordered ingest under
+    /// `SyncPolicy::Explicit` is written in pieces of 2 MiB unless this asks
+    /// for less than the default or for more than that.
     pub write_piece: usize,
     /// A thread behind the writer, started once the file is this long: it
     /// syncs the file for every this many bytes the writer has handed it past

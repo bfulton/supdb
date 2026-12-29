@@ -143,6 +143,7 @@ mod write;
 use ahead::*;
 pub(crate) use block_cache::*;
 use build::*;
+use db_log::PointsNear;
 use db_seams::*;
 pub use handle::*;
 pub use manifest::*;

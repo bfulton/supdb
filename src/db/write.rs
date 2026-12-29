@@ -1929,6 +1929,12 @@ impl Db {
                 return false;
             }
         };
+        // And what the run's commits left in the table for a whole piece, by
+        // the same rule.
+        if let Err(e) = self.run_tail_out() {
+            self.refuse_write(e);
+            return false;
+        }
         if self.direct.is_some() {
             while let Err(e) = self.land_seal() {
                 // Without room and with the queue going on, a seal in
@@ -2482,7 +2488,8 @@ impl Db {
     /// to the direct segment and that synced -- with the fdatasync where
     /// the policy says (`SyncPolicy`). A run's commit that is not due for
     /// a sync still writes its batch to the run's file, so a process's
-    /// death takes nothing acknowledged. If the memtable has crossed the
+    /// death takes nothing acknowledged, but under `Explicit`, where it
+    /// waits in the process as the log's frames do. If the memtable has crossed the
     /// seal threshold, seal after the commit -- after, so the batch's
     /// durability never waits on a segment write.
     ///
@@ -2520,7 +2527,8 @@ impl Db {
     ///
     /// - By the next `commit`, once, which commits nothing: a seal refused
     ///   before its table was handed over, for a fresh table or a log file
-    ///   that could not be made, or a merge that writes made due, or a
+    ///   that could not be made or a run's last commits that could not be
+    ///   written to its file, or a merge that writes made due, or a
     ///   promotion of pieces to partitions, that failed for anything but want
     ///   of room. So a store with a damaged segment that is due to be merged,
     ///   and nothing else due, refuses one commit for each seal that lands.
@@ -2852,8 +2860,13 @@ impl Db {
     #[cold]
     #[inline(never)]
     pub(super) fn run_commit_failed(&mut self, e: std::io::Error) -> std::io::Error {
-        if self.direct.is_none() {
+        let Some(d) = self.direct.as_mut() else {
             return self.fail_staged(e);
+        };
+        if d.whole {
+            // Of what the run holds, the commits before this one alone are to
+            // be written, whoever writes them.
+            d.w.0.out.let_go_past(d.kept_to);
         }
         let e = if self.lost.is_some() {
             e
@@ -2939,11 +2952,15 @@ impl Db {
     /// barrier and a power cut may leave the name. Nothing is written but
     /// the cut.
     ///
-    /// The file holds every commit before this one under every policy,
-    /// since each commit writes its batch out and a write the device
-    /// refuses is that commit's failure, so the cut finds its records.
+    /// The file holds every commit before this one, since each commit writes
+    /// its batch out and a write the device refuses is that commit's
+    /// failure, so the cut finds its records. A run whose commits wait for a
+    /// whole piece (`Options::held_runs_whole`) has the earlier ones written
+    /// here first, the writer having let go of the failed batch
+    /// (`run_commit_failed`).
     ///
-    /// A step of this that fails is kept by the caller (`Db::lost`): a
+    /// A step of this that fails is kept by the caller (`Db::lost`): the
+    /// write of the earlier commits' records; a
     /// file that lacks a record a commit made, which no path leaves; a sync
     /// of the old writer's or its helper's that failed; the cut and its sync; the
     /// writer over the file; a frozen list with no
@@ -3010,12 +3027,13 @@ impl Db {
             // Refused, the run is left as it stood, its table read on. The
             // writer is retired first, its file synced: a writeback that
             // failed may have lost earlier commits, and the open the run
-            // goes on through is told nothing of it.
-            let made =
-                d.w.0
-                    .retire()
-                    .and_then(|()| SegmentWriter::cut_run(&d.tmp, n))
-                    .and_then(|run| PieceWriter::resume_run(&d.tmp, None, &opts, &run, run_start));
+            // goes on through is told nothing of it. The commits before this
+            // one that wait for a whole piece go to the file ahead of both.
+            let tail = if d.whole { d.w.write_out() } else { Ok(()) };
+            let made = tail
+                .and_then(|()| d.w.0.retire())
+                .and_then(|()| SegmentWriter::cut_run(&d.tmp, n))
+                .and_then(|run| PieceWriter::resume_run(&d.tmp, None, &opts, &run, run_start));
             let w = match made {
                 Ok(w) => w,
                 Err(e) => {
@@ -3724,6 +3742,11 @@ impl Db {
             // A run whose file is a memory file until its envelope has no
             // file to watch.
             let memory_file = self.r.mem().after & RUN_LOGGED != 0;
+            let whole =
+                self.opts.held_runs_whole && self.opts.sync == SyncPolicy::Explicit && !memory_file;
+            if whole && opts.write_piece >= SegmentOptions::default().write_piece {
+                opts.write_piece = opts.write_piece.max(HELD_RUN_PIECE);
+            }
             let (w, watch) = match self.begin_run(&tmp, &opts, memory_file) {
                 Ok(made) => made,
                 Err(e) => return Err(self.run_not_begun(&tmp, e)),
@@ -3741,6 +3764,8 @@ impl Db {
                 // with no name in the directory to make durable.
                 named: named || memory_file,
                 watch,
+                whole,
+                kept_to: 0,
             });
         }
         // Borrowed, the table and the store's shared half: the commit
@@ -3880,14 +3905,18 @@ impl Db {
         }
         // Borrowed again: the syncs above take the store whole.
         let d = self.direct.as_mut().expect("opened above");
-        if !due {
-            // Written, under every policy: a commit that returned is on
-            // its file, as a commit to the WAL is on the log, and a
-            // process's death takes nothing acknowledged. The records
-            // waited in the writer's buffer for a whole write piece once,
-            // up to a megabyte of commits a kill took with it, where the
-            // comparators' unsynced commits and this engine's own through
-            // the WAL lost none.
+        if d.whole {
+            // Held, as the log holds the commits written through it under this
+            // policy, until their write piece is whole; past every step of
+            // the commit that can fail.
+            d.kept_to = d.stream_from;
+        } else if !due {
+            // Written: a commit that returned is on its file, as a commit to
+            // the WAL is on the log, and a process's death takes nothing
+            // acknowledged. The records waited in the writer's buffer for a
+            // whole write piece once, up to a megabyte of commits a kill took
+            // with it, where the comparators' unsynced commits and this
+            // engine's own through the WAL lost none.
             d.w.write_out()?;
         }
         // Under a cipher the batch's frames go to the log, synced where
@@ -4062,6 +4091,19 @@ impl Db {
         e
     }
 
+    /// What the open run's commits left in the table for a whole write piece
+    /// (`Options::held_runs_whole`) written to its file, unsynced: ahead of
+    /// the run's close (`close_run`), and where the store is dropped. Nothing
+    /// for a run whose commits write themselves out, or for none. A write the
+    /// device refuses leaves the run as it stood, its commits in the table
+    /// and the bytes owed, for the next call to write again.
+    pub(super) fn run_tail_out(&mut self) -> Result<()> {
+        match self.direct.as_mut().filter(|d| d.whole) {
+            Some(d) => d.w.write_out(),
+            None => Ok(()),
+        }
+    }
+
     /// The direct run closed: its segment finished, indexed and linked
     /// under a piece's name on the seal thread, with the ordered memtable
     /// frozen for reads until the join publishes it, as a seal's is. It
@@ -4101,6 +4143,7 @@ impl Db {
     /// run's table is frozen under it, what the run has not committed cut
     /// from it at the freeze: the caller has it in `fresh`, or has none.
     pub(super) fn close_direct_under(&mut self, fresh: std::sync::Arc<MemTable>) -> Result<()> {
+        self.run_tail_out()?;
         self.take_back_upkeep();
         *self.fs().scan_keys.borrow_mut() = None;
         self.fs().snap_added.borrow_mut().clear();
@@ -4124,7 +4167,8 @@ impl Db {
     /// table handed without a freeze.
     ///
     /// The run's records are on its file before it is handed over: every
-    /// commit writes its batch there (`commit_direct`). They waited in the
+    /// commit writes its batch there (`commit_direct`), or the caller what
+    /// the commits left for a whole piece (`run_tail_out`). They waited in the
     /// writer's buffer for a whole write piece once, and a run that closed
     /// was handed to its seal with its last commits still there, for the
     /// seal's thread to write with the trailer, while this thread went on
@@ -4145,6 +4189,12 @@ impl Db {
     /// meanwhile.
     pub(super) fn close_run(&mut self, d: Direct, table: std::sync::Arc<MemTable>) -> Result<()> {
         debug_assert_eq!(table.len(), d.committed, "a run closes between batches");
+        // Behind a kept failure the writer may hold the batch that failed,
+        // which is nobody's to write.
+        debug_assert!(
+            self.lost.is_some() || d.w.0.out.stream_held() == 0,
+            "a run is handed over with its commits on its file"
+        );
         // The landings' notes of the runs before this one: a store fed by
         // runs alone rotates no log, which is the other place they are taken,
         // and kept a name for each run of its life. This run is handed over

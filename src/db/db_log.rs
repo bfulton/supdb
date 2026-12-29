@@ -981,8 +981,12 @@ impl Db {
     pub(super) fn note_read_mode(&mut self) {
         let own = &self.mode_note;
         let scans = self.shared.mode_scans.load(AtomicOrdering::Relaxed) + own.scans.get();
-        let points = self.shared.mode_points.load(AtomicOrdering::Relaxed) + own.points.get();
-        let far = self.points_far_now(points);
+        let (mine, handles) = (
+            own.points.get(),
+            self.shared.mode_points.load(AtomicOrdering::Relaxed),
+        );
+        let points = handles + mine;
+        let far = self.points_far_now(mine, handles);
         let (s0, p0, _) = self.read_mode;
         let quiet = scans == s0 && points == p0;
         self.read_mode = (scans, points, quiet);
@@ -1006,13 +1010,13 @@ impl Db {
 
     /// Whether the store reads as far from point reads at this commit,
     /// published where it has changed (`Shared::points_far`): no point read
-    /// in the store's life, or more than two stores' worth of writes since
-    /// the count of them last moved, as the seals and the hand-over read
-    /// scans (`reads_around`). `points` is the count, the handles' and the
-    /// writer's own; the commit's writes are the live table's log since the
-    /// last look, by the table (`State::lives`), since a landing moves the
-    /// generation over the same table.
-    pub(super) fn points_far_now(&mut self, points: u64) -> bool {
+    /// in the store's life, or as many writes since the last as there were
+    /// of them (`PointsNear`). `mine` is the writer's count of its own and
+    /// `handles` the commits a handle has said one at; the commit's writes
+    /// are the live table's log since the last look, by the table
+    /// (`State::lives`), since a landing moves the generation over the same
+    /// table.
+    pub(super) fn points_far_now(&mut self, mine: u64, handles: u64) -> bool {
         let (lives, log, keys) = {
             let st = self.state();
             let keys: usize = st.part_totals.keys;
@@ -1024,16 +1028,93 @@ impl Db {
             log
         };
         self.points_log = (lives, log);
-        if points != self.points_seen {
-            self.points_seen = points;
-            self.since_point = 0;
-        } else {
-            self.since_point = self.since_point.saturating_add(batch as u64);
-        }
-        let far = !reads_around(points, self.since_point, keys);
+        let far = !self
+            .points_near
+            .step(mine, handles, batch as u64, keys as u64);
         if self.shared.points_far.load(AtomicOrdering::Relaxed) != far {
             self.shared.points_far.store(far, AtomicOrdering::Release);
         }
         far
+    }
+}
+
+/// How long a store reads as near point reads (`Db::points_far_now`), by the
+/// writes left until it does not. A point read makes it near for a write
+/// more, so that point reads are given up for scans once the writes since
+/// outnumber them, and no sooner than a share of the store has been written
+/// (`POINTS_NEAR_SHARE`), nor later than two stores' worth, as scans are read
+/// (`reads_around`). Near for two stores' worth whatever their number, three
+/// hundred thousand point reads kept the records' place from the block cache
+/// through the whole of the rewrite after them (`Reader::grant_copies`).
+#[derive(Default)]
+pub(super) struct PointsNear {
+    mine: u64,
+    handles: u64,
+    left: u64,
+}
+
+/// The share of the store, one in so many of its keys, whose writes after a
+/// point read leave the store near them however few they were: a point read a
+/// commit is no reason to give the records' place and take it back at each.
+const POINTS_NEAR_SHARE: u64 = 16;
+
+impl PointsNear {
+    /// A commit's look, after `batch` writes to a store of `keys` keys: whether
+    /// the store reads as near point reads. A handle says that it made some and
+    /// not how many (`Reader::note_read`), which is read as many.
+    fn step(&mut self, mine: u64, handles: u64, batch: u64, keys: u64) -> bool {
+        let made = mine.saturating_sub(std::mem::replace(&mut self.mine, mine));
+        let said = std::mem::replace(&mut self.handles, handles) != handles;
+        let most = keys.saturating_mul(2);
+        self.left = self.left.saturating_sub(batch);
+        if said {
+            self.left = most;
+        } else if made > 0 {
+            let near = self.left.saturating_add(made);
+            self.left = near.clamp(keys / POINTS_NEAR_SHARE, most);
+        }
+        said || made > 0 || self.left > 0
+    }
+}
+
+#[cfg(test)]
+mod points_near_tests {
+    use super::PointsNear;
+
+    /// A store is near point reads for as many writes as there were of them,
+    /// a sixteenth of the store at the least and two stores at the most.
+    #[test]
+    fn a_store_is_near_point_reads_for_as_many_writes_as_there_were() {
+        const KEYS: u64 = 16_000;
+        // The writes, a hundred a commit, until the store reads as far.
+        let writes = |n: &mut PointsNear, mine, handles| {
+            (1..).find(|_| !n.step(mine, handles, 100, KEYS)).unwrap() * 100
+        };
+        let mut n = PointsNear::default();
+        assert!(!n.step(0, 0, 100, KEYS), "none in its life");
+        for (made, near) in [(1, 1_000), (1_000, 1_000), (5_000, 5_000), (90_000, 32_000)] {
+            let at = n.mine + made;
+            assert!(n.step(at, 0, 100, KEYS));
+            assert_eq!(writes(&mut n, at, 0), near, "{made}");
+        }
+        // Those of commits one after the other are counted together, less
+        // the writes between them, and a handle's are as many as can be.
+        let at = n.mine;
+        assert!(n.step(at + 3_000, 0, 0, KEYS));
+        assert!(n.step(at + 5_000, 0, 500, KEYS));
+        assert_eq!(writes(&mut n, at + 5_000, 0), 4_500);
+        assert!(n.step(at + 5_000, 1, 0, KEYS));
+        assert_eq!(writes(&mut n, at + 5_000, 1), 2 * KEYS);
+    }
+
+    /// A store with nothing in its partitions is near only at the commit
+    /// that finds a point read.
+    #[test]
+    fn a_store_of_no_keys_is_near_at_the_commit_alone() {
+        let mut n = PointsNear::default();
+        for (mine, handles) in [(1, 0), (1, 1), (2, 1)] {
+            assert!(n.step(mine, handles, 10, 0));
+            assert!(!n.step(mine, handles, 10, 0));
+        }
     }
 }

@@ -250,13 +250,16 @@ pub fn cannot(arm: &str, workload: &str, row: &LongRow, limit: Option<u64>) -> O
     }
     if let Some(why) = engines::no_room(arm, &[row.size], limit) {
         let least = engines::faster_least(arm, row.size);
-        let cache = match arm {
-            engines::FASTER_CACHED => " and read cache",
-            _ => "",
+        let (copied, cache) = match arm {
+            engines::FASTER_CACHED => (
+                " with the copy a checkpoint makes of it",
+                " and read cache and the copy of a page",
+            ),
+            _ => ("", ""),
         };
         return Some(format!(
-            "{why}: its index at a bucket to two keys is {} MiB, and with none at all its two \
-             overflow pages and its smallest log{cache} take {} MiB, and the limit is {}",
+            "{why}: its index at a bucket to two keys is {} MiB{copied}, and with none at all its \
+             two overflow pages and its smallest log{cache} take {} MiB, and the limit is {}",
             least.0 >> 20,
             least.1 >> 20,
             limit.unwrap_or(0) >> 20
@@ -1441,13 +1444,19 @@ pub(crate) mod tests {
                 "100-byte values",
             ),
             (MIX_A, &ten, quarter, "beside its index", "beside its index"),
-            (MIX_A, &ten, quarter, "is 256 MiB", "is 256 MiB"),
+            (
+                MIX_A,
+                &ten,
+                quarter,
+                "is 256 MiB, and",
+                "is 512 MiB with the copy a checkpoint makes of it, and",
+            ),
             (
                 MIX_A,
                 &ten,
                 quarter,
                 "smallest log take 320 MiB",
-                "read cache take 512 MiB",
+                "read cache and the copy of a page take 576 MiB",
             ),
             (MIX_A, &ten, quarter, "the limit is 276", "the limit is 276"),
         ];
@@ -1458,9 +1467,12 @@ pub(crate) mod tests {
                 assert!(why.contains(said), "{arm} {workload}: {why}");
             }
         }
-        // The arm with a read cache wants the room of two logs.
-        let why = cannot("faster-readcache", MIX_A, &ten, mib(768)).expect("no room");
-        assert!(why.contains("none for a read cache"), "{why}");
+        // The arm with a read cache wants the room of two logs, and of what
+        // its checkpoint copies.
+        for limit in [768, 1024] {
+            let why = cannot("faster-readcache", MIX_A, &ten, mib(limit)).expect("no room");
+            assert!(why.contains("none for a read cache"), "{why}");
+        }
         // Where nothing else keeps them from it the build does, or nothing.
         for (arm, limit) in [
             ("faster", None),

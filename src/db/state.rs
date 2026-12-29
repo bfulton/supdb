@@ -1598,8 +1598,8 @@ pub(super) struct Shared {
     /// every handle (`Reader::copy_room`).
     pub(super) copies_building: std::sync::Arc<AtomicUsize>,
     /// Whether the store reads as far from point reads: none in its life,
-    /// or two stores' worth of writes since the last, as scans are read
-    /// (`reads_around`). Published by the writer's commit
+    /// or as many writes since the last as there were of them
+    /// (`PointsNear`). Published by the writer's commit
     /// (`Db::points_far_now`) and cleared at once by the first point read
     /// after it, the writer's or a handle's (`Reader::note_read`). Read by
     /// the cache's grant of the records' place and the chain through

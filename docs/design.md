@@ -238,7 +238,10 @@ through the log, and the run saves the sort and the merge.
 
 Under `SyncPolicy::Explicit` a commit's frames are held in the process until
 a `sync`, a rotation or a size cap writes them. A held batch that a durable
-manifest comes to cover is never written to the log.
+manifest comes to cover is never written to the log. A run of ordered ingest
+holds its commits until 2 MiB of its records can be written at once, so that the
+page cache keeps the file in pages of that size and a point read misses the
+processor's table of addresses less.
 
 ## Compaction and routing
 

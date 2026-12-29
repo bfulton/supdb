@@ -399,8 +399,12 @@ asynchronous reads of the device are waited for one by one, where its
 documentation has an application issue many and complete them together. Its
 read cache and its log compaction are off, as it ships them, and its tuning
 page recommends the cache "if you need to frequently read disk-resident
-records". `faster-readcache` gives a third of the log's memory to it, six
-pages of 32 MiB at the least. Over `faster` at ten million keys under 1 GiB
+records". `faster-readcache` gives it a third of the log's memory, six
+pages of 32 MiB at the least, and leaves free what a checkpoint then copies:
+its index and each overflow page in use, which FASTER writes from copies with
+the cache's addresses taken out (`engines::faster_copy`). A bound with no room
+for both logs beside the copies has no such arm, and its row says so: at ten
+million keys 1 GiB has none. Over `faster` at ten million keys under 1 GiB
 it runs mix C at 2.29x and 2.30x where the hot keys are side by side and
 1.24x and 1.27x where they are scattered, and mix B at 1.60x and 1.30x and
 at 1.18x and 1.11x; it runs mix D at 0.77x and 0.78x and at 0.63x and 0.61x,
@@ -485,6 +489,12 @@ stand beside, and reads against the arm's own rows. `supdb-heldfiles` files
 a burst's batches in their commits, as the engine does under every other
 policy; `supdb-heldnfnocache`, with no block cache, files nothing at all.
 
+An ordered load's commits are kept in the run's table until two mebibytes of
+its records can be written at once (`Options::held_runs_whole`, the engine's
+under this log), so that the page cache keeps the run's file in pages of 2 MiB,
+as FASTER's shim asks for its log. `supdb-heldrunout` writes each commit to the
+file as it returns, as the engine does under every other policy.
+
 The two differ on the ordered scan, which `faster` has not got, and on the
 reopen, which its arm does not do. The check that holds a guarantee's arms
 to one set of features (`engines::check_matched`, where a run starts)
@@ -499,8 +509,8 @@ bursts, and a figure of the group is drawn where both have the cell;
 as well, with nothing beside it there and no figure, and what a killed
 process cost it is its `unrecovered_batches`: of a shuffled load, every
 batch no seal's manifest covered, which at a rung that seals nothing is all
-of them; of an ordered load none, a run's records going to the run's own
-file at each commit under every policy.
+of them; of an ordered load the last two mebibytes at most, which the run
+holds for a whole write.
 
 `supdb-held1m` and `supdb-held8m` pin the bytes the held log spills at
 (`Options::wal_hold_bytes`) where the arm takes the engine's; both are in
