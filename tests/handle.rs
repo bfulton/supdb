@@ -2636,7 +2636,6 @@ fn a_seal_and_its_readers_take_the_order_the_scans_filed() {
     }
 }
 
-
 /// Handles under each isolation over a store loaded in key order, walked at
 /// random beside the writer: keys above every other put and left staged,
 /// committed or dropped, a seal held at its landing and let go, and a scan or

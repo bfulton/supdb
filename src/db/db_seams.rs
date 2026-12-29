@@ -92,7 +92,9 @@ impl Reader {
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
             ord_declined: std::cell::Cell::new(0),
-            zmemo: self.opts.handle_memo(&self.shared.memo_room, &self.shared.table_pool.3),
+            zmemo: self
+                .opts
+                .handle_memo(&self.shared.memo_room, &self.shared.table_pool.3),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
             lists_at: std::cell::Cell::new(LISTS_LOOK),
@@ -165,7 +167,9 @@ impl Reader {
                 placed_reads: std::cell::Cell::new(0),
                 live_ended: std::cell::Cell::new(0),
                 ord_declined: std::cell::Cell::new(0),
-                zmemo: self.opts.handle_memo(&self.shared.memo_room, &self.shared.table_pool.3),
+                zmemo: self
+                    .opts
+                    .handle_memo(&self.shared.memo_room, &self.shared.table_pool.3),
                 zwin: std::cell::Cell::new(ZWindow::closed()),
                 attn_open: std::cell::Cell::new(bits),
                 lists_at: std::cell::Cell::new(LISTS_LOOK),
@@ -310,7 +314,9 @@ impl Reader {
             placed_reads: std::cell::Cell::new(0),
             live_ended: std::cell::Cell::new(0),
             ord_declined: std::cell::Cell::new(0),
-            zmemo: self.opts.handle_memo(&self.shared.memo_room, &self.shared.table_pool.3),
+            zmemo: self
+                .opts
+                .handle_memo(&self.shared.memo_room, &self.shared.table_pool.3),
             zwin: std::cell::Cell::new(ZWindow::closed()),
             attn_open: std::cell::Cell::new(0),
             lists_at: std::cell::Cell::new(LISTS_LOOK),

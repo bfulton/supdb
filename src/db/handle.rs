@@ -1069,6 +1069,19 @@ impl FormsState {
         *self.order.borrow_mut() = None;
         *self.nested_keys.borrow_mut() = None;
     }
+
+    /// Those of another state than the one of generation `gen` let go of,
+    /// whose frozen tables may have landed. One of this state stands: a merge
+    /// reads no log, so its handle's note is moved to the state it scanned
+    /// only as the scan ends (`Reader::lists_end`).
+    pub(super) fn drop_orders_past(&self, gen: u64) {
+        for held in [&self.order, &self.nested_keys] {
+            let mut held = held.borrow_mut();
+            if held.as_ref().is_some_and(|(g, _)| *g != gen) {
+                *held = None;
+            }
+        }
+    }
     pub(super) fn new() -> FormsState {
         FormsState {
             tables: std::cell::RefCell::new(Vec::new()),

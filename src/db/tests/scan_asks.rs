@@ -579,6 +579,9 @@ fn a_scan_beside_a_piece_over_every_partition_asks_for_its_pages_before_it_reads
         let opts = Options {
             direct_ingest: false,
             l0_trigger: 2,
+            // A settle merges a piece over every partition that holds a
+            // delete, and this one is to stand.
+            merge_chains: false,
             ..opts
         };
         let w = Watched::new(name, opts, apart, |w| {

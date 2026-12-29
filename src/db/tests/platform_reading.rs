@@ -1228,6 +1228,12 @@ fn a_table_a_pin_holds_is_out_of_the_tables_room() {
         }
         db.commit().unwrap();
     };
+    // A look at the log, as a scan of the writer's over partitions makes: the
+    // tables live from it on are kept for the next.
+    {
+        let _op = db.op();
+        assert!(db.r.sync_log(), "premise: the first");
+    }
     for snapshot in [false, true] {
         fill(&mut db);
         let a = db.reader().unwrap();

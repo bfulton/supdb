@@ -629,7 +629,9 @@ impl<'s> BuildCtx<'s> {
             if fr.is_empty() {
                 continue;
             }
-            let fout = run(base, fr.clone(), *fcuts, &|e| UKey::frozen(i, e.slot, e.run))?;
+            let fout = run(base, fr.clone(), *fcuts, &|e| {
+                UKey::frozen(i, e.slot, e.run)
+            })?;
             out = if out.is_empty() {
                 fout
             } else {

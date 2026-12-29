@@ -104,7 +104,7 @@ impl Reader {
     /// The memtables of `st` noted as the ones this handle's upkeep is
     /// now current over; see `FormsState::over`.
     pub(super) fn note_over(&self, st: &State) {
-        self.fs().drop_orders();
+        self.fs().drop_orders_past(st.gen);
         *self.fs().over.borrow_mut() = Some(SyncedOver {
             mem: std::sync::Arc::downgrade(&st.mem),
             frozen: st.frozen.iter().map(std::sync::Arc::downgrade).collect(),

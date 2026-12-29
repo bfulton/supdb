@@ -232,21 +232,23 @@ impl Maint {
             merge_landing_hold(&held);
             out
         });
-        let handle = Db::spawn_merge(&self.shared, thread)?;
-        SealCounts::add(&self.shared.seal_counts.gathers, 1);
-        self.compacting.push(Merging {
+        let (why, unasked) = (self.merge_why, self.unasked);
+        let began = std::time::Instant::now();
+        let started = self.fly(thread, |handle| Merging {
             inputs,
             bytes,
             fences: Some(fences),
             handle,
-            why: self.merge_why,
+            why,
             join: false,
-            unasked: self.unasked,
-            began: std::time::Instant::now(),
+            unasked,
+            began,
             taken,
             ended,
         });
-        self.publish_in_merge();
+        if started {
+            SealCounts::add(&self.shared.seal_counts.gathers, 1);
+        }
         Ok(())
     }
 }

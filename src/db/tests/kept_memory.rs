@@ -41,6 +41,32 @@ fn values(r: &Reader, key: &[u8]) -> Vec<Vec<u8>> {
     got
 }
 
+/// The list of the unsealed keys `r` keeps, with the state it is of: the one
+/// its scans lay over the cache's blocks, or in a store they merge the
+/// sources of, the live table's own order as the handle last took it.
+fn listed(r: &Reader) -> Option<(u64, std::sync::Arc<Snapshot>)> {
+    let fs = r.fs();
+    let (blocks, merges) = (fs.scan_keys.borrow(), fs.order.borrow());
+    assert!(blocks.is_none() || merges.is_none(), "two lists");
+    blocks.as_ref().or(merges.as_ref()).cloned()
+}
+
+/// A store that keeps every key it is given unsealed beside the partitions
+/// of the same keys, `n` of them, or beside none.
+fn store_beside(dir: &Path, opts: Options, n: usize, partitions: bool) -> Db {
+    let mut db = Db::create(dir, opts).unwrap();
+    if partitions {
+        for i in 0..n {
+            db.put(format!("k{i:06}").as_bytes(), b"below");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        assert!(db.levels().0 > 0, "premise: partitions");
+    }
+    db
+}
+
 /// A handle's list of the unsealed keys keeps, against each partition a
 /// scan builds over, a cut for each of its keys that falls in that
 /// partition and none for the others': over a store with an unsealed key in
@@ -106,18 +132,26 @@ fn the_unsealed_keys_cuts_are_one_a_key_however_many_partitions() {
 /// table's copy at the end of its next operation after the landing, though
 /// it never scans again, and of its whole list of the unsealed keys once
 /// their table is sealed as well: the order kept for scans inside a scan
-/// goes at the first. What stands of the list stays and answers, and an
-/// operation over the state it was made in leaves it as it is.
+/// goes at the first. What stands of a list over the cache's blocks stays
+/// and answers; one the scans merge by goes whole, since the live table
+/// keeps what stands of it. An operation over the state it was made in
+/// leaves it as it is.
 #[test]
 fn a_handle_drops_the_copies_of_a_landed_table_at_its_next_read() {
-    let dir = scratch("kept-lists");
+    for partitions in [false, true] {
+        landed_copies_go(partitions);
+    }
+}
+
+fn landed_copies_go(partitions: bool) {
+    let dir = scratch(&format!("kept-lists-{partitions}"));
     // Told little memory, the store waits for a landing before a second
     // table freezes, and this one is held.
     let opts = Options {
         memory_budget: Some(table_ends::ROOM),
         ..Options::default()
     };
-    let mut db = Db::create(&dir, opts).unwrap();
+    let mut db = store_beside(&dir, opts, 3_000, partitions);
     let key = |i: usize| format!("k{i:06}").into_bytes();
     let walk = |r: &Reader| {
         let mut n = 0;
@@ -153,11 +187,8 @@ fn a_handle_drops_the_copies_of_a_landed_table_at_its_next_read() {
     rd.scan(b"", 1, |_, _| inner = walk(&rd)).unwrap();
     assert_eq!(inner, 3_100);
     assert_eq!(walk(&rd), 3_100);
-    let list = || {
-        let kept = rd.fs().scan_keys.borrow();
-        let (_, s) = kept.as_ref()?;
-        Some((std::sync::Arc::downgrade(s), s.bases.len()))
-    };
+    let list = || listed(&rd).map(|(_, s)| (std::sync::Arc::downgrade(&s), s.bases.len()));
+    assert_eq!(rd.fs().scan_keys.borrow().is_some(), partitions, "premise");
     let (mine, bases) = list().expect("premise: a list");
     assert_eq!(bases, 1, "premise: the seal's copy in it");
     get(&rd);
@@ -183,18 +214,12 @@ fn a_handle_drops_the_copies_of_a_landed_table_at_its_next_read() {
     assert!(nested() && list().unwrap().1 == 1, "premise: both held");
     get(&rd);
     assert!(!nested(), "the order for the scans inside");
-    let (_, bases) = list().expect("the live table's keys stand");
-    assert_eq!(bases, 0, "the landed table's copy");
-    let held = |r: &Reader| {
-        r.fs()
-            .scan_keys
-            .borrow()
-            .as_ref()
-            .map(|(_, s)| s.bases.len())
-    };
+    let held = |r: &Reader| listed(r).map(|(_, s)| s.bases.len());
+    let stands = partitions.then_some(0);
+    assert_eq!(held(&rd), stands, "the landed table's copy");
     assert_eq!(held(&flat), Some(1), "premise: held until its next read");
     assert_eq!(flat.count(&key(5)).unwrap(), 1);
-    assert_eq!(held(&flat), Some(0), "by a count's end");
+    assert_eq!(held(&flat), stands, "by a count's end");
     assert_eq!(walk(&rd), 3_100);
 
     assert!(list().is_some(), "premise: a list");
@@ -224,7 +249,7 @@ fn a_landing_leaves_the_handles_one_list_between_them() {
         memory_budget: Some(256 << 20),
         ..Options::default()
     };
-    let mut db = Db::create(&dir, opts).unwrap();
+    let mut db = store_beside(&dir, opts, 3_000, true);
     let key = |i: usize| format!("k{i:06}").into_bytes();
     let walk = |r: &Reader| {
         let mut n = 0;
@@ -241,7 +266,7 @@ fn a_landing_leaves_the_handles_one_list_between_them() {
         }
         db.commit().unwrap();
     };
-    let list = |r: &Reader| r.fs().scan_keys.borrow().as_ref().map(|(_, s)| s.clone());
+    let list = |r: &Reader| listed(r).map(|(_, s)| s);
     let one = |a: &Reader, b: &Reader| {
         std::sync::Arc::ptr_eq(&list(a).expect("a list"), &list(b).expect("a list"))
     };
@@ -343,10 +368,6 @@ fn the_writers_order_for_scans_inside_goes_with_its_state() {
     let kept = {
         let k = db.r.fs().nested_keys.borrow();
         std::sync::Arc::downgrade(&k.as_ref().expect("premise: an order").1)
-    };
-    let refusals = |db: &Db| {
-        let by = db.shared.rebase_refusals.iter();
-        by.map(|n| n.load(AtomicOrdering::Relaxed)).sum::<u64>()
     };
     db.hold_seal_landing(false);
     db.settle().unwrap();
@@ -546,14 +567,16 @@ fn a_kept_list_keeps_no_end_from_the_census() {
 /// under the packed form alone as under the raw one: the list is its end's.
 #[test]
 fn a_kept_list_is_no_look_at_a_start() {
-    for zpages in [ZPages::Always, ZPages::Off] {
+    let always = [(ZPages::Always, false), (ZPages::Always, true)];
+    let off = [(ZPages::Off, false), (ZPages::Off, true)];
+    for (zpages, partitions) in always.into_iter().chain(off) {
         let dir = scratch("kept-start");
         let opts = Options {
             zpages,
             ..Options::default()
         };
-        let mut db = Db::create(&dir, opts).unwrap();
-        db.put(b"k", b"v");
+        let mut db = store_beside(&dir, opts, 1, partitions);
+        db.put(b"k000000", b"v");
         db.commit().unwrap();
         let rd = db.reader().unwrap();
         assert_eq!(rd.scan(b"", usize::MAX, |_, _| {}).unwrap(), 1);
@@ -635,8 +658,14 @@ pub(super) fn ends_beside_a_list(db: &mut Db, sealed: &[u8], looks: bool) {
 /// done. So too where the read is of a later state than the cursor's.
 #[test]
 fn a_standing_cursor_keeps_the_lists_it_may_walk_by() {
-    let dir = scratch("kept-cursor");
-    let mut db = Db::create(&dir, Options::default()).unwrap();
+    for partitions in [false, true] {
+        lists_stand_under_a_cursor(partitions);
+    }
+}
+
+fn lists_stand_under_a_cursor(partitions: bool) {
+    let dir = scratch(&format!("kept-cursor-{partitions}"));
+    let mut db = store_beside(&dir, Options::default(), 3_000, partitions);
     let key = |i: usize| format!("k{i:06}").into_bytes();
     for i in 0..3_000 {
         db.put(&key(i), &key(i));
@@ -644,7 +673,7 @@ fn a_standing_cursor_keeps_the_lists_it_may_walk_by() {
     db.commit().unwrap();
     let rd = db.reader().unwrap();
     assert_eq!(rd.scan(b"", usize::MAX, |_, _| {}).unwrap(), 3_000);
-    let listed = || rd.fs().scan_keys.borrow().is_some();
+    let listed = || listed(&rd).is_some();
     assert!(listed(), "premise: a list");
 
     let mut c = rd.cursor(b"", usize::MAX);
@@ -681,6 +710,13 @@ fn a_standing_cursor_keeps_the_lists_it_may_walk_by() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The times the writer's tables were dropped at a later state and not
+/// carried to it (`rebase_tables`).
+fn refusals(db: &Db) -> u64 {
+    let by = db.shared.rebase_refusals.iter();
+    by.map(|n| n.load(AtomicOrdering::Relaxed)).sum()
+}
+
 /// Whose scans file staged keys into a list of theirs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Files {
@@ -694,11 +730,11 @@ fn listed_keys(r: &Reader) -> usize {
     r.scan(b"", usize::MAX, |_, _| {}).unwrap()
 }
 
-/// The entries of the live table `r`'s list was built over and the keys
-/// filed into it since.
-fn built_and_filed(r: &Reader) -> Option<(usize, usize)> {
-    let kept = r.fs().scan_keys.borrow();
-    kept.as_ref().map(|(_, s)| (s.live_len, s.filed))
+/// The entries of the live table that `r`'s scans walk: those its list holds,
+/// and the keys beside it that they lay over the blocks.
+fn entries_listed(r: &Reader) -> Option<usize> {
+    let beside = r.fs().snap_added.borrow().len();
+    listed(r).map(|(_, s)| s.covers() + beside)
 }
 
 /// What `land` publishes, over a store of `below` keys, `gone` of them
@@ -736,20 +772,27 @@ fn staged_keys_stay_with_who_filed_them(
     }
     assert_eq!(scans(&db), staged, "{what}: its own");
     let filed = |db: &Db| match files {
-        Files::Dirty => built_and_filed(&dirty),
+        Files::Dirty => entries_listed(&dirty),
         Files::Writer => {
             let _op = db.op();
-            built_and_filed(&db.r)
+            entries_listed(&db.r)
         }
     };
-    assert_eq!(filed(&db), Some((100, 5)), "{what}, premise: filed");
+    assert_eq!(filed(&db), Some(105), "{what}, premise: filed");
+    // One the scans merge by is the live table's, which none of the five is
+    // in, with the five filed by whoever holds it: a handle's goes at its next
+    // look, and its next scan files them again.
+    let merges = {
+        let _op = db.op();
+        dirty.fs().order.borrow().is_some() || db.r.fs().order.borrow().is_some()
+    };
     let gen = |db: &Db| {
         let _op = db.op();
         assert!(db.r.mem().ordered, "{what}, premise: a run is live");
         assert_eq!(db.r.mem_len(), 105, "{what}, premise: staged still");
         db.r.state().gen
     };
-    let (was, stood) = (gen(&db), db.snapshots_stood());
+    let (was, stood, refused) = (gen(&db), db.snapshots_stood(), refusals(&db));
     land(&mut db);
     assert!(gen(&db) > was, "{what}, premise: a landing");
     // The next look of whoever filed them carries the list over.
@@ -757,12 +800,20 @@ fn staged_keys_stay_with_who_filed_them(
         Files::Dirty => assert_eq!(dirty.count(&key(7)).unwrap(), 1),
         Files::Writer => assert_eq!(scans(&db), staged),
     }
-    assert!(db.snapshots_stood() > stood, "{what}, premise: it stood");
-    assert_eq!(
-        filed(&db).map(|f| f.1),
-        Some(5),
-        "{what}, premise: with them"
-    );
+    match (merges, files) {
+        (false, Files::Dirty) => {
+            assert!(db.snapshots_stood() > stood, "{what}, premise: it stood");
+        }
+        (false, Files::Writer) => {
+            assert_eq!(refusals(&db), refused, "{what}, premise: carried");
+        }
+        (true, Files::Dirty) => {
+            assert_eq!(filed(&db), None, "{what}: let go");
+            assert_eq!(scans(&db), staged, "{what}: filed again");
+        }
+        (true, Files::Writer) => {}
+    }
+    assert_eq!(filed(&db), Some(105), "{what}, premise: with them");
     {
         let _op = db.op();
         // Of the state itself: an adopter would pass one over.
@@ -773,6 +824,8 @@ fn staged_keys_stay_with_who_filed_them(
             offered.is_none_or(|s| s.filed == 0),
             "{what}: a list with staged keys is offered"
         );
+        let of_table = db.r.mem().order.stands().map(|s| s.covers());
+        assert_eq!(of_table, merges.then_some(100), "{what}: the table's");
     }
     snap.snapshot();
     for (name, r) in [("latest", &latest), ("a snapshot", &snap)] {
@@ -795,13 +848,14 @@ fn staged_keys_stay_with_who_filed_them(
 #[test]
 fn staged_keys_in_a_list_a_seals_landing_leaves_are_read_by_no_commit() {
     let key = |i: usize| format!("k{i:06}").into_bytes();
-    for files in [Files::Dirty, Files::Writer] {
+    let whose = [Files::Dirty, Files::Writer];
+    for (files, partitions) in whose.iter().flat_map(|&f| [(f, false), (f, true)]) {
         let opts = Options {
             memory_budget: Some(table_ends::ROOM),
             ..Options::default()
         };
-        let dir = scratch(&format!("kept-filed-{files:?}"));
-        let mut db = Db::create(&dir, opts).unwrap();
+        let dir = scratch(&format!("kept-filed-{files:?}-{partitions}"));
+        let mut db = store_beside(&dir, opts, 3_000, partitions);
         for i in 0..3_000 {
             db.put(&key(i), b"sealed");
         }
@@ -893,8 +947,8 @@ pub(super) fn staged_keys_beneath_a_merge(mut db: Db, n: usize, key: impl Fn(usi
 #[test]
 fn a_published_list_with_keys_filed_is_adopted_by_nobody() {
     let dir = scratch("kept-filed-taken");
-    let mut db = Db::create(&dir, Options::default()).unwrap();
-    db.put(b"a", b"v");
+    let mut db = store_beside(&dir, Options::default(), 1, true);
+    db.put(b"k000000", b"v");
     db.commit().unwrap();
     let rd = db.reader().unwrap();
     rd.set_isolation(Isolation::Dirty);
@@ -903,14 +957,13 @@ fn a_published_list_with_keys_filed_is_adopted_by_nobody() {
         let _op = rd.entered();
         assert!(rd.adopt_snapshot().is_some(), "premise: one is offered");
     }
-    db.put(b"b", b"staged");
+    db.put(b"k000001", b"staged");
     assert_eq!(listed_keys(&rd), 2);
-    assert_eq!(built_and_filed(&rd), Some((1, 1)), "premise: filed");
-    let filed = {
-        let kept = rd.fs().scan_keys.borrow();
-        kept.as_ref().unwrap().1.clone()
-    };
     let _op = rd.entered();
+    let mut filed = listed(&rd).expect("premise: a list").1;
+    let list = std::sync::Arc::make_mut(&mut filed);
+    list.file(rd.mem(), 1..2).unwrap();
+    assert_eq!((list.live_len, list.filed), (1, 1), "premise: filed");
     assert!(!rd.publish_snapshot(&filed), "offered");
     let mine = std::sync::Arc::into_raw(filed) as *mut Snapshot;
     let snap = &rd.state().snap;

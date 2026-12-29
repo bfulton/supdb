@@ -606,6 +606,8 @@ fn planned(db: &mut Db) -> (Vec<Fence>, Vec<Vec<String>>) {
 fn a_plan_takes_the_ranges_with_the_most_pieces_and_no_more_than_a_merge_may() {
     let idle = || Options {
         l0_trigger: 100,
+        // A settle merges a piece over every partition that holds a delete.
+        merge_chains: false,
         ..opts()
     };
     let d = scratch("planned");
@@ -671,6 +673,43 @@ fn a_plan_takes_the_ranges_with_the_most_pieces_and_no_more_than_a_merge_may() {
     holds(&db, &model, "unaligned");
     db.flush().unwrap();
     holds(&db, &model, "flushed");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A gather whose thread the system refuses is one not made yet: the commits
+/// and the settle answer `Ok`, its pieces stand, and the next plan starts it.
+#[test]
+fn a_gather_whose_thread_is_refused_is_planned_again() {
+    let d = scratch("refused-thread");
+    let (mut db, mut model) = store(&d, opts());
+    let before = parts(&db);
+    for round in 1..4 {
+        write_thin(&mut db, &mut model, round);
+        landed(&mut db);
+    }
+    let refuse = |db: &Db, by: u8| {
+        let was = db
+            .shared
+            .refuse_threads
+            .fetch_or(by, AtomicOrdering::AcqRel);
+        was & REFUSE_MERGE != 0
+    };
+    refuse(&db, REFUSE_MERGE);
+    write_thin(&mut db, &mut model, 4);
+    landed(&mut db);
+    assert!(!refuse(&db, 0), "premise: a thread was refused");
+    assert_eq!(db.seal_waits().gathers, 0, "none made");
+    let over = pieces(&db).iter().map(Vec::len).max();
+    assert_eq!(over, Some(4), "its pieces stand: {:?}", pieces(&db));
+    holds(&db, &model, "refused");
+    write_thin(&mut db, &mut model, 5);
+    landed(&mut db);
+    assert!(db.seal_waits().gathers > 0, "made by the next plan");
+    let over = pieces(&db).iter().map(Vec::len).min();
+    assert_eq!(over, Some(1), "{:?}", pieces(&db));
+    assert_eq!(parts(&db), before, "and no partition written again");
+    holds(&db, &model, "made");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

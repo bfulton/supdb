@@ -237,18 +237,6 @@ impl Reader {
         self.refresh_order(&fs.order)
     }
 
-    /// The orders this handle's merges walked let go where they are of a
-    /// state before `st`: they hold the copies of tables that may have landed
-    /// since, and the live table keeps its own for whoever scans next.
-    pub(super) fn drop_orders(&self, st: &State) {
-        for held in [&self.fs().order, &self.fs().nested_keys] {
-            let mut held = held.borrow_mut();
-            if held.as_ref().is_some_and(|(g, _)| *g != st.gen) {
-                *held = None;
-            }
-        }
-    }
-
     /// `s` filed to the live table's first `n` entries, where it is short of
     /// them, and counted as the block path's snapshots are (`snapshot_to`):
     /// sorted from nothing, or a batch merged into what stands, the frozen

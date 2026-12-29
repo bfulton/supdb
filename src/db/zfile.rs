@@ -3833,7 +3833,10 @@ impl ZMemo {
         let tables = m.slots.capacity() * std::mem::size_of::<Option<MemoEntry>>()
             + m.admit.capacity() * std::mem::size_of::<u32>()
             + m.keys.capacity() * std::mem::size_of::<KeyAt>();
-        [m.bytes.len() as u64, (buffers.sum::<usize>() + tables) as u64]
+        [
+            m.bytes.len() as u64,
+            (buffers.sum::<usize>() + tables) as u64,
+        ]
     }
 
     /// The memo keeping its decoded groups in the cells of a slab of its
@@ -15413,7 +15416,10 @@ mod tests {
             assert_eq!(sizes(m), most, "a quarter of the room is a whole memo");
         }
         assert_eq!(room.users.load(Ordering::Relaxed), 4);
-        assert!(memos[0].bytes.total() > ZMEMO_BYTES / 2, "the premise: filled");
+        assert!(
+            memos[0].bytes.total() > ZMEMO_BYTES / 2,
+            "the premise: filled"
+        );
         // A fifth: the first is fitted at its next put, and what it held is
         // gone with the slots it was in.
         memos[4].admit(1, 0, 0);
@@ -15434,7 +15440,11 @@ mod tests {
         }
         for m in &memos {
             assert_eq!(sizes(m), halved(4));
-            assert!(m.bytes.total() <= m.cap && m.bytes.total() > m.cap / 2, "{}", m.bytes.total());
+            assert!(
+                m.bytes.total() <= m.cap && m.bytes.total() > m.cap / 2,
+                "{}",
+                m.bytes.total()
+            );
         }
         assert!(memos.iter().map(|m| m.bytes.total()).sum::<usize>() <= 4 * ZMEMO_BYTES);
         // One fewer gives nobody more, nor the same one back less: what a
@@ -15472,7 +15482,10 @@ mod tests {
             if round == 0 {
                 fill(&mut a, 0..100);
             }
-            assert!(a.bytes.total() >= 100 * GROUP, "round {round}: emptied again");
+            assert!(
+                a.bytes.total() >= 100 * GROUP,
+                "round {round}: emptied again"
+            );
         }
         drop(b);
         fill(&mut a, 0..1);
@@ -15493,7 +15506,11 @@ mod tests {
             put(&mut a, page);
         }
         assert_eq!((a.halved, a.slots.len()), (1, ZMEMO_SLOTS / 2));
-        assert!(a.bytes.total() <= a.cap && a.bytes.total() > a.cap / 2, "{}", a.bytes.total());
+        assert!(
+            a.bytes.total() <= a.cap && a.bytes.total() > a.cap / 2,
+            "{}",
+            a.bytes.total()
+        );
         // However many there are, a memo is no smaller than the least.
         assert_eq!(ZMEMO_BYTES >> room.halvings(1 << 40), ZMEMO_SHARE_LEAST);
         assert_eq!(MemoRoom::of(0).halvings(1), room.halvings(1 << 40));
@@ -18156,7 +18173,8 @@ mod tests {
                     z.group_ahead = store;
                 };
                 let plain = ZMemo::new();
-                let handle = crate::db::Options::default().handle_memo(&MemoRoom::of(usize::MAX), &Default::default());
+                let handle = crate::db::Options::default()
+                    .handle_memo(&MemoRoom::of(usize::MAX), &Default::default());
                 let memo = if store { &handle } else { &plain };
                 c.fresh();
                 set(&mut c.zfile);

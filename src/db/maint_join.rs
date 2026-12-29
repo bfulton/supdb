@@ -878,11 +878,35 @@ impl Maint {
             merge_landing_hold(&held);
             out
         });
+        let (why, unasked) = (self.merge_why, self.unasked);
+        self.fly(thread, |handle| Merging {
+            inputs,
+            bytes,
+            fences: kept_fences,
+            handle,
+            why,
+            join,
+            unasked,
+            began,
+            taken,
+            ended,
+        });
+        Ok(())
+    }
+
+    /// `thread` started, and `merging` of it in flight: a merge into
+    /// partitions or a gather. Whether it was: one the system refused a
+    /// thread is due still (`merge_unstarted`).
+    pub(super) fn fly(
+        &mut self,
+        thread: MergeThread,
+        merging: impl FnOnce(MergeHandle) -> Merging,
+    ) -> bool {
         let handle = match Db::spawn_merge(&self.shared, thread) {
             Ok(h) => h,
             Err(e) => {
                 self.merge_unstarted = Some(e);
-                return Ok(());
+                return false;
             }
         };
         if !self.compacting.is_empty() {
@@ -892,21 +916,10 @@ impl Maint {
             SealCounts::add(&self.shared.seal_counts.merges_quiet, 1);
         }
         self.idle_none = None;
-        self.compacting.push(Merging {
-            inputs,
-            bytes,
-            fences: kept_fences,
-            handle,
-            why: self.merge_why,
-            join,
-            unasked: self.unasked,
-            began,
-            taken,
-            ended,
-        });
+        self.compacting.push(merging(handle));
         self.z_give_way();
         self.publish_in_merge();
-        Ok(())
+        true
     }
 
     /// The merges in flight and their inputs' bytes, published for a

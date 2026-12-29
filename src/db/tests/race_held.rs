@@ -1160,7 +1160,7 @@ fn a_walk_of_a_snapshot_stops_where_it_is_told_to() {
     db.commit().unwrap();
     let h = db.reader().unwrap();
     h.scan(b"", 5, |_, _| {}).unwrap();
-    let kept = h.fs().scan_keys.borrow();
+    let kept = h.fs().order.borrow();
     let (_, snap) = kept.as_ref().expect("the premise: a snapshot was taken");
     assert_eq!(snap.len(), 100, "the premise: every key is in it");
     for (from, end, at) in [

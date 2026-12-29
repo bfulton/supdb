@@ -322,15 +322,23 @@ fn an_idle_plan_that_found_nothing_is_not_made_again() {
 
 /// Nor is a plan that started a merge, or was refused a thread for one,
 /// taken for one that found nothing, and a merge that is joined and fails,
-/// which publishes nothing, leaves its ranges to the next.
+/// which publishes nothing, leaves its ranges to the next. So of a merge into
+/// partitions, and of a gather, which the two small pieces are otherwise given.
 #[test]
 fn an_idle_plan_is_made_again_past_a_refused_thread_and_a_failed_merge() {
+    for share in [0, Options::default().gather_share] {
+        idle_plans_past_a_merge_not_made(share);
+    }
+}
+
+fn idle_plans_past_a_merge_not_made(gather_share: u64) {
     let opts = Options {
         publish_in_background: false,
         l0_trigger: 2,
+        gather_share,
         ..Options::default()
     };
-    let (mut db, d, _) = partitioned("idle-refused", 4, opts);
+    let (mut db, d, _) = partitioned(&format!("idle-refused-{gather_share}"), 4, opts);
     let refuse = |db: &Db| {
         db.shared
             .refuse_threads
@@ -357,6 +365,8 @@ fn an_idle_plan_is_made_again_past_a_refused_thread_and_a_failed_merge() {
     db.hold_merge_landing(true);
     assert!(planned(&mut db), "due still");
     assert_eq!(flying(&mut db), 1, "and started");
+    let gathers = db.seal_waits().gathers;
+    assert_eq!(gathers > 0, gather_share > 0, "premise: which it is");
     assert!(planned(&mut db), "the store with a merge in flight");
     assert!(!planned(&mut db), "looked at");
     db.hold_merge_landing(false);
