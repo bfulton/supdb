@@ -519,6 +519,7 @@ fn a_gather_that_meets_what_does_not_decrypt_names_no_output() {
         encryption: Encryption::Cipher(vault::tests::cipher(11)),
         partition_bytes: Some(64 << 20),
         inline_bytes: 0,
+        key_check: KeyCheck::AtFirstRead,
         ..opts()
     };
     let d = scratch("undecrypted");
@@ -550,7 +551,7 @@ fn a_gather_that_meets_what_does_not_decrypt_names_no_output() {
     };
     let bad = files.iter().position(of_piece).expect("a piece's file");
     let mut met = 0;
-    for at in (500..files[bad].1.len()).step_by(8 << 10) {
+    for at in (500..files[bad].1.len()).step_by(4 << 10) {
         std::fs::remove_dir_all(&d).unwrap();
         std::fs::create_dir_all(&d).unwrap();
         for (i, (p, bytes)) in files.iter().enumerate() {
@@ -946,6 +947,41 @@ fn a_range_waits_until_the_trigger_of_its_newest_pieces_are_of_a_size() {
     let (worth, gathers) = planned(&mut db);
     assert!(worth.is_empty(), "{worth:?}");
     assert_eq!(gathers.iter().map(Vec::len).collect::<Vec<_>>(), [4]);
+    drop(db);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// What its deletes make due is merged into its partition, where a quarter of
+/// the keys is no whole number too: left for its pieces to be a quarter, the
+/// range would be due at every plan and merged by none.
+#[test]
+fn a_range_its_deletes_make_due_waits_for_no_more() {
+    let d = scratch("dead-due");
+    let idle = Options {
+        l0_trigger: 100,
+        merge_chains: false,
+        ..opts()
+    };
+    let (mut db, _) = store(&d, idle);
+    let held: Vec<(Fence, usize)> = {
+        let _op = db.op();
+        let parts = db.segs().iter().filter(|s| s.level > 0);
+        parts
+            .map(|s| ((s.lo.clone(), s.hi.clone()), s.blob.keys()))
+            .collect()
+    };
+    assert!(held.iter().any(|(_, n)| n % 4 > 0), "premise: {held:?}");
+    let mut from = 0;
+    for (_, n) in &held {
+        for k in from..from + n / 4 {
+            db.delete(&key(k as u32));
+        }
+        from += n;
+    }
+    sealed(&mut db);
+    let (worth, gathers) = planned(&mut db);
+    let all: Vec<Fence> = held.into_iter().map(|(f, _)| f).collect();
+    assert_eq!((worth, gathers.len()), (all, 0));
     drop(db);
     std::fs::remove_dir_all(&d).unwrap();
 }
