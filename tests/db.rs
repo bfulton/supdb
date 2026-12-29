@@ -8496,6 +8496,62 @@ fn a_merge_refuses_a_segment_whose_keys_share_a_blocks_bytes() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The same of a piece among those merged with each other, over a partition
+/// they are thin beside: every piece stands.
+#[test]
+fn pieces_are_not_merged_with_one_whose_keys_share_a_blocks_bytes() {
+    let d = scratch("gather-shares");
+    let o = Options {
+        key_check: supdb::KeyCheck::AtFirstRead,
+        zpages: supdb::ZPages::Off,
+        publish_in_background: false,
+        l0_trigger: 2,
+        ..common::files(common::options())
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    for k in 0..3_000u32 {
+        db.append(format!("key-{k:05}").as_bytes(), &[k as u8; 2_000]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let thin = |db: &mut Db, from: u32| {
+        for k in from..from + 20 {
+            db.put(format!("key-{k:05}").as_bytes(), &[!k as u8; 2_000]);
+        }
+        db.commit().unwrap();
+        db.seal().unwrap();
+        db.settle()
+    };
+    thin(&mut db, 100).unwrap();
+    assert_eq!(db.levels(), (1, 1), "premise: a partition and a piece");
+    db.close().unwrap();
+    let piece = (common::seg_names(&d).into_iter()).find(|s| !s.starts_with("par-"));
+    forge_named(&d, &piece.expect("premise: a piece"), |sec, h| {
+        let at = |rank: usize| {
+            let word = &sec[h.dir_off + rank * 4..][..4];
+            // Past the lengths and nine bytes of key, to four.
+            h.recs_off + u32::from_le_bytes(word.try_into().unwrap()) as usize + 16
+        };
+        let (from, to) = (at(10), at(11));
+        assert_eq!(sec[from + 8..from + 12], 2_000u32.to_le_bytes(), "premise");
+        sec.copy_within(from..from + 20, to);
+    });
+    let mut db = Db::open(&d, o).unwrap();
+    let said = thin(&mut db, 200).expect_err("a gather of a forged piece");
+    assert!(db.seal_waits().gathers > 0, "premise");
+    assert!(
+        said.to_string().contains("the same bytes of a block"),
+        "{said}"
+    );
+    assert_eq!(db.levels(), (1, 2), "the pieces stand");
+    assert_eq!(
+        read_vec(&db, b"key-00205"),
+        vec![vec![!205u32 as u8; 2_000]]
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The same of a piece whose every record begins with a delete, over a
 /// partition of the same keys: the scan has read such a record for its delete
 /// before it hands out its values, and refuses the second key all the same.

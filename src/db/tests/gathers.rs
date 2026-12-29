@@ -69,6 +69,17 @@ fn write_one(db: &mut Db, model: &mut Model, k: u32, round: u32, how: u32) {
     }
 }
 
+/// The `i`th of the keys a round writes, spread over every partition: one in
+/// four is every round's, so that the pieces merged hold values of one key, and
+/// deletes of what the ones before them hold.
+fn thin_key(i: u32, round: u32) -> u32 {
+    if i.is_multiple_of(4) {
+        i * 100
+    } else {
+        (i * 100 + round * 37) % KEYS
+    }
+}
+
 /// A store of `KEYS` keys in partitions, with no piece.
 fn store(d: &Path, o: Options) -> (Db, Model) {
     let mut db = Db::create(d, o).unwrap();
@@ -119,6 +130,15 @@ fn pieces(db: &Db) -> Vec<Vec<u64>> {
         .filter(|s| s.level > 0)
         .map(|p| over(p))
         .collect()
+}
+
+/// The newest commit each partition's newest piece is named by.
+fn newest_over(db: &Db) -> Vec<u64> {
+    let _op = db.op();
+    let st = db.state();
+    let np = st.segs.partition_point(|s| s.level > 0);
+    let newest = |at| st.pieces_over(np, at).last().map_or(0, |s| s.seq);
+    (0..np).map(newest).collect()
 }
 
 /// Every segment and index in the store's directory that no live segment has.
@@ -200,11 +220,12 @@ fn thin_pieces_are_merged_with_each_other_until_they_are_a_quarter() {
         let before = parts(&db);
         let (gathers0, merges0) = (db.seal_waits().gathers, db.seal_waits().merges);
         let (mut round, mut most) = (0, 0);
+        let mut newest = vec![0; before.len()];
         // The writes that a tenth of the store's keys take.
         while round < 12 {
             round += 1;
             for i in 0..KEYS / 100 {
-                let k = (i * 100 + round * 37) % KEYS;
+                let k = thin_key(i, round);
                 write_one(&mut db, &mut model, k, round, i + round);
             }
             landed(&mut db);
@@ -216,6 +237,13 @@ fn thin_pieces_are_merged_with_each_other_until_they_are_a_quarter() {
                 let run = gather::gather_run(over.iter().copied());
                 assert!(run < 4, "{name}: round {round}: range {at} holds {over:?}");
             }
+            // What was merged is named by the newest of it, this round's.
+            let now = newest_over(&db);
+            assert!(
+                newest.iter().zip(&now).all(|(was, is)| was < is),
+                "{name}: round {round}: {newest:?}, then {now:?}"
+            );
+            newest = now;
             assert_eq!(strays(&db), Vec::<String>::new(), "{name}: round {round}");
             holds(&db, &model, &format!("{name}, round {round}"));
         }
@@ -234,7 +262,7 @@ fn thin_pieces_are_merged_with_each_other_until_they_are_a_quarter() {
             round += 1;
             assert!(round < 80, "{name}: {before:?} against {:?}", parts(&db));
             for i in 0..KEYS / 100 {
-                let k = (i * 100 + round * 37) % KEYS;
+                let k = thin_key(i, round);
                 write_one(&mut db, &mut model, k, round, i);
             }
             landed(&mut db);
@@ -256,7 +284,7 @@ fn thin_pieces_are_merged_with_each_other_until_they_are_a_quarter() {
         let before = parts(&db);
         for round in 1..=12 {
             for i in 0..KEYS / 100 {
-                let k = (i * 100 + round * 37) % KEYS;
+                let k = thin_key(i, round);
                 write_one(&mut db, &mut model, k, round, i + round);
             }
             landed(&mut db);
@@ -275,7 +303,7 @@ fn thin_pieces_are_merged_with_each_other_until_they_are_a_quarter() {
 /// A hundredth of the store's keys written, spread over every partition.
 fn write_thin(db: &mut Db, model: &mut Model, round: u32) {
     for i in 0..KEYS / 100 {
-        write_one(db, model, (i * 100 + round * 37) % KEYS, round, i + round);
+        write_one(db, model, thin_key(i, round), round, i + round);
     }
 }
 
@@ -481,6 +509,127 @@ fn a_gather_that_meets_a_damaged_piece_leaves_nothing_and_its_range_alone_waits(
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Under a cipher a value that does not decrypt reads as bytes that are not
+/// there: a gather that met one names no output, and its pieces stand.
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+#[test]
+fn a_gather_that_meets_what_does_not_decrypt_names_no_output() {
+    // One partition, and pieces of several chunks each.
+    let o = || Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(11)),
+        partition_bytes: Some(64 << 20),
+        inline_bytes: 0,
+        ..opts()
+    };
+    let d = scratch("undecrypted");
+    let mut db = Db::create(&d, o()).unwrap();
+    for k in 0..KEYS {
+        db.append(&key(k), &value(k, 0));
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let thin = |db: &mut Db, round: u32| {
+        for i in 0..KEYS / 32 {
+            db.put(&key(i * 32 + round), &value(i, round));
+        }
+        sealed(db);
+    };
+    for round in 1..=3 {
+        thin(&mut db, round);
+    }
+    assert_eq!(db.levels(), (1, 3), "premise");
+    drop(db);
+    let files = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path());
+    let files: Vec<(PathBuf, Vec<u8>)> = files
+        .map(|p| (p.clone(), std::fs::read(&p).unwrap()))
+        .collect();
+    // Whichever piece's: the partition's is two megabytes.
+    let of_piece = |(p, bytes): &(PathBuf, Vec<u8>)| {
+        let name = p.file_name().unwrap().to_str().unwrap();
+        name.starts_with("x-") && !name.contains('.') && bytes.len() < 1 << 20
+    };
+    let bad = files.iter().position(of_piece).expect("a piece's file");
+    let mut met = 0;
+    for at in (500..files[bad].1.len()).step_by(8 << 10) {
+        std::fs::remove_dir_all(&d).unwrap();
+        std::fs::create_dir_all(&d).unwrap();
+        for (i, (p, bytes)) in files.iter().enumerate() {
+            let mut bytes = bytes.clone();
+            if i == bad {
+                bytes[at] ^= 1;
+            }
+            std::fs::write(p, bytes).unwrap();
+        }
+        // One the open refuses is no gather's to meet.
+        let Ok(mut db) = Db::open(&d, o()) else {
+            continue;
+        };
+        let before = parts(&db);
+        db.hold_merge_start(true);
+        thin(&mut db, 4);
+        assert!(db.in_flight().1 && db.seal_waits().gathers > 0, "premise");
+        db.hold_merge_start(false);
+        let told = db.settle().expect_err("a gather of what did not decrypt");
+        assert!(told.to_string().contains("failed its check"), "{told}");
+        assert_eq!((parts(&db), db.levels()), (before, (1, 4)), "byte {at}");
+        met += 1;
+        db.crash();
+    }
+    assert!(met > 0, "premise: a byte no open refuses");
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// A gather makes each output durable behind it, before it writes the next, so
+/// that under a cipher, whose cache can give back no page of a file until then,
+/// it holds one range's bytes at a time; and says what each will take before it
+/// writes it, and what its writer held.
+#[cfg(all(target_os = "linux", feature = "cipher"))]
+#[test]
+fn a_gather_holds_one_output_at_a_time() {
+    let mut o = Options {
+        encryption: Encryption::Cipher(vault::tests::cipher(11)),
+        ..opts()
+    };
+    // Small enough for a writer of one range's to say what it holds
+    // (`HELD_BLOCKS`).
+    o.segment.block_size = 1024;
+    let d = scratch("one-at-a-time");
+    let (mut db, mut model) = store(&d, o);
+    for round in 1..=3 {
+        write_thin(&mut db, &mut model, round);
+        landed(&mut db);
+    }
+    db.hold_merge_start(true);
+    write_thin(&mut db, &mut model, 4);
+    sealed(&mut db);
+    assert!(db.in_flight().1 && db.seal_waits().gathers > 0, "premise");
+    let first: u64 = {
+        let _op = db.op();
+        let pieces = db.segs().iter().filter(|s| s.level == 0);
+        let over = pieces.filter(|s| s.lo.is_empty());
+        over.map(|s| vault::len(db.dir.join(&s.name)).unwrap())
+            .sum()
+    };
+    let gate = vault::tests::gate_persists(&d);
+    let said = db.cipher_counts().unwrap().expected;
+    db.shared.writer_held.store(0, AtomicOrdering::Relaxed);
+    db.hold_merge_start(false);
+    crate::bytes::wait_for("the first output at its envelope", || {
+        vault::tests::persist_gate_reached(&d)
+    });
+    let mut written = strays(&db);
+    written.retain(|n| !n.starts_with("ord-"));
+    assert_eq!(written.len(), 1, "{written:?}");
+    assert_eq!(db.cipher_counts().unwrap().expected - said, first);
+    assert!(db.shared.writer_held.load(AtomicOrdering::Relaxed) > 0);
+    drop(gate);
+    landed(&mut db);
+    assert!(pieces(&db).iter().all(|over| over.len() == 1));
+    holds(&db, &model, "gathered");
+    drop(db);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
 /// A gather whose landing finds an output gone lands nothing and leaves nothing,
 /// tells it once, and is made again when its while has passed.
 #[test]
@@ -618,6 +767,233 @@ fn planned(db: &mut Db) -> (Vec<Fence>, Vec<Vec<String>>) {
         Ok((p.worth, p.gathers.into_iter().map(|f| f.inputs).collect()))
     })
     .unwrap()
+}
+
+/// A store no plan merges, and its ranges, with four pieces over each: worth the
+/// rewrite of their partition by their bytes over the first, a tenth of the
+/// partition's in one key each, and by their keys over the second, a tenth of
+/// the partition's with four bytes each; and one such key each over any other.
+fn two_worth_it(d: &Path, o: Options) -> (Db, Vec<Fence>) {
+    let idle = Options {
+        l0_trigger: 100,
+        merge_chains: false,
+        ..o
+    };
+    let (mut db, _) = store(d, idle);
+    let ranges: Vec<Fence> = {
+        let _op = db.op();
+        let parts = db.segs().iter().filter(|s| s.level > 0);
+        parts.map(|s| (s.lo.clone(), s.hi.clone())).collect()
+    };
+    for round in 0..4usize {
+        for (at, (lo, hi)) in ranges.iter().enumerate() {
+            let within = |k: &Vec<u8>| k > lo && hi.as_ref().is_none_or(|h| k < h);
+            let keys: Vec<_> = (0..KEYS).map(key).filter(within).collect();
+            let (some, len) = match at {
+                0 => (1, keys.len() * 512 / 10),
+                1 => (keys.len() / 10, 4),
+                _ => (1, 4),
+            };
+            for k in &keys[round * some..(round + 1) * some] {
+                db.put(k, &vec![round as u8; len]);
+            }
+        }
+        sealed(&mut db);
+    }
+    assert!(pieces(&db).iter().all(|over| over.len() == 4), "premise");
+    (db, ranges)
+}
+
+/// Pieces are worth their partition's rewrite by a quarter of its bytes, however
+/// few the keys they are of, or by a quarter of its keys, however small: values
+/// written over by short ones would never come to a share of the bytes, nor
+/// their room be given back.
+#[test]
+fn pieces_are_worth_a_rewrite_by_their_bytes_or_by_their_keys() {
+    let d = scratch("worth");
+    let (mut db, ranges) = two_worth_it(&d, opts());
+    let (worth, gathers) = planned(&mut db);
+    assert_eq!(worth, ranges[..2], "of {ranges:?}");
+    assert_eq!(gathers.len(), ranges.len() - 2);
+    drop(db);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// Where one merge may run, a plan starts the one whose range holds the most
+/// pieces, of its merge into partitions and its gathers, so that neither
+/// starves the other; where two may, both.
+#[test]
+fn the_range_with_the_most_pieces_is_merged_first() {
+    let (gather, merge) = (true, false);
+    for (room, more, want) in [
+        (1, false, &[gather][..]),
+        (1, true, &[merge]),
+        (2, false, &[gather, merge]),
+        (2, true, &[merge, gather]),
+    ] {
+        let d = scratch(&format!("first-{room}-{more}"));
+        let o = Options {
+            merge_parallel: room,
+            merge_parallel_quiet: 0,
+            ..opts()
+        };
+        let (mut db, _) = two_worth_it(&d, o);
+        if more {
+            db.put(&key(0), b"a fifth over the first range");
+            sealed(&mut db);
+        }
+        db.hold_merge_start(true);
+        let started: Vec<bool> = db
+            .with_maint(|m| {
+                let due = m.merge_due(4, false).expect("partitions");
+                let plan = m.thin_out(due, 4);
+                m.start_parted(plan)?;
+                let of_pieces = |names: &[String]| names.iter().all(|n| n.starts_with("pcs-"));
+                Ok(m.compacting.iter().map(|c| of_pieces(&c.inputs)).collect())
+            })
+            .unwrap();
+        db.hold_merge_start(false);
+        assert_eq!(started, want, "room for {room}, a fifth piece: {more}");
+        drop(db);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+/// A plan made before a gather started names what that gather takes: started
+/// after it, it starts nothing, though there be room for another. And a slot no
+/// sync has answered for is synced before a gather of what it may name.
+#[test]
+fn a_range_is_gathered_once_and_from_pieces_a_synced_slot_names() {
+    let d = scratch("once");
+    let o = Options {
+        merge_parallel: 3,
+        ..opts()
+    };
+    let (mut db, _) = two_worth_it(&d, o);
+    db.hold_merge_start(true);
+    db.with_maint(|m| {
+        let plan = || {
+            let due = m.merge_due(4, false).expect("partitions");
+            m.thin_out(due, 4).gathers
+        };
+        let (first, second) = (plan(), plan());
+        m.slot_unsynced = true;
+        m.start_gathers(first)?;
+        assert!(!m.slot_unsynced, "the slot that names its inputs");
+        assert_eq!(m.compacting.len(), 1, "premise");
+        m.start_gathers(second)?;
+        assert_eq!(m.compacting.len(), 1);
+        Ok(())
+    })
+    .unwrap();
+    db.hold_merge_start(false);
+    drop(db);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// What a landing took since the plan is gathered no more: the start answers
+/// `Ok` and starts nothing.
+#[test]
+fn a_gather_of_pieces_that_are_gone_is_not_started() {
+    let d = scratch("gone");
+    let (mut db, ranges) = two_worth_it(&d, opts());
+    db.with_maint(|m| {
+        let due = m.merge_due(4, false).expect("partitions");
+        let plan = m.thin_out(due, 4);
+        m.start_compact(Some(ranges), false)?;
+        crate::bytes::wait_for("the merge's end", || m.merge_finished());
+        m.collect();
+        assert!(m.compacting.is_empty() && !plan.gathers.is_empty());
+        m.start_gathers(plan.gathers)?;
+        assert!(m.compacting.is_empty());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(db.seal_waits().gathers, 0);
+    drop(db);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// A range of the trigger's pieces, whose newest are too few to be merged with
+/// each other and all of them too little to have the partition written again,
+/// waits for more: two merged at a time, each byte would be written once a
+/// seal.
+#[test]
+fn a_range_waits_until_the_trigger_of_its_newest_pieces_are_of_a_size() {
+    let d = scratch("waits");
+    let idle = Options {
+        l0_trigger: 100,
+        merge_chains: false,
+        ..opts()
+    };
+    let (mut db, mut model) = store(&d, idle);
+    let mut next = 0;
+    let mut seal = |db: &mut Db, keys: u32| {
+        for k in next..next + keys {
+            write_one(db, &mut model, k, 1, 0);
+        }
+        next += keys;
+        sealed(db);
+    };
+    for keys in [20, 10, 1, 1] {
+        seal(&mut db, keys);
+    }
+    assert_eq!(pieces(&db)[0].len(), 4, "premise");
+    assert_eq!(planned(&mut db), (Vec::new(), Vec::new()));
+    // Two more, and the four of a size are merged, and they alone.
+    seal(&mut db, 1);
+    seal(&mut db, 1);
+    let (worth, gathers) = planned(&mut db);
+    assert!(worth.is_empty(), "{worth:?}");
+    assert_eq!(gathers.iter().map(Vec::len).collect::<Vec<_>>(), [4]);
+    drop(db);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// A partition an older release left holding a deleted key goes into its merge
+/// whatever lies over it, here nothing: no quarter of it need come first.
+#[test]
+fn a_partition_with_a_deleted_key_in_it_waits_for_no_pieces() {
+    let d = scratch("bare");
+    let promoting = Options {
+        join_partitions: false,
+        merge_plan_idle: false,
+        partition_on_flush: false,
+        l0_trigger: 1,
+        partition_bytes: Some(1 << 20),
+        ..opts()
+    };
+    let mut db = Db::create(&d, promoting.clone()).unwrap();
+    db.write_as_older_release(true);
+    for round in 0..3u32 {
+        for k in round * 100..round * 100 + 10 {
+            db.append(&key(k), &value(k, 0));
+        }
+        if round == 2 {
+            db.delete(&key(205));
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+    }
+    assert_eq!(db.levels(), (3, 0), "premise");
+    drop(db);
+    let idle = Options {
+        l0_trigger: 4,
+        merge_chains: false,
+        ..promoting
+    };
+    let mut db = Db::open(&d, idle).unwrap();
+    let left: Vec<Fence> = {
+        let _op = db.op();
+        let bare = db.segs().iter().filter(|s| s.bare);
+        bare.map(|s| (s.lo.clone(), s.hi.clone())).collect()
+    };
+    assert_eq!(left.len(), 1, "premise");
+    let (worth, gathers) = planned(&mut db);
+    assert_eq!((worth, gathers.len()), (left, 0));
+    drop(db);
+    std::fs::remove_dir_all(&d).unwrap();
 }
 
 /// A plan gathers the ranges with the most pieces first, up to an eighth of the
