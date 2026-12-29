@@ -175,7 +175,12 @@ pub(super) fn merge_sync_hold(counts: Option<&Shared>) {
     }
     sh.merge_hold
         .fetch_or(MERGE_HOLD_AT_SYNC, AtomicOrdering::AcqRel);
-    cond_hold_wait(&sh.merge_hold, MERGE_HOLD_SYNC);
+    let on = || sh.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_SYNC != 0;
+    while on() {
+        // In a store that was crashed the hold stands (`Life::held`).
+        sh.life.held_while(on);
+        std::thread::park_timeout(MAINT_LAND_POLL);
+    }
     sh.merge_hold
         .fetch_and(!MERGE_HOLD_AT_SYNC, AtomicOrdering::AcqRel);
 }

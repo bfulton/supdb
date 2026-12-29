@@ -57,13 +57,16 @@ fn thin(pieces: &[std::sync::Arc<Seg>], part: &Seg, share: u64) -> bool {
 }
 
 /// How many pieces, their bytes given newest first, a fold takes: each older
-/// one that is no larger than those newer than it together. So a byte is
-/// written again only into a piece twice what it was in, and the pieces left
-/// over a range double in size from each to the next older.
+/// one that is no more than a quarter larger than those newer than it together.
+/// So the pieces left over a range about double in size from each to the next
+/// older, and a byte is written again about once a doubling. The quarter is for
+/// pieces of one size give or take: held to no larger, a newest piece a little
+/// under the one before it was a run of its own, half the time, and up to
+/// eighteen pieces stood over a range where eleven do.
 pub(super) fn fold_run(newest_first: impl Iterator<Item = u64>) -> usize {
     let (mut n, mut bytes) = (0usize, 0u64);
     for b in newest_first {
-        if n > 0 && b > bytes {
+        if n > 0 && b > bytes.saturating_add(bytes / 4) {
             break;
         }
         n += 1;

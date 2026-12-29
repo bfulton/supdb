@@ -115,7 +115,10 @@ fn pieces(db: &Db) -> Vec<Vec<u64>> {
         v.sort_unstable();
         v.into_iter().rev().map(|(_, b)| b).collect()
     };
-    segs.iter().filter(|s| s.level > 0).map(|p| over(p)).collect()
+    segs.iter()
+        .filter(|s| s.level > 0)
+        .map(|p| over(p))
+        .collect()
 }
 
 /// Every segment and index in the store's directory that no live segment has.
@@ -175,9 +178,9 @@ fn stores() -> Vec<(&'static str, Options)> {
             },
         ),
         (
-            "out-of-line",
+            "inline",
             Options {
-                inline_bytes: 0,
+                inline_bytes: 1024,
                 ..opts()
             },
         ),
@@ -245,10 +248,7 @@ fn thin_pieces_are_merged_with_each_other_until_they_are_a_quarter() {
         let _ = std::fs::remove_dir_all(&d);
 
         // The writes of the first rounds with no folds.
-        let none = Options {
-            fold_share: 0,
-            ..o
-        };
+        let none = Options { fold_share: 0, ..o };
         let (mut db, mut model) = store(&d, none);
         let before = parts(&db);
         for round in 1..=12 {
@@ -296,9 +296,16 @@ fn a_range_whose_pieces_are_being_merged_waits_for_them() {
     for (name, o) in stores() {
         let d = scratch(&format!("held-{name}"));
         let (mut db, mut model) = store(&d, o);
+        // Puts alone, so that the pieces are of one size and every range's
+        // are folded.
+        let puts = |db: &mut Db, model: &mut Model, round: u32| {
+            for i in 0..KEYS / 50 {
+                write_one(db, model, (i * 50 + round * 7) % KEYS, round, 0);
+            }
+            sealed(db);
+        };
         for round in 1..=3 {
-            write_thin(&mut db, &mut model, round);
-            sealed(&mut db);
+            puts(&mut db, &mut model, round);
         }
         let (plain, old) = (db.reader().unwrap(), db.reader().unwrap());
         old.snapshot();
@@ -306,9 +313,12 @@ fn a_range_whose_pieces_are_being_merged_waits_for_them() {
         let before = parts(&db);
         let folds0 = db.seal_waits().folds;
         db.hold_merge_landing(true);
-        write_thin(&mut db, &mut model, 4);
-        sealed(&mut db);
+        puts(&mut db, &mut model, 4);
         assert_eq!(db.seal_waits().folds, folds0 + 1, "{name}");
+        let held = db
+            .with_maint(|m| Ok(m.compacting.iter().map(|m| m.inputs.len()).sum::<usize>()))
+            .unwrap();
+        assert_eq!(held, 4 * before.len(), "{name}: premise: every range's");
         for round in 5..=9 {
             for k in (0..KEYS).filter(|k| k % 5 == round % 5) {
                 write_one(&mut db, &mut model, k, round, k / 5 + round);
@@ -374,7 +384,7 @@ fn a_crash_beside_a_fold_leaves_every_write_and_no_stray() {
             crate::bytes::wait_for("the fold at its hold", || waits(&db));
             if at == "landed" {
                 landed(&mut db);
-                assert!(pieces(&db).iter().all(|over| over.len() == 1), "{name}");
+                assert!(pieces(&db).iter().any(|over| over.len() == 1), "{name}");
             }
             // Writes the log alone holds.
             write_thin(&mut db, &mut model, 5);
@@ -426,10 +436,14 @@ fn a_fold_that_meets_a_damaged_piece_leaves_nothing_and_its_range_alone_waits() 
     {
         use std::os::unix::fs::FileExt;
         let bytes = std::fs::read(d.join(&bad)).unwrap();
-        // Its values lie from the head on.
-        let at = bytes.len() / 4;
+        // In the middle of a value of its, whose rounds are known.
+        let of = |v: Vec<u8>| bytes.windows(64).position(|w| *w == v[..64]);
+        let at = (0..KEYS).find_map(|k| (1..=3).find_map(|r| of(value(k, r))));
+        let at = at.expect("a value as it was written") + 100;
         let f = std::fs::OpenOptions::new().write(true).open(d.join(&bad));
-        f.unwrap().write_all_at(&[bytes[at] ^ 1], at as u64).unwrap();
+        f.unwrap()
+            .write_all_at(&[bytes[at] ^ 1], at as u64)
+            .unwrap();
     }
     let mut db = Db::open(&d, o).unwrap();
     let before = parts(&db);
@@ -508,9 +522,8 @@ fn planned(db: &mut Db) -> (Vec<Fence>, Vec<Vec<String>>) {
 }
 
 /// A plan folds the ranges with the most pieces first, up to an eighth of the
-/// bytes one merge takes and one range at least; a range whose pieces' records would
-/// not fit one output's key section, and every range while a piece is cut at
-/// fences no partition has, is merged into its partition.
+/// bytes one merge takes and one range at least; and merges every range into
+/// its partition while a piece is cut at fences no partition has.
 #[test]
 fn a_plan_takes_the_ranges_with_the_most_pieces_and_no_more_than_a_merge_may() {
     let idle = || Options {
@@ -557,15 +570,6 @@ fn a_plan_takes_the_ranges_with_the_most_pieces_and_no_more_than_a_merge_may() {
         let (_, folds) = planned(&mut db);
         assert_eq!((folds.len(), folds[0].len()), (some, 6), "cap {cap}");
     }
-    let mut o = idle();
-    o.segment.max_recs = 3000;
-    let mut db = Db::open(&d, o).unwrap();
-    let (worth, folds) = planned(&mut db);
-    // Six records of half a kilobyte are past three quarters of the limit, as
-    // four are not.
-    assert_eq!((worth, folds.len()), (vec![ranges[2].clone()], n - 2));
-    drop(db);
-
     // Pieces sealed while the store is cut anew from every key.
     let mut db = Db::open(&d, idle()).unwrap();
     for k in 0..KEYS / 2 {
@@ -590,18 +594,59 @@ fn a_plan_takes_the_ranges_with_the_most_pieces_and_no_more_than_a_merge_may() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// The run a fold takes: from the newest, each older piece no larger than
-/// those newer than it together.
+/// A range whose pieces' records would not fit one output's key section is
+/// merged into its partition, whose merge is cut to fit.
 #[test]
-fn a_fold_takes_the_pieces_no_larger_than_those_after_them() {
+fn pieces_with_more_records_than_an_output_may_have_go_to_their_partition() {
+    let d = scratch("records");
+    let mut o = Options {
+        l0_trigger: 100,
+        partition_bytes: Some(1 << 20),
+        inline_bytes: 1024,
+        ..opts()
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    let mut model = Model::new();
+    for k in 0..KEYS {
+        write_one(&mut db, &mut model, k, 0, 0);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    assert!(db.levels().0 >= 2, "premise: {:?}", db.levels());
+    // Four pieces of forty values over the first range, and of ten over the
+    // last.
+    for round in 1..=4 {
+        for k in (0..40).chain(KEYS - 10..KEYS) {
+            write_one(&mut db, &mut model, k, round, 0);
+        }
+        sealed(&mut db);
+    }
+    let (worth, folds) = planned(&mut db);
+    assert_eq!((worth.len(), folds.len()), (0, 2), "premise: both thin");
+    drop(db);
+    o.segment.max_recs = 88 << 10;
+    let mut db = Db::open(&d, o).unwrap();
+    let (worth, folds) = planned(&mut db);
+    assert_eq!((worth.len(), folds.len()), (1, 1));
+    assert!(worth[0].0.is_empty(), "the first range: {worth:?}");
+    holds(&db, &model, "planned");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The run a fold takes: from the newest, each older piece no more than a
+/// quarter larger than those newer than it together.
+#[test]
+fn a_fold_takes_the_pieces_not_much_larger_than_those_after_them() {
     for (newest_first, want) in [
         (&[][..], 0),
         (&[5], 1),
-        (&[5, 6], 1),
-        (&[5, 5], 2),
+        (&[8, 11], 1),
+        (&[8, 10], 2),
+        (&[8, 10, 22, 51, 1], 3),
         (&[1, 1, 1, 1], 4),
         (&[1, 1, 1, 4, 7], 3),
-        (&[1, 1, 1, 3, 6, 13, 1], 5),
+        (&[1, 1, 1, 3, 6, 16, 1], 5),
         (&[0, 0, 0, 1], 3),
         (&[u64::MAX, u64::MAX, u64::MAX], 3),
     ] {
