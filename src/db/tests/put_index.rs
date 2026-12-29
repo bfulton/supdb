@@ -109,6 +109,104 @@ fn a_growth_places_each_entry_once() {
     }
 }
 
+/// An index made ahead of a table's writes (`MemTable::index_ahead`) is the
+/// size asked for, of the source the first one was, with the first one's
+/// bytes given back, and is not grown before it is half full. One no larger
+/// than the first is not made, nor one of an eighth of what the table's top
+/// leaves it, nor any where the block is refused.
+#[test]
+fn an_index_made_ahead_takes_a_tables_writes_without_a_doubling() {
+    const SLOTS: usize = 8 * INDEX_FIRST_SLOTS;
+    let slots = |m: &MemTable| m.index().unwrap().slots.len();
+    let rd = Readers::new(false);
+    let mut m = table();
+    let first = m.charge.bytes();
+    for few in [0, INDEX_FIRST_SLOTS / 2, INDEX_FIRST_SLOTS] {
+        m.index_ahead(few);
+        assert_eq!(slots(&m), INDEX_FIRST_SLOTS, "{few}");
+    }
+    m.charge.set_room(first + 8 * 8 * SLOTS, 0);
+    m.index_ahead(SLOTS);
+    assert_eq!(slots(&m), INDEX_FIRST_SLOTS, "an eighth of the room");
+    m.charge.set_room(first + 8 * 8 * SLOTS + 8, 0);
+    m.index_ahead(SLOTS);
+    assert_eq!(slots(&m), SLOTS);
+    assert!(m.index().unwrap().slots.src.populates());
+    assert_eq!(m.charge.bytes(), first + 8 * (SLOTS - INDEX_FIRST_SLOTS));
+    let none = &mut Undo::default();
+    let key = |i: usize| format!("{i:016}").into_bytes();
+    for i in 0..SLOTS / 2 {
+        put_roomed(&m, &rd, &key(i), &i.to_le_bytes(), false, none);
+    }
+    assert_eq!((slots(&m), occupied(&m)), (SLOTS, SLOTS / 2), "half full");
+    put_roomed(&m, &rd, &key(SLOTS / 2), b"", false, none);
+    assert_eq!(slots(&m), 2 * SLOTS, "past half");
+    for i in 0..SLOTS / 2 {
+        assert_eq!(table_values(&m, &key(i)), [i.to_le_bytes()], "{i}");
+    }
+}
+
+/// The table made in a full one's place begins with half the index the full
+/// one came to; one made at a flush begins with the first.
+#[test]
+fn a_full_tables_successor_begins_with_half_its_index() {
+    let live = |db: &Db| {
+        let _op = db.op();
+        (db.state().lives, db.mem().own_slots())
+    };
+    for publish_in_background in [false, true] {
+        let dir = crate::scratch::path("index-ahead");
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Options {
+            seal_bytes: 1 << 20,
+            publish_in_background,
+            memory_budget: Some(super::table_ends::ROOM),
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        let mut n = 0u64;
+        let mut seals = 0;
+        while seals < 3 {
+            for _ in 0..64 {
+                n += 1;
+                let k = splitmix(n).to_be_bytes();
+                db.put(&k, &[b'v'; 100]);
+            }
+            let (lives, had) = live(&db);
+            db.commit().unwrap();
+            let (now, has) = live(&db);
+            if now == lives {
+                assert_eq!(has, had, "a commit that seals nothing");
+                continue;
+            }
+            seals += 1;
+            assert!(had >= 8 * INDEX_FIRST_SLOTS, "premise: {had} slots");
+            assert_eq!(
+                has,
+                had / 2,
+                "background {publish_in_background}, seal {seals}"
+            );
+        }
+        for _ in 0..64 {
+            n += 1;
+            db.put(&splitmix(n).to_be_bytes(), &[b'v'; 100]);
+        }
+        db.commit().unwrap();
+        assert!(live(&db).1 > INDEX_FIRST_SLOTS, "premise");
+        db.flush().unwrap();
+        assert_eq!(live(&db).1, INDEX_FIRST_SLOTS, "after a flush");
+        for i in 1..=n {
+            let k = splitmix(i).to_be_bytes();
+            let mut held = 0;
+            db.read_all(&k, |v| held += usize::from(v == [b'v'; 100]))
+                .unwrap();
+            assert_eq!(held, 1, "{i}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// One write of the one writer's table with the room the engine makes
 /// before it: a put, over the head's bytes where `overwrite` may.
 fn put_roomed(m: &MemTable, rd: &Readers, k: &[u8], v: &[u8], overwrite: bool, undo: &mut Undo) {

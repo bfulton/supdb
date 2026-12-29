@@ -7528,6 +7528,42 @@ impl MemTable {
         Ok(unsafe { &*fresh })
     }
 
+    /// The slots of the index of a table the one writer grows; zero for any
+    /// other.
+    pub(super) fn own_slots(&self) -> usize {
+        let own = self.index().filter(|_| self.shared.is_none());
+        own.map_or(0, |i| i.slots.len())
+    }
+
+    /// The index of a table nothing is in yet made at `slots`, half of what
+    /// the full table before it came to, so that its writes meet the last of
+    /// the doublings between and not each of them. A doubling is one commit's,
+    /// and from the first index on (`INDEX_FIRST_SLOTS`) they were eight to
+    /// ten a table: more than one commit in a hundred of a load, whose
+    /// longest hundredth they were. Not the whole of it, which a table of
+    /// fewer keys than the last would leave empty.
+    ///
+    /// Left at the first size where the block is an eighth of what the
+    /// table's top leaves it or more, and where it is refused: the doublings
+    /// ask again as they come.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn index_ahead(&mut self, slots: usize) {
+        debug_assert!(self.is_empty() && self.shared.is_none(), "nothing in it");
+        let Some(first) = self.index() else { return };
+        let bytes = slots * std::mem::size_of::<AtomicU64>();
+        if slots <= first.slots.len() || bytes >= self.charge.left() / 8 {
+            return;
+        }
+        let Ok(made) = Index::with_slots(slots, first.slots.src.clone()) else {
+            return;
+        };
+        let first = std::mem::replace(self.head.index.get_mut(), Box::into_raw(Box::new(made)));
+        // SAFETY: the table's own, made by `Box` with it, and no other
+        // thread has the table yet.
+        drop(unsafe { Box::from_raw(first) });
+    }
+
     /// Writer: free the retired indexes no reader can still hold, in one
     /// read of the table for the whole list, since a read of it is a
     /// sweep, with the barrier a sweep issues.

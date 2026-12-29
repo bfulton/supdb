@@ -476,6 +476,9 @@ impl Db {
         // Where it begins in the log: nothing is staged when a table is
         // made, so every record past this number is the new table's.
         t.from.store(self.wal.seq, AtomicOrdering::Relaxed);
+        if !shared && self.filled_slots > 0 {
+            t.index_ahead(self.filled_slots / 2);
+        }
         t.born = self.shared.readers.birth();
         t.recs_bound
             .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);

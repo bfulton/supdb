@@ -2717,7 +2717,10 @@ impl Db {
                     SealCounts::add(&self.shared.seal_counts.room_seals, 1);
                 }
                 let ts = std::time::Instant::now();
-                tail!(self.seal());
+                self.filled_slots = self.mem().own_slots();
+                let sealed = self.seal();
+                self.filled_slots = 0;
+                tail!(sealed);
                 SealCounts::add(
                     &self.shared.seal_counts.freeze_ns,
                     ts.elapsed().as_nanos() as u64,

@@ -1247,6 +1247,10 @@ pub struct Db {
     /// has made both durable (`Db::drain_run_covered`).
     pub(super) drain_run: Option<LooseRun>,
     pub(super) mem_bytes: usize,
+    /// The slots a full table's index had, while the commit that found it
+    /// full seals it, for the table made in its place (`Db::fresh_table`);
+    /// zero otherwise.
+    pub(super) filled_slots: usize,
     /// What the open that made this handle replayed (`Stats::open_replayed_log_bytes`):
     /// the log's bytes it walked, the WAL's valid bytes and the runs'
     /// files, and the live table's bytes the replay rebuilt. Zero for a
