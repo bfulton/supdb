@@ -26,10 +26,11 @@ pub(super) fn is_recs_refusal(e: &std::io::Error) -> bool {
 }
 
 /// What a failed merge wrote under the ids it took, `taken`, removed: its
-/// temp names (`compact-`), the partitions it finished and their ordered
-/// indexes, and their form files. Each id was handed to that merge alone
-/// as it made the output (`Emitter::take_id`), and a merge that failed is
-/// landed by nobody, so nothing under them is live.
+/// temp names (`compact-`), the partitions it finished, or a fold's pieces
+/// (`Maint::start_folds`), and their ordered indexes, and their form files.
+/// Each id was handed to that merge alone as it made the output
+/// (`Emitter::take_id`), and a merge that failed is landed by nobody, so
+/// nothing under them is live.
 pub(super) fn remove_merge_leavings(dir: &Path, taken: &[u64]) {
     let Ok(names) = vault::names(dir) else {
         return;
@@ -40,6 +41,7 @@ pub(super) fn remove_merge_leavings(dir: &Path, taken: &[u64]) {
                 .strip_suffix(".tmp")
                 .and_then(|x| x.parse::<u64>().ok()),
             None if name.starts_with("par-")
+                || name.starts_with("pcs-")
                 || name.starts_with("ord-")
                 || name.starts_with("zpg-") =>
             {
@@ -331,6 +333,34 @@ pub(super) fn compact_job(plan: MergePlan) -> Result<MergeOut> {
 pub(super) fn merge_dir_sync(counts: Option<&Shared>, dir_held: &mut vault::HeldDir) -> Result<()> {
     merge_sync_hold(counts);
     dir_held.sync()
+}
+
+/// A test's hold before a merge reads anything (`Db::hold_merge_start`):
+/// its inputs are named already. In a store that was crashed the hold
+/// stands (`Life::held`).
+pub(super) fn merge_start_hold(held: &Shared) {
+    while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0 {
+        held.life
+            .held_while(|| held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0);
+        std::thread::park_timeout(MAINT_LAND_POLL);
+    }
+}
+
+/// A test's hold before a merge's landing (`Db::hold_merge_landing`), its
+/// outputs written and their directory fsynced.
+pub(super) fn merge_landing_hold(held: &Shared) {
+    let on = || held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0;
+    if !on() {
+        return;
+    }
+    held.merge_hold
+        .fetch_or(MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
+    while on() {
+        held.life.held_while(on);
+        std::thread::park_timeout(MAINT_LAND_POLL);
+    }
+    held.merge_hold
+        .fetch_and(!MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
 }
 
 /// What a merge's walk does at each of its steps about the cache its
@@ -2101,6 +2131,8 @@ pub(super) struct SealCounts {
     pub(super) seal_ns: AtomicU64,
     pub(super) merge_ns: AtomicU64,
     pub(super) merges: AtomicU64,
+    /// Merges of pieces with each other among them (`Maint::start_folds`).
+    pub(super) folds: AtomicU64,
     pub(super) plans: AtomicU64,
     pub(super) merges_beside: AtomicU64,
     /// Partition merges started past `merge_parallel`, in a write-only
@@ -2212,6 +2244,7 @@ impl SealCounts {
             readable_held: get(&self.readable_held),
             looks_held: get(&self.looks_held),
             merges: get(&self.merges),
+            folds: get(&self.folds),
             plans: get(&self.plans),
             merges_beside: get(&self.merges_beside),
             merges_quiet: get(&self.merges_quiet),
@@ -2404,6 +2437,8 @@ pub struct SealWaits {
     /// durable landing plans the merges the landed set makes due, and so
     /// does a merge's own under `Options::merge_chains`.
     pub merges: u64,
+    /// Merges of pieces with each other among them (`Maint::start_folds`).
+    pub folds: u64,
     pub plans: u64,
     /// Partition merges started while another was in flight
     /// (`Options::merge_parallel`).

@@ -201,6 +201,8 @@ static BOUNDS: &[Bounds] = &[
         Number::Usize(&mut o.shared_index_slots)
     }),
     #[cfg(feature = "testing")]
+    b("fold_share", 0, ANY, |o| Number::U64(&mut o.fold_share)),
+    #[cfg(feature = "testing")]
     b("merge_bytes_cap", 0, ANY, |o| {
         Number::U64(&mut o.merge_bytes_cap)
     }),

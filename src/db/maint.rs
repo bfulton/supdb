@@ -2811,6 +2811,14 @@ impl Maint {
                     }
                     return Ok(());
                 }
+                let parted = self.thin_out(due, trigger);
+                if !parted.folds.is_empty() {
+                    return self.start_parted(parted);
+                }
+                let due = parted.worth;
+                if due.is_empty() {
+                    return Ok(());
+                }
                 let rest_n = due.len();
                 if self.merge_trace {
                     self.plan_mark(2);

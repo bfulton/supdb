@@ -419,15 +419,7 @@ impl Maint {
         let thread: MergeThread = Box::new(move || {
             // Dropped after the job's return or through its unwind.
             let _end = end;
-            // A test's hold before the merge reads anything
-            // (`Db::hold_merge_start`): its inputs are named already. In
-            // a store that was crashed the hold stands (`Life::held`).
-            while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0 {
-                held.life.held_while(|| {
-                    held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_START != 0
-                });
-                std::thread::park_timeout(MAINT_LAND_POLL);
-            }
+            merge_start_hold(&held);
             let out = compact_job(MergePlan {
                 dir,
                 inputs: job_inputs,
@@ -449,20 +441,7 @@ impl Maint {
                 ahead_shares,
                 zfinish,
             });
-            // A test's hold before the landing (`Db::hold_merge_landing`),
-            // the merge's outputs written and their directory fsynced.
-            if held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
-                held.merge_hold
-                    .fetch_or(MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
-                while held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0 {
-                    held.life.held_while(|| {
-                        held.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_LANDING != 0
-                    });
-                    std::thread::park_timeout(MAINT_LAND_POLL);
-                }
-                held.merge_hold
-                    .fetch_and(!MERGE_HOLD_WAITING, AtomicOrdering::AcqRel);
-            }
+            merge_landing_hold(&held);
             out
         });
         let handle = match Db::spawn_merge(&self.shared, thread) {

@@ -1,0 +1,611 @@
+//! Pieces merged with each other while they are thin beside their partition
+//! (`fold.rs`).
+
+use super::*;
+use std::collections::BTreeMap;
+
+type Model = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
+
+const KEYS: u32 = 4000;
+
+fn scratch(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("supdb-next-fold-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Partitions of a few hundred keys, and a merge that is one range's.
+fn opts() -> Options {
+    Options {
+        direct_ingest: false,
+        publish_in_background: false,
+        partition_bytes: Some(256 << 10),
+        l0_trigger: 4,
+        zpages: ZPages::Off,
+        ..Options::default()
+    }
+}
+
+fn key(k: u32) -> Vec<u8> {
+    format!("key-{k:06}").into_bytes()
+}
+
+/// Half a kilobyte that does not compress.
+fn value(k: u32, round: u32) -> Vec<u8> {
+    let mut x = (u64::from(k) << 32 | u64::from(round)) ^ 0x9e37_79b9_7f4a_7c15;
+    let mut v = Vec::with_capacity(512);
+    while v.len() < 512 {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        v.extend_from_slice(&x.to_le_bytes());
+    }
+    v
+}
+
+/// One write of `k`: a put, an append, a delete, or a delete and an append,
+/// by `how`.
+fn write_one(db: &mut Db, model: &mut Model, k: u32, round: u32, how: u32) {
+    let (name, v) = (key(k), value(k, round));
+    match how % 4 {
+        0 => {
+            db.put(&name, &v);
+            model.insert(name, vec![v]);
+        }
+        1 => {
+            db.append(&name, &v);
+            model.entry(name).or_default().push(v);
+        }
+        2 => {
+            db.delete(&name);
+            model.remove(&name);
+        }
+        _ => {
+            db.delete(&name);
+            db.append(&name, &v);
+            model.insert(name, vec![v]);
+        }
+    }
+}
+
+/// A store of `KEYS` keys in partitions, with no piece.
+fn store(d: &Path, o: Options) -> (Db, Model) {
+    let mut db = Db::create(d, o).unwrap();
+    let mut model = Model::new();
+    for k in 0..KEYS {
+        db.append(&key(k), &value(k, 0));
+        model.insert(key(k), vec![value(k, 0)]);
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let (parts, l0) = db.levels();
+    assert!(parts >= 5 && l0 == 0, "premise: {parts} partitions, {l0}");
+    (db, model)
+}
+
+/// The table sealed, and every merge its landing planned landed.
+fn landed(db: &mut Db) {
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.settle().unwrap();
+    // A merge's landing plans too.
+    crate::bytes::wait_for("the merges' landings", || {
+        db.settle().unwrap();
+        !db.in_flight().1
+    });
+}
+
+fn parts(db: &Db) -> Vec<String> {
+    let _op = db.op();
+    let names = db.segs().iter().filter(|s| s.level > 0);
+    names.map(|s| s.name.clone()).collect()
+}
+
+/// The pieces over each partition, newest first, by the bytes they hold.
+fn pieces(db: &Db) -> Vec<Vec<u64>> {
+    let _op = db.op();
+    let segs = db.segs();
+    let over = |p: &Seg| {
+        let mut v: Vec<(u64, u64)> = segs
+            .iter()
+            .filter(|s| s.level == 0 && fences_overlap(&s.lo, &s.hi, &p.lo, &p.hi))
+            .map(|s| (s.seq, s.data))
+            .collect();
+        v.sort_unstable();
+        v.into_iter().rev().map(|(_, b)| b).collect()
+    };
+    segs.iter().filter(|s| s.level > 0).map(|p| over(p)).collect()
+}
+
+/// Every segment and index in the store's directory that no live segment has.
+fn strays(db: &Db) -> Vec<String> {
+    let live: Vec<String> = {
+        let _op = db.op();
+        db.segs().iter().map(|s| s.name.clone()).collect()
+    };
+    let ords: Vec<String> = live.iter().filter_map(|n| Db::ord_name_for(n)).collect();
+    let mut names = vault::names(&db.dir).unwrap();
+    names.retain(|n| {
+        (n.ends_with(".sup") && !live.contains(n))
+            || (n.starts_with("ord-") && !ords.contains(n))
+            || n.starts_with("compact-")
+    });
+    names
+}
+
+/// `r`'s point reads of every key ever written, and its scan of the store.
+fn holds(r: &Reader, model: &Model, what: &str) {
+    for k in 0..KEYS {
+        let mut got = Vec::new();
+        r.read_all(&key(k), |v| got.push(v.to_vec())).unwrap();
+        let want = model.get(&key(k)).cloned().unwrap_or_default();
+        assert!(
+            got == want,
+            "{what}: key {k}: {} values read, {} written",
+            got.len(),
+            want.len()
+        );
+    }
+    let mut seen = Model::new();
+    r.scan(b"", usize::MAX, |k, v| {
+        seen.entry(k.to_vec()).or_default().push(v.to_vec())
+    })
+    .unwrap();
+    assert!(seen == *model, "{what}: the scan");
+}
+
+/// The four shapes a store's files take.
+fn stores() -> Vec<(&'static str, Options)> {
+    vec![
+        ("files", opts()),
+        (
+            "one-file",
+            Options {
+                one_file: true,
+                ..opts()
+            },
+        ),
+        #[cfg(feature = "cipher")]
+        (
+            "cipher",
+            Options {
+                encryption: Encryption::Cipher(vault::tests::cipher(11)),
+                ..opts()
+            },
+        ),
+        (
+            "out-of-line",
+            Options {
+                inline_bytes: 0,
+                ..opts()
+            },
+        ),
+    ]
+}
+
+/// Writes a hundredth of a partition at a time have its pieces merged with
+/// each other and leave it as it is, whatever was written, until they come to
+/// a quarter of it; and a store's reads are the same at every step, through a
+/// handle and after an open. With no folds the same writes write the
+/// partitions again and again.
+#[test]
+fn thin_pieces_are_merged_with_each_other_until_they_are_a_quarter() {
+    for (name, o) in stores() {
+        let d = scratch(name);
+        let (mut db, mut model) = store(&d, o.clone());
+        let before = parts(&db);
+        let (folds0, merges0) = (db.seal_waits().folds, db.seal_waits().merges);
+        let (mut round, mut most) = (0, 0);
+        // The writes that a tenth of the store's keys take.
+        while round < 12 {
+            round += 1;
+            for i in 0..KEYS / 100 {
+                let k = (i * 100 + round * 37) % KEYS;
+                write_one(&mut db, &mut model, k, round, i + round);
+            }
+            landed(&mut db);
+            assert_eq!(parts(&db), before, "{name}: round {round}");
+            for (at, over) in pieces(&db).iter().enumerate() {
+                most = most.max(over.len());
+                // Each run of a trigger's pieces, no older one more than those
+                // newer than it together, was merged.
+                let run = fold::fold_run(over.iter().copied());
+                assert!(run < 4, "{name}: round {round}: range {at} holds {over:?}");
+            }
+            assert_eq!(strays(&db), Vec::<String>::new(), "{name}: round {round}");
+            holds(&db, &model, &format!("{name}, round {round}"));
+        }
+        let (folds, merges) = (db.seal_waits().folds, db.seal_waits().merges);
+        assert!(
+            folds >= folds0 + 3 && merges - merges0 == folds - folds0,
+            "{name}: {folds0} to {folds} folds, {merges0} to {merges} merges"
+        );
+        assert!(most <= 6, "{name}: {most} pieces over a range");
+        drop(db);
+        let mut db = Db::open(&d, o.clone()).unwrap();
+        holds(&db, &model, &format!("{name}, reopened"));
+        // On to the quarter: every partition is written again, once each for
+        // a quarter of its keys.
+        while parts(&db).iter().any(|p| before.contains(p)) {
+            round += 1;
+            assert!(round < 80, "{name}: {before:?} against {:?}", parts(&db));
+            for i in 0..KEYS / 100 {
+                let k = (i * 100 + round * 37) % KEYS;
+                write_one(&mut db, &mut model, k, round, i);
+            }
+            landed(&mut db);
+        }
+        assert!(round >= 20, "{name}: a partition written at round {round}");
+        holds(&db, &model, &format!("{name}, merged"));
+        db.flush().unwrap();
+        assert_eq!(db.levels().1, 0);
+        holds(&db, &model, &format!("{name}, flushed"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+
+        // The writes of the first rounds with no folds.
+        let none = Options {
+            fold_share: 0,
+            ..o
+        };
+        let (mut db, mut model) = store(&d, none);
+        let before = parts(&db);
+        for round in 1..=12 {
+            for i in 0..KEYS / 100 {
+                let k = (i * 100 + round * 37) % KEYS;
+                write_one(&mut db, &mut model, k, round, i + round);
+            }
+            landed(&mut db);
+        }
+        assert_eq!(db.seal_waits().folds, 0, "{name}");
+        assert!(
+            parts(&db).iter().all(|p| !before.contains(p)),
+            "{name}: the control's partitions were all written again"
+        );
+        holds(&db, &model, &format!("{name}, no folds"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A hundredth of the store's keys written, spread over every partition.
+fn write_thin(db: &mut Db, model: &mut Model, round: u32) {
+    for i in 0..KEYS / 100 {
+        write_one(db, model, (i * 100 + round * 37) % KEYS, round, i + round);
+    }
+}
+
+/// The table sealed and its landing taken in, whatever merge runs.
+fn sealed(db: &mut Db) {
+    db.commit().unwrap();
+    db.seal().unwrap();
+    crate::bytes::wait_for("the seal's landing", || {
+        db.commit().unwrap();
+        !db.in_flight().0
+    });
+}
+
+/// While a range's pieces are being merged with each other, no merge takes
+/// what lies over the range, though the pieces sealed meanwhile are worth the
+/// partition's rewrite: it would write them under the older values the fold
+/// holds, and a key's values would come back out of order. Handles and
+/// snapshots from before, amid and after read what they are of.
+#[test]
+fn a_range_whose_pieces_are_being_merged_waits_for_them() {
+    for (name, o) in stores() {
+        let d = scratch(&format!("held-{name}"));
+        let (mut db, mut model) = store(&d, o);
+        for round in 1..=3 {
+            write_thin(&mut db, &mut model, round);
+            sealed(&mut db);
+        }
+        let (plain, old) = (db.reader().unwrap(), db.reader().unwrap());
+        old.snapshot();
+        let was = model.clone();
+        let before = parts(&db);
+        let folds0 = db.seal_waits().folds;
+        db.hold_merge_landing(true);
+        write_thin(&mut db, &mut model, 4);
+        sealed(&mut db);
+        assert_eq!(db.seal_waits().folds, folds0 + 1, "{name}");
+        for round in 5..=9 {
+            for k in (0..KEYS).filter(|k| k % 5 == round % 5) {
+                write_one(&mut db, &mut model, k, round, k / 5 + round);
+            }
+            sealed(&mut db);
+            assert_eq!(db.stats().merges_in_flight, 1, "{name}: round {round}");
+        }
+        assert_eq!(parts(&db), before, "{name}");
+        let amid = db.reader().unwrap();
+        amid.snapshot();
+        holds(&plain, &model, &format!("{name}: a handle, held"));
+        holds(&old, &was, &format!("{name}: a snapshot, held"));
+        db.hold_merge_landing(false);
+        let now = model.clone();
+        write_thin(&mut db, &mut model, 10);
+        landed(&mut db);
+        assert!(
+            parts(&db).iter().all(|p| !before.contains(p)),
+            "{name}: the rewrite the fold kept waiting"
+        );
+        holds(&db, &model, &format!("{name}: the writer, after"));
+        holds(&plain, &model, &format!("{name}: a handle, after"));
+        holds(&old, &was, &format!("{name}: a snapshot, after"));
+        holds(&amid, &now, &format!("{name}: a snapshot from amid, after"));
+        drop((plain, old, amid));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A process that dies with a fold begun, written and not yet synced, synced
+/// and not landed, or landed, leaves a store that opens with every write and
+/// nothing of the fold's that it does not list.
+#[test]
+fn a_crash_beside_a_fold_leaves_every_write_and_no_stray() {
+    for (name, o) in stores() {
+        for at in ["begun", "written", "synced", "landed"] {
+            let d = scratch(&format!("crash-{name}-{at}"));
+            let (mut db, mut model) = store(&d, o.clone());
+            for round in 1..=3 {
+                write_thin(&mut db, &mut model, round);
+                sealed(&mut db);
+            }
+            let folds0 = db.seal_waits().folds;
+            match at {
+                "begun" => db.hold_merge_start(true),
+                "written" => db.hold_merge_sync(true),
+                "synced" => db.hold_merge_landing(true),
+                _ => {}
+            }
+            write_thin(&mut db, &mut model, 4);
+            sealed(&mut db);
+            assert_eq!(db.seal_waits().folds, folds0 + 1, "{name}, {at}");
+            let waits = |db: &Db| {
+                let hold = db.shared.merge_hold.load(AtomicOrdering::Acquire);
+                match at {
+                    "begun" => db.in_flight().1,
+                    "written" => hold & MERGE_HOLD_AT_SYNC != 0,
+                    "synced" => hold & MERGE_HOLD_WAITING != 0,
+                    _ => true,
+                }
+            };
+            crate::bytes::wait_for("the fold at its hold", || waits(&db));
+            if at == "landed" {
+                landed(&mut db);
+                assert!(pieces(&db).iter().all(|over| over.len() == 1), "{name}");
+            }
+            // Writes the log alone holds.
+            write_thin(&mut db, &mut model, 5);
+            db.commit().unwrap();
+            db.crash();
+            let mut db = Db::open(&d, o.clone()).unwrap();
+            assert_eq!(strays(&db), Vec::<String>::new(), "{name}, {at}");
+            holds(&db, &model, &format!("{name}, {at}: opened"));
+            for round in 6..=9 {
+                write_thin(&mut db, &mut model, round);
+                landed(&mut db);
+            }
+            assert!(db.seal_waits().folds > 0, "{name}, {at}: folds go on");
+            holds(&db, &model, &format!("{name}, {at}: written on"));
+            db.flush().unwrap();
+            holds(&db, &model, &format!("{name}, {at}: flushed"));
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// A piece that does not read as it was written fails the fold that reads it,
+/// which leaves none of its outputs; the failure is told, by the piece's name,
+/// and the piece's range alone is left as it stands.
+#[test]
+fn a_fold_that_meets_a_damaged_piece_leaves_nothing_and_its_range_alone_waits() {
+    let o = Options {
+        inline_bytes: 0,
+        ..opts()
+    };
+    let d = scratch("damaged");
+    let (mut db, mut model) = store(&d, o.clone());
+    for round in 1..=3 {
+        write_thin(&mut db, &mut model, round);
+        landed(&mut db);
+    }
+    // The oldest piece of the last range, which a fold comes to when it has
+    // written the ranges before it.
+    let bad = {
+        let _op = db.op();
+        let segs = db.segs();
+        let lo = segs.iter().filter(|s| s.level == 0).map(|s| &s.lo).max();
+        let lo = lo.unwrap().clone();
+        let over = segs.iter().filter(|s| s.level == 0 && s.lo == lo);
+        over.min_by_key(|s| s.seq).unwrap().name.clone()
+    };
+    drop(db);
+    {
+        use std::os::unix::fs::FileExt;
+        let bytes = std::fs::read(d.join(&bad)).unwrap();
+        // Its values lie from the head on.
+        let at = bytes.len() / 4;
+        let f = std::fs::OpenOptions::new().write(true).open(d.join(&bad));
+        f.unwrap().write_all_at(&[bytes[at] ^ 1], at as u64).unwrap();
+    }
+    let mut db = Db::open(&d, o).unwrap();
+    let before = parts(&db);
+    let mut told = 0;
+    for round in 4..=12 {
+        for i in 0..KEYS / 100 {
+            write_one(&mut db, &mut model, i * 100 + round, round, 0);
+        }
+        for e in [db.commit().err(), db.seal().err()].into_iter().flatten() {
+            assert!(e.to_string().contains(&bad), "round {round}: {e}");
+            told += 1;
+        }
+        crate::bytes::wait_for("the landings", || {
+            for e in [db.settle().err(), db.commit().err()].into_iter().flatten() {
+                assert!(e.to_string().contains(&bad), "round {round}: {e}");
+                told += 1;
+            }
+            let (seal, merge) = db.in_flight();
+            !seal && !merge
+        });
+        assert_eq!(strays(&db), Vec::<String>::new(), "round {round}");
+    }
+    assert!(told > 0, "the damage was told");
+    let over: Vec<usize> = pieces(&db).iter().map(Vec::len).collect();
+    let (last, rest) = over.split_last().unwrap();
+    assert!(
+        *last == 12 && rest.iter().all(|n| *n <= 5),
+        "pieces over each range: {over:?}"
+    );
+    assert_eq!(parts(&db), before);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Deletes are keys without bytes: their pieces come to a quarter of a
+/// partition by its keys, so that a store emptied a little at a time gives
+/// back its room with nobody asking for a flush.
+#[test]
+fn a_store_deleted_a_little_at_a_time_gives_back_its_room() {
+    let d = scratch("deleted");
+    let (mut db, mut model) = store(&d, opts());
+    let data = |db: &Db| -> u64 {
+        let _op = db.op();
+        db.segs().iter().map(|s| s.data).sum()
+    };
+    let full = data(&db);
+    for round in 0..40 {
+        for k in (0..KEYS).filter(|k| k % 40 == round) {
+            db.delete(&key(k));
+            model.remove(&key(k));
+        }
+        landed(&mut db);
+        holds(&db, &model, &format!("round {round}"));
+        // No more than a quarter of the partitions' keys, and the trigger's
+        // pieces, stand deleted and kept.
+        let kept = full * (40 - u64::from(round) - 1) / 40;
+        assert!(
+            data(&db) <= kept + full / 2,
+            "round {round}: {} bytes stand, {kept} of keys that do",
+            data(&db)
+        );
+    }
+    assert!(db.seal_waits().folds > 0, "premise: thin at first");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What a plan takes, of a store no plan merges.
+fn planned(db: &mut Db) -> (Vec<Fence>, Vec<Vec<String>>) {
+    db.with_maint(|m| {
+        let due = m.merge_due(4, false).expect("partitions");
+        let p = m.thin_out(due, 4);
+        Ok((p.worth, p.folds.into_iter().map(|f| f.inputs).collect()))
+    })
+    .unwrap()
+}
+
+/// A plan folds the ranges with the most pieces first, up to an eighth of the
+/// bytes one merge takes and one range at least; a range whose pieces' records would
+/// not fit one output's key section, and every range while a piece is cut at
+/// fences no partition has, is merged into its partition.
+#[test]
+fn a_plan_takes_the_ranges_with_the_most_pieces_and_no_more_than_a_merge_may() {
+    let idle = || Options {
+        l0_trigger: 100,
+        ..opts()
+    };
+    let d = scratch("planned");
+    let (mut db, mut model) = store(&d, idle());
+    let ranges: Vec<Fence> = {
+        let _op = db.op();
+        let parts = db.segs().iter().filter(|s| s.level > 0);
+        parts.map(|s| (s.lo.clone(), s.hi.clone())).collect()
+    };
+    let n = ranges.len();
+    // Three pieces over the first range, four over each other, and two more
+    // over the third.
+    for round in 0..6u32 {
+        for (at, (lo, hi)) in ranges.iter().enumerate() {
+            if round < 3 || (round == 3 && at > 0) || at == 2 {
+                let within = |k: &u32| key(*k) > *lo && hi.as_ref().is_none_or(|h| key(*k) < *h);
+                let k = (0..KEYS).filter(within).nth(round as usize).unwrap();
+                write_one(&mut db, &mut model, k, round, 0);
+            }
+        }
+        sealed(&mut db);
+    }
+    let over: Vec<usize> = pieces(&db).iter().map(Vec::len).collect();
+    let mut want = vec![4; n];
+    (want[0], want[2]) = (3, 6);
+    assert_eq!(over, want, "premise");
+    let (worth, folds) = planned(&mut db);
+    assert!(worth.is_empty(), "{worth:?}");
+    let sizes: Vec<usize> = folds.iter().map(Vec::len).collect();
+    let mut want = vec![4; n - 1];
+    want[0] = 6;
+    assert_eq!(sizes, want, "the pieces each fold takes");
+    drop(db);
+    for (cap, some) in [(1, 1), (600 * 10 * 8, 2), (0, n - 1)] {
+        let o = Options {
+            merge_bytes_cap: cap,
+            ..idle()
+        };
+        let mut db = Db::open(&d, o).unwrap();
+        let (_, folds) = planned(&mut db);
+        assert_eq!((folds.len(), folds[0].len()), (some, 6), "cap {cap}");
+    }
+    let mut o = idle();
+    o.segment.max_recs = 3000;
+    let mut db = Db::open(&d, o).unwrap();
+    let (worth, folds) = planned(&mut db);
+    // Six records of half a kilobyte are past three quarters of the limit, as
+    // four are not.
+    assert_eq!((worth, folds.len()), (vec![ranges[2].clone()], n - 2));
+    drop(db);
+
+    // Pieces sealed while the store is cut anew from every key.
+    let mut db = Db::open(&d, idle()).unwrap();
+    for k in 0..KEYS / 2 {
+        write_one(&mut db, &mut model, k, 7, 1);
+    }
+    sealed(&mut db);
+    db.hold_merge_landing(true);
+    db.with_maint(|m| m.start_compact(None)).unwrap();
+    for round in 8..12 {
+        write_thin(&mut db, &mut model, round);
+        sealed(&mut db);
+    }
+    db.hold_merge_landing(false);
+    db.settle().unwrap();
+    assert!(!db.pieces_aligned(), "premise: {:?}", pieces(&db));
+    let (worth, folds) = planned(&mut db);
+    assert!(folds.is_empty() && !worth.is_empty(), "{worth:?} {folds:?}");
+    holds(&db, &model, "unaligned");
+    db.flush().unwrap();
+    holds(&db, &model, "flushed");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The run a fold takes: from the newest, each older piece no larger than
+/// those newer than it together.
+#[test]
+fn a_fold_takes_the_pieces_no_larger_than_those_after_them() {
+    for (newest_first, want) in [
+        (&[][..], 0),
+        (&[5], 1),
+        (&[5, 6], 1),
+        (&[5, 5], 2),
+        (&[1, 1, 1, 1], 4),
+        (&[1, 1, 1, 4, 7], 3),
+        (&[1, 1, 1, 3, 6, 13, 1], 5),
+        (&[0, 0, 0, 1], 3),
+        (&[u64::MAX, u64::MAX, u64::MAX], 3),
+    ] {
+        let run = fold::fold_run(newest_first.iter().copied());
+        assert_eq!(run, want, "{newest_first:?}");
+    }
+}
