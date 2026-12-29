@@ -6686,64 +6686,13 @@ impl File {
         matches!(st.f_type as u32, EXT | XFS | TMPFS)
     }
 
-    /// The page cache made to hold the file's `blocks::HUGE` bytes at `at`, a
-    /// multiple of them within the file's length, in one page: a read of the
-    /// first of them through a mapping that asks for pages of that size, which
-    /// the kernel answers with one for a hole as for bytes on the device. A
-    /// write into the page then leaves it whole, where it would have made
-    /// pages of its own length. A read, so nothing of the file changes, and
-    /// what the page cache holds already stays as it is; asked of the kernel
-    /// (`MADV_POPULATE_READ`) and not made by a load, which a file cut shorter
-    /// meanwhile would answer with a signal. Whether the range came as one
-    /// page, by its last page's being mapped behind the fault on its first:
-    /// not on a filesystem or a kernel that keeps no file in such pages, where
-    /// memory had none free, nor for a file of a store's data file.
-    // The door (tests/data/door.txt): a mapping made and unmade in this call.
-    #[cfg(target_os = "linux")]
-    #[allow(clippy::disallowed_methods)]
-    pub(crate) fn page_made(&self, at: u64) -> bool {
-        use super::blocks::HUGE;
-        use std::os::fd::AsRawFd;
-        let Kept::Os(f) = self.kept() else {
-            return false;
-        };
-        door("maps a file");
-        let none = std::ptr::null_mut();
-        let room = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
-        // SAFETY: an anonymous reservation twice the page's length, no address
-        // asked for; the file mapped read-only over the aligned part of it
-        // alone and read by nobody, and all of it unmapped before the return.
-        unsafe {
-            let p = libc::mmap(none, 2 * HUGE, libc::PROT_NONE, room, -1, 0);
-            if p == libc::MAP_FAILED {
-                return false;
-            }
-            let a = (p as usize).next_multiple_of(HUGE);
-            let to = a as *mut libc::c_void;
-            let fixed = libc::MAP_SHARED | libc::MAP_FIXED;
-            let fd = f.as_raw_fd();
-            let made = libc::mmap(to, HUGE, libc::PROT_READ, fixed, fd, at as libc::off_t) == to
-                && libc::madvise(to, HUGE, libc::MADV_HUGEPAGE) == 0
-                && libc::madvise(to, 1, libc::MADV_POPULATE_READ) == 0
-                && crate::bytes::pagemap_present(a + HUGE - 1, a + HUGE)
-                    .is_some_and(|last| last == [true]);
-            libc::munmap(p, 2 * HUGE);
-            made
-        }
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) fn page_made(&self, _at: u64) -> bool {
-        false
-    }
-
     /// Another open file description of the same file, for a thread that
     /// syncs it beside this one's holder and has to be told of a failure
     /// of its own (`db::HelperShared`): through `/proc/self/fd/<fd>` on
     /// Linux, a path built on the stack; a duplicate of the descriptor
     /// elsewhere. Of a file of a store's data file, another open of the
-    /// data file.
-    pub(crate) fn reopen(&self) -> Result<File> {
+    /// data file. For reading and syncs, or to `write` it as well.
+    pub(crate) fn reopen(&self, write: bool) -> Result<File> {
         let f = match self.kept() {
             Kept::Os(f) => f,
             Kept::Ext(x) => return x.reopen().and_then(File::ext),
@@ -6765,14 +6714,12 @@ impl File {
             for i in 0..n {
                 path[14 + i] = digits[n - 1 - i];
             }
+            let how = if write { libc::O_RDWR } else { libc::O_RDONLY };
             let fd = loop {
                 // SAFETY: `path` is a NUL-terminated string on the stack; the
                 // descriptor returned is ours alone.
                 let fd = unsafe {
-                    libc::open(
-                        path.as_ptr() as *const libc::c_char,
-                        libc::O_RDONLY | libc::O_CLOEXEC,
-                    )
+                    libc::open(path.as_ptr() as *const libc::c_char, how | libc::O_CLOEXEC)
                 };
                 if fd >= 0 {
                     break fd;
@@ -6787,6 +6734,7 @@ impl File {
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let _ = write;
             f.try_clone().map(File::os)
         }
     }

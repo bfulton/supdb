@@ -2715,7 +2715,9 @@ fn a_failed_sync_of_the_log_directory_at_a_rotation_is_made_by_a_guard() {
 /// The run's arms (`bench/src/engines.rs`): each keeps an older shape of
 /// the run alive, and each reaches the writes these tests fail.
 /// `run_arms` under each policy: one that syncs every commit, one that
-/// syncs none of a test's, and the held log.
+/// syncs none of a test's, and the held log, its run's commits waiting for a
+/// whole write piece, of `HELD_PIECE` here, and written as they return
+/// (`Options::held_runs_whole`).
 fn run_policy_arms() -> Vec<(String, Options)> {
     let mut out = Vec::new();
     for (tag, o) in run_arms() {
@@ -2726,8 +2728,36 @@ fn run_policy_arms() -> Vec<(String, Options)> {
         ] {
             out.push((format!("{tag}-{p}"), Options { sync, ..o.clone() }));
         }
+        let each = Options {
+            sync: SyncPolicy::Explicit,
+            held_runs_whole: false,
+            ..o.clone()
+        };
+        out.push((format!("{tag}-explicit-each"), each));
+    }
+    for (_, o) in &mut out {
+        if waits_for_a_piece(o) {
+            o.segment.write_piece = HELD_PIECE;
+        }
     }
     out
+}
+
+/// The write piece of a held run whose test is to cross one.
+const HELD_PIECE: usize = 4096;
+
+/// Whether a run's commits wait for a whole write piece under `o`.
+fn waits_for_a_piece(o: &Options) -> bool {
+    o.sync == SyncPolicy::Explicit && o.held_runs_whole
+}
+
+/// Records behind `k2` and before `k3` in the staged batch, past a write
+/// piece of `HELD_PIECE`, so that the commit of a run that waits for one
+/// writes.
+fn past_a_piece(db: &mut Db) {
+    for i in 0..100 {
+        db.append(format!("k2-{i:03}").as_bytes(), &[b'p'; 100]);
+    }
 }
 
 fn run_arms() -> Vec<(&'static str, Options)> {
@@ -2870,7 +2900,10 @@ fn injected(r: supdb::Result<()>, what: &str) {
 /// from one taken behind the next commit, and closed, holds every
 /// acknowledged batch and nothing of the dropped one, whatever the failed
 /// write left on the file past the last commit's marker. With `partial`,
-/// the failed write left half of a part on the file first.
+/// the failed write left half of a part on the file first. A run whose
+/// commits wait for a whole write piece holds the batch before the failed one
+/// when the write fails, and has it on its file behind it; a kill takes the
+/// batch after, which no call wrote.
 fn a_run_write_that_failed(tag: &str, opts: Options, partial: bool) {
     let d = scratch(&format!("dur-runwrite-{tag}"));
     let crash = scratch(&format!("dur-runwrite-{tag}-crash"));
@@ -2878,10 +2911,13 @@ fn a_run_write_that_failed(tag: &str, opts: Options, partial: bool) {
     // Under a policy that does not sync the commit, nothing before the
     // failure is durable yet, and a power cut behind it may take it.
     let always = matches!(opts.sync, SyncPolicy::Always);
+    let waits = waits_for_a_piece(&opts);
     let mut db = Db::create(&d, opts.clone()).unwrap();
     db.append(b"k1", b"v1");
     db.commit().unwrap();
     assert!(open_run(&d), "{tag}: the premise, a run");
+    let (_, held) = db.run_written_and_held().expect("a run open");
+    assert_eq!(held > 0, waits, "{tag}: the premise, k1 held");
     let h = db.reader().unwrap();
     let dirty = db.reader().unwrap();
     dirty.set_isolation(supdb::Isolation::Dirty);
@@ -2901,6 +2937,9 @@ fn a_run_write_that_failed(tag: &str, opts: Options, partial: bool) {
         db.fail_next_run_write();
     }
     db.append(b"k2", b"v2");
+    if waits {
+        past_a_piece(&mut db);
+    }
     injected(db.commit(), &format!("{tag}: the failed write's commit"));
     assert_eq!(
         db.seal_waits().batches_dropped,
@@ -2940,7 +2979,7 @@ fn a_run_write_that_failed(tag: &str, opts: Options, partial: bool) {
     drop(db);
     for (at, what, k3) in [
         (&crash, "a kill behind the failed commit", false),
-        (&later, "a kill behind the next commit", true),
+        (&later, "a kill behind the next commit", !waits),
         (&cut, "a power cut behind the failed commit", false),
         (&d, "the closed store", true),
     ] {
@@ -3024,7 +3063,10 @@ fn a_batch_taken_back_from_a_run_whose_helper_lost_a_sync_is_kept_as_lost() {
         fault.arm(false);
         let dropped = db.seal_waits().batches_dropped;
         db.fail_next_run_write();
-        db.append(&hkey(3000), &hval(3000));
+        // Past a write piece, which the commit then writes.
+        for k in 3000..3100u32 {
+            db.append(&hkey(k), &hval(k));
+        }
         db.commit().expect_err("the run's write");
         assert_eq!(db.seal_waits().batches_dropped, dropped + 1);
         assert!(read_vec(&db, &hkey(3000)).is_empty());
@@ -3051,10 +3093,14 @@ fn a_batch_taken_back_from_a_run_whose_helper_lost_a_sync_is_kept_as_lost() {
 /// A `sync` and a `flush` that find a batch staged for a run commit it as
 /// a commit does, and a write of the run's file the device refuses then
 /// is theirs to answer the same way: the batch dropped, the device's
-/// error once, and the store going on, under every policy.
+/// error once, and the store going on, under every policy. In a run whose
+/// commits wait for a whole piece the batch is committed ahead of the write,
+/// as a held log's batch is, and it is put back: read on, and written by the
+/// next call.
 #[test]
 fn a_sync_and_a_flush_whose_write_of_a_runs_batch_fails_drop_it_and_go_on() {
     for (tag, opts) in run_policy_arms() {
+        let put_back = waits_for_a_piece(&opts);
         for flush in [false, true] {
             let call = if flush { "flush" } else { "sync" };
             let d = scratch(&format!("dur-runwrite-staged-{tag}-{call}"));
@@ -3068,9 +3114,10 @@ fn a_sync_and_a_flush_whose_write_of_a_runs_batch_fails_drop_it_and_go_on() {
             let r = if flush { db.flush() } else { db.sync() };
             injected(r, &format!("{tag}: the {call} over the staged batch"));
             for (r, who) in [(&*db, "the writer"), (&h, "a handle")] {
-                assert!(
-                    read_vec(r, b"k2").is_empty(),
-                    "{tag}, {call}: the staged batch is read by {who}"
+                assert_eq!(
+                    read_vec(r, b"k2").len(),
+                    usize::from(put_back),
+                    "{tag}, {call}: the staged batch, as {who} reads it"
                 );
                 reads(r, "k1", "v1", &format!("{tag}, {call}: {who} reads on"));
             }
@@ -3086,14 +3133,293 @@ fn a_sync_and_a_flush_whose_write_of_a_runs_batch_fails_drop_it_and_go_on() {
             let db = Db::open(&d, opts.clone()).unwrap();
             reads(&db, "k1", "v1", &format!("{tag}, {call}: reopened"));
             reads(&db, "k3", "v3", &format!("{tag}, {call}: reopened"));
-            assert!(
-                read_vec(&db, b"k2").is_empty(),
-                "{tag}, {call}: reopened, the dropped batch"
+            assert_eq!(
+                read_vec(&db, b"k2").len(),
+                usize::from(put_back),
+                "{tag}, {call}: reopened, the batch whose write failed"
             );
             drop(db);
             let _ = std::fs::remove_dir_all(&d);
         }
     }
+}
+
+// ---------------------------------------------------------------------
+// A held run: under the held log a run's commits wait in its table until
+// their write piece is whole (`Options::held_runs_whole`), so that the page
+// cache keeps the file in pages of the piece's size.
+// ---------------------------------------------------------------------
+
+/// A store under the held log whose runs write pieces of `piece`.
+fn held_run_opts(piece: usize) -> Options {
+    Options {
+        sync: SyncPolicy::Explicit,
+        segment: SegmentOptions {
+            write_piece: piece,
+            ..Default::default()
+        },
+        ..base()
+    }
+}
+
+/// `commits` commits of ten records each into the store's run of ordered
+/// ingest, whose keys go on from `from`; the number the next go on from.
+fn held_run_commits(db: &mut Db, from: u32, commits: u32) -> u32 {
+    let to = from + commits * 10;
+    for k in from..to {
+        db.append(&hkey(k), &hval(k));
+        if k % 10 == 9 {
+            db.commit().unwrap();
+        }
+    }
+    to
+}
+
+/// How many of `held_run_commits`'s records `r` holds: the first so many of
+/// them, each with its value, and whole commits alone.
+fn held_run_prefix(r: &Reader, what: &str) -> u32 {
+    let mut n = 0;
+    let mut each = |k: &[u8], v: &[u8]| {
+        assert_eq!((k, v), (&hkey(n)[..], &hval(n)[..]), "{what}: record {n}");
+        n += 1;
+    };
+    r.scan(b"key-", usize::MAX, common::kv(&mut each)).unwrap();
+    assert_eq!(n % 10, 0, "{what}: a commit in part");
+    n
+}
+
+/// A held run's commits are on its file a whole piece at a time, of two
+/// mebibytes as the engine has it, and what is left of a piece once a `sync`
+/// returned, once the run is closed and once the store is dropped. A kill
+/// takes what no piece took, from the end and in whole commits.
+#[test]
+fn a_held_runs_commits_reach_its_file_by_the_piece_and_at_its_ends() {
+    const PIECE: u64 = 2 << 20;
+    for whole in [true, false] {
+        for end in ["kill", "drop", "sync", "close", "next run"] {
+            let what = format!("whole {whole}, {end}");
+            let d = scratch(&format!("dur-held-run-{whole}-{}", end.replace(' ', "-")));
+            let cut = scratch(&format!("{}-cut", d.file_name().unwrap().to_str().unwrap()));
+            let opts = Options {
+                held_runs_whole: whole,
+                ..held_run_opts(SegmentOptions::default().write_piece)
+            };
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            let mut n = 0;
+            // A piece and the most of another.
+            while n < 24_000 {
+                n = held_run_commits(&mut db, n, 100);
+                let (written, held) = db.run_pieces_written().expect("a run open");
+                if whole {
+                    assert!(
+                        written % PIECE == 0 || written < 64 << 10,
+                        "{what}: {written} bytes on the file"
+                    );
+                    assert!(held < PIECE, "{what}: {held} bytes held");
+                } else {
+                    assert_eq!(held, 0, "{what}: a commit held");
+                }
+            }
+            let (written, held) = db.run_pieces_written().unwrap();
+            if whole {
+                assert!(
+                    written == PIECE && held > PIECE / 4,
+                    "{what}: {written}, {held}"
+                );
+            }
+            assert_eq!(held_run_prefix(&db, &what), n, "{what}: the writer's own");
+            let mut all = n;
+            let at = match end {
+                "kill" => {
+                    db.crash();
+                    &d
+                }
+                "drop" => {
+                    drop(db);
+                    &d
+                }
+                "sync" => {
+                    db.sync().unwrap();
+                    db.crash();
+                    &d
+                }
+                _ => {
+                    // The run's seal behind a segment work that lands nothing,
+                    // and the files as a kill leaves them there.
+                    db.hold_seal_sync(true);
+                    let paused = db.pause_segment_work();
+                    if end == "close" {
+                        db.put(b"a", b"below the run");
+                        db.commit().unwrap();
+                    } else {
+                        db.seal().unwrap();
+                        n = held_run_commits(&mut db, n, 2_400);
+                        let (written, held) = db.run_pieces_written().expect("a run open");
+                        assert_eq!(held > 0, whole, "{what}: premise: {written}, {held}");
+                    }
+                    copy_files(&d, &cut);
+                    drop(paused);
+                    db.hold_seal_sync(false);
+                    drop(db);
+                    &cut
+                }
+            };
+            let db = Db::open(at, opts).unwrap_or_else(|e| panic!("{what}: reopened: {e}"));
+            let got = held_run_prefix(&db, &what);
+            if end != "next run" || !whole {
+                all = n;
+            }
+            if whole && end == "kill" {
+                assert!((1..n).contains(&got), "{what}: {got} of {n}");
+            } else if whole && end == "next run" {
+                assert!(
+                    (all + 1..n).contains(&got),
+                    "{what}: {got} of {all} and {n}"
+                );
+            } else {
+                assert_eq!(got, all, "{what}: every commit");
+            }
+            drop(db);
+            for d in [&d, &cut] {
+                let _ = std::fs::remove_dir_all(d);
+            }
+        }
+    }
+}
+
+/// A write of a held run's commits the device refuses is put back, whichever
+/// call was to make it: a `sync`, a write below the run's greatest key, which
+/// ends the run, and a `seal`. The call, or for a write the next commit,
+/// answers the device's error once; the commits are read on by the writer and
+/// a handle, and are on the device behind the next `sync`.
+#[test]
+fn a_held_runs_commits_refused_by_the_device_are_put_back() {
+    for by in ["sync", "write below", "seal", "flush"] {
+        let d = scratch(&format!("dur-held-run-refused-{}", by.replace(' ', "-")));
+        let opts = held_run_opts(HELD_PIECE);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let mut n = held_run_commits(&mut db, 0, 2);
+        let (_, held) = db.run_written_and_held().expect("a run open");
+        assert!(held > 0, "{by}: premise: the commits held");
+        let h = db.reader().unwrap();
+        db.fail_next_run_write();
+        let answered = match by {
+            "sync" => db.sync(),
+            "seal" => db.seal(),
+            "flush" => db.flush(),
+            _ => {
+                db.put(b"a", b"dropped");
+                db.commit()
+            }
+        };
+        injected(answered, by);
+        assert!(
+            !db.fail_no_run_write(),
+            "{by}: premise: a write was refused"
+        );
+        for (r, who) in [(&*db, "the writer"), (&h, "a handle")] {
+            assert_eq!(held_run_prefix(r, &format!("{by}: {who}")), n);
+            assert!(read_vec(r, b"a").is_empty(), "{by}: {who}: a write refused");
+        }
+        n = held_run_commits(&mut db, n, 1);
+        db.put(b"a", b"after");
+        db.commit()
+            .unwrap_or_else(|e| panic!("{by}: a commit after: {e}"));
+        db.sync()
+            .unwrap_or_else(|e| panic!("{by}: a sync after: {e}"));
+        drop(h);
+        db.crash();
+        let db = Db::open(&d, opts).unwrap();
+        assert_eq!(held_run_prefix(&db, by), n, "{by}: reopened");
+        reads(&db, "a", "after", by);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A commit whose piece the device refuses, and then the commits before it as
+/// they are written for the batch to be taken back: the failure is kept. The
+/// batch is read by nobody and the commits before it are read on, and the
+/// store dropped, whose device takes writes again, leaves them on the run's
+/// file and nothing of the batch.
+#[test]
+fn a_held_runs_batch_whose_commits_before_it_cannot_be_written_is_kept() {
+    let d = scratch("dur-held-run-twice");
+    let opts = held_run_opts(HELD_PIECE);
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let n = held_run_commits(&mut db, 0, 7);
+    let (written, held) = db.run_written_and_held().expect("a run open");
+    assert!(
+        written > 0 && held > 0,
+        "premise: some of the commits on the file and some held: {written}, {held}"
+    );
+    let h = db.reader().unwrap();
+    db.fail_next_two_run_writes();
+    for k in n..n + 100 {
+        db.append(&hkey(k), &hval(k));
+    }
+    let e = db
+        .commit()
+        .expect_err("the refused piece's commit")
+        .to_string();
+    assert!(e.contains("injected") && e.contains(KEPT), "{e}");
+    assert!(!db.fail_no_run_write(), "premise: both writes were refused");
+    for (r, who) in [(&*db, "the writer"), (&h, "a handle")] {
+        assert_eq!(held_run_prefix(r, who), n, "{who}");
+    }
+    kept(db.commit(), "a commit after");
+    kept(db.sync(), "a sync after");
+    kept(db.flush(), "a flush after");
+    drop(h);
+    drop(db);
+    let db = Db::open(&d, opts).unwrap();
+    assert_eq!(held_run_prefix(&db, "reopened"), n);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A commit of a held run that fails behind its write, once its batch and the
+/// batch's marker are in the run's stream -- the run's mapping cannot grow,
+/// its file's name moved from under the store -- and whose batch cannot be
+/// taken back for the same: what the writer holds of the batch is let go, so
+/// that the store dropped leaves the commits before it alone on the file.
+#[test]
+fn a_held_runs_batch_that_fails_behind_its_write_is_written_by_no_drop() {
+    let d = scratch("dur-held-run-behind");
+    let opts = Options {
+        direct_map_bytes: 16 << 10,
+        ..held_run_opts(HELD_PIECE)
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    let mut n = held_run_commits(&mut db, 0, 7);
+    let (name, aside) = (run_tmp_name(&db, &d), d.join("aside"));
+    std::fs::rename(d.join(&name), &aside).unwrap();
+    let remaps = db.run_remaps();
+    // The commit that finds the helper's pieces past the mapping: the one
+    // that asked for them, or one behind it.
+    let e = loop {
+        for k in n..n + 310 {
+            db.append(&hkey(k), &hval(k));
+        }
+        match db.commit() {
+            Ok(()) => n += 310,
+            Err(e) => break e.to_string(),
+        }
+    };
+    assert!(e.contains(KEPT), "{e}");
+    let (written, held) = db.run_written_and_held().expect("the run open");
+    assert!(
+        written > 16 << 10 && held == 0,
+        "premise: pieces of the batch written, and its tail let go: {written}, {held}"
+    );
+    assert_eq!(db.run_remaps(), remaps, "premise: the mapping did not grow");
+    assert_eq!(held_run_prefix(&db, "live"), n);
+    std::fs::rename(&aside, d.join(&name)).unwrap();
+    drop(db);
+    let db = Db::open(&d, opts).unwrap();
+    assert_eq!(held_run_prefix(&db, "reopened"), n);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A step of the recovery that fails is kept (`Db::lost`): the run's file
@@ -3660,6 +3986,14 @@ fn a_run_cut_at_its_failed_sync_is_written_over_no_entry_a_reader_holds() {
 #[test]
 fn a_run_cut_by_a_refused_commit_is_written_over_no_entry_a_reader_holds() {
     a_cut_run("refused", base(), RunCut::Refused, false);
+    // The run's commit held for a whole piece, and written as the store is
+    // dropped with its failure kept.
+    a_cut_run(
+        "refused-held",
+        held_run_opts(HELD_PIECE),
+        RunCut::Refused,
+        false,
+    );
     a_cut_run(
         "refused-files",
         common::files(base()),
@@ -7271,7 +7605,7 @@ fn a_run_gives_its_blocks_up_behind_their_writeback() {
         };
         (0..30).for_each(|_| _ = commit(&mut db, 1000));
         let (written, _) = db.run_written_and_held().unwrap();
-        assert!(written > 6 << 20, "{tag}: premise: {written} bytes");
+        assert!(written >= 6 << 20, "{tag}: premise: {written} bytes");
         // Each commit gives up what the helper has waited for so far.
         let mut last = 0;
         wait_for("the blocks given up", || {

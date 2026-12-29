@@ -1386,6 +1386,16 @@ fn a_run_left_only_its_pieces_name_is_taken_by_it() {
             if above {
                 run(&mut db);
             }
+            // What a kill leaves of the run above: every commit under a policy
+            // that writes each as it returns, and none of a held log's, which
+            // are short of a write piece (`Options::held_runs_whole`).
+            let held = above && sync == SyncPolicy::Explicit;
+            let left = if held { keys - 200 } else { keys };
+            assert_eq!(
+                db.run_written_and_held().is_some_and(|(_, held)| held > 0),
+                held,
+                "{what}, premise: what the run holds"
+            );
             let piece = new().remove(0);
             // Its ordered index written, so that nothing of the directory
             // moves under the copy, and in the copy as the cut may leave it:
@@ -1411,7 +1421,7 @@ fn a_run_left_only_its_pieces_name_is_taken_by_it() {
                         got.push((k.to_vec(), v.to_vec()));
                     })
                     .unwrap();
-                    let want = (0..keys).map(|k| (key(k), b"v".to_vec()));
+                    let want = (0..left).map(|k| (key(k), b"v".to_vec()));
                     let n = got.len();
                     assert!(
                         got.into_iter().eq(want),

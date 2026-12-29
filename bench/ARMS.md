@@ -489,11 +489,12 @@ stand beside, and reads against the arm's own rows. `supdb-heldfiles` files
 a burst's batches in their commits, as the engine does under every other
 policy; `supdb-heldnfnocache`, with no block cache, files nothing at all.
 
-The file an ordered load goes to has its pages made ahead of its writes, of
-2 MiB each (`Options::run_pages_ahead`), as FASTER's shim asks for its log: by
-the thread behind the run, in this log and in `supdb-ingest`'s, whose commits
-wait for no sync. `supdb-heldsmallpages` and `supdb-ingestsmallpages` leave the
-file to the pages its commits' writes make.
+An ordered load's commits are kept in the run's table until two mebibytes of
+its records can be written at once, by the thread behind the run
+(`Options::held_runs_whole`, the engine's under this log), so that the page
+cache keeps the run's file in pages of 2 MiB, as FASTER's shim asks for its log.
+`supdb-heldrunout` writes each commit to the file as it returns, as the engine
+does under every other policy, and under this one on a single processor.
 
 The two differ on the ordered scan, which `faster` has not got, and on the
 reopen, which its arm does not do. The check that holds a guarantee's arms
@@ -509,8 +510,8 @@ bursts, and a figure of the group is drawn where both have the cell;
 as well, with nothing beside it there and no figure, and what a killed
 process cost it is its `unrecovered_batches`: of a shuffled load, every
 batch no seal's manifest covered, which at a rung that seals nothing is all
-of them; of an ordered load none, a run's records going to the run's own
-file at each commit under every policy.
+of them; of an ordered load the last two mebibytes and what the thread that
+writes them is behind by.
 
 `supdb-held1m` and `supdb-held8m` pin the bytes the held log spills at
 (`Options::wal_hold_bytes`) where the arm takes the engine's; both are in

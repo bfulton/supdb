@@ -381,188 +381,196 @@ fn a_run_of_unsynced_commits_finds_its_next_block_made() {
     }
 }
 
-/// A read of a file's hole through a mapping that asks for large pages leaves
-/// the bytes as they are, those written before it and those written after, and
-/// says no of a range the file does not reach, which it does not touch.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_page_made_ahead_changes_no_byte_and_ends_with_the_file() {
-    const PAGE: usize = PAGE_AHEAD as usize;
-    let dir = fresh("page-made");
-    let file = vault::create_rw(dir.join("file")).unwrap();
-    let bytes = |from: usize, n: usize| (from..from + n).map(|i| i as u8 | 1).collect::<Vec<_>>();
-    let mut want = bytes(0, PAGE + 5000);
-    file.write_all_at(&want, 0).unwrap();
-    assert!(!file.page_made(2 * PAGE as u64), "past the file's end");
-    assert!(!file.page_made(PAGE as u64), "past its end in part");
-    file.set_len(3 * PAGE as u64).unwrap();
-    for at in [0, PAGE, 2 * PAGE] {
-        file.page_made(at as u64);
-    }
-    want.resize(3 * PAGE, 0);
-    let read = |want: &[u8]| {
-        let mut got = vec![7; want.len()];
-        file.read_exact_at(&mut got, 0).unwrap();
-        assert!(got == want);
+/// A store under the held log whose run's helper is `fault`'s, and which may
+/// hold `most` bytes of commits.
+fn behind_opts(fault: &std::sync::Arc<HelperFault>, most: usize) -> Options {
+    let mut opts = Options {
+        sync: SyncPolicy::Explicit,
+        wal_hold_bytes: most,
+        ..Options::default()
     };
-    read(&want);
-    want[2 * PAGE + 100..2 * PAGE + 9000].copy_from_slice(&bytes(100, 8900));
-    file.write_all_at(&bytes(100, 8900), 2 * PAGE as u64 + 100)
-        .unwrap();
-    read(&want);
-    let _ = std::fs::remove_dir_all(&dir);
+    opts.segment.helper_fault = Some(fault.clone());
+    opts
 }
 
-/// The length of the one segment a store of a single run has.
-#[cfg(target_os = "linux")]
-fn only_segment(dir: &Path) -> u64 {
-    let names = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap());
-    let segs: Vec<_> = names
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".sup"))
-        .collect();
-    assert_eq!(segs.len(), 1, "{segs:?}");
-    segs[0].metadata().unwrap().len()
-}
-
-/// A run whose commits wait for no sync has the pages its file comes to made
-/// by its helper ahead of its writes, where the filesystem keeps files in
-/// pages of that size, and its commits' records are in them; its file is
-/// longer for them than what is written. Closed, it is as long as one with
-/// none made, wherever its records and its index end among the pages; killed,
-/// it holds every commit. One whose commits are synced has none made, nor one
-/// whose length the system will not set.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_run_of_unsynced_commits_has_its_files_pages_made() {
-    // Where a file of this directory comes in such pages at all.
-    let dir = fresh("run-pages-premise");
-    let file = vault::create_rw(dir.join("file")).unwrap();
-    file.set_len(PAGE_AHEAD).unwrap();
-    let kept = file.page_made(0);
-    let _ = std::fs::remove_dir_all(&dir);
-    let load = |db: &mut Db, to: u64| {
-        let mut n = 0u64;
-        while db.run_written_and_held().is_none_or(|(w, _)| w < to) {
-            for _ in 0..500 {
-                db.put(&n.to_be_bytes(), &[n as u8; 100]);
-                n += 1;
-            }
-            db.commit().unwrap();
+/// Commits of five hundred records into the store's run, whose keys go on
+/// from `n`, until its writer has `to` bytes for the file in all.
+fn behind_commits(db: &mut Db, n: &mut u64, to: u64) {
+    while db.run_written_and_held().is_none_or(|(w, h)| w + h < to) {
+        for _ in 0..500 {
+            db.put(&n.to_be_bytes(), &[*n as u8; 100]);
+            *n += 1;
         }
-        n
-    };
-    let holds = |db: &Db, n: u64, what: &str| {
-        let mut k = 0u64;
-        db.scan(b"", usize::MAX, |key, value| {
-            assert_eq!(key, k.to_be_bytes(), "{what}");
-            assert_eq!(value, [k as u8; 100], "{what}: {k}");
-            k += 1;
-        })
-        .unwrap();
-        assert_eq!(k, n, "{what}: every commit");
-    };
-    let every = SyncPolicy::EveryN(u32::MAX);
-    // The records' end a little into a page, where the index ends in the same
-    // one, and late in one, where it ends in the next.
-    for mb10 in [83, 99, 119] {
-        let mut lens = Vec::new();
-        for (name, sync, on, refuse) in [
-            ("none", every, false, 0),
-            ("buffered", every, true, 0),
-            ("held", SyncPolicy::Explicit, true, 0),
-            ("synced", SyncPolicy::Always, true, 0),
-            ("refused", every, true, 1),
-        ] {
-            let what = format!("{name} at {mb10}");
-            let made = on && refuse == 0 && sync != SyncPolicy::Always;
-            for kill in [false, true] {
-                let dir = fresh(&format!("run-pages-{name}-{mb10}-{kill}"));
-                let fault = std::sync::Arc::new(HelperFault::default());
-                fault.refuse_lengths(refuse);
-                let mut opts = Options {
-                    sync,
-                    run_pages_ahead: on,
-                    ..Options::default()
-                };
-                opts.segment.helper_fault = Some(fault.clone());
-                let mut db = Db::create(&dir, opts.clone()).unwrap();
-                let n = load(&mut db, mb10 * (1 << 20) / 10);
-                assert_eq!(fault.lengths_to_refuse(), 0, "{what}: premise");
-                let tmp = db.direct.as_ref().expect("a run is open").tmp.clone();
-                let (written, _) = db.run_written_and_held().unwrap();
-                let (_, long) = db.run_pages_made().unwrap();
-                let len = vault::len(&tmp).unwrap();
-                if made {
-                    assert_eq!((long % PAGE_AHEAD, len), (0, long), "{what}");
-                    assert!(long > written, "{what}: {long} over {written}");
-                    if kept {
-                        crate::bytes::wait_for("a page made", || {
-                            db.run_pages_made().is_some_and(|(n, _)| n > 0)
-                        });
-                    }
-                } else {
-                    assert_eq!(db.run_pages_made(), Some((0, 0)), "{what}");
-                    assert_eq!(len, written, "{what}");
-                }
-                if kill {
-                    db.crash();
-                } else {
-                    db.flush().unwrap();
-                    holds(&db, n, &what);
-                    lens.push((what.clone(), only_segment(&dir)));
-                    drop(db);
-                }
-                let db = Db::open(&dir, opts).unwrap();
-                holds(&db, n, &format!("{what}, kill {kill}, reopened"));
-                drop(db);
-                let _ = std::fs::remove_dir_all(&dir);
-            }
-        }
-        assert!(lens.iter().all(|l| l.1 == lens[0].1), "{lens:?}");
+        db.commit().unwrap();
     }
 }
 
-/// A run's file whose length cannot be set as the finish begins is cut to it
-/// at the end; and one that cannot be cut there either is a failed finish,
-/// kept as any is, and no segment.
-#[cfg(target_os = "linux")]
+/// How many of `behind_commits`'s records the store holds, the first so many
+/// of them and in whole commits.
+fn behind_held(db: &Db, what: &str) -> u64 {
+    let mut k = 0u64;
+    db.scan(b"", usize::MAX, |key, value| {
+        assert_eq!(
+            (key, value),
+            (&k.to_be_bytes()[..], &[k as u8; 100][..]),
+            "{what}"
+        );
+        k += 1;
+    })
+    .unwrap();
+    assert_eq!(k % 500, 0, "{what}: a commit in part");
+    k
+}
+
+/// The whole pieces of a held run are its helper's to write: no commit waits
+/// for one, a `sync` waits for every one asked for, and each is on the file as
+/// the writer would have written it. One the helper is refused is written by
+/// the writer from there on, and so is every one where the helper's thread is
+/// refused, and nothing is answered of either.
 #[test]
-fn a_runs_file_that_cannot_be_cut_to_its_end_is_no_segment() {
-    for refuse in [1, 2] {
-        let dir = fresh(&format!("run-pages-cut-{refuse}"));
+fn a_held_runs_pieces_are_written_behind_its_commits() {
+    const PIECE: u64 = HELD_RUN_PIECE as u64;
+    assert!(
+        crate::bytes::processors() > 1,
+        "premise: a processor for each"
+    );
+    for (tag, refuse) in [("held", 0), ("first", 1), ("thread", u64::MAX)] {
+        let dir = fresh(&format!("run-behind-{tag}"));
         let fault = std::sync::Arc::new(HelperFault::default());
-        let mut opts = Options {
-            sync: SyncPolicy::EveryN(u32::MAX),
-            ..Options::default()
-        };
-        opts.segment.helper_fault = Some(fault.clone());
+        fault.hold_writes(true);
+        match refuse {
+            u64::MAX => fault.refuse_thread(true),
+            n => fault.refuse_writes(n),
+        }
+        let opts = behind_opts(&fault, 64 << 20);
         let mut db = Db::create(&dir, opts.clone()).unwrap();
-        let mut n = 0u64;
-        while db.run_pages_made().is_none_or(|(_, long)| long == 0) {
-            for _ in 0..500 {
-                db.put(&n.to_be_bytes(), &[7; 100]);
-                n += 1;
-            }
-            db.commit().unwrap();
+        let mut n = 0;
+        behind_commits(&mut db, &mut n, 4 * PIECE + PIECE / 2);
+        let (written, held) = db.run_written_and_held().unwrap();
+        if refuse == u64::MAX {
+            assert_eq!(written, 4 * PIECE, "{tag}: the writer's own");
+        } else {
+            assert!(
+                written < PIECE && held > 4 * PIECE,
+                "{tag}: {written}, {held}"
+            );
         }
-        fault.refuse_lengths(refuse);
-        let r = db.flush();
-        assert_eq!(fault.lengths_to_refuse(), 0, "premise: refused {refuse}");
-        assert_eq!(r.is_ok(), refuse == 1, "{refuse}: {r:?}");
-        assert_eq!(db.sync().is_ok(), refuse == 1, "{refuse}: kept");
-        if refuse == 1 {
-            let (seg, long) = (only_segment(&dir), n * 100);
-            assert!(seg > long && seg < 2 * long, "{seg} of {long}");
+        assert_eq!(behind_held(&db, tag), n, "{tag}: read as they wait");
+        fault.hold_writes(false);
+        let (written, held) = db.run_pieces_written().unwrap();
+        if refuse != 1 {
+            assert_eq!(written, 4 * PIECE, "{tag}");
+        } else {
+            // Its pieces are the writer's, which writes them at its next.
+            assert!(
+                written < PIECE && held > 4 * PIECE,
+                "{tag}: {written}, {held}"
+            );
+            assert_eq!(fault.writes_to_refuse(), 0, "{tag}: premise");
+            fault.refuse_writes(1);
+            behind_commits(&mut db, &mut n, 5 * PIECE);
+            assert_eq!(db.run_written_and_held().unwrap().0, 5 * PIECE, "{tag}");
+            assert_eq!(fault.writes_to_refuse(), 1, "{tag}: the helper wrote on");
         }
+        db.sync().unwrap();
+        assert_eq!(
+            db.run_written_and_held().unwrap().1,
+            0,
+            "{tag}: behind a sync"
+        );
+        db.crash();
+        let db = Db::open(&dir, opts).unwrap();
+        assert_eq!(behind_held(&db, tag), n, "{tag}: reopened");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A `sync` returns behind every piece the helper was asked for, and a commit
+/// waits only where more of them wait than the log may hold
+/// (`Options::wal_hold_bytes`): held at its first piece, the helper lets the
+/// one by, then the other, and no sooner.
+#[test]
+fn a_sync_and_a_full_hold_wait_for_the_pieces_behind_them() {
+    const PIECE: u64 = HELD_RUN_PIECE as u64;
+    assert!(
+        crate::bytes::processors() > 1,
+        "premise: a processor for each"
+    );
+    for by in ["sync", "commit"] {
+        let dir = fresh(&format!("run-behind-wait-{by}"));
+        let fault = std::sync::Arc::new(HelperFault::default());
+        fault.hold_writes(true);
+        let opts = behind_opts(&fault, 2 * PIECE as usize);
+        let mut db = Db::create(&dir, opts.clone()).unwrap();
+        let mut n = 0;
+        behind_commits(&mut db, &mut n, 2 * PIECE - (64 << 10));
+        assert!(
+            db.run_written_and_held().unwrap().0 < PIECE,
+            "{by}: premise"
+        );
+        let returned = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                match by {
+                    "sync" => db.sync().unwrap(),
+                    _ => behind_commits(&mut db, &mut n, 3 * PIECE),
+                }
+                returned.store(true, AtomicOrdering::Release);
+            });
+            // Long enough for either to return if it waited for nothing.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(
+                !returned.load(AtomicOrdering::Acquire),
+                "{by}: did not wait"
+            );
+            fault.hold_writes(false);
+        });
+        let (written, held) = db.run_written_and_held().unwrap();
+        assert!(written >= PIECE, "{by}: {written}");
+        assert!(held <= 2 * PIECE, "{by}: {held}");
         drop(db);
         let db = Db::open(&dir, opts).unwrap();
-        let mut left = 0..n;
-        db.scan(b"", usize::MAX, |key, value| {
-            let k = left.next().expect("no more than was written");
-            assert!(key == k.to_be_bytes() && value == [7; 100]);
-        })
-        .unwrap();
-        assert!(left.is_empty(), "{refuse}: reopened, {left:?} lost");
+        assert_eq!(behind_held(&db, by), n, "{by}: reopened");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Where a run's commits do not wait for a piece, each is on the run's file as
+/// it returns: on one processor, which a helper would share with the writer;
+/// where the log may not hold two pieces; and where the options ask for no
+/// helper.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_held_run_writes_each_commit_where_no_helper_runs_beside_it() {
+    assert!(
+        crate::bytes::processors() > 1,
+        "premise: a processor for each"
+    );
+    for why in ["held", "hold", "helper", "processor"] {
+        let fault = std::sync::Arc::new(HelperFault::default());
+        let mut opts = behind_opts(&fault, 64 << 20);
+        match why {
+            "hold" => opts.wal_hold_bytes = 2 * HELD_RUN_PIECE - 1,
+            "helper" => opts.segment.sync_ahead = 0,
+            // The thread this test is on, and those it makes from here.
+            // SAFETY: the set is written by the calls that take it, and is of
+            // the size passed.
+            "processor" => unsafe {
+                let mut one: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_SET(usize::try_from(libc::sched_getcpu()).unwrap(), &mut one);
+                let size = std::mem::size_of_val(&one);
+                assert_eq!(libc::sched_setaffinity(0, size, &one), 0);
+            },
+            _ => {}
+        }
+        let dir = fresh(&format!("run-behind-each-{why}"));
+        let mut db = Db::create(&dir, opts).unwrap();
+        let mut n = 0;
+        behind_commits(&mut db, &mut n, 256 << 10);
+        let (_, held) = db.run_written_and_held().unwrap();
+        assert_eq!(held > 0, why == "held", "{why}: {held} bytes held");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1260,12 +1268,6 @@ fn a_look_past_a_torn_run_hashes_a_bounded_stretch_a_place() {
     );
     marker(&mut buf, true);
     assert_eq!(look(&buf).0, base as u64 + 4321, "the good one behind them");
-    // Room made ahead of the run's writes, whatever its length: the marker's
-    // own last bytes are zeroes too.
-    for room in [1, 7, 8, 4096, (4 << 20) + 3] {
-        buf.resize(buf.len() + room, 0);
-        assert_eq!(look(&buf).0, base as u64 + 4321, "{room} more of room");
-    }
 
     let mut sums = PrefixSums::new(&buf[..40_000]);
     for (from, to) in [

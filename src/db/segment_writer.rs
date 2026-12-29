@@ -64,16 +64,11 @@ pub(super) struct AlignedWriter {
     /// The pool the run's table takes its blocks from, for a run that gives
     /// them up (`set_gives_up`): the helper keeps the next ones there.
     pub(super) stock: Option<std::sync::Arc<blocks::BlockPool>>,
-    /// Whether the helper makes the file's pages ahead of the writes
-    /// (`Options::run_pages_ahead`), and the length the file then has, a
-    /// multiple of `blocks::HUGE` past what is written: zero until the helper
-    /// runs. Cut back to what is written by the finish (`into_inner`); a file
-    /// no finish reached reads as zeroes past its last commit, as room made
-    /// ahead in the log does.
-    pub(super) pages_ahead: bool,
-    pub(super) long: u64,
-    /// The pages it made.
-    pub(super) pages: std::sync::Arc<AtomicU64>,
+    /// The most bytes of the stream that wait for the helper to write them
+    /// (`write_behind`), for a run whose commits promise nothing until a sync:
+    /// it writes the whole pieces, and the writer what a sync or the close
+    /// finds left. Zero for a writer that writes its own.
+    pub(super) behind: u64,
     pub(super) helper: Option<WriterHelper>,
     pub(super) helper_done: bool,
     pub(super) synced: u64,
@@ -178,9 +173,7 @@ impl AlignedWriter {
             ahead,
             back: 0,
             stock: None,
-            pages_ahead: false,
-            long: 0,
-            pages: std::sync::Arc::new(AtomicU64::new(0)),
+            behind: 0,
             helper: None,
             helper_done: false,
             synced: 0,
@@ -308,11 +301,12 @@ impl AlignedWriter {
     /// cache a write leaves is sized by the write, and twenty-two writes of
     /// a commit's batch at the offsets they fell on left ten times the
     /// folios the buffer's whole pieces did. A commit writes what it holds
-    /// short of a whole piece all the same now, whatever the policy
-    /// (`SegmentWriter::write_out`, `Db::commit_direct`): held for the
-    /// piece, up to a megabyte of acknowledged commits went with a killed
-    /// process, and the reads' trail did not show again when the write at
-    /// every commit was paired against the held tail.
+    /// short of a whole piece all the same now under every policy that
+    /// promises anything of it (`SegmentWriter::write_out`,
+    /// `Db::commit_direct`): held for the piece, up to a megabyte of
+    /// acknowledged commits went with a killed process. Under the held log,
+    /// which promises nothing of a commit until a sync, it is held for the
+    /// piece (`Options::held_runs_whole`).
     pub(super) fn stream_hash(&mut self, from: usize, to: usize) -> std::io::Result<u32> {
         if !self.buf.is_empty() {
             // The file's head, ahead of the stream's first byte.
@@ -372,6 +366,14 @@ impl AlignedWriter {
     /// over it wrote its last page to the device once for the hint and
     /// again when the index behind it dirtied the page.
     pub(super) fn stream_flush(&mut self, all: bool) -> std::io::Result<()> {
+        if self.behind > 0 {
+            if self.forks != forked::forks_now() {
+                return Err(forked::refusal());
+            }
+            if self.left_behind(all) {
+                return Ok(());
+            }
+        }
         let held = self.stream_held() as u64;
         let piece = self.piece;
         let end = self.written + held;
@@ -395,8 +397,8 @@ impl AlignedWriter {
             // offset an arena block's end fell on -- left nine of a 40 MB
             // partition's forty pieces as ladders of 512 KB down to 4 KB
             // where the buffer path's were one folio each, read from the
-            // page flags; and never a write longer than a piece, since a
-            // 2 MB folio is what the piece's size was chosen to avoid.
+            // page flags; and never a write longer than a piece, which is the
+            // folio its size was chosen for.
             let stop = ((self.written / piece + 1) * piece).min(target);
             let n = (stop - self.written) as usize;
             let (mut p, to) = (self.held_from, self.held_from + n);
@@ -420,6 +422,60 @@ impl AlignedWriter {
             self.spread_sync()?;
         }
         Ok(())
+    }
+
+    /// `stream_flush` of a run whose whole pieces its helper writes: whether
+    /// they are left to it. They are not where `all` is asked, of which every
+    /// piece the helper was asked for is on the file as this returns, nor
+    /// where there is none to ask, its write was refused, or the writer has
+    /// something of its own to answer at a write (`fault`): it goes on from
+    /// where the helper ended, and what the device refuses it is its
+    /// caller's failure.
+    #[inline(never)]
+    fn left_behind(&mut self, all: bool) -> bool {
+        let end = self.written + self.stream_held() as u64;
+        let whole = end / self.piece * self.piece;
+        let alone = all || self.fault & !RUN_FAULT_WB >= RUN_FAULT_WRITE;
+        if self.helper.is_none() && !alone && whole > self.written {
+            // The first piece: the thread that writes it. What it cannot be
+            // started for the writer does from here on.
+            if self.landed().is_err() || self.helper.is_none() {
+                self.behind = 0;
+                return false;
+            }
+        }
+        let Some(h) = &self.helper else {
+            return !alone;
+        };
+        let s = &h.shared;
+        if !alone && whole > s.asked.load(AtomicOrdering::Relaxed) {
+            s.asked.store(whole, AtomicOrdering::Release);
+            h.unpark();
+        }
+        let least = if alone {
+            u64::MAX
+        } else {
+            end.saturating_sub(self.behind)
+        };
+        self.take_in(least);
+        !alone && self.behind > 0
+    }
+
+    /// What the helper wrote is the file's, and no longer held: `least` of the
+    /// file waited for, as far as it was asked. One it was refused, or whose
+    /// thread ended, writes no more.
+    pub(super) fn take_in(&mut self, least: u64) {
+        let Some(h) = &self.helper else { return };
+        let asked = h.shared.asked.load(AtomicOrdering::Relaxed);
+        let (landed, refused) = h.shared.wrote(least.min(asked));
+        if let Some(n) = landed.checked_sub(self.written) {
+            self.written = landed;
+            self.held_from += n as usize;
+            self.held_to = self.held_to.max(self.held_from);
+        }
+        if refused {
+            self.behind = 0;
+        }
     }
 
     /// The file synced where `spread` bytes have landed on it since a sync
@@ -448,6 +504,14 @@ impl AlignedWriter {
     /// Bytes of the stream hashed and not yet on the file.
     pub(super) fn stream_held(&self) -> usize {
         self.held_to - self.held_from
+    }
+
+    /// What is held of the stream from its offset `to` on let go, never to be
+    /// written by this writer: a batch its run's commit failed on, hashed into
+    /// the writer's rows, so that the writer is good for writing what it holds
+    /// before it and for nothing after (`Db::run_commit_failed`).
+    pub(super) fn let_go_past(&mut self, to: usize) {
+        self.held_to = self.held_to.min(to).max(self.held_from);
     }
 
     /// The file offset the stream's first byte landed at, once hashed.
@@ -518,9 +582,6 @@ impl AlignedWriter {
     pub(super) fn into_inner(mut self) -> std::io::Result<vault::File> {
         std::io::Write::flush(&mut self)?;
         self.join_helper()?;
-        if self.long > self.written {
-            self.set_long(self.written)?;
-        }
         Ok(self.file)
     }
 
@@ -621,7 +682,8 @@ impl AlignedWriter {
     /// its work falls due (`helped_from`), is told how far the file goes.
     pub(super) fn landed(&mut self) -> std::io::Result<()> {
         if self.helper.is_none() {
-            if self.helper_done || self.written < self.helped_from() {
+            let writes = self.behind > 0 && self.stream_base.is_some();
+            if self.helper_done || (self.written < self.helped_from() && !writes) {
                 return Ok(());
             }
             // The helper's own open file description of the file, so that a
@@ -646,11 +708,16 @@ impl AlignedWriter {
             }
             let section = if hashes { self.section } else { None };
             let (flushes, hashed) = (self.flushes.clone(), self.hashed.clone());
+            let writes = writes.then(|| Writes {
+                table: self.stream_src.clone().expect("a stream has its table"),
+                base: self.stream_base.expect("a stream was hashed"),
+                piece: self.piece,
+            });
             let behind = Behind {
                 ahead: self.ahead,
                 back: self.back,
                 stock: self.stock.clone(),
-                pages: self.pages.clone(),
+                writes,
             };
             // A test's seams choose the thread's body, so a writer with none
             // spawns the thread it always did.
@@ -716,9 +783,6 @@ impl AlignedWriter {
                 s.hash_from.store(own.from, AtomicOrdering::Release);
             }
         }
-        if self.pages_ahead && self.long < self.written + PAGES_AHEAD {
-            self.go_long();
-        }
         let h = self.helper.as_mut().expect("spawned above");
         h.shared.landed.store(self.written, AtomicOrdering::Release);
         // Behind a run that gives its blocks up, whose commits wait for no
@@ -739,47 +803,6 @@ impl AlignedWriter {
         Ok(())
     }
 
-    /// The file made longer than what is written, for the helper to make the
-    /// pages there (`HelperShared::pages`): by the writer, the one party that
-    /// changes its length, so that no length set is short of a byte written.
-    /// A file that cannot be is left as it is, and its pages to its writes.
-    /// While the helper makes a page the kernel holds up who sets the length,
-    /// for as long as several commits take: left to the next commit.
-    #[cold]
-    #[inline(never)]
-    fn go_long(&mut self) {
-        let h = self
-            .helper
-            .as_ref()
-            .expect("a file goes long for its helper");
-        if h.shared.making.load(AtomicOrdering::Relaxed) {
-            return;
-        }
-        let long = (self.written / PAGE_AHEAD + 1) * PAGE_AHEAD + PAGES_AHEAD;
-        if self.set_long(long).is_err() {
-            self.pages_ahead = false;
-            return;
-        }
-        let h = self.helper.as_ref().expect("as above");
-        h.shared.long.store(long, AtomicOrdering::Release);
-    }
-
-    /// The file's length set to `long`, no byte written past it, or refused
-    /// where a test asks.
-    fn set_long(&mut self, long: u64) -> std::io::Result<()> {
-        debug_assert!(long >= self.written, "a length short of what is written");
-        if self
-            .helper_fault
-            .as_ref()
-            .is_some_and(|f| f.refuses_length())
-        {
-            return Err(std::io::Error::from_raw_os_error(libc::EIO));
-        }
-        self.file.set_len(long)?;
-        self.long = long;
-        Ok(())
-    }
-
     /// The file opened again for the helper thread, a second open file
     /// description of it (`/proc/self/fd`, which reopens a memory file as
     /// well), where a duplicate of the writer's descriptor would share the
@@ -787,8 +810,9 @@ impl AlignedWriter {
     /// each description that runs after it, so with one description
     /// between them the helper's fdatasync could take the error and the
     /// writer's, returning first, answer `Ok` before the helper had stored
-    /// it. One open where the helper is spawned; its syncs and reads go
-    /// through it, and it is closed with the thread.
+    /// it. One open where the helper is spawned; its syncs, its reads and
+    /// a run's pieces (`behind`) go through it, and it is closed with the
+    /// thread.
     ///
     /// Opened once bytes are on the file (`landed`), so after writes its syncs
     /// cover: the one open inside a process taken late, and sound for it.
@@ -800,7 +824,7 @@ impl AlignedWriter {
         if self.helper_fault.as_ref().is_some_and(|f| f.refuses()) {
             return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
         }
-        self.file.reopen()
+        self.file.reopen(self.behind > 0)
     }
 
     /// The writer synced the file itself, to its end: nothing on it is the
@@ -844,38 +868,12 @@ impl AlignedWriter {
     /// given up from here, so none is made and no writeback is waited for, by
     /// the helper or by one the finish's own writes would start. Those start
     /// the device themselves, no commit behind them (`begin_writeback`).
-    ///
-    /// Nor is a page of the file made (`HelperShared::pages`), until the
-    /// finish knows where the file ends (`ends_at`).
     pub(super) fn end_waits(&mut self) {
         self.back = 0;
         self.stock = None;
-        self.pages_ahead = false;
         if let Some(h) = &self.helper {
             h.shared.back.store(0, AtomicOrdering::Relaxed);
             h.shared.stocks.store(false, AtomicOrdering::Relaxed);
-            h.shared.long.store(0, AtomicOrdering::Release);
-        }
-    }
-
-    /// The file ends at `end` or a little past it, what is left of it coming
-    /// in one write after another: the helper of a run it made pages for
-    /// makes those of the rest that end before there. The file's length is set
-    /// to where the last of those ends, or to what is written where that is
-    /// past it, so that the writes to come end the file themselves: cut back
-    /// behind them, the cut waited for the device to take the last, half a
-    /// millisecond of a load of a hundred thousand keys.
-    pub(super) fn ends_at(&mut self, end: u64) {
-        if self.long == 0 {
-            return;
-        }
-        let whole = end / PAGE_AHEAD * PAGE_AHEAD;
-        if self.set_long(whole.max(self.written)).is_err() {
-            return;
-        }
-        if let Some(h) = &self.helper {
-            h.shared.long.store(whole, AtomicOrdering::Release);
-            h.unpark();
         }
     }
 
@@ -1301,13 +1299,6 @@ pub(super) struct WriterHelper {
 /// The bytes of a section the helper hashes at a time, and is woken for.
 const HELPER_HASHES: usize = 1 << 20;
 
-/// The page of the page cache the helper makes at a time ahead of a run's
-/// writes, which the processor maps with one entry of its second level, and
-/// how far ahead of them (`HelperShared::pages`): two, as of the table's
-/// blocks (`HelperShared::stock`).
-pub(super) const PAGE_AHEAD: u64 = blocks::HUGE as u64;
-pub(super) const PAGES_AHEAD: u64 = 2 * PAGE_AHEAD;
-
 pub(super) struct HelperShared {
     /// How far behind its writer the thread works (`Behind`); `back` zero
     /// from where the thread finds that no range is waited for here, or the
@@ -1318,18 +1309,18 @@ pub(super) struct HelperShared {
     /// from it (`AlignedWriter::end_waits`).
     pub(super) stock: Option<std::sync::Arc<blocks::BlockPool>>,
     pub(super) stocks: std::sync::atomic::AtomicBool,
-    /// The file's length where its writer made it longer than what it wrote
-    /// (`AlignedWriter::go_long`), zero before; whether the thread is making
-    /// a page there, for which a length set waits; the end of the last it
-    /// made; and how many it made.
-    pub(super) long: AtomicU64,
-    pub(super) making: std::sync::atomic::AtomicBool,
-    pub(super) made_to: AtomicU64,
-    pub(super) pages: std::sync::Arc<AtomicU64>,
+    /// The run's pieces the thread writes, where it does
+    /// (`AlignedWriter::behind`), and how far of the file it is asked to.
+    pub(super) writes: Option<Writes>,
+    pub(super) asked: AtomicU64,
+    /// Whether it writes none, for a write the device refused or its end;
+    /// and who waits for one (`wrote`).
+    pub(super) refused: std::sync::Mutex<bool>,
+    pub(super) wrote: std::sync::Condvar,
     /// Bytes on the file, as the writer tells it (`AlignedWriter::landed`):
     /// none until it first does, so that a thread begins with nothing to
     /// hash or sync, whatever the writer has synced, and finds the row it
-    /// was handed.
+    /// was handed. The thread's own to move while it has a piece to write.
     pub(super) landed: AtomicU64,
     /// Bytes synced, by this thread or by the writer itself.
     pub(super) synced: AtomicU64,
@@ -1394,6 +1385,13 @@ impl HelperShared {
         (back > 0 && landed.saturating_sub(taken) >= back).then_some((taken, back))
     }
 
+    /// Whether it has it a piece to write.
+    fn owes_write(&self) -> bool {
+        self.landed.load(AtomicOrdering::Relaxed) < self.asked.load(AtomicOrdering::Acquire)
+            && !self.stop.load(AtomicOrdering::Relaxed)
+            && !*self.refused.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Whether it has it a buffer of the section to hash.
     fn owes_hash(&self, landed: u64) -> bool {
         self.hash_from.load(AtomicOrdering::Acquire) != u64::MAX
@@ -1429,31 +1427,47 @@ impl HelperShared {
         });
     }
 
-    /// The pages of the file the writer comes to next, made whole before its
-    /// writes reach them (`vault::File::page_made`): the page cache makes a
-    /// page for a write as long as the write, and a commit's makes pages of
-    /// 4 KiB to 64, so that a point read of a store larger than the
-    /// processor's own tables misses them twice. Made here because a page
-    /// takes as long to zero as three commits to write. A first page that did
-    /// not come whole is the last asked for: the file is of a kind that has
-    /// none, or memory is short of them.
-    fn pages(&self, landed: u64, file: &vault::File) {
-        let long = self.long.load(AtomicOrdering::Acquire);
-        let mut at = landed.next_multiple_of(PAGE_AHEAD);
-        at = at.max(self.made_to.load(AtomicOrdering::Relaxed));
-        while at < long.min(landed.saturating_add(PAGES_AHEAD))
-            && !self.stop.load(AtomicOrdering::Relaxed)
-        {
-            self.making.store(true, AtomicOrdering::Relaxed);
-            let made = file.page_made(at);
-            self.making.store(false, AtomicOrdering::Relaxed);
-            if !made {
-                at = u64::MAX;
+    /// The run's whole pieces the thread is asked for, written from the table
+    /// that holds them, one write a piece, so that the page cache keeps each
+    /// in one page (`HELD_RUN_PIECE`), and the device started on each. One it
+    /// is refused is the last it tries, and the writer's to write from there,
+    /// whose failure is answered.
+    fn write(&self, file: &vault::File, seams: Option<&HelperSeams>) {
+        let Some(w) = &self.writes else { return };
+        while self.owes_write() {
+            let to = self.asked.load(AtomicOrdering::Acquire);
+            let at = self.landed.load(AtomicOrdering::Relaxed);
+            let end = ((at / w.piece + 1) * w.piece).min(to);
+            let fault = seams.is_some_and(|m| m.refuses_write());
+            let r = if fault {
+                Err(err("injected"))
             } else {
-                at += PAGE_AHEAD;
-                self.pages.fetch_add(1, AtomicOrdering::Relaxed);
+                w.piece(file, at, end)
+            };
+            let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+            *refused |= r.is_err();
+            if r.is_ok() {
+                self.landed.store(end, AtomicOrdering::Release);
             }
-            self.made_to.store(at, AtomicOrdering::Relaxed);
+            self.wrote.notify_all();
+            let ended = *refused;
+            drop(refused);
+            if !ended {
+                file.start_writeback(at, end - at);
+            }
+        }
+    }
+
+    /// How far the file goes once it is `least` long or the thread writes no
+    /// more of it, and whether it does not.
+    fn wrote(&self, least: u64) -> (u64, bool) {
+        let mut refused = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let landed = self.landed.load(AtomicOrdering::Acquire);
+            if *refused || landed >= least {
+                return (landed, *refused);
+            }
+            refused = self.wrote.wait(refused).unwrap_or_else(|e| e.into_inner());
         }
     }
 
@@ -1504,6 +1518,13 @@ impl HelperSeams {
         dup.written_back(at, len).map(|alone| alone || ranges)
     }
 
+    /// Whether a test has the thread's next write of a piece refused.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn refuses_write(&self) -> bool {
+        self.fault.as_ref().is_some_and(|f| f.refuses_write())
+    }
+
     #[cold]
     #[inline(never)]
     pub(super) fn counted(&self) {
@@ -1544,12 +1565,48 @@ impl HelperSeams {
 /// How far behind its writer the thread works, in bytes of the file: what
 /// it syncs at a time, and what it waits for the writeback of; where it
 /// puts the blocks it makes (`AlignedWriter::ahead`, `back`, `stock`); and
-/// where it counts the pages.
+/// what it writes.
 pub(super) struct Behind {
     pub(super) ahead: u64,
     pub(super) back: u64,
     pub(super) stock: Option<std::sync::Arc<blocks::BlockPool>>,
-    pub(super) pages: std::sync::Arc<AtomicU64>,
+    pub(super) writes: Option<Writes>,
+}
+
+/// The record stream a helper writes: the table that holds it, where in the
+/// file its first byte lies, and the pieces it goes in.
+pub(super) struct Writes {
+    pub(super) table: std::sync::Arc<MemTable>,
+    pub(super) base: u64,
+    pub(super) piece: u64,
+}
+
+impl Writes {
+    /// The file's bytes from `at` to `end`, one write whatever blocks of the
+    /// table they lie in. The writer asked for them behind the last of them
+    /// it laid down, and the table gives up no block the device has not taken.
+    fn piece(&self, file: &vault::File, at: u64, end: u64) -> std::io::Result<()> {
+        let arena = self.table.stream_arena();
+        let (mut p, to) = ((at - self.base) as usize, (end - self.base) as usize);
+        let mut parts: Vec<&[u8]> = Vec::with_capacity(2);
+        while p < to {
+            let part = (to - p).min(arena.block_len() - (p & (arena.block_len() - 1)));
+            parts.push(arena.slice(p, part));
+            p += part;
+        }
+        pwritev_at(file, at, &parts)
+    }
+}
+
+/// Says as the thread ends, a panic's unwinding included, that it writes no
+/// more: nobody waits for it past then.
+struct Ended<'a>(&'a HelperShared);
+
+impl Drop for Ended<'_> {
+    fn drop(&mut self) {
+        *self.0.refused.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        self.0.wrote.notify_all();
+    }
 }
 
 impl WriterHelper {
@@ -1574,10 +1631,10 @@ impl WriterHelper {
             back: AtomicU64::new(behind.back),
             stock: behind.stock,
             stocks: std::sync::atomic::AtomicBool::new(true),
-            long: AtomicU64::new(0),
-            making: std::sync::atomic::AtomicBool::new(false),
-            made_to: AtomicU64::new(0),
-            pages: behind.pages,
+            writes: behind.writes,
+            asked: AtomicU64::new(0),
+            refused: std::sync::Mutex::new(false),
+            wrote: std::sync::Condvar::new(),
             landed: AtomicU64::new(0),
             synced: AtomicU64::new(synced),
             taken: AtomicU64::new(synced),
@@ -1623,11 +1680,12 @@ impl WriterHelper {
     ) {
         let piece = 1u64 << flatindex::PIECE_SHIFT;
         let mut buf = vec![0u8; HELPER_HASHES];
+        let _ended = Ended(s);
         loop {
+            s.write(dup, seams);
             let landed = s.landed.load(AtomicOrdering::Acquire);
             // Before the thread waits for the device or a landing.
             s.stock(landed);
-            s.pages(landed, dup);
             // The section's pieces whole on the file, hashed in order.
             let from = s.hash_from.load(AtomicOrdering::Acquire);
             if from != u64::MAX {
@@ -1693,6 +1751,11 @@ impl WriterHelper {
                 }
                 s.answered(r.map(|_| ()), seams);
                 s.taken.fetch_max(taken + back, AtomicOrdering::AcqRel);
+                continue;
+            }
+            // Asked since the write above, and no turn's to leave to the next
+            // wake, which was this one's.
+            if s.owes_write() {
                 continue;
             }
             if stop {
@@ -1935,7 +1998,6 @@ impl RunWalk {
     /// `PrefixSums` is hashed at its two ends and no further.
     pub(super) fn named_from(buf: &[u8], end: usize, seed: u64) -> u64 {
         let base = RunWalk::BASE;
-        let buf = &buf[..RunWalk::marks_end(buf)];
         let start_crc = seed_crc(seed);
         let mut head = [0u8; 8];
         head[4..8].copy_from_slice(&DIRECT_MARK_NAMED);
@@ -1968,16 +2030,6 @@ impl RunWalk {
         named
     }
 
-    /// Past where no marker of `buf` ends: the zeroes of room made ahead of a
-    /// run's writes (`AlignedWriter::go_long`) and of a power cut's hole
-    /// stepped over from its end.
-    fn marks_end(buf: &[u8]) -> usize {
-        let zeroes = buf.rchunks(8).take_while(|w| w.iter().all(|&b| b == 0));
-        let written = buf.len() - zeroes.map(<[u8]>::len).sum::<usize>();
-        // A marker's own last bytes may be zeroes.
-        (written + DIRECT_MARK_LEN).min(buf.len())
-    }
-
     /// From where the run's file at `path` may hold bytes a failed sync lost
     /// while the page cache kept them: the
     /// place its last marker says a returned sync had covered
@@ -2003,7 +2055,14 @@ impl RunWalk {
         let Some((_, _, seed)) = seeded_note_of(buf) else {
             return Ok(0);
         };
-        let last = RunWalk::marks_end(buf);
+        let written = buf.len()
+            - buf
+                .rchunks(8)
+                .take_while(|w| w.iter().all(|&b| b == 0))
+                .map(<[u8]>::len)
+                .sum::<usize>();
+        // The marker's own last bytes may be the zeroes stepped over.
+        let last = (written + DIRECT_MARK_LEN).min(buf.len());
         let word = |at: usize| u32::from_le_bytes(buf[at..at + 4].try_into().expect("four"));
         // Values packed with what reads as a marker each name a batch to
         // hash: no more is hashed for them than the file holds.
@@ -5018,7 +5077,6 @@ impl SegmentWriter {
                 if steps_on {
                     flt_trailer = thread_minflt() - flt0;
                 }
-                self.out.ends_at(self.pos + trailer.len() as u64);
                 self.out.write_all(&trailer)?;
                 self.pos += trailer.len() as u64;
                 debug_assert_eq!(self.pos, key_off + total as u64);
@@ -5399,7 +5457,9 @@ pub struct SegmentOptions {
     /// that makes it, so this is the folio's size too: at 2 MiB a mapping
     /// takes a folio with one page-table entry, and the kernel needs a whole
     /// free block of 2 MiB for each. A mebibyte by default. From 4 KiB to
-    /// 64 MiB; an open refuses any other.
+    /// 64 MiB; an open refuses any other. A run of ordered ingest under
+    /// `SyncPolicy::Explicit` is written in pieces of 2 MiB unless this asks
+    /// for less than the default or for more than that.
     pub write_piece: usize,
     /// A thread behind the writer, started once the file is this long: it
     /// syncs the file for every this many bytes the writer has handed it past
@@ -5512,7 +5572,8 @@ pub struct HelperFault {
     pub(super) in_window: std::sync::atomic::AtomicBool,
     pub(super) refuse: std::sync::atomic::AtomicBool,
     pub(super) refused: AtomicU64,
-    pub(super) lengths: AtomicU64,
+    pub(super) writes: AtomicU64,
+    pub(super) hold_write: std::sync::atomic::AtomicBool,
     pub(super) failed: AtomicU64,
     pub(super) after_stop: std::sync::atomic::AtomicBool,
     pub(super) refuse_thread: std::sync::atomic::AtomicBool,
@@ -5541,7 +5602,7 @@ impl HelperFault {
     pub(super) fn refuses(&self) -> bool {
         match *self {}
     }
-    pub(super) fn refuses_length(&self) -> bool {
+    pub(super) fn refuses_write(&self) -> bool {
         match *self {}
     }
     pub(super) fn helper_sync(&self, _: &vault::File) -> std::io::Result<()> {
@@ -5614,21 +5675,29 @@ impl HelperFault {
         self.refuse.store(on, AtomicOrdering::Release);
     }
 
-    /// The next `n` lengths the writer sets of its file for the pages made
-    /// ahead of its writes are refused.
-    pub fn refuse_lengths(&self, n: u64) {
-        self.lengths.store(n, AtomicOrdering::Release);
+    /// The next `n` pieces a helper writes of a run are refused it, as by a
+    /// full device.
+    pub fn refuse_writes(&self, n: u64) {
+        self.writes.store(n, AtomicOrdering::Release);
     }
 
-    /// Of those, how many no call has met yet.
-    pub fn lengths_to_refuse(&self) -> u64 {
-        self.lengths.load(AtomicOrdering::Acquire)
+    /// Of those, how many no helper has met yet.
+    pub fn writes_to_refuse(&self) -> u64 {
+        self.writes.load(AtomicOrdering::Acquire)
     }
 
-    pub(super) fn refuses_length(&self) -> bool {
+    /// A helper waits, before each piece it writes, while `on`.
+    pub fn hold_writes(&self, on: bool) {
+        self.hold_write.store(on, AtomicOrdering::Release);
+    }
+
+    pub(super) fn refuses_write(&self) -> bool {
+        while self.hold_write.load(AtomicOrdering::Acquire) {
+            std::thread::yield_now();
+        }
         let one = |n: u64| n.checked_sub(1);
         let (set, get) = (AtomicOrdering::AcqRel, AtomicOrdering::Acquire);
-        self.lengths.try_update(set, get, one).is_ok()
+        self.writes.try_update(set, get, one).is_ok()
     }
 
     /// The helper's thread is refused while `on`, as at the process's
@@ -6118,13 +6187,6 @@ impl PieceWriter {
         self.0.out.file_taken()
     }
 
-    /// A run whose helper makes its file's pages ahead of its writes
-    /// (`Options::run_pages_ahead`): not a file of a store's data file, whose
-    /// room is the data file's, nor one of memory.
-    pub(super) fn set_pages_ahead(&mut self, on: bool) {
-        self.0.out.pages_ahead = on && !self.0.out.file.is_placed();
-    }
-
     /// A run whose table gives its blocks up under a policy that leaves
     /// commits unsynced: the helper waits for each `RUN_BACK` of the file's
     /// writeback, so the blocks come back before a sync would give them, and
@@ -6137,6 +6199,18 @@ impl PieceWriter {
         if cfg!(target_os = "linux") {
             self.0.out.back = RUN_BACK.min(self.0.out.ahead / 4);
         }
+    }
+
+    /// A run whose whole pieces its helper writes, `most` bytes of them
+    /// waiting for it at the most (`AlignedWriter::behind`). Answers whether
+    /// it does: not where the options ask for no helper, nor to a file of a
+    /// store's data file, which takes no page of its own.
+    pub(super) fn set_behind(&mut self, most: u64) -> bool {
+        let out = &mut self.0.out;
+        if out.ahead > 0 && !out.file.is_placed() {
+            out.behind = most;
+        }
+        out.behind > 0
     }
 
     pub(super) fn end_with(&mut self, tombstone: bool) -> Result<()> {

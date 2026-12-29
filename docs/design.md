@@ -236,16 +236,17 @@ in memory for reads and scans. When the run closes, its file joins level 0 as it
 is. Under a cipher the file being written is in memory, so the batch goes
 through the log, and the run saves the sort and the merge.
 
-The page cache keeps a file in pages the size of the writes that made them, and
-a point read of a large store misses the processor's tables of addresses less
-the larger they are. Where commits wait for no sync, a thread behind the run
-makes the pages its file comes to next, of 2 MiB each, ahead of the commits'
-writes, and the file is up to 6 MiB longer than what is written in it until the
-run closes. An open reads that room as the end of the run.
-
 Under `SyncPolicy::Explicit` a commit's frames are held in the process until
 a `sync`, a rotation or a size cap writes them. A held batch that a durable
 manifest comes to cover is never written to the log.
+
+There a run of ordered ingest holds its commits too, until 2 MiB of its records
+can be written at once, and the thread behind the run writes them. The page
+cache keeps a file in pages the size of the writes that made them, and a point
+read of a large store misses the processor's tables of addresses less the larger
+they are. At most `Options::wal_hold_bytes` wait for that thread. Where the
+process has one processor the thread would run in the commits' way, and each
+commit writes its own.
 
 ## Compaction and routing
 

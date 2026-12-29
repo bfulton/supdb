@@ -1990,6 +1990,29 @@ pub fn os_page_size() -> usize {
     usize::try_from(n).unwrap_or(4096).max(1)
 }
 
+/// The processors the calling thread may run on: one system call, asked where
+/// work is handed to a thread that is to run beside its giver.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn processors() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: a set of processors is plain bits, for which zeroes are the
+        // empty set, and the call writes no more than the size it is told.
+        let n = unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            match libc::sched_getaffinity(0, std::mem::size_of_val(&set), &mut set) {
+                0 => libc::CPU_COUNT(&set),
+                _ => 0,
+            }
+        };
+        if let Ok(n @ 1..) = usize::try_from(n) {
+            return n;
+        }
+    }
+    // Refused: more processors than the set has room for, or another system.
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
 /// The pages of `page` bytes that hold a byte of the addresses `at`, whole.
 /// Taken of the addresses and not of offsets in a mapping, whose first byte
 /// lies inside a page where what it maps does: a file inside another's
