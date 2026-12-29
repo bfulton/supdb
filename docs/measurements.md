@@ -233,18 +233,27 @@ form is installed (`Options::merge_parallel_quiet`).
 ### Thin pieces merged with each other
 
 Every fourth piece over a range had its partition written again, whatever the
-four held, and a table that meets its limit seals pieces of a megabyte over
-partitions of forty-five. Pieces that hold less than a quarter of their
-partition are merged with each other (`src/db/gather.rs`). The two engines as
-built, by turns, four rounds, each figure the least and the most of them:
+four held, and a table sealed at its share of the room, as under a memory limit,
+cuts pieces far smaller than the partitions under them. Pieces that hold less
+than a quarter of their partition are merged with each other
+(`src/db/gather.rs`). The two engines as built, `15b5e3a39` and `291fd86d4`, by
+turns, each figure the least and the most of its rounds:
 
-- At ten million keys under 256 MiB the bursts of updates run at 1.41-1.82x the
-  rate where every key is due one, 1.27-2.46x at a tenth and level at a
-  hundredth, and the scans behind them read 1.42-2.57x, 10.7-15.4x and
+- At ten million keys under 256 MiB, four rounds, the bursts of updates run at
+  1.41-1.82x the rate where every key is due one, 1.27-2.46x at a tenth and level
+  at a hundredth, and the scans behind them read 1.42-2.57x, 10.7-15.4x and
   1.23-1.41x. Behind the tenth the scans run beside merges into partitions
   without it. The process's own memory peaks at 182-205 MB against 177-201.
   `bench run --scale ooc --bound 268435456 --arms supdb --top 10000000 --bottom
-  10000000 --reps 1 --passes lag`, `15b5e3a39` and `291fd86d4`.
+  10000000 --reps 1 --passes lag`.
+- A minute of uniform updates over eight million keys under the same limit makes
+  1.25x and 1.44x the operations, two rounds. `bench long --workloads
+  updates-uniform --arms supdb --size 8000000 --secs 60 --runs 1 --bound
+  268435456`.
+- Where nothing thin is written it costs nothing that shows. The second engine with
+  `gather_share` at 0 beside it: no timed figure of 30 has an interval off level
+  over six rounds of loads, reads and scans under the limit, and none of 92 over
+  fifteen of loads, reads, scans and mixes at a hundred thousand keys in memory.
 
 An earlier form merged a range's pieces at a count of three and counted the
 piece it made as one. The partition's merge then never came due but at a flush,
