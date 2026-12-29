@@ -55,7 +55,7 @@ Look elsewhere, or read [the design](docs/design.md) first:
 - Where a restart must be quick: an open reads [every key section](docs/design.md#the-segment).
 - Where [disk space](docs/design.md#amplification) matters more than reads.
 - Where a store is several times the size of memory: point reads there are [about as fast as LMDB's](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound), and a tenth slower on one thread.
-- For readers beside a steady writer: FASTER [reads faster](#results) in memory, and LMDB many times faster in a store of about a third of its memory limit.
+- For point reads and updates with no scans, where a commit need not survive a power cut: FASTER [is faster](#results) in most mixes of the two, beside a steady writer, and in reads alone from about a million keys.
 - In a container with less memory than the records take, for a writer at full speed beside scans: at four fifths of what they take [a few of the runs measured were killed](docs/measurements.md#a-store-loaded-beside-scans-in-a-container).
 - Where a media error must not end the process: files are [read through mappings](docs/design.md#reading-through-a-mapping), and one arrives as `SIGBUS`.
 
@@ -169,7 +169,7 @@ Supdb reads through the kernel's page cache, as LMDB does. Its [block cache](doc
 
 <!-- /printed -->
 
-Every engine is [compiled](bench/ARMS.md) for one level of the processor. In the rows here Supdb alone has link-time optimization, which a program [sets for itself](docs/rust.md#building). The suite now gives it to [some competitors](bench/ARMS.md#one-build) as well.
+Every engine is [compiled](bench/ARMS.md) for one level of the processor, and [all but one](bench/ARMS.md#one-build) with link-time optimization, which a program that builds Supdb [sets for itself](docs/rust.md#building).
 
 <!-- rows: bench/runs/full/20261219T134122Z-4c44eb6.json bench/runs/full/20261219T180759Z-4c44eb6.json bench/runs/ooc/20261219T114529Z-31ad7f1.json bench/runs/ooc/20261219T163730Z-31ad7f1.json -->
 

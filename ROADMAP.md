@@ -9,9 +9,9 @@ tenth.
 
 `cargo supdev cells` lists every cell of the committed rows against each
 comparator, so an item that names a loss gives its size and not its table.
-"The full rows" are the two at `4c44eb6` under `bench/runs/full/`, and "the
-bounded rows" the two at `31ad7f1` under `bench/runs/ooc/`: the rows behind
-the README's table.
+"The full rows" are those at `15b5e3a` under `bench/runs/full/`, and "the
+bounded rows" those at `15b5e3a` under `bench/runs/ooc/`: the rows behind the
+README's table, and their twins over random ids.
 
 A note cited under `release/findings/` or `scratch/` is in the tree of the
 commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
@@ -47,8 +47,7 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   supdb-nozpages,supdb-nocache`, at `4b7543413`). Why the form costs the merges
   their inputs, and what those pairs pay for, is not shown: a build that keeps
   the records behind the form was tried, and changed neither the merges' reads
-  nor the reader's. The README's table still has the older rows' figure, which
-  goes out with them. Done when both are named by a count, and the reads and
+  nor the reader's. Done when both are named by a count, and the reads and
   tails are level with `supdb-nocache`'s in two sittings.
 - **An open that reads what it needs.** An open after a crash is slower than
   LMDB's at every size, by about a hundred times at three million keys after
@@ -108,6 +107,14 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   `supdb-heldinplace` in both orders at 100,000 and 300,000 keys, with E and the
   scans no slower. Design:
   [`docs/measurements.md`](docs/measurements.md#beside-faster-in-memory).
+- **Point reads beside FASTER's from a million keys.** In memory
+  `supdb-heldnoframes` reads points on one to three threads at 0.86 to 0.91 of
+  FASTER's rate at a million keys and 0.79 to 0.81 at three million, and as far
+  behind over random ids. FASTER's index and log are on pages of 2 MiB, which are
+  worth 1.18 to 1.35 times to it at three million keys
+  ([its arm](bench/ARMS.md#supdb-under-fasters-guarantee)); what Supdb's reads
+  pay for small pages in the files it maps is not counted. Done when that is
+  counted, and the reads are level at both sizes.
 - **The one writer's get beside FASTER's.** A get makes three dependent loads
   to a value where the shared table makes two, which is what is left of F's
   loss once the forms stand down. Done when F's gets read level or ahead in
@@ -237,19 +244,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   application, and no row has several threads commit durably at once (`--passes
   mixes-threaded` runs them and is kept out of the rows). Done when each is a
   workload with a row, beside every comparator that can run it.
-- **Passes as long as the store's own work.** A pass ends at its count of
-  operations or at a tenth of a second. The loads and the full rewrites hold
-  flushes and merges; the mixes do not, and two of the controller's switches of
-  layout are at least a minute apart. `bench long` runs mix A, mix E and uniform
-  updates of a loaded store for ten minutes each, with every second, flush,
-  merge, stall and switch and the bytes still owed at the end
-  ([Long passes](bench/DESIGN.md#long-passes)). Done when its rows are committed
-  beside every comparator that can run them, in memory and past the limit.
-- **What each engine holds in memory.** No row says how much memory an engine
-  uses, and stores that map their files stand beside one with a cache of 256 MB.
-  The `memory` pass reads both kinds ([Memory](bench/DESIGN.md#memory)). Done
-  when a committed row holds it for every engine, and the suite's README has its
-  table.
 - **Where the factor over RocksDB comes from.** At a million keys in memory
   Supdb's point reads on one thread run at 5.8 times RocksDB's rate, its scans at
   8.7 and mix E with adjacent hot keys at about a hundred times
@@ -297,6 +291,11 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   next, so past memory it has one device read in flight a thread, where its
   interface is made for many. Done when a check holds it to its benchmark, and
   an arm that issues reads in batches stands beside it in the bounded rows.
+- **RocksDB under a small limit, on one heap.** The long row of uniform updates
+  under 276 MiB holds three kills of RocksDB that glibc's setting of one heap
+  ends ([RocksDB](bench/ARMS.md#lmdb-and-rocksdb)), so it has no rate of RocksDB's to read
+  Supdb's beside. Done when that row is taken with one allocator setting for every
+  arm, under which each ends its runs.
 - **RocksDB under a bound, read directly.** Its block cache and the page cache
   can hold a block twice. Done when an arm with `use_direct_reads` is priced
   against the tuned one.

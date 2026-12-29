@@ -181,6 +181,17 @@ load,read,scan,mixes-scrambled`, at `804436a97`). A switch of the suite's
 RocksDB to jemalloc is made with the row that priced it, never by the table
 alone.
 
+Under a small limit it is the allocator that ends RocksDB. In the long pass of
+uniform updates over ten million keys under 276 MiB
+(`bench long --workloads updates-uniform --quarter`, at `15b5e3a39`)
+`rocksdb-tuned-lz4` is killed within 65 seconds in each of the row's three runs.
+With glibc held to one heap (`MALLOC_ARENA_MAX=1`, `--arms rocksdb-tuned-lz4`)
+it ends three runs of three on the same machine, at 219,000 to 237,000 updates a
+second. On another, three minutes a run and the two in turn (`--secs 180 --runs
+1`, at `a2d0b9dd1`), it is killed in three of three without the setting and in
+none of three with it. So the row's kills say nothing of what RocksDB needs, and
+are no win of Supdb's.
+
 ## RocksDB's settings
 
 The tuned RocksDB arms (`Rocks::with`), a line a setting. "The guide" is
