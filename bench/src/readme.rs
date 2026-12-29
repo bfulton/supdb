@@ -2104,9 +2104,10 @@ fn shares_of(by: &BTreeMap<&'static str, BTreeMap<Verdict, usize>>) -> Vec<Strin
 /// What Supdb is worth and what it costs, in the words the README opens
 /// with: its reads beside each engine's in memory, and what its choice of a
 /// layout is worth where the store is about as large as its memory limit, by
-/// the shape of the rows' keys, which that worth depends on. An error where
-/// the rows no longer say what the last sentence does of stored bytes, of an
-/// open and of reads beside a writer, or say otherwise of the bytes written; its link holds those until
+/// the shape of the rows' keys, which that worth depends on. Its last sentence
+/// is what Supdb pays in: reads beside a writer where the rows say FASTER is
+/// ahead there, and an error where they no longer say so of stored bytes or of
+/// an open, or say otherwise of the bytes written, which its link holds until
 /// a row does.
 fn opening(rows: &[Row]) -> Result<String, String> {
     let cells = beside_rows(rows);
@@ -2137,9 +2138,17 @@ fn opening(rows: &[Row]) -> Result<String, String> {
         KeyShape::Ids => "random ids",
         KeyShape::Long => "keys under one long prefix",
     };
-    if need(&READS_BESIDE, faster)?.mean * AHEAD >= 1.0 {
-        return Err("the opening says Supdb pays in reads beside a writer".into());
-    }
+    // Rows that offer the writer a rate have no cell of the reads beside one
+    // that goes at its own (`cells::diagnostic`).
+    let reads = match free(&READS_BESIDE, faster) {
+        Some(f) => f,
+        None => free(&READS_PACED, faster).ok_or("no reads beside a writer beside FASTER's")?,
+    };
+    let last = if reads.mean * AHEAD < 1.0 {
+        ", in reopen time and in reads beside a writer"
+    } else {
+        " and in reopen time"
+    };
     let beside: Vec<f64> = (LINES.iter())
         .filter_map(|l| Some(free(l, faster)?.mean))
         .collect();
@@ -2180,7 +2189,7 @@ fn opening(rows: &[Row]) -> Result<String, String> {
          on average in {ahead} of the {} workloads [compared](#results). Once a store of {keyed} is about as large as its \
          memory limit, the layout it picks reads at {}x the rate of the one it started with, and scans at {}x. It \
          pays in stored bytes, in [bytes written](docs/design.md#amplification) under random \
-         writes, in reopen time and in reads beside a writer.",
+         writes{last}.",
         span(keys(*least), keys(*most)),
         if threads == 1 {
             "one thread".to_string()
@@ -2611,23 +2620,36 @@ fn better_of_two(rows: &[Row]) -> String {
 /// compressed.
 fn settings(rows: &[Row]) -> Result<(String, String), String> {
     let bounded = "supdb-cache256";
-    let share = |own: &str| {
-        let of: Vec<Cell> = rows
-            .iter()
-            .filter(|r| r.machine.mem_limit_bytes.is_none())
-            .filter(|r| r.measurements.iter().any(|m| m.arm == bounded))
-            .flat_map(|r| cells::between(&r.class(), r, own, &[cells::rocksdb_in(r)[0].0]))
-            .filter(|c| cells::is_time(&c.quantity) && c.standing.verdict != Verdict::Unpaired)
-            .collect();
-        let won = |c: &&Cell| c.standing.verdict == Verdict::Won;
-        (of.iter().filter(won).count(), of.len())
+    // Whether each cell is won, by the row and the cell it is.
+    let verdicts = |own: &str| -> BTreeMap<_, bool> {
+        rows.iter()
+            .enumerate()
+            .filter(|(_, r)| r.machine.mem_limit_bytes.is_none())
+            .flat_map(|(i, r)| {
+                cells::between(&r.class(), r, own, &[cells::rocksdb_in(r)[0].0])
+                    .into_iter()
+                    .map(move |c| (i, c))
+            })
+            .filter(|(_, c)| cells::is_time(&c.quantity) && c.standing.verdict != Verdict::Unpaired)
+            .map(|(i, c)| {
+                let won = c.standing.verdict == Verdict::Won;
+                ((i, c.guarantee, c.workload, c.quantity, c.size), won)
+            })
+            .collect()
     };
-    let ((held, n), (free_won, m)) = (share(bounded), share(OWN[0]));
-    if n == 0 || n != m {
-        return Err(format!(
-            "{n} cells of a bounded cache's and {m} of the default's"
-        ));
+    // Of the cells both arms have a verdict of: a tail of a rep of too few
+    // commits, or a rate neither side held, leaves one of them without.
+    let free_all = verdicts(OWN[0]);
+    let both: Vec<(bool, bool)> = verdicts(bounded)
+        .into_iter()
+        .filter_map(|(k, held)| Some((held, *free_all.get(&k)?)))
+        .collect();
+    let n = both.len();
+    if n == 0 {
+        return Err("no cell of a bounded cache's and of the default's".into());
     }
+    let held = both.iter().filter(|(held, _)| *held).count();
+    let free_won = both.iter().filter(|(_, free)| *free).count();
     let limited = |comparator: &str| {
         let (won, of) = won_under_a_limit(rows, comparator);
         format!("{} of {}", count(won), count(of))
@@ -2652,10 +2674,10 @@ fn settings(rows: &[Row]) -> Result<(String, String), String> {
         better_of_two(rows)
     );
     let whole = format!(
-        "With Supdb's block cache held to {BOUND}, {}it wins {held} of its {n} durable rates and \
-         latencies against RocksDB in memory, and {free_won} as it opens. Under a memory limit it \
-         wins {} cells against RocksDB uncompressed (its default, Snappy, is not linked here), and \
-         {} against RocksDB with LZ4 at every level.",
+        "With Supdb's block cache held to {BOUND}, {}it wins {held} of {n} durable rates and \
+         latencies against RocksDB in memory, and {free_won} of them as it opens. Under a memory \
+         limit it wins {} cells against RocksDB uncompressed (its default, Snappy, is not linked \
+         here), and {} against RocksDB with LZ4 at every level.",
         if cache == BOUND {
             "as RocksDB's is, "
         } else {
@@ -4418,7 +4440,45 @@ mod tests {
         ] {
             assert!(said.contains(want), "{want}: {said}");
         }
-        let e = opening(&[row(&with(2.0, 5.0, 0.97)), near(1.0)]).unwrap_err();
+        // It pays in reads beside a writer where FASTER is ahead there by a
+        // cell's own margin, and not where it is not: by the reads beside
+        // updates at a rate where the row offers one, which leaves the reads
+        // beside a writer at its own speed no cell.
+        let paced = |behind: f64| {
+            let mut ms = with(2.0, 5.0, 0.5);
+            ms.push((
+                "supdb-heldpart",
+                Memory,
+                "beside-10k",
+                "reads_per_s",
+                LARGE,
+                behind,
+            ));
+            ms.push(("faster", Memory, "beside-10k", "reads_per_s", LARGE, 1.0));
+            for m in &mut ms {
+                if m.2 == "beside" {
+                    m.2 = crate::run::BESIDE_WORKLOAD;
+                }
+            }
+            ms
+        };
+        for (ms, pays) in [
+            (with(2.0, 5.0, 0.5), true),
+            (with(2.0, 5.0, 0.97), false),
+            (paced(0.5), true),
+            (paced(0.97), false),
+        ] {
+            let said = opening(&[row(&ms), near(1.0)]).unwrap();
+            let end = if pays {
+                " under random writes, in reopen time and in reads beside a writer."
+            } else {
+                " under random writes and in reopen time."
+            };
+            assert!(said.ends_with(end), "{said}");
+        }
+        let mut none = ms(2.0, 5.0);
+        none.retain(|m| m.2 != "beside");
+        let e = opening(&[row(&none), near(1.0)]).unwrap_err();
         assert!(e.contains("reads beside a writer"), "{e}");
         for (stored, open) in [(1.0, 5.0), (2.0, 0.5)] {
             let e = opening(&[row(&ms(stored, open)), near(1.0)]).unwrap_err();
@@ -5535,8 +5595,8 @@ mod tests {
         let (short, text) = settings(&[large.clone(), bounded.clone(), other]).unwrap();
         assert!(
             text.contains(
-                " held to 256 MB, as RocksDB's is, it wins 1 of its 2 durable rates and latencies \
-                 against RocksDB in memory, and 2 as it opens."
+                " held to 256 MB, as RocksDB's is, it wins 1 of 2 durable rates and latencies \
+                 against RocksDB in memory, and 2 of them as it opens."
             ),
             "{text}"
         );
@@ -5552,13 +5612,41 @@ mod tests {
             ),
             "{short}"
         );
-        // The two counts are of the same cells, or of none.
+        // The two counts are of the same cells: one that either has no
+        // verdict of, as a tail of a rep of too few commits, is in neither.
+        let tail = |commits| {
+            let (w, q, n) = ("load-put", "commit_p99_us", 10_000);
+            row(&[
+                ("supdb", Durable, w, q, n, 1.0),
+                ("supdb", Durable, w, "commits", n, commits),
+                ("supdb-cache256", Durable, w, q, n, 1.0),
+                ("supdb-cache256", Durable, w, "commits", n, 100.0),
+                ("rocksdb-tuned", Durable, w, q, n, 2.0),
+                ("rocksdb-tuned", Durable, w, "commits", n, 100.0),
+            ])
+            .measurements
+        };
+        for (commits, said) in [
+            (100.0, " wins 2 of 3 durable rates and latencies"),
+            (90.0, " wins 1 of 2 durable rates and latencies"),
+        ] {
+            let mut with = large.clone();
+            with.measurements.extend(tail(commits));
+            let (_, text) = settings(&[with]).unwrap();
+            assert!(text.contains(said), "{commits}: {text}");
+        }
         let mut fewer = large.clone();
         fewer
             .measurements
-            .retain(|m| m.arm != "supdb-cache256" || m.size == Some(10_000));
-        let e = settings(&[fewer]).unwrap_err();
-        assert_eq!(e, "1 cells of a bounded cache's and 2 of the default's");
+            .retain(|m| m.arm != "supdb-cache256" || m.size == Some(30_000));
+        let (_, text) = settings(&[fewer]).unwrap();
+        let one =
+            " wins 0 of 1 durable rates and latencies against RocksDB in memory, and 1 of them ";
+        assert!(text.contains(one), "{text}");
+        let mut none = large.clone();
+        none.measurements.retain(|m| m.arm != "supdb-cache256");
+        let e = settings(&[none]).unwrap_err();
+        assert_eq!(e, "no cell of a bounded cache's and of the default's");
         // A store larger than the cache starts is not less than it.
         large.measurements.push(stored(20.0));
         let (short, _) = settings(&[large.clone()]).unwrap();

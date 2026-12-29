@@ -141,7 +141,7 @@ RocksDB was opened alike for both kinds of row, and not as in the rows above: wi
 
 <!-- printed: what cache and compression change -->
 
-With Supdb's block cache held to 256 MB, as RocksDB's is, it wins 238 of its 295 durable rates and latencies against RocksDB in memory, and 238 as it opens. Under a memory limit it wins 198 of 304 cells against RocksDB uncompressed (its default, Snappy, is not linked here), and 182 of 304 against RocksDB with LZ4 at every level.
+With Supdb's block cache held to 256 MB, as RocksDB's is, it wins 237 of 294 durable rates and latencies against RocksDB in memory, and 237 of them as it opens. Under a memory limit it wins 198 of 304 cells against RocksDB uncompressed (its default, Snappy, is not linked here), and 182 of 304 against RocksDB with LZ4 at every level.
 
 <!-- /printed -->
 
