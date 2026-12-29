@@ -478,6 +478,81 @@ fn a_fold_that_meets_a_damaged_piece_leaves_nothing_and_its_range_alone_waits() 
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A fold whose landing finds an output gone lands nothing and leaves nothing,
+/// tells it once, and is made again when its while has passed.
+#[test]
+fn a_fold_whose_landing_fails_leaves_nothing_and_is_made_again() {
+    for (name, o) in stores() {
+        let d = scratch(&format!("landing-{name}"));
+        let (mut db, mut model) = store(&d, o);
+        for round in 1..=3 {
+            write_thin(&mut db, &mut model, round);
+            sealed(&mut db);
+        }
+        db.hold_merge_landing(true);
+        write_thin(&mut db, &mut model, 4);
+        sealed(&mut db);
+        crate::bytes::wait_for("the fold at its landing", || db.merge_waits_at_landing());
+        let before = pieces(&db);
+        let outputs = strays(&db);
+        let output = outputs.iter().rfind(|n| n.starts_with("pcs-"));
+        let output = output.expect("premise: an output").clone();
+        vault::remove_file(db.dir.join(&output)).unwrap();
+        db.hold_merge_landing(false);
+        db.settle().expect_err("the landing's failure");
+        assert_eq!(strays(&db), Vec::<String>::new(), "{name}");
+        assert_eq!(pieces(&db), before, "{name}");
+        holds(&db, &model, &format!("{name}: failed"));
+        db.with_maint(|m| {
+            assert_eq!(m.failing.len(), 1);
+            m.failing[0].until = std::time::Instant::now();
+            Ok(())
+        })
+        .unwrap();
+        write_thin(&mut db, &mut model, 5);
+        landed(&mut db);
+        assert!(
+            db.levels().1 < before.iter().map(Vec::len).sum::<usize>(),
+            "{name}: folded again: {:?}",
+            pieces(&db)
+        );
+        assert_eq!(strays(&db), Vec::<String>::new(), "{name}");
+        holds(&db, &model, &format!("{name}: folded again"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A store dropped with a fold in flight that fails gives back what the fold
+/// wrote, and opens with every write.
+#[test]
+fn a_fold_that_fails_as_the_store_closes_leaves_nothing() {
+    for (name, o) in stores() {
+        let d = scratch(&format!("close-{name}"));
+        let (mut db, mut model) = store(&d, o.clone());
+        for round in 1..=3 {
+            write_thin(&mut db, &mut model, round);
+            sealed(&mut db);
+        }
+        db.hold_merge_landing(true);
+        write_thin(&mut db, &mut model, 4);
+        sealed(&mut db);
+        crate::bytes::wait_for("the fold at its landing", || db.merge_waits_at_landing());
+        let outputs = strays(&db);
+        let output = outputs.iter().rfind(|n| n.starts_with("pcs-"));
+        vault::remove_file(db.dir.join(output.expect("premise: an output"))).unwrap();
+        drop(db);
+        let db = Db::open(&d, o).unwrap();
+        let left = vault::names(&d).unwrap();
+        for n in outputs {
+            assert!(!left.contains(&n), "{name}: {n} is left");
+        }
+        holds(&db, &model, name);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// Deletes are keys without bytes: their pieces come to a quarter of a
 /// partition by its keys, so that a store emptied a little at a time gives
 /// back its room with nobody asking for a flush.

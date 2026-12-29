@@ -46,6 +46,8 @@ fn merge_parked(
         seal_bytes: 1 << 20,
         partition_bytes: Some(64 << 20),
         l0_trigger: 2,
+        // The merge parked is the partition's, for twenty keys of it.
+        fold_share: 0,
         zpages: ZPages::Off,
         memory_budget: Some(table_ends::ROOM),
         ..Options::default()
