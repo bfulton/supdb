@@ -899,8 +899,14 @@ fn gone(row: &Row, held: &HashMap<CellKey, usize>, taken: &[&str]) -> Vec<String
         .filter(|(_, a, _, q)| q.starts_with("kept_") && !is_comparator(a))
         .map(|(_, _, _, q)| *q)
         .collect();
-    let holds = |w: &str, a: &str, z: Option<u64>, q: &str| {
+    let is_held = |w: &str, a: &str, z: Option<u64>, q: &str| {
         have.contains(&(w, a, z, q)) || kept.contains(q)
+    };
+    // The cell, or the count that says its phase read nothing.
+    let holds = |w: &str, a: &str, z: Option<u64>, q: &str| {
+        is_held(w, a, z, q)
+            || q.starts_with(PER_READ)
+                && is_held(w, a, z, &q.replacen(PER_READ, "read_bytes_per_op", 1))
     };
     let mut out: Vec<String> = held
         .iter()
@@ -914,8 +920,6 @@ fn gone(row: &Row, held: &HashMap<CellKey, usize>, taken: &[&str]) -> Vec<String
                 && !crate::run::is_tail_count(q)
                 && ![w, a, q].iter().any(|s| taken.contains(&s.as_str()))
                 && !unheld(row, arm_of(a), *z, q)
-                && !(q.starts_with(PER_READ)
-                    && holds(w, a, *z, &q.replacen(PER_READ, "read_bytes_per_op", 1)))
                 && !holds(w, a, *z, q)
                 && !renamed(w, q).is_some_and(|(w, q)| holds(&w, a, *z, &q))
         })
@@ -1633,7 +1637,13 @@ mod tests {
         // read was made.
         let h = held("scan-lag", "supdb", "read_us_per_io_lag10pct", full);
         assert_eq!(super::gone(&new, &h, &[]).len(), 1);
-        for (q, left) in [("read_bytes_per_op", 1), ("read_bytes_per_op_lag10pct", 0)] {
+        for (q, left) in [
+            ("read_bytes_per_op", 1),
+            ("read_bytes_per_op_lag10pct", 0),
+            // By the name the phase has now, and of that phase alone.
+            ("read_bytes_per_op_upd10pct", 0),
+            ("read_bytes_per_op_upd100pct", 1),
+        ] {
             let mut row = new.clone();
             let m = &mut row.measurements[0];
             (m.workload, m.quantity) = ("scan-lag".into(), q.into());
