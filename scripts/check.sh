@@ -41,7 +41,9 @@
 #            on the build with it, `cipher`), and one with the
 #            `z` store's key sections checked as they are read
 #            (ZFUZZ_KEYCHECK), failing a range whose reopens left no
-#            segment on its checks or returned none to the plain mapping;
+#            segment on its checks or returned none to the plain mapping,
+#            and one whose pieces are merged with each other
+#            (ZFUZZ_GATHER), failing a range with fewer than one a seed;
 #            and the developer command's tests (supdev/), each verb held to
 #            its child's verdict by stand-in children
 #   unit, unit-two
@@ -554,6 +556,11 @@ fuzz_ranges() {
   # range whose reopens left no segment on its checks, or returned
   # none to the plain mapping, fails.
   fuzz_seeds fuzz_range "" ZFUZZ_KEYCHECK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 \
+    ZFUZZ_FROM=0 ZFUZZ_TO=24
+  # The differential fuzz with the pieces over a range merged with each
+  # other until they hold as much as its partition, the options varied. A
+  # range with fewer than one such merge a seed fails.
+  fuzz_seeds fuzz_range "" ZFUZZ_GATHER=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 \
     ZFUZZ_FROM=0 ZFUZZ_TO=24
 }
 supdev_tests() {

@@ -54,7 +54,7 @@ cd "$(dirname "$0")/.."
 
 VARY="ZFUZZ_ROLLBACK=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1"
 SETS="plain early early-vary share rollback stride convert onefile onefile-vary onefile-zpages onefile-rollback cipher cipher-rollback modes"
-MODES="stride-vary zpages-vary cipher-zpages cipher-small cipher-share share-vary cipher-onefile keycheck onefile-keycheck sparse headsflip census scanevery nopower"
+MODES="stride-vary zpages-vary cipher-zpages cipher-small cipher-share share-vary cipher-onefile keycheck onefile-keycheck sparse headsflip census scanevery nopower gather"
 
 # A set's switches, then its tests after a colon.
 set_of() {
@@ -93,6 +93,7 @@ mode_of() {
     headsflip)        echo "ZFUZZ_ZPAGES=1 ZFUZZ_HEADSFLIP=1: fuzz_range concurrent_range" ;;
     census)           echo "ZFUZZ_CENSUS=1 ZFUZZ_CACHE=1: fuzz_range" ;;
     scanevery)        echo "ZFUZZ_SCANEVERY=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1: fuzz_range" ;;
+    gather)           echo "ZFUZZ_GATHER=1 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1: fuzz_range concurrent_range" ;;
     nopower)          echo "ZFUZZ_POWER=0 ZFUZZ_CACHE=all ZFUZZ_OPTVARY=1 ZFUZZ_SYNCVARY=1: fuzz_range" ;;
     *) return 1 ;;
   esac

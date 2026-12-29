@@ -149,6 +149,11 @@
 //! - `ZFUZZ_MERGEPAR=n`: both stores run up to `n` partition merges at
 //!   once over disjoint ranges (`Options::merge_parallel`); a flag and not
 //!   a draw.
+//! - `ZFUZZ_GATHER=1`: both stores merge the pieces over a range with each
+//!   other until they hold as much as its partition
+//!   (`Options::gather_share`), where a store's own rule is a quarter and a
+//!   seed's few keys come to it at once: a flag and not a draw, and a range
+//!   with fewer than one such merge a seed fails.
 //! - `ZFUZZ_ONEFILE=1`: the `z` store is kept in one file
 //!   (`Options::one_file`) while `r` is a store of files over the same
 //!   writes: its segments, their indexes and its form files extents of a
@@ -299,6 +304,7 @@ const SWITCHES: &[(&str, Takes)] = &[
     ("ZFUZZ_CONVERT", Takes::Flag),
     ("ZFUZZ_FORMSOFF", Takes::Flag),
     ("ZFUZZ_FROM", Takes::Number),
+    ("ZFUZZ_GATHER", Takes::Flag),
     ("ZFUZZ_HEADSFLIP", Takes::Flag),
     ("ZFUZZ_HISTORY", Takes::Hex),
     ("ZFUZZ_KEEPONE", Takes::Flag),
@@ -1294,6 +1300,9 @@ fn opts(c: &Cfg) -> Options {
         .or(m.merge_par)
     {
         o.merge_parallel = n;
+    }
+    if env_flag("ZFUZZ_GATHER") {
+        o.gather_share = 1;
     }
     o.recycle_wal = !m.no_recycle;
     o.memory_budget = m.budget;
@@ -4199,8 +4208,10 @@ struct Stats {
     /// seals' pieces laid a batch of records at a time
     /// (`Options::seal_lays_runs`); then the asks scans and builds made for
     /// pages of the form (`Options::zpages_scan_prefetch`), what says the
-    /// seeds that drew them walked by them.
-    point: [u64; 19],
+    /// seeds that drew them walked by them; then the merges of pieces with
+    /// each other (`Options::gather_share`), what says a run under
+    /// `ZFUZZ_GATHER` reached them.
+    point: [u64; 20],
     /// The puts the `z` store overwrote where the value lay
     /// (`Options::put_in_place`), summed over its opens as `kept` is: what
     /// says a run under `ZFUZZ_OPTVARY` reached the overwrite.
@@ -4410,6 +4421,7 @@ fn count_point(st: &mut Stats, db: &Db) {
     // (`Options::seal_lays_runs`).
     st.point[17] += db.seal_waits().seal_laid;
     st.point[18] += c.prefetches;
+    st.point[19] += db.seal_waits().gathers;
 }
 
 /// Under `ZFUZZ_CENSUS`, the store read as out of core: the census gate,
@@ -4708,7 +4720,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         heads: [0; 2],
         held: [0; 2],
         reads: [0; 3],
-        point: [0; 19],
+        point: [0; 20],
         stride: StrideStats::default(),
         paged: [0; 4],
         rolled: [0; 5],
@@ -5828,7 +5840,7 @@ fn run_range() {
     let mut recuts = 0u64;
     let mut cuts = 0u64;
     let mut turns = 0u64;
-    let mut point = [0u64; 19];
+    let mut point = [0u64; 20];
     let mut heads = [0u64; 2];
     let mut held = [0u64; 2];
     let mut reads = [0u64; 3];
@@ -6060,6 +6072,18 @@ fn run_range() {
     if bad.is_empty() && ran >= GATE_SEEDS && zpages_forced() && asking > 0 && point[18] == 0 {
         bad.push(format!(
             "no scan asked for a page of a form file in {asking} seeds whose scans were to"
+        ));
+    }
+    // A merge into a partition answers as a gather does, so nothing but the
+    // count says which the seeds ran.
+    eprintln!(
+        "seeds {from}..{to}: pieces merged with each other {} times",
+        point[19]
+    );
+    if bad.is_empty() && env_flag("ZFUZZ_GATHER") && point[19] < ran as u64 {
+        bad.push(format!(
+            "pieces merged with each other {} times in {ran} seeds asked to",
+            point[19]
         ));
     }
     // Asked to turn its heads copies on and off as it runs, a range that
