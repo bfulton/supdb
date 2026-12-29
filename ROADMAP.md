@@ -1055,12 +1055,11 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   the one that reads better.
 - **A seal threshold that grows with the store.** The live table, its log and an
   open's replay grow with the store, up to a full table at about 9 GiB, which is
-  the price of two levels. Past it the bytes written a new byte grow instead: by
-  [the model](docs/design.md#amplification) 6 at 10 GiB, 35 at 100 GiB and 330 at
-  1 TiB, against 5.9 below it. A third level is the alternative. Done when a
+  the price of two levels. Past it the bytes written a new byte grow instead, and
+  gathers bound them: by [the model](docs/design.md#amplification) to 9 at 1 TiB,
+  against 5.9 below it, for up to a dozen pieces over a range. Done when a
   shuffled load of 100 GiB is banked beside RocksDB's, with the sizes of the
-  table and the log and the bytes written, and the growth is bounded or stated
-  as a price.
+  table and the log and the bytes written.
 - **A piece cut at fences that have moved waits for the next seal.** A landing
   does not plan its merge, which wrote more through a shuffled load. Done when a
   store at rest merges it and a load writes the bytes it writes now.
@@ -1551,11 +1550,10 @@ Work on what holds the engine, not on the engine itself.
 - **The syncs an open issues, failed in turn.** `tests/everysync.rs` fails each
   sync of a store it creates, and none of an open's own. Done when it counts
   and fails those too.
-- **The crash seam's threads with no hold.** A piece merge cannot be held in
-  flight at a crash. The builder ahead, the sampler and a form file's warm have
-  holds (`Db::hold_ahead`, `Reader::hold_zpage_thread`, `hold_zpage_warm`), and
-  no crash test takes the builder's. Done when each is held at a crash, and its
-  mutant fails.
+- **The crash seam's threads with no hold.** The builder ahead, the sampler and a
+  form file's warm have holds (`Db::hold_ahead`, `Reader::hold_zpage_thread`,
+  `hold_zpage_warm`), and no crash test takes the builder's. Done when each is
+  held at a crash, and its mutant fails.
 - **Two states of the settle no test builds.** A frozen batch cut by a budget,
   and the cache's bind at the fill's check. Done when a test builds each, or the
   path is shown unreachable and removed.

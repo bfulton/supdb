@@ -3246,6 +3246,13 @@ impl Db {
         let Some(greatest) = dropped else {
             return false;
         };
+        // The order the writer's scan of the batch made with it, which names
+        // entries of the batch. The table's own holds none of them, and the
+        // next scan takes that. Where the upkeep has the forms, its next look
+        // lets this one go (`note_over`).
+        if self.fs_home() {
+            self.fs().drop_orders();
+        }
         if greatest.is_some_and(|k| k == self.max_key.as_slice()) {
             self.max_key_stale = true;
             self.max_key_high = true;

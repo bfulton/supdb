@@ -2506,8 +2506,10 @@ fn the_memos_of_many_handles_stay_inside_a_share_of_the_memory_limit() {
     const LIMIT: u64 = 64 << 20;
     let room = LIMIT / 64;
     let d = common::scratch("handle-memo-room");
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(LIMIT, 0, 0);
     let opts = Options {
-        memory_budget: Some(LIMIT),
+        zpages_inject: Some(inject),
         zpages: supdb::ZPages::Always,
         zpages_min_bytes: 0,
         zpages_stride: supdb::ZStride::Off,

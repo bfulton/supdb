@@ -1135,6 +1135,14 @@ fn a_merge_writing_an_envelope_holds_nothing_of_the_cache() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they_wrote() {
+    // The merge into the partition, and of the pieces with each other.
+    for share in [0, Options::default().gather_share] {
+        a_merge_and_a_seal_hear(share);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn a_merge_and_a_seal_hear(gather_share: u64) {
     let heard = "a sync of this directory failed through another description";
     let key = |i: u32| format!("k{i:08}").into_bytes();
     let opts = Options {
@@ -1142,11 +1150,12 @@ fn a_merge_and_a_seal_under_a_cipher_hear_of_a_directory_fsync_failed_while_they
         seal_bytes: 256 << 10,
         partition_bytes: Some(256 << 10),
         l0_trigger: 2,
+        gather_share,
         zpages: ZPages::Off,
         ..Options::default()
     };
     // The merge.
-    let dir = crate::scratch::path("cipher-merge-heard");
+    let dir = crate::scratch::path(&format!("cipher-merge-heard-{gather_share}"));
     let _ = std::fs::remove_dir_all(&dir);
     let n = 40_000u32;
     let mut db = Db::create(&dir, opts.clone()).unwrap();

@@ -824,9 +824,10 @@ fn pieces_of(d: &std::path::Path, fences: &Fences, r: usize) -> usize {
     pieces_at(&seg_names(d), &fences[r]).len()
 }
 
-/// The pieces of the range that holds the most, by one listing.
-fn deepest_pieces(d: &std::path::Path, fences: &Fences) -> Vec<String> {
-    let names = seg_names(d);
+/// The pieces of the range that holds the most, by the store's own list: the
+/// output of a merge of them is in the directory beside them until it lands.
+fn deepest_pieces(db: &Db, fences: &Fences) -> Vec<String> {
+    let names = db.piece_names();
     let each = fences.iter().map(|f| pieces_at(&names, f));
     each.max_by_key(Vec::len).unwrap()
 }
@@ -883,7 +884,7 @@ fn a_store_only_written_holds_every_range_to_a_bounded_depth() {
         until_planned(&db, plans, 1);
         // Every range comes back under twice the trigger with no further
         // write, by the merges the seal's plan and their landings start.
-        let deep = deepest_pieces(&d, &fences);
+        let deep = deepest_pieces(&db, &fences);
         assert!(
             deep.len() <= 8,
             "round {round}: a range held {} pieces: {deep:?}; the store's own {} in all, of {} names; a seal and a merge in flight {:?}; plans {} since {plans}",
@@ -895,7 +896,7 @@ fn a_store_only_written_holds_every_range_to_a_bounded_depth() {
         );
         most = most.max(deep.len());
         until("every range merged to under eight pieces", &|| {
-            deepest_pieces(&d, &fences).len() < 8 && db.stats().merges_in_flight == 0
+            deepest_pieces(&db, &fences).len() < 8 && db.stats().merges_in_flight == 0
         });
     }
     assert!(db.seal_waits().merges > merges0, "merges ran");

@@ -17764,13 +17764,20 @@ fn an_open_after_a_crash_holds_an_unnamed_segments_keys_to_pieces_without_fences
 /// range's key.
 #[test]
 fn an_open_after_a_crash_reads_no_piece_whose_fences_leave_an_unnamed_segments_key_out() {
-    let d = scratch("oc-pcs");
-    let c = scratch("oc-pcs-kill");
+    for (kind, share) in merge_kinds() {
+        open_beside_pieces(kind, share);
+    }
+}
+
+fn open_beside_pieces(kind: &str, share: u64) {
+    let d = scratch(&format!("oc-pcs-{kind}"));
+    let c = scratch(&format!("oc-pcs-kill-{kind}"));
     let opts = Options {
         partition_on_flush: false,
         flush_schedules: true,
         seal_bytes: 1 << 20,
         l0_trigger: 2,
+        gather_share: share,
         // A store of files: it lists the merge's unnamed outputs.
         ..common::files(base())
     };
@@ -18509,8 +18516,7 @@ fn a_pause_asked_inside_a_landing_returns_after_it() {
 /// outputs are named and their fsync not made reaches the merge, whose
 /// fsync may be over the entries the failed one dropped. The merge fails,
 /// its failure is the next settle's answer, and the store reopens whole.
-fn sy_merge() {
-    let tag = "partition";
+fn sy_merge(tag: &str, share: u64) {
     let d = scratch(&format!("dur-sy-merge-{tag}"));
     let opts = Options {
         sync: SyncPolicy::EveryN(1_000_000),
@@ -18518,6 +18524,7 @@ fn sy_merge() {
         seal_bytes: 1 << 20,
         partition_bytes: Some(64 << 20),
         l0_trigger: 2,
+        gather_share: share,
         ..base()
     };
     let mut model = SsModel::new();
@@ -18584,7 +18591,9 @@ fn sy_merge() {
 
 #[test]
 fn a_merge_hears_of_a_failed_barrier_made_while_its_outputs_were_named() {
-    sy_merge();
+    for (kind, share) in merge_kinds() {
+        sy_merge(kind, share);
+    }
 }
 
 /// What a store opened at the end of `forty_batches` holds: the keys of

@@ -498,11 +498,19 @@ fn a_third_threads_stop_while_a_settle_joins_a_seal_writes_no_slot() {
 /// queue: the merge's landing writes no slot and retires no input.
 #[test]
 fn a_third_threads_stop_while_a_settle_joins_a_merge_writes_no_slot() {
-    let dir = crate::scratch::path("third-stop-merge");
+    // The merge into the partition, and of the pieces with each other.
+    for share in [0, Options::default().gather_share] {
+        a_third_threads_stop_under_a_joined_merge(share);
+    }
+}
+
+fn a_third_threads_stop_under_a_joined_merge(gather_share: u64) {
+    let dir = crate::scratch::path(&format!("third-stop-merge-{gather_share}"));
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         partition_bytes: Some(64 << 20),
         l0_trigger: 2,
+        gather_share,
         ..Options::default()
     };
     let mut db = Db::create(&dir, opts).unwrap();

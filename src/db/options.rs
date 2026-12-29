@@ -4364,8 +4364,13 @@ impl Options {
     /// compressed and for every handle (`docs/measurements.md`, "The handle's
     /// memo of decoded groups").
     pub(super) fn memo_room(&self, platform: Platform<'_>) -> std::sync::Arc<zfile::MemoRoom> {
-        let limit = platform.budget(self).map_or(u64::MAX, |b| b.limit);
-        zfile::MemoRoom::of(usize::try_from(limit / 64).unwrap_or(usize::MAX))
+        let limit = match self.inject().and_then(|i| i.room()) {
+            // A test's, as the tables' room reads it (`Options::room_top`).
+            Some(set) => set.map(|(limit, _, _)| limit),
+            None => platform.budget(self).map(|b| b.limit),
+        };
+        let bytes = limit.unwrap_or(u64::MAX) / 64;
+        zfile::MemoRoom::of(usize::try_from(bytes).unwrap_or(usize::MAX))
     }
 
     /// The most a pool of given-back blocks keeps under a memory limit
