@@ -1964,7 +1964,7 @@ impl<'a> ZCursor<'a> {
                     // to the next read (`resume`).
                     n += 1;
                     self.rank += 1;
-                    if self.rank >= self.end && n < limit {
+                    if self.rank >= self.end.get() && n < limit {
                         self.next_group();
                     }
                 }
@@ -18160,7 +18160,7 @@ mod tests {
                     z.group_ahead = store;
                 };
                 let plain = ZMemo::new();
-                let handle = crate::db::Options::default().handle_memo(&Default::default());
+                let handle = crate::db::Options::default().handle_memo(&MemoRoom::of(usize::MAX), &Default::default());
                 let memo = if store { &handle } else { &plain };
                 c.fresh();
                 set(&mut c.zfile);

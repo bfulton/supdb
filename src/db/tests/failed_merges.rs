@@ -19,7 +19,7 @@ fn opts() -> Options {
         partition_bytes: Some(256 << 10),
         l0_trigger: 2,
         // The merges here are into partitions, however thin the pieces.
-        fold_share: 0,
+        gather_share: 0,
         zpages: ZPages::Off,
         ..Options::default()
     }

@@ -3597,7 +3597,7 @@ impl Maint {
                     return Ok(());
                 }
                 let parted = self.thin_out(due, trigger);
-                if !parted.folds.is_empty() {
+                if !parted.gathers.is_empty() {
                     return self.start_parted(parted);
                 }
                 let due = parted.worth;

@@ -360,7 +360,7 @@ fn a_close_that_joins_a_merge_holds_nothing_of_the_cache() {
             partition_bytes: Some(256 << 10),
             l0_trigger: 2,
             // The merge is into partitions, which it reads whole.
-            fold_share: 0,
+            gather_share: 0,
             publish_in_background: away,
             ..Options::default()
         };
@@ -996,7 +996,7 @@ fn a_merge_writing_an_envelope_holds_nothing_of_the_cache() {
         partition_bytes: Some(256 << 10),
         l0_trigger: 2,
         // The merge is into partitions, which it reads whole.
-        fold_share: 0,
+        gather_share: 0,
         zpages: ZPages::Off,
         ..Options::default()
     };

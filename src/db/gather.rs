@@ -14,28 +14,28 @@ use super::*;
 /// A merge into a partition brings at least one part in this many of the
 /// partition's bytes, or of its keys (`thin`): what the seal threshold gives
 /// a store whose table may grow (`Options::seal_bytes`).
-pub(super) const FOLD_SHARE: u64 = 4;
+pub(super) const GATHER_SHARE: u64 = 4;
 
 /// A plan's due ranges (`Maint::thin_out`): those whose pieces are worth the
-/// rewrite of their partition, in the keys' order, and the folds of others',
+/// rewrite of their partition, in the keys' order, and the gathers of others',
 /// with the most pieces that stand over any range of each.
 pub(super) struct Parted {
     pub(super) worth: Vec<Fence>,
     worth_most: usize,
-    pub(super) folds: Vec<Fold>,
-    folds_most: usize,
+    pub(super) gathers: Vec<Gather>,
+    gathers_most: usize,
 }
 
-/// A fold takes no more than one part in this many of what a merge into
+/// A gather takes no more than one part in this many of what a merge into
 /// partitions may rewrite (`Options::merge_bytes_cap`), and one range at
 /// least: it holds its ranges until it lands, and no merge may start over
-/// them. One fold of every range due, a second's work, left the merges beside
+/// them. One gather of every range due, a second's work, left the merges beside
 /// it nothing to take, and three started at its landing, whose outputs were
 /// in memory together: a pass of updates under 256 MiB was killed there.
-const FOLD_PART: u64 = 8;
+const GATHER_PART: u64 = 8;
 
-/// The pieces of one range that a fold merges into one.
-pub(super) struct Fold {
+/// The pieces of one range that a gather merges into one.
+pub(super) struct Gather {
     pub(super) fence: Fence,
     /// Oldest first, and none over the range between two of them.
     pub(super) inputs: Vec<String>,
@@ -56,14 +56,14 @@ fn thin(pieces: &[std::sync::Arc<Seg>], part: &Seg, share: u64) -> bool {
     bytes.saturating_mul(share) < part.data && keys.saturating_mul(share) < part.blob.keys() as u64
 }
 
-/// How many pieces, their bytes given newest first, a fold takes: each older
+/// How many pieces, their bytes given newest first, a gather takes: each older
 /// one that is no more than a quarter larger than those newer than it together.
 /// So the pieces left over a range about double in size from each to the next
 /// older, and a byte is written again about once a doubling. The quarter is for
 /// pieces of one size give or take: held to no larger, a newest piece a little
 /// under the one before it was a run of its own, half the time, and up to
 /// eighteen pieces stood over a range where eleven do.
-pub(super) fn fold_run(newest_first: impl Iterator<Item = u64>) -> usize {
+pub(super) fn gather_run(newest_first: impl Iterator<Item = u64>) -> usize {
     let (mut n, mut bytes) = (0usize, 0u64);
     for b in newest_first {
         if n > 0 && b > bytes.saturating_add(bytes / 4) {
@@ -77,18 +77,19 @@ pub(super) fn fold_run(newest_first: impl Iterator<Item = u64>) -> usize {
 
 impl Maint {
     /// `due` parted: the ranges whose pieces are worth the rewrite of their
-    /// partition, and folds of the others' pieces, of at least `trigger` each,
-    /// the ranges with the most pieces first and up to the bytes a fold takes
-    /// (`FOLD_PART`). A range with neither is left for a later plan. All of `due` is worth it where a piece is cut at no
-    /// partition's fences, since only a merge into partitions cuts it.
+    /// partition, and gathers of the others' pieces, of at least `trigger` each,
+    /// the ranges with the most pieces first and up to the bytes a gather takes
+    /// (`GATHER_PART`). A range with neither is left for a later plan. All of
+    /// `due` is worth it where a piece is cut at no partition's fences, since
+    /// only a merge into partitions cuts it.
     pub(super) fn thin_out(&self, due: Vec<Fence>, trigger: usize) -> Parted {
-        let share = self.opts.fold_share();
+        let share = self.opts.gather_share();
         let st = self.state();
         let mut out = Parted {
             worth: Vec::new(),
             worth_most: 0,
-            folds: Vec::new(),
-            folds_most: 0,
+            gathers: Vec::new(),
+            gathers_most: 0,
         };
         if share == 0 || !st.l0_aligned {
             out.worth = due;
@@ -97,17 +98,22 @@ impl Maint {
         let segs = &st.segs;
         let np = segs.partition_point(|s| s.level > 0);
         let recs_cut = self.opts.segment.max_recs() / 4 * 3;
-        let mut folds: Vec<(usize, Fold)> = Vec::new();
+        let mut gathers: Vec<(usize, Gather)> = Vec::new();
         for fence in due {
             let at = part_at(&segs[..np], &fence.0, &fence.1);
             let over = at.map_or(&[][..], |at| st.pieces_over(np, at));
-            let thin = at.is_some_and(|at| !segs[at].bare && thin(over, &segs[at], share));
+            let thin = at.is_some_and(|at| {
+                let dead = over.iter().map(|s| s.dels).sum();
+                !segs[at].bare
+                    && !dead_due(dead, segs[at].blob.keys())
+                    && thin(over, &segs[at], share)
+            });
             if !thin {
                 out.worth_most = out.worth_most.max(over.len());
                 out.worth.push(fence);
                 continue;
             }
-            let n = fold_run(over.iter().rev().map(|s| s.data));
+            let n = gather_run(over.iter().rev().map(|s| s.data));
             if n < trigger.max(2) {
                 continue;
             }
@@ -120,9 +126,9 @@ impl Maint {
                 out.worth.push(fence);
                 continue;
             }
-            folds.push((
+            gathers.push((
                 over.len(),
-                Fold {
+                Gather {
                     fence,
                     inputs: taken.iter().map(|s| s.name.clone()).collect(),
                     end_seq: taken[n - 1].seq,
@@ -131,46 +137,46 @@ impl Maint {
             ));
         }
         // The keys' order, the plan's, where as many pieces stand.
-        folds.sort_by_key(|f| std::cmp::Reverse(f.0));
-        let cap = self.opts.merge_bytes_cap() / FOLD_PART;
+        gathers.sort_by_key(|f| std::cmp::Reverse(f.0));
+        let cap = self.opts.merge_bytes_cap() / GATHER_PART;
         let capped = self.opts.merge_bytes_cap() > 0;
         let mut bytes = 0u64;
-        for (over, f) in folds {
+        for (over, f) in gathers {
             bytes = bytes.saturating_add(f.bytes);
-            if !out.folds.is_empty() && capped && bytes > cap {
+            if !out.gathers.is_empty() && capped && bytes > cap {
                 break;
             }
-            out.folds_most = out.folds_most.max(over);
-            out.folds.push(f);
+            out.gathers_most = out.gathers_most.max(over);
+            out.gathers.push(f);
         }
         out
     }
 
-    /// A plan with folds in it started, and its merge into partitions with
+    /// A plan with gathers in it started, and its merge into partitions with
     /// them where two may run: the one first whose range holds the most
     /// pieces, so that where one may run neither starves the other.
     pub(super) fn start_parted(&mut self, plan: Parted) -> Result<()> {
-        let Parted { worth, folds, .. } = plan;
-        let folds_first = plan.folds_most >= plan.worth_most;
-        if folds_first {
-            self.start_folds(folds)?;
+        let Parted { worth, gathers, .. } = plan;
+        let gathers_first = plan.gathers_most >= plan.worth_most;
+        if gathers_first {
+            self.start_gathers(gathers)?;
             if worth.is_empty() || self.compacting.len() >= self.merges_room() {
                 return Ok(());
             }
             let worth = self.cap_due(worth);
-            return self.start_compact(Some(worth));
+            return self.start_compact(Some(worth), false);
         }
         let worth = self.cap_due(worth);
-        self.start_compact(Some(worth))?;
-        self.start_folds(folds)
+        self.start_compact(Some(worth), false)?;
+        self.start_gathers(gathers)
     }
 
-    /// `folds` merged on a thread of its own, one output a range, collected
+    /// `gathers` merged on a thread of its own, one output a range, collected
     /// and landed as any merge is (`join_merge`): its inputs go, its outputs
     /// stand among the pieces, and no partition is touched.
-    pub(super) fn start_folds(&mut self, folds: Vec<Fold>) -> Result<()> {
-        let inputs: Vec<String> = folds.iter().flat_map(|f| f.inputs.clone()).collect();
-        let fences: Vec<Fence> = folds.iter().map(|f| f.fence.clone()).collect();
+    pub(super) fn start_gathers(&mut self, gathers: Vec<Gather>) -> Result<()> {
+        let inputs: Vec<String> = gathers.iter().flat_map(|f| f.inputs.clone()).collect();
+        let fences: Vec<Fence> = gathers.iter().map(|f| f.fence.clone()).collect();
         // A landing since the plan, the plan's own merge's start's, may have
         // taken what the plan named (`start_compact`).
         let live = |names: &[String]| {
@@ -191,9 +197,9 @@ impl Maint {
         let bytes = inputs_bytes(&self.dir, &inputs, |p| vault::len(p))?;
         if self.merge_trace {
             eprintln!(
-                "mergetrace fold t={:.6} ranges {} pieces {} mb {:.1} inflight {}",
+                "mergetrace gather t={:.6} ranges {} pieces {} mb {:.1} inflight {}",
                 mono_secs(),
-                folds.len(),
+                gathers.len(),
                 inputs.len(),
                 bytes as f64 / (1u64 << 20) as f64,
                 self.compacting.len()
@@ -206,16 +212,15 @@ impl Maint {
             wake: self.wake.clone(),
             shared: self.shared.clone(),
         };
-        let job = FoldJob {
+        let job = GatherJob {
             dir: self.dir.clone(),
-            folds,
+            gathers,
             ids: self.shared.clone(),
             taken: taken.clone(),
             opts: self.merge_opts(),
             background_io: self.opts.background_io,
             sync_every: self.opts.seal_sync_every,
             inline_max: self.opts.inline_bytes,
-            ord_durable: self.opts.ord_durable,
             read_ahead: self.merge_window(),
         };
         let held = self.shared.clone();
@@ -228,14 +233,16 @@ impl Maint {
             out
         });
         let handle = Db::spawn_merge(&self.shared, thread)?;
-        SealCounts::add(&self.shared.seal_counts.folds, 1);
+        SealCounts::add(&self.shared.seal_counts.gathers, 1);
         self.compacting.push(Merging {
             inputs,
             bytes,
             fences: Some(fences),
             handle,
             why: self.merge_why,
-            began: self.merge_trace.then(std::time::Instant::now),
+            join: false,
+            unasked: self.unasked,
+            began: std::time::Instant::now(),
             taken,
             ended,
         });
@@ -244,10 +251,10 @@ impl Maint {
     }
 }
 
-/// What a fold's thread needs to know.
-struct FoldJob {
+/// What a gather's thread needs to know.
+struct GatherJob {
     dir: PathBuf,
-    folds: Vec<Fold>,
+    gathers: Vec<Gather>,
     /// The store's counter each output takes its id from, and the ids taken.
     ids: std::sync::Arc<Shared>,
     taken: std::sync::Arc<std::sync::Mutex<Vec<u64>>>,
@@ -255,12 +262,11 @@ struct FoldJob {
     background_io: BackgroundIo,
     sync_every: usize,
     inline_max: usize,
-    ord_durable: bool,
     read_ahead: usize,
 }
 
-impl FoldJob {
-    /// The folds, and the directory's fsync that names their outputs, through
+impl GatherJob {
+    /// The gathers, and the directory's fsync that names their outputs, through
     /// a description of it held from before the first (`compact_job`).
     fn run(self) -> Result<MergeOut> {
         if self.background_io == BackgroundIo::Low {
@@ -278,10 +284,10 @@ impl FoldJob {
         })
     }
 
-    /// Each fold's output written and named, in turn.
+    /// Each gather's output written and named, in turn.
     fn names<R: MergeRest>(&self, rest: R) -> Result<Vec<String>> {
-        let mut names = Vec::with_capacity(self.folds.len());
-        for f in &self.folds {
+        let mut names = Vec::with_capacity(self.gathers.len());
+        for f in &self.gathers {
             let name = self.one(f, rest)?;
             rest.unheld(|| vault::persist_one(&self.dir, &name))?;
             names.push(name);
@@ -298,14 +304,14 @@ impl FoldJob {
     /// too, which ends what the partition and older pieces hold of the key: a
     /// key with a tombstone alone stays, where a merge into a partition, with
     /// nothing under it, leaves it out.
-    fn one<R: MergeRest>(&self, f: &Fold, rest: R) -> Result<String> {
+    fn one<R: MergeRest>(&self, f: &Gather, rest: R) -> Result<String> {
         let opened = merge_open_inputs(
             &self.dir,
             &f.inputs,
             &self.opts,
             self.read_ahead,
             Some(&self.ids),
-            "fold",
+            "gather",
             rest,
         )?;
         let blobs: Vec<&Blob<MmapBytes>> = opened.iter().collect();
@@ -316,7 +322,7 @@ impl FoldJob {
         let tmp = merge_output_tmp(&self.dir, id);
         let _ = vault::remove_file(&tmp);
         let mut w = PieceWriter::create(&tmp, &self.opts, self.sync_every, self.inline_max)
-            .map_err(|e| vault::context(e, "fold create"))?;
+            .map_err(|e| vault::context(e, "gather create"))?;
         let announced = announced_inputs(&self.dir, &f.inputs);
         if announced > 0 {
             vault::expect(&tmp, announced);
@@ -335,7 +341,7 @@ impl FoldJob {
             for &(i, rank) in &tied[start..] {
                 blobs[i]
                     .values_at(rank, |v| w.value(v))
-                    .map_err(|e| input_failed("fold", &f.inputs[i], e.into()))?;
+                    .map_err(|e| input_failed(&self.dir, "gather", &f.inputs[i], e.into()))?;
             }
             w.end_with(dead)
         })?;
@@ -347,10 +353,10 @@ impl FoldJob {
         // files.
         let (seg, ord) = w
             .finish_unsynced()
-            .map_err(|e| vault::context(e, "fold finish"))?;
-        write_ord(&self.dir, &name, &ord, self.ord_durable)?;
+            .map_err(|e| vault::context(e, "gather finish"))?;
+        write_ord(&self.dir, &name, &ord)?;
         seg.sync_all()
-            .map_err(|e| vault::context(e, "fold finish"))?;
+            .map_err(|e| vault::context(e, "gather finish"))?;
         vault::rename(&tmp, self.dir.join(&name))?;
         Ok(name)
     }

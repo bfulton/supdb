@@ -2421,11 +2421,11 @@ pub struct Options {
     pub merge_chains: bool,
     /// A range whose pieces bring less than one part in this many of its
     /// partition's bytes, and of its keys, has them merged with each other
-    /// and its partition left (`fold::FOLD_SHARE`). Zero, a test's: every
+    /// and its partition left (`gather::GATHER_SHARE`). Zero, a test's: every
     /// merge is into a partition.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
-    pub fold_share: u64,
+    pub gather_share: u64,
     /// The most bytes of partitions one merge rewrites, under
     /// `merge_chains`: the due ranges are taken in key order up to it, at
     /// least one, and the rest wait for the next plan, so a store out of
@@ -4012,13 +4012,13 @@ impl Options {
         true
     }
     #[cfg(feature = "testing")]
-    pub(crate) fn fold_share(&self) -> u64 {
-        self.fold_share
+    pub(crate) fn gather_share(&self) -> u64 {
+        self.gather_share
     }
     #[cfg(not(feature = "testing"))]
     #[inline(always)]
-    pub(crate) fn fold_share(&self) -> u64 {
-        fold::FOLD_SHARE
+    pub(crate) fn gather_share(&self) -> u64 {
+        gather::GATHER_SHARE
     }
     #[cfg(feature = "testing")]
     pub(crate) fn merge_chains(&self) -> bool {
@@ -4620,7 +4620,7 @@ impl Default for Options {
             seal_snapshot_far: false,
             seal_room: true,
             #[cfg(feature = "testing")]
-            fold_share: fold::FOLD_SHARE,
+            gather_share: gather::GATHER_SHARE,
             #[cfg(feature = "testing")]
             merge_chains: true,
             #[cfg(feature = "testing")]

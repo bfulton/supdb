@@ -37,7 +37,7 @@ pub(super) fn is_recs_refusal(e: &std::io::Error) -> bool {
 }
 
 /// What a failed merge wrote under the ids it took, `taken`, removed: its
-/// temp names (`compact-`), the partitions it finished, or a gathering's
+/// temp names (`compact-`), the partitions it finished, or a gather's
 /// pieces (`Maint::start_gathers`), and their ordered indexes, and their form
 /// files. Each id was handed to that merge alone as it made the output
 /// (`Emitter::take_id`), and a merge that failed is landed by nobody, so
@@ -2381,8 +2381,8 @@ pub(super) struct SealCounts {
     pub(super) seal_ns: AtomicU64,
     pub(super) merge_ns: AtomicU64,
     pub(super) merges: AtomicU64,
-    /// Merges of pieces with each other among them (`Maint::start_folds`).
-    pub(super) folds: AtomicU64,
+    /// Merges of pieces with each other among them (`Maint::start_gathers`).
+    pub(super) gathers: AtomicU64,
     pub(super) plans: AtomicU64,
     /// Looks of the idle plan that planned nothing again, the store being
     /// as the last one left it (`Maint::idle_settled`).
@@ -2524,7 +2524,7 @@ impl SealCounts {
             readable_held: get(&self.readable_held),
             looks_held: get(&self.looks_held),
             merges: get(&self.merges),
-            folds: get(&self.folds),
+            gathers: get(&self.gathers),
             plans: get(&self.plans),
             merges_beside: get(&self.merges_beside),
             merges_quiet: get(&self.merges_quiet),
@@ -2760,8 +2760,8 @@ pub struct SealWaits {
     /// durable landing plans the merges the landed set makes due, and so
     /// does a merge's own under `Options::merge_chains`.
     pub merges: u64,
-    /// Merges of pieces with each other among them (`Maint::start_folds`).
-    pub folds: u64,
+    /// Merges of pieces with each other among them (`Maint::start_gathers`).
+    pub gathers: u64,
     /// Plans of merges that landings made.
     pub plans: u64,
     /// Partition merges started while another was in flight

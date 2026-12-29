@@ -110,8 +110,8 @@ mod build;
 mod db_log;
 mod db_seams;
 mod flush;
-mod fold;
 mod forked;
+mod gather;
 mod handle;
 mod maint;
 mod maint_forms;
@@ -847,8 +847,8 @@ mod refused_threads;
 mod promotions;
 
 #[cfg(test)]
-#[path = "db/tests/folds.rs"]
-mod folds;
+#[path = "db/tests/gathers.rs"]
+mod gathers;
 
 #[cfg(test)]
 #[path = "db/tests/failed_merges.rs"]
