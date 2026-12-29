@@ -230,6 +230,29 @@ form is installed (`Options::merge_parallel_quiet`).
   lmdb-nordahead 10000000 --bound 1342177280 --passes load,lag --keys ids --reps
   2 --ops-div 10`, at `4d6eef0`.
 
+### Thin pieces merged with each other
+
+Every fourth piece over a range had its partition written again, whatever the
+four held, and a table that meets its limit seals pieces of a megabyte over
+partitions of forty-five. Pieces that hold less than a quarter of their
+partition are merged with each other (`src/db/gather.rs`). The two engines as
+built, by turns, four rounds, each figure the least and the most of them:
+
+- At ten million keys under 256 MiB the bursts of updates run at 1.41-1.82x the
+  rate where every key is due one, 1.27-2.46x at a tenth and level at a
+  hundredth, and the scans behind them read 1.42-2.57x, 10.7-15.4x and
+  1.23-1.41x. Behind the tenth the scans run beside merges into partitions
+  without it. The process's own memory peaks at 182-205 MB against 177-201.
+  `bench run --scale ooc --bound 268435456 --arms supdb --top 10000000 --bottom
+  10000000 --reps 1 --passes lag`, `15b5e3a39` and `291fd86d4`.
+
+An earlier form merged a range's pieces at a count of three and counted the
+piece it made as one. The partition's merge then never came due but at a flush,
+the merged piece was rewritten every few seals, and the writes took 15-35%
+longer (`docs/engine.md` at `d01d0aa40^`). What bounds the rewriting here is the
+size of the pieces: an older one more than a quarter larger than those after it
+together is left where it stands.
+
 ### Seals and merges at the normal I/O class
 
 Under a bound, a merge's reads are the readers' own work deferred, so the
