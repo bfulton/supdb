@@ -169,7 +169,7 @@ fn stores() -> Vec<(&'static str, Options)> {
                 ..opts()
             },
         ),
-        #[cfg(feature = "cipher")]
+        #[cfg(all(target_os = "linux", feature = "cipher"))]
         (
             "cipher",
             Options {
