@@ -2104,6 +2104,34 @@ impl Db {
         self.put_pinned(key, value)
     }
 
+    /// A put into the one writer's table of a store whose puts go to the
+    /// shared one (`Options::put_in_place` with no frames), which it asks
+    /// for: whether the put is answered here. Over a table that holds nothing
+    /// -- a store just opened, or drained -- the shared one is installed now
+    /// and takes it, for there is nothing to seal; laid down first and sealed
+    /// by the commit after it, the one put was a piece every read below the
+    /// live table asked as well. Over a table with writes the commit after
+    /// this one installs it (`Db::share_look`), and the put goes on as any.
+    #[cold]
+    #[inline(never)]
+    fn put_shares(&mut self, key: &[u8], value: &[u8]) -> bool {
+        self.share_puts[0] = true;
+        if !self.mem().is_empty() {
+            return false;
+        }
+        if let Err(e) = self.share_look() {
+            // As a write that seals to make room keeps the seal's failure
+            // (`write_shared_own`): the commit answers it.
+            self.pending_err.get_or_insert(e);
+            return true;
+        }
+        if self.mem().shared.is_none() {
+            return false;
+        }
+        self.write_shared_own(key, SharedWrite::Put(value));
+        true
+    }
+
     pub(super) fn put_pinned(&mut self, key: &[u8], value: &[u8]) {
         if !self.writes_go() {
             return;
@@ -2115,6 +2143,10 @@ impl Db {
             return self.put_above(key, value);
         }
         if self.mem().ordered && !self.leave_direct() {
+            return;
+        }
+        let in_place = self.opts.put_in_place;
+        if in_place && self.wal.frameless && self.put_shares(key, value) {
             return;
         }
         let hash = self.mem().prefetch(key);
@@ -2140,25 +2172,20 @@ impl Db {
         // after the last read of whichever handle dropped last. An
         // overwrite grows the table by its log's entry alone, which is
         // what it is charged toward the seal.
-        let overwrite =
-            self.opts.put_in_place && self.shared.live_handles.load(AtomicOrdering::Acquire) == 0;
-        // With no log to make the table again from, what an overwrite
-        // writes over is kept for a drop to put back (`Undo`).
-        if self.r.mem().put_with(
+        let overwrite = in_place
+            && !self.wal.frameless
+            && self.shared.live_handles.load(AtomicOrdering::Acquire) == 0;
+        if self.r.mem().put(
             self.wkey.writing(),
             hash,
             key,
             value,
             &self.r.shared.readers,
             overwrite,
-            &mut self.undo,
         ) {
             self.mem_bytes += std::mem::size_of::<u32>();
             self.puts_in_place += 1;
             self.in_place_at = (self.state().lives, self.r.mem().marks.count());
-            if self.undo.on && self.undo.at != self.in_place_at {
-                self.undo.begin(self.in_place_at);
-            }
         } else {
             self.mem_bytes += key.len() + 16 + key.len() + value.len();
         }
@@ -2294,9 +2321,9 @@ impl Db {
             if self.mem().shared.is_none() {
                 return self.write_if(key, expect, w);
             }
-            let mut l = std::mem::take(&mut self.shared_local);
-            let done = self.r.cond_shared(&mut l, self.r.state(), key, expect, w);
-            self.shared_local = l;
+            let done = self
+                .r
+                .cond_shared(&mut self.shared_local, self.r.state(), key, expect, w);
             let failed = match done {
                 Ok(CondWrite::Applied) => return Ok(true),
                 Ok(CondWrite::Refused) => return Ok(false),
@@ -2370,39 +2397,47 @@ impl Db {
     /// the seal, which a shared table's cap decides.
     pub(super) fn write_shared_own(&mut self, key: &[u8], w: SharedWrite<'_>) {
         self.share_own += 1;
-        let mut l = std::mem::take(&mut self.shared_local);
+        if let (true, SharedWrite::Put(_)) = (self.opts.put_in_place, &w) {
+            self.share_puts[0] = true;
+        }
         // A fresh table takes any write a full one refused: a table takes a
         // write of any length while its values stand below its cap
         // (`ByteArena::reserve_shared`), so a write is refused only by a
         // table other writes filled, and is asked again of the next as often
         // as the handles' writes fill it first.
         loop {
-            let done = {
-                let mem = self.mem();
-                if mem.shared.is_none() {
-                    // The seal that made room made the next table the one
-                    // writer's, for want of a handle that writes
-                    // (`seal_live`): the write goes as the writer's own
-                    // goes, into that.
-                    self.shared_local = l;
-                    return match w {
-                        SharedWrite::Put(v) => self.put_pinned(key, v),
-                        SharedWrite::Append(v) => self.append_pinned(key, v),
-                        SharedWrite::Delete => self.delete(key),
-                    };
+            let mem = self.r.mem();
+            if mem.shared.is_none() {
+                // The seal that made room made the next table the one
+                // writer's, for want of a handle that writes
+                // (`seal_live`): the write goes as the writer's own
+                // goes, into that.
+                return match w {
+                    SharedWrite::Put(v) => self.put_pinned(key, v),
+                    SharedWrite::Append(v) => self.append_pinned(key, v),
+                    SharedWrite::Delete => self.delete(key),
+                };
+            }
+            // A table a scan has closed takes none of the writer's
+            // writes either (`Reader::leave_idle`): read after the
+            // operation's pin, as a handle reads it, so that a write
+            // that reads it open is one the close waits out.
+            if !write_reads_closed(&mem.closed) {
+                let l = &mut self.shared_local;
+                let hash = mem.hash(key);
+                // A put over a value of its length first, as a handle's
+                // goes (`Reader::write_shared`).
+                if let SharedWrite::Put(v) = w {
+                    if mem.records && mem.lean_overwrite(l, hash, key, v, None) == LeanWrite::Done {
+                        return;
+                    }
                 }
-                // A table a scan has closed takes none of the writer's
-                // writes either (`Reader::leave_idle`): read after the
-                // operation's pin, as a handle reads it, so that a write
-                // that reads it open is one the close waits out.
-                !write_reads_closed(&mem.closed)
-                    && mem
-                        .write_shared(&mut l, Some(&self.shared.readers), mem.hash(key), key, w)
-                        .unwrap_or(false)
-            };
-            if done {
-                self.shared_local = l;
-                return;
+                if mem
+                    .write_shared(l, Some(&self.r.shared.readers), hash, key, w)
+                    .unwrap_or(false)
+                {
+                    return;
+                }
             }
             // Full for a block refused: the batch's refusal, not a seal and
             // a write again into a table that would meet it too. Once a
@@ -2413,15 +2448,12 @@ impl Db {
             // for its commit, and the error put back would no longer say
             // that it goes with the batch (`pending_refusal`).
             if self.pending_err.is_some() {
-                self.shared_local = l;
                 return;
             }
             if let (Some(e), false) = (self.mem().shared_refusal(), told) {
-                self.shared_local = l;
                 return self.refuse_write(e);
             }
             if let Err(e) = self.seal() {
-                self.shared_local = l;
                 self.pending_err.get_or_insert(std::io::Error::from(e));
                 return;
             }
@@ -3202,16 +3234,7 @@ impl Db {
             .recs_bound
             .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
         let bytes = if over {
-            if self.wal.frameless {
-                debug_assert_eq!(
-                    self.undo.at, self.in_place_at,
-                    "the batch's overwrites kept"
-                );
-                mem.put_back(self.wkey.writing(), &self.undo);
-                mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers)
-            } else {
-                self.remake_live(&fresh)
-            }
+            self.remake_live(&fresh)
         } else {
             mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers)
         };
@@ -3315,9 +3338,7 @@ impl Db {
     /// oldest first, and then the batches it holds unwritten
     /// (`SyncPolicy::Explicit`), each frame at or past where the table
     /// began (`MemTable::from`) applied, and `fresh` left marked committed
-    /// to its end. A log that builds no frames (`Options::held_frames`
-    /// off) has the bytes the overwrites wrote over put back instead
-    /// (`Undo`). `Err` where the log does not reach the last commit.
+    /// to its end. `Err` where the log does not reach the last commit.
     #[cold]
     #[inline(never)]
     pub(super) fn remake_live(&mut self, fresh: &MemTable) -> Result<usize> {

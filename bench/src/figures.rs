@@ -46,8 +46,11 @@ const BOTTOM: f64 = 48.0;
 /// How an arm is drawn: its engine's colour, and a dash.
 pub(crate) fn style(arm: &str) -> (&'static str, &'static str) {
     match arm {
-        "supdb" | "supdb-nosync" | "supdb-ingest" | "supdb-held" | "supdb-heldnoframes"
-        | "supdb-heldpart" => (BLUE, ""),
+        "supdb"
+        | "supdb-nosync"
+        | "supdb-ingest"
+        | "supdb-heldinplace"
+        | "supdb-heldpartinplace" => (BLUE, ""),
         "lmdb" | "lmdb-nosync" | "lmdb-nosync-writemap" | "lmdb-nordahead" => (ORANGE, "7,3"),
         "lmdb-writemap" => (ORANGE, "1,3"),
         "rocksdb-tuned" | "rocksdb-tuned-nosync" | "rocksdb-nosync" => (GREEN, "2,3"),
@@ -95,6 +98,8 @@ pub(crate) fn pretty(arm: &str) -> &'static str {
         "supdb-held" => "supdb (log held in memory)",
         "supdb-heldpart" => "supdb (log held in memory)",
         "supdb-heldnoframes" => "supdb (in memory until a sync)",
+        "supdb-heldinplace" => "supdb (in memory until a sync)",
+        "supdb-heldpartinplace" => "supdb (in memory until a sync)",
         "lmdb" => "LMDB",
         "lmdb-nordahead" => "LMDB (no readahead)",
         "lmdb-nosync" => "LMDB (nosync)",
@@ -2211,16 +2216,21 @@ mod tests {
     /// fails if the order is taken from the build again.
     #[test]
     fn the_curves_order_does_not_depend_on_which_arms_this_host_builds() {
-        let present: Vec<String> = ["faster", "supdb-heldpart", "supdb-heldnoframes", "supdb"]
-            .iter()
-            .map(|a| a.to_string())
-            .collect();
+        let present: Vec<String> = [
+            "faster",
+            "supdb-heldpartinplace",
+            "supdb-heldinplace",
+            "supdb",
+        ]
+        .iter()
+        .map(|a| a.to_string())
+        .collect();
         let order = arm_order(present.iter());
         let at = |a: &str| order.iter().position(|o| o == a).unwrap();
         assert!(
-            at("supdb") < at("supdb-heldnoframes")
-                && at("supdb-heldnoframes") < at("faster")
-                && at("faster") < at("supdb-heldpart"),
+            at("supdb") < at("supdb-heldinplace")
+                && at("supdb-heldinplace") < at("faster")
+                && at("faster") < at("supdb-heldpartinplace"),
             "{order:?}"
         );
         let drawn = crate::engines::drawn_order();
@@ -2699,7 +2709,7 @@ mod tests {
                 measurements.extend([m("supdb", dur, 2.0e6), m("lmdb", dur, 1.0e6)]);
             }
             if groups.contains(&mem) {
-                measurements.extend([m("supdb-held", mem, 3.0e6), m("faster", mem, 2.0e6)]);
+                measurements.extend([m("supdb-heldinplace", mem, 3.0e6), m("faster", mem, 2.0e6)]);
             }
             Row {
                 utc: utc.to_string(),
@@ -3018,9 +3028,9 @@ mod tests {
             arms.retain(|a| is_a_curve(a, &of));
             arms
         };
-        assert_eq!(drawn(""), ["supdb", "supdb-nosync", "supdb-heldnoframes"]);
+        assert_eq!(drawn(""), ["supdb", "supdb-nosync", "supdb-heldinplace"]);
         let before = drawn("supdb-nosync");
-        assert_eq!(before, ["supdb", "supdb-ingest", "supdb-heldnoframes"]);
+        assert_eq!(before, ["supdb", "supdb-ingest", "supdb-heldinplace"]);
     }
 
     /// The memory guarantee's figures are the pair's: drawn where the held
@@ -3075,11 +3085,11 @@ mod tests {
         };
         let mem = Guarantee::Memory;
         let both = row(vec![
-            m("read", "reads_per_s", "supdb-held", mem, 3.0e6),
+            m("read", "reads_per_s", "supdb-heldinplace", mem, 3.0e6),
             m("read", "reads_per_s", "faster", mem, 2.0e6),
-            m("mix100-F", "ops_per_s", "supdb-held", mem, 1.0e6),
+            m("mix100-F", "ops_per_s", "supdb-heldinplace", mem, 1.0e6),
             m("mix100-F", "ops_per_s", "faster", mem, 2.0e6),
-            m("scan", "entries_per_s", "supdb-held", mem, 5.0e7),
+            m("scan", "entries_per_s", "supdb-heldinplace", mem, 5.0e7),
             m("read", "reads_per_s", "supdb", Guarantee::Durable, 2.0e6),
             m("read", "reads_per_s", "lmdb", Guarantee::Durable, 1.0e6),
         ]);
@@ -3112,7 +3122,7 @@ mod tests {
         for text in [
             "in memory until a checkpoint",
             "FASTER",
-            "supdb (log held in memory)",
+            "supdb (in memory until a sync)",
         ] {
             assert!(svg.contains(text), "the pair's figure says {text:?}");
         }

@@ -53,14 +53,14 @@ pub const ARMS: [&str; 5] = [
     "supdb",
     "lmdb",
     "rocksdb-tuned-memtable",
-    "supdb-heldnoframes",
+    "supdb-heldinplace",
     "faster",
 ];
 pub const LIMITED_ARMS: [&str; 5] = [
     "supdb",
     "lmdb-nordahead",
     "rocksdb-tuned-lz4",
-    "supdb-heldpart",
+    "supdb-heldpartinplace",
     "faster",
 ];
 
@@ -1025,12 +1025,12 @@ pub(crate) mod tests {
         let row = row_of(Vec::new());
         let arms = |of: &[&str]| of.iter().map(|a| a.to_string()).collect::<Vec<_>>();
         let why = |arm, of: &[&str], w| alone(arm, &arms(of), w, &row, None);
-        let both = ["supdb", "supdb-heldpart", "faster"];
-        assert!(why("supdb-heldpart", &both, MIX_E).is_some());
+        let both = ["supdb", "supdb-heldpartinplace", "faster"];
+        assert!(why("supdb-heldpartinplace", &both, MIX_E).is_some());
         assert_eq!(why("supdb", &both, MIX_E), None);
-        assert_eq!(why("supdb-heldpart", &both[..2], MIX_E), None);
+        assert_eq!(why("supdb-heldpartinplace", &both[..2], MIX_E), None);
         #[cfg(faster)]
-        assert_eq!(why("supdb-heldpart", &both, MIX_A), None);
+        assert_eq!(why("supdb-heldpartinplace", &both, MIX_A), None);
     }
 
     /// A kill is said by what the run had finished and what it held.

@@ -317,16 +317,18 @@ mod tests {
         let at =
             |p: &str| Row::read(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(p)).unwrap();
         let x86 = at("runs/quick/20261217T163028Z-51cbf0b.json");
-        let arm = at("runs/quick/20261217T160406Z-51cbf0b.json");
+        let mut arm = at("runs/quick/20261217T160406Z-51cbf0b.json");
         let same = beside(&x86, &x86);
         let read = cells::of_row(&x86.class(), &x86, &[]).0;
         let with = |c: &&Cell| c.standing.verdict != Verdict::Unpaired;
         assert_eq!(same.len(), read.iter().filter(with).count());
         assert_eq!(moved(&same, None).unwrap().most, 1.0);
+        // The scan on one of the two machines alone.
+        arm.measurements.retain(|m| m.workload != "scan");
+        assert!(same.iter().any(|p| p.here.workload == "scan"));
         let two = beside(&x86, &arm);
-        // FASTER runs on x86-64 alone.
         assert!(!two.is_empty() && two.len() < same.len());
-        assert!(two.iter().all(|p| p.here.comparator != "faster"));
+        assert!(two.iter().all(|p| p.here.workload != "scan"));
         assert_eq!(two.len(), beside(&arm, &x86).len());
         // A round gone from one arm leaves its cells unpaired, on either side.
         let mut short = x86.clone();

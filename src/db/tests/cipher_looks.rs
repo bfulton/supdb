@@ -3882,7 +3882,7 @@ fn the_writer_waits_for_the_upkeep_it_lent_holding_nothing_of_the_cache() {
         match what {
             "share" => {
                 let _op = db.op();
-                db.share().unwrap();
+                db.share(true).unwrap();
             }
             "freeze" => db.seal().unwrap(),
             _ => {

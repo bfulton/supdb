@@ -154,6 +154,7 @@ impl Db {
             // one writer's table at the next look (`share_look`).
             self.share_seen = self.shared.handle_writes().0;
             self.share_wrote = false;
+            self.share_puts = [false; 2];
         }
         // A table a sync handed to a seal is already going: what is live
         // after this is a fresh table, and empty.
@@ -263,6 +264,10 @@ impl Db {
     /// across the scans before it; otherwise since the writer's last look
     /// (`share_look`), or at that look.
     pub(super) fn handle_wrote(&self) -> bool {
+        // The writer's own puts, where they ask as a handle's do.
+        if self.share_puts != [false; 2] {
+            return true;
+        }
         let (total, alive) = self.shared.handle_writes();
         if !alive {
             return false;
@@ -281,6 +286,10 @@ impl Db {
     /// Sharing on demand (`Options::share_on_write`), looked at where a
     /// commit begins, the one place the writer changes the kind of its
     /// live table for want of one.
+    ///
+    /// The writer's own puts ask as a handle's writes do in a store that
+    /// overwrites in the shared table (`Options::put_in_place` with no
+    /// frames).
     ///
     /// A handle writes when it is alive and has asked a write of a shared
     /// table since the look before (`Shared::handle_writes`): one alive
@@ -313,13 +322,17 @@ impl Db {
         // wrote since and is gone asks for no table, but the work since
         // was done beside it.
         let (total, alive) = self.shared.handle_writes();
-        let moved = total != std::mem::replace(&mut self.share_seen, total);
-        let wrote = moved && alive;
+        // And the writer's own puts, where they go to the shared table.
+        let own = std::mem::take(&mut self.share_puts[0]);
+        self.share_puts[1] = own;
+        let handles = total != std::mem::replace(&mut self.share_seen, total);
+        let moved = handles || own;
+        let wrote = (handles && alive) || own;
         self.share_wrote = wrote;
         if self.mem().shared.is_none() {
             self.share_quiet = false;
             if wrote {
-                self.share()?;
+                self.share(handles && alive)?;
             }
             return Ok(());
         }
@@ -332,7 +345,7 @@ impl Db {
             // the close found already made is in the closed table, and asks
             // for nothing (`handle_wrote`).
             if wrote && self.mem().closed.load(AtomicOrdering::Acquire) && self.handle_wrote() {
-                self.share()?;
+                self.share(handles && alive)?;
             }
             return Ok(());
         }
@@ -353,7 +366,9 @@ impl Db {
     /// The live table made a shared one for the handles that asked
     /// (`share_look`): a run of ordered ingest closed and a table with
     /// writes frozen under it, as a seal does both, and an empty one
-    /// replaced.
+    /// replaced. `whole` where a handle asked, for whose first writes the
+    /// table is made whole; for the writer's own puts alone its pages come as
+    /// they are written, since the commit that installs it is one of a mix's.
     ///
     /// The writer's tables go, the upkeep taken home for it, with what
     /// the state publishes of them: from here until the shared tables have
@@ -365,7 +380,7 @@ impl Db {
     /// in a store just opened. A live table a scan settled
     /// (`Reader::leave_idle`) is the one this freezes when a handle comes
     /// back to it, and the forms made over it go here with the rest.
-    pub(super) fn share(&mut self) -> Result<()> {
+    pub(super) fn share(&mut self, whole: bool) -> Result<()> {
         self.take_back_upkeep();
         self.drop_blocks_for(6);
         self.share_next = true;
@@ -373,7 +388,7 @@ impl Db {
         // whichever of the seal and the line after it makes the table
         // (`fresh_table`). A seal that makes none leaves it for the next
         // of these, which sets it again.
-        self.share_flip.set(true);
+        self.share_flip.set(whole);
         self.look_dropped = false;
         self.seal()?;
         if self.share_next && self.mem().shared.is_none() {
@@ -2805,10 +2820,11 @@ impl Db {
     }
 
     /// The puts this store's writer has made over the value a put left where
-    /// it lay, since the open (`Options::put_in_place`).
+    /// it lay, since the open: in its own table (`Options::put_in_place`) and
+    /// in the shared ones (`MemTable::rewrite_in_place`).
     #[doc(hidden)]
     pub fn puts_in_place(&self) -> u64 {
-        self.puts_in_place
+        self.puts_in_place + self.shared_local.rewrites
     }
 
     /// A handle that writes: `reader`'s, counted among the handles that

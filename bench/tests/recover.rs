@@ -67,7 +67,7 @@ fn a_row_carries_both_recoveries_for_every_arm() {
     // And the arm of the third guarantee that reopens a store: nothing
     // promised until a sync, the roster's arm of it. `faster`, beside it in
     // the roster, runs no recovery workload.
-    let held = "supdb-heldnoframes";
+    let held = "supdb-heldinplace";
     let mut arms = [durable, buffered].concat();
     arms.push(held);
     let arms = arms.join(",");

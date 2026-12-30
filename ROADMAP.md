@@ -523,11 +523,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   table's one tail moves there. The blocks behind it are never used, and one
   such value can end the table. Done when large ranges have a tail of their own
   and a large value costs a table made ahead no more than its own bytes.
-- **The bytes an overwrite in place keeps for a rollback.** Under
-  `put_in_place` with no frames, `Undo` keeps a key's old bytes at each
-  overwrite of a batch, where the first is all a rollback needs, and the
-  commit's bound charges such a put 4 bytes. Done when a batch keeps the first
-  copy of a key alone, or its bound counts every copy.
 - **A scan every few hundred commits.** A store that scans once in three
   hundred commits of a hundred writes updates at about half to four fifths
   the rate of one with no cache where a handle or the writer scans under

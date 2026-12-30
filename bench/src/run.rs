@@ -16034,7 +16034,7 @@ mod tests {
             }
         );
         assert!(!less.mixes_threaded && less.threads_held);
-        assert!(less.threaded_runs("supdb-heldnoframes") && !less.threaded_runs("supdb"));
+        assert!(less.threaded_runs("supdb-heldinplace") && !less.threaded_runs("supdb"));
         let on = Passes::all().on();
         assert_eq!(
             less.on(),
@@ -16067,7 +16067,7 @@ mod tests {
         // named they run for every arm.
         assert!(Passes::all().threads_held && !Passes::paired().threads_held);
         for (arm, in_a_row) in [
-            ("supdb-heldnoframes", true),
+            ("supdb-heldinplace", true),
             ("supdb-heldnoshare", true),
             ("supdb", false),
             ("supdb-ingest", false),

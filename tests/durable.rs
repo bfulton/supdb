@@ -23321,57 +23321,6 @@ fn ciphered(o: Options) -> Options {
     }
 }
 
-/// Under the held log with no frames there is no log to make the table
-/// again from: what each overwrite of the batch wrote over is kept, and a
-/// drop puts it back. A value overwritten twice in the batch ends as its
-/// commit left it, an overwrite of a batch committed before is no part of
-/// the drop, and the store goes on.
-#[test]
-fn a_frameless_batch_that_overwrote_in_place_is_dropped_by_what_it_kept() {
-    let d = scratch("dur-contract-in-place");
-    let opts = Options {
-        sync: SyncPolicy::Explicit,
-        put_in_place: true,
-        held_frames: false,
-        scan_block_cache: false,
-        upkeep: supdb::Upkeep::Inline,
-        ..logged()
-    };
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    db.put(b"k", b"v0");
-    db.put(b"j", b"w0");
-    db.commit().unwrap();
-    // Overwritten in place and committed: the next batch's drop leaves it.
-    let at = db.puts_in_place();
-    db.put(b"j", b"w1");
-    db.commit().unwrap();
-    assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
-    // Appends alone: dropped.
-    db.append(b"other", b"x");
-    db.rollback().unwrap();
-    assert_eq!(db.count(b"other").unwrap(), 0);
-    let before = whole(&db);
-    // Twice over one value, and once over another.
-    db.put(b"k", b"v1");
-    db.put(b"k", b"v2");
-    db.put(b"j", b"w2");
-    db.append(b"other", b"y");
-    assert_eq!(db.puts_in_place(), at + 4, "premise: overwritten in place");
-    db.rollback().unwrap();
-    assert_eq!(whole(&db), before, "the rollback");
-    assert_eq!(read_vec(&db, b"k"), vec![b"v0".to_vec()]);
-    assert_eq!(read_vec(&db, b"j"), vec![b"w1".to_vec()]);
-    db.put(b"k", b"v3");
-    db.commit().unwrap();
-    db.flush().unwrap();
-    let after = whole(&db);
-    drop(db);
-    let db = Db::open(&d, opts).unwrap();
-    assert_eq!(whole(&db), after, "the reopened store");
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
 /// The mark follows every step of the barrier a due commit makes, not the
 /// live file's fdatasync alone: where the sync of a file a rotation left
 /// loose fails, or the directory's fsync the new file's name is owed with

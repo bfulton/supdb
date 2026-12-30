@@ -1197,38 +1197,6 @@ pub(super) struct BlockShape {
     pub(super) tables: Option<std::sync::Arc<AtomicUsize>>,
 }
 
-/// The bytes the overwrites of the batch being staged wrote over, under
-/// `Options::put_in_place` with a log that builds no frames, which has no
-/// log to make the table again from: each value's chunk and where its old
-/// bytes begin in `bytes`, for a drop to put back (`MemTable::put_back`).
-/// Kept as of the commit count `at` names (`Db::in_place_at`): the first
-/// overwrite under another finds a committed batch's, and clears it
-/// (`Undo::begin`). Every put hands it to the table, which reads `on`
-/// only where it overwrites: a put that appends pays nothing for it.
-#[derive(Default)]
-pub(super) struct Undo {
-    /// Whether the store keeps it: `Options::put_in_place` with no frames.
-    pub(super) on: bool,
-    pub(super) at: (u64, u64),
-    pub(super) heads: Vec<(u64, usize)>,
-    pub(super) bytes: Vec<u8>,
-}
-
-impl Undo {
-    /// The overwrite just kept is the first of the batch `at` names: the
-    /// ones before it were a committed batch's, and go.
-    #[cold]
-    pub(super) fn begin(&mut self, at: (u64, u64)) {
-        self.at = at;
-        let Some(&(head, from)) = self.heads.last() else {
-            return;
-        };
-        self.bytes.drain(..from);
-        self.heads.clear();
-        self.heads.push((head, 0));
-    }
-}
-
 /// What a point read of a table takes from it first: the seed the probe's
 /// hash is keyed by and the index it probes, side by side at the table's
 /// start (`MemTable` is laid out in order). Apart, each was a field
@@ -1964,6 +1932,9 @@ pub(super) enum LeanChain {
     /// A value over a tombstone: its address and length, and whether the
     /// tombstone lies over nothing, as one put's does.
     One(*const u8, usize, bool),
+    /// A value over nothing, one append's: its address and length. What the
+    /// older sources hold of the key stands before it.
+    Alone(*const u8, usize),
     /// A tombstone at the head: no value.
     Deleted,
     /// Anything else, which the layered path reads.
@@ -1974,11 +1945,17 @@ pub(super) enum LeanChain {
 pub(super) enum LeanRead {
     /// The key's read, its values given: their count.
     Done(u64),
+    /// The live table's one value of the key, of this many bytes, left in the
+    /// caller's frame and not given: the older sources' come before it.
+    Above(usize),
     /// No record of the key in the live table.
     Absent,
     /// A record the layered path reads.
     General,
 }
+
+/// The frame a lean read copies a value into.
+pub(super) type LeanFrame = [std::mem::MaybeUninit<u8>; LEAN_COPY];
 
 /// What a lean overwrite made of a key (`MemTable::lean_overwrite`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -6815,26 +6792,9 @@ impl MemTable {
     /// Whether the put overwrote the key's value where it lies, which it
     /// tries where `overwrite` says it may (`Options::put_in_place`,
     /// `MemTable::overwrite`, `Db::put_pinned`), growing the table by its
-    /// log's entry alone. The writer's own call keeps what an overwrite
-    /// wrote over where it asks (`put_with`); the unit tests call this.
-    #[cfg(test)]
-    pub(super) fn put(
-        &self,
-        w: Writing<'_>,
-        hash: u64,
-        key: &[u8],
-        value: &[u8],
-        rd: &Readers,
-        overwrite: bool,
-    ) -> bool {
-        self.put_with(w, hash, key, value, rd, overwrite, &mut Undo::default())
-    }
-
-    /// `put`, with the bytes an overwrite writes over kept in `undo` where
-    /// it is on (`Undo`).
-    #[allow(clippy::too_many_arguments)]
+    /// log's entry alone.
     #[inline(always)]
-    pub(super) fn put_with(
+    pub(super) fn put(
         &self,
         mut w: Writing<'_>,
         hash: u64,
@@ -6842,14 +6802,13 @@ impl MemTable {
         value: &[u8],
         rd: &Readers,
         overwrite: bool,
-        undo: &mut Undo,
     ) -> bool {
         assert!(!self.ordered, "a put never reaches an ordered memtable");
         let vacant = match self.probe_or_vacant(hash, key) {
             Ok(id) => {
                 let e = self.fat(id);
                 let head = e.chain_head();
-                if overwrite && self.overwrite(w.by_ref(), head, value, undo) {
+                if overwrite && self.overwrite(w.by_ref(), head, value) {
                     self.log_write(w, id, false);
                     return true;
                 }
@@ -6878,13 +6837,7 @@ impl MemTable {
     /// over a tombstone. Sound only while no other thread reads the table's
     /// values: no handle live (`Db::put_pinned`), and none of the engine's
     /// threads that read a live table's values (`check_options`).
-    pub(super) fn overwrite(
-        &self,
-        w: Writing<'_>,
-        head: u64,
-        value: &[u8],
-        undo: &mut Undo,
-    ) -> bool {
+    pub(super) fn overwrite(&self, w: Writing<'_>, head: u64, value: &[u8]) -> bool {
         if head == NO_CHUNK || head < CHUNK_HDR as u64 {
             return false;
         }
@@ -6898,25 +6851,8 @@ impl MemTable {
         if self.vals.chunk(c.prev as usize).len != TOMB_LEN {
             return false;
         }
-        if undo.on {
-            undo.heads.push((head, undo.bytes.len()));
-            undo.bytes.extend_from_slice(self.value_at(head as usize));
-        }
         self.vals.overwrite(w, head as usize, value);
         true
-    }
-
-    /// Writer: the bytes the overwrites `undo` kept wrote over, put back
-    /// where they lay, the last overwrite first, so that a value
-    /// overwritten twice in the batch ends as its commit left it.
-    #[cold]
-    pub(super) fn put_back(&self, mut w: Writing<'_>, undo: &Undo) {
-        let mut end = undo.bytes.len();
-        for &(head, at) in undo.heads.iter().rev() {
-            self.vals
-                .overwrite(w.by_ref(), head as usize, &undo.bytes[at..end]);
-            end = at;
-        }
     }
 
     /// End every value of `key` before this point: a tombstone chunk at the
@@ -9103,7 +9039,8 @@ impl MemTable {
     /// of the key's read -- a value over a tombstone, which masks everything
     /// older, as the value's address and length and whether the tombstone
     /// lies over nothing, as one put's does (`rewrite_in_place` overwrites
-    /// only that shape); `Deleted` for a tombstone, none; `Other` for any
+    /// only that shape); `Deleted` for a tombstone, none; `Alone` for one
+    /// append's, which masks nothing; `Other` for any
     /// other chain, which the layered path reads. Chunk headers are written
     /// before the head that names them and never after, and the bytes a
     /// pinned reader may hold are not reused under it (`TableLocal`), so the
@@ -9119,11 +9056,11 @@ impl MemTable {
         if c.len == TOMB_LEN {
             return LeanChain::Deleted;
         }
-        if c.prev == NO_CHUNK {
-            return LeanChain::Other;
-        }
         let len = c.len as usize;
         assert!(len <= c.room, "memtable arena: a read past its block");
+        if c.prev == NO_CHUNK {
+            return LeanChain::Alone(c.value, len);
+        }
         let t = self.vals.chunk(c.prev as usize);
         if t.len != TOMB_LEN {
             return LeanChain::Other;
@@ -9156,11 +9093,19 @@ impl MemTable {
     /// table that rewrites in place has the value copied onto this frame
     /// between two equal, even readings of the record's lock, as a sequence
     /// lock's reader reads it (`copy_chain`); one that does not, a frozen
-    /// table's way, gives it where it lies. `Absent` where the table holds
+    /// table's way, gives it where it lies. `Above` where the chain is one
+    /// append's, its value left in `buf` for the caller to give once it has
+    /// given the older sources'. `Absent` where the table holds
     /// no record of the key; `General` for any other chain, and a value
     /// longer than the frame's copy, which the layered read takes.
     #[inline(always)]
-    pub(super) fn lean_read<F: FnMut(&[u8])>(&self, hash: u64, key: &[u8], f: &mut F) -> LeanRead {
+    pub(super) fn lean_read<F: FnMut(&[u8])>(
+        &self,
+        hash: u64,
+        key: &[u8],
+        buf: &mut LeanFrame,
+        f: &mut F,
+    ) -> LeanRead {
         let (r, p) = match self.lean_find(hash, key, false) {
             Ok(Some(rp)) => rp,
             Ok(None) => return LeanRead::Absent,
@@ -9172,40 +9117,42 @@ impl MemTable {
             h => h - 1,
         };
         if !self.rewrites_now() {
-            return match self.lean_chain(head_at()) {
+            match self.lean_chain(head_at()) {
                 LeanChain::One(v, len, _) => {
                     // SAFETY: a value's bytes, which nothing writes again in
                     // a table that does not rewrite.
                     f(unsafe { std::slice::from_raw_parts(v, len) });
-                    LeanRead::Done(1)
+                    return LeanRead::Done(1);
                 }
-                LeanChain::Deleted => LeanRead::Done(0),
-                LeanChain::Other => LeanRead::General,
-            };
+                LeanChain::Deleted => return LeanRead::Done(0),
+                // Left in the frame, by the one copy, below.
+                LeanChain::Alone(..) => {}
+                LeanChain::Other => return LeanRead::General,
+            }
         }
-        let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); LEAN_COPY];
         loop {
             let v = seq_begin(lock);
-            let len = match self.lean_chain(head_at()) {
-                LeanChain::One(src, len, _) if len <= LEAN_COPY => {
-                    // SAFETY: the value's bytes in their block (`lean_chain`
-                    // held the length to the room) and the frame's buffer,
-                    // which holds them; bytes a writer may be writing, by
-                    // atomic stores (`racy_copy_in`), kept only where the
-                    // lock says none was.
-                    unsafe { racy_copy_out(src, buf.as_mut_ptr() as *mut u8, len) };
-                    len
-                }
+            let (src, len, alone) = match self.lean_chain(head_at()) {
+                LeanChain::One(src, len, _) if len <= LEAN_COPY => (src, len, false),
+                LeanChain::Alone(src, len) if len <= LEAN_COPY => (src, len, true),
                 // A head is loaded once and the chunks it names never
                 // change, so a tombstone at the head ends the read however
                 // the lock reads.
                 LeanChain::Deleted => return LeanRead::Done(0),
                 _ => return LeanRead::General,
             };
+            // SAFETY: the value's bytes in their block (`lean_chain` held the
+            // length to the room) and the frame, which holds them; bytes a
+            // writer may be writing, by atomic stores (`racy_copy_in`), kept
+            // only where the lock says none was.
+            unsafe { racy_copy_out(src, buf.as_mut_ptr() as *mut u8, len) };
             #[cfg(test)]
             shared_table::lean_copied();
             if seq_kept(lock, v) {
-                // SAFETY: the first `len` bytes of the buffer, copied above.
+                if alone {
+                    return LeanRead::Above(len);
+                }
+                // SAFETY: the first `len` bytes of the frame, copied above.
                 f(unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, len) });
                 return LeanRead::Done(1);
             }

@@ -304,7 +304,9 @@ impl Engine for V0 {
     fn features(&self) -> Features {
         Features {
             durable_commit: self.durable,
-            transactions: false,
+            // Whole where each batch ends in a checkpoint. Without, a reader
+            // on another thread may take one while the writer is in a batch.
+            transactions: self.durable,
             checksums: false,
             reopen_for_write: false,
             // By a checkpoint and a reader of it, which every read after a

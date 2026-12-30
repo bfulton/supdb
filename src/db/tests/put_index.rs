@@ -133,13 +133,12 @@ fn an_index_made_ahead_takes_a_tables_writes_without_a_doubling() {
     assert_eq!(slots(&m), SLOTS);
     assert!(m.index().unwrap().slots.src.populates());
     assert_eq!(m.charge.bytes(), first + 8 * (SLOTS - INDEX_FIRST_SLOTS));
-    let none = &mut Undo::default();
     let key = |i: usize| format!("{i:016}").into_bytes();
     for i in 0..SLOTS / 2 {
-        put_roomed(&m, &rd, &key(i), &i.to_le_bytes(), false, none);
+        put_roomed(&m, &rd, &key(i), &i.to_le_bytes(), false);
     }
     assert_eq!((slots(&m), occupied(&m)), (SLOTS, SLOTS / 2), "half full");
-    put_roomed(&m, &rd, &key(SLOTS / 2), b"", false, none);
+    put_roomed(&m, &rd, &key(SLOTS / 2), b"", false);
     assert_eq!(slots(&m), 2 * SLOTS, "past half");
     for i in 0..SLOTS / 2 {
         assert_eq!(table_values(&m, &key(i)), [i.to_le_bytes()], "{i}");
@@ -225,7 +224,7 @@ fn a_full_tables_successor_begins_with_half_its_index() {
 
 /// One write of the one writer's table with the room the engine makes
 /// before it: a put, over the head's bytes where `overwrite` may.
-fn put_roomed(m: &MemTable, rd: &Readers, k: &[u8], v: &[u8], overwrite: bool, undo: &mut Undo) {
+fn put_roomed(m: &MemTable, rd: &Readers, k: &[u8], v: &[u8], overwrite: bool) {
     m.room(
         unsafe { super::Writing::for_test() },
         k.len(),
@@ -233,14 +232,13 @@ fn put_roomed(m: &MemTable, rd: &Readers, k: &[u8], v: &[u8], overwrite: bool, u
         rd,
     )
     .unwrap();
-    m.put_with(
+    m.put(
         unsafe { super::Writing::for_test() },
         mem_hash(k),
         k,
         v,
         rd,
         overwrite,
-        undo,
     );
 }
 
@@ -257,7 +255,7 @@ fn table_values(m: &MemTable, k: &[u8]) -> Vec<Vec<u8>> {
 /// An empty value whose chunk ends its arena block exactly has no byte in
 /// the block, and the offset its bytes would start at is the next block's
 /// first, a block no write has made yet. It is read, written over by
-/// another put of nothing and put back, all by its chunk's header; found
+/// another put of nothing, both by its chunk's header; found
 /// by its own offset, each was a panic for an offset past what was
 /// published, in the caller's read or on the seal's thread.
 #[test]
@@ -265,17 +263,16 @@ fn an_empty_value_that_ends_its_arena_block_is_read_and_written_over() {
     let rd = Readers::new(false);
     let m = table();
     let block = 1usize << ARENA_SHIFT;
-    let none = &mut Undo::default();
     // Puts of 4,096 bytes each, headers counted, to one short of the
     // block, then one that leaves the bytes of a put of nothing.
     let fill = 4096 - MemTable::put_bytes(b"");
     for i in 0..block / 4096 - 1 {
         let k = format!("fill-{i:06}").into_bytes();
-        put_roomed(&m, &rd, &k, &vec![b'f'; fill], false, none);
+        put_roomed(&m, &rd, &k, &vec![b'f'; fill], false);
     }
     let gap = 4096 - 2 * MemTable::put_bytes(b"");
-    put_roomed(&m, &rd, b"gap", &vec![b'g'; gap], false, none);
-    put_roomed(&m, &rd, b"last", b"", false, none);
+    put_roomed(&m, &rd, b"gap", &vec![b'g'; gap], false);
+    put_roomed(&m, &rd, b"last", b"", false);
     assert_eq!(
         m.vals.tail(unsafe { super::Writing::for_test() }),
         block,
@@ -286,22 +283,14 @@ fn an_empty_value_that_ends_its_arena_block_is_read_and_written_over() {
         "premise: the block after it is not made"
     );
     assert_eq!(table_values(&m, b"last"), [b""]);
-    // Over itself, as a store with no handle live writes a put, and back
-    // from the bytes the batch kept.
-    let mut undo = Undo {
-        on: true,
-        ..Undo::default()
-    };
+    // Over itself, as a store with no handle live writes a put.
     let head = m.get(b"last", MemTable::ALL).unwrap().head;
-    put_roomed(&m, &rd, b"last", b"", true, &mut undo);
-    assert_eq!(undo.heads.len(), 1, "premise: written over, not laid down");
+    put_roomed(&m, &rd, b"last", b"", true);
     assert_eq!(
         m.get(b"last", MemTable::ALL).unwrap().head,
         head,
         "premise: the chain's head is where it was"
     );
-    assert_eq!(table_values(&m, b"last"), [b""]);
-    m.put_back(unsafe { super::Writing::for_test() }, &undo);
     assert_eq!(table_values(&m, b"last"), [b""]);
 }
 
@@ -313,13 +302,12 @@ fn an_empty_value_that_ends_its_arena_block_is_read_and_written_over() {
 fn the_empty_key_after_a_full_key_block_makes_the_next() {
     let rd = Readers::new(false);
     let m = table();
-    let none = &mut Undo::default();
     let block = 1usize << ARENA_SHIFT;
     let klen = 4096;
     for i in 0..block / klen {
         let mut k = vec![b'k'; klen];
         k[..8].copy_from_slice(&(i as u64).to_be_bytes());
-        put_roomed(&m, &rd, &k, b"", false, none);
+        put_roomed(&m, &rd, &k, b"", false);
     }
     assert_eq!(
         m.keys.tail(unsafe { super::Writing::for_test() }),
@@ -330,9 +318,9 @@ fn the_empty_key_after_a_full_key_block_makes_the_next() {
         m.keys.blocks[1].load(AtomicOrdering::Relaxed).is_null(),
         "premise: the block after it is not made"
     );
-    put_roomed(&m, &rd, b"", b"value", false, none);
+    put_roomed(&m, &rd, b"", b"value", false);
     assert_eq!(table_values(&m, b""), [b"value"]);
-    put_roomed(&m, &rd, b"after", b"value", false, none);
+    put_roomed(&m, &rd, b"after", b"value", false);
     assert_eq!(table_values(&m, b"after"), [b"value"]);
     assert_eq!(table_values(&m, b""), [b"value"]);
 }

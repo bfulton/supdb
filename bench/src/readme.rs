@@ -362,34 +362,28 @@ fn table(cells: &[Cell]) -> String {
         }
     }
     let faster = || counted(cells).filter(|(e, _)| *e == "FASTER");
-    let own = faster()
-        .filter(|(_, c)| c.workload.starts_with("threads-"))
-        .count();
-    let hidden = faster()
-        .filter(|(_, c)| c.own == "supdb-heldnoframes")
-        .count();
-    let told: Vec<String> = [
-        (
-            hidden,
-            "are of a store that builds no log frames, by an option its documentation hides",
-        ),
-        (
-            own,
-            "are of threads that write through handles of their own, a mode the crate marks as an \
-             experiment",
-        ),
-    ]
-    .into_iter()
-    .filter(|(n, _)| *n > 0)
-    .map(|(n, of)| format!("{} {of}", count(n)))
-    .collect();
-    if !told.is_empty() {
+    let of_faster = faster().count();
+    if of_faster > 0 {
         let _ = write!(
             s,
-            "\n\nAgainst FASTER nothing of Supdb's is durable until a `sync`. Of those {} cells {}.",
-            count(faster().count()),
-            told.join("; and ")
+            "\n\nAgainst FASTER nothing of Supdb's is durable until a `sync`, and each write is seen \
+             by itself as it is made, as FASTER's is, where Supdb's other cells are of batches seen \
+             whole. Those {} cells are of a store that builds no log frames and writes a put over \
+             the value it replaces, by options its documentation hides",
+            count(of_faster)
         );
+        let handles = faster()
+            .filter(|(_, c)| c.workload.starts_with("threads-"))
+            .count();
+        if handles > 0 {
+            let _ = write!(
+                s,
+                "; {} of them are of threads that write through handles of their own, a mode the \
+                 crate marks as an experiment",
+                count(handles)
+            );
+        }
+        s.push('.');
     }
     let after = faster().filter(|(_, c)| by_a_checkpoint(c)).count();
     if after > 0 {
@@ -1777,19 +1771,17 @@ fn configured(cells: &[Cell]) -> Result<String, String> {
                 "each commit is written to the log and not synced (`SyncPolicy::EveryN`), and \
                  merging is left to the background threads (`Options::partition_on_flush` off)"
             }
-            "supdb-heldnoframes" => {
+            "supdb-heldinplace" => {
                 "against FASTER in memory: nothing is durable until a `sync` \
-                 (`SyncPolicy::Explicit`), merging is left to the background threads, and no log \
-                 frames are built (`Options::held_frames` off, an option its documentation hides)"
+                 (`SyncPolicy::Explicit`), a reader sees each write as it is made \
+                 (`Isolation::Dirty`), merging is left to the background threads, and two options \
+                 its documentation hides are moved: no log frames are built \
+                 (`Options::held_frames` off), and a put is written over a value of its length \
+                 (`Options::put_in_place`)"
             }
-            "supdb-held" => {
-                "against FASTER: nothing is durable until a `sync` (`SyncPolicy::Explicit`), and \
-                 merging is left to the background threads"
-            }
-            "supdb-heldpart" => {
-                "against FASTER under a memory limit: nothing is durable until a `sync` \
-                 (`SyncPolicy::Explicit`), and the log's frames are held in memory, those over \
-                 `Options::wal_hold_bytes` written and not synced"
+            "supdb-heldpartinplace" => {
+                "against FASTER under a memory limit: the same, but for merging, which the flush \
+                 begins as the default's does"
             }
             a => return Err(format!("no words say what {a} moves from the defaults")),
         };
@@ -4126,7 +4118,7 @@ mod tests {
         let (load, q) = ("load", "bytes_on_disk_per_byte");
         let r = row(&[
             ("supdb", Durable, load, q, 10_000, 2.0),
-            ("supdb-heldnoframes", Memory, load, q, 10_000, 2.5),
+            ("supdb-heldinplace", Memory, load, q, 10_000, 2.5),
             ("supdb-nocache", Durable, load, q, 10_000, 50.0),
             ("rocksdb-tuned", Durable, load, q, 10_000, 4.7),
             ("rocksdb-tuned", Durable, load, q, 1_000_000, 1.0),
@@ -4318,7 +4310,7 @@ mod tests {
             ("supdb", Durable, "load", tail, 100_000, 2.0),
             ("lmdb", Durable, "load", tail, 100_000, 3.0),
             ("rocksdb-tuned", Durable, "load", rate, 10_000, 50.0),
-            ("supdb-heldnoframes", Memory, "mix100s-F", rate, 10_000, 1.0),
+            ("supdb-heldinplace", Memory, "mix100s-F", rate, 10_000, 1.0),
             ("faster", Memory, "mix100s-F", rate, 10_000, 3.0),
         ];
         let said = |ms: &[_]| losses(&cells_of(&[row(ms)]));
@@ -4355,13 +4347,20 @@ mod tests {
                 ("rocksdb-tuned", Durable, "scan", s, LARGE, 2.0),
                 ("supdb", Durable, "recover", "open_ms", LARGE, open),
                 ("lmdb", Durable, "recover", "open_ms", LARGE, 1.0),
-                ("supdb-heldpart", Memory, "read", r, LARGE, 40.0),
+                ("supdb-heldpartinplace", Memory, "read", r, LARGE, 40.0),
                 ("faster", Memory, "read", r, LARGE, 10.0),
-                ("supdb-heldpart", Memory, "load", "ops_per_s", LARGE, 1.0),
+                (
+                    "supdb-heldpartinplace",
+                    Memory,
+                    "load",
+                    "ops_per_s",
+                    LARGE,
+                    1.0,
+                ),
                 ("faster", Memory, "load", "ops_per_s", LARGE, 2.0),
                 // Ahead by less than a cell's own margin is not ahead.
                 (
-                    "supdb-heldpart",
+                    "supdb-heldpartinplace",
                     Memory,
                     "mix100s-A",
                     "ops_per_s",
@@ -4369,10 +4368,10 @@ mod tests {
                     0.97,
                 ),
                 ("faster", Memory, "mix100s-A", "ops_per_s", LARGE, 1.0),
-                ("supdb-heldpart", Memory, "beside", r, LARGE, beside),
+                ("supdb-heldpartinplace", Memory, "beside", r, LARGE, beside),
                 ("faster", Memory, "beside", r, LARGE, 1.0),
                 (
-                    "supdb-heldpart",
+                    "supdb-heldpartinplace",
                     Memory,
                     "read",
                     "reads_per_s_3t",
@@ -4427,7 +4426,7 @@ mod tests {
         // is said beside the average.
         let mut small = ms(2.0, 5.0);
         small.push((
-            "supdb-heldpart",
+            "supdb-heldpartinplace",
             Memory,
             "read",
             "reads_per_s",
@@ -4449,7 +4448,7 @@ mod tests {
         let paced = |behind: f64| {
             let mut ms = with(2.0, 5.0, 0.5);
             ms.push((
-                "supdb-heldpart",
+                "supdb-heldpartinplace",
                 Memory,
                 "beside-10k",
                 "reads_per_s",
@@ -4577,7 +4576,7 @@ mod tests {
             ]
             .map(|(w, q)| (arm, Guarantee::Buffered, w, q, 10_000, 1.0))
         };
-        let own = of("supdb-heldnoframes");
+        let own = of("supdb-heldinplace");
         let said = |other| table(&cells_of(&[row(&[own, of(other)].concat())]));
         let text = said("faster");
         assert!(text.contains(": 4 of the cells are loads"), "{text}");
@@ -4758,7 +4757,7 @@ mod tests {
                 at("supdb", 30_000, ours),
                 at("lmdb", 30_000, theirs),
                 at("supdb-nozpages", 30_000, 9.0),
-                at("supdb-heldnoframes", 10_000, ours / 2.0),
+                at("supdb-heldinplace", 10_000, ours / 2.0),
                 at("supdb-ingest", 10_000, ours * 1.05),
             ])])
         };
@@ -4816,7 +4815,7 @@ mod tests {
             read("lmdb-writemap", Durable, 10_000, 800.0),
             read("supdb-ingest", Guarantee::Buffered, 10_000, 1.0),
             read("lmdb-nosync", Guarantee::Buffered, 10_000, 100.0),
-            read("supdb-heldpart", Memory, 10_000, 1.0),
+            read("supdb-heldpartinplace", Memory, 10_000, 1.0),
             read("faster", Memory, 10_000, 4.0),
             ("supdb", Durable, "scan", "entries_per_s", 10_000, 3.0),
             ("lmdb", Durable, "scan", "entries_per_s", 10_000, 1.0),
@@ -4881,7 +4880,7 @@ mod tests {
             read("supdb", Durable, 300_000, 0.2),
             read("supdb-ingest", buffered, 10_000, 1.0),
             read("lmdb-nosync", buffered, 10_000, 1.0),
-            read("supdb-heldpart", Memory, 10_000, 3.0),
+            read("supdb-heldpartinplace", Memory, 10_000, 3.0),
             read("faster", Memory, 10_000, 1.0),
         ];
         let of = |ms: &[_]| table(&cells_of(&[row(ms)]));
@@ -4895,23 +4894,30 @@ mod tests {
              | {lmdb} | its process's death | 0 | 0 | 1 | 0 | 0 | - | - |\n\
              | {faster} | nothing until a checkpoint | 1 | 0 | 0 | 0 | 0 | 3.0x | - |"
         );
-        assert_eq!(of(&ms), lines);
-        ms.push(("supdb-heldpart", Memory, t, "ops_per_s_2t", 10_000, 1.0));
+        let said = of(&ms);
+        assert!(
+            said.starts_with(&format!("{lines}\n\nAgainst FASTER")),
+            "{said}"
+        );
+        assert!(said.contains("Those 1 cells are of"), "{said}");
+        assert!(!said.contains("of threads"), "{said}");
+        ms.push((
+            "supdb-heldpartinplace",
+            Memory,
+            t,
+            "ops_per_s_2t",
+            10_000,
+            1.0,
+        ));
         ms.push(("faster", Memory, t, "ops_per_s_2t", 10_000, 1.0));
         let said = of(&ms);
         let words =
-            "\n\nAgainst FASTER nothing of Supdb's is durable until a `sync`. Of those 2 cells 1 \
-             are of threads";
+            "\n\nAgainst FASTER nothing of Supdb's is durable until a `sync`, and each write is seen \
+             by itself";
         assert!(said.contains(words), "{said}");
-        // FASTER is a log, and one of the two arms beside it builds frames.
-        let rows = [row(&ms)];
-        for said in [
-            said,
-            factors(&rows).unwrap(),
-            configured(&cells_of(&rows)).unwrap(),
-        ] {
-            assert!(!said.contains("no log"), "{said}");
-        }
+        assert!(said.contains("Those 2 cells are of"), "{said}");
+        assert!(said.contains("; 1 of them are of threads"), "{said}");
+        assert!(!of(&ms[..2]).contains("Against FASTER"));
     }
 
     /// A kind is named where most of its cells are lost, or one time by over
@@ -5313,13 +5319,13 @@ mod tests {
             ("supdb", Durable, w, q, 30_000, 1.0),
             ("lmdb", Durable, w, q, 10_000, 1.0),
             ("lmdb", Durable, w, q, 30_000, 1.0),
-            ("supdb-heldpart", Memory, w, q, 10_000, 1.0),
+            ("supdb-heldpartinplace", Memory, w, q, 10_000, 1.0),
             ("faster", Memory, w, q, 10_000, 1.0),
         ])]);
         let said = configured(&cells).unwrap();
         assert!(said.contains("\n| `supdb` | 2 | nothing"), "{said}");
         assert!(
-            said.contains("\n| `supdb-heldpart` | 1 | against FASTER"),
+            said.contains("\n| `supdb-heldpartinplace` | 1 | against FASTER"),
             "{said}"
         );
         assert_eq!(said.lines().count(), 4);
@@ -5468,7 +5474,7 @@ mod tests {
                 ("supdb", Durable, w, q, z, ours),
                 ("lmdb", Durable, w, q, z, 1.0),
                 ("rocksdb-tuned", Durable, w, q, z, 1.0),
-                ("supdb-heldnoframes", Memory, w, q, z, ours),
+                ("supdb-heldinplace", Memory, w, q, z, ours),
                 ("faster", Memory, w, q, z, 1.0),
                 (
                     "rocksdb-tuned",

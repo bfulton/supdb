@@ -86,12 +86,16 @@
 //!   rest; and in half of those builds no frames (`Cfg::held_frames`),
 //!   closed at every reopen;
 //!   and in a quarter of the seeds that hold their log overwrites a put's
-//!   value of the put's length where it lies on the `z` store, its handles
-//!   claimed only with nothing staged (`Cfg::in_place`).
+//!   value of the put's length where it lies on the `z` store
+//!   (`Cfg::in_place`), its handles claimed only with nothing staged where
+//!   the log builds frames, and the seed one that shares where it builds none.
 //! - `ZFUZZ_SHARE`: `1`, handles write in the seeds whose log is held
 //!   with no frames, where both stores share their live table on demand
 //!   (`Options::share_on_write`, the engine's); `all`, every seed holds
-//!   its log so, a flag over its draws. In those seeds a handle on each
+//!   its log so, a flag over its draws, and a quarter of them overwrite
+//!   puts on `z` (`Cfg::in_place`), whose writer asks for the shared table
+//!   itself, every handle dropped now and then so that it alone does, a range
+//!   none of whose stores did so failing. In those seeds a handle on each
 //!   store is claimed
 //!   and dropped again by a generator of the knob's own, and while one is
 //!   held some steps write through it -- a put of one length, which
@@ -499,7 +503,7 @@ fn share_mode() -> u8 {
 /// in which the stores share their live table on demand
 /// (`Options::shares`).
 fn shares(c: &Cfg) -> bool {
-    share_mode() > 0 && matches!(c.sync, SyncPolicy::Explicit) && !c.held_frames && !c.in_place
+    (share_mode() > 0 || c.in_place) && matches!(c.sync, SyncPolicy::Explicit) && !c.held_frames
 }
 
 fn trace_on() -> bool {
@@ -642,11 +646,13 @@ struct Cfg {
     held_frames: bool,
     /// The `z` store's puts overwrite a value of their length where it lies
     /// (`Options::put_in_place`): in a quarter of the seeds that hold their
-    /// log, the side generator's draw after the memtable hash's, with the
+    /// log, the side generator's draw after the memtable hash's; `r` appends
+    /// every put over the same writes. Where the log builds frames, with the
     /// cache off and the upkeep inline on `z` alone, since the engine
     /// refuses the overwrite beside them, and a handle claimed on `z` only
     /// where nothing is staged, as the store asks (`claim`), after which
-    /// `z` appends beside it; `r` appends every put over the same writes.
+    /// `z` appends beside it. Where it builds none the puts of `z` go to a
+    /// shared table, and the seed is one that shares (`shares`).
     /// Such a seed makes a fifth of its writes puts of eight-byte values,
     /// out of the appends' share.
     in_place: bool,
@@ -1389,11 +1395,15 @@ fn opts_z(c: &Cfg) -> Options {
     o.held_bursts_lend = !c.held_files;
     o.held_runs_whole = !c.held_run_out;
     o.settle_convert_fills = !c.settle_quiet;
-    // Last, over whatever the flags set: the overwrite and what it needs.
+    // Last, over whatever the flags set: the overwrite and what it needs, the
+    // one writer's table read by no thread of the engine's where the log
+    // builds frames, and a shared table where it builds none.
     if c.in_place {
         o.put_in_place = true;
-        o.scan_block_cache = false;
-        o.upkeep = Upkeep::Inline;
+        if c.held_frames {
+            o.scan_block_cache = false;
+            o.upkeep = Upkeep::Inline;
+        }
     }
     o
 }
@@ -2089,6 +2099,7 @@ fn note_event(what: impl Into<String>, z: &Db, r: &Db) {
 /// Both stores' shared tables installed and left, and closed by their
 /// scans, into the seed's counts (`Stats::share`).
 fn count_share(st: &mut Stats, z: &Db, r: &Db) {
+    st.z_shared += z.share_counts()[0];
     for d in [z, r] {
         for (a, b) in st.share.iter_mut().zip(d.share_counts()) {
             *a += b;
@@ -4199,6 +4210,9 @@ struct Stats {
     /// (`Options::put_in_place`), summed over its opens as `kept` is: what
     /// says a run under `ZFUZZ_OPTVARY` reached the overwrite.
     in_place: u64,
+    /// Under `ZFUZZ_SHARE`, the shared tables the `z` store installed, the
+    /// one of the two that overwrites its puts.
+    z_shared: u64,
     /// Under `ZFUZZ_SHARE`, both stores' shared tables installed, left at
     /// a commit and left at a seal (`Db::share_counts`), summed over their
     /// opens as `kept` is, the writes the seed made through handles, and
@@ -4245,10 +4259,9 @@ struct Stats {
     /// options (`open_both`).
     aside: [u64; 8],
     /// Under `ZFUZZ_ROLLBACK`, the dropped batches that had overwritten a
-    /// put's value where it lay (`Cfg::in_place`): where the held log builds
-    /// frames, from which the table is made again, and where it builds none,
-    /// and the bytes kept of each value are put back.
-    placed_drops: [u64; 2],
+    /// put's value where it lay (`Cfg::in_place`), whose table is made again
+    /// from the log's frames.
+    placed_drops: u64,
     /// Under `ZFUZZ_ROLLBACK`: the checkpoints made of a store whose live
     /// table held nothing but a batch dropped where it lay.
     drops_copied: u64,
@@ -4545,14 +4558,20 @@ fn seed_draws(seed: u64, want_cache: bool) -> (Cfg, Rng) {
     if share_mode() == 2 {
         cfg.sync = SyncPolicy::Explicit;
         cfg.held_frames = false;
-        cfg.in_place = false;
-    }
-    // Under `ZFUZZ_ROLLBACK`, most seeds whose held log builds no frames put
-    // in place: a batch dropped there gives each value overwritten back from
-    // the bytes kept of it, where a log with frames makes the table again.
-    if env_flag("ZFUZZ_ROLLBACK") && !cfg.held_frames && share_mode() == 0 {
+        // A quarter of them overwrite puts, for which the writer's own ask
+        // for the shared table as a handle's writes do.
         let of = pinned().unwrap_or(seed);
-        cfg.in_place |= Rng::new(of ^ 0x5AA2_E0D3_0000_0008).chance(75);
+        cfg.in_place = Rng::new(of ^ 0x5AA2_E0D3_0000_0009).chance(25);
+    }
+    // Under `ZFUZZ_ROLLBACK` a seed whose held log builds no frames puts
+    // nothing in place: such a store's puts go to a shared table, which
+    // drops no batch (`shares`). Most whose log builds them do, so that a
+    // batch dropped there has its table made again from the log.
+    if env_flag("ZFUZZ_ROLLBACK") && share_mode() == 0 {
+        let of = pinned().unwrap_or(seed);
+        cfg.in_place = matches!(cfg.sync, SyncPolicy::Explicit)
+            && cfg.held_frames
+            && (cfg.in_place || Rng::new(of ^ 0x5AA2_E0D3_0000_0008).chance(75));
     }
     (cfg, rng)
 }
@@ -4695,6 +4714,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         zreads: 0,
         switches: 0,
         in_place: 0,
+        z_shared: 0,
         share: [0; 7],
         cond: [0; 7],
         recuts: 0,
@@ -4710,7 +4730,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
         seal_steps_frameless: 0,
         seal_slots_back: [0; 3],
         aside: [0; 8],
-        placed_drops: [0; 2],
+        placed_drops: 0,
         drops_copied: 0,
         held_due: 0,
         power: [0; 5],
@@ -4844,6 +4864,26 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                 _ => {}
             }
         }
+        // A seed that shares and overwrites: its handles dropped now and
+        // then, and a few puts made in each of three batches, the first in the
+        // writer's own table and the others in the shared one it asked for,
+        // with no handle beside it. The last batch is left staged, for
+        // whatever the seed does next to meet it so.
+        if sharing && cfg.in_place && !z.live_shared() && share_rng.chance(5) {
+            writers = None;
+            handles.clear();
+            (beside.cursor, beside.dirty) = (None, None);
+            let few: Vec<Vec<u8>> = (0..3)
+                .map(|_| pool[share_rng.below(pool.len())].clone())
+                .collect();
+            for _ in 0..3 {
+                commit_both(&mut z, &mut r, &mut model, &mut staged)?;
+                for k in &few {
+                    let v = format!("{:08}", share_rng.below(100_000_000)).into_bytes();
+                    write(Op::Put(k.clone(), v), &mut staged, &mut z, &mut r);
+                }
+            }
+        }
         if sharing {
             if share_rng.chance(4) {
                 match writers.take() {
@@ -4971,7 +5011,7 @@ fn run_seed_inner(seed: u64, want_cache: bool, verbose: bool) -> Result<Stats, S
                 true,
             )?;
             if over && !ran && z.seal_waits().batches_dropped > was {
-                st.placed_drops[usize::from(!cfg.held_frames)] += 1;
+                st.placed_drops += 1;
             }
             // Nothing of the dropped batch is read, through the writers
             // or through a handle at its latest.
@@ -5832,6 +5872,8 @@ fn run_range() {
     let mut held_due = 0u64;
     let (mut unpartitioned, mut owed, mut given) = (0u64, 0u64, 0u64);
     let mut in_place = [0u64; 2];
+    // The seeds drawn to overwrite whose `z` did and shared a table.
+    let mut placed_shared = 0u64;
     let mut share = [0u64; 7];
     let mut cond = [0u64; 7];
     let mut sharing_seeds = 0u64;
@@ -5846,9 +5888,8 @@ fn run_range() {
     let mut slots_back = [0u64; 3];
     let mut power = [0u64; 5];
     let mut aside = [0u64; 8];
-    let mut placed_drops = [0u64; 2];
+    let mut placed_drops = 0u64;
     let mut drops_copied = 0u64;
-    let mut placed_due = [0u64; 2];
     let ran = seeds.len();
     let (mut evicted, mut fills, mut zreads) = (0u64, 0u64, 0u64);
     let mut one = 0u64;
@@ -5867,7 +5908,6 @@ fn run_range() {
         }
         if drawn.in_place {
             in_place[0] += 1;
-            placed_due[usize::from(!drawn.held_frames)] += 1;
         }
         if shares(&drawn) {
             sharing_seeds += 1;
@@ -5899,6 +5939,7 @@ fn run_range() {
                 switches += s.switches;
                 recuts += s.recuts;
                 in_place[1] += s.in_place;
+                placed_shared += u64::from(drawn.in_place && s.in_place > 0 && s.z_shared > 0);
                 for (a, b) in share.iter_mut().zip(s.share) {
                     *a += b;
                 }
@@ -5931,9 +5972,7 @@ fn run_range() {
                 for (a, b) in slots_back.iter_mut().zip(s.seal_slots_back) {
                     *a += b;
                 }
-                for (a, b) in placed_drops.iter_mut().zip(s.placed_drops) {
-                    *a += b;
-                }
+                placed_drops += s.placed_drops;
                 drops_copied += s.drops_copied;
                 held_due += s.held_due;
                 for (a, b) in aside.iter_mut().zip(s.aside) {
@@ -6084,19 +6123,19 @@ fn run_range() {
     }
     if env_flag("ZFUZZ_ROLLBACK") {
         eprintln!(
-            "seeds {from}..{to}: batches dropped by a rollback {}, by a failed commit {}, by a refused write {}, out of a live table {}, by a run's failed write {}, with a write made in place {placed_drops:?}, in seeds whose log builds frames and none, of {placed_due:?} that write so; {drops_copied} checkpoints with nothing in the live table but such a batch",
-            rolled[0], rolled[1], rolled[2], rolled[3], rolled[4]
+            "seeds {from}..{to}: batches dropped by a rollback {}, by a failed commit {}, by a refused write {}, out of a live table {}, by a run's failed write {}, with a write made in place {placed_drops}, of {} seeds that write so; {drops_copied} checkpoints with nothing in the live table but such a batch",
+            rolled[0], rolled[1], rolled[2], rolled[3], rolled[4], in_place[0]
         );
         // Asked to drop batches, a range that never dropped one out of a
         // table, or never came one of the ways, tested nothing of it: under
         // a cipher too, whose log and runs are sealed. Nor a run's write,
-        // nor one that dropped no write made in place, where seeds write so,
-        // under a log that builds frames or under one that builds none; asked
-        // of two such seeds, since one may drop none.
-        let placed = (0..2).all(|i| placed_due[i] < 2 || placed_drops[i] > 0);
+        // nor one that dropped no write made in place, where seeds write so;
+        // asked of two such seeds, since one may drop none.
+        let placed = in_place[0] < 2 || placed_drops > 0;
         if bad.is_empty() && ran >= GATE_SEEDS && !(placed && !rolled.contains(&0)) {
             bad.push(format!(
-                "ZFUZZ_ROLLBACK dropped no batch one of its ways, or none out of a table, or none written in place, in {ran} seeds: {rolled:?} {placed_drops:?} of {placed_due:?}"
+                "ZFUZZ_ROLLBACK dropped no batch one of its ways, or none out of a table, or none written in place, in {ran} seeds: {rolled:?} {placed_drops} of {}",
+                in_place[0]
             ));
         }
         // A cipher's store makes no checkpoint.
@@ -6146,7 +6185,7 @@ fn run_range() {
     }
     if share_mode() > 0 {
         eprintln!(
-            "seeds {from}..{to}: {sharing_seeds} sharing, shared tables installed {} left at a commit {} left at a seal {}, writes through handles {}, closed by scans {} settled {}, closed beside idle handles {}",
+            "seeds {from}..{to}: {sharing_seeds} sharing, {placed_shared} that overwrote puts too, shared tables installed {} left at a commit {} left at a seal {}, writes through handles {}, closed by scans {} settled {}, closed beside idle handles {}",
             share[0], share[1], share[2], share[3], share[4], share[5], share[6]
         );
         // Asked to share, a range whose stores never went to the shared
@@ -6162,6 +6201,13 @@ fn run_range() {
         {
             bad.push(format!(
                 "ZFUZZ_SHARE reached no flip in {sharing_seeds} sharing seeds: {share:?}"
+            ));
+        }
+        // Nor one that drew a store to overwrite its puts, where every seed
+        // shares, and had none both overwrite and share.
+        if ran >= GATE_SEEDS && share_mode() == 2 && in_place[0] > 0 && placed_shared == 0 {
+            bad.push(format!(
+                "no store both overwrote a put and shared its table, in {ran} seeds: {in_place:?}"
             ));
         }
         eprintln!(

@@ -22,13 +22,15 @@ use std::path::Path;
 /// A guarantee's own engine arm, the first of these a comparison has at a
 /// rung: the default where it is durable, and the default with its sync
 /// moved where commits are buffered, or `supdb-ingest` in a row without it.
-pub const OWN: [&str; 6] = [
+/// Beside FASTER it is the arm that writes a record at a time, as FASTER does:
+/// the arms that commit a batch whole, which stood there in rows of before,
+/// promise more than FASTER and are counted against it nowhere.
+pub const OWN: [&str; 5] = [
     "supdb",
     "supdb-nosync",
     "supdb-ingest",
-    "supdb-heldnoframes",
-    "supdb-held",
-    "supdb-heldpart",
+    "supdb-heldinplace",
+    "supdb-heldpartinplace",
 ];
 
 /// The first version's arms (`v0`): the engine at `19131fa`, read in the
@@ -2302,7 +2304,7 @@ mod tests {
                 &[100.0; 3],
             ),
             (
-                "supdb-heldnoframes",
+                "supdb-heldinplace",
                 Memory,
                 "read",
                 "reads_per_s",
@@ -2485,7 +2487,7 @@ mod tests {
                     &[100.0; 3],
                 ),
                 (
-                    "supdb-heldnoframes",
+                    "supdb-heldinplace",
                     Memory,
                     "read",
                     "reads_per_s",
@@ -2566,7 +2568,7 @@ mod tests {
                 "supdb lmdb read reads_per_s 10000 won 2.00",
                 "supdb rocksdb-tuned read reads_per_s 10000 level 1.01",
                 "supdb lmdb read reads_per_s 30000 lost 0.50",
-                "supdb-heldnoframes faster read reads_per_s 10000 won 3.00",
+                "supdb-heldinplace faster read reads_per_s 10000 won 3.00",
                 "supdb lmdb read-cold reads_per_s 10000 unpaired 4.00",
                 "supdb lmdb ycsb-A ops_per_s 10000 mixed win 3.00",
             ]

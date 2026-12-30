@@ -16,13 +16,13 @@
 //!   * **Guarantees are matched, and a run refuses a group that is not.** Every
 //!     arm reports what it promises from the options it was opened with
 //!     (`Features`), and `check_matched` opens each arm of a group before a run
-//!     and fails it if two differ on durability, checksums, reading their own
-//!     writes, ordered scans or reopening, but for the gaps `ALLOWED_GAPS`
-//!     names by arm and axis. `supdb` and `lmdb` sync each commit;
+//!     and fails it if two differ on durability, isolation, checksums, reading
+//!     their own writes, ordered scans or reopening, but for the gaps
+//!     `ALLOWED_GAPS` names by arm and axis. `supdb` and `lmdb` sync each commit;
 //!     `supdb-ingest` and `lmdb-nosync-writemap` do not. Checksums are matched
-//!     downward, since LMDB has none to turn on. `transactions` is reported and not
-//!     matched: a batch is atomic in every arm but FASTER's and those whose
-//!     handles write a key at a time.
+//!     downward, since LMDB has none to turn on. A batch is atomic in every arm
+//!     but FASTER's and the one beside it (`supdb-heldinplace`), whose readers
+//!     see each write as it is made.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -36,6 +36,9 @@ mod enc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Features {
     pub durable_commit: bool,
+    /// Whether a batch handed over is seen whole or not at all, by a read
+    /// beside it and after a crash. Where it is not, each write is seen by
+    /// itself as it is made, the one isolation FASTER has.
     pub transactions: bool,
     /// Whether a read checks what it fetches against a checksum the engine
     /// could have been opened to leave unchecked. Matched downward, since
@@ -74,6 +77,9 @@ impl Features {
         if self.durable_commit != other.durable_commit {
             v.push("durable_commit");
         }
+        if self.transactions != other.transactions {
+            v.push("transactions");
+        }
         if self.checksums != other.checksums {
             v.push("checksums");
         }
@@ -95,6 +101,7 @@ impl Features {
     fn has(&self, axis: &str) -> bool {
         match axis {
             "durable_commit" => self.durable_commit,
+            "transactions" => self.transactions,
             "checksums" => self.checksums,
             "read_your_writes" => self.read_your_writes,
             "ordered_scan" => self.ordered_scan,
@@ -824,6 +831,9 @@ pub struct Supdb {
     /// `supdb-heldhandle`'s handle, claimed at its first update; ahead of
     /// the store, so that it goes first.
     own: Option<supdb::Reader>,
+    /// The writes since the arm's last commit, where a commit is upkeep alone
+    /// (`supdb-heldinplace`).
+    uncommitted: usize,
     db: Option<supdb::Db>,
     path: PathBuf,
     /// The store's directory is under a key (`Policy::dir_key`).
@@ -1342,9 +1352,14 @@ pub struct Supdb {
     /// open's check moved to the reads.
     key_firstread: bool,
     /// A put of a value of the length it replaces overwritten in place
-    /// (`Options::put_in_place`), under the held log with no frames, the
-    /// block cache off and the upkeep the writer's: `supdb-heldinplace`,
-    /// beside `supdb-heldnfinline`, which differs in the overwrite alone.
+    /// (`Options::put_in_place`), under the held log with no frames:
+    /// `supdb-heldinplace`, beside `supdb-heldnoframes`, which differs in the
+    /// overwrite alone and in what a thread's reader sees, and the arm that
+    /// stands with FASTER. Its puts go to a table every handle can write, so
+    /// each write is seen as it is made and never as a batch: the writer
+    /// reads each as it makes it, and a reader on a thread does too
+    /// (`Isolation::Dirty`). `supdb-heldpartinplace` is that with partitions
+    /// made at the flush, under a bound.
     inplace: bool,
     /// An arm: the live table written by every thread's handle at once
     /// (`Options::shared_writers`), under the held log with no frames, the
@@ -1875,7 +1890,7 @@ struct Policy {
     /// `supdb-keyfirstread`.
     key_firstread: bool,
     /// Puts overwritten in place (`Options::put_in_place`):
-    /// `supdb-heldinplace`.
+    /// `supdb-heldinplace` and `supdb-heldpartinplace`.
     inplace: bool,
     /// Every thread's handle writing the live table
     /// (`Options::shared_writers`): `supdb-heldshared`.
@@ -2228,6 +2243,22 @@ pub const CIPHER_REFUSED: &str = "the arm keeps its store under a cipher, and th
      run it";
 
 impl Supdb {
+    /// The commit of a batch of `n` writes. Where each write is seen as it is
+    /// made (`supdb-heldinplace`) it shows nothing and is the store's upkeep
+    /// alone, made once in `UPKEEP_EVERY` writes, however many calls they came
+    /// in.
+    fn committed(&mut self, n: usize) -> Res<()> {
+        if self.inplace {
+            self.uncommitted += n;
+            if self.uncommitted < UPKEEP_EVERY {
+                return Ok(());
+            }
+            self.uncommitted = 0;
+        }
+        let db = self.db.as_mut().ok_or("db closed")?;
+        db.commit().map_err(|e| e.to_string())
+    }
+
     pub fn create(path: &Path) -> Res<Supdb> {
         Supdb::with_policy(path, Policy::default())
     }
@@ -4574,7 +4605,7 @@ impl Supdb {
         // writes (`Options::share_on_write`) is sized as the big shared
         // arm's is, from the store's keys, so that it holds the store as
         // FASTER's log does.
-        let shares_big = held && noframes && !shared && !noshare && !inplace;
+        let shares_big = held && noframes && !shared && !noshare;
         // What the engine ships, so an arm that pins nothing inherits it
         // rather than restating it and drifting from it.
         let base_seal_max_pct = supdb::Options::default().seal_max_pct;
@@ -5094,6 +5125,7 @@ impl Supdb {
             noshare,
             ownhandle,
             own: None,
+            uncommitted: 0,
             ord_threads: Default::default(),
         })
     }
@@ -5114,6 +5146,11 @@ thread_local! {
     /// so no call allocates once the first has grown it.
     static SINK: std::cell::RefCell<crate::sink::Sink> = const { std::cell::RefCell::new(crate::sink::Sink::new()) };
 }
+
+/// The operations between two commits of the arms whose writes are seen one by
+/// one, a commit of theirs being the store's upkeep and nothing a caller sees:
+/// `kRefreshInterval` of FASTER's shim, which refreshes its epoch as often.
+const UPKEEP_EVERY: usize = 64;
 
 /// Consume a value as a caller does: every byte copied out, into this
 /// thread's buffer, where `black_box` keeps the copy from being dropped.
@@ -5887,6 +5924,8 @@ impl Engine for Supdb {
                     "supdb-heldsharedbig"
                 } else if self.shared {
                     "supdb-heldshared"
+                } else if self.inplace && self.partition {
+                    "supdb-heldpartinplace"
                 } else if self.inplace {
                     "supdb-heldinplace"
                 } else if !self.block_cache && self.upkeep == Some(supdb::Upkeep::Inline) {
@@ -6453,9 +6492,10 @@ impl Engine for Supdb {
             // batch, and aborts by dropping; and the engine is single-writer
             // with reads that borrow it, so nothing observes a batch
             // half-applied.
-            // But for the arm whose writes go a write at a time through a
-            // handle, each visible as it is made: FASTER's one level.
-            transactions: !self.ownhandle,
+            // But for the arms whose every write is seen as it is made,
+            // over the value it replaces, through a handle or into a shared
+            // table: FASTER's one level.
+            transactions: !(self.inplace || self.ownhandle || self.shared),
             // Equalized off, matching lmdb -- see create().
             checksums: false,
             reopen_for_write: true,
@@ -6467,7 +6507,7 @@ impl Engine for Supdb {
     fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
         let db = self.db.as_mut().ok_or("db closed")?;
         db.append_batch(items);
-        db.commit().map_err(|e| e.to_string())
+        self.committed(items.len())
     }
     fn appends(&self) -> bool {
         true
@@ -6492,7 +6532,7 @@ impl Engine for Supdb {
         // One call for the batch, as `write_batch` makes of a load's: the
         // store pins once for all of it (`Db::put_batch`).
         db.put_batch(items);
-        db.commit().map_err(|e| e.to_string())
+        self.committed(items.len())
     }
     fn stage_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
         let db = self.db.as_mut().ok_or("db closed")?;
@@ -7236,6 +7276,11 @@ impl Engine for Supdb {
         // table. `Latest`, the handle's default, sees every commit before
         // a read, and the load's last is behind `sync`.
         let r = db.reader().map_err(|e| e.to_string())?;
+        // Beside the arm that stands with FASTER a reader sees each write as
+        // it is made, as FASTER's sessions do, and no batch whole.
+        if self.inplace {
+            r.set_isolation(supdb::Isolation::Dirty);
+        }
         if self.ordread {
             let tally = self.ord_threads.clone();
             return Ok(Box::new(move || {
@@ -7369,7 +7414,7 @@ impl Engine for Supdb {
         for k in keys {
             db.delete(k);
         }
-        db.commit().map_err(|e| e.to_string())
+        self.committed(keys.len())
     }
     fn background(&self) -> Vec<(&'static str, u64)> {
         self.db.as_ref().map_or_else(Vec::new, |db| {
@@ -10496,11 +10541,13 @@ use crate::row::Guarantee;
 /// `faster` is last, and in the roster where it is built (`cfg(faster)`,
 /// Linux x86-64): the store a user would otherwise pick for point gets and
 /// puts alone. Its guarantee is its own (`Guarantee::Memory`): a write is
-/// in the process until a checkpoint. `supdb-heldnoframes` is ahead of it,
-/// the one supdb arm of that guarantee here (`SyncPolicy::Explicit`), and in
-/// the roster where `faster` is and nowhere else, since the pair is what it
-/// is measured for. The two differ on the scan FASTER has not and the
-/// reopen its arm does not do, which the matching check is told by name
+/// in the process until a checkpoint, and seen by itself as it is made, in
+/// no batch. `supdb-heldinplace` is ahead of it, the one supdb arm of that
+/// guarantee here (`SyncPolicy::Explicit`, its readers under
+/// `Isolation::Dirty`), and in the
+/// roster where `faster` is and nowhere else, since the pair is what it is
+/// measured for. The two differ on the scan FASTER has not and the reopen
+/// its arm does not do, which the matching check is told by name
 /// (`ALLOWED_GAPS`).
 ///
 /// `supdb-nosync` is the default with its commits not synced and nothing
@@ -10539,7 +10586,7 @@ pub const ARMS: [&str; 18] = roster!();
 /// `ARMS` as a host that builds FASTER has it, named on every host: the
 /// order the figures draw a row's curves in (`drawn_order`), since a row is
 /// drawn wherever it is read and not only where it was measured.
-pub const ARMS_EVERYWHERE: [&str; 20] = roster!("supdb-heldnoframes", "faster");
+pub const ARMS_EVERYWHERE: [&str; 20] = roster!("supdb-heldinplace", "faster");
 
 /// The arms a bounded run (`Scale::Ooc`) measures by default: the default
 /// and the three shipping options whose difference is what a read past
@@ -10565,11 +10612,10 @@ pub const ARMS_EVERYWHERE: [&str; 20] = roster!("supdb-heldnoframes", "faster");
 /// weaker configuration. The buffered group is not here: a bounded row is
 /// about reads from the device, and a buffered load reads nothing a
 /// durable one does not. FASTER's group is, where FASTER is built, with
-/// `supdb-heldpart` beside it -- `supdb` under FASTER's promise, the
+/// `supdb-heldpartinplace` beside it -- `supdb` under FASTER's promise, the
 /// bounded roster's own shape, where the in-core roster's
-/// `supdb-heldnoframes` is the buffered arm's (`Supdb::create_held_part`): a store larger than
-/// memory is what FASTER's log
-/// is made for, its tail in memory and the rest read from the device past
+/// `supdb-heldinplace` is the buffered arm's: a store larger than memory is
+/// what FASTER's log is made for, its tail in memory and the rest read from the device past
 /// the page cache, so its reads past the bound are a different engine's
 /// answer to the same question, with its index and the in-memory part of
 /// its log divided from the bound (`faster_sizes`), and beside it with a
@@ -10599,7 +10645,7 @@ pub const OOC_ARMS: [&str; 10] = ooc_roster!();
 /// `OOC_ARMS` as a host that builds FASTER has it, as `ARMS_EVERYWHERE` is
 /// `ARMS`.
 pub const OOC_ARMS_EVERYWHERE: [&str; 13] =
-    ooc_roster!("supdb-heldpart", "faster", "faster-readcache");
+    ooc_roster!("supdb-heldpartinplace", "faster", "faster-readcache");
 
 /// The stores encrypted at rest, each beside the plain store it is the
 /// encryption of: the engine under a cipher of the caller's
@@ -10896,6 +10942,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-heldsharedbigfallalways"
         | "supdb-heldnoshare"
         | "supdb-heldhandle"
+        | "supdb-heldpartinplace"
         | "supdb-heldfiles"
         | "supdb-heldrunout"
         | "proto-shared"
@@ -11330,8 +11377,21 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
                         durable: false,
                         held: true,
                         noframes: true,
-                        block_cache: false,
-                        upkeep: Some(supdb::Upkeep::Inline),
+                        inplace: true,
+                        ..Policy::default()
+                    },
+                )
+            },
+            dir,
+        )?,
+        "supdb-heldpartinplace" => supdb_arm(
+            |d| {
+                Supdb::with_policy(
+                    d,
+                    Policy {
+                        durable: false,
+                        held: true,
+                        noframes: true,
                         inplace: true,
                         ..Policy::default()
                     },
@@ -12264,7 +12324,7 @@ pub fn every_arm() -> Vec<&'static str> {
 /// arms of FASTER's guarantee are in this build's rosters only where
 /// FASTER is built (`cfg(faster)`, Linux on x86-64), and a figure is
 /// drawn from a row wherever the row is read: ordered by this build's
-/// rosters, a row that carried `supdb-heldnoframes` drew it by its place in
+/// rosters, a row that carried `supdb-heldinplace` drew it by its place in
 /// the roster on the host that measured it and by its name on ARM and
 /// macOS, and the committed figures failed their check on both.
 pub fn drawn_order() -> Vec<&'static str> {
@@ -12708,10 +12768,14 @@ mod tests {
         );
         #[cfg(faster)]
         {
-            assert!(OOC_ARMS.contains(&"supdb-heldpart") && OOC_ARMS.contains(&"faster"));
-            assert!(!OOC_ARMS.contains(&"supdb-held"));
-            let pair = ["supdb-heldpart".to_string(), "faster".to_string()];
-            assert_eq!(check_matched(&pair, &root.join("matched")), Ok(()));
+            assert!(OOC_ARMS.contains(&"supdb-heldpartinplace") && OOC_ARMS.contains(&"faster"));
+            assert!(!OOC_ARMS.contains(&"supdb-heldpart"));
+            let pair = |own: &str| [own.to_string(), "faster".to_string()];
+            let at = root.join("matched");
+            assert_eq!(check_matched(&pair("supdb-heldpartinplace"), &at), Ok(()));
+            // An arm that commits a batch whole promises more than FASTER.
+            let whole = check_matched(&pair("supdb-heldpart"), &at).unwrap_err();
+            assert!(whole.ends_with("differ on transactions"), "{whole}");
         }
         let held = Supdb::create_held(&root.join("held-again"), None).unwrap();
         let o = held.db.as_ref().unwrap().options().clone();
@@ -12831,6 +12895,95 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// The arms that stand with FASTER promise what it does: a write is seen as
+    /// it is made and by itself, by the writer and by a reader on a thread, with
+    /// no commit between, so half a batch is seen and `Features` says no batch
+    /// is whole. An update lies over the value it replaces; three threads that
+    /// write do so through handles, into one shared table.
+    #[test]
+    fn the_arms_beside_faster_show_each_write_as_it_is_made() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-inplace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // The value the last `get` of this thread copied out.
+        let holds = |v: &[u8; 100]| {
+            // SAFETY: the buffer is this thread's, and no read of it runs.
+            SINK_BUF.with(|s| unsafe { &*s.get() }[..100] == v[..])
+        };
+        for (arm, partitions) in [
+            ("supdb-heldinplace", false),
+            ("supdb-heldpartinplace", true),
+        ] {
+            let mut e = Supdb::with_policy(
+                &root.join(arm),
+                Policy {
+                    partition: partitions,
+                    durable: false,
+                    held: true,
+                    noframes: true,
+                    inplace: true,
+                    ..Policy::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(e.name(), arm);
+            assert_eq!(open(arm, &root.join("named"), 1).unwrap().name(), arm);
+            assert_eq!(guarantee(arm), guarantee("faster"), "{arm}");
+            let f = e.features();
+            assert!(!f.transactions && !f.durable_commit, "{arm}: {f:?}");
+            let o = e.db.as_ref().unwrap().options().clone();
+            assert_eq!(o.partition_on_flush, partitions, "{arm}");
+            assert!(matches!(o.sync, supdb::SyncPolicy::Explicit) && !o.held_frames);
+            let (was, now) = ([7u8; 100], [9u8; 100]);
+            let keys: Vec<Vec<u8>> = (0..300).map(|i| format!("{i:016}").into_bytes()).collect();
+            let all = |v| keys.iter().map(|k| (k.as_slice(), v)).collect::<Vec<_>>();
+            e.write_batch(&all(&was[..])).unwrap();
+            // Twice: the first may be laid down before the shared table is
+            // there, by the commit after it.
+            e.update_batch(&all(&was[..])).unwrap();
+            e.update_batch(&all(&was[..])).unwrap();
+            let over = |e: &Supdb| e.db.as_ref().unwrap().puts_in_place();
+            let before = over(&e);
+            e.update_batch(&all(&now[..])).unwrap();
+            assert_eq!(over(&e), before + 300, "{arm}: over what they replace");
+            let open_reader = e.thread_reader().unwrap();
+            // One write of a batch, with no commit after it.
+            let db = e.db.as_mut().unwrap();
+            db.put(&keys[0], &was);
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let mut r = open_reader().unwrap();
+                    assert_eq!(r.get(&keys[0]).unwrap(), 100);
+                    assert!(holds(&was), "{arm}: a write not committed is not seen");
+                    assert_eq!(r.get(&keys[1]).unwrap(), 100);
+                    assert!(holds(&now), "{arm}");
+                });
+            });
+            e.update_batch(&[]).unwrap();
+            let writers = e.thread_writers(3).unwrap();
+            std::thread::scope(|s| {
+                for (t, open) in writers.into_iter().enumerate() {
+                    let keys = &keys;
+                    s.spawn(move || {
+                        let mut w = open().unwrap();
+                        for k in keys.iter().skip(t).step_by(3) {
+                            w.update_batch(&[(k.as_slice(), &[1u8; 100][..])]).unwrap();
+                        }
+                    });
+                }
+            });
+            assert!(
+                e.db.as_ref().unwrap().share_counts()[0] > 0,
+                "{arm}: no table shared"
+            );
+            for k in &keys {
+                assert_eq!(e.get(k).unwrap(), 100);
+                assert!(holds(&[1u8; 100]), "{arm}");
+            }
+            drop(e);
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
     /// The shared arm is `supdb-heldnfinline` with the live table shared
     /// by every handle's writes, and ordered ingest off, which the sharing
     /// needs: named, in FASTER's row, and opened with those two options
@@ -12844,7 +12997,11 @@ mod tests {
         assert_eq!(e.name(), "supdb-heldshared");
         assert_eq!(guarantee("supdb-heldshared"), Some(Guarantee::Memory));
         let base = open("supdb-heldnfinline", &root.join("inline"), 1).unwrap();
-        assert_eq!(e.features(), base.features());
+        let by_itself = Features {
+            transactions: false,
+            ..base.features()
+        };
+        assert_eq!(e.features(), by_itself);
         drop((e, base));
         let made = |name: &str, shared: bool| {
             Supdb::with_policy(
@@ -13962,11 +14119,12 @@ mod tests {
 
     #[test]
     fn the_matching_check_excuses_what_one_arm_cannot_have_and_nothing_else() {
-        // What the held arm and FASTER's report, written out: the engine's
-        // side has every feature but the durable commit.
+        // What the arm beside FASTER and FASTER's report, written out: the
+        // engine's side has every feature but the durable commit and the
+        // batch seen whole, which it gives up to be beside FASTER.
         let full = Features {
             durable_commit: false,
-            transactions: true,
+            transactions: false,
             checksums: false,
             reopen_for_write: true,
             read_your_writes: true,
@@ -13974,7 +14132,6 @@ mod tests {
             write_calls: true,
         };
         let bare = Features {
-            transactions: false,
             reopen_for_write: false,
             ordered_scan: false,
             write_calls: true,
@@ -14014,6 +14171,13 @@ mod tests {
                 },
             ),
             (
+                "transactions",
+                Features {
+                    transactions: true,
+                    ..bare
+                },
+            ),
+            (
                 "checksums",
                 Features {
                     checksums: true,
@@ -14038,7 +14202,7 @@ mod tests {
         // Every axis `unmatched` names is one `has` answers.
         let flipped = Features {
             durable_commit: true,
-            transactions: false,
+            transactions: true,
             checksums: true,
             reopen_for_write: false,
             read_your_writes: false,
@@ -14048,7 +14212,7 @@ mod tests {
         for axis in full.unmatched(&flipped) {
             assert!(full.has(axis) != flipped.has(axis), "{axis}");
         }
-        assert_eq!(full.unmatched(&flipped).len(), 5);
+        assert_eq!(full.unmatched(&flipped).len(), 6);
 
         // A group of three: an arm without the scan that the list does not
         // name matches FASTER, the held arm matches FASTER, and the two do
@@ -14073,17 +14237,17 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         #[cfg(faster)]
         {
-            assert!(ARMS.contains(&"supdb-heldnoframes") && ARMS.contains(&"faster"));
+            assert!(ARMS.contains(&"supdb-heldinplace") && ARMS.contains(&"faster"));
             assert!(
-                !ARMS.contains(&"supdb-held"),
+                !ARMS.contains(&"supdb-heldnoframes"),
                 "both held arms in the roster"
             );
-            let pair = ["supdb-heldnoframes".to_string(), "faster".to_string()];
+            let pair = ["supdb-heldinplace".to_string(), "faster".to_string()];
             assert_eq!(check_matched(&pair, &root), Ok(()));
         }
         #[cfg(not(faster))]
         assert!(
-            !ARMS.contains(&"supdb-heldnoframes") && !ARMS.contains(&"supdb-held"),
+            !ARMS.contains(&"supdb-heldinplace") && !ARMS.contains(&"supdb-heldnoframes"),
             "the held arm without its pair"
         );
         let whole: Vec<String> = ARMS.iter().map(|a| a.to_string()).collect();

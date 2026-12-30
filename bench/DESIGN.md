@@ -136,7 +136,7 @@ RocksDB waits out the flushes and compactions its writes queued, LMDB has
 none and FASTER takes a checkpoint. The RocksDB arms not named for keeping
 their memtable (`-memtable`) flush it there first. `supdb` partitions what it
 sealed before it answers; the arms that leave that to the background
-(`supdb-ingest`, `supdb-heldnoframes`) stop with a merge running. What an engine
+(`supdb-ingest`, `supdb-heldinplace`) stop with a merge running. What an engine
 still runs then is recorded in the row's audit and not waited for, for every
 engine alike (`Engine::background`).
 
@@ -599,10 +599,10 @@ engine counts a commit's with a scan's.
 Each run is a process of its own, in a group of its own where it is under a
 limit. The runs are drawn apart and never averaged, each with its own marks, and
 the figure says how many a line stands on. In memory the arms are `supdb`,
-`lmdb`, `rocksdb-tuned-memtable`, `supdb-heldnoframes` and `faster`
+`lmdb`, `rocksdb-tuned-memtable`, `supdb-heldinplace` and `faster`
 (`long::ARMS`). The limited sitting is at a quarter of the store's records, and
 its arms are those the bounded roster draws: `supdb`, `lmdb-nordahead`,
-`rocksdb-tuned-lz4`, `supdb-heldpart` and `faster` (`long::LIMITED_ARMS`).
+`rocksdb-tuned-lz4`, `supdb-heldpartinplace` and `faster` (`long::LIMITED_ARMS`).
 FASTER is in none at ten million keys: with no index at all, its two overflow
 pages and its smallest log take more than the limit. An arm that cannot run a
 workload is named in the row and has an empty panel in the figure, each with
@@ -659,22 +659,24 @@ figures.
 ## Arms
 
 An arm is a shipping supdb configuration or the comparator a user would
-otherwise pick, but for `supdb-heldnoframes`, whose `Options::held_frames` the
-documentation hides, and every comparison is of one guarantee.
+otherwise pick, but for `supdb-heldinplace` and `supdb-heldpartinplace`, whose
+`Options::held_frames` and `Options::put_in_place` the documentation hides, and
+every comparison is of one guarantee: what a commit survives, and whether a
+batch is seen whole or each write by itself.
 
-| guarantee | a commit survives | the engine's arm |
-|---|---|---|
-| durable per batch | a machine's crash | `supdb`, the default |
-| buffered | its process's death | `supdb-nosync` |
-| in memory | nothing until a checkpoint | `supdb-heldnoframes`; `supdb-heldpart` under a limit |
+| guarantee | a commit survives | a batch is seen | the engine's arm |
+|---|---|---|---|
+| durable per batch | a machine's crash | whole | `supdb`, the default |
+| buffered | its process's death | whole | `supdb-nosync` |
+| in memory | nothing until a checkpoint | a write at a time | `supdb-heldinplace`; `supdb-heldpartinplace` under a limit |
 
 [`ARMS.md`](ARMS.md#the-rosters) names every arm of the rosters. It has each
 arm's configuration, the reason or the measurement behind each setting, what
 each engine verifies, and the arms that exist for pairings alone.
 
 **A group is matched on its features.** Each arm reports what it promises
-from the options it was opened with (`Features`): durability, checksums,
-ordered scans, reopening. A run refuses a group whose arms differ on any
+from the options it was opened with (`Features`): durability, isolation,
+checksums, ordered scans, reopening. A run refuses a group whose arms differ on any
 axis, but for the differences written down by arm and by axis
 (`engines::ALLOWED_GAPS`): FASTER has no ordered scan, and its arm does not
 reopen a store. Such an arm has no
@@ -786,7 +788,7 @@ the page cache costs (`supdb-nocache`, `supdb-cache256tofit`,
 readahead off, which its documentation says may help a store larger than
 memory, four of RocksDB (tuned, the same with write buffers sized to the store,
 and with LZ4 under blocks of 16 KiB and of 4), and FASTER with and without its
-read cache beside `supdb-heldpart`. It runs under 1.25 GiB and under 1 GiB,
+read cache beside `supdb-heldpartinplace`. It runs under 1.25 GiB and under 1 GiB,
 each at three and ten million keys. At ten million LMDB's file is at the edge of
 fitting under the first, where a few megabytes move its rates by half, and
 clearly out of core under the second.
@@ -898,7 +900,7 @@ comparator wins is an open target in `ROADMAP.md`.
 - **The held log's scan after a lent burst.** The scan straight after a burst
   pays for the block forms the burst did not file. It buys the burst at the
   writer's own rate.
-- **The bounded held arm's shuffled load.** `supdb-heldpart` partitions at the
+- **The bounded held arm's shuffled load.** `supdb-heldpartinplace` partitions at the
   flush, most of its shuffled load under a bound. It buys the scans a smaller
   bound leaves ([`ARMS.md`](ARMS.md#supdb-under-fasters-guarantee)).
 - **The bounded full rewrite's pace.** Where the store is many times its

@@ -1091,7 +1091,7 @@ mod tests {
     #[test]
     fn the_arms_stand_by_what_a_commit_survives() {
         let of = |arm| run_of(arm, "mix100s-A", 1, &[5, 5]);
-        let arms = ["faster", "supdb-heldnoframes", "lmdb", "supdb"];
+        let arms = ["faster", "supdb-heldinplace", "lmdb", "supdb"];
         let row = row_of(arms.map(of).to_vec());
         let svg = steadiness(&row, "mix100s-A").unwrap();
         let at = |what: &str| svg.find(what).unwrap_or_else(|| panic!("{what}: {svg}"));

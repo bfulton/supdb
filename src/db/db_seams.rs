@@ -35,10 +35,11 @@ impl Reader {
     /// own asks for its own. The table grows past its first 256 slots as
     /// handles come (`Grown`), and the first 256 pin as cheaply as ever.
     ///
-    /// From the writer (`Db`), under `Options::put_in_place`, refused while
-    /// the live table holds a write no commit has covered, since a put may
-    /// have overwritten a committed value there, and a handle under `Latest`
-    /// or `Snapshot` would read the overwrite as committed. A put overwrites
+    /// From the writer (`Db`), under `Options::put_in_place` with a log that
+    /// builds frames, refused while the live table holds a write no commit
+    /// has covered, since a put may have overwritten a committed value there,
+    /// and a handle under `Latest` or `Snapshot` would read the overwrite as
+    /// committed. A put overwrites
     /// nothing while a handle is live (`Db::put_pinned`), so what a handle
     /// claimed after a commit reads was committed, and stays as it read it,
     /// and a handle claimed from a handle is refused nothing.
@@ -51,6 +52,7 @@ impl Reader {
         let _e = self.entered();
         let mem = self.mem();
         if self.opts.put_in_place
+            && self.opts.held_frames
             && self.slot.is_none()
             && !mem.ordered
             && mem.log_len() > mem.committed_at().0

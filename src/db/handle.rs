@@ -1270,9 +1270,6 @@ pub struct Db {
     /// progress beside a writer that drops batches would keep a table for
     /// each.
     pub(super) remade_at: u64,
-    /// What the overwrites of the batch being staged wrote over, where the
-    /// log builds no frames (`Undo`).
-    pub(super) undo: Undo,
     /// A test's: the seed every run takes in place of a drawn one
     /// (`Db::fix_run_seed`).
     pub(super) run_seed: Option<u64>,
@@ -1336,6 +1333,10 @@ pub struct Db {
     /// seal in the same commit chooses the next table by (`seal_live`).
     pub(super) share_seen: u64,
     pub(super) share_wrote: bool,
+    /// Whether the writer has put since the last look, and whether it had by
+    /// that look, where its own puts ask for the shared table as a handle's
+    /// do (`Options::put_in_place` with no frames).
+    pub(super) share_puts: [bool; 2],
     /// Whether the seal the look at the handles made has dropped the batch
     /// staged behind it (`Db::share`, `Db::note_dropped`): the commit that
     /// looked answers that failure itself (`share_look_failed`).
@@ -3367,8 +3368,8 @@ impl Reader {
             return Err(misuse(
                 "a handle writes only to a store whose log holds no frames \
                  (SyncPolicy::Explicit with Options::held_frames off) and that shares its live \
-                 table, on demand (Options::share_on_write, without adaptive_shape or \
-                 put_in_place) or always (Options::shared_writers)",
+                 table, on demand (Options::share_on_write, without adaptive_shape) or always \
+                 (Options::shared_writers)",
             ));
         }
         let Some(slot) = self.slot else {

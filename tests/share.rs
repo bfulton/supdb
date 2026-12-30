@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use supdb::db::BlockSite;
 use supdb::{Db, Options, SyncPolicy};
 
 mod common;
@@ -1706,6 +1707,164 @@ fn a_run_begun_after_a_shared_table_is_not_served_without_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store of single writes (`Options::put_in_place` with no frames): the
+/// writer's puts ask for the shared table themselves, with no handle anywhere,
+/// where loads and appends ask for none. Over a live table that holds nothing
+/// the first put installs it and is its first write, with nothing sealed; over
+/// one with writes the commit after the put does. Every put is seen as it is
+/// made, by the writer, by a handle claimed over one staged and by one that
+/// reads under `Isolation::Dirty`, and a rollback drops none the shared table
+/// took. A handle's writes go to the same table. Once the writer only appends,
+/// for as much as leaving costs, the table is its own again. The store answers
+/// the model at each step and after a reopen.
+#[test]
+fn a_writer_that_overwrites_asks_for_the_shared_table_itself() {
+    let _w = Watchdog::arm("the overwrites and the sharing waited a minute");
+    let o = || Options {
+        put_in_place: true,
+        ..options()
+    };
+    let d = common::scratch("in-place");
+    let mut db = Db::create(&d, o()).unwrap();
+    let mut model = Model::new();
+    for i in 0..3000 {
+        let (k, v) = (key(i * 2), format!("loaded-{i:04}").into_bytes());
+        db.append(&k, &v);
+        model.insert(k, v);
+        if i % 100 == 99 {
+            db.commit().unwrap();
+        }
+    }
+    db.flush().unwrap();
+    assert_eq!(db.share_counts(), [0; 3], "a load asks for no shared table");
+    // Values of one length over the same keys, a batch a round.
+    let round = |db: &mut Db, model: &mut Model, n: usize| {
+        for i in 0..200 {
+            let (k, v) = (key(i * 2), format!("round-{n:03}-{i:04}").into_bytes());
+            db.put(&k, &v);
+            model.insert(k, v);
+        }
+    };
+    // The first put into an empty table installs the shared one under itself,
+    // and nothing of the round is sealed on the way.
+    let below = db.levels();
+    let (k, v) = (key(0), b"round-000-0000".to_vec());
+    db.put(&k, &v);
+    model.insert(k.clone(), v.clone());
+    assert!(db.live_shared(), "by the put");
+    assert_eq!(values(&db, &k), vec![v], "and in it");
+    round(&mut db, &mut model, 1);
+    db.commit().unwrap();
+    db.settle().unwrap();
+    assert_eq!(db.levels(), below, "nothing sealed for it");
+    assert_eq!(db.puts_in_place(), 1, "the first put's key alone was there");
+    hold(&db, &model, "installed");
+    round(&mut db, &mut model, 2);
+    assert_eq!(db.puts_in_place(), 201, "over what the round before laid");
+    // Nothing is staged: the writes are seen with no commit, and stay.
+    let r = db.reader().unwrap();
+    r.set_isolation(supdb::Isolation::Dirty);
+    assert_eq!(handle_values(&r, &key(0)), vec![model[&key(0)].clone()]);
+    db.rollback().unwrap();
+    hold(&db, &model, "after a rollback");
+    let (k, v) = (key(0), b"round-003-0000".to_vec());
+    db.put(&k, &v);
+    assert_eq!(handle_values(&r, &k), vec![v.clone()], "before its commit");
+    model.insert(k, v);
+    db.commit().unwrap();
+    // A handle's writes land beside the writer's, with no other table asked.
+    for i in 0..300 {
+        let (k, v) = (key(i * 4), format!("handle-{i}").into_bytes());
+        assert!(r.put(&k, &v).unwrap(), "the table is there");
+        model.insert(k, v);
+    }
+    round(&mut db, &mut model, 4);
+    db.commit().unwrap();
+    hold(&db, &model, "beside a handle");
+    assert_eq!(db.share_counts()[0], 1, "one table, installed once");
+    drop(r);
+
+    // Left by a writer that has stopped putting.
+    let mut n = 0;
+    while db.live_shared() {
+        assert!(n < 200_000, "a writer that only appends never left it");
+        for _ in 0..100 {
+            let (k, v) = (format!("later-{n:06}").into_bytes(), b"appended".to_vec());
+            db.append(&k, &v);
+            model.insert(k, v);
+            n += 1;
+        }
+        db.commit().unwrap();
+    }
+    db.settle().unwrap();
+    assert!(!db.sharing());
+    hold(&db, &model, "the writer's again");
+
+    // Over a table with writes a put is laid down as any is, is dropped with
+    // its batch, and has the commit install the shared one.
+    db.append(b"beneath", b"it");
+    model.insert(b"beneath".to_vec(), b"it".to_vec());
+    db.commit().unwrap();
+    let mut dropped = model.clone();
+    round(&mut db, &mut dropped, 5);
+    assert!(!db.live_shared(), "the premise: the writer's own table");
+    db.rollback().unwrap();
+    hold(&db, &model, "the batch dropped");
+    let before = db.puts_in_place();
+    round(&mut db, &mut model, 6);
+    round(&mut db, &mut model, 7);
+    assert_eq!(db.puts_in_place(), before, "laid down, not over");
+    db.commit().unwrap();
+    assert!(db.live_shared(), "the commit after the puts installs it");
+    hold(&db, &model, "installed again");
+    db.close().unwrap();
+    let db = Db::open(&d, o()).unwrap();
+    hold(&db, &model, "after a reopen");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The first put over an empty table asks for the shared one's memory, and
+/// where it is refused the put is not taken: the commit answers it, nothing of
+/// it is read, no shared table stands, and the store goes on where it stood.
+#[test]
+fn a_first_put_refused_its_shared_table_is_the_commits_to_answer() {
+    let _w = Watchdog::arm("the refused table waited a minute");
+    let d = common::scratch("in-place-refused");
+    let mut db = Db::create(
+        &d,
+        Options {
+            put_in_place: true,
+            ..options()
+        },
+    )
+    .unwrap();
+    let mut model = Model::new();
+    for i in 0..500 {
+        let (k, v) = (key(i), format!("loaded-{i:04}").into_bytes());
+        db.append(&k, &v);
+        model.insert(k, v);
+    }
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.refuse_blocks(BlockSite::Any, 0, u64::MAX);
+    db.put(&key(3), b"refused");
+    db.refuse_blocks(BlockSite::Any, 0, 0);
+    assert!(!db.live_shared(), "the premise: no table to be had");
+    let e = db.commit().unwrap_err();
+    assert_eq!(e.kind(), supdb::ErrorKind::Io, "the kernel's: {e}");
+    hold(&db, &model, "the put not taken");
+    assert_eq!(db.share_counts(), [0; 3]);
+    let (k, v) = (key(3), b"taken".to_vec());
+    db.put(&k, &v);
+    model.insert(k, v);
+    assert!(db.live_shared(), "with memory again");
+    db.commit().unwrap();
+    hold(&db, &model, "and taken after");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The option acts only where nothing keeps a copy of a live table's
 /// values that a handle's write would have to reach, and never beside the
 /// option that shares every table: a store with the hand-off of a live
@@ -1713,37 +1872,19 @@ fn a_run_begun_after_a_shared_table_is_not_served_without_it() {
 /// every table goes on sharing it with no handle writing.
 #[test]
 fn the_option_stands_down_beside_what_it_cannot_share_under() {
-    for (name, o) in [
-        (
-            "shape",
-            Options {
-                adaptive_shape: true,
-                ..options()
-            },
-        ),
-        (
-            "in-place",
-            Options {
-                put_in_place: true,
-                scan_block_cache: false,
-                upkeep: supdb::Upkeep::Inline,
-                ..options()
-            },
-        ),
-    ] {
-        let d = common::scratch(name);
-        let mut db = Db::create(&d, o).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let r = db.reader().unwrap();
-        assert!(
-            r.put(b"k", b"v").is_err(),
-            "{name}: a handle's write was taken"
-        );
-        db.commit().unwrap();
-        assert!(!db.sharing(), "{name}");
-        drop(r);
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
-    }
+    let d = common::scratch("shape");
+    let o = Options {
+        adaptive_shape: true,
+        ..options()
+    };
+    let mut db = Db::create(&d, o).unwrap();
+    let r = db.reader().unwrap();
+    assert!(r.put(b"k", b"v").is_err(), "a handle's write was taken");
+    db.commit().unwrap();
+    assert!(!db.sharing());
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
     // Every table shared by option: the choice is not the writer's to take
     // back, with no handle writing or with nothing in the table.
     let d = common::scratch("always");

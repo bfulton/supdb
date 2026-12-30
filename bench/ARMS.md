@@ -27,8 +27,8 @@ process's death alone, or neither until the arm's `sync`.
 | `supdb-cache256tofit` | bounded | a crash | the same, counted and kept to fit (`Options::forms_to_fit`) |
 | `supdb-nosync` | in core | its process | the default with no sync at a commit |
 | `supdb-ingest` | in core | its process | that, with partitioning left to the background (`Options::partition_on_flush` off) |
-| `supdb-heldnoframes` | in core | neither | `supdb-ingest` with nothing durable before a `sync` and no log frames built |
-| `supdb-heldpart` | bounded | neither | the default with its log held in memory |
+| `supdb-heldinplace` | in core | neither | `supdb-ingest` with nothing durable before a `sync`, no log frames built, each write seen as it is made and a put written over the value it replaces |
+| `supdb-heldpartinplace` | bounded | neither | the same, partitioning at the flush as the default does |
 | `lmdb` | in core | a crash | LMDB as it opens |
 | `lmdb-nordahead` | bounded | a crash | `MDB_NORDAHEAD` |
 | `lmdb-nosync-writemap` | in core | its process | `MDB_NOSYNC` and `MDB_WRITEMAP` |
@@ -320,8 +320,10 @@ updates in place. Its promise is weaker than a buffered commit's and it has
 no stronger one to configure. A write is in the process's memory when it
 returns and reaches the device at a checkpoint, so a process that is killed
 loses what it wrote since, where a buffered arm's every commit is in the
-kernel. That is a guarantee of its own, `supdb-heldnoframes` the engine's arm
-of it, and `supdb-heldpart` under a bound.
+kernel. Its isolation is weaker too: each write is seen by itself as it is
+made, and there is no batch that is seen whole. That is a guarantee of its own,
+`supdb-heldinplace` the engine's arm of it, and `supdb-heldpartinplace` under a
+bound.
 It has no ordered scan and the arm does not reopen a store, so it runs no
 scan workload, no mix E and no recovery workload, and its row has no cell
 there. A load's window ends where the arm's guarantee is met, which for
@@ -431,22 +433,32 @@ row from an ARM or macOS host has no `faster` cells.
 
 ## Supdb under FASTER's guarantee
 
-`supdb-heldnoframes` is `supdb-ingest` opened under the one policy of the
+`supdb-heldinplace` is `supdb-ingest` opened under the one policy of the
 engine's that promises what FASTER does (`SyncPolicy::Explicit`) with its
 log building no frames (`Options::held_frames` off): a commit is in the
 memtable alone, the arm's `sync` is its drain as its sibling's is, and a
-process that is killed loses what it committed since. It is in the roster
-where `faster` is and in no other, the pair being what it is measured for.
-`supdb-held` is the same arm with the frames the log holds, which the drain
-that covers them drops unwritten, kept for pricing.
+process that is killed loses what it committed since. Its writes are seen one
+by one, as FASTER's are (`Options::put_in_place`): the writer reads each as it
+makes it, and a reader on a thread reads under `Isolation::Dirty`, with no
+commit between. No batch being kept, a put is written over the value it
+replaces where the two are of one length, and a commit shows nothing: it is the
+store's own upkeep, which the arm makes once in 64 writes, as often as FASTER's
+shim refreshes its session. It is in the roster where `faster` is and in no
+other, the pair being what it is measured for.
 
-Its live table follows who writes it (`Options::share_on_write`, the engine's
-under this log): the one writer's, with the block cache, the upkeep thread and
-ordered ingest, until a thread's handle writes, and then one every handle writes
+`supdb-heldnoframes` is the arm that commits a batch whole under the same
+promise, and `supdb-held` is that with the frames the log holds, which the
+drain that covers them drops unwritten. Both promise more than FASTER, so no
+run sets either beside it, and both are kept for pricing.
+
+The live table of all three follows who writes it (`Options::share_on_write`,
+the engine's under this log): the one writer's, with the block cache, the upkeep
+thread and ordered ingest, until a thread's handle writes, or in
+`supdb-heldinplace` until the writer itself puts, and then one every handle writes
 at once with no lock between them, sized from the store's keys as FASTER's log
 is, until the handles have gone and the writer has left it. So in the `threads`
 workloads its threads write through their own handles, as FASTER's sessions do,
-and in every other workload it is the arm it was. The handles are claimed as
+and in the loads and the scans it is the arm it was. The handles are claimed as
 handles that write, where the threads are given them and outside every clock
 (`Db::writer`, `Engine::thread_writers`): the claim installs the shared table
 and makes it whole, its index and its arena populated, so that a cell times its
@@ -476,11 +488,11 @@ is `supdb-heldnoframes` with the table the one writer's whoever writes, its
 threads taking the writer in turn; and `supdb-heldsharedbig` is the arm whose
 every table is shared, with what a shared table refuses turned off for the
 store's life. `supdb-heldhandle` makes the arm's own updates a write at a time
-through such a handle, with no batch behind a commit, which is the one isolation
-level FASTER has, and never leaves the shared table. All three are for pricing.
+through such a handle, with no batch behind a commit, and never leaves the
+shared table. All three are for pricing.
 
-A burst of its own writer's -- the lag sweep's -- is lent to the upkeep
-thread and never filed by a commit or waited for
+In `supdb-heldnoframes` a burst of its own writer's -- the lag sweep's -- is
+lent to the upkeep thread and never filed by a commit or waited for
 (`Options::held_bursts_lend`, the engine's under this log), so the burst
 cells are the writer's rate, as FASTER's are of a store that files nothing
 and scans nothing, and the scan pass straight after a burst is the one that
@@ -507,7 +519,7 @@ difference on any other axis, and a `faster` that had what its neighbour
 lacked are each refused. So the comparison is over the workloads both arms
 have, the loads, the point reads, the mixes without a scan and the update
 bursts, and a figure of the group is drawn where both have the cell;
-`supdb-heldnoframes` runs the scan workloads, E and the recovery workloads
+`supdb-heldinplace` runs the scan workloads, E and the recovery workloads
 as well, with nothing beside it there and no figure, and what a killed
 process cost it is its `unrecovered_batches`: of a shuffled load, every
 batch no seal's manifest covered, which at a rung that seals nothing is all
@@ -520,7 +532,7 @@ no roster.
 
 The in-core roster's arm of the guarantee is the buffered arm's shape,
 which leaves partitioning a flush to the background; the bounded roster's,
-`supdb-heldpart`, partitions at the flush, as `supdb` does everywhere. That
+`supdb-heldpartinplace`, partitions at the flush, as `supdb` does everywhere. That
 shape pays its shuffled load for its scans. With the partitioning the flush
 is 2.4 to 2.9 s of a shuffled load of 4.1 to 4.5 at three million keys
 under 1.25 GiB, and without it 0.6 to 1.7 of 2.4 to 3.2: `supdb-heldpart`
@@ -541,7 +553,7 @@ and thirteen times the major faults, and the scan after the one-percent
 burst 7.9 and 8.2 million against 0.56 and 0.39 (`bench ab --arms
 supdb-heldpart,supdb-held --size 10000000 --bound 1073741824 --ops-div 10
 --reps 1 --passes load,lag`, and in the other order). So the shuffled load
-under a bound is a price the roster's held arm pays for scans in order
+under a bound is a price the bounded roster's arm pays for scans in order
 under that bound ([Acceptable losses](DESIGN.md#acceptable-losses)).
 
 ## Supdb's durable arms

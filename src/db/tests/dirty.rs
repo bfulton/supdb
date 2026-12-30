@@ -28,7 +28,7 @@ pub(super) enum At {
     /// The same count between what it read and its look at the head again.
     CountRead,
     /// The writer with a write at its key's head, the entry's count and mark
-    /// still those of the write before it (`MemTable::write`, `put_with`).
+    /// still those of the write before it (`MemTable::write`, `put`).
     HeadStored,
     /// The writer with the write's count stored too, and not its log entry
     /// (`MemTable::write`).

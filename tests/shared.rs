@@ -946,14 +946,20 @@ fn a_handle_whose_read_fell_below_the_table_asks_for_the_next_partition_first() 
         got.push(handle_values(&r, &keys[1]));
         let after = after + 1 + u64::from(always);
         asks(after, "the read after the table's");
-        // A read the table's chain leaves to the read below -- an append
-        // over the partition's value -- found a record, and asks nothing
-        // after it.
+        // An append over the partition's value is read below the table too,
+        // and asks for the next.
         assert!(r.append(&keys[3], b"more").unwrap());
         got.push(handle_values(&r, &keys[2]));
         got.push(handle_values(&r, &keys[3]));
         got.push(handle_values(&r, &keys[4]));
-        let after = after + 2 + u64::from(always);
+        let after = after + 3;
+        asks(after, "the read after an append's");
+        // A chain of two is the layered read's, which found a record and asks
+        // nothing after it.
+        assert!(r.append(&keys[3], b"again").unwrap());
+        got.push(handle_values(&r, &keys[3]));
+        got.push(handle_values(&r, &keys[4]));
+        let after = after + 1 + u64::from(always);
         asks(after, "the read after a chain the table does not end");
         drop(r);
         drop(db);
@@ -967,6 +973,17 @@ fn a_handle_whose_read_fell_below_the_table_asks_for_the_next_partition_first() 
     for (i, v) in answers[0][2..].iter().enumerate().take(5) {
         assert!(!v.is_empty(), "key {i} reads back");
     }
+    // The appended key's values, the partition's first: beside one append,
+    // and beside two.
+    let n = answers[0].len();
+    let (one, two) = (&answers[0][n - 4], &answers[0][n - 2]);
+    assert_eq!(
+        one[1..],
+        [b"more".to_vec()],
+        "one append over the partition's"
+    );
+    assert_eq!(two[..2], one[..], "the same, and the second after it");
+    assert_eq!(two[2..], [b"again".to_vec()]);
 }
 
 /// A handle's read-modify-write of a key the shared table has no record of

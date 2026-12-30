@@ -955,7 +955,6 @@ impl Db {
                 .ok_or_else(|| internal("reader table: the engine's slots are taken"))?;
             shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
             let pin_slot = Some(writer_pin);
-            let undo_on = opts.put_in_place && !opts.held_frames;
             let line = SlotLine::of(&shared.readers, None, pin_slot);
             let zmemo = opts.handle_memo(&shared.table_pool.3);
             let r = Reader {
@@ -1056,10 +1055,6 @@ impl Db {
                 puts_in_place: 0,
                 in_place_at: (u64::MAX, u64::MAX),
                 remade_at: 0,
-                undo: Undo {
-                    on: undo_on,
-                    ..Undo::default()
-                },
                 run_seed: None,
                 trim_at_close,
                 direct: None,
@@ -1075,6 +1070,7 @@ impl Db {
                 share_rent: 0,
                 share_seen: 0,
                 share_wrote: false,
+                share_puts: [false; 2],
                 look_dropped: false,
                 max_key_stale: false,
                 max_key_high: false,
@@ -3433,7 +3429,6 @@ impl Db {
         shared.writer_pin.store(writer_pin, AtomicOrdering::Release);
         let pin_slot = Some(writer_pin);
         let line = SlotLine::of(&shared.readers, None, pin_slot);
-        let undo_on = opts.put_in_place && !opts.held_frames;
         let zmemo = opts.handle_memo(&shared.table_pool.3);
         let r = Reader {
             shared,
@@ -3532,10 +3527,6 @@ impl Db {
             puts_in_place: 0,
             in_place_at: (u64::MAX, u64::MAX),
             remade_at: 0,
-            undo: Undo {
-                on: undo_on,
-                ..Undo::default()
-            },
             run_seed: None,
             trim_at_close,
             direct: None,
@@ -3551,6 +3542,7 @@ impl Db {
             share_rent: 0,
             share_seen: 0,
             share_wrote: false,
+            share_puts: [false; 2],
             look_dropped: false,
             max_key_stale: false,
             max_key_high: false,

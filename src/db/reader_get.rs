@@ -2330,7 +2330,8 @@ impl Reader {
     /// records, through the record's address: a shared table promises its
     /// readers no isolation, so its reads honour no mark. A key with no
     /// record there is read below with the live table known not to hold
-    /// it.
+    /// it, and one the table holds an append of alone is read below the same
+    /// way, its value there given last.
     #[cold]
     #[inline(never)]
     pub(super) fn read_shared_records<F: FnMut(&[u8])>(
@@ -2341,10 +2342,19 @@ impl Reader {
     ) -> Result<u64> {
         let pre = self.fall_ask(st, key);
         let mut live_absent = false;
-        match self.read_live_lean(&st.mem, key, &mut f) {
+        let mut buf: LeanFrame = [std::mem::MaybeUninit::uninit(); LEAN_COPY];
+        match self.read_live_lean(&st.mem, key, &mut buf, &mut f) {
             LeanRead::Done(n) => {
                 self.lean_fell.set(false);
                 return Ok(n);
+            }
+            LeanRead::Above(len) => {
+                self.lean_fell.set(true);
+                let n = self.read_below::<_, true>(st, key, true, pre, &mut f)?;
+                // SAFETY: the first `len` bytes of the frame, which the lean
+                // read has written.
+                f(unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, len) });
+                return Ok(n + 1);
             }
             LeanRead::Absent => {
                 live_absent = true;
@@ -2484,9 +2494,10 @@ impl Reader {
         &self,
         mem: &MemTable,
         key: &[u8],
+        buf: &mut LeanFrame,
         f: &mut F,
     ) -> LeanRead {
-        let r = mem.lean_read(mem.hash(key), key, f);
+        let r = mem.lean_read(mem.hash(key), key, buf, f);
         if let LeanRead::Done(_) = r {
             self.lean_ops.set(self.lean_ops.get() + 1);
         }

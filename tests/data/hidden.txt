@@ -117,7 +117,7 @@ Options::ords_behind	internal	called across the crate's modules and by the tests
 Options::out_of_core_installed	arm	supdb-oocz
 Options::point_via_ord	arm	supdb-nocacheordread
 Options::publish_in_background	arm	supdb-ingestinline, supdb-inlinemaint
-Options::put_in_place	arm	supdb-heldinplace
+Options::put_in_place	arm	supdb-heldinplace, supdb-heldpartinplace
 Options::run_spare	arm	supdb-ingestruncreate, supdb-runcreate
 Options::scan_forms_off_counts_built	arm	supdb-formsoffbuilt
 Options::scan_forms_off_unreused	arm	supdb-formson

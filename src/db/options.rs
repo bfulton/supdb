@@ -2068,30 +2068,40 @@ pub struct Options {
     /// log with no frames.
     #[doc(hidden)]
     pub index_populated: bool,
-    /// Under the held log (`SyncPolicy::Explicit`), which promises nothing of
-    /// isolation, a put to a key whose live-table chain is one value over the
-    /// tombstone a put lays down, and whose new value has that value's
-    /// length, overwrites the value's bytes where they lie instead of laying
-    /// down a tombstone and a value after them, as FASTER updates a record in
-    /// its mutable region. The write is still logged, so whatever keeps a
-    /// copy of the key's values reads its chain again, and it is charged to
-    /// the seal's count as the log's entry, the one thing it grows: once a
-    /// few of the log's files have closed behind the table it is sealed,
-    /// whatever it counts. The writer's own reads are the only ones that may
-    /// see the bytes while it writes them. So a put overwrites only while no
-    /// handle the caller made is live (`Db::put_pinned`), and appends beside
-    /// one; a handle is claimed only with nothing staged (`Db::reader`), so
-    /// what it reads was committed and stays as it read it; and the shape
-    /// refuses the engine's threads that read a live table's values beside
-    /// the writer: the block cache and its upkeep thread (`scan_block_cache`,
-    /// `Upkeep::Inline` alone), the run keeper and the kept merge snapshot. A
-    /// batch with such a put holds no copy of the value it overwrote, so a
-    /// commit of it that fails, and a `Db::rollback` of it, makes the live
-    /// table again from the log, as an open's replay makes it
-    /// (`Db::remake_live`). With no frames (`held_frames` off) there is no
-    /// log to make it from, and each overwrite keeps the bytes it wrote over
-    /// for the drop to put back (`Undo`). Off: `supdb-held`'s shape, a put
-    /// appending.
+    /// Under the held log (`SyncPolicy::Explicit`), a put to a key the live
+    /// table holds one put's value of, of the new value's length, overwrites
+    /// that value's bytes where they lie, instead of laying down a tombstone
+    /// and a value after them, as FASTER updates a record in its mutable
+    /// region.
+    ///
+    /// With no frames (`held_frames` off) it is a store of single writes: each
+    /// is seen as it is made, by every reader, and a batch is neither seen
+    /// whole nor dropped whole. The writer's puts then go to the shared table
+    /// (`share_on_write`) as the writes of handles do, from the first of them
+    /// where the live table holds nothing (`Db::put_shares`) and from the
+    /// commit after it elsewhere (`Db::share_look`). A read there finds a
+    /// value in one load fewer than in the one writer's table, and nothing is
+    /// kept for a `Db::rollback`, which drops nothing the table took. Appends
+    /// ask for no such table, so a load keeps the one writer's and its runs of
+    /// ordered ingest, and the writer leaves the shared one once it has put
+    /// nothing for as much work as leaving costs.
+    ///
+    /// With frames a batch is what it is without the option, and the overwrite
+    /// is the one writer's: a put overwrites only while no handle the caller
+    /// made is live (`Db::put_pinned`), and appends beside one; a handle is
+    /// claimed only with nothing staged (`Db::reader`), so what it reads was
+    /// committed and stays as it read it. The write is still logged, so
+    /// whatever keeps a copy of the key's values reads its chain again, and it
+    /// is charged to the seal's count as the log's entry, the one thing it
+    /// grows: once a few of the log's files have closed behind the table it is
+    /// sealed, whatever it counts. The shape refuses the engine's threads that
+    /// read a live table's values beside the writer: the block cache and its
+    /// upkeep thread (`scan_block_cache`, `Upkeep::Inline` alone), the run
+    /// keeper and the kept merge snapshot. A batch with such a put holds no
+    /// copy of the value it overwrote, so a commit of it that fails, and a
+    /// `Db::rollback` of it, makes the live table again from the log, as an
+    /// open's replay makes it (`Db::remake_live`). Off: `supdb-held`'s shape,
+    /// a put appending.
     #[doc(hidden)]
     pub put_in_place: bool,
     /// The live table takes writes from handles on any thread
@@ -2175,7 +2185,7 @@ pub struct Options {
     /// It acts only where a handle's write may go unlogged and nothing
     /// else keeps a copy of a live table's values (`Options::shares`):
     /// `SyncPolicy::Explicit` with `held_frames` off, and
-    /// `put_in_place` and `adaptive_shape` off. Elsewhere, and off, a
+    /// `adaptive_shape` off. Elsewhere, and off, a
     /// handle that writes is refused, as it was: on, the option changes
     /// nothing of a store no handle writes. Off:
     /// `supdb-heldnoshare`, whose threads take the one writer in turn.
@@ -3809,11 +3819,7 @@ impl Options {
     /// and ordered ingest -- are no part of this: they are stood down by
     /// the state (`Reader::sharing`), not refused at the open.
     pub(super) fn shares(&self) -> bool {
-        self.share_on_write
-            && !self.shared_writers
-            && !self.held_frames
-            && !self.put_in_place
-            && !self.adaptive_shape
+        self.share_on_write && !self.shared_writers && !self.held_frames && !self.adaptive_shape
     }
 
     /// The cap a fresh shared live table's values take: `shared_table_bytes`

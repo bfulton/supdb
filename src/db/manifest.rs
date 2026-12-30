@@ -392,12 +392,17 @@ pub(super) fn check_options(opts: &mut Options) -> Result<()> {
     }
     if opts.put_in_place
         && (!matches!(opts.sync, SyncPolicy::Explicit)
-            || opts.scan_block_cache
-            || opts.upkeep != Upkeep::Inline)
+            || opts.held_frames && (opts.scan_block_cache || opts.upkeep != Upkeep::Inline))
     {
         return Err(unsupported(
             "put_in_place overwrites a live table's values under the writer alone: \
              it needs SyncPolicy::Explicit, Upkeep::Inline, and scan_block_cache off",
+        ));
+    }
+    if opts.put_in_place && !opts.held_frames && !opts.shares() {
+        return Err(unsupported(
+            "put_in_place with held_frames off overwrites in a shared table: it needs \
+             share_on_write on, and shared_writers and adaptive_shape off",
         ));
     }
     if opts.shared_writers

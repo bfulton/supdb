@@ -576,7 +576,6 @@ src/db.rs	impl Slab<MemEntry>::fn peek_shared_head	1	untested
 src/db.rs	impl SnapArena::fn block	1	untested
 src/db.rs	impl Snapshot::fn advance	1	untested
 src/db.rs	impl Snapshot::fn run_visible	1	untested
-src/db.rs	impl Undo::fn begin	1	untested
 src/db.rs	impl Wal::fn fail_injected	1	untested
 src/db.rs	impl Wal::fn place_here	1	untested
 src/db.rs	impl Wal::fn recycle	1	untested

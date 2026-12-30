@@ -224,7 +224,7 @@ def written(arm, passes, limit):
         out -= {w for w in out if w.startswith("scan") and w != "scan-lag" or re.match(r"(mix100s?|ycsb1)-E", w)}
     if faster:
         out -= {w for p in ("recover", "multi", "heldout") for w in WRITES[p]}
-    elif arm != "supdb-heldnoframes":
+    elif arm != "supdb-heldinplace":
         out -= set(WRITES["threads-held"])
     return out - set(WRITES["read-cold"]) if limit else out
 
@@ -613,7 +613,7 @@ def stand_in(a):
         return 1 if limit and str(limit) != get("--pass-limit") else 3
     elif a[0] == "long":
         path = get("--row") or os.path.join(get("--out"), "long", "r.json")
-        arms = {"supdb", "lmdb", "rocksdb", "supdb-heldpart"}
+        arms = {"supdb", "lmdb", "rocksdb", "supdb-heldpartinplace"}
         runs = [{"workload": get("--workloads"), "arm": x, "run": i} for x in arms for i in range(3)]
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w") as f:
@@ -722,7 +722,7 @@ def self_test():
     all_ = rows()
     roster = ["supdb", "supdb-nocache", "lmdb", "rocksdb-tuned", "rocksdb-tuned-memtable", "rocksdb-plain",
               "supdb-nosync", "supdb-ingest", "lmdb-nosync-writemap", "rocksdb-tuned-nosync",
-              "rocksdb-tuned-nosync-memtable", "supdb-heldnoframes", "faster"]
+              "rocksdb-tuned-nosync-memtable", "supdb-heldinplace", "faster"]
     # The two halves of a rung are its roster, no arm in both.
     d, o = (arms_of(all_[f"memory-3m-{k}"], roster) for k in ("durable", "others"))
     assert d == roster[:6] and o == roster[6:], (d, o)
@@ -812,7 +812,7 @@ def self_test():
     assert v0(cell, {**cell, "size": 2, "samples": [1.0]}) == ["it has 1 of 3 reps of read of supdb-v0 at 2"]
     # What each arm writes of a plan, as a run of every arm wrote it.
     every = list(WRITES)
-    lacks = lambda a, limit=None: set(written("supdb-heldnoframes", every, None)) - written(a, every, limit)
+    lacks = lambda a, limit=None: set(written("supdb-heldinplace", every, None)) - written(a, every, limit)
     held = set(WRITES["threads-held"])
     no_scan = {"scan", "scan on threads", "scan-mixed", "mix100-E", "mix100s-E", "ycsb1-E"}
     assert lacks("supdb") == lacks("lmdb") == held

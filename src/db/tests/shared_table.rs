@@ -2026,8 +2026,16 @@ fn records_kept(cap: usize) -> MemTable {
 /// The lean read of `k`: what it came to, and the values it gave.
 fn lean(m: &MemTable, k: &[u8]) -> (&'static str, Vec<Vec<u8>>) {
     let mut got = Vec::new();
-    let r = m.lean_read(m.hash(k), k, &mut |v: &[u8]| got.push(v.to_vec()));
+    let mut buf: super::LeanFrame = [std::mem::MaybeUninit::uninit(); LEAN_COPY];
+    let r = m.lean_read(m.hash(k), k, &mut buf, &mut |v: &[u8]| got.push(v.to_vec()));
     let r = match r {
+        LeanRead::Above(len) => {
+            assert_eq!(got.len(), 0, "left for the caller to give");
+            // SAFETY: the bytes the read wrote.
+            let v = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, len) };
+            got.push(v.to_vec());
+            "above"
+        }
         LeanRead::Done(n) => {
             assert_eq!(n as usize, got.len(), "a count of the values it gave");
             "done"
@@ -2046,10 +2054,12 @@ fn lock_of(m: &MemTable, k: &[u8]) -> u32 {
 
 /// The lean read ends a key's read where the live table's chain is one
 /// put's -- its one value -- or one delete's -- none -- in a table that
-/// rewrites and in one that does not, and leaves every other chain, and
-/// every key it has no record of, to the layered read: values appended
-/// with no tombstone under them, a put with an append over it, and in a
-/// table that rewrites, a value longer than the frame's copy.
+/// rewrites and in one that does not. One append's value over nothing it
+/// leaves in the frame, to be given after the older sources'. Every other
+/// chain, and every key it has no record of, it leaves to the layered read:
+/// values appended with no tombstone under them, a put with an append over it,
+/// an append longer than the frame, and in a table that rewrites, a put longer
+/// than it.
 #[test]
 fn a_lean_read_ends_a_read_of_one_put_or_one_delete_and_leaves_the_rest() {
     for m in [rewriting(64 << 20), records_kept(64 << 20)] {
@@ -2071,13 +2081,15 @@ fn a_lean_read_ends_a_read_of_one_put_or_one_delete_and_leaves_the_rest() {
         let long = vec![7u8; LEAN_COPY + 1];
         w(&mut l, 7, SharedWrite::Put(&long));
         w(&mut l, 8, SharedWrite::Append(b"alone"));
+        w(&mut l, 9, SharedWrite::Append(&long));
         assert_eq!(lean(&m, &key(1)), ("done", vec![vec![1u8; 100]]));
         assert_eq!(lean(&m, &key(2)), ("done", vec![]));
         assert_eq!(lean(&m, &key(3)), ("general", vec![]));
         assert_eq!(lean(&m, &key(4)), ("absent", vec![]));
         assert_eq!(lean(&m, &key(5)), ("done", vec![vec![6u8; 60]]));
         assert_eq!(lean(&m, &key(6)), ("general", vec![]));
-        assert_eq!(lean(&m, &key(8)), ("general", vec![]));
+        assert_eq!(lean(&m, &key(8)), ("above", vec![b"alone".to_vec()]));
+        assert_eq!(lean(&m, &key(9)), ("general", vec![]));
         if rewrites {
             assert_eq!(lean(&m, &key(7)), ("general", vec![]));
         } else {
