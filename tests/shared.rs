@@ -70,8 +70,10 @@ fn wait_for_count(count: &std::sync::atomic::AtomicU64, what: &str) {
 
 fn handle_values(r: &supdb::Reader, k: &[u8]) -> Vec<Vec<u8>> {
     let mut got = Vec::new();
-    r.read_all(k, vf(&mut |v| got.push(v.to_vec())))
+    let n = r
+        .read_all(k, vf(&mut |v| got.push(v.to_vec())))
         .unwrap_or_else(|e| panic!("read of {:?}: {e}", String::from_utf8_lossy(k)));
+    assert_eq!(n, got.len() as u64, "the count a read answers with");
     got
 }
 

@@ -4561,7 +4561,7 @@ fn seed_draws(seed: u64, want_cache: bool) -> (Cfg, Rng) {
         // A quarter of them overwrite puts, for which the writer's own ask
         // for the shared table as a handle's writes do.
         let of = pinned().unwrap_or(seed);
-        cfg.in_place = Rng::new(of ^ 0x5AA2_E0D3_0000_0009).chance(25);
+        cfg.in_place = Rng::new(of ^ 0x5AA2_E0D3_0000_000A).chance(25);
     }
     // Under `ZFUZZ_ROLLBACK` a seed whose held log builds no frames puts
     // nothing in place: such a store's puts go to a shared table, which
