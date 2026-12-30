@@ -988,6 +988,16 @@ is near (`Options::scan_cache_copies_fit`).
   supdb,supdb-cacheeighth --reps 2`, at `7310dd0`), and with copies fitted 14-27
   in 11 of 12 against 64-832 (`pair.sh supdb-copiesfitchain supdb` in the same
   shape, at `e57fc5c`).
+- A store is near point reads for as many writes as there were of them, a
+  sixteenth of its keys at the least and two stores' at the most
+  (`PointsNear`). Near for two stores' whatever their number, three hundred
+  thousand of them before a full rewrite of three million keys under 1 GiB kept
+  the records' place from the copies through all of it, and the pass after it ran
+  at a tenth of LMDB's. By their number it runs at 1.98 and 2.08 times LMDB's:
+  `pair.sh supdb lmdb-nordahead 3000000 --bound 1073741824 --passes lag --ops-div
+  10 --reps 6`, at `6ad03f8a6`. After as many point reads as the rewrite writes it
+  runs at 0.23 and 0.37: `--passes read,scan,lag --reps 2` and no `--ops-div`
+  ([open](../ROADMAP.md#cells-a-comparator-wins)).
 
 ### Heads held in memory for partitions left raw
 
@@ -1073,11 +1083,68 @@ RocksDB without the suite's optimisation across its files.
 
 ### Beside FASTER in memory
 
-On one thread the point mixes trail FASTER for three reasons, each found by
-taking it away: the forms filed beside the writer, puts that append, and the get
-itself. At a hundred thousand keys a write of A costs 193 ns in the held arm, 115
-with no block cache and 130 in FASTER. With no cache F's write costs 158 ns, and
-78 when it overwrites in place, against FASTER's 85.
+`supdb-heldnoframes` over `faster` on one thread but where a row says more, in
+the two sittings of each pairing, above one where Supdb is ahead; for a commit's
+p99 it is FASTER's latency over ours:
+
+| | 10,000 keys | 100,000 | 1,000,000 | 3,000,000 |
+|---|---|---|---|---|
+| Ordered load | 4.53, 5.44 | 1.55, 1.41 | 2.48, 2.51 | 2.54, 1.98 |
+| Shuffled load | 2.44, 2.62 | 0.65, 0.67 | 1.05, 1.15 | 1.14, 1.24 |
+| Ordered load, commit p99 | 0.70, 0.74 | 1.27, 1.03 | 1.82, 1.79 | 1.48, 1.30 |
+| Shuffled load, commit p99 | 0.47, 0.53 | 0.30, 0.28 | 0.62, 0.49 | 0.79, 0.62 |
+| Point reads, 1 thread | 1.26, 1.26 | 1.28, 1.37 | 1.07, 1.10 | 0.99, 0.98 |
+| Point reads, 2 threads | 1.19, 1.23 | 1.29, 1.28 | 1.09, 1.16 | 1.02, 0.97 |
+| Point reads, 3 threads | 1.25, 1.37 | 1.26, 1.17 | 0.95, 1.17 | 1.04, 0.93 |
+| Point reads, cold caches | 0.97, 0.97 | 0.73, 0.73 | 0.58, 0.57 | 0.57, 0.57 |
+| Mix A, hot keys adjacent | 0.61, 0.54 | 0.71, 0.67 | 0.86, 0.88 | 0.86, 0.82 |
+| Mix B, hot keys adjacent | 0.61, 0.64 | 0.94, 0.84 | 0.87, 0.90 | 0.86, 0.86 |
+| Mix C, hot keys adjacent | 0.96, 0.95 | 1.14, 1.11 | 1.00, 1.01 | 0.91, 0.92 |
+| Mix D, hot keys adjacent | 0.75, 0.79 | 0.83, 0.75 | 0.93, 0.95 | 0.90, 0.90 |
+| Mix F, hot keys adjacent | 0.53, 0.51 | 0.58, 0.60 | 0.70, 0.72 | 0.64, 0.60 |
+| Mix A | 0.61, 0.63 | 0.74, 0.67 | 0.90, 0.86 | 0.89, 0.87 |
+| Mix B | 0.64, 0.73 | 0.89, 0.82 | 0.83, 0.88 | 0.88, 0.84 |
+| Mix C | 0.90, 0.88 | 0.96, 0.96 | 0.87, 0.88 | 0.86, 0.88 |
+| Mix D | 0.72, 0.77 | 0.84, 0.73 | 0.55, 0.63 | 0.64, 0.69 |
+| Mix F | 0.60, 0.57 | 0.58, 0.53 | 0.67, 0.74 | 0.64, 0.60 |
+
+`bench/scripts/pair.sh supdb-heldnoframes faster SIZE --passes
+load,read,read-threaded,read-cold,mixes,mixes-scrambled`, with `--reps 12`, `10`,
+`4` and `3` from the smallest size to the largest, at `7456ffed6`.
+
+**The size of a page.** FASTER's index and log are on pages of 2 MiB, put there
+from outside it ([its arm](../bench/ARMS.md#supdb-under-fasters-guarantee)).
+Supdb reads files through the page cache, which keeps a file in pages the size of
+the writes that made it, and a run of ordered ingest was written a commit at a
+time. Written in whole pieces of 2 MiB by the thread behind it
+(`Options::held_runs_whole`), against each commit written as it returns, it loads
+at 1.21 to 1.34 times the rate and is read at 1.10 to 1.18, at a hundred thousand
+keys and at a million, and the shuffled load, which writes no run, is level:
+`pair.sh supdb-heldnoframes supdb-heldrunout SIZE --passes load,read`, `--reps 15`
+and `5`, at `6ad03f8a6`.
+
+**A get from cold caches.** A get misses twice in turn, its index slot and then
+its record, and the processor begins the next get's first miss while the last
+one's second is on its way, where all that lies between fits its window. Over
+several partitions it did not, and each get waited for the one before. With the
+partition found in fewer instructions, and its slot asked for as soon as the key's
+word there is known, a get that follows another at once takes 242 and 246 ns at a
+million keys where it took 343 and 353, against FASTER's 200. At three million it
+took 374 and 401 and takes 257 to 272 in seven runs of eight, 353 in the eighth
+(`cold_curve supdb-heldnoframes,faster SIZE 256 100`, its last bucket, at
+`7a941a424` and `7456ffed6`).
+
+The suite's pass writes a key out before each get, which is past the window again,
+and follows the mixes, which leave a live table and pieces over the partitions for
+every get to ask. With nothing before it (`--passes read-cold`, `--reps 10`, `6`
+and `4`) it reads at 0.93 and 0.93 of FASTER's rate at a hundred thousand keys, 0.83
+and 0.87 at a million and 0.83 and 0.79 at three million.
+
+**The mixes.** On one thread the point mixes trail FASTER for three reasons, each
+found by taking it away: the forms filed beside the writer, puts that append, and
+the get itself. At a hundred thousand keys a write of A costs 193 ns in the held
+arm, 115 with no block cache and 130 in FASTER. With no cache F's write costs
+158 ns, and 78 when it overwrites in place, against FASTER's 85.
 `pair.sh SUPDB_MIX_KINDS=1 ARM faster SIZE --passes $ROW`, `--reps 12` at a
 hundred thousand keys and `--reps 8` at three hundred thousand, at `02bab06`.
 

@@ -101,33 +101,55 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   orders, reads no slower than an open that takes the log from the page cache,
   with every refused writeback of `tests/power.rs` still found by the open.
 - **The forms stood down through point operations.** On one thread FASTER leads
-  mixes A and F with adjacent hot keys and scrambled mix D at every size in
-  memory, and the smaller sizes of most others, because the scans' forms are
-  kept current beside every commit. Done when the mixes read level with
+  mixes A, B, D and F at every size in memory, with adjacent hot keys and with
+  scattered ones, F by up to two times, and C where they are scattered or the
+  store holds three million keys: the scans' forms are kept current beside every
+  commit, and a put appends. Done when the mixes read level with
   `supdb-heldinplace` in both orders at 100,000 and 300,000 keys, with E and the
-  scans no slower. Design:
+  scans no slower, and what is left to FASTER after it is named. Design:
   [`docs/measurements.md`](docs/measurements.md#beside-faster-in-memory).
-- **Point reads beside FASTER's from a million keys.** In memory
-  `supdb-heldnoframes` reads points on one to three threads at 0.86 to 0.91 of
-  FASTER's rate at a million keys and 0.79 to 0.81 at three million, and as far
-  behind over random ids. FASTER's index and log are on pages of 2 MiB, which are
-  worth 1.18 to 1.35 times to it at three million keys
-  ([its arm](bench/ARMS.md#supdb-under-fasters-guarantee)); what Supdb's reads
-  pay for small pages in the files it maps is not counted. Done when that is
-  counted, and the reads are level at both sizes.
+- **Point reads from cold caches beside FASTER's.** The suite's pass reads at
+  0.73 of FASTER's rate at a hundred thousand keys and 0.57 from a million on
+  ([measured](docs/measurements.md#beside-faster-in-memory)); from warm caches the
+  two are level there or Supdb ahead. Two parts are known. The pass follows the
+  mixes, whose writes leave a live table and pieces over the partitions, and a
+  store that is then only read never folds them: with no mixes before it the pass
+  reads at 0.79 to 0.87 there. And a mapped file has a page table entry for each
+  4 KiB, where FASTER's index and log are on pages of 2 MiB; what those entries'
+  misses cost is not counted. Candidate for the first: a store folds the pieces
+  its reads keep asking, at a stated cost in bytes written. Done when the second
+  is counted, and the pass reads level at every size.
 - **The one writer's get beside FASTER's.** A get makes three dependent loads
   to a value where the shared table makes two, which is what is left of F's
   loss once the forms stand down. Done when F's gets read level or ahead in
   both orders at 100,000 keys.
 - **The held arm under a bound beside FASTER.** FASTER leads the shuffled load
-  by two to two and a half times, where the ordered load leads it by two; and
-  the full rewrite's burst at ten million keys, most mixes at three million,
-  and the p99 of a read at three million. The load's part is the partitioning
+  by two to three times and the p99 of its commits by five, where the ordered
+  load leads both; the full rewrite's burst at ten million keys; and at three
+  million every mix, F by up to 1.8 times, and point reads by up to a tenth
+  (`bench/scripts/pair.sh supdb-heldpart faster 3000000 --bound 1073741824
+  --ops-div 10 --reps 3 --passes load,read,read-threaded,mixes,mixes-scrambled`,
+  at `7456ffed6`). The load's part is the partitioning
   at the flush, an [acceptable loss](bench/DESIGN.md#acceptable-losses) for
   what it buys; the bursts and the mixes are not decomposed. Done when each
   reads level or ahead under both bounds, or is stated as a price.
 - **The held log's small bursts.** FASTER takes the one-percent burst at
   10,000 keys at twice the rate. Done when it reads level in both orders.
+- **The held log's longest commits.** Loading scattered keys, one commit in a
+  hundred takes the held arm three times as long as FASTER's at 100,000 keys and
+  up to twice at a million and three million; beside the reader of a full
+  rewrite, two to five times at 100,000 and three million. At 100,000 keys the
+  longest are the doublings of the table's index, each inside one commit; a full
+  table's successor begins with half its index, and what is left of the larger
+  sizes' is not named. Done when it is, and each reads level.
+- **Scans after many point reads.** A store reads as near point reads for as many
+  writes as there were of them, and as long as nothing is written. Until then the
+  block cache does not take the records' place, and under 1 GiB at three million
+  keys the pass after a full rewrite with as many point reads before it runs at
+  0.23 and 0.37 of LMDB's
+  ([measured](docs/measurements.md#the-block-caches-budget-grows-into-the-room)).
+  Done when scans count toward it, and that pass reads level, with the point
+  reads after it no slower.
 - **Buffered bursts.** RocksDB without a sync leads all three update bursts at
   nearly every size in memory, by up to 2.7 times. The durable arm's are level or
   ahead but for the burst of one percent at 30,000 keys, a mixed loss. Done when

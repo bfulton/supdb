@@ -404,14 +404,15 @@ pages of 32 MiB at the least, and leaves free what a checkpoint then copies:
 its index and each overflow page in use, which FASTER writes from copies with
 the cache's addresses taken out (`engines::faster_copy`). A bound with no room
 for both logs beside the copies has no such arm, and its row says so: at ten
-million keys 1 GiB has none. Over `faster` at ten million keys under 1 GiB
-it runs mix C at 2.29x and 2.30x where the hot keys are side by side and
-1.24x and 1.27x where they are scattered, and mix B at 1.60x and 1.30x and
-at 1.18x and 1.11x; it runs mix D at 0.77x and 0.78x and at 0.63x and 0.61x,
-reads uniform keys on one thread at 0.93x and 0.87x and loads at 0.84x-0.98x
-(`bench/scripts/pair.sh faster faster-readcache 10000000 --bound 1073741824
+million keys 1 GiB has none. Over `faster` at ten million keys under 1.25 GiB
+it runs mix C at 2.29x and 2.16x where the hot keys are side by side, B at 1.72x
+and 1.78x, A at 1.43x and 1.39x and F at 1.26x and 1.23x, and D, which reads the
+newest keys, at 0.59x and 0.62x. Where the hot keys are scattered it is behind in
+all five, from 0.95x in C to 0.32x in D; uniform keys read at 0.58x to 0.67x on
+one to three threads, and the loads are level
+(`bench/scripts/pair.sh faster faster-readcache 10000000 --bound 1342177280
 --ops-div 10 --passes load,read,read-threaded,mixes,mixes-scrambled --reps
-2`, at `90c9c0a5c`). Each is the worse somewhere, so both stand in the
+2`, at `6ad03f8a6`). Each is the worse somewhere, so both stand in the
 bounded roster. In core no read is of the device, and the two are one.
 
 Both arms are FASTER's released source with no line changed, its memory put on
