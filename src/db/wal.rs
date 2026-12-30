@@ -4311,7 +4311,7 @@ pub(super) fn fence_above<'a>(prev: &[u8], k: &'a [u8]) -> Option<&'a [u8]> {
     fence_len_above(prev, k).map(|n| &k[..n])
 }
 
-/// The first of the fences `words` (`fence_word`) above `key`: the
+/// The first of the fences `words` (`fence_words_of`) above `key`: the
 /// partition whose range holds it, where `words` are the upper fences of
 /// every partition but the last, in order (`State::part_of`).
 ///
@@ -4324,15 +4324,41 @@ pub(super) fn fence_above<'a>(prev: &[u8], k: &'a [u8]) -> Option<&'a [u8]> {
 /// words that tie say the shorter is a prefix of the longer's first
 /// sixteen bytes and the rest of those are zeros, so the length orders
 /// them, and a key past sixteen bytes has the length of a word.
-#[inline(always)]
+///
+/// The words alone are searched, for the fences below the key's word, and
+/// the few that tie with it are walked after: with the length in each step,
+/// a step was twenty-four instructions, and the search the longest stretch
+/// between one read's last miss and the next read's first. A step moves by
+/// arithmetic on what the compare left: a key decides each at random, and
+/// as a branch half of them are guessed wrong. A call of its own: a store of
+/// one partition makes none, and written into every read, its registers were
+/// the reads' own, six instructions of one that never searched.
+#[inline(never)]
 pub(super) fn place_by_words(words: &[(u128, u8)], key: &[u8]) -> usize {
-    let k = fence_word(key);
-    words.partition_point(|&w| w <= k)
+    debug_assert!(
+        (words.len() + 1).is_power_of_two(),
+        "the words are not filled up to halve evenly (`fence_words_of`)"
+    );
+    let (k, n) = fence_word(key);
+    let steps = (words.len() + 1).trailing_zeros();
+    let mut at = 0;
+    for step in (0..steps).rev() {
+        // SAFETY: `at` is a sum of powers of two above `1 << step` and
+        // below `1 << steps`, each at most once, so the index is at most
+        // `(1 << steps) - 2`; and `1 << steps`, which divides the length
+        // plus one, is no more than that.
+        let h = unsafe { words.get_unchecked(at + (1 << step) - 1) }.0;
+        at += usize::from(h < k) << step;
+    }
+    while words.get(at).is_some_and(|&(h, hn)| h == k && hn <= n) {
+        at += 1;
+    }
+    at
 }
 
-/// The partition of `np` that holds `key`: by `words` where they are the
-/// upper fences of all but the last (`fence_words_of`), else by `bytes`,
-/// the search of the fences' bytes.
+/// The partition of `np`, more than one, that holds `key`: by `words`
+/// (`fence_words_of`) where the state has them, else by `bytes`, the search
+/// of the fences' bytes.
 #[inline(always)]
 pub(super) fn part_by(
     words: Option<&[(u128, u8)]>,
@@ -4341,22 +4367,36 @@ pub(super) fn part_by(
     bytes: impl FnOnce() -> usize,
 ) -> usize {
     match words {
-        Some(w) if w.len() + 1 == np => place_by_words(w, key),
+        Some(w) if !w.is_empty() => {
+            debug_assert_eq!(
+                w.len() + 1,
+                np.next_power_of_two(),
+                "the words are another state's"
+            );
+            place_by_words(w, key)
+        }
         _ => bytes(),
     }
 }
 
+/// What stands after the last fence in `fence_words_of`, above every key:
+/// a key's word is below it, or ties with it and is shorter.
+pub(super) const FENCE_NONE: (u128, u8) = (u128::MAX, u8::MAX);
+
 /// The upper fences `his` of a state's partitions but the last as words
-/// (`fence_word`), in order; empty where one is longer than a word or
-/// missing, which no store a writer made names, and a name decoded from a
-/// file can (`unhex`).
+/// (`fence_word`), in order, and `FENCE_NONE` after them to one short of a
+/// power of two, which `place_by_words` halves evenly; empty where one is
+/// longer than a word or missing, which no store a writer made names, and
+/// a name decoded from a file can (`unhex`).
 pub(super) fn fence_words_of<'a>(
     his: impl Iterator<Item = Option<&'a [u8]>>,
 ) -> std::sync::Arc<[(u128, u8)]> {
     let words: Option<Vec<(u128, u8)>> = his
         .map(|h| h.filter(|h| h.len() <= 16).map(fence_word))
         .collect();
-    words.unwrap_or_default().into()
+    let mut words = words.unwrap_or_default();
+    words.resize((words.len() + 1).next_power_of_two() - 1, FENCE_NONE);
+    words.into()
 }
 
 /// See `place_by_words`.

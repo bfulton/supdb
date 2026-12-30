@@ -1498,8 +1498,16 @@ pub(super) fn resolve_fences(parts: &[Fence], pieces: &[Fence], given: &[Fence])
 mod fence_words {
     use super::*;
 
+    /// The words of `fences`, as a state's are made.
+    fn words(fences: &[&[u8]]) -> std::sync::Arc<[(u128, u8)]> {
+        let w = fence_words_of(fences.iter().map(|&h| Some(h)));
+        assert_eq!(w.len() + 1, (fences.len() + 1).next_power_of_two());
+        w
+    }
+
     /// The search by the fences' words places every key where the search
-    /// by their bytes does: random sorted fences of up to sixteen bytes,
+    /// by their bytes does: random sorted fences of up to sixteen bytes, as
+    /// many as take the search from no step to five,
     /// over an alphabet of zeros, ones and the bytes at the ends, so that
     /// prefixes, padding and ties are common, and keys of up to twenty
     /// bytes, the fences themselves and each fence with a zero after it
@@ -1521,7 +1529,7 @@ mod fence_words {
         };
         let mut placed = 0usize;
         for _ in 0..400 {
-            let nf = (next() % 9) as usize;
+            let nf = (next() % 20) as usize;
             let mut fences: Vec<Vec<u8>> = (0..nf)
                 .map(|_| {
                     let n = 1 + next() % 16;
@@ -1530,7 +1538,7 @@ mod fence_words {
                 .collect();
             fences.sort();
             fences.dedup();
-            let words: Vec<(u128, u8)> = fences.iter().map(|h| fence_word(h)).collect();
+            let words = words(&fences.iter().map(Vec::as_slice).collect::<Vec<_>>());
             let mut keys: Vec<Vec<u8>> = (0..40)
                 .map(|_| {
                     let n = next() % 21;
@@ -1560,9 +1568,45 @@ mod fence_words {
         assert!(placed > 0, "every key placed below every fence");
     }
 
+    /// Every count of fences to a few past a power of two, each fence and
+    /// what stands on either side of it placed, and the greatest key there
+    /// is placed after the last fence and no further: what fills the words
+    /// up is above every key, one that ties with it included.
+    #[test]
+    fn the_words_are_filled_up_with_what_no_key_reaches() {
+        for n in 0..70u8 {
+            let mut fences: Vec<[u8; 2]> = (0..n).map(|i| [i, 1]).collect();
+            for last in [[n, 1], [0xff, 0xff]] {
+                fences.truncate(n.into());
+                fences.push(last);
+                let w = words(&fences.iter().map(|h| &h[..]).collect::<Vec<_>>());
+                for (i, h) in fences.iter().enumerate() {
+                    assert_eq!(place_by_words(&w, h), i + 1, "{h:?} of {n}");
+                    assert_eq!(place_by_words(&w, &[h[0], 0]), i, "below {h:?} of {n}");
+                }
+                for len in [2, 15, 16, 17, 20] {
+                    assert_eq!(
+                        place_by_words(&w, &[0xff; 20][..len]),
+                        fences.len(),
+                        "{len} of {n}"
+                    );
+                }
+            }
+        }
+        let top = [0xffu8; 16];
+        let w = words(&[b"a", &top]);
+        assert_eq!(w.len(), 3);
+        assert_eq!(
+            place_by_words(&w, &top[..15]),
+            1,
+            "below the greatest fence"
+        );
+        assert_eq!(place_by_words(&w, &top), 2, "the greatest fence itself");
+        assert_eq!(place_by_words(&w, &[0xff; 20]), 2, "past it");
+    }
+
     /// A fence longer than a word leaves the state no words, and a state
-    /// with none, or with words that are not every partition's but the
-    /// last's, searches the fences' bytes.
+    /// with none searches the fences' bytes.
     #[test]
     fn a_fence_past_a_word_leaves_the_search_to_the_bytes() {
         let long = [7u8; 17];
@@ -1571,14 +1615,9 @@ mod fence_words {
         let w = fence_words_of([Some(&b"b"[..]), None].into_iter());
         assert!(w.is_empty(), "a partition before the last with no fence");
         let w = fence_words_of([Some(&b"b"[..]), Some(&b"d"[..])].into_iter());
-        assert_eq!(w.len(), 2);
+        assert_eq!(w.len(), 3);
         assert_eq!(part_by(Some(&w), 3, b"c", || 99), 1, "by the words");
         assert_eq!(part_by(Some(&[]), 3, b"c", || 99), 99, "no words");
-        assert_eq!(
-            part_by(Some(&w[..1]), 3, b"c", || 99),
-            99,
-            "not every fence"
-        );
         assert_eq!(part_by(None, 3, b"c", || 99), 99, "words not asked for");
     }
 
@@ -1588,34 +1627,30 @@ mod fence_words {
     #[test]
     fn a_tie_of_the_words_is_ordered_by_length() {
         let h = b"ab".as_slice();
+        assert_eq!(place_by_words(&words(&[h]), b"ab"), 1, "the fence itself");
         assert_eq!(
-            place_by_words(&[fence_word(h)], b"ab"),
-            1,
-            "the fence itself"
-        );
-        assert_eq!(
-            place_by_words(&[fence_word(h)], b"ab\0"),
+            place_by_words(&words(&[h]), b"ab\0"),
             1,
             "the fence and a zero"
         );
         assert_eq!(
-            place_by_words(&[fence_word(h)], b"a"),
+            place_by_words(&words(&[h]), b"a"),
             0,
             "a prefix of the fence"
         );
         assert_eq!(
-            place_by_words(&[fence_word(b"a\0")], b"a"),
+            place_by_words(&words(&[b"a\0"]), b"a"),
             0,
             "the fence less its zero"
         );
         let long = [b'a'; 20];
         assert_eq!(
-            place_by_words(&[fence_word(&long[..16])], &long),
+            place_by_words(&words(&[&long[..16]]), &long),
             1,
             "a key past a word"
         );
         assert_eq!(
-            place_by_words(&[fence_word(&long[..16])], &long[..15]),
+            place_by_words(&words(&[&long[..16]]), &long[..15]),
             0,
             "one short of it"
         );

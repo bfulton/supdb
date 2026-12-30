@@ -2843,11 +2843,6 @@ impl Reader {
         if self.opts.zpages != ZPages::Off && self.z_on() {
             return None;
         }
-        // The key's word, which the live table and the partition both take.
-        let kw = match pre {
-            Some(fell) => fell.kw,
-            None => KeyWord::of(&mem.head.seed, key),
-        };
         // The live table over the partition: the key's chain there read
         // once, newest first to its newest tombstone, which masks the
         // partition; then the partition where none does, and the chain's
@@ -2856,6 +2851,10 @@ impl Reader {
         let (n, tomb) = if absent || mem.is_empty() {
             (0, false)
         } else {
+            let kw = match pre {
+                Some(fell) => fell.kw,
+                None => KeyWord::of(&mem.head.seed, key),
+            };
             match mem.get_with(mem.hash_with(key, kw), key, self.len_bound.get()) {
                 Some(e) => mem.live_offs_small(e, self.wm(), &mut offs)?,
                 None => (0, false),
@@ -2868,6 +2867,19 @@ impl Reader {
                 None => (st.part_of(key), None),
             };
             if let Some(seg) = segs.get(at) {
+                // The slot asked for as soon as its word is known, some
+                // seventy instructions before the lookup loads it: a read
+                // that follows another at once has its first miss under way
+                // beside the other's last only where the processor's window
+                // holds everything between the two.
+                let part_word = match part_word {
+                    None => {
+                        let w = seg.word(key);
+                        seg.prefetch_slot(w);
+                        Some(w)
+                    }
+                    had => had,
+                };
                 match seg
                     .raw()
                     .read_all_fixed_hashed(key, self.placed_word(seg, key, part_word), f)

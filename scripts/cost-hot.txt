@@ -1596,3 +1596,31 @@ scan_at_probe::scans
 +load_durable,load_buffered,commit_buffered: supdb::db::AlignedWriter::stream_hash 0.0324
 +commit_durable: supdb::db::AlignedWriter::stream_hash 0.0324 adds
 +merge: supdb::db::AlignedWriter::stream_hash 0.0152
+# A point read of a store at rest takes the live table's word for its key only
+# where that table holds something, twenty-four instructions less, and asks for
+# its partition's slot as soon as the key's word there is known, four more. A
+# shared table's read is level: one instruction moved from it to its caller.
++read: supdb_bench::engines::supdb_get 4
++shared_read,shared_read_mixed: shared_copy::reads 1
++shared_read_scanned: shared_copy::reads_scanned 1
+# `Reader::rmw`, whose source is as it was, takes in the read below the table,
+# which that change is to: laid out around it, 1% of an operation whose values
+# change their length.
++shared_rmw_resized: supdb::db::Reader::rmw 14 adds
+# A commit counts what it wrote toward the point reads that came before it
+# (`PointsNear`), sixteen instructions, and holds a run's bytes for whole pieces
+# where the policy lets it (`Options::held_runs_whole`), eight to eleven.
++load_durable,load_buffered,commit_durable,commit_buffered: supdb::db::Db::note_read_mode 0.0161
++land: supdb::db::Db::note_read_mode 0.0013
++commit_durable: supdb::db::Db::commit_direct 0.0084 adds
++load_buffered,commit_buffered: supdb::db::Db::commit_direct 0.011 adds
++commit_durable: supdb::db::AlignedWriter::landed 0.0058 adds
++commit_buffered: supdb::db::AlignedWriter::landed 0.0085 adds
++commit_durable: supdb::db::AlignedWriter::stream_flush 0.0064 adds
++seal: supdb::db::AlignedWriter::write_buf_with 0.001 adds
+# A full table's successor is given half its index as it is made, and a publish
+# fills its fences' words up to one short of a power of two.
++land: supdb::db::Db::commit 0.001 adds
++land: supdb::db::MemTable::index_ahead 0.0052
++land: supdb::db::State::placing 0.0016
++land_many: supdb::db::State::placing 0.0395
