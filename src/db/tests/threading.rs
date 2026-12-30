@@ -379,6 +379,87 @@ fn a_forked_childs_segment_writer_waits_for_no_helper() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store whose run's helper has pieces to write (`Options::held_runs_whole`),
+/// in a child its process forked: each call that would wait for one is refused,
+/// and the drop waits for none. The parent's goes on, and holds every commit.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_childs_store_waits_for_no_piece_of_a_run() {
+    let d = crate::scratch::path("fork-behind");
+    let _ = std::fs::remove_dir_all(&d);
+    let fault = std::sync::Arc::new(super::HelperFault::default());
+    fault.hold_writes(true);
+    let mut opts = super::Options {
+        sync: super::SyncPolicy::Explicit,
+        ..Default::default()
+    };
+    opts.segment.helper_fault = Some(fault.clone());
+    let mut db = super::Db::create(&d, opts).unwrap();
+    let mut n = 0u64;
+    let mut commit = |db: &mut super::Db| {
+        for _ in 0..500 {
+            db.put(&n.to_be_bytes(), &[7; 100]);
+            n += 1;
+        }
+        db.commit()
+    };
+    while db
+        .run_written_and_held()
+        .is_none_or(|(w, h)| w + h < 5 << 20)
+    {
+        commit(&mut db).unwrap();
+    }
+    let shared = db.direct.as_ref().unwrap().w.0.out.helper.as_ref();
+    let shared = shared.expect("premise: a helper").shared.clone();
+    assert!(
+        shared.asked.load(super::AtomicOrdering::Relaxed)
+            > shared.landed.load(super::AtomicOrdering::Relaxed),
+        "premise: pieces it has not written"
+    );
+    for end in ["a commit", "a sync", "a flush", "a drop"] {
+        // Held at the fork, as the thread holds it at each piece.
+        let refused = shared.refused.lock().unwrap();
+        // SAFETY: the child ends its copy of the store and itself, or its
+        // alarm ends it.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            // SAFETY: calls with no memory of this process's in them, and the
+            // one use of the child's copy.
+            unsafe {
+                libc::alarm(10);
+                let mut db = std::mem::ManuallyDrop::new(std::ptr::read(&db));
+                let bad = match end {
+                    "a commit" => (0..100).all(|_| commit(&mut db).is_ok()),
+                    "a sync" => db.sync().is_ok(),
+                    "a flush" => db.flush().is_ok(),
+                    _ => {
+                        std::mem::ManuallyDrop::drop(&mut db);
+                        false
+                    }
+                };
+                libc::_exit(i32::from(bad));
+            }
+        }
+        drop(refused);
+        let mut status = 0;
+        // SAFETY: this test's own child, waited for once.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0, "{end}: 14 is the child's alarm");
+    }
+    fault.hold_writes(false);
+    db.close().unwrap();
+    let db = super::Db::open(&d, super::Options::default()).unwrap();
+    let mut held = 0u64;
+    db.scan(b"", usize::MAX, |key, _| {
+        assert_eq!(key, held.to_be_bytes());
+        held += 1;
+    })
+    .unwrap();
+    assert_eq!(held, n, "every commit of the parent's");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// The store's writer key, and the proof it lends, are one each: the
 /// compiler refuses a copy, a clone or a default of either, which is
 /// what keeps a table's writer-only state to the one thread that holds

@@ -366,13 +366,8 @@ impl AlignedWriter {
     /// over it wrote its last page to the device once for the hint and
     /// again when the index behind it dirtied the page.
     pub(super) fn stream_flush(&mut self, all: bool) -> std::io::Result<()> {
-        if self.behind > 0 {
-            if self.forks != forked::forks_now() {
-                return Err(forked::refusal());
-            }
-            if self.left_behind(all) {
-                return Ok(());
-            }
+        if self.behind > 0 && self.left_behind(all) {
+            return Ok(());
         }
         let held = self.stream_held() as u64;
         let piece = self.piece;
@@ -1754,11 +1749,6 @@ impl WriterHelper {
                 }
                 s.answered(r.map(|_| ()), seams);
                 s.taken.fetch_max(taken + back, AtomicOrdering::AcqRel);
-                continue;
-            }
-            // Asked since the write above, and no turn's to leave to the next
-            // wake, which was this one's.
-            if s.owes_write() {
                 continue;
             }
             if stop {
@@ -5577,6 +5567,8 @@ pub struct HelperFault {
     pub(super) refused: AtomicU64,
     pub(super) writes: AtomicU64,
     pub(super) hold_write: std::sync::atomic::AtomicBool,
+    pub(super) pieces: AtomicU64,
+    pub(super) die: std::sync::atomic::AtomicBool,
     pub(super) waits: AtomicU64,
     pub(super) failed: AtomicU64,
     pub(super) after_stop: std::sync::atomic::AtomicBool,
@@ -5698,6 +5690,17 @@ impl HelperFault {
         self.hold_write.store(on, AtomicOrdering::Release);
     }
 
+    /// The writes of a run's pieces a helper came to, a refused one among them.
+    pub fn pieces(&self) -> u64 {
+        self.pieces.load(AtomicOrdering::Acquire)
+    }
+
+    /// The helper's thread ends in a panic at the next piece it comes to
+    /// write.
+    pub fn die_at_write(&self) {
+        self.die.store(true, AtomicOrdering::Release);
+    }
+
     /// How often a writer came to wait for a piece its helper had not written.
     pub fn waits(&self) -> u64 {
         self.waits.load(AtomicOrdering::Acquire)
@@ -5709,6 +5712,10 @@ impl HelperFault {
 
     pub(super) fn refuses_write(&self) -> bool {
         Self::wait(&self.hold_write, false);
+        self.pieces.fetch_add(1, AtomicOrdering::AcqRel);
+        if self.die.load(AtomicOrdering::Acquire) {
+            panic!("a test's panic of the helper");
+        }
         let one = |n: u64| n.checked_sub(1);
         let (set, get) = (AtomicOrdering::AcqRel, AtomicOrdering::Acquire);
         self.writes.try_update(set, get, one).is_ok()
@@ -6217,11 +6224,12 @@ impl PieceWriter {
 
     /// A run whose whole pieces its helper writes, `most` bytes of them
     /// waiting for it at the most (`AlignedWriter::behind`). Answers whether
-    /// it does: not where the options ask for no helper, nor to a file of a
-    /// store's data file, which takes no page of its own.
+    /// it does: not where the options ask for no helper. Its file is one of the
+    /// directory's, whose pages are its own, in a store of one file too.
     pub(super) fn set_behind(&mut self, most: u64) -> bool {
         let out = &mut self.0.out;
-        if out.ahead > 0 && !out.file.is_placed() {
+        debug_assert!(!out.file.is_placed(), "a run in the store's data file");
+        if out.ahead > 0 {
             out.behind = most;
         }
         out.behind > 0

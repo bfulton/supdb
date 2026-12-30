@@ -424,9 +424,10 @@ fn behind_held(db: &Db, what: &str) -> u64 {
 
 /// The whole pieces of a held run are its helper's to write: no commit waits
 /// for one, a `sync` waits for every one asked for, and each is on the file as
-/// the writer would have written it. One the helper is refused is written by
-/// the writer from there on, and so is every one where the helper's thread is
-/// refused, and nothing is answered of either.
+/// the writer would have written it, by a write of its own. One the helper is
+/// refused is written by the writer from there on, and so is every one where the
+/// helper's thread is refused, or ends in a panic, and nothing is answered of
+/// any.
 #[test]
 fn a_held_runs_pieces_are_written_behind_its_commits() {
     const PIECE: u64 = HELD_RUN_PIECE as u64;
@@ -434,13 +435,16 @@ fn a_held_runs_pieces_are_written_behind_its_commits() {
         crate::bytes::processors() > 1,
         "premise: a processor for each"
     );
-    for (tag, refuse) in [("held", 0), ("first", 1), ("thread", u64::MAX)] {
+    for (tag, refuse) in [("held", 0), ("first", 1), ("ends", 0), ("thread", u64::MAX)] {
         let dir = fresh(&format!("run-behind-{tag}"));
         let fault = std::sync::Arc::new(HelperFault::default());
         fault.hold_writes(true);
         match refuse {
             u64::MAX => fault.refuse_thread(true),
             n => fault.refuse_writes(n),
+        }
+        if tag == "ends" {
+            fault.die_at_write();
         }
         let opts = behind_opts(&fault, 64 << 20);
         let mut db = Db::create(&dir, opts.clone()).unwrap();
@@ -458,20 +462,30 @@ fn a_held_runs_pieces_are_written_behind_its_commits() {
         assert_eq!(behind_held(&db, tag), n, "{tag}: read as they wait");
         assert_eq!(fault.waits(), 0, "{tag}: a commit waited");
         fault.hold_writes(false);
+        if tag == "ends" {
+            let h = db.direct.as_ref().unwrap().w.0.out.helper.as_ref();
+            let h = h.expect("premise: a helper");
+            let thread = h.thread.as_ref().unwrap();
+            crate::bytes::wait_for("the helper's thread to end", || thread.is_finished());
+            // Told here where it was not, or the writer would wait for good.
+            let told = std::mem::replace(&mut *h.shared.refused.lock().unwrap(), true);
+            assert!(told, "its writer is not told that it writes no more");
+        }
         let (written, held) = db.run_pieces_written().unwrap();
-        if refuse != 1 {
-            assert_eq!(written, 4 * PIECE, "{tag}");
-        } else {
+        if refuse == 1 || tag == "ends" {
             // Its pieces are the writer's, which writes them at its next.
             assert!(
                 written < PIECE && held > 4 * PIECE,
                 "{tag}: {written}, {held}"
             );
             assert_eq!(fault.writes_to_refuse(), 0, "{tag}: premise");
-            fault.refuse_writes(1);
             behind_commits(&mut db, &mut n, 5 * PIECE);
             assert_eq!(db.run_written_and_held().unwrap().0, 5 * PIECE, "{tag}");
-            assert_eq!(fault.writes_to_refuse(), 1, "{tag}: the helper wrote on");
+            assert_eq!(fault.pieces(), 1, "{tag}: the helper wrote on");
+        } else {
+            assert_eq!(written, 4 * PIECE, "{tag}");
+            let by_helper = if refuse == 0 { 4 } else { 0 };
+            assert_eq!(fault.pieces(), by_helper, "{tag}: a write a piece");
         }
         db.sync().unwrap();
         assert_eq!(
