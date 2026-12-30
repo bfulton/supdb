@@ -445,3 +445,81 @@ fn a_piece_refuses_anothers_word() {
         "the refusal's words: {said}"
     );
 }
+
+/// A point read finds its own partition among as many as a store has, from one
+/// to twelve: every key, the keys between two and past each fence, and those
+/// below the first and past the last, with nothing of the key in the live
+/// table, a record of it and a tombstone.
+#[test]
+fn a_point_read_finds_its_partition_among_any_number() {
+    let dir = crate::scratch::path("searched-parts");
+    let mut counts = Vec::new();
+    for keys in [100u32, 700, 1_300, 2_000, 2_700, 3_300, 4_000, 4_700, 5_400] {
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Options {
+            partition_bytes: Some(64 << 10),
+            publish_in_background: false,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        let value = |k: u32| format!("{k:0100}").into_bytes();
+        // Every third number is a key's.
+        for k in 0..keys {
+            db.put(&key(3 * k), &value(3 * k));
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        let fences: Vec<Vec<u8>> = {
+            let _op = db.op();
+            let st = db.state();
+            assert_eq!(st.fence_words.len() + 1, st.parts, "a word for each fence");
+            assert_eq!(st.parts, st.segs.len(), "no piece over the partitions");
+            let his = st.segs.iter().filter_map(|s| s.hi.clone());
+            his.map(|h| h.to_vec()).collect()
+        };
+        counts.push(fences.len() + 1);
+        let read = |db: &Db, k: &[u8]| {
+            let mut got = Vec::new();
+            let n = db.read_all(k, |v| got.push(v.to_vec())).unwrap();
+            assert_eq!(n, got.len() as u64);
+            got
+        };
+        let check = |db: &Db, of: &dyn Fn(u32) -> Vec<Vec<u8>>| {
+            for k in 0..3 * keys + 2 {
+                assert_eq!(read(db, &key(k)), of(k), "{k} of {} fences", fences.len());
+            }
+            for h in &fences {
+                // No key is a fence, or a byte either side of one, but what
+                // the numbers above are.
+                let mut past = h.clone();
+                past.push(0);
+                assert!(read(db, &past).is_empty(), "{past:?}");
+            }
+            for k in [&b""[..], b"a", b"key-", b"key-9", b"z", &[0xff; 20]] {
+                assert!(read(db, k).is_empty(), "{k:?}");
+            }
+        };
+        let there = |k: u32| k.is_multiple_of(3) && k < 3 * keys;
+        check(&db, &|k| there(k).then(|| value(k)).into_iter().collect());
+        // The live table over the partitions: a tombstone of every fifth
+        // number, a record more of every seventh.
+        for k in (0..3 * keys).step_by(5) {
+            db.delete(&key(k));
+        }
+        for k in (0..3 * keys).step_by(7) {
+            db.append(&key(k), b"live");
+        }
+        db.commit().unwrap();
+        check(&db, &|k| {
+            let old = (there(k) && !k.is_multiple_of(5)).then(|| value(k));
+            let new = (k.is_multiple_of(7) && k < 3 * keys).then(|| b"live".to_vec());
+            old.into_iter().chain(new).collect()
+        });
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        counts[0] == 1 && counts[1..3].iter().all(|n| (2..4).contains(n)) && counts[8] > 8,
+        "premise: {counts:?} partitions"
+    );
+}
