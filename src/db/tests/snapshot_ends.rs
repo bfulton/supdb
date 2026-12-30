@@ -2716,6 +2716,23 @@ fn swept<T>(sh: &Shared, list: &RetireList<T>) {
     });
 }
 
+/// What `of` says of every item of `list`, taken whole: where a sweep has it
+/// the walk finds less than the list counts, and is made again. Work that is
+/// settled says nothing of the sweep its thread makes after it. Taken only
+/// where it stands, since a walk ends in an ask that a sweep under way answers
+/// by taking the list again.
+fn walked<T, R>(sh: &Shared, list: &RetireList<T>, mut of: impl FnMut(&T) -> R) -> Vec<R> {
+    let mut got = Vec::new();
+    crate::bytes::wait_for("the list in no other hands", || {
+        got.clear();
+        if list.stands() {
+            list.census(&sh.readers, |t| got.push(of(t)));
+        }
+        got.len() >= list.len()
+    });
+    got
+}
+
 /// The forms states handed over that are not freed yet.
 fn states_forms_waiting(sh: &Shared) -> usize {
     let mut n = 0;
@@ -3571,15 +3588,7 @@ fn a_settle_waits_for_a_list_in_other_hands() {
     let sh = db.shared.clone();
     let r = db.reader().unwrap();
     r.snapshot();
-    let slept = sh.idle.sleeps.load(AtomicOrdering::Relaxed)
-        + sh.idle.clock_sleeps.load(AtomicOrdering::Relaxed);
     rewrite_much(&mut db, 2);
-    // In the list, and in nobody's hands but the test's below.
-    crate::bytes::wait_for("the segment work's quiet", || {
-        sh.idle.sleeps.load(AtomicOrdering::Relaxed)
-            + sh.idle.clock_sleeps.load(AtomicOrdering::Relaxed)
-            > slept
-    });
     let found = || sh.retired.found_taken.load(AtomicOrdering::Relaxed);
     let go = std::sync::atomic::AtomicBool::new(false);
     let done = std::sync::atomic::AtomicBool::new(false);
@@ -3591,20 +3600,24 @@ fn a_settle_waits_for_a_list_in_other_hands() {
             done.store(true, AtomicOrdering::Release);
         });
         let (mut looked, mut early) = (false, false);
-        sh.retired.census(&sh.readers, |_| {
-            if !std::mem::replace(&mut looked, true) {
-                r.release();
-                let before = found();
-                go.store(true, AtomicOrdering::Release);
-                crate::bytes::wait_for("the settle's sweeps", || {
-                    is(&done) || found() > before + 20
+        // The snapshot's state is in the list, or in the hands of the
+        // segment work's sweep, which puts it back.
+        crate::bytes::wait_for("the snapshot's state in the list", || {
+            if sh.retired.stands() {
+                sh.retired.census(&sh.readers, |_| {
+                    if !std::mem::replace(&mut looked, true) {
+                        r.release();
+                        let before = found();
+                        go.store(true, AtomicOrdering::Release);
+                        crate::bytes::wait_for("the settle's sweeps", || {
+                            is(&done) || found() > before + 20
+                        });
+                        early = is(&done);
+                    }
                 });
-                early = is(&done);
             }
+            looked
         });
-        // Where the test took no list, so that the settle ends.
-        go.store(true, AtomicOrdering::Release);
-        assert!(looked, "premise: the snapshot's state in the list");
         assert!(!early, "returned over a list it did not see");
         crate::bytes::wait_for("the settle", || is(&done));
     });
@@ -4122,7 +4135,7 @@ fn what_waiting_states_share_is_counted_once() {
     let lists = || sh.retired.len();
     assert!(lists() > 3, "premise: held by the pin");
     let mut left = std::collections::HashMap::new();
-    sh.retired.census(&sh.readers, |st| {
+    walked(&sh, &sh.retired, |st| {
         let segs = st.segs.iter();
         for s in segs.filter(|s| s.left.load(AtomicOrdering::Relaxed)) {
             left.insert(s.blob.id(), s.file_bytes() as usize);
@@ -4169,11 +4182,12 @@ fn forms_carried_to_the_next_state_wait_with_it() {
     db.commit().unwrap();
     db.seal().unwrap();
     db.settle_work().unwrap();
-    let (mut had, mut carried) = (0, 0);
-    sh.retired.census(&sh.readers, |st| {
-        had += st.forms_bytes.load(AtomicOrdering::Relaxed);
-        carried += st.forms_carried.load(AtomicOrdering::Relaxed);
+    let of = |n: &AtomicUsize| n.load(AtomicOrdering::Relaxed);
+    let forms = walked(&sh, &sh.retired, |st| {
+        (of(&st.forms_bytes), of(&st.forms_carried))
     });
+    let had = forms.iter().map(|f| f.0).sum::<usize>();
+    let carried = forms.iter().map(|f| f.1).sum::<usize>();
     assert!(carried > 2 << 20, "premise: {carried} bytes carried");
     assert!(had > carried + (2 << 20), "premise: not all of {had}");
     sh.readers.unpin(slot);
@@ -4290,10 +4304,9 @@ fn forms_a_lost_landing_carried_are_counted_where_they_stay() {
     db.seal().unwrap();
     db.hold_landing_swap(false);
     db.settle_work().unwrap();
-    let mut alone = Vec::new();
-    sh.retired.census(&sh.readers, |st| {
+    let mut alone = walked(&sh, &sh.retired, |st| {
         let forms = st.forms_bytes.load(AtomicOrdering::Relaxed);
-        alone.push(forms - st.forms_carried.load(AtomicOrdering::Relaxed));
+        forms - st.forms_carried.load(AtomicOrdering::Relaxed)
     });
     alone.retain(|&n| n > 0);
     assert_eq!(alone, [had], "the state the landing read, and no other");

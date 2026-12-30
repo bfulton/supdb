@@ -3071,6 +3071,13 @@ impl<T> RetireList<T> {
         self.len.load(AtomicOrdering::SeqCst)
     }
 
+    /// Whether the list holds an item, and no sweep has it: for a test that is
+    /// to take it, which asks for no sweep by looking.
+    #[cfg(test)]
+    pub(super) fn stands(&self) -> bool {
+        !self.head.load(AtomicOrdering::Acquire).is_null()
+    }
+
     /// `f` on every item, those handed over to be freed among them, for
     /// `Reader::memory_census`: the list is taken
     /// as a sweep takes it, walked, and put back whole, so a sweep or a

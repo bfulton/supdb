@@ -1086,9 +1086,11 @@ mod points_near_tests {
     #[test]
     fn a_store_is_near_point_reads_for_as_many_writes_as_there_were() {
         const KEYS: u64 = 16_000;
-        // The writes, a hundred a commit, until the store reads as far.
+        // The writes, a hundred a commit, until the store reads as far:
+        // two stores' at the most.
         let writes = |n: &mut PointsNear, mine, handles| {
-            (1..).find(|_| !n.step(mine, handles, 100, KEYS)).unwrap() * 100
+            let far = (1..=3 * KEYS / 100).find(|_| !n.step(mine, handles, 100, KEYS));
+            far.expect("near past every write it may be") * 100
         };
         let mut n = PointsNear::default();
         assert!(!n.step(0, 0, 100, KEYS), "none in its life");
