@@ -13798,9 +13798,11 @@ mod tests {
             std::env::temp_dir().join(format!("supdb-bench-fasterrc-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let n = 1_600_000u64;
+        // Six pages of 32 MiB for the log, under 218 MB of records, and six
+        // for the cache.
         let sizing = Sizing {
             keys: n,
-            bound: Some(640 << 20),
+            bound: Some(736 << 20),
             ..Sizing::map(1)
         };
         let mut e = open_sized("faster-readcache", &root, &sizing).unwrap();

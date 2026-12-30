@@ -3926,6 +3926,8 @@ mod tests {
 
     /// The banked row of the first version beside today's engine.
     const FIRST: &str = "runs/first-version/quick/20261219T145815Z-f0e2f38.json";
+    /// The newest of them, which `bench cells` reads.
+    const FIRST_NOW: &str = "runs/first-version/quick/20261229T032213Z-15b5e3a.json";
 
     fn here() -> &'static Path {
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -6686,9 +6688,9 @@ mod tests {
         let sh = cells::shares(&cells).unwrap();
         assert!(sh.ran < sh.cells, "the premise: cells it cannot run");
         assert_eq!(
-            first_sentence(&Row::read(&here().join(FIRST)).unwrap()).unwrap(),
+            first_sentence(&Row::read(&here().join(FIRST_NOW)).unwrap()).unwrap(),
             format!(
-                "On the suite of 19 December 2026 at 10K to 300K keys, [the first version](bench/ARMS.md#the-first-version) can run {} of the {} \
+                "On the suite of 29 December 2026 at 10K to 300K keys, [the first version](bench/ARMS.md#the-first-version) can run {} of the {} \
                  cells. Of those {}, it wins {}% and the engine of that day {}%.",
                 sh.ran,
                 count(sh.cells),
