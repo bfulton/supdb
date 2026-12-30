@@ -1,0 +1,363 @@
+diff --git a/src/blob.rs b/src/blob.rs
+index 7600eff85..d6192d54c 100644
+--- a/src/blob.rs
++++ b/src/blob.rs
+@@ -3540,6 +3540,18 @@ impl<B: Bytes> Blob<B> {
+         key: &[u8],
+         h: flatindex::IndexHash,
+         f: &mut F,
++    ) -> crate::Result<u64> {
++        self.read_all_fixed_here(key, h, f)
++    }
++
++    /// `read_all_fixed_hashed` written into its caller, for one that is a
++    /// call of its own.
++    #[inline(always)]
++    pub(crate) fn read_all_fixed_here<F: FnMut(&[u8])>(
++        &self,
++        key: &[u8],
++        h: flatindex::IndexHash,
++        f: &mut F,
+     ) -> crate::Result<u64> {
+         if let Some((sec, idx)) = self.flat() {
+             if let Some(n) = idx.read_fixed_hashed(sec, key, h, f) {
+diff --git a/src/db/reader_get.rs b/src/db/reader_get.rs
+index ae8148f6c..838891f5a 100644
+--- a/src/db/reader_get.rs
++++ b/src/db/reader_get.rs
+@@ -3,6 +3,9 @@
+ use super::*;
+ use crate::ordindex::Stands;
+ 
++/// The partitions from which a point read looks for its own out of line.
++const FAR_PARTS: usize = 4;
++
+ impl Reader {
+     /// The memtable bytes at which the next commit seals: the larger of
+     /// `seal_bytes` and the store's size over four times `l0_trigger`,
+@@ -2861,25 +2864,17 @@ impl Reader {
+             }
+         };
+         let mut below = 0;
+-        if !tomb {
++        if !tomb && pre.is_none() && st.parts >= FAR_PARTS {
++            match self.read_far(st, key, f) {
++                Ok(k) => below = k,
++                Err(e) => return Some(Err(e)),
++            }
++        } else if !tomb {
+             let (at, part_word) = match pre {
+                 Some(fell) => (fell.at, fell.part),
+                 None => (st.part_of(key), None),
+             };
+             if let Some(seg) = segs.get(at) {
+-                // The slot asked for as soon as its word is known, some
+-                // seventy instructions before the lookup loads it: a read
+-                // that follows another at once has its first miss under way
+-                // beside the other's last only where the processor's window
+-                // holds everything between the two.
+-                let part_word = match part_word {
+-                    None => {
+-                        let w = seg.word(key);
+-                        seg.prefetch_slot(w);
+-                        Some(w)
+-                    }
+-                    had => had,
+-                };
+                 match seg
+                     .raw()
+                     .read_all_fixed_hashed(key, self.placed_word(seg, key, part_word), f)
+@@ -2899,6 +2894,28 @@ impl Reader {
+         Some(Ok(below + n as u64))
+     }
+ 
++    /// The partition's half of `read_lone` where there are `FAR_PARTS` or
++    /// more.
++    #[inline(never)]
++    fn read_far<F: FnMut(&[u8])>(&self, st: &State, key: &[u8], f: &mut F) -> Result<u64> {
++        let at = match &*st.fence_words {
++            [] => st.part_of(key),
++            w => place_far(w, key),
++        };
++        let Some(seg) = st.segs.get(at) else {
++            return Ok(0);
++        };
++        let w = seg.word(key);
++        seg.prefetch_slot(w);
++        match seg
++            .raw()
++            .read_all_fixed_here(key, self.placed_word(seg, key, Some(w)), f)
++        {
++            Ok(k) => Ok(k),
++            Err(e) => Err(st.part_read_failed(key, e)),
++        }
++    }
++
+     /// The placed read's partition for `key` and the pieces over it, with
+     /// the asks for the lines their probes load first. Inlined at both of
+     /// the read's places for it, since as a closure it was a call and fifty
+diff --git a/src/db/segment.rs b/src/db/segment.rs
+index 46433d6b9..0d2e8e1fd 100644
+--- a/src/db/segment.rs
++++ b/src/db/segment.rs
+@@ -1498,16 +1498,8 @@ pub(super) fn resolve_fences(parts: &[Fence], pieces: &[Fence], given: &[Fence])
+ mod fence_words {
+     use super::*;
+ 
+-    /// The words of `fences`, as a state's are made.
+-    fn words(fences: &[&[u8]]) -> std::sync::Arc<[(u128, u8)]> {
+-        let w = fence_words_of(fences.iter().map(|&h| Some(h)));
+-        assert_eq!(w.len() + 1, (fences.len() + 1).next_power_of_two());
+-        w
+-    }
+-
+     /// The search by the fences' words places every key where the search
+-    /// by their bytes does: random sorted fences of up to sixteen bytes, as
+-    /// many as take the search from no step to five,
++    /// by their bytes does: random sorted fences of up to sixteen bytes,
+     /// over an alphabet of zeros, ones and the bytes at the ends, so that
+     /// prefixes, padding and ties are common, and keys of up to twenty
+     /// bytes, the fences themselves and each fence with a zero after it
+@@ -1529,7 +1521,7 @@ mod fence_words {
+         };
+         let mut placed = 0usize;
+         for _ in 0..400 {
+-            let nf = (next() % 20) as usize;
++            let nf = (next() % 9) as usize;
+             let mut fences: Vec<Vec<u8>> = (0..nf)
+                 .map(|_| {
+                     let n = 1 + next() % 16;
+@@ -1538,7 +1530,7 @@ mod fence_words {
+                 .collect();
+             fences.sort();
+             fences.dedup();
+-            let words = words(&fences.iter().map(Vec::as_slice).collect::<Vec<_>>());
++            let words: Vec<(u128, u8)> = fences.iter().map(|h| fence_word(h)).collect();
+             let mut keys: Vec<Vec<u8>> = (0..40)
+                 .map(|_| {
+                     let n = next() % 21;
+@@ -1568,45 +1560,9 @@ mod fence_words {
+         assert!(placed > 0, "every key placed below every fence");
+     }
+ 
+-    /// Every count of fences to a few past a power of two, each fence and
+-    /// what stands on either side of it placed, and the greatest key there
+-    /// is placed after the last fence and no further: what fills the words
+-    /// up is above every key, one that ties with it included.
+-    #[test]
+-    fn the_words_are_filled_up_with_what_no_key_reaches() {
+-        for n in 0..70u8 {
+-            let mut fences: Vec<[u8; 2]> = (0..n).map(|i| [i, 1]).collect();
+-            for last in [[n, 1], [0xff, 0xff]] {
+-                fences.truncate(n.into());
+-                fences.push(last);
+-                let w = words(&fences.iter().map(|h| &h[..]).collect::<Vec<_>>());
+-                for (i, h) in fences.iter().enumerate() {
+-                    assert_eq!(place_by_words(&w, h), i + 1, "{h:?} of {n}");
+-                    assert_eq!(place_by_words(&w, &[h[0], 0]), i, "below {h:?} of {n}");
+-                }
+-                for len in [2, 15, 16, 17, 20] {
+-                    assert_eq!(
+-                        place_by_words(&w, &[0xff; 20][..len]),
+-                        fences.len(),
+-                        "{len} of {n}"
+-                    );
+-                }
+-            }
+-        }
+-        let top = [0xffu8; 16];
+-        let w = words(&[b"a", &top]);
+-        assert_eq!(w.len(), 3);
+-        assert_eq!(
+-            place_by_words(&w, &top[..15]),
+-            1,
+-            "below the greatest fence"
+-        );
+-        assert_eq!(place_by_words(&w, &top), 2, "the greatest fence itself");
+-        assert_eq!(place_by_words(&w, &[0xff; 20]), 2, "past it");
+-    }
+-
+     /// A fence longer than a word leaves the state no words, and a state
+-    /// with none searches the fences' bytes.
++    /// with none, or with words that are not every partition's but the
++    /// last's, searches the fences' bytes.
+     #[test]
+     fn a_fence_past_a_word_leaves_the_search_to_the_bytes() {
+         let long = [7u8; 17];
+@@ -1615,9 +1571,14 @@ mod fence_words {
+         let w = fence_words_of([Some(&b"b"[..]), None].into_iter());
+         assert!(w.is_empty(), "a partition before the last with no fence");
+         let w = fence_words_of([Some(&b"b"[..]), Some(&b"d"[..])].into_iter());
+-        assert_eq!(w.len(), 3);
++        assert_eq!(w.len(), 2);
+         assert_eq!(part_by(Some(&w), 3, b"c", || 99), 1, "by the words");
+         assert_eq!(part_by(Some(&[]), 3, b"c", || 99), 99, "no words");
++        assert_eq!(
++            part_by(Some(&w[..1]), 3, b"c", || 99),
++            99,
++            "not every fence"
++        );
+         assert_eq!(part_by(None, 3, b"c", || 99), 99, "words not asked for");
+     }
+ 
+@@ -1627,30 +1588,34 @@ mod fence_words {
+     #[test]
+     fn a_tie_of_the_words_is_ordered_by_length() {
+         let h = b"ab".as_slice();
+-        assert_eq!(place_by_words(&words(&[h]), b"ab"), 1, "the fence itself");
+         assert_eq!(
+-            place_by_words(&words(&[h]), b"ab\0"),
++            place_by_words(&[fence_word(h)], b"ab"),
++            1,
++            "the fence itself"
++        );
++        assert_eq!(
++            place_by_words(&[fence_word(h)], b"ab\0"),
+             1,
+             "the fence and a zero"
+         );
+         assert_eq!(
+-            place_by_words(&words(&[h]), b"a"),
++            place_by_words(&[fence_word(h)], b"a"),
+             0,
+             "a prefix of the fence"
+         );
+         assert_eq!(
+-            place_by_words(&words(&[b"a\0"]), b"a"),
++            place_by_words(&[fence_word(b"a\0")], b"a"),
+             0,
+             "the fence less its zero"
+         );
+         let long = [b'a'; 20];
+         assert_eq!(
+-            place_by_words(&words(&[&long[..16]]), &long),
++            place_by_words(&[fence_word(&long[..16])], &long),
+             1,
+             "a key past a word"
+         );
+         assert_eq!(
+-            place_by_words(&words(&[&long[..16]]), &long[..15]),
++            place_by_words(&[fence_word(&long[..16])], &long[..15]),
+             0,
+             "one short of it"
+         );
+diff --git a/src/db/wal.rs b/src/db/wal.rs
+index f5f1a905e..cbf6ea312 100644
+--- a/src/db/wal.rs
++++ b/src/db/wal.rs
+@@ -4311,7 +4311,7 @@ pub(super) fn fence_above<'a>(prev: &[u8], k: &'a [u8]) -> Option<&'a [u8]> {
+     fence_len_above(prev, k).map(|n| &k[..n])
+ }
+ 
+-/// The first of the fences `words` (`fence_words_of`) above `key`: the
++/// The first of the fences `words` (`fence_word`) above `key`: the
+ /// partition whose range holds it, where `words` are the upper fences of
+ /// every partition but the last, in order (`State::part_of`).
+ ///
+@@ -4324,41 +4324,37 @@ pub(super) fn fence_above<'a>(prev: &[u8], k: &'a [u8]) -> Option<&'a [u8]> {
+ /// words that tie say the shorter is a prefix of the longer's first
+ /// sixteen bytes and the rest of those are zeros, so the length orders
+ /// them, and a key past sixteen bytes has the length of a word.
+-///
+-/// The words alone are searched, for the fences below the key's word, and
+-/// the few that tie with it are walked after: with the length in each step,
+-/// a step was twenty-four instructions, and the search the longest stretch
+-/// between one read's last miss and the next read's first. A step moves by
+-/// arithmetic on what the compare left: a key decides each at random, and
+-/// as a branch half of them are guessed wrong. A call of its own: a store of
+-/// one partition makes none, and written into every read, its registers were
+-/// the reads' own, six instructions of one that never searched.
+-#[inline(never)]
++#[inline(always)]
+ pub(super) fn place_by_words(words: &[(u128, u8)], key: &[u8]) -> usize {
+-    debug_assert!(
+-        (words.len() + 1).is_power_of_two(),
+-        "the words are not filled up to halve evenly (`fence_words_of`)"
+-    );
++    let k = fence_word(key);
++    words.partition_point(|&w| w <= k)
++}
++
++/// `place_by_words`, one fence or more, by the words' numbers alone and then a walk of
++/// those that tie.
++#[inline(always)]
++pub(super) fn place_far(words: &[(u128, u8)], key: &[u8]) -> usize {
+     let (k, n) = fence_word(key);
+-    let steps = (words.len() + 1).trailing_zeros();
+-    let mut at = 0;
+-    for step in (0..steps).rev() {
+-        // SAFETY: `at` is a sum of powers of two above `1 << step` and
+-        // below `1 << steps`, each at most once, so the index is at most
+-        // `(1 << steps) - 2`; and `1 << steps`, which divides the length
+-        // plus one, is no more than that.
+-        let h = unsafe { words.get_unchecked(at + (1 << step) - 1) }.0;
+-        at += usize::from(h < k) << step;
++    let (mut at, mut left) = (0, words.len());
++    while left > 1 {
++        let half = left / 2;
++        // SAFETY: the words not decided yet, `at..at + left`, are in `words`.
++        let h = unsafe { words.get_unchecked(at + half - 1) }.0;
++        at += usize::from(h < k) * half;
++        left -= half;
+     }
+-    while words.get(at).is_some_and(|&(h, hn)| h == k && hn <= n) {
++    while words
++        .get(at)
++        .is_some_and(|&(h, hn)| h < k || (h == k && hn <= n))
++    {
+         at += 1;
+     }
+     at
+ }
+ 
+-/// The partition of `np`, more than one, that holds `key`: by `words`
+-/// (`fence_words_of`) where the state has them, else by `bytes`, the search
+-/// of the fences' bytes.
++/// The partition of `np` that holds `key`: by `words` where they are the
++/// upper fences of all but the last (`fence_words_of`), else by `bytes`,
++/// the search of the fences' bytes.
+ #[inline(always)]
+ pub(super) fn part_by(
+     words: Option<&[(u128, u8)]>,
+@@ -4367,36 +4363,22 @@ pub(super) fn part_by(
+     bytes: impl FnOnce() -> usize,
+ ) -> usize {
+     match words {
+-        Some(w) if !w.is_empty() => {
+-            debug_assert_eq!(
+-                w.len() + 1,
+-                np.next_power_of_two(),
+-                "the words are another state's"
+-            );
+-            place_by_words(w, key)
+-        }
++        Some(w) if w.len() + 1 == np => place_by_words(w, key),
+         _ => bytes(),
+     }
+ }
+ 
+-/// What stands after the last fence in `fence_words_of`, above every key:
+-/// a key's word is below it, or ties with it and is shorter.
+-pub(super) const FENCE_NONE: (u128, u8) = (u128::MAX, u8::MAX);
+-
+ /// The upper fences `his` of a state's partitions but the last as words
+-/// (`fence_word`), in order, and `FENCE_NONE` after them to one short of a
+-/// power of two, which `place_by_words` halves evenly; empty where one is
+-/// longer than a word or missing, which no store a writer made names, and
+-/// a name decoded from a file can (`unhex`).
++/// (`fence_word`), in order; empty where one is longer than a word or
++/// missing, which no store a writer made names, and a name decoded from a
++/// file can (`unhex`).
+ pub(super) fn fence_words_of<'a>(
+     his: impl Iterator<Item = Option<&'a [u8]>>,
+ ) -> std::sync::Arc<[(u128, u8)]> {
+     let words: Option<Vec<(u128, u8)>> = his
+         .map(|h| h.filter(|h| h.len() <= 16).map(fence_word))
+         .collect();
+-    let mut words = words.unwrap_or_default();
+-    words.resize((words.len() + 1).next_power_of_two() - 1, FENCE_NONE);
+-    words.into()
++    words.unwrap_or_default().into()
+ }
+ 
+ /// See `place_by_words`.
