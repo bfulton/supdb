@@ -848,3 +848,10 @@ src/db.rs	fixture	vault::leave_unsynced	test	1	stays	the test counts reads, form
 src/db.rs	stores	cipher	test	3	stays	the model test of a gather reads the same writes from a store in the clear, in one file and under a cipher
 src/db.rs	stores	crypt	test	2	stays	the model test of a gather reads the same writes from a store in the clear, in one file and under a cipher
 src/db.rs	stores	vault::tests	test	1	stays	the model test of a gather reads the same writes from a store in the clear, in one file and under a cipher
+src/db.rs	a_gather_holds_one_output_at_a_time	cipher	test	4	stays	a gather under a cipher parked at an output, the cache its outputs are expected in counted while it stands there
+src/db.rs	a_gather_that_meets_what_does_not_decrypt_names_no_output	cipher	test	2	stays	a gather of a piece that does not decrypt, which only a store under a cipher has
+src/db.rs	a_gather_holds_one_output_at_a_time	crypt	test	2	stays	a gather under a cipher parked at an output, the cache its outputs are expected in counted while it stands there
+src/db.rs	a_gather_that_meets_what_does_not_decrypt_names_no_output	crypt	test	5	stays	a gather of a piece that does not decrypt, which only a store under a cipher has
+src/db.rs	a_gather_holds_one_output_at_a_time	envelope	test	1	stays	a gather under a cipher parked at an output, the cache its outputs are expected in counted while it stands there
+src/db.rs	a_gather_holds_one_output_at_a_time	vault::tests	test	3	stays	a gather under a cipher parked at an output, the cache its outputs are expected in counted while it stands there
+src/db.rs	a_gather_that_meets_what_does_not_decrypt_names_no_output	vault::tests	test	1	stays	a gather of a piece that does not decrypt, which only a store under a cipher has
