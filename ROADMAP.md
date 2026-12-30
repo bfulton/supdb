@@ -100,19 +100,27 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   reads again. Done when `supdb:recover` at 10,000 and 30,000 keys, in both
   orders, reads no slower than an open that takes the log from the page cache,
   with every refused writeback of `tests/power.rs` still found by the open.
-- **The forms stood down through point operations.** On one thread FASTER leads
-  mixes A, B, D and F at every size in memory, with adjacent hot keys and with
-  scattered ones, F by up to two times, and C where they are scattered or the
-  store holds three million keys: the scans' forms are kept current beside every
-  commit, and a put appends. Done when the mixes read level with
-  `supdb-heldinplace` in both orders at 100,000 and 300,000 keys, with E and the
-  scans no slower, and what is left to FASTER after it is named. Design:
-  [`docs/measurements.md`](docs/measurements.md#beside-faster-in-memory).
+- **The mixes beside FASTER.** Each side showing a write as it is made,
+  `supdb-heldinplace` runs the point mixes in memory at 0.71 to 1.06 of FASTER's
+  rate, but for C with adjacent hot keys at 100,000 keys, which it leads
+  ([measured](docs/measurements.md#beside-faster-in-memory)). At 10,000 keys a
+  get counts 466 instructions against 282, and a put 432 against 273. A read of
+  a key the live table holds one append of asks the older sources at every read,
+  though a key they lack they lack for as long as the table lives. Candidate:
+  the record keeps that a read found nothing below it. Done when each mix reads
+  level or ahead in both orders at 10,000, 100,000 and 1,000,000 keys.
+- **The forms stood down through point operations.** Where a batch is kept whole
+  the scans' forms are kept current beside every commit and a put appends: at
+  100,000 keys `supdb-heldnoframes` runs mix F at 0.57 to 0.68 of
+  `supdb-heldinplace`'s rate and A at 0.78 to 0.84, and at a million F at 0.84 to
+  0.92 (`bench/scripts/pair.sh supdb-heldinplace supdb-heldnoframes SIZE --passes
+  mixes,mixes-scrambled`, `--reps 6` and `3`, at `838493b47`). Done when the two
+  read level in both orders at 100,000 and 300,000 keys, with E and the scans no
+  slower.
 - **Point reads from cold caches beside FASTER's.** The suite's pass reads at
-  0.73 of FASTER's rate at a hundred thousand keys and 0.51 to 0.59 from a
-  million on ([measured](docs/measurements.md#beside-faster-in-memory)); from
-  warm caches Supdb is ahead at the first, level at a million and at 0.84 to
-  1.00 at three million. Three parts are known. The pass follows the mixes,
+  0.65 to 0.72 of FASTER's rate at a hundred thousand keys and 0.58 to 0.62 from
+  a million on ([measured](docs/measurements.md#beside-faster-in-memory)); from
+  warm caches Supdb is ahead to a million and at 0.93 to 0.99 at three million. Three parts are known. The pass follows the mixes,
   whose writes leave a live table and pieces over the partitions, and a store
   that is then only read never folds them: with no mixes before it the pass
   reads at 0.81 to 0.85 there. A mapped file has a page table entry for each 4
@@ -123,24 +131,21 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   the first: a store folds the pieces its reads keep asking, at a stated cost in
   bytes written; for the third, a form of the search that is level there. Done
   when the second is counted, and the pass reads level at every size.
-- **The one writer's get beside FASTER's.** A get makes three dependent loads
-  to a value where the shared table makes two, which is what is left of F's
-  loss once the forms stand down. Done when F's gets read level or ahead in
-  both orders at 100,000 keys.
-- **The held arm under a bound beside FASTER.** FASTER leads the shuffled load
-  by two to three times and the p99 of its commits by five, where the ordered
-  load leads both; the full rewrite's burst at ten million keys; and at three
-  million the mixes, F by up to 1.9 times, and point reads by up to a sixth
-  (`bench/scripts/pair.sh supdb-heldpart faster 3000000 --bound 1073741824
-  --ops-div 10 --reps 3 --passes load,read,read-threaded,mixes,mixes-scrambled`,
-  at `61e1152a8`). The load's part is the partitioning at the flush, an
-  [acceptable loss](bench/DESIGN.md#acceptable-losses) for what it buys; the
-  bursts and the mixes are not decomposed. Done when each reads level or ahead
-  under both bounds, or is stated as a price.
+- **A bound beside FASTER.** At three million keys under 1 GiB FASTER leads the
+  shuffled load by about 2.4 times and the p99 of its commits by nearly
+  four, where the ordered load leads both; the mixes, but A with scattered keys,
+  by up to one and a half times, B the most; and one thread's point reads by up
+  to a tenth (`bench/scripts/pair.sh supdb-heldpartinplace faster 3000000 --bound
+  1073741824 --ops-div 10 --reps 3 --passes
+  load,read,read-threaded,mixes,mixes-scrambled`, at `838493b47`). At ten million
+  it leads the full rewrite's burst. The load's part is the partitioning at the
+  flush, an [acceptable loss](bench/DESIGN.md#acceptable-losses) for what it
+  buys; the bursts and the mixes are not decomposed. Done when each reads level
+  or ahead under both bounds, or is stated as a price.
 - **The held log's small bursts.** FASTER takes the one-percent burst at
   10,000 keys at twice the rate. Done when it reads level in both orders.
 - **The held log's longest commits.** Loading scattered keys, one commit in a
-  hundred takes the held arm three times as long as FASTER's at 100,000 keys and
+  hundred takes Supdb two and a half times as long as FASTER's at 100,000 keys and
   up to twice at a million and three million; beside the reader of a full
   rewrite, two to five times at 100,000 and three million. At 100,000 keys the
   longest are the doublings of the table's index, each inside one commit; a full
@@ -299,7 +304,7 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   the bounded roster over 30M takes more than five hours on a 2.10 GHz Xeon. The
   first five arms, Supdb's, took 2 h 54 min. LMDB's shuffled load had committed
   21.3M of its 30M pairs when it was stopped at one hour, at about 2,700 a
-  second. RocksDB's four arms, FASTER and `supdb-heldpart` are unmeasured there,
+  second. RocksDB's four arms, FASTER and the arm beside it are unmeasured there,
   and the stores took 17.5 GB at most (`sh bench/scripts/ooc.sh 1073741824
   --bottom 30000000 --top 30000000 --reps 1`, at `14b280ceb`). The entry above
   asks for more at this size and waits on this one. To be taken the row is split
