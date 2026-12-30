@@ -442,8 +442,8 @@ by one, as FASTER's are (`Options::put_in_place`): the writer reads each as it
 makes it, and a reader on a thread reads under `Isolation::Dirty`, with no
 commit between. No batch being kept, a put is written over the value it
 replaces where the two are of one length, and a commit shows nothing: it is the
-store's own upkeep, which the arm makes once in 64 writes, as often as FASTER's
-shim refreshes its session. It is in the roster where `faster` is and in no
+store's own upkeep, which the arm makes once in 64 puts, as often as FASTER's
+shim refreshes its session, and after each call that inserts. It is in the roster where `faster` is and in no
 other, the pair being what it is measured for.
 
 `supdb-heldnoframes` is the arm that commits a batch whole under the same

@@ -2243,10 +2243,11 @@ pub const CIPHER_REFUSED: &str = "the arm keeps its store under a cipher, and th
      run it";
 
 impl Supdb {
-    /// The commit of a batch of `n` writes. Where each write is seen as it is
-    /// made (`supdb-heldinplace`) it shows nothing and is the store's upkeep
-    /// alone, made once in `UPKEEP_EVERY` writes, however many calls they came
-    /// in.
+    /// The commit of a batch of `n` puts or deletes. Where each write is seen
+    /// as it is made (`supdb-heldinplace`) it shows nothing and is the store's
+    /// upkeep alone, made once in `UPKEEP_EVERY` of them, however many calls
+    /// they came in. `write_batch`, which the count by function runs through
+    /// (`scripts/cost.sh`), commits at each call in every arm.
     fn committed(&mut self, n: usize) -> Res<()> {
         if self.inplace {
             self.uncommitted += n;
@@ -5147,8 +5148,9 @@ thread_local! {
     static SINK: std::cell::RefCell<crate::sink::Sink> = const { std::cell::RefCell::new(crate::sink::Sink::new()) };
 }
 
-/// The operations between two commits of the arms whose writes are seen one by
-/// one, a commit of theirs being the store's upkeep and nothing a caller sees:
+/// The puts and deletes between two commits of the arms whose writes are seen
+/// one by one, a commit of theirs being the store's upkeep and nothing a caller
+/// sees:
 /// `kRefreshInterval` of FASTER's shim, which refreshes its epoch as often.
 const UPKEEP_EVERY: usize = 64;
 
@@ -6507,7 +6509,7 @@ impl Engine for Supdb {
     fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
         let db = self.db.as_mut().ok_or("db closed")?;
         db.append_batch(items);
-        self.committed(items.len())
+        db.commit().map_err(|e| e.to_string())
     }
     fn appends(&self) -> bool {
         true
