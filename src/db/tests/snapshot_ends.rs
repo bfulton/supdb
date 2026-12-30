@@ -2628,9 +2628,19 @@ fn copies_a_share(name: &str, budget: usize, opts: Options) {
 }
 
 /// A store of forms past what an operation frees itself, published and
-/// current, its commits' passes on the writer's thread.
+/// current, its commits' passes on the writer's thread. Written under the
+/// store's own freeze, whose forms the writer's next look carries whatever
+/// has landed since: the settling one (`Options::freeze_settles`), the
+/// store's from here on where `opts` has it, gives them all up where a
+/// landing publishes between its settle and its publish, and once the writes
+/// are merged no block has any to build.
 fn wide_forms(name: &str, opts: Options) -> (std::path::PathBuf, Db) {
-    let (dir, mut db) = fixture(name, opts);
+    let settles = opts.freeze_settles;
+    let own = Options {
+        freeze_settles: false,
+        ..opts
+    };
+    let (dir, mut db) = fixture(name, own);
     for k in 0..40_000u32 {
         db.put(&k.to_be_bytes(), &[1; 100]);
     }
@@ -2661,6 +2671,7 @@ fn wide_forms(name: &str, opts: Options) -> (std::path::PathBuf, Db) {
     drop(r);
     let bytes = db.forms_in_states().0;
     assert!(bytes > 2 << 20, "premise: {bytes} bytes published");
+    db.r.opts.freeze_settles = settles;
     (dir, db)
 }
 
