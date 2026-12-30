@@ -9,7 +9,9 @@
 //!
 //! `ARMS` comma-separated, each a store of its own in this process. From
 //! the environment: `COLD_THREADS` (the cores), `COLD_MB` (each thread's
-//! buffer, the last-level cache), `COLD_PASSES` (2) and `COLD_BUCKET` (32).
+//! buffer, the last-level cache), `COLD_PASSES` (2), `COLD_BUCKET` (32) and
+//! `COLD_FENCE`, one of which makes the processor end each get before it
+//! begins the next.
 //! A probe: no row reads it.
 
 use std::time::Instant;
@@ -36,6 +38,8 @@ fn main() {
     let mb = env("COLD_MB", m.l3 >> 20);
     let passes = env("COLD_PASSES", 2);
     let bucket = env("COLD_BUCKET", 32);
+    let fence = env("COLD_FENCE", 0) > 0;
+    assert!(!fence || cfg!(target_arch = "x86_64"), "x86 alone");
     eprintln!(
         "l3 {} MiB, {cores} cores; churn {threads} x {mb} MiB x {passes}",
         m.l3 >> 20
@@ -126,6 +130,11 @@ fn main() {
                     let mut n = 0;
                     for k in chunk {
                         n += e.get(k).unwrap();
+                        #[cfg(target_arch = "x86_64")]
+                        if fence {
+                            // SAFETY: a load fence, of the base set.
+                            unsafe { std::arch::x86_64::_mm_lfence() };
+                        }
                     }
                     out[b].push(t.elapsed().as_nanos() as f64 / chunk.len() as f64);
                     assert_eq!(n, chunk.len() * 100, "{arm}: pass {pass}");
