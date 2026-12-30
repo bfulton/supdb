@@ -147,14 +147,30 @@ fn an_index_made_ahead_takes_a_tables_writes_without_a_doubling() {
 }
 
 /// The table made in a full one's place begins with half the index the full
-/// one came to; one made at a flush begins with the first.
+/// one came to; one made at a flush, or on one processor, with the first.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_full_tables_successor_begins_with_half_its_index() {
     let live = |db: &Db| {
         let _op = db.op();
         (db.state().lives, db.mem().own_slots())
     };
-    for publish_in_background in [false, true] {
+    assert!(
+        crate::bytes::processors() > 1,
+        "premise: a processor for each"
+    );
+    for (publish_in_background, alone) in [(false, false), (true, false), (true, true)] {
+        if alone {
+            // The thread this test is on, and those it makes from here.
+            // SAFETY: the set is written by the calls that take it, and is of
+            // the size passed.
+            unsafe {
+                let mut one: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_SET(usize::try_from(libc::sched_getcpu()).unwrap(), &mut one);
+                let size = std::mem::size_of_val(&one);
+                assert_eq!(libc::sched_setaffinity(0, size, &one), 0);
+            }
+        }
         let dir = crate::scratch::path("index-ahead");
         let _ = std::fs::remove_dir_all(&dir);
         let opts = Options {
@@ -183,11 +199,11 @@ fn a_full_tables_successor_begins_with_half_its_index() {
             assert!(had >= 8 * INDEX_FIRST_SLOTS, "premise: {had} slots");
             assert_eq!(
                 has,
-                had / 2,
-                "background {publish_in_background}, seal {seals}"
+                if alone { INDEX_FIRST_SLOTS } else { had / 2 },
+                "background {publish_in_background}, one processor {alone}, seal {seals}"
             );
         }
-        for _ in 0..64 {
+        for _ in 0..INDEX_FIRST_SLOTS {
             n += 1;
             db.put(&splitmix(n).to_be_bytes(), &[b'v'; 100]);
         }

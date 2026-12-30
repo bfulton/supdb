@@ -476,7 +476,12 @@ impl Db {
         // Where it begins in the log: nothing is staged when a table is
         // made, so every record past this number is the new table's.
         t.from.store(self.wal.seq, AtomicOrdering::Relaxed);
-        if !shared && self.filled_slots > 0 {
+        // Where the thread that writes the full table out has a processor of
+        // its own. On one, it takes the processor inside whichever commit is
+        // long enough, and this makes the longest of a load's one longer: over
+        // 300,000 keys, two tables, the hundredth that is longest was half
+        // again as long.
+        if !shared && self.filled_slots > 0 && crate::bytes::processors() > 1 {
             t.index_ahead(self.filled_slots / 2);
         }
         t.born = self.shared.readers.birth();
