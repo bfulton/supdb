@@ -1605,8 +1605,11 @@ scan_at_probe::scans
 +load_buffered,commit_buffered: supdb::db::Db::commit_direct 0.011 adds
 +commit_durable: supdb::db::AlignedWriter::landed 0.0058 adds
 +commit_buffered: supdb::db::AlignedWriter::landed 0.0085 adds
-+commit_durable: supdb::db::AlignedWriter::stream_flush 0.0064 adds
++commit_durable,commit_buffered: supdb::db::AlignedWriter::stream_flush 0.0084 adds
 +seal: supdb::db::AlignedWriter::write_buf_with 0.001 adds
-# A full table's successor is given half its index as it is made.
+# A full table's successor is given half its index as it is made, where the
+# system answers that the thread has more than one processor: one ask a table.
++land: supdb::bytes::processors 0.0047
++land: supdb::db::Db::fresh_table 0.0009 adds
 +land: supdb::db::Db::commit 0.001 adds
 +land: supdb::db::MemTable::index_ahead 0.0052

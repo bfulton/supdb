@@ -207,6 +207,7 @@ set -- \
   "lib::db::threading::a_forked_childs_drop_waits_for_no_lock_held_at_the_fork=$fork" \
   "lib::db::threading::a_forked_child_frees_nothing_its_parent_had_replaced=$fork" \
   "lib::db::threading::a_forked_childs_drop_leaves_the_memo_and_a_handed_table=$fork" \
+  "lib::db::threading::a_forked_childs_store_waits_for_no_piece_of_a_run=$fork" \
   "resident=it measures what the allocator's trim returns, and the sanitizer has its own allocator" \
   "handle_memos=its bound is on the process's anonymous bytes, which hold the sanitizer's own memory" \
   "trims=$trim" \

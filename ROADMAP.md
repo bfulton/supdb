@@ -109,16 +109,20 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   scans no slower, and what is left to FASTER after it is named. Design:
   [`docs/measurements.md`](docs/measurements.md#beside-faster-in-memory).
 - **Point reads from cold caches beside FASTER's.** The suite's pass reads at
-  0.73 of FASTER's rate at a hundred thousand keys and 0.57 from a million on
-  ([measured](docs/measurements.md#beside-faster-in-memory)); from warm caches the
-  two are level there or Supdb ahead. Two parts are known. The pass follows the
-  mixes, whose writes leave a live table and pieces over the partitions, and a
-  store that is then only read never folds them: with no mixes before it the pass
-  reads at 0.79 to 0.87 there. And a mapped file has a page table entry for each
-  4 KiB, where FASTER's index and log are on pages of 2 MiB; what those entries'
-  misses cost is not counted. Candidate for the first: a store folds the pieces
-  its reads keep asking, at a stated cost in bytes written. Done when the second
-  is counted, and the pass reads level at every size.
+  0.73 of FASTER's rate at a hundred thousand keys and 0.51 to 0.59 from a
+  million on ([measured](docs/measurements.md#beside-faster-in-memory)); from
+  warm caches Supdb is ahead at the first, level at a million and at 0.84 to
+  1.00 at three million. Three parts are known. The pass follows the mixes,
+  whose writes leave a live table and pieces over the partitions, and a store
+  that is then only read never folds them: with no mixes before it the pass
+  reads at 0.81 to 0.85 there. A mapped file has a page table entry for each 4
+  KiB, where FASTER's index and log are on pages of 2 MiB; what those entries'
+  misses cost is not counted. And more instructions lie between one get's last
+  miss and the next one's first than the processor holds, which a shorter search
+  for the partition cured at a cost to reads on AMD's processors. Candidate for
+  the first: a store folds the pieces its reads keep asking, at a stated cost in
+  bytes written; for the third, a form of the search that is level there. Done
+  when the second is counted, and the pass reads level at every size.
 - **The one writer's get beside FASTER's.** A get makes three dependent loads
   to a value where the shared table makes two, which is what is left of F's
   loss once the forms stand down. Done when F's gets read level or ahead in
@@ -126,13 +130,13 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **The held arm under a bound beside FASTER.** FASTER leads the shuffled load
   by two to three times and the p99 of its commits by five, where the ordered
   load leads both; the full rewrite's burst at ten million keys; and at three
-  million every mix, F by up to 1.8 times, and point reads by up to a tenth
+  million the mixes, F by up to 1.9 times, and point reads by up to a sixth
   (`bench/scripts/pair.sh supdb-heldpart faster 3000000 --bound 1073741824
   --ops-div 10 --reps 3 --passes load,read,read-threaded,mixes,mixes-scrambled`,
-  at `7456ffed6`). The load's part is the partitioning
-  at the flush, an [acceptable loss](bench/DESIGN.md#acceptable-losses) for
-  what it buys; the bursts and the mixes are not decomposed. Done when each
-  reads level or ahead under both bounds, or is stated as a price.
+  at `61e1152a8`). The load's part is the partitioning at the flush, an
+  [acceptable loss](bench/DESIGN.md#acceptable-losses) for what it buys; the
+  bursts and the mixes are not decomposed. Done when each reads level or ahead
+  under both bounds, or is stated as a price.
 - **The held log's small bursts.** FASTER takes the one-percent burst at
   10,000 keys at twice the rate. Done when it reads level in both orders.
 - **The held log's longest commits.** Loading scattered keys, one commit in a

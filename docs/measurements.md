@@ -1083,34 +1083,34 @@ RocksDB without the suite's optimisation across its files.
 
 ### Beside FASTER in memory
 
-`supdb-heldnoframes` over `faster` on one thread but where a row says more, in
-the two sittings of each pairing, above one where Supdb is ahead; for a commit's
-p99 it is FASTER's latency over ours:
+`supdb-heldnoframes` over `faster` on one thread but where a row says more, the
+lowest and the highest of four pairings in two sittings, above one where Supdb is
+ahead; for a commit's p99 it is FASTER's latency over ours:
 
 | | 10,000 keys | 100,000 | 1,000,000 | 3,000,000 |
 |---|---|---|---|---|
-| Ordered load | 4.53, 5.44 | 1.55, 1.41 | 2.48, 2.51 | 2.54, 1.98 |
-| Shuffled load | 2.44, 2.62 | 0.65, 0.67 | 1.05, 1.15 | 1.14, 1.24 |
-| Ordered load, commit p99 | 0.70, 0.74 | 1.27, 1.03 | 1.82, 1.79 | 1.48, 1.30 |
-| Shuffled load, commit p99 | 0.47, 0.53 | 0.30, 0.28 | 0.62, 0.49 | 0.79, 0.62 |
-| Point reads, 1 thread | 1.26, 1.26 | 1.28, 1.37 | 1.07, 1.10 | 0.99, 0.98 |
-| Point reads, 2 threads | 1.19, 1.23 | 1.29, 1.28 | 1.09, 1.16 | 1.02, 0.97 |
-| Point reads, 3 threads | 1.25, 1.37 | 1.26, 1.17 | 0.95, 1.17 | 1.04, 0.93 |
-| Point reads, cold caches | 0.97, 0.97 | 0.73, 0.73 | 0.58, 0.57 | 0.57, 0.57 |
-| Mix A, hot keys adjacent | 0.61, 0.54 | 0.71, 0.67 | 0.86, 0.88 | 0.86, 0.82 |
-| Mix B, hot keys adjacent | 0.61, 0.64 | 0.94, 0.84 | 0.87, 0.90 | 0.86, 0.86 |
-| Mix C, hot keys adjacent | 0.96, 0.95 | 1.14, 1.11 | 1.00, 1.01 | 0.91, 0.92 |
-| Mix D, hot keys adjacent | 0.75, 0.79 | 0.83, 0.75 | 0.93, 0.95 | 0.90, 0.90 |
-| Mix F, hot keys adjacent | 0.53, 0.51 | 0.58, 0.60 | 0.70, 0.72 | 0.64, 0.60 |
-| Mix A | 0.61, 0.63 | 0.74, 0.67 | 0.90, 0.86 | 0.89, 0.87 |
-| Mix B | 0.64, 0.73 | 0.89, 0.82 | 0.83, 0.88 | 0.88, 0.84 |
-| Mix C | 0.90, 0.88 | 0.96, 0.96 | 0.87, 0.88 | 0.86, 0.88 |
-| Mix D | 0.72, 0.77 | 0.84, 0.73 | 0.55, 0.63 | 0.64, 0.69 |
-| Mix F | 0.60, 0.57 | 0.58, 0.53 | 0.67, 0.74 | 0.64, 0.60 |
+| Ordered load | 3.47–4.57 | 1.30–1.44 | 1.59–1.89 | 1.91–2.37 |
+| Shuffled load | 2.03–2.40 | 0.61–0.73 | 0.86–0.96 | 0.93–1.34 |
+| Ordered load, commit p99 | 0.69–0.87 | 1.06–1.15 | 1.33–1.43 | 1.33–1.52 |
+| Shuffled load, commit p99 | 0.53–0.55 | 0.33–0.36 | 0.51–0.60 | 0.45–0.69 |
+| Point reads, 1 thread | 1.25–1.67 | 1.39–1.44 | 0.96–1.04 | 0.88–1.00 |
+| Point reads, 2 threads | 1.24–1.32 | 1.24–1.44 | 0.94–1.08 | 0.84–0.94 |
+| Point reads, 3 threads | 1.07–1.10 | 1.14–1.33 | 1.04–1.12 | 0.87–0.98 |
+| Point reads, cold caches | 0.93–0.97 | 0.71–0.75 | 0.52–0.59 | 0.51–0.55 |
+| Mix A, hot keys adjacent | 0.56–0.58 | 0.61–0.68 | 0.81–0.85 | 0.76–1.05 |
+| Mix B, hot keys adjacent | 0.58–0.59 | 0.81–0.89 | 0.82–0.85 | 0.73–1.05 |
+| Mix C, hot keys adjacent | 0.94–0.96 | 1.25–1.35 | 0.89–0.98 | 0.91–1.17 |
+| Mix D, hot keys adjacent | 0.68–0.73 | 0.82–0.93 | 0.86–0.91 | 0.87–0.91 |
+| Mix F, hot keys adjacent | 0.50–0.53 | 0.52–0.65 | 0.61–0.64 | 0.61–0.78 |
+| Mix A | 0.57–0.61 | 0.72–0.73 | 0.72–0.85 | 0.69–0.84 |
+| Mix B | 0.61–0.64 | 0.85–0.97 | 0.73–0.81 | 0.68–0.88 |
+| Mix C | 0.82–0.90 | 1.03–1.10 | 0.84–0.93 | 0.75–0.91 |
+| Mix D | 0.63–0.68 | 0.68–0.77 | 0.65–0.71 | 0.64–0.75 |
+| Mix F | 0.53–0.58 | 0.50–0.60 | 0.56–0.66 | 0.55–0.75 |
 
 `bench/scripts/pair.sh supdb-heldnoframes faster SIZE --passes
 load,read,read-threaded,read-cold,mixes,mixes-scrambled`, with `--reps 12`, `10`,
-`4` and `3` from the smallest size to the largest, at `7456ffed6`.
+`4` and `3` from the smallest size to the largest, at `61e1152a8`.
 
 **The size of a page.** FASTER's index and log are on pages of 2 MiB, put there
 from outside it ([its arm](../bench/ARMS.md#supdb-under-fasters-guarantee)).
@@ -1126,19 +1126,28 @@ and `5`, at `6ad03f8a6`.
 **A get from cold caches.** A get misses twice in turn, its index slot and then
 its record, and the processor begins the next get's first miss while the last
 one's second is on its way, where all that lies between fits its window. Over
-several partitions it did not, and each get waited for the one before. With the
-partition found in fewer instructions, and its slot asked for as soon as the key's
-word there is known, a get that follows another at once takes 242 and 246 ns at a
-million keys where it took 343 and 353, against FASTER's 200. At three million it
-took 374 and 401 and takes 257 to 272 in seven runs of eight, 353 in the eighth
-(`cold_curve supdb-heldnoframes,faster SIZE 256 100`, its last bucket, at
-`7a941a424` and `7456ffed6`).
+several partitions it does not: some 510 instructions lie between, and each get
+waits for the one before. A get that follows another at once takes 383 and 406 ns
+at a million keys against FASTER's 227 and 229, and 440 and 451 at three million
+against 229 (`cold_curve supdb-heldnoframes,faster SIZE 256 100`, its last bucket, at
+`61e1152a8`).
+
+A read that found its partition in fewer instructions and asked for the slot as
+soon as the key's word there was known took three tenths less at a million keys
+here, and 5 to 30% less at three million, at `7456ffed6` against `7a941a424`. It
+is not the store's: the suite read no better for it, and on AMD's processors
+other reads were slower. On an EPYC 9V74 a get at a hundred thousand keys was by
+1 to 4% and one of an absent key at three hundred thousand by 2 to 13% (`PERF_BASE=15b5e3a39 sh bench/scripts/duet.sh all supdb:read:100000
+supdb-settle:read-absent:300000`, at `d1f52ccc8`). Kept from the stores of one to
+three partitions, it still cost an absent key at a million 4 to 10% on a 9V74 and
+a 7763 (`.github/look/topask.patch`, `supdb:read-absent:1000000`, at
+`d33ef7df4`).
 
 The suite's pass writes a key out before each get, which is past the window again,
 and follows the mixes, which leave a live table and pieces over the partitions for
 every get to ask. With nothing before it (`--passes read-cold`, `--reps 10`, `6`
-and `4`) it reads at 0.93 and 0.93 of FASTER's rate at a hundred thousand keys, 0.83
-and 0.87 at a million and 0.83 and 0.79 at three million.
+and `4`) it reads at 0.92 to 0.94 of FASTER's rate at a hundred thousand keys,
+0.81 to 0.85 at a million and 0.81 to 0.84 at three million.
 
 **The mixes.** On one thread the point mixes trail FASTER for three reasons, each
 found by taking it away: the forms filed beside the writer, puts that append, and
