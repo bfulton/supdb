@@ -2123,8 +2123,7 @@ pub struct Options {
     /// segments, and its next value is written anew. So a program that writes
     /// the same keys over and over is faster with a table that holds them all,
     /// and pays for it in memory: these bytes as they are written, and an
-    /// index of a sixteenth to a half of them, some of it taken at the first
-    /// write. Under a bound on memory a table is written out sooner, once it
+    /// index of a sixteenth to a half of them, taken as the table is made. Under a bound on memory a table is written out sooner, once it
     /// has the room the bound leaves it, as `seal_bytes` says; and by a `sync`
     /// or a `flush`, whatever it holds.
     ///

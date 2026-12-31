@@ -3074,13 +3074,18 @@ mod store_format {
         db.hold_seal_durable(true);
         db.seal().unwrap();
         // The seal's segment renamed into place, its ordered index in
-        // memory until the seal has landed (`Options::ords_behind`).
+        // memory until the seal has landed (`Options::ords_behind`). The name
+        // it had is waited out too: a file system may list both while it
+        // renames, and the copy below opens what is listed.
         let renamed = |d: &Path| {
             let names: Vec<String> = std::fs::read_dir(d)
                 .unwrap()
                 .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
                 .collect();
             names.iter().any(|n| n.ends_with(".sup"))
+                && !names
+                    .iter()
+                    .any(|n| n.starts_with("seal-") && n.ends_with(".tmp"))
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !renamed(&d) {

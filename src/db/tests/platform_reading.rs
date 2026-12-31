@@ -42,7 +42,8 @@ fn an_open_reads_the_platform_once() {
 
 /// A landing in the second after the open reads the platform no more: the
 /// open's reading sized the store a moment ago, and the first landing of
-/// every short load took it again. One later than that reads it once.
+/// every short load took it again. One later than that reads it once, and
+/// again for each second it lasts.
 #[test]
 fn a_landing_beside_the_open_reads_no_platform() {
     let d = fresh("landing-beside-open");
@@ -77,8 +78,13 @@ fn a_landing_beside_the_open_reads_no_platform() {
         panic!("premise: inline");
     };
     m.limit_looked = opened.checked_sub(zselect::S1_PERIOD).unwrap();
+    let began = std::time::Instant::now();
     let (db, later) = landing(db, b"b");
-    assert_eq!(later, 1, "a landing a second on");
+    let lasted = began.elapsed().as_nanos() / zselect::S1_PERIOD.as_nanos();
+    assert!(
+        (1..=1 + lasted).contains(&(later as u128)),
+        "{later} readings at a landing a second on, which took {lasted} s"
+    );
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

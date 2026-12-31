@@ -63,12 +63,21 @@ fn each<T: std::fmt::Debug + Copy + Sync + 'static>(
 /// seed its segments are keyed by, which the store draws.
 const LIFES: [&str; 3] = ["encryption", "segment", "segment.seed"];
 
+/// The policy `sync`, and commits kept whole under one that logs: of two draws
+/// that no store takes together the later holds.
+fn synced(o: &mut Options, sync: SyncPolicy) {
+    o.sync = sync;
+    if sync != SyncPolicy::Unlogged {
+        o.atomicity = Atomicity::Batch;
+    }
+}
+
 /// The values an option is lived under besides its bounds as a number.
 #[rustfmt::skip]
 fn values(name: &str) -> Vec<Value> {
     use {BackgroundIo as Io, ReadAdvice as Advice, SyncPolicy as Sync};
     match name {
-        "sync" => each(name, &[Sync::EveryN(1), Sync::EveryN(u32::MAX), Sync::Explicit, Sync::Unlogged], |o, v| o.sync = v),
+        "sync" => each(name, &[Sync::EveryN(1), Sync::EveryN(u32::MAX), Sync::Explicit, Sync::Unlogged], synced),
         // Writes seen one by one are of a store that logs none.
         "atomicity" => each(name, &[Atomicity::Batch, Atomicity::Write], |o, v| {
             (o.sync, o.atomicity) = (Sync::Unlogged, v)
@@ -87,7 +96,12 @@ fn values(name: &str) -> Vec<Value> {
         }
         // A hold is of a log a commit does not sync.
         "wal_hold_bytes" => each(name, &[0, 4 << 10, usize::MAX], |o, v| {
-            (o.sync, o.wal_hold_bytes) = (Sync::Explicit, v)
+            synced(o, Sync::Explicit);
+            o.wal_hold_bytes = v
+        }),
+        // The table of the writes that are seen one by one.
+        "shared_table_bytes" => each(name, &[1, 64 << 10, 4 << 20], |o, v| {
+            (o.sync, o.atomicity, o.shared_table_bytes) = (Sync::Unlogged, Atomicity::Write, v)
         }),
         // Between the ends of these, a size the life passes many times.
         "scan_cache_bytes" => each(name, &[16 << 10], |o, v| o.scan_cache_bytes = v),
@@ -284,9 +298,16 @@ impl Life {
         // Built where the option alone says so, and the reads below are of
         // it.
         if let [(said, _)] = under {
-            let built = db.zpage_counts().builds;
+            let c = db.zpage_counts();
+            let built = c.builds;
             match said.as_str() {
-                "zpages = Always" => assert!(built > 0, "{}: no compact form", self.name),
+                // A partition with a run past what a record holds inline, as
+                // the appends to one key may come to, takes none.
+                "zpages = Always" => assert!(
+                    built > 0 || c.declined_block_backed >= c.partitions,
+                    "{}: no compact form",
+                    self.name
+                ),
                 "zpages = Off" => assert_eq!(built, 0, "{}", self.name),
                 _ => {}
             }
