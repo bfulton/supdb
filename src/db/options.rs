@@ -2113,16 +2113,28 @@ pub struct Options {
     /// handle that writes is refused.
     #[doc(hidden)]
     pub shared_writers: bool,
-    /// Under `shared_writers`: the bytes of values a fresh
-    /// shared live table takes before a write finds it full; zero takes
-    /// the seal's threshold, a share of the store (`seal_max_pct`). The
-    /// table's index is made whole for it, its pages touched
-    /// (`index_populated`): from a sixteenth of the cap in bytes to a
-    /// quarter of it, up to twice that
-    /// for the power of two (`shared_index_slots`), taken before the first
-    /// key. No more than 4,294,967,294, since the table's records are named
-    /// by thirty-two-bit offsets.
-    #[doc(hidden)]
+    /// Under `Atomicity::Write`, the bytes of values the live table takes
+    /// before it is full and is written out as a segment. Zero, the default,
+    /// takes what `seal_bytes` comes to in a store of its size.
+    ///
+    /// A value put over one of the same length is written where that one
+    /// stands while its key is in the table, and takes no more room. A key
+    /// whose table was written out is looked for in the table and then in the
+    /// segments, and its next value is written anew. So a program that writes
+    /// the same keys over and over is faster with a table that holds them all,
+    /// and pays for it in memory: these bytes as they are written, and an
+    /// index of a sixteenth to a half of them, some of it taken at the first
+    /// write. Under a bound on memory a table is written out sooner, once it
+    /// has the room the bound leaves it, as `seal_bytes` says; and by a `sync`
+    /// or a `flush`, whatever it holds.
+    ///
+    /// It is the size of the table a handle's writes go to, and the `Db`'s puts.
+    /// What the `Db` appends, or puts above every key of the store, as a load
+    /// does, goes to one that `seal_bytes` fills, until a write of the other
+    /// kind. The first table the `Db`'s own puts ask for has an index for four
+    /// times what `seal_bytes` comes to, and is written out once that is full.
+    /// No more than 4,294,967,294, since the table's records are named by
+    /// thirty-two-bit offsets.
     pub shared_table_bytes: usize,
     /// Under `shared_writers`: the slots a shared table's index
     /// is made with, rounded up to a power of two; zero sizes it from the

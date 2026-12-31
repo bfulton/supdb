@@ -453,8 +453,8 @@ sets either beside it, and both are kept for pricing.
 The live table of `supdb-heldinplace` follows who writes it: the one writer's,
 with the block cache, the upkeep thread and ordered ingest, until a thread's
 handle writes or the writer itself puts, and then one every handle writes at
-once with no lock between them, sized from the store's keys as FASTER's log is,
-until the handles have gone and the writer has left it. The first the writer's
+once with no lock between them, sized from the store's keys as FASTER's log is
+(`Options::shared_table_bytes`), until the handles have gone and the writer has left it. The first the writer's
 own puts ask for has an index for four of the store's seals and no more, since
 the put that asks waits while it is zeroed; where they fill it, the next has
 the whole. So in the `threads`

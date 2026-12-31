@@ -725,6 +725,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   thread and at several, `Always` beside RocksDB's group commit and `Explicit`
   beside FASTER's checkpoints too, and is then opened, documented and held to its
   crash states as the others are, or stays refused with its price recorded.
+- **The modes' older names.** `Options::respell` takes the four hidden options
+  the suite set before the modes were public (`put_in_place`, `share_on_write`,
+  `shared_fall_always`, `held_frames`) for the modes they stood for, so that the
+  suite of the base a change is timed against opens both engines. Done when that
+  base's suite names the modes, and the four, `respell` and their two tests are
+  gone.
 - **The store in one file.** Segments, indexes and form files can be extents of
   one file (`Options::one_file`, off). Left: the log, the manifest's slots and
   the open run in the file, a checkpoint by copy, and a store made at a path

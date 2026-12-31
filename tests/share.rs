@@ -2149,6 +2149,83 @@ fn the_table_installed_for_the_handles_is_made_whole() {
     }
 }
 
+/// A table of a stated size (`Options::shared_table_bytes`) is written out at
+/// that size, whoever writes it: puts that come to ten times `seal_bytes`, and
+/// the same keys put five times over, make no segment, where a store that
+/// states no size makes some; and puts past the size make one. Every write
+/// reads back at each step.
+#[test]
+fn a_table_of_a_stated_size_is_written_out_at_that_size() {
+    let _w = Watchdog::arm("a table of a stated size waited a minute");
+    let value = |round: usize, i: usize| {
+        let mut v = vec![round as u8; 1000];
+        v[..8].copy_from_slice(&(i as u64).to_le_bytes());
+        v
+    };
+    for (name, bytes, by_handle) in [
+        ("sized-writer", 8 << 20, false),
+        ("sized-handle", 8 << 20, true),
+        ("unsized-writer", 0, false),
+        ("unsized-handle", 0, true),
+    ] {
+        let o = Options {
+            seal_bytes: 256 << 10,
+            shared_table_bytes: bytes,
+            partition_on_flush: false,
+            ..options()
+        };
+        let d = common::scratch(name);
+        let mut db = Db::create(&d, o).unwrap();
+        // The greatest key first, and one under it: every put from here is one
+        // among the store's keys, and goes to the table in question.
+        let mut model = Model::new();
+        for i in [9000, 8999] {
+            db.put(&key(i), &value(0, i));
+            model.insert(key(i), value(0, i));
+        }
+        let w = by_handle.then(|| db.writer().unwrap());
+        db.commit().unwrap();
+        db.settle().unwrap();
+        assert!(db.live_shared(), "{name}");
+        let before = db.segments();
+        let put = |db: &mut Db, model: &mut Model, round: usize, i: usize| {
+            let (k, v) = (key(i), value(round, i));
+            match &w {
+                Some(w) => write(db, || w.put(&k, &v)),
+                None => db.put(&k, &v),
+            }
+            model.insert(k, v);
+            if i.is_multiple_of(50) {
+                db.commit().unwrap();
+            }
+        };
+        for round in 0..5 {
+            for i in 0..2500 {
+                put(&mut db, &mut model, round, i);
+            }
+        }
+        db.commit().unwrap();
+        // Waits out a table on its way to a segment, and writes out none.
+        db.settle().unwrap();
+        assert_eq!(db.segments() > before, bytes == 0, "{name}: under its size");
+        // By point: a scan closes the table those writes go to, and the next
+        // of them would write it out whatever its size.
+        for (k, v) in &model {
+            assert_eq!(values(&db, k), std::slice::from_ref(v), "{name}: {k:?}");
+        }
+        for i in 2500..9000 {
+            put(&mut db, &mut model, 5, i);
+        }
+        db.commit().unwrap();
+        db.settle().unwrap();
+        assert!(db.segments() > before, "{name}: past it");
+        hold(&db, &model, name);
+        drop(w);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A value of over an arena block put through a handle into a table made
 /// whole is laid past the blocks made ahead, each of which is a block's
 /// bytes: it reads back whole, beside the keys written before it and

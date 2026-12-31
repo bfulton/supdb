@@ -501,6 +501,13 @@ fn from_four_threads() -> supdb::Result<()> {
 }
 ```
 
+A value put over one of the same length is written where that one stands, as long
+as its key is in the table those writes go to. A program that writes the same keys
+over and over wants a table that holds them all:
+`Options::shared_table_bytes` is its size, and by default it is written out
+as a segment at a tenth of the store or 32 MiB, whichever is less, until the store
+is large. A `sync` writes it out too, so such a program syncs seldom.
+
 A snapshot there closes the table that every handle writes, where a write has
 come to it. That costs the store a seal and has the handles' next writes wait for
 a commit, so a program that takes one for every read has the wrong mode. Scans

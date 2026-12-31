@@ -18,6 +18,14 @@ the open, and refuses a newer one by its version.
 
 ### Added
 
+- `SyncPolicy::Unlogged`: no log is kept, so no commit pays for one, and a `sync`
+  costs a `flush`. A process that is killed loses what it committed since.
+- `Atomicity` and `Options::atomicity`: `Batch`, the default, shows and keeps a
+  commit's writes together. `Write`, which `Unlogged` alone takes, shows each
+  write by itself as its call returns, and takes writes from handles on any
+  thread (`Db::writer`).
+- `Options::shared_table_bytes`: under `Atomicity::Write`, how much the table those
+  writes go to holds before it is written out.
 - `Reader::scan_range` and `Reader::scan_prefix`: a scan to an end key, and
   over the keys that share a prefix.
 - `Reader::cursor`: a position in the store that outlives a call.

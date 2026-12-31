@@ -139,7 +139,6 @@ Options::share_snapshot	arm	supdb-nosnap
 Options::shared_fall_always	internal	an arm gone from the suite, set by the suite at the base this one is timed against; goes with the next change
 Options::shared_index_slots	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
 Options::shared_marks	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
-Options::shared_table_bytes	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
 Options::shared_writers	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
 Options::snapshot_carry	arm	supdb-snapcarry
 Options::upkeep_alert	arm	supdb-heldinline, supdb-heldnoalert, supdb-ingestnoalert
