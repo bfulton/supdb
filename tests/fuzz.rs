@@ -1303,6 +1303,7 @@ fn opts(c: &Cfg) -> Options {
     }
     if env_flag("ZFUZZ_GATHER") {
         o.gather_share = 1;
+        o.gather_always = true;
     }
     o.recycle_wal = !m.no_recycle;
     o.memory_budget = m.budget;

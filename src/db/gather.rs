@@ -5,9 +5,11 @@
 //! over it hold. The seal threshold grows with the store so that the trigger's
 //! pieces hold a quarter of what their merge rewrites, and stops growing where
 //! the table meets its limit or its share of a bound on memory: past it, four
-//! pieces of a megabyte had a partition of forty-five written again. There, and
-//! under any range the writes are few to, the pieces are merged into one first,
-//! and the partition when they come to its quarter.
+//! pieces of a megabyte had a partition of forty-five written again. There the
+//! pieces are merged into one first, and the partition when they come to its
+//! quarter. Where the threshold grows they are not, however few the writes to a
+//! range: such a store is small or in memory whole, its rewrites are cheap, and
+//! each piece left standing is one more under every scan.
 
 use super::*;
 
@@ -75,12 +77,41 @@ pub(super) fn gather_run(newest_first: impl Iterator<Item = u64>) -> usize {
     n
 }
 
+/// Whether tables of `seal` bytes are small for a store of `data`: `trigger`
+/// of them, spread even over it, bring less than a merge is worth, and by a
+/// margin, since a threshold that grows with the store brings just that
+/// (`Reader::threshold_for`).
+pub(super) fn seals_small(seal: usize, trigger: usize, share: u64, data: u64) -> bool {
+    let brought = (seal as u64).saturating_mul(trigger as u64);
+    brought.saturating_mul(share.saturating_add(1)) < data
+}
+
 impl Maint {
+    /// `seals_small` of this store as it is: a table is sealed at the
+    /// threshold, or at the top its room gave it where that is less.
+    fn sealed_small(&self, share: u64) -> bool {
+        #[cfg(feature = "testing")]
+        if self.opts.gather_always {
+            return true;
+        }
+        let top = self.shared.table_pool.2.as_ref().map_or(usize::MAX, |room| {
+            room.top.load(AtomicOrdering::Relaxed).max(SEAL_CAP_FLOOR)
+        });
+        let data = self.state().data_bytes.saturating_mul(DATA_PER_FILE.1) / DATA_PER_FILE.0;
+        seals_small(
+            self.threshold_for(false).min(top),
+            self.opts.l0_trigger.max(1),
+            share,
+            data,
+        )
+    }
+
     /// `due` parted: the ranges whose pieces are worth the rewrite of their
     /// partition, and gathers of the others' pieces, of at least `trigger` each,
     /// the ranges with the most pieces first and up to the bytes a gather takes
     /// (`GATHER_PART`). A range with neither is left for a later plan. All of
-    /// `due` is worth it where a piece is cut at no partition's fences, since
+    /// `due` is worth it where the tables are not sealed small for the store
+    /// (`seals_small`), where a piece is cut at no partition's fences, since
     /// only a merge into partitions cuts it, and at a trigger of one, which
     /// asks for ranges no piece stands over.
     pub(super) fn thin_out(&self, due: Vec<Fence>, trigger: usize) -> Parted {
@@ -92,7 +123,7 @@ impl Maint {
             gathers: Vec::new(),
             gathers_most: 0,
         };
-        if share == 0 || trigger < 2 || !st.l0_aligned {
+        if share == 0 || trigger < 2 || !st.l0_aligned || !self.sealed_small(share) {
             out.worth = due;
             return out;
         }

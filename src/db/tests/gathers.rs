@@ -22,6 +22,7 @@ fn opts() -> Options {
         publish_in_background: false,
         partition_bytes: Some(256 << 10),
         l0_trigger: 4,
+        gather_always: true,
         zpages: ZPages::Off,
         ..Options::default()
     }
@@ -298,6 +299,64 @@ fn thin_pieces_are_merged_with_each_other_until_they_are_a_quarter() {
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// Pieces are gathered where the tables are sealed small for the store, by
+/// the limit of what one may hold here, and by no more than that: with tables
+/// that grow with it the same store has its partitions written again, as with
+/// no gathers, and no piece is left standing that a scan would read.
+#[test]
+fn a_store_whose_tables_grow_with_it_gathers_nothing() {
+    for held in [false, true] {
+        let d = scratch(if held { "held" } else { "grows" });
+        let mut o = Options {
+            gather_always: false,
+            ..opts()
+        };
+        if held {
+            // A table is full at a quarter of a segment's records.
+            o.seal_bytes = 32 << 10;
+            o.segment.max_recs = 128 << 10;
+        }
+        let (mut db, mut model) = store(&d, o);
+        let before = parts(&db);
+        let gathers0 = db.seal_waits().gathers;
+        for round in 1..=12 {
+            write_thin(&mut db, &mut model, round);
+            landed(&mut db);
+        }
+        let gathers = db.seal_waits().gathers - gathers0;
+        let kept = parts(&db).iter().filter(|p| before.contains(p)).count();
+        assert_eq!(gathers > 0, held, "{gathers} gathers");
+        assert_eq!(kept, if held { before.len() } else { 0 }, "partitions kept");
+        holds(&db, &model, if held { "held" } else { "grows" });
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A threshold that is the store's size over four times the trigger, or a
+/// tenth of the store, is not small for it, and one that has stopped growing
+/// is once the store is a quarter past where it stopped.
+#[test]
+fn tables_are_small_for_a_store_past_what_they_grow_to() {
+    let share = gather::GATHER_SHARE;
+    for trigger in [1, 2, 4, 9] {
+        for data in [1u64 << 20, 40 << 20, 7 << 30, 1 << 40] {
+            let grown = (data / (4 * trigger as u64)) as usize;
+            assert!(!gather::seals_small(grown, trigger, share, data));
+            assert!(gather::seals_small(grown / 2, trigger, share, data));
+            assert!(gather::seals_small(grown / 5 * 3, trigger, share, data));
+        }
+    }
+    let tenth = |data: u64| (data / 10) as usize;
+    assert!(!gather::seals_small(tenth(40 << 20), 4, share, 40 << 20));
+    let held = 256usize << 20;
+    let stops = held as u64 * 16;
+    assert!(!gather::seals_small(held, 4, share, stops / 4 * 5));
+    assert!(gather::seals_small(held, 4, share, stops / 4 * 5 + 1));
+    assert!(!gather::seals_small(usize::MAX, 4, share, u64::MAX));
+    assert!(!gather::seals_small(1 << 20, 4, share, 0));
 }
 
 /// A hundredth of the store's keys written, spread over every partition.

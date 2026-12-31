@@ -1151,6 +1151,7 @@ fn a_merge_and_a_seal_hear(gather_share: u64) {
         partition_bytes: Some(256 << 10),
         l0_trigger: 2,
         gather_share,
+        gather_always: true,
         zpages: ZPages::Off,
         ..Options::default()
     };

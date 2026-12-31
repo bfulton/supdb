@@ -8506,6 +8506,7 @@ fn pieces_are_not_merged_with_one_whose_keys_share_a_blocks_bytes() {
         zpages: supdb::ZPages::Off,
         publish_in_background: false,
         l0_trigger: 2,
+        gather_always: true,
         ..common::files(common::options())
     };
     let mut db = Db::create(&d, o.clone()).unwrap();
@@ -18666,6 +18667,7 @@ fn kept_piece_ranks(kind: &str, gather_share: u64, after: (usize, usize)) {
         partition_bytes: Some(64 << 20),
         l0_trigger: 2,
         gather_share,
+        gather_always: true,
         ..common::options()
     };
     let mut db = Db::create(&d, opts).unwrap();
@@ -18803,6 +18805,7 @@ fn a_scan_snapshot_stands_across_a_publish_that_leaves_the_memtables() {
             partition_bytes: Some(64 << 20),
             l0_trigger: 2,
             gather_share,
+            gather_always: true,
             scan_block_cache: block_cache,
             // The builds counted below are the scans' own.
             forms_settle_backlog_pct: 0,
@@ -21342,6 +21345,7 @@ fn held_landing(kind: &str, gather_share: u64, after: (usize, usize)) {
         partition_bytes: Some(64 << 20),
         l0_trigger: 2,
         gather_share,
+        gather_always: true,
         ..common::options()
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
