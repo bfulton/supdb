@@ -200,19 +200,15 @@ fn a_read_hands_each_piece_its_own_word() {
 /// tombstone pass once a tombstone stands; a word handed to the wrong
 /// piece finds nothing there and is refused (`Seg::bits`). The
 /// two-source read first, over the partition alone, and it and the
-/// placed read again by the partition's word an ask ahead took
-/// (`Fell`).
+/// placed read again by the partition's word a read past a shared table
+/// takes with it (`Fell`).
 #[test]
 fn each_read_over_pieces_answers_as_the_model() {
     let dir = crate::scratch::path("piece-words-reads");
     let _ = std::fs::remove_dir_all(&dir);
-    // `shared_fall_always`, so that a read may take its partition's
-    // word ahead of the live table (`Reader::fall_ask`) whatever the
-    // handle has seen.
     let opts = Options {
         zpages: ZPages::Off,
         l0_trigger: 64,
-        shared_fall_always: true,
         ..Options::default()
     };
     let mut db = Db::create(&dir, opts).unwrap();
@@ -237,17 +233,17 @@ fn each_read_over_pieces_answers_as_the_model() {
         .collect();
     let all = probes.len() as u32;
     // The two-source read over the partition alone, by the word it
-    // takes itself and by the one the ask ahead took (`Fell`).
+    // takes itself and by the one it is given (`Fell`).
     {
         let _e = db.entered();
         let st = db.state();
         let mut lone = 0;
         for p in &probes {
             let want = model.get(p).cloned().unwrap_or_default();
-            let fell = db.fall_ask(st, p);
+            let fell = db.fell(st, p, st.mem.hash(p));
             assert!(
                 fell.is_some_and(|f| f.part.is_some()),
-                "the ask ahead took the partition's word"
+                "the partition's word was taken"
             );
             for pre in [None, fell] {
                 let mut got: Vec<Vec<u8>> = Vec::new();
@@ -281,7 +277,7 @@ fn each_read_over_pieces_answers_as_the_model() {
     // Every path over every probe: (placed, layered) reads that
     // answered, which the others are held to as well as the model.
     // The placed read by the words it takes itself, and again by the
-    // partition's word from the ask ahead (`Fell`).
+    // partition's word it is given (`Fell`).
     let check = |db: &Db, model: &std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>, when: &str| {
         let _e = db.entered();
         let st = db.state();
@@ -303,10 +299,10 @@ fn each_read_over_pieces_answers_as_the_model() {
                 want.len(),
                 "{when}, the count: {p:?}"
             );
-            let fell = db.fall_ask(st, p);
+            let fell = db.fell(st, p, st.mem.hash(p));
             assert!(
                 fell.is_some_and(|f| f.part.is_some()),
-                "{when}: the ask ahead took the partition's word"
+                "{when}: the partition's word was taken"
             );
             let mut answered = [false; 2];
             for (way, pre) in [None, fell].into_iter().enumerate() {

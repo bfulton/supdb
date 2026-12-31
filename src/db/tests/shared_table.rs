@@ -296,6 +296,21 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+thread_local! {
+    /// A test's: run once by this thread's next shared insert as soon as its
+    /// record's slot names it (`Index::name_record`), for another writer's
+    /// write of the key and its read of it back.
+    static RECORD_NAMED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A test's seam in `Index::name_record`; see `RECORD_NAMED`.
+pub(super) fn record_named() {
+    if let Some(f) = RECORD_NAMED.with(|h| h.borrow_mut().take()) {
+        f();
+    }
+}
+
 /// A test's seam in `insert_shared`; see `SLOT_CLAIMED`.
 pub(super) fn slot_claimed() {
     if let Some(f) = SLOT_CLAIMED.with(|h| h.borrow_mut().take()) {
@@ -2222,6 +2237,45 @@ fn an_rmw_that_overwrites_holds_its_lock_from_its_read_to_its_write() {
     }
 }
 
+/// A put of another length lays its value where the arena has come to since,
+/// which may be another block of it than the key's record is in: the lean read
+/// and the lean overwrite find the value there by the record's word
+/// (`HeadWord`).
+#[test]
+fn a_value_laid_in_another_block_than_its_record_is_read_and_written_there() {
+    let m = rewriting(64 << 20);
+    let mut l = TableLocal::default();
+    let put = |l: &mut TableLocal, k: &[u8], v: &[u8]| {
+        let w = SharedWrite::Put(v);
+        assert!(m.write_shared(l, None, m.hash(k), k, w).unwrap());
+    };
+    let (k, block) = (key(0), m.vals.block_len());
+    put(&mut l, &k, &[1u8; 100]);
+    let e = m.probe_entry(m.hash(&k), &k).unwrap().1;
+    let r = e.key_off as usize - super::REC_HDR;
+    let mut i = 1;
+    while m.vals.shared_used() < 2 * block {
+        put(&mut l, &key(i), &[7u8; 100]);
+        i += 1;
+    }
+    put(&mut l, &k, &[2u8; 60]);
+    let at = MemTable::head(m.probe_entry(m.hash(&k), &k).unwrap().1) as usize;
+    assert_ne!(at / block, r / block, "premise: another block");
+    let word = m.rec_head(r).load();
+    assert_eq!(word.one(), Some(60), "premise: the word says the length");
+    assert_eq!(lean(&m, &k), ("done", vec![vec![2u8; 60]]));
+    let mut old = super::Replaced::new();
+    assert_eq!(
+        m.lean_overwrite(&mut l, m.hash(&k), &k, &[3u8; 60], Some(&mut old)),
+        LeanWrite::Done
+    );
+    assert_eq!(old.bytes(), [2u8; 60]);
+    assert_eq!(lean(&m, &k), ("done", vec![vec![3u8; 60]]));
+    for j in 1..i {
+        assert_eq!(lean(&m, &key(j)), ("done", vec![vec![7u8; 100]]), "{j}");
+    }
+}
+
 /// A lean overwrite writes a value of its key's value's length where it
 /// lies, under the record's lock, giving the value it replaces first:
 /// no head moved, no byte laid down, the lock moved on by two. It
@@ -2347,6 +2401,144 @@ fn a_lean_writer_leaves_a_tentative_slot_of_its_tag_to_the_layered_path() {
         m.lean_overwrite(&mut l, h, &k, &[1u8; 100], None),
         LeanWrite::Other
     );
+}
+
+/// A record's mark is set by the time its slot names it: a second writer
+/// that meets the slot writes the key, and its own read of the key, which
+/// asks the marks first, finds what it wrote. The first writer is held as
+/// soon as its slot is stored.
+#[test]
+fn a_record_is_marked_before_its_slot_names_it() {
+    let d = crate::scratch::path("marked-first");
+    let _ = std::fs::remove_dir_all(&d);
+    let mut db = super::Db::create(
+        &d,
+        super::Options {
+            sync: super::SyncPolicy::Unlogged,
+            atomicity: super::Atomicity::Write,
+            ..super::Options::default()
+        },
+    )
+    .unwrap();
+    let (first, second) = (db.reader().unwrap(), db.reader().unwrap());
+    // The live table is shared from the first handle's claim on.
+    let w = db.writer().unwrap();
+    assert!(w.put(b"other", b"v").unwrap());
+    let ran = std::rc::Rc::new(std::cell::Cell::new(false));
+    let at = ran.clone();
+    RECORD_NAMED.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            assert!(second.put(b"k", b"two").unwrap());
+            let mut got = Vec::new();
+            second.read_all(b"k", |v| got.push(v.to_vec())).unwrap();
+            assert_eq!(got, [b"two"], "the second writer's own write");
+            at.set(true);
+        }))
+    });
+    assert!(first.put(b"k", b"one").unwrap());
+    assert!(ran.get(), "premise: the second writer met the slot");
+    drop((first, w, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The marks of an index at its half load: every key the table holds is
+/// marked, about a quarter of the keys it does not hold are too, and a mark
+/// is no sign of the key's slot. A table made without them asks nothing of
+/// them and holds every key for a possible one.
+#[test]
+fn the_marks_hold_every_key_of_the_table_and_a_quarter_of_the_others() {
+    let m = rewriting(1 << 20);
+    let idx = m.index().unwrap();
+    let n = idx.slots.len() as u64 / 2;
+    assert_eq!(idx.slots.own_marks, idx.slots.len() / super::MARKED_SLOTS);
+    assert!(!m.may_hold(m.hash(&key(0))), "an empty table");
+    for i in 0..n {
+        let k = key(i);
+        let h = m.hash(&k);
+        idx.name_record(slot_of(h, idx.mask), h, 1);
+    }
+    for i in 0..n {
+        assert!(m.may_hold(m.hash(&key(i))), "key {i}");
+    }
+    let alike = (n..5 * n).filter(|&i| m.may_hold(m.hash(&key(i)))).count() as f64;
+    let part = alike / (4 * n) as f64;
+    assert!((0.20..0.24).contains(&part), "{part} of the keys it lacks");
+    let bare = rewriting(1 << 20).unmarked();
+    assert!(bare.may_hold(bare.hash(&key(1))));
+    let mut l = TableLocal::default();
+    assert_eq!(lean(&bare, &key(1)), ("absent", vec![]));
+    assert!(bare
+        .write_shared(
+            &mut l,
+            None,
+            bare.hash(&key(1)),
+            &key(1),
+            SharedWrite::Put(b"v")
+        )
+        .unwrap());
+    assert_eq!(lean(&bare, &key(1)), ("done", vec![b"v".to_vec()]));
+    let made = &bare.index().unwrap().slots;
+    // SAFETY: the marks' words of a table this test alone holds.
+    let words = unsafe { std::slice::from_raw_parts(made.ptr.add(made.n), made.own_marks) };
+    assert!(words.iter().all(|w| w.load(Relaxed) == 0), "left unwritten");
+}
+
+/// A shared table's index is sized at the mean record of the store's
+/// segments, held between the least a record lays down and four times that:
+/// for a store that holds nothing or keys alone, hundred-byte values, and
+/// values of a kilobyte. Its marks keep to `MARK_WORDS`, however many slots
+/// they stand for.
+#[test]
+fn a_shared_index_is_sized_by_the_records_the_store_holds() {
+    for (len, want) in [
+        (None, 64),
+        (Some(0), 64),
+        (Some(100), 164),
+        (Some(1000), 256),
+    ] {
+        let d = crate::scratch::path(&format!("sized-index-{len:?}"));
+        let _ = std::fs::remove_dir_all(&d);
+        let mut db = super::Db::create(
+            &d,
+            super::Options {
+                sync: super::SyncPolicy::Unlogged,
+                atomicity: super::Atomicity::Write,
+                ..super::Options::default()
+            },
+        )
+        .unwrap();
+        if let Some(len) = len {
+            for i in 0..200 {
+                db.append(&key(i), &vec![7u8; len]);
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            db.settle().unwrap();
+        }
+        let _op = db.op();
+        let st = db.state();
+        assert_eq!(st.segs.is_empty(), len.is_none(), "premise: {len:?}");
+        assert_eq!(super::shared_entry_bytes(&st.segs), want, "{len:?}");
+        let cap = db.r.shared.shared_cap.load(Relaxed);
+        drop(_op);
+        let w = db.writer().unwrap();
+        assert!(w.put(b"k", b"v").unwrap());
+        let _op = db.op();
+        let idx = db.mem().index().unwrap();
+        assert!(db.mem().shared.is_some(), "premise: a shared table");
+        assert_eq!(
+            idx.slots.len(),
+            (2 * cap / want).next_power_of_two(),
+            "{len:?}"
+        );
+        drop(_op);
+        drop((w, db));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    let src = super::blocks::Source::new(true, None);
+    let wide = super::Index::with_marks(super::MARKED_SLOTS * super::MARK_WORDS * 2, src).unwrap();
+    assert_eq!(wide.slots.own_marks, super::MARK_WORDS);
+    assert_eq!(wide.slots.mark_bits, super::MARK_WORDS * 64 - 1);
 }
 
 /// A lean probe takes only the record of its own key where a slot

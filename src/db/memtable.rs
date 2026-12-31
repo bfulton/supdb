@@ -1512,9 +1512,31 @@ const _: () = assert!(
         && REC_LOCK.is_multiple_of(4)
 );
 
-/// The bytes a shared table's index is sized for an entry at: an entry with
-/// a key of sixteen bytes and no value lays down about this much.
+/// The least bytes a shared table's index is sized for an entry at
+/// (`shared_entry_bytes`): an entry with a key of sixteen bytes and no value
+/// lays down about this much.
 pub(super) const SHARED_ENTRY_BYTES: usize = 64;
+
+/// The bytes a shared table's index is sized for an entry at, over a store of
+/// these segments: what a record of their mean key and value lays down. At
+/// `SHARED_ENTRY_BYTES` for every store, the index over three million keys of
+/// a hundred bytes was 128 MiB, zeroed before the first write is taken, for a
+/// table that is full by its bytes at a fifth of the slots. No more than four
+/// times that least, since the writes to come may be smaller than what is
+/// stored, and a table is full at half its slots.
+pub(super) fn shared_entry_bytes(segs: &[std::sync::Arc<Seg>]) -> usize {
+    let (keys, data) = segs.iter().fold((0u64, 0u64), |(k, d), s| {
+        (
+            k.saturating_add(s.blob.keys() as u64),
+            d.saturating_add(s.data),
+        )
+    });
+    let mean = data.checked_div(keys).unwrap_or(0);
+    usize::try_from(mean)
+        .unwrap_or(usize::MAX)
+        .saturating_add(REC_HDR + 2 * CHUNK_HDR)
+        .clamp(SHARED_ENTRY_BYTES, 4 * SHARED_ENTRY_BYTES)
+}
 /// The low half of an index word a writer has claimed for a key it is still
 /// laying down: no entry is numbered this high, the slab addressing 2^28, and
 /// no record is given a slot that would read so (`insert_record`).
@@ -1846,10 +1868,82 @@ pub(super) struct Look<'a> {
     pub(super) copy: Option<Box<(ChainCopy, bool)>>,
 }
 
+/// The word a key's chain begins at: its newest chunk's offset plus one, or
+/// zero for no chain. In a record's word (`REC_HEAD`), where the chain is one
+/// put's over nothing and its value one a lean read copies (`LEAN_COPY`), the
+/// value's length stands above the offset beside a mark, so that a read or an
+/// overwrite goes to the value's bytes without a look at the chunk's header and
+/// another at the tombstone's under it. An entry's word (`Entry`), which other
+/// code reads as a number, never carries the mark.
+#[derive(Clone, Copy)]
+pub(super) struct HeadWord(u64);
+
+impl HeadWord {
+    /// The mark, and where the length stands.
+    const ONE: u64 = 1 << 63;
+    const LEN: u32 = 48;
+    const AT: u64 = (1 << HeadWord::LEN) - 1;
+
+    /// The chain at `chunk`, whatever it is.
+    #[inline(always)]
+    pub(super) fn of(chunk: u64) -> HeadWord {
+        debug_assert!(chunk < HeadWord::AT, "an offset of the arena's");
+        HeadWord(chunk + 1)
+    }
+
+    /// The chain a record is given: `w`, laid at `chunk` over `below`.
+    #[inline(always)]
+    pub(super) fn laid(chunk: u64, below: u64, w: SharedWrite<'_>) -> HeadWord {
+        let at = HeadWord::of(chunk);
+        match w {
+            SharedWrite::Put(v) if below == NO_CHUNK && v.len() <= LEAN_COPY => {
+                HeadWord(at.0 | HeadWord::ONE | (v.len() as u64) << HeadWord::LEN)
+            }
+            _ => at,
+        }
+    }
+
+    /// The offset of the chain's newest chunk, or `NO_CHUNK`.
+    #[inline(always)]
+    pub(super) fn at(self) -> u64 {
+        match self.0 & HeadWord::AT {
+            0 => NO_CHUNK,
+            h => h - 1,
+        }
+    }
+
+    /// The length of the chain's one value, where the word says it.
+    #[inline(always)]
+    pub(super) fn one(self) -> Option<usize> {
+        let said = self.0 & HeadWord::ONE != 0;
+        said.then_some((self.0 & !HeadWord::ONE) as usize >> HeadWord::LEN)
+    }
+}
+
+// The length stands below the mark.
+const _: () = assert!((LEAN_COPY as u64) < 1 << (63 - HeadWord::LEN));
+
+/// Where a `HeadWord` lies.
+#[derive(Clone, Copy)]
+pub(super) struct HeadCell<'t>(&'t AtomicU64);
+
+impl HeadCell<'_> {
+    #[inline(always)]
+    pub(super) fn load(self) -> HeadWord {
+        HeadWord(self.0.load(AtomicOrdering::Acquire))
+    }
+
+    /// The chain moved to `to`, whose chunks are written.
+    #[inline(always)]
+    pub(super) fn publish(self, to: HeadWord) {
+        self.0.store(to.0, AtomicOrdering::Release);
+    }
+}
+
 /// The words a writer changes one key's chain through (`MemTable::key_cells`).
 pub(super) struct KeyCells<'t> {
     pub(super) lock: &'t AtomicU32,
-    pub(super) head: &'t AtomicU64,
+    pub(super) head: HeadCell<'t>,
     pub(super) count: &'t AtomicU32,
 }
 
@@ -2528,10 +2622,10 @@ pub(super) struct SegWord {
     pub(super) of: u64,
 }
 
-/// What a read took ahead of the live table's probe (`Reader::fall_ask`):
-/// the key's word under the live table's seed, its partition, and its word
-/// in that partition, whose first slot was asked for with it, where the
-/// store has the partition.
+/// What a read of a key a shared table does not hold, or does not hold
+/// alone, takes to the read below (`Reader::fell`): the key's word under the
+/// live table's seed, which the table's probe took, its partition, and its
+/// word in that partition, where the store has one.
 #[derive(Clone, Copy)]
 pub(super) struct Fell {
     pub(super) kw: KeyWord,
@@ -2671,11 +2765,32 @@ pub(super) struct Index {
     pub(super) mask: usize,
 }
 
+/// The slots of an index one word of its marks is for (`Index::may_hold`):
+/// two bits a slot, four an entry of an index at its half load, where a
+/// quarter of the marks are set.
+pub(super) const MARKED_SLOTS: usize = 32;
+/// The most words of marks an index keeps, half a mebibyte: past a core's own
+/// cache a mark is a miss like the slot it stands for, and the reads and
+/// inserts of a store of three million keys, four mebibytes of marks, were
+/// slower with them than without. In a table past it more of the marks are
+/// set, and more reads probe the slots for nothing.
+pub(super) const MARK_WORDS: usize = 64 << 10;
+
+/// The marks of an index that keeps none: every key may be held.
+static ALL_MARKED: AtomicU64 = AtomicU64::new(u64::MAX);
+
 /// The index's slots: `n` words, zero to begin with, in one block from
-/// `blocks::alloc` that goes with the index.
+/// `blocks::alloc` that goes with the index, and behind them in the same
+/// block the words of its marks, where it keeps any.
 pub(super) struct Slots {
     pub(super) ptr: *mut AtomicU64,
     pub(super) n: usize,
+    /// The marks' words in the block.
+    pub(super) own_marks: usize,
+    /// The marks a read asks, `mark_bits` and one of them, a power of two:
+    /// the block's own, or `ALL_MARKED`.
+    pub(super) marks: *const AtomicU64,
+    pub(super) mark_bits: usize,
     pub(super) src: blocks::Source,
 }
 
@@ -2686,10 +2801,31 @@ unsafe impl Send for Slots {}
 unsafe impl Sync for Slots {}
 
 impl Slots {
-    /// A block the kernel or the allocator will not give is the error.
-    pub(super) fn new(n: usize, src: blocks::Source) -> std::io::Result<Slots> {
-        let ptr = src.alloc(n * std::mem::size_of::<AtomicU64>(), true)? as *mut AtomicU64;
-        Ok(Slots { ptr, n, src })
+    /// `n` slots and `own_marks` words of marks, none or a power of two. A
+    /// block the kernel or the allocator will not give is the error.
+    pub(super) fn new(n: usize, own_marks: usize, src: blocks::Source) -> std::io::Result<Slots> {
+        let bytes = (n + own_marks) * std::mem::size_of::<AtomicU64>();
+        let ptr = src.alloc(bytes, true)? as *mut AtomicU64;
+        let mut s = Slots {
+            ptr,
+            n,
+            own_marks,
+            marks: &ALL_MARKED,
+            mark_bits: 63,
+            src,
+        };
+        if own_marks > 0 {
+            assert!(own_marks.is_power_of_two(), "a mark is found by a mask");
+            // SAFETY: the words after the slots, in the block made for both.
+            s.marks = unsafe { ptr.add(n) };
+            s.mark_bits = own_marks * 64 - 1;
+        }
+        Ok(s)
+    }
+
+    /// The block's length.
+    pub(super) fn bytes(&self) -> usize {
+        (self.n + self.own_marks) * std::mem::size_of::<AtomicU64>()
     }
 }
 
@@ -2705,12 +2841,7 @@ impl std::ops::Deref for Slots {
 impl Drop for Slots {
     fn drop(&mut self) {
         // SAFETY: allocated by `new` with this length.
-        unsafe {
-            self.src.free(
-                self.ptr as *mut u8,
-                self.n * std::mem::size_of::<AtomicU64>(),
-            )
-        };
+        unsafe { self.src.free(self.ptr as *mut u8, self.bytes()) };
     }
 }
 
@@ -2718,9 +2849,55 @@ impl Index {
     pub(super) fn with_slots(n: usize, src: blocks::Source) -> std::io::Result<Index> {
         debug_assert!(n.is_power_of_two());
         Ok(Index {
-            slots: Slots::new(n, src)?,
+            slots: Slots::new(n, 0, src)?,
             mask: n - 1,
         })
+    }
+
+    /// The index of a shared table of records: `n` slots, and its marks.
+    pub(super) fn with_marks(n: usize, src: blocks::Source) -> std::io::Result<Index> {
+        debug_assert!(n.is_power_of_two() && n >= MARKED_SLOTS);
+        Ok(Index {
+            slots: Slots::new(n, (n / MARKED_SLOTS).min(MARK_WORDS), src)?,
+            mask: n - 1,
+        })
+    }
+
+    /// The word of the marks `hash` is in, and its bit there, by the hash's
+    /// low half, which no slot is found by.
+    #[inline(always)]
+    fn mark_of(&self, hash: u64) -> (&AtomicU64, u64) {
+        let at = hash as usize & self.slots.mark_bits;
+        // SAFETY: a word of the marks, by the mask (`Slots::new`), which live
+        // as long as the index's block, or for the process's life.
+        let word = unsafe { &*self.slots.marks.add(at / 64) };
+        (word, 1 << (at % 64))
+    }
+
+    /// Whether the index may name a record of a key of this hash. Where it
+    /// may not, it names none: a record is marked before its slot is stored
+    /// (`name_record`), and no mark is taken back. The slots are a miss of
+    /// their own at every probe once they outgrow a core's cache, and the
+    /// marks are a thirty-second of them.
+    #[inline(always)]
+    pub(super) fn may_hold(&self, hash: u64) -> bool {
+        let (word, bit) = self.mark_of(hash);
+        word.load(AtomicOrdering::Acquire) & bit != 0
+    }
+
+    /// Slot `i`, claimed for a key of this hash, stored naming the key's
+    /// record by `low`, its mark first: a thread that finds the record by
+    /// its slot, as a second writer of the key does, may then ask the marks
+    /// for it.
+    #[inline]
+    pub(super) fn name_record(&self, i: usize, hash: u64, low: u64) {
+        let (word, bit) = self.mark_of(hash);
+        if word.load(AtomicOrdering::Relaxed) & bit == 0 {
+            word.fetch_or(bit, AtomicOrdering::Release);
+        }
+        self.slots[i].store((hash & !0xffff_ffff) | low, AtomicOrdering::Release);
+        #[cfg(test)]
+        shared_table::record_named();
     }
 
     pub(super) fn word(hash: u64, id: usize) -> u64 {
@@ -5747,7 +5924,7 @@ impl MemTable {
         } else {
             // SAFETY: as above, and not null.
             let index: &Index = unsafe { &*ix };
-            index.slots.len() as u64 * 8
+            index.slots.bytes() as u64
         };
         [au, ac, eu + su + lu, ec + sc + lc, ix]
     }
@@ -5774,14 +5951,16 @@ impl MemTable {
 
     /// A hashed table, shared by several writers where `shared` gives the
     /// cap of its value arena (`MemTable::new_shared`).
-    /// `shared`: the cap of a shared table's values and the slots its
-    /// index is asked for, zero to size it from the cap.
+    /// `shared`: the cap of a shared table's values, the slots its
+    /// index is asked for, zero to size it from the cap, whether it asks for
+    /// huge pages, and whether its keys are records, whose index keeps marks
+    /// (`Index::may_hold`).
     ///
     /// Its index's first block is made here: a block the kernel or the
     /// allocator will not give is the error.
     pub(super) fn new_with(
         shape: BlockShape,
-        shared: Option<(usize, usize, bool)>,
+        shared: Option<(usize, usize, bool, bool)>,
     ) -> std::io::Result<MemTable> {
         let BlockShape {
             index_populated,
@@ -5797,8 +5976,8 @@ impl MemTable {
         };
         // A shared table's value arena and index on huge pages, where it
         // asks: the two a probe loads from.
-        let huge = shared.is_some_and(|(_, _, h)| h);
-        let slots = shared.map_or(INDEX_FIRST_SLOTS, |(cap, want, _)| {
+        let huge = shared.is_some_and(|(_, _, h, _)| h);
+        let slots = shared.map_or(INDEX_FIRST_SLOTS, |(cap, want, _, _)| {
             let slots = if want > 0 {
                 want
             } else {
@@ -5806,10 +5985,12 @@ impl MemTable {
             };
             slots.max(INDEX_FIRST_SLOTS).next_power_of_two()
         });
-        let index = Index::with_slots(
-            slots,
-            src(blocks::FOR_INDEX).populated(index_populated).huge(huge),
-        )?;
+        let src_index = src(blocks::FOR_INDEX).populated(index_populated).huge(huge);
+        let index = if shared.is_some_and(|(_, _, _, records)| records) {
+            Index::with_marks(slots, src_index)?
+        } else {
+            Index::with_slots(slots, src_index)?
+        };
         Ok(MemTable {
             head: TableHead {
                 index: AtomicPtr::new(Box::into_raw(Box::new(index))),
@@ -5861,7 +6042,7 @@ impl MemTable {
             retired: WriterOnly::new(Vec::new()),
             log: Slab::new(src(blocks::FOR_SLAB)),
             snaps: FrozenSnaps::new(),
-            shared: shared.map(|(cap_bytes, _, _)| {
+            shared: shared.map(|(cap_bytes, _, _, _)| {
                 Box::new(SharedTable {
                     cap_bytes,
                     uid: SHARED_UID.fetch_add(1, AtomicOrdering::Relaxed),
@@ -5898,7 +6079,7 @@ impl MemTable {
             !records || cap_bytes < u32::MAX as usize,
             "a shared table's records name their keys by thirty-two-bit offsets"
         );
-        let mut m = MemTable::new_with(shape, Some((cap_bytes, slots, huge)))?;
+        let mut m = MemTable::new_with(shape, Some((cap_bytes, slots, huge, records)))?;
         if let Some(st) = m.shared.as_deref_mut() {
             st.recycles = recycles;
             st.head_ahead = head_ahead;
@@ -5908,6 +6089,17 @@ impl MemTable {
         m.tombs = AtomicUsize::new(usize::from(records));
         m.rewrites = records && in_place;
         Ok(m)
+    }
+
+    /// Shared records, before the table is published: its index's marks left
+    /// unasked and unwritten (`Options::shared_marks` off), every read of
+    /// the table a probe of its slots.
+    pub(super) fn unmarked(mut self) -> MemTable {
+        // SAFETY: the table's own index, and no other thread has the table.
+        let slots = unsafe { &mut (**self.head.index.get_mut()).slots };
+        slots.marks = &ALL_MARKED;
+        slots.mark_bits = 63;
+        self
     }
 
     /// Shared, before the table is published: every block of the value
@@ -5998,6 +6190,12 @@ impl MemTable {
         unsafe { AtomicU32::from_ptr(p as *mut u32) }
     }
 
+    /// Shared records: where the record at `r` keeps its chain's head.
+    #[inline]
+    pub(super) fn rec_head(&self, r: usize) -> HeadCell<'_> {
+        HeadCell(self.rec_word64(r + REC_HEAD))
+    }
+
     /// Shared records: the record at `r` as an entry: its chain's head and
     /// count, and its key's span, which is in the value arena.
     pub(super) fn rec_entry(&self, r: usize) -> Entry<'_> {
@@ -6008,10 +6206,7 @@ impl MemTable {
                 .expect("two bytes"),
         );
         Entry {
-            head: match self.rec_word64(r + REC_HEAD).load(AtomicOrdering::Acquire) {
-                0 => NO_CHUNK,
-                h => h - 1,
-            },
+            head: self.rec_head(r).load().at(),
             key_off: (r + REC_HDR) as u32,
             klen,
             kept: self.rec_word32(r + REC_COUNT).load(AtomicOrdering::Relaxed),
@@ -8642,10 +8837,7 @@ impl MemTable {
     ) -> CondWrite {
         let c = self.key_cells(st, id, e);
         let v = shared_lock(c.lock);
-        let head = match c.head.load(AtomicOrdering::Acquire) {
-            0 => NO_CHUNK,
-            h => h - 1,
-        };
+        let head = c.head.load().at();
         // An entry is published with its chain's head written
         // (`insert_shared`), so a chain the probe found has one; the chunk
         // at its head is the key's newest write, and under the lock no
@@ -8706,10 +8898,7 @@ impl MemTable {
         v: u32,
         w: SharedWrite<'_>,
     ) -> std::io::Result<bool> {
-        let head = match c.head.load(AtomicOrdering::Acquire) {
-            0 => NO_CHUNK,
-            h => h - 1,
-        };
+        let head = c.head.load().at();
         if let SharedWrite::Put(value) = w {
             if self.rewrite_in_place(head, value) {
                 shared_release(c.lock, v);
@@ -8723,7 +8912,7 @@ impl MemTable {
             shared_unlock(c.lock, v);
             return self.full_answer();
         };
-        c.head.store(chunk + 1, AtomicOrdering::Release);
+        c.head.publish(self.head_laid(chunk, below, w));
         let count = match w {
             SharedWrite::Put(_) => 1,
             SharedWrite::Delete => 0,
@@ -8752,15 +8941,26 @@ impl MemTable {
             let r = e.key_off as usize - REC_HDR;
             return KeyCells {
                 lock: self.rec_word32(r + REC_LOCK),
-                head: self.rec_word64(r + REC_HEAD),
+                head: self.rec_head(r),
                 count: self.rec_word32(r + REC_COUNT),
             };
         }
         let f = self.fat(id);
         KeyCells {
             lock: &st.vers[id & (SHARED_STRIPES - 1)],
-            head: &f.head,
+            head: HeadCell(&f.head),
             count: &f.kept,
+        }
+    }
+
+    /// Shared: the word of a chain that `w`, laid at `chunk` over `below`, is
+    /// the head of, for the key's record or its entry.
+    #[inline(always)]
+    fn head_laid(&self, chunk: u64, below: u64, w: SharedWrite<'_>) -> HeadWord {
+        if self.records {
+            HeadWord::laid(chunk, below, w)
+        } else {
+            HeadWord::of(chunk)
         }
     }
 
@@ -8836,7 +9036,7 @@ impl MemTable {
         // The old values stay where they are past the head's move, which no
         // write reaches again, and under this thread's pin no range of them
         // is reused (`TableLocal`).
-        c.head.store(chunk + 1, AtomicOrdering::Release);
+        c.head.publish(self.head_laid(chunk, below, w));
         c.count.store(1, AtomicOrdering::Relaxed);
         shared_release(c.lock, v);
         if let (true, Some(rd)) = (drops, rd) {
@@ -8903,6 +9103,13 @@ impl MemTable {
         self.vals.overwrite_racy(head as usize, value);
     }
 
+    /// Shared records: whether the table may hold a record of a key of this
+    /// hash (`Index::may_hold`).
+    #[inline(always)]
+    pub(super) fn may_hold(&self, hash: u64) -> bool {
+        self.index().is_some_and(|i| i.may_hold(hash))
+    }
+
     /// Shared records, the lean path: the record
     /// holding `key` in a table of records, as its offset in the value arena
     /// and the address of its first byte, from the index slot and one lookup
@@ -8953,6 +9160,7 @@ impl MemTable {
                         // are written before the slot names the record.
                         let k = unsafe { std::slice::from_raw_parts(p.add(REC_HDR), key.len()) };
                         if crate::flatindex::key_eq(k, key) {
+                            debug_assert!(idx.may_hold(hash), "a record its slot names is marked");
                             return Ok(Some((r, p)));
                         }
                     }
@@ -8990,20 +9198,40 @@ impl MemTable {
         }
     }
 
-    /// Shared records, lean: the chain at head `at` where it is the whole
+    /// Shared records, lean: the chain at `head`, the word of the record at
+    /// `p`, whose offset is `r`, where it is the whole
     /// of the key's read -- a value over a tombstone, which masks everything
     /// older, as the value's address and length and whether the tombstone
     /// lies over nothing, as one put's does (`rewrite_in_place` overwrites
     /// only that shape); `Deleted` for a tombstone, none; `Alone` for one
     /// append's, which masks nothing; `Other` for any
-    /// other chain, which the layered path reads. Chunk headers are written
+    /// other chain, which the layered path reads. From the word alone where it
+    /// says the chain is one put's (`HeadWord::one`). Chunk headers are written
     /// before the head that names them and never after, and the bytes a
     /// pinned reader may hold are not reused under it (`TableLocal`), so the
     /// headers read here are whole whatever a writer of the key is doing;
     /// only a value's bytes are ever written in place, under the record's
     /// lock.
     #[inline(always)]
-    pub(super) fn lean_chain(&self, at: u64) -> LeanChain {
+    pub(super) fn lean_chain(&self, r: usize, p: *const u8, head: HeadWord) -> LeanChain {
+        let at = head.at();
+        if let Some(len) = head.one() {
+            // The record's own first write, or one laid since in the block the
+            // record is in: no lookup of the block.
+            let v = if (at as usize ^ r) >> self.vals.shift == 0 {
+                let off = (at as isize - r as isize) + CHUNK_HDR as isize;
+                // SAFETY: the value's chunk is in the record's block, by the
+                // two offsets, and its header and `len` bytes lie in it whole,
+                // as one reservation, which no block's end cuts: written
+                // before the word that names them.
+                unsafe { p.offset(off) }
+            } else {
+                let (b, w) = self.vals.block(at as usize, CHUNK_HDR + len);
+                // SAFETY: inside the block, as `block` checked.
+                unsafe { b.add(w + CHUNK_HDR) }
+            };
+            return LeanChain::One(v, len, true);
+        }
         if at == NO_CHUNK {
             return LeanChain::Other;
         }
@@ -9027,7 +9255,7 @@ impl MemTable {
     /// at offset `r` of the value arena, an address and an offset
     /// `lean_find` gave.
     #[inline(always)]
-    pub(super) fn lean_words(&self, r: usize, p: *const u8) -> (&AtomicU32, &AtomicU64) {
+    pub(super) fn lean_words(&self, r: usize, p: *const u8) -> (&AtomicU32, HeadCell<'_>) {
         // On the offset, which `lean_find` made a multiple of eight, so the
         // compiler drops it; the address is the block's, aligned at least
         // as much (`REC_HDR`'s assertion).
@@ -9037,7 +9265,7 @@ impl MemTable {
         unsafe {
             (
                 AtomicU32::from_ptr(p.add(REC_LOCK) as *mut u32),
-                AtomicU64::from_ptr(p.add(REC_HEAD) as *mut u64),
+                HeadCell(AtomicU64::from_ptr(p.add(REC_HEAD) as *mut u64)),
             )
         }
     }
@@ -9067,12 +9295,9 @@ impl MemTable {
             Err(()) => return LeanRead::General,
         };
         let (lock, head) = self.lean_words(r, p);
-        let head_at = || match head.load(AtomicOrdering::Acquire) {
-            0 => NO_CHUNK,
-            h => h - 1,
-        };
+        let chain = || self.lean_chain(r, p, head.load());
         if !self.rewrites_now() {
-            match self.lean_chain(head_at()) {
+            match chain() {
                 LeanChain::One(v, len, _) => {
                     // SAFETY: a value's bytes, which nothing writes again in
                     // a table that does not rewrite.
@@ -9087,7 +9312,7 @@ impl MemTable {
         }
         loop {
             let v = seq_begin(lock);
-            let (src, len, alone) = match self.lean_chain(head_at()) {
+            let (src, len, alone) = match chain() {
                 LeanChain::One(src, len, _) if len <= LEAN_COPY => (src, len, false),
                 LeanChain::Alone(src, len) if len <= LEAN_COPY => (src, len, true),
                 // A head is loaded once and the chunks it names never
@@ -9146,11 +9371,7 @@ impl MemTable {
             shared_unlock(lock, v);
             return LeanWrite::Other;
         }
-        let at = match head.load(AtomicOrdering::Acquire) {
-            0 => NO_CHUNK,
-            h => h - 1,
-        };
-        let LeanChain::One(at, len, true) = self.lean_chain(at) else {
+        let LeanChain::One(at, len, true) = self.lean_chain(r, p, head.load()) else {
             shared_unlock(lock, v);
             return LeanWrite::Other;
         };
@@ -9194,15 +9415,12 @@ impl MemTable {
         debug_assert!(self.records, "a table that rewrites keeps records");
         let r = e.key_off as usize - REC_HDR;
         let lock = self.rec_word32(r + REC_LOCK);
-        let head = self.rec_word64(r + REC_HEAD);
+        let head = self.rec_head(r);
         loop {
             let v = seq_begin(lock);
             out.bytes.clear();
             out.ends.clear();
-            let mut at = match head.load(AtomicOrdering::Acquire) {
-                0 => NO_CHUNK,
-                h => h - 1,
-            };
+            let mut at = head.load().at();
             let mut tomb = false;
             while at != NO_CHUNK {
                 let c = self.vals.chunk(at as usize);
@@ -9530,8 +9748,7 @@ impl MemTable {
         self.vals.fill(r + REC_ID, 4, |b| {
             b.copy_from_slice(&(id as u32).to_le_bytes())
         });
-        self.rec_word64(r + REC_HEAD)
-            .store(head + 1, AtomicOrdering::Release);
+        self.rec_head(r).publish(HeadWord::laid(head, NO_CHUNK, w));
         let p = self.entries.slot_shared(id);
         // SAFETY: as in `insert_shared`: entry `id` is this writer's alone,
         // read by nobody until its head is non-zero or the slot names the
@@ -9542,7 +9759,7 @@ impl MemTable {
             std::ptr::addr_of_mut!((*p).klen).write(key.len() as u16);
             (*p).head.store(r as u64 + 1, AtomicOrdering::Release);
         }
-        idx.slots[i].store((hash & !0xffff_ffff) | low as u64, AtomicOrdering::Release);
+        idx.name_record(i, hash, low as u64);
         if !st.lazy_len {
             self.advance_shared(st);
         }

@@ -133,8 +133,8 @@ Options::settle_seek_ahead	arm	supdb-settlegallop, supdb-settlenoahead
 Options::settle_table_ahead	arm	supdb-settlenoahead, supdb-settletablenear
 Options::settle_value_ahead	arm	supdb-settlenoahead, supdb-settlevaluenear
 Options::share_snapshot	arm	supdb-nosnap
-Options::shared_fall_always	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
 Options::shared_index_slots	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
+Options::shared_marks	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
 Options::shared_table_bytes	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
 Options::shared_writers	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
 Options::snapshot_carry	arm	supdb-snapcarry

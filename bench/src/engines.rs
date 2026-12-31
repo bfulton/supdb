@@ -1376,10 +1376,10 @@ pub struct Supdb {
     /// store's keys (`Options::shared_index_slots` zero):
     /// `supdb-heldsharedbigcapindex`.
     sharedcapindex: bool,
-    /// The big shared table's reads all asking for their partition's slot
-    /// ahead of the live table's probe (`Options::shared_fall_always`):
-    /// `supdb-heldsharedbigfallalways`.
-    sharedfallalways: bool,
+    /// The big shared table's index kept without marks, every read of it a
+    /// probe (`Options::shared_marks` off):
+    /// `supdb-heldsharedbignomarks`.
+    sharednomarks: bool,
     /// An arm: the arm's own updates and reads made through a handle
     /// claimed to write (`Db::writer`), a write at a time with no batch
     /// behind a commit, as FASTER's session makes them:
@@ -1897,10 +1897,10 @@ struct Policy {
     /// store's keys (`Options::shared_index_slots` zero):
     /// `supdb-heldsharedbigcapindex`.
     sharedcapindex: bool,
-    /// The big shared table's reads all asking for their partition's slot
-    /// ahead of the live table's probe (`Options::shared_fall_always`):
-    /// `supdb-heldsharedbigfallalways`.
-    sharedfallalways: bool,
+    /// The big shared table's index kept without marks, every read of it a
+    /// probe (`Options::shared_marks` off):
+    /// `supdb-heldsharedbignomarks`.
+    sharednomarks: bool,
     /// `supdb-heldhandle`: `supdb-heldnoframes` with its own
     /// updates and reads through a handle claimed to write, a write at a
     /// time and no batch behind a commit, which is FASTER's one level.
@@ -2033,7 +2033,7 @@ impl Default for Policy {
             shared: false,
             sharedbig: false,
             sharedcapindex: false,
-            sharedfallalways: false,
+            sharednomarks: false,
             ownhandle: false,
             lazyforms: false,
             snapcarry: false,
@@ -2540,7 +2540,7 @@ impl Supdb {
             big,
             capindex,
             asym,
-            fallalways,
+            nomarks,
         } = shape;
         Supdb::with_policy(
             path,
@@ -2554,7 +2554,7 @@ impl Supdb {
                 shared: true,
                 sharedbig: big,
                 sharedcapindex: capindex,
-                sharedfallalways: fallalways,
+                sharednomarks: nomarks,
                 asympin: asym,
                 ..Policy::default()
             },
@@ -4583,7 +4583,7 @@ impl Supdb {
             shared,
             sharedbig,
             sharedcapindex,
-            sharedfallalways,
+            sharednomarks,
             ownhandle,
         } = policy;
         // A store that takes each write by itself, from any handle.
@@ -4899,7 +4899,7 @@ impl Supdb {
             } else {
                 0
             },
-            shared_fall_always: sharedfallalways,
+            shared_marks: !sharednomarks,
             shared_index_slots: if (sharedbig && !sharedcapindex) || shares_big {
                 shared_index_slots()
             } else {
@@ -5111,7 +5111,7 @@ impl Supdb {
             shared,
             sharedbig,
             sharedcapindex,
-            sharedfallalways,
+            sharednomarks,
             ownhandle,
             own: None,
             uncommitted: 0,
@@ -5778,7 +5778,7 @@ impl ThreadWriter for SupdbSharedWriter<'_> {
         c.push(("lean", st.shared_lean_ops));
         c.push(("rmw_below", st.shared_rmw_below));
         c.push(("rmw_again", st.cond_again));
-        c.push(("fall_asks", st.shared_fall_asks));
+        c.push(("marked_out", st.shared_marked_out));
         c.push(("freezes", self.freezes.get()));
         c.push(("freeze_us", self.freeze_us.get()));
         c
@@ -5906,8 +5906,8 @@ impl Engine for Supdb {
                     "supdb-heldsharedbigcapindex"
                 } else if self.shared && self.sharedbig && self.asympin {
                     "supdb-heldsharedbigasym"
-                } else if self.shared && self.sharedbig && self.sharedfallalways {
-                    "supdb-heldsharedbigfallalways"
+                } else if self.shared && self.sharedbig && self.sharednomarks {
+                    "supdb-heldsharedbignomarks"
                 } else if self.shared && self.sharedbig {
                     "supdb-heldsharedbig"
                 } else if self.shared {
@@ -9667,15 +9667,14 @@ fn sized<T>(s: &Sizing, f: impl FnOnce() -> T) -> T {
 /// `supdb-heldsharedbig`, and that with its index sized from its cap,
 /// `supdb-heldsharedbigcapindex`; and the big arm with its pins plain
 /// stores the sweep fences for (`Options::asym_pins`),
-/// `supdb-heldsharedbigasym`, or all its reads asking for their
-/// partition's slot ahead of the table's probe,
-/// `supdb-heldsharedbigfallalways`.
+/// `supdb-heldsharedbigasym`, or its table's index kept without marks,
+/// `supdb-heldsharedbignomarks`.
 #[derive(Clone, Copy, Default)]
 pub struct SharedShape {
     pub big: bool,
     pub capindex: bool,
     pub asym: bool,
-    pub fallalways: bool,
+    pub nomarks: bool,
 }
 
 /// The slots `supdb-heldsharedbig`'s shared index takes
@@ -10927,7 +10926,7 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-heldsharedbig"
         | "supdb-heldsharedbigcapindex"
         | "supdb-heldsharedbigasym"
-        | "supdb-heldsharedbigfallalways"
+        | "supdb-heldsharedbignomarks"
         | "supdb-heldhandle"
         | "supdb-heldpartinplace"
         | "supdb-heldfiles"
@@ -11486,13 +11485,13 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
             },
             dir,
         )?,
-        "supdb-heldsharedbigfallalways" => supdb_arm(
+        "supdb-heldsharedbignomarks" => supdb_arm(
             |d| {
                 Supdb::create_held_shared(
                     d,
                     SharedShape {
                         big: true,
-                        fallalways: true,
+                        nomarks: true,
                         ..SharedShape::default()
                     },
                 )
@@ -13010,7 +13009,7 @@ mod tests {
             big,
             capindex,
             asym: false,
-            fallalways: false,
+            nomarks: false,
         };
         for (arm, s) in [
             ("supdb-heldsharedbig", shape(true, false)),
@@ -13023,9 +13022,9 @@ mod tests {
                 },
             ),
             (
-                "supdb-heldsharedbigfallalways",
+                "supdb-heldsharedbignomarks",
                 SharedShape {
-                    fallalways: true,
+                    nomarks: true,
                     ..shape(true, false)
                 },
             ),
@@ -13041,7 +13040,7 @@ mod tests {
             assert_eq!(ao.shared_table_bytes > 0, s.big, "{arm}");
             assert_eq!(ao.shared_index_slots > 0, s.big && !s.capindex, "{arm}");
             assert_eq!(ao.asym_pins, s.asym, "{arm}");
-            assert_eq!(ao.shared_fall_always, s.fallalways, "{arm}");
+            assert_eq!(ao.shared_marks, !s.nomarks, "{arm}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

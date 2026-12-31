@@ -227,12 +227,9 @@ pub struct Reader {
     /// slot to another writer and probed again (`Reader::put_if`), for the
     /// test that must know the path was taken.
     pub(super) cond_again: std::cell::Cell<u64>,
-    /// This handle's last read found no record of its key in the live
-    /// table.
-    pub(super) lean_fell: std::cell::Cell<bool>,
-    /// The reads that asked for their partition's slot ahead of the live
-    /// table's probe.
-    pub(super) fall_asks: std::cell::Cell<u64>,
+    /// The reads and read-modify-writes that took a key for one the live
+    /// table lacks by its index's marks (`Index::may_hold`).
+    pub(super) marked_out: std::cell::Cell<u64>,
     /// The read-modify-writes that read a key the live table lacks below
     /// it in their own pin.
     pub(super) rmw_below: std::cell::Cell<u64>,
@@ -3237,26 +3234,30 @@ impl Reader {
         let (mut lacks, mut ask) = (false, None);
         let lean = mem.records;
         if lean {
-            // A key the table lacks is read below it in this pin, from the
-            // state the probe was made in, with its partition's slot asked
-            // for ahead of the probe where the last read fell below the
-            // table.
-            let pre = self.fall_ask(st, key);
-            let mut old = Replaced::new();
-            match mem.lean_overwrite(&mut l, hash, key, value, Some(&mut old)) {
-                LeanWrite::Done => {
-                    self.lean_ops.set(self.lean_ops.get() + 1);
-                    self.lean_fell.set(false);
-                    drop((l, w));
-                    f(old.bytes());
-                    return Ok(true);
+            // A key the table lacks, by its index's marks or by the probe,
+            // is read below it in this pin, from the state the table was
+            // asked in.
+            if mem.may_hold(hash) {
+                let mut old = Replaced::new();
+                match mem.lean_overwrite(&mut l, hash, key, value, Some(&mut old)) {
+                    LeanWrite::Done => {
+                        self.lean_ops.set(self.lean_ops.get() + 1);
+                        drop((l, w));
+                        f(old.bytes());
+                        return Ok(true);
+                    }
+                    LeanWrite::Absent => lacks = true,
+                    LeanWrite::Other => {}
                 }
-                LeanWrite::Absent => {
-                    self.lean_fell.set(true);
-                    self.rmw_below.set(self.rmw_below.get() + 1);
-                    (lacks, ask) = (true, pre);
-                }
-                LeanWrite::Other => {}
+            } else {
+                self.marked_out.set(self.marked_out.get() + 1);
+                // The slot the insert takes, asked for under the read below.
+                mem.prefetch_hashed(hash);
+                lacks = true;
+            }
+            if lacks {
+                self.rmw_below.set(self.rmw_below.get() + 1);
+                ask = self.fell(st, key, hash);
             }
         }
         if !lacks {
@@ -3276,11 +3277,7 @@ impl Reader {
                 SharedRmw::Spread => {}
             }
             if lean {
-                // The table probed again, the read is as a point read past
-                // its lean probe takes it (`read_all`): the partition's
-                // slot asked for where the last read fell below the table.
-                ask = self.fall_ask(st, key);
-                self.lean_fell.set(false);
+                ask = self.fell(st, key, hash);
             }
         }
         drop(l);

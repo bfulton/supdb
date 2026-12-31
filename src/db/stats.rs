@@ -747,9 +747,9 @@ pub struct ReaderStats {
     /// Read-modify-writes this handle made of a key the live table lacked,
     /// read below it.
     pub shared_rmw_below: u64,
-    /// Reads this handle asked for their partition's slot ahead of the live
-    /// table's probe.
-    pub shared_fall_asks: u64,
+    /// Reads and read-modify-writes of this handle that a shared live
+    /// table's marks sent below it, its index unprobed.
+    pub shared_marked_out: u64,
     /// Conditional writes this handle made again, having lost the key to
     /// another writer's write (`Reader::put_if`, `Reader::rmw`).
     pub cond_again: u64,

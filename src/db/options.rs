@@ -2097,7 +2097,8 @@ pub struct Options {
     /// shared live table takes before a write finds it full; zero takes
     /// the seal's threshold, a share of the store (`seal_max_pct`). The
     /// table's index is made whole for it, its pages touched
-    /// (`index_populated`): a quarter of the cap in bytes, up to half of it
+    /// (`index_populated`): from a sixteenth of the cap in bytes to a
+    /// quarter of it, up to twice that
     /// for the power of two (`shared_index_slots`), taken before the first
     /// key. No more than 4,294,967,294, since the table's records are named
     /// by thirty-two-bit offsets.
@@ -2105,20 +2106,18 @@ pub struct Options {
     pub shared_table_bytes: usize,
     /// Under `shared_writers`: the slots a shared table's index
     /// is made with, rounded up to a power of two; zero sizes it from the
-    /// table's cap, a slot for each thirty-two bytes of values, which is
-    /// what an entry of a sixteen-byte key and no value lays down. A table
-    /// whose cap holds a store of hundred-byte values had an index four
-    /// times what its keys need, 32 MiB at three hundred thousand keys
-    /// where FASTER's is 16, every probe on a page of its own. A table
-    /// finds itself full where its entries pass half its slots, as by the
-    /// cap.
+    /// table's cap, two slots for each record of the mean size of the
+    /// store's own (`shared_entry_bytes`). A table finds itself full where
+    /// its entries pass half its slots, as by the cap.
     #[doc(hidden)]
     pub shared_index_slots: usize,
-    /// Every read asks for its
-    /// partition's slot ahead of the live table's probe, whatever the last
-    /// read found.
+    /// Whether a shared table's index keeps two bits a slot beside its
+    /// slots, a mark by each key's hash, and a read asks the mark before it
+    /// probes: a key no record is marked for is read below the table at
+    /// once. The marks are a thirty-second of the slots, so they lie in a
+    /// core's own cache where the slots do not.
     #[doc(hidden)]
-    pub shared_fall_always: bool,
+    pub shared_marks: bool,
     /// A new store's segments kept in one file. A seal's and a
     /// merge's outputs, their ordered indexes and their form files are
     /// extents of the store's data file (`store.one`) and no file of the
@@ -3496,7 +3495,10 @@ impl Options {
                 self.block_shape(pool),
                 cap,
                 match self.shared_index_slots {
-                    0 => 2 * cap.min((room.top() / 2).max(SEAL_CAP_FLOOR)) / SHARED_ENTRY_BYTES,
+                    0 => {
+                        2 * cap.min((room.top() / 2).max(SEAL_CAP_FLOOR))
+                            / shared_entry_bytes(standing.segs)
+                    }
                     slots => slots,
                 },
                 true,
@@ -3505,7 +3507,8 @@ impl Options {
                 true,
                 true,
                 true,
-            )?
+            )
+            .map(|t| if self.shared_marks { t } else { t.unmarked() })?
         } else {
             MemTable::new(self.block_shape(pool))?
         };
@@ -4514,7 +4517,7 @@ impl Default for Options {
             shared_writers: false,
             shared_table_bytes: 0,
             shared_index_slots: 0,
-            shared_fall_always: false,
+            shared_marks: true,
             one_file: false,
             forms_convert_yield: true,
             #[cfg(feature = "testing")]

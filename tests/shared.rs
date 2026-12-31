@@ -902,99 +902,74 @@ fn a_key_the_live_table_lacks_is_read_from_its_partition_alone() {
     );
 }
 
-/// A handle whose read fell below the shared table asks for its next key's
-/// partition slot before it probes the table, and hands the key's word
-/// and partition to the read below: a run of reads below the table asks
-/// at every read after its first, a read the table ends stops the asks,
-/// and every key, in whichever partition, reads back. Under
-/// `shared_fall_always` every read asks, and the answers are the same.
+/// A handle's read of a key the shared table has no record of goes below it
+/// by the marks of the table's index: all but the few keys another key's
+/// record is marked alike, and none of the keys the table holds. With the
+/// marks off (`Options::shared_marks`) every read probes the index, and the
+/// answers are the same.
 #[test]
-fn a_handle_whose_read_fell_below_the_table_asks_for_the_next_partition_first() {
-    let _w = Watchdog::arm("the fall-ahead test waited a minute");
+fn a_handles_read_of_a_key_the_table_lacks_goes_below_by_its_marks() {
+    let _w = Watchdog::arm("the marks test waited a minute");
     let mut answers = Vec::new();
-    for always in [false, true] {
+    for marks in [true, false] {
         let (d, db, keys, absent) = partitioned(
-            &format!("fall-{always}"),
+            &format!("marks-{marks}"),
             Options {
-                shared_fall_always: always,
+                shared_marks: marks,
                 ..options(1 << 20)
             },
         );
         let r = db.reader().unwrap();
         assert!(r.put(b"hot", b"h").unwrap());
+        assert!(r.append(&keys[3], b"more").unwrap());
+        assert!(r.append(&keys[4], b"one").unwrap());
+        assert!(r.append(&keys[4], b"two").unwrap());
+        assert!(r.delete(&keys[5]).unwrap());
         let mut got: Vec<Vec<Vec<u8>>> = Vec::new();
-        let asks = |want: u64, what: &str| {
-            // Under the stride switch a form file serves the partitions,
-            // whose slots the read does not ask for
-            // (`common::stride_switch`).
-            if !common::stride_switch() {
-                assert_eq!(r.stats().shared_fall_asks, want, "always {always}: {what}");
-            }
-        };
-        got.push(handle_values(&r, b"hot"));
-        asks(
-            u64::from(always),
-            "a read the table ends asks nothing after it",
-        );
-        got.push(handle_values(&r, &keys[0]));
-        asks(2 * u64::from(always), "the first read below the table");
-        for k in keys.iter().chain(&absent) {
+        // A key the table holds, whatever its chain: a put's, one append's,
+        // two, a delete's.
+        for k in [&b"hot".to_vec(), &keys[3], &keys[4], &keys[5]] {
             got.push(handle_values(&r, k));
         }
-        let n = (keys.len() + absent.len()) as u64;
-        let after = n + if always { 2 } else { 0 };
-        asks(after, "every read after one that fell");
-        got.push(handle_values(&r, b"hot"));
-        got.push(handle_values(&r, &keys[1]));
-        let after = after + 1 + u64::from(always);
-        asks(after, "the read after the table's");
-        // An append over the partition's value is read below the table too,
-        // and asks for the next.
-        assert!(r.append(&keys[3], b"more").unwrap());
-        got.push(handle_values(&r, &keys[2]));
-        got.push(handle_values(&r, &keys[3]));
-        got.push(handle_values(&r, &keys[4]));
-        let after = after + 3;
-        asks(after, "the read after an append's");
-        // A chain of two is the layered read's, which found a record and asks
-        // nothing after it.
-        assert!(r.append(&keys[3], b"again").unwrap());
-        got.push(handle_values(&r, &keys[3]));
-        got.push(handle_values(&r, &keys[4]));
-        let after = after + 1 + u64::from(always);
-        asks(after, "the read after a chain the table does not end");
+        assert_eq!(
+            r.stats().shared_marked_out,
+            0,
+            "marks {marks}: a key it holds"
+        );
+        let below: Vec<_> = keys[6..].iter().chain(&absent).collect();
+        for k in &below {
+            got.push(handle_values(&r, k));
+        }
+        let (out, n) = (r.stats().shared_marked_out, below.len() as u64);
+        if marks {
+            assert!(
+                out <= n && out >= n - n / 8,
+                "{out} of {n} reads by the marks"
+            );
+        } else {
+            assert_eq!(out, 0, "an index without marks");
+        }
+        assert_eq!(got[0], [b"h".to_vec()]);
+        assert_eq!(got[1], [keys[3].clone(), b"more".to_vec()]);
+        assert_eq!(got[2], [keys[4].clone(), b"one".to_vec(), b"two".to_vec()]);
+        assert!(got[3].is_empty(), "a deleted key");
+        for (k, v) in keys[6..].iter().zip(&got[4..]) {
+            assert_eq!(v, std::slice::from_ref(k), "a key of the partition's");
+        }
         drop(r);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
         answers.push(got);
     }
-    assert_eq!(
-        answers[0], answers[1],
-        "the asks after a fall and at every read"
-    );
-    for (i, v) in answers[0][2..].iter().enumerate().take(5) {
-        assert!(!v.is_empty(), "key {i} reads back");
-    }
-    // The appended key's values, the partition's first: beside one append,
-    // and beside two.
-    let n = answers[0].len();
-    let (one, two) = (&answers[0][n - 4], &answers[0][n - 2]);
-    assert_eq!(
-        one[1..],
-        [b"more".to_vec()],
-        "one append over the partition's"
-    );
-    assert_eq!(two[..2], one[..], "the same, and the second after it");
-    assert_eq!(two[2..], [b"again".to_vec()]);
+    assert_eq!(answers[0], answers[1], "with the marks and without");
 }
 
 /// A handle's read-modify-write of a key the shared table has no record of
-/// reads the key below the table in the pin its lean probe was made in,
-/// with the key's partition asked for ahead of that probe where the last
-/// read fell below: over keys at, between and past the fences, each first
-/// touch is given the partition's value and puts its own, a second touch is
-/// the lean overwrite's, and after one the next first touch asks for
-/// nothing ahead.
+/// reads the key below the table in the pin it asked the table in, by the
+/// marks of the table's index but for the few keys another key's record is
+/// marked alike: over keys at, between and past the fences, each first
+/// touch is given the partition's value and puts its own, and a second
+/// touch is the lean overwrite's.
 #[test]
 fn a_handles_rmw_of_a_key_the_table_lacks_reads_it_below_in_one_pin() {
     let _w = Watchdog::arm("the rmw-below test waited a minute");
@@ -1004,13 +979,6 @@ fn a_handles_rmw_of_a_key_the_table_lacks_reads_it_below_in_one_pin() {
         let mut g = Vec::new();
         assert!(r.rmw(k, v, |x| g.push(x.to_vec())).unwrap());
         g
-    };
-    // Under the stride switch a form file serves the partitions, whose
-    // slots the read does not ask for (`common::stride_switch`).
-    let asks = |want: u64, what: &str| {
-        if !common::stride_switch() {
-            assert_eq!(r.stats().shared_fall_asks, want, "{what}");
-        }
     };
     let mut got: Vec<Vec<Vec<u8>>> = Vec::new();
     let (lone0, _) = r.point_lean_reads();
@@ -1028,20 +996,18 @@ fn a_handles_rmw_of_a_key_the_table_lacks_reads_it_below_in_one_pin() {
         n,
         "the first touches read below in their pin"
     );
-    // Every first touch but the first asks, after one that fell, both
-    // where the read-modify-write asks and where its read does.
-    asks(n - 1, "the first touches after the first");
-    // A second touch is the lean overwrite's. The read-modify-write asks
-    // ahead itself, so the first second touch after a first touch asks,
-    // and its overwrite ends the run of reads below: the get after it asks
-    // nothing.
+    let out = r.stats().shared_marked_out;
+    assert!(
+        out <= n && out >= n - n / 8,
+        "{out} of {n} first touches by the marks"
+    );
+    // A second touch is the lean overwrite's, and no mark sends it below.
     let ops0 = r.stats().shared_lean_ops;
     got.push(rmw(&keys[0], &[8u8; 16]));
-    asks(n, "a second touch after a first");
+    assert_eq!(r.stats().shared_marked_out, out, "a second touch");
     let mut fresh = b"pk-0000".to_vec();
     fresh.extend_from_slice(b"-new");
     got.push(handle_values(&r, &fresh));
-    asks(n, "the get after a second touch");
     for k in keys.iter().skip(1).take(19) {
         got.push(rmw(k, &[8u8; 16]));
     }

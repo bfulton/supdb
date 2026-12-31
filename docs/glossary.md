@@ -240,6 +240,9 @@ The symbols of the [cost tables](design.md#amplification):
 - **shared table.** A live table that handles on any thread may write, in a
   store that takes each write by itself (`Atomicity::Write`). Its write locks
   are *stripes* (`SharedTable`).
+- **marks.** Bits beside a shared table's index, one set by each key's hash
+  before the key can be found there. A read asks them first and goes below the
+  table where its key's is not set (`Index::may_hold`).
 - **seal.** (1) A memtable flush: a frozen table written out as segments on
   a *seal thread*, off the commit path. The *seal threshold* is the size at
   which a commit starts one, and it grows with the store (`Db::seal`,

@@ -901,7 +901,7 @@ impl Reader {
         ReaderStats {
             shared_lean_ops: self.lean_ops.get(),
             shared_rmw_below: self.rmw_below.get(),
-            shared_fall_asks: self.fall_asks.get(),
+            shared_marked_out: self.marked_out.get(),
             cond_again: self.cond_again.get(),
             cache_bindings: ld(&sh.cache_bindings),
             cache_growths: ld(&sh.cache_growths),
@@ -2332,7 +2332,8 @@ impl Reader {
     /// taken before its first write leaves it out whole
     /// (`Reader::live_left_out`). A key with no
     /// record there is read below with the live table known not to hold
-    /// it, and one the table holds an append of alone is read below the same
+    /// it, most of them by the index's marks alone (`Index::may_hold`), and
+    /// one the table holds an append of alone is read below the same
     /// way, its value there given last.
     #[cold]
     #[inline(never)]
@@ -2345,28 +2346,32 @@ impl Reader {
         if self.live_left_out() {
             return self.read_below::<F, true>(st, key, true, None, f);
         }
-        let pre = self.fall_ask(st, key);
+        let hash = st.mem.hash(key);
+        if !st.mem.may_hold(hash) {
+            self.marked_out.set(self.marked_out.get() + 1);
+            // For the put that follows a read of its key, which lays the key
+            // down here: the read's probe had brought the slot, and without
+            // it the put of a read-modify-write waited for the line itself.
+            st.mem.prefetch_hashed(hash);
+            let pre = self.fell(st, key, hash);
+            return self.read_below::<F, true>(st, key, true, pre, f);
+        }
         let mut live_absent = false;
         let mut buf: LeanFrame = [std::mem::MaybeUninit::uninit(); LEAN_COPY];
-        match self.read_live_lean(&st.mem, key, &mut buf, &mut f) {
-            LeanRead::Done(n) => {
-                self.lean_fell.set(false);
-                return Ok(n);
-            }
+        match self.read_live_lean(&st.mem, hash, key, &mut buf, &mut f) {
+            LeanRead::Done(n) => return Ok(n),
             LeanRead::Above(len) => {
-                self.lean_fell.set(true);
+                let pre = self.fell(st, key, hash);
                 let n = self.read_below::<_, true>(st, key, true, pre, &mut f)?;
                 // SAFETY: the first `len` bytes of the frame, which the lean
                 // read has written.
                 f(unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, len) });
                 return Ok(n + 1);
             }
-            LeanRead::Absent => {
-                live_absent = true;
-                self.lean_fell.set(true);
-            }
-            LeanRead::General => self.lean_fell.set(false),
+            LeanRead::Absent => live_absent = true,
+            LeanRead::General => {}
         }
+        let pre = self.fell(st, key, hash);
         self.read_below::<F, true>(st, key, live_absent, pre, f)
     }
 
@@ -2379,28 +2384,28 @@ impl Reader {
         self.zcensus_begin(false);
     }
 
-    /// The partition's slot asked for ahead of the live table's probe
-    /// where the last read fell below the table: the key's word under the
-    /// live table's seed (`KeyWord`) and partition, for the read below
-    /// it, where the ask was made.
+    /// What the read of `key` below a shared live table takes with it
+    /// (`Fell`): the key's word, which is its hash in that table, and its
+    /// partition with its word there. The partition's first slot is asked
+    /// for where other sources are read before it. None where the read below
+    /// has no partition to place it in or a form file may serve one.
     #[inline(always)]
-    pub(super) fn fall_ask(&self, st: &State, key: &[u8]) -> Option<Fell> {
-        if !((self.lean_fell.get() || self.opts.shared_fall_always)
-            && st.parts > 0
-            && !(self.opts.zpages != ZPages::Off && self.z_on()))
-        {
+    pub(super) fn fell(&self, st: &State, key: &[u8], hash: u64) -> Option<Fell> {
+        if st.parts == 0 || (self.opts.zpages != ZPages::Off && self.z_on()) {
             return None;
         }
-        let kw = KeyWord::of(&st.mem.head.seed, key);
+        let kw = KeyWord {
+            h: hash,
+            seed: st.mem.head.seed.words(),
+        };
         let at = st.part_of(key);
-        // The partition's word once, for this ask and for the lookup the
-        // read below makes with it (`Fell`).
         let part = st.segs[..st.parts].get(at).map(|seg| {
             let w = seg.word(key);
-            seg.prefetch_slot(w);
+            if st.segs.len() > st.parts || !st.frozen.is_empty() {
+                seg.prefetch_slot(w);
+            }
             w
         });
-        self.fall_asks.set(self.fall_asks.get() + 1);
         Some(Fell { kw, at, part })
     }
 
@@ -2408,7 +2413,7 @@ impl Reader {
     /// with `live_absent`, the live table is left out, the probe having
     /// found no record of the key there or the caller having taken what it
     /// holds, and `pre` is the key's word and partition where they were
-    /// taken ahead (`fall_ask`).
+    /// taken with that probe (`fell`).
     ///
     /// A read over a shared table (`SHARED`) takes what the table holds of
     /// its key once, whole and before it hands out any older value, and is
@@ -2476,7 +2481,7 @@ impl Reader {
     /// and a partition carries no filter to ask.
     ///
     /// `had` is that word where the read took it already, with the ask
-    /// for the partition's first slot (`Fell`, `Reader::place_at`).
+    /// for the partition's first slot (`Reader::fell`, `Reader::place_at`).
     #[inline(always)]
     pub(super) fn placed_word(
         &self,
@@ -2498,11 +2503,12 @@ impl Reader {
     pub(super) fn read_live_lean<F: FnMut(&[u8])>(
         &self,
         mem: &MemTable,
+        hash: u64,
         key: &[u8],
         buf: &mut LeanFrame,
         f: &mut F,
     ) -> LeanRead {
-        let r = mem.lean_read(mem.hash(key), key, buf, f);
+        let r = mem.lean_read(hash, key, buf, f);
         if let LeanRead::Done(_) = r {
             self.lean_ops.set(self.lean_ops.get() + 1);
         }
