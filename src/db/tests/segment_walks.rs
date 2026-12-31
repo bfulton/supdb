@@ -336,7 +336,6 @@ fn idle_plans_past_a_merge_not_made(gather_share: u64) {
         publish_in_background: false,
         l0_trigger: 2,
         gather_share,
-        gather_always: true,
         ..Options::default()
     };
     let (mut db, d, _) = partitioned(&format!("idle-refused-{gather_share}"), 4, opts);

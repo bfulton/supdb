@@ -233,7 +233,7 @@ impl Db {
             self.landed_let_go(memory);
         }
         let frozen = self.freeze()?;
-        self.mem_bytes = 0;
+        self.sealing_bytes = std::mem::take(&mut self.mem_bytes);
         if frozen.is_empty() {
             self.unfreeze(&frozen);
             return Ok(());
@@ -1525,6 +1525,7 @@ impl Db {
     pub(super) fn hand_tail(&mut self) -> Result<()> {
         debug_assert!(self.mem_handed.is_none(), "one table handed at a time");
         let table = self.mem().clone();
+        self.sealing_bytes = self.mem_bytes;
         if table.ordered {
             let Some(d) = self.direct.take() else {
                 debug_assert!(

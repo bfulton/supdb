@@ -7881,7 +7881,6 @@ fn ss_directory_fsync_failed(kind: &str, share: u64) {
     // A store of files: it removes a segment by its name.
     let base = Options {
         gather_share: share,
-        gather_always: true,
         ..common::files(base())
     };
     let (mut db, opts) =
@@ -7958,7 +7957,6 @@ fn close_joins_a_merge(kind: &str, share: u64) {
         l0_trigger: 2,
         publish_in_background: false,
         gather_share: share,
-        gather_always: true,
         ..common::files(base())
     };
     let mut db = Db::create(&d, opts.clone()).unwrap();
@@ -8051,7 +8049,6 @@ fn drop_owed(kind: &str, share: u64) {
         publish_in_background: false,
         partition_on_flush: false,
         gather_share: share,
-        gather_always: true,
         ..common::files(base())
     };
     assert!(
@@ -8184,7 +8181,6 @@ fn ss_data_fsync_failed(kind: &str, share: u64) {
     // A store of files: it cuts the seal's piece by its name.
     let base = Options {
         gather_share: share,
-        gather_always: true,
         ..common::files(base())
     };
     let (mut db, opts) =
@@ -8368,7 +8364,6 @@ fn ss_envelope_failed(kind: &str, share: u64) {
     let mut model = SsModel::new();
     let base = Options {
         gather_share: share,
-        gather_always: true,
         ..under_cipher()
     };
     let (mut db, opts) =
@@ -10165,7 +10160,6 @@ fn ss_presync_failed(kind: &str, share: u64) {
     let base = Options {
         close_readable_inline: false,
         gather_share: share,
-        gather_always: true,
         ..base()
     };
     let (mut db, opts) =
@@ -17784,7 +17778,6 @@ fn open_beside_pieces(kind: &str, share: u64) {
         seal_bytes: 1 << 20,
         l0_trigger: 2,
         gather_share: share,
-        gather_always: true,
         // A store of files: it lists the merge's unnamed outputs.
         ..common::files(base())
     };
@@ -18532,7 +18525,6 @@ fn sy_merge(tag: &str, share: u64) {
         partition_bytes: Some(64 << 20),
         l0_trigger: 2,
         gather_share: share,
-        gather_always: true,
         ..base()
     };
     let mut model = SsModel::new();

@@ -1614,6 +1614,7 @@ impl Maint {
             flush_merge: false,
             flush_owed: false,
             chain_life: 0,
+            sealed: std::collections::VecDeque::with_capacity(gather::SEALS_KEPT),
             idle_life: 0,
             idle_none: None,
             wake: None,
@@ -2014,6 +2015,7 @@ impl Maint {
             handle,
             landed,
             table,
+            written,
             wal,
             tmp,
             readable,
@@ -2059,6 +2061,7 @@ impl Maint {
                 return Err(e);
             }
         };
+        self.note_sealed(written);
         // The table goes with the landing, ahead of the slot's sync.
         if let (false, Some(table)) = (landed, table) {
             // What of the readable landing the loop has not come to.

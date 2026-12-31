@@ -11113,7 +11113,6 @@ fn every_step_of_pieces_merged_with_each_other_reopens_to_what_returned() {
         partition_bytes: Some(1 << 20),
         seal_bytes: 1 << 20,
         l0_trigger: 3,
-        gather_always: true,
         ..o
     };
     for (form, opts) in forms().into_iter().map(|(f, o)| (f, shape(o))) {

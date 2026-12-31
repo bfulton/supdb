@@ -1333,6 +1333,10 @@ impl Db {
             Ok(h) => h,
             Err(e) => return Err(self.seal_unstarted(&e)),
         };
+        // Beside what the writer counted, what the table holds: a shared
+        // table's writes by handles, and a replayed one's, it did not count.
+        let held = table.key_bytes() + table.value_bytes();
+        let written = std::mem::take(&mut self.sealing_bytes).max(held) as u64;
         let job = SealJob {
             handle,
             readable,
@@ -1340,6 +1344,7 @@ impl Db {
             copied: Vec::new(),
             landed: false,
             table: Some(table),
+            written,
             wal,
             tmp,
             draining,

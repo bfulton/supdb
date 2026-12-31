@@ -511,7 +511,6 @@ fn a_third_threads_stop_under_a_joined_merge(gather_share: u64) {
         partition_bytes: Some(64 << 20),
         l0_trigger: 2,
         gather_share,
-        gather_always: true,
         ..Options::default()
     };
     let mut db = Db::create(&dir, opts).unwrap();

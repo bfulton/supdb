@@ -4116,7 +4116,7 @@ impl Db {
         self.fs().drop_orders();
         self.fs().snap_added.borrow_mut().clear();
         self.drop_blocks_for(4);
-        self.mem_bytes = 0;
+        self.sealing_bytes = std::mem::take(&mut self.mem_bytes);
         let Some(d) = self.direct.take() else {
             self.set_mem(fresh);
             return Ok(());

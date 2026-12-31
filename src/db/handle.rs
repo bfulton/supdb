@@ -1273,6 +1273,9 @@ pub struct Db {
     /// has made both durable (`Db::drain_run_covered`).
     pub(super) drain_run: Option<LooseRun>,
     pub(super) mem_bytes: usize,
+    /// `mem_bytes` of the table being sealed, for its job (`SealJob::written`):
+    /// the live table's are none by then.
+    pub(super) sealing_bytes: usize,
     /// What the open that made this handle replayed (`Stats::open_replayed_log_bytes`):
     /// the log's bytes it walked, the WAL's valid bytes and the runs'
     /// files, and the live table's bytes the replay rebuilt. Zero for a

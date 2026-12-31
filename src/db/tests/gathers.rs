@@ -22,7 +22,6 @@ fn opts() -> Options {
         publish_in_background: false,
         partition_bytes: Some(256 << 10),
         l0_trigger: 4,
-        gather_always: true,
         zpages: ZPages::Off,
         ..Options::default()
     }
@@ -301,62 +300,71 @@ fn thin_pieces_are_merged_with_each_other_until_they_are_a_quarter() {
     }
 }
 
-/// Pieces are gathered where the tables are sealed small for the store, by
-/// the limit of what one may hold here, and by no more than that: with tables
-/// that grow with it the same store has its partitions written again, as with
-/// no gathers, and no piece is left standing that a scan would read.
+/// Pieces are gathered where the tables they are of were small for the store,
+/// and not where each brought a share of it, however few of its keys: the same
+/// thin writes made ten times over before each seal, as a threshold that grows
+/// with the store counts them, have the partitions written again as with no
+/// gathers, and leave no piece that a scan would read.
 #[test]
-fn a_store_whose_tables_grow_with_it_gathers_nothing() {
-    for held in [false, true] {
-        let d = scratch(if held { "held" } else { "grows" });
-        let mut o = Options {
-            gather_always: false,
-            ..opts()
-        };
-        if held {
-            // A table is full at a quarter of a segment's records.
-            o.seal_bytes = 32 << 10;
-            o.segment.max_recs = 128 << 10;
-        }
-        let (mut db, mut model) = store(&d, o);
+fn a_store_whose_tables_are_a_share_of_it_gathers_nothing() {
+    for times in [1, 10] {
+        let d = scratch(&format!("times-{times}"));
+        let (mut db, mut model) = store(&d, opts());
         let before = parts(&db);
         let gathers0 = db.seal_waits().gathers;
         for round in 1..=12 {
-            write_thin(&mut db, &mut model, round);
+            for i in 0..times * (KEYS / 100) {
+                // A put, so that of the ten the piece holds the last.
+                let k = thin_key(i % (KEYS / 100), round);
+                write_one(&mut db, &mut model, k, round, 0);
+            }
             landed(&mut db);
         }
         let gathers = db.seal_waits().gathers - gathers0;
         let kept = parts(&db).iter().filter(|p| before.contains(p)).count();
-        assert_eq!(gathers > 0, held, "{gathers} gathers");
-        assert_eq!(kept, if held { before.len() } else { 0 }, "partitions kept");
-        holds(&db, &model, if held { "held" } else { "grows" });
+        assert_eq!(gathers > 0, times == 1, "{times}: {gathers} gathers");
+        let want = if times == 1 { before.len() } else { 0 };
+        assert_eq!(kept, want, "{times}: partitions kept");
+        holds(&db, &model, &format!("written {times} times"));
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
 
-/// A threshold that is the store's size over four times the trigger, or a
-/// tenth of the store, is not small for it, and one that has stopped growing
-/// is once the store is a quarter past where it stopped.
+/// Tables at a threshold that is the store's size over four times the trigger,
+/// or a tenth of the store, are not small for it, and those of a threshold that
+/// has stopped growing are once the store is a quarter past where it stopped.
+/// The last `trigger` sealed are read, or as many as there are, and nothing is
+/// small of which none is known.
 #[test]
 fn tables_are_small_for_a_store_past_what_they_grow_to() {
     let share = gather::GATHER_SHARE;
-    for trigger in [1, 2, 4, 9] {
+    let small = |sealed: &[u64], trigger, data| {
+        gather::seals_small(sealed.iter().copied(), trigger, share, data)
+    };
+    for trigger in [1usize, 2, 4, 9] {
         for data in [1u64 << 20, 40 << 20, 7 << 30, 1 << 40] {
-            let grown = (data / (4 * trigger as u64)) as usize;
-            assert!(!gather::seals_small(grown, trigger, share, data));
-            assert!(gather::seals_small(grown / 2, trigger, share, data));
-            assert!(gather::seals_small(grown / 5 * 3, trigger, share, data));
+            let grown = data / (4 * trigger as u64);
+            for n in [1, trigger, gather::SEALS_KEPT] {
+                assert!(!small(&vec![grown; n], trigger, data));
+                assert!(small(&vec![grown / 5 * 3; n], trigger, data));
+            }
         }
     }
-    let tenth = |data: u64| (data / 10) as usize;
-    assert!(!gather::seals_small(tenth(40 << 20), 4, share, 40 << 20));
-    let held = 256usize << 20;
-    let stops = held as u64 * 16;
-    assert!(!gather::seals_small(held, 4, share, stops / 4 * 5));
-    assert!(gather::seals_small(held, 4, share, stops / 4 * 5 + 1));
-    assert!(!gather::seals_small(usize::MAX, 4, share, u64::MAX));
-    assert!(!gather::seals_small(1 << 20, 4, share, 0));
+    let mib = 1u64 << 20;
+    assert!(!small(&[4 * mib; 4], 4, 40 * mib), "a tenth");
+    let stops = 256 * mib;
+    assert!(!small(&[stops; 4], 4, stops * 20));
+    assert!(small(&[stops; 4], 4, stops * 20 + 1));
+    assert!(
+        small(&[900 * mib, mib, mib, mib, mib], 4, 40 * mib),
+        "the last"
+    );
+    assert!(!small(&[mib, 900 * mib, mib, mib, mib], 4, 40 * mib));
+    assert!(!small(&[mib, mib, mib, 900 * mib], 4, 40 * mib));
+    assert!(!small(&[], 4, 1 << 40), "none known");
+    assert!(!small(&[u64::MAX; 8], 8, u64::MAX));
+    assert!(!small(&[mib; 4], 4, 0));
 }
 
 /// A hundredth of the store's keys written, spread over every partition.

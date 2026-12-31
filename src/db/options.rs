@@ -2428,11 +2428,6 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub gather_share: u64,
-    /// Pieces are gathered whatever the tables are sealed at
-    /// (`gather::seals_small`), a test's, whose store is small.
-    #[cfg(feature = "testing")]
-    #[doc(hidden)]
-    pub gather_always: bool,
     /// The most bytes of partitions one merge rewrites, under
     /// `merge_chains`: the due ranges are taken in key order up to it, at
     /// least one, and the rest wait for the next plan, so a store out of
@@ -4633,8 +4628,6 @@ impl Default for Options {
             seal_room: true,
             #[cfg(feature = "testing")]
             gather_share: gather::GATHER_SHARE,
-            #[cfg(feature = "testing")]
-            gather_always: false,
             #[cfg(feature = "testing")]
             merge_chains: true,
             #[cfg(feature = "testing")]

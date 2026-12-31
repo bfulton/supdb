@@ -705,6 +705,8 @@ pub(super) struct SealJob {
     pub(super) copied: Vec<std::sync::Arc<Seg>>,
     pub(super) landed: bool,
     pub(super) table: Option<std::sync::Arc<MemTable>>,
+    /// The bytes written into the table (`gather::seals_small`).
+    pub(super) written: u64,
     pub(super) wal: Vec<PathBuf>,
     pub(super) tmp: Option<PathBuf>,
     pub(super) draining: bool,
@@ -1452,6 +1454,9 @@ pub(super) struct Maint {
     /// where the life has moved since, reads around now
     /// (`Options::merge_chains`).
     pub(super) chain_life: u64,
+    /// The bytes written into each of the last tables sealed, the newest last
+    /// (`Maint::note_sealed`): what a plan reads the store's seals by.
+    pub(super) sealed: std::collections::VecDeque<u64>,
     /// The store's scan count at the loop's last idle look
     /// (`Options::merge_plan_idle`).
     pub(super) idle_life: u64,
