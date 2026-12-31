@@ -1115,6 +1115,52 @@ fn a_directory_sync_failed_beside_a_seal_in_flight_is_kept_and_no_seal_lands() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A flush answered with its seal's segments in place leaves their landing
+/// to the segment work, and a store dropped before it lands them at its
+/// close: not where the seals have stopped meanwhile, from when no manifest
+/// is written. The seal held before its syncs, a sync of the directory
+/// failed beside it, and the store dropped: its slots are as they were, and
+/// the store reopens with every commit it acknowledged.
+#[test]
+fn a_close_lands_no_answered_flush_behind_a_stop() {
+    let always = || Options {
+        sync: SyncPolicy::Always,
+        adaptive_shape: false,
+        ..common::options()
+    };
+    let d = scratch("stop-behind-flush");
+    let mut db = Db::create(&d, always()).unwrap();
+    ordered_batch(&mut db, 1);
+    db.hold_seal_sync(true);
+    db.flush().unwrap();
+    assert_eq!(db.seal_waits().drains_early, 1, "premise: answered early");
+    // The run that takes the file the seal's names were synced with, so that
+    // the next is wanted, by a sync of the directory for it alone.
+    wait_for_spare(&db, SPARE_READY);
+    ordered_batch(&mut db, 4);
+    assert_eq!(db.run_spare_state(), SPARE_WANTED);
+    db.fail_next_spare_sync();
+    db.run_spare_look_again();
+    wait_for_spare(&db, SPARE_FAILED);
+    wait_for("the directory's failed sync beside the seal kept", || {
+        db.seals_wedged()
+    });
+    assert!(
+        db.in_flight().0,
+        "premise: the seal's landing is the close's"
+    );
+    let slots = slots_named(&d);
+    db.hold_seal_sync(false);
+    drop(db);
+    assert_eq!(slots_named(&d), slots, "a slot written behind the stop");
+    let db = Db::open(&d, always()).unwrap();
+    for b in [1, 4] {
+        assert!(holds(&db, b), "batch {b} is gone");
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A run begun in a file made ahead of it has its name behind a directory
 /// sync before its first commit (`Options::run_spare`), so that commit is
 /// acknowledged with no barrier of the writer's: the store's first run in

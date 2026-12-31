@@ -1362,8 +1362,9 @@ impl Maint {
         // a flush followed by a drop leaves what a strict flush's did, the
         // segments named by a synced slot and nothing for the open to
         // recover. The seals handed after it are joined and left, as every
-        // seal in flight at a drop is.
-        if self.sealing.front().is_some_and(|j| j.early) {
+        // seal in flight at a drop is, and so is this one where the queue
+        // has stopped, from when no manifest is written.
+        if !self.stopped() && self.sealing.front().is_some_and(|j| j.early) {
             let op = self.op();
             if let Err(e) = self.land_front(false) {
                 self.post(e);
