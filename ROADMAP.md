@@ -101,10 +101,10 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   orders, reads no slower than an open that takes the log from the page cache,
   with every refused writeback of `tests/power.rs` still found by the open.
 - **The mixes beside FASTER.** Each side showing a write as it is made,
-  `supdb-heldinplace` runs the point mixes in memory at 0.71 to 1.06 of FASTER's
-  rate, but for C with adjacent hot keys at 100,000 keys, which it leads
+  `supdb-heldinplace` runs the point mixes in memory at 0.74 to 1.10 of FASTER's
+  rate, but for C with adjacent hot keys at 100,000 keys, which it leads by more
   ([measured](docs/measurements.md#beside-faster-in-memory)). At 10,000 keys a
-  get counts 466 instructions against 282, and a put 432 against 273. A read of
+  get counts 431 instructions against 281, and a put 392 against 265. A read of
   a key the live table holds one append of asks the older sources at every read,
   though a key they lack they lack for as long as the table lives. Candidate:
   the record keeps that a read found nothing below it. Done when each mix reads
@@ -118,9 +118,10 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   read level in both orders at 100,000 and 300,000 keys, with E and the scans no
   slower.
 - **Point reads from cold caches beside FASTER's.** The suite's pass reads at
-  0.65 to 0.72 of FASTER's rate at a hundred thousand keys and 0.58 to 0.62 from
+  0.70 to 0.72 of FASTER's rate at a hundred thousand keys and 0.67 to 0.73 from
   a million on ([measured](docs/measurements.md#beside-faster-in-memory)); from
-  warm caches Supdb is ahead to a million and at 0.93 to 0.99 at three million. Three parts are known. The pass follows the mixes,
+  warm caches Supdb is ahead to a million and at 0.94 to 0.99 at three million.
+  Three parts are known. The pass follows the mixes,
   whose writes leave a live table and pieces over the partitions, and a store
   that is then only read never folds them: with no mixes before it the pass
   reads at 0.81 to 0.85 there. About a tenth of a mapped file's pages have a page
@@ -134,18 +135,25 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   its reads keep asking, at a stated cost in bytes written, which the pass earns
   back after some eight reads a key. Done when the pass reads level at every size.
 - **A bound beside FASTER.** At three million keys under 1 GiB FASTER leads the
-  shuffled load by about 2.4 times and the p99 of its commits by nearly
-  four, where the ordered load leads both; the mixes, but A with scattered keys,
-  by up to one and a half times, B the most; and one thread's point reads by up
-  to a tenth (`bench/scripts/pair.sh supdb-heldpartinplace faster 3000000 --bound
+  shuffled load by about two and a half times and the p99 of its commits by
+  nearly four, where the ordered load leads both; the mixes by up to a third, B
+  with scattered keys and F the most; and point reads by up to an eighth (`bench/scripts/pair.sh supdb-heldpartinplace faster 3000000 --bound
   1073741824 --ops-div 10 --reps 3 --passes
-  load,read,read-threaded,mixes,mixes-scrambled`, at `838493b47`). At ten million
+  load,read,read-threaded,mixes,mixes-scrambled`, at `5a8db69c8`). At ten million
   it leads the full rewrite's burst. The load's part is the partitioning at the
   flush, an [acceptable loss](bench/DESIGN.md#acceptable-losses) for what it
   buys; the bursts and the mixes are not decomposed. Done when each reads level
   or ahead under both bounds, or is stated as a price.
-- **The held log's small bursts.** FASTER takes the one-percent burst at
-  10,000 keys at twice the rate. Done when it reads level in both orders.
+- **Small bursts between scans.** Where each write is taken by itself, FASTER
+  takes a burst that updates one percent of the keys, after scans, at eight times
+  the rate at 10,000 keys, twice at 100,000 and one and a half times from a
+  million; one of ten percent at twice the rate at 10,000 keys
+  ([measured](docs/measurements.md#beside-faster-in-memory)). A scan has the
+  table written out and the burst begins with a new one: at 10,000 keys most of
+  its 0.6 ms is the kernel giving the new table's index its pages and taking the
+  last table's back. Candidate: the index of the table that goes is zeroed by the
+  thread that writes it out and kept for the next. Done when each burst reads level
+  in both orders at every size.
 - **The sync that ends a scattered load.** `sync` under `SyncPolicy::Explicit`
   after 100,000 scattered keys takes 28 ms, twice FASTER's: 4 to sort the table, 9
   to copy it for the readers of a flush answered early, near half of that first
@@ -156,8 +164,8 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   million. Candidate: two threads share the sort and the file's writing where the
   machine has them. Done when the load with its sync reads level at 100,000 keys.
 - **The held log's longest commits.** Loading scattered keys, one commit in a
-  hundred takes Supdb two and a half times as long as FASTER's at 100,000 keys and
-  up to twice at a million and three million; beside the reader of a full
+  hundred takes Supdb up to two and a half times as long as FASTER's at 100,000
+  keys and up to 1.7 and 1.6 times at a million and three million; beside the reader of a full
   rewrite, two to five times at 100,000 and three million. At 100,000 keys the
   longest are the doublings of the table's index, each inside one commit; a full
   table's successor begins with half its index, and what is left of the larger

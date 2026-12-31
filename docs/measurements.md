@@ -1089,28 +1089,32 @@ keeps nothing of a process that dies:
 
 | | 10,000 keys | 100,000 | 1,000,000 | 3,000,000 |
 |---|---|---|---|---|
-| Ordered load | 4.10–4.88 | 1.35–1.45 | 2.31–2.45 | 2.00–2.05 |
-| Shuffled load | 2.34–2.66 | 0.71–0.72 | 1.01–1.19 | 1.28–1.38 |
-| Ordered load, commit p99 | 0.78–0.93 | 0.94–1.05 | 1.61–1.67 | 1.28–1.32 |
-| Shuffled load, commit p99 | 0.56–0.59 | 0.38 | 0.56–0.59 | 0.60–0.68 |
-| Point reads, 1 thread | 1.23–1.24 | 1.35–1.42 | 1.06 | 0.93–0.95 |
-| Point reads, 2 threads | 1.12–1.20 | 1.13–1.20 | 1.05 | 0.95–0.99 |
-| Point reads, 3 threads | 1.01–1.07 | 1.20–1.26 | 1.10–1.14 | 0.94–0.96 |
-| Point reads, cold caches | 0.87–0.94 | 0.65–0.72 | 0.61–0.62 | 0.58–0.59 |
-| Mix A, hot keys adjacent | 0.96–0.97 | 0.88–0.93 | 0.89–0.93 | 0.89–0.90 |
-| Mix B, hot keys adjacent | 0.86–0.87 | 0.80–0.82 | 0.83–0.86 | 0.76–0.77 |
-| Mix C, hot keys adjacent | 0.93–0.97 | 1.23–1.31 | 0.99 | 0.90–0.93 |
-| Mix D, hot keys adjacent | 1.03–1.06 | 0.77–0.84 | 0.95–0.99 | 0.93–0.94 |
-| Mix F, hot keys adjacent | 0.88–0.93 | 0.81–0.86 | 0.78–0.84 | 0.79–0.82 |
-| Mix A | 1.01 | 0.87–0.92 | 0.93–0.99 | 0.90–0.94 |
-| Mix B | 0.89–0.91 | 0.89 | 0.79 | 0.72–0.74 |
-| Mix C | 0.79–0.87 | 0.85–1.05 | 0.80 | 0.74 |
-| Mix D | 0.98–1.02 | 0.85–0.92 | 0.71–0.79 | 0.74–0.76 |
-| Mix F | 0.96 | 0.84–0.89 | 0.86 | 0.80–0.85 |
+| Ordered load | 5.07–5.20 | 1.57–1.63 | 2.46–2.53 | 2.42–2.62 |
+| Shuffled load | 2.73–2.76 | 0.76–0.77 | 1.25–1.31 | 1.37–1.49 |
+| Ordered load, commit p99 | 0.85 | 1.16–1.53 | 1.65–1.71 | 1.36–1.37 |
+| Shuffled load, commit p99 | 0.56–0.59 | 0.44–0.45 | 0.66–0.75 | 0.78–0.83 |
+| Point reads, 1 thread | 1.24–1.25 | 1.29–1.38 | 1.06–1.09 | 0.94–0.97 |
+| Point reads, 2 threads | 1.14–1.17 | 1.29–1.34 | 0.98–1.10 | 0.97–0.99 |
+| Point reads, 3 threads | 1.18 | 1.22–1.24 | 1.05–1.08 | 0.98 |
+| Point reads, cold caches | 0.92–0.95 | 0.70–0.72 | 0.67–0.68 | 0.71–0.73 |
+| Mix A, hot keys adjacent | 0.98–1.02 | 0.99–1.06 | 0.91–0.98 | 0.94–0.95 |
+| Mix B, hot keys adjacent | 0.90–0.91 | 1.00–1.02 | 0.89–0.95 | 0.87–0.90 |
+| Mix C, hot keys adjacent | 0.94–0.95 | 1.10–1.18 | 1.00–1.03 | 0.94–0.97 |
+| Mix D, hot keys adjacent | 1.09–1.10 | 0.91–0.97 | 0.96–1.01 | 0.91–0.93 |
+| Mix F, hot keys adjacent | 0.93–1.00 | 0.97 | 0.83–0.93 | 0.84 |
+| Mix A | 1.03–1.06 | 0.87–0.89 | 0.99–1.02 | 0.95–0.96 |
+| Mix B | 0.94–0.96 | 1.01–1.02 | 0.85–0.91 | 0.87 |
+| Mix C | 0.81–0.89 | 0.97–1.10 | 0.97–0.98 | 0.85–0.88 |
+| Mix D | 1.04–1.05 | 0.95–1.00 | 0.77–0.80 | 0.74–0.75 |
+| Mix F | 0.95–1.04 | 0.89–0.94 | 0.83–0.93 | 0.88–0.89 |
+| Updates of 1% of the keys, then scans | 0.12 | 0.46–0.48 | 0.67–0.69 | 0.66–0.74 |
+| of 10% | 0.42–0.47 | 0.65–0.72 | 1.02–1.04 | 0.90–0.96 |
+| of every key | 0.73–0.74 | 0.77–0.89 | 1.08–1.10 | 0.92–0.95 |
 
 `bench/scripts/pair.sh supdb-heldinplace faster SIZE --passes
 load,read,read-threaded,read-cold,mixes,mixes-scrambled`, with `--reps 12`, `10`,
-`4` and `3` from the smallest size to the largest, at `838493b47`.
+`10` and `6` from the smallest size to the largest, at `957ef50be`; and the updates
+`--passes load,lag`, with `--reps 6`, `4`, `3` and `2`, at `ae05b088d`.
 
 **The size of a page.** FASTER's index and log are on pages of 2 MiB, put there
 from outside it ([its arm](../bench/ARMS.md#supdb-under-fasters-guarantee)).
@@ -1149,6 +1153,14 @@ every get to ask. With nothing before it (`--passes read-cold`, `--reps 10`, `6`
 and `4`) the held arm reads at 0.92 to 0.94 of FASTER's rate at a hundred thousand keys,
 0.81 to 0.85 at a million and 0.81 to 0.84 at three million.
 
+**Updates between scans.** The scans of a store no handle writes have the table
+its writes went to written out, so each round of updates begins with a table of
+its own. Its pages come as they are written, and its index is for the writes of a
+few seals. Zeroing two megabytes for the first record, a block of entries whole
+and an index for the whole store, the updates of one percent ran at 0.05 of
+FASTER's rate at ten thousand keys and 0.33 at a hundred thousand, by the table's
+pairing at `5a8db69c8`.
+
 **The mixes.** A store that takes each write by itself (`Atomicity::Write`) puts
 straight into the table every handle writes, over the value a key had where the
 two are of one length. Beside the held arm, which keeps each batch, F reads
@@ -1158,11 +1170,11 @@ supdb-heldinplace supdb-heldnoframes SIZE --passes mixes,mixes-scrambled`,
 `--reps 6` and `3`, and at a hundred thousand keys `--passes mixes-scrambled
 --reps 8`, at `838493b47`.
 
-What is left to FASTER is instructions: at ten thousand keys a get counts 466
-against 282, and a put 432 against 273. `valgrind --tool=callgrind
+What is left to FASTER is instructions: at ten thousand keys a get counts 431
+against 281, and a put 392 against 265. `valgrind --tool=callgrind
 --toggle-collect=FN bench ab --arms supdb-heldinplace,faster --one-process --size
 10000 --reps 1 --passes mixes`, `FN` each arm's `Engine::get` and
-`Engine::update_batch`, at `838493b47`.
+`Engine::update_batch`, at `957ef50be`.
 
 ### Beside FASTER out of core
 
