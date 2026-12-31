@@ -2623,6 +2623,106 @@ fn the_index_for_the_writers_own_puts_is_small_until_they_fill_it() {
     }
 }
 
+/// A table made for the writer's own puts takes the memory its writes touch:
+/// one put after scans has the pages of its record and of its entry, and
+/// neither a huge page for its first record nor the whole of a block of
+/// entries the pool held. A handle's is made whole and begins at a huge page.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_put_between_scans_takes_the_pages_it_writes() {
+    use super::blocks::{resident_of, Source, HUGE, LEAD};
+    let slab = super::Slab::<super::MemEntry>::block_bytes();
+    let d = crate::scratch::path("own-puts-paged");
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = super::Options {
+        sync: super::SyncPolicy::Unlogged,
+        atomicity: super::Atomicity::Write,
+        seal_bytes: 1 << 20,
+        shared_table_bytes: 64 << 20,
+        ..super::Options::default()
+    };
+    let mut db = super::Db::create(&d, opts).unwrap();
+    db.append(b"~", b"");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    // A block of the length of the entries' in the pool, all of it written.
+    let pool = db.shared.table_pool.0.clone().expect("premise: a pool");
+    let src = Source::new(true, Some(pool.clone()));
+    let p = src.alloc(slab, false).unwrap();
+    // SAFETY: a block of this length, and then given back to its source.
+    unsafe {
+        std::ptr::write_bytes(p, 0xff, slab);
+        src.free(p, slab);
+    }
+    let held = pool.counts();
+    let firsts = |db: &super::Db| {
+        let _op = db.op();
+        let m = db.mem();
+        assert!(m.shared.is_some(), "premise: a shared table");
+        assert!(m.vals.block_len() >= HUGE, "premise: blocks of huge pages");
+        (
+            m.shared.as_ref().unwrap().uid,
+            m.vals.blocks[0].load(Relaxed),
+            m.vals.block_len(),
+            m.entries.blocks[0].load(Relaxed) as *mut u8,
+        )
+    };
+    let (mut before, mut first) = (None, None);
+    for i in 0..3 {
+        db.put(&key(i), b"v");
+        db.commit().unwrap();
+        let (uid, vals, len, entries) = firsts(&db);
+        assert_ne!(Some(uid), before, "premise: a table for each put");
+        before = Some(uid);
+        assert_eq!((vals as usize + LEAD) % HUGE, 0, "{i}");
+        #[cfg(not(supdb_emulated))]
+        for (p, len) in [(vals, len), (entries, slab)] {
+            let came = resident_of(p, len);
+            assert!((1..=LEAD / 2).contains(&came), "{i}: {came} of {len}");
+        }
+        let slots = {
+            let _op = db.op();
+            db.mem().index().unwrap().slots.len()
+        };
+        assert_eq!(*first.get_or_insert(slots), slots, "{i}: the index's size");
+        // Scans, until one closes the table: the next put is to another.
+        let r = db.reader().unwrap();
+        let closed = || {
+            let _op = db.op();
+            db.mem().closed.load(Relaxed)
+        };
+        for _ in 0..1000 {
+            let mut n = 0;
+            r.scan(b"", usize::MAX, |_, _| n += 1).unwrap();
+            assert_eq!(n, i + 2);
+            if closed() {
+                break;
+            }
+        }
+        assert!(closed(), "premise: the scans close the table");
+    }
+    assert_eq!(pool.counts().1, held.1, "a block of the pool's taken");
+    // The arena's blocks after the first are whole huge pages.
+    {
+        let _op = db.op();
+        let vals = &db.mem().vals;
+        vals.install_shared(1, vals.block_len()).unwrap();
+        assert_eq!(vals.blocks[1].load(Relaxed) as usize % HUGE, 0);
+    }
+    // A handle that writes since the scans closed the table has the next one,
+    // which is a handle's.
+    let w = db.writer().unwrap();
+    assert!(w.put(&key(9), b"").unwrap());
+    let slots = {
+        let _op = db.op();
+        db.mem().index().unwrap().slots.len()
+    };
+    assert_eq!(firsts(&db).1 as usize % HUGE, 0, "a handle's");
+    assert!(slots > first.unwrap(), "a handle's: {slots} slots");
+    drop((w, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A lean probe takes only the record of its own key where a slot
 /// under the key's tag names another key's record, as two keys that
 /// share a tag leave: one whose key is this key and one byte more, and

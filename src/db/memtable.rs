@@ -3207,7 +3207,11 @@ impl ByteArena {
         if !self.blocks[b].load(AtomicOrdering::Acquire).is_null() {
             return Ok(());
         }
-        let p = self.src.alloc(cap, false)?;
+        let p = if b == 0 {
+            self.src.alloc_first(cap)?
+        } else {
+            self.src.alloc(cap, false)?
+        };
         self.caps[b].store(cap, AtomicOrdering::Release);
         if self.blocks[b]
             .compare_exchange(
@@ -6135,6 +6139,17 @@ impl MemTable {
         let slots = unsafe { &mut (**self.head.index.get_mut()).slots };
         slots.marks = &ALL_MARKED;
         slots.mark_bits = 63;
+        self
+    }
+
+    /// Shared, before the table is published and with nothing in it: what its
+    /// first writes touch of its records and entries comes a page at a time
+    /// (`Source::led`, `Source::unpooled`). A store scanned between its puts
+    /// makes a table for every few of them, and most of a millisecond of each
+    /// was zeroing what the table never wrote.
+    pub(super) fn paged(mut self) -> MemTable {
+        self.vals.src = self.vals.src.clone().led();
+        self.entries.src = self.entries.src.clone().unpooled();
         self
     }
 

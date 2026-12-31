@@ -163,6 +163,13 @@ impl Db {
             self.share_wrote = false;
             self.share_puts = [false; 2];
         }
+        // A table a scan closed was not filled, so with no handle that writes
+        // the next is for the writer's own puts as the first was (`share`). At
+        // the whole size, a store scanned between its puts zeroed the index of
+        // a table that holds the store for every few of them.
+        if self.share_next && self.scan_closed().is_some() && !self.handle_alone_wrote() {
+            self.share_puts_for.set(self.own_puts_bytes());
+        }
         // A table a sync handed to a seal is already going: what is live
         // after this is a fresh table, and empty.
         self.take_fresh_mem()?;
@@ -265,29 +272,37 @@ impl Db {
     }
 
     /// Whether a handle alive has written since the store last found the
-    /// handles quiet, for a seal choosing its next table (`seal_live`):
-    /// over a live table a scan closed, since that scan's count
+    /// handles quiet (`handle_alone_wrote`), or the writer has put, whose
+    /// puts ask as a handle's writes do, for a seal choosing its next table
+    /// (`seal_live`).
+    pub(super) fn handle_wrote(&self) -> bool {
+        self.share_puts != [false; 2] || self.handle_alone_wrote()
+    }
+
+    /// Whether a handle alive has written since the store last found the
+    /// handles quiet: over a live table a scan closed, since that scan's count
     /// (`SharedTable::idle_seen`), since the close says they were quiet
     /// across the scans before it; otherwise since the writer's last look
     /// (`share_look`), or at that look.
-    pub(super) fn handle_wrote(&self) -> bool {
-        // The writer's own puts, where they ask as a handle's do.
-        if self.share_puts != [false; 2] {
-            return true;
-        }
+    fn handle_alone_wrote(&self) -> bool {
         let (total, alive) = self.shared.handle_writes();
         if !alive {
             return false;
         }
-        let mem = self.mem();
-        if let Some(st) = mem.shared.as_deref() {
-            if mem.closed.load(AtomicOrdering::Acquire)
-                && st.idle_tag.load(AtomicOrdering::Acquire) != 0
-            {
-                return total != st.idle_seen.load(AtomicOrdering::Relaxed);
-            }
+        match self.scan_closed() {
+            Some(st) => total != st.idle_seen.load(AtomicOrdering::Relaxed),
+            None => self.share_wrote || total != self.share_seen,
         }
-        self.share_wrote || total != self.share_seen
+    }
+
+    /// The live table where it is a shared one a scan closed
+    /// (`Reader::leave_idle`).
+    fn scan_closed(&self) -> Option<&SharedTable> {
+        let mem = self.mem();
+        mem.shared.as_deref().filter(|st| {
+            mem.closed.load(AtomicOrdering::Acquire)
+                && st.idle_tag.load(AtomicOrdering::Acquire) != 0
+        })
     }
 
     /// Sharing on demand (`Atomicity::Write`), looked at where a
@@ -384,7 +399,8 @@ impl Db {
     /// writes frozen under it, as a seal does both, and an empty one
     /// replaced. `whole` where a handle asked, for whose first writes the
     /// table is made whole; for the writer's own puts alone its pages come as
-    /// they are written, since the commit that installs it is one of a mix's.
+    /// they are written (`MemTable::paged`), since the commit that installs it
+    /// is one of a mix's.
     ///
     /// The index is zeroed whole in that commit all the same, and for those
     /// puts it is sized for `OWN_PUTS_SEALS` of the tables the store would
@@ -399,12 +415,8 @@ impl Db {
         // (`fresh_table`). A seal that makes none leaves it for the next
         // of these, which sets it again.
         self.share_flip.set(whole);
-        self.share_puts_for.set(if whole {
-            0
-        } else {
-            let seals_at = self.threshold_for(self.opts.seal_idle && self.read_mode.2);
-            OWN_PUTS_SEALS.saturating_mul(seals_at)
-        });
+        self.share_puts_for
+            .set(if whole { 0 } else { self.own_puts_bytes() });
         self.seal()?;
         if self.share_next && self.mem().shared.is_none() {
             self.set_mem(std::sync::Arc::new(self.fresh_table()?));
@@ -413,6 +425,13 @@ impl Db {
             self.shared.share_counts[0].fetch_add(1, AtomicOrdering::Relaxed);
         }
         Ok(())
+    }
+
+    /// The bytes of values the index of a table for the writer's own puts is
+    /// sized for (`TableFor::OwnPuts`).
+    fn own_puts_bytes(&self) -> usize {
+        let seals_at = self.threshold_for(self.opts.seal_idle && self.read_mode.2);
+        OWN_PUTS_SEALS.saturating_mul(seals_at)
     }
 
     /// The shared live table left for the one writer's (`share_look`):

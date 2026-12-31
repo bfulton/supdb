@@ -2123,15 +2123,18 @@ pub struct Options {
     /// segments, and its next value is written anew. So a program that writes
     /// the same keys over and over is faster with a table that holds them all,
     /// and pays for it in memory: these bytes as they are written, and an
-    /// index of a sixteenth to a half of them, taken as the table is made. Under a bound on memory a table is written out sooner, once it
-    /// has the room the bound leaves it, as `seal_bytes` says; and by a `sync`
-    /// or a `flush`, whatever it holds.
+    /// index of a sixteenth to a half of them, taken as the table is made.
+    /// Under a bound on memory a table is written out sooner, once it has the
+    /// room the bound leaves it, as `seal_bytes` says; and by a `sync` or a
+    /// `flush`, whatever it holds.
     ///
     /// It is the size of the table a handle's writes go to, and the `Db`'s puts.
     /// What the `Db` appends, or puts above every key of the store, as a load
     /// does, goes to one that `seal_bytes` fills, until a write of the other
-    /// kind. The first table the `Db`'s own puts ask for has an index for four
-    /// times what `seal_bytes` comes to, and is written out once that is full.
+    /// kind. The first table the `Db`'s own puts ask for, and one after the
+    /// scans of a store no handle writes had the table before it written out,
+    /// has an index for four times what `seal_bytes` comes to, and is written
+    /// out once that is full.
     /// No more than 4,294,967,294, since the table's records are named by
     /// thirty-two-bit offsets.
     pub shared_table_bytes: usize,
@@ -3481,7 +3484,8 @@ pub(super) enum TableFor {
     Handles,
     /// The writer's own puts, in a store that shares on demand: a shared
     /// table as the handles' is, whose index is sized for this many bytes of
-    /// values where the options size it for more (`Db::share`).
+    /// values where the options size it for more (`Db::share`) and whose
+    /// memory comes as they write it (`MemTable::paged`).
     OwnPuts(usize),
 }
 
@@ -3562,7 +3566,11 @@ impl Options {
                 true,
                 true,
             )
-            .map(|t| if self.shared_marks { t } else { t.unmarked() })?
+            .map(|t| if self.shared_marks { t } else { t.unmarked() })
+            .map(|t| match of {
+                TableFor::OwnPuts(_) => t.paged(),
+                _ => t,
+            })?
         } else {
             MemTable::new(self.block_shape(pool))?
         };
