@@ -94,9 +94,14 @@ impl Maint {
         if self.opts.gather_always {
             return true;
         }
-        let top = self.shared.table_pool.2.as_ref().map_or(usize::MAX, |room| {
-            room.top.load(AtomicOrdering::Relaxed).max(SEAL_CAP_FLOOR)
-        });
+        let top = self
+            .shared
+            .table_pool
+            .2
+            .as_ref()
+            .map_or(usize::MAX, |room| {
+                room.top.load(AtomicOrdering::Relaxed).max(SEAL_CAP_FLOOR)
+            });
         let data = self.state().data_bytes.saturating_mul(DATA_PER_FILE.1) / DATA_PER_FILE.0;
         seals_small(
             self.threshold_for(false).min(top),
