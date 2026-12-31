@@ -1214,16 +1214,22 @@ impl Reader {
     /// look.
     pub(super) fn drop_blocks(&self) {
         self.shared.forms_events[0].fetch_add(1, AtomicOrdering::Relaxed);
-        self.note_freed(self.fs().cache_bytes.get());
+        let bytes = self.fs().cache_bytes.get();
         // Before what others keep of them is counted as theirs, so that no
         // form is in both (`StoreBytes::unfilled`).
         self.set_cache_bytes(0);
+        let mut tables = Vec::new();
         for (p, t) in self.fs().tables.borrow().iter().enumerate() {
             let held = t.borrow_mut().take();
             if let (Some(t), None) = (&held, self.slot) {
                 self.leave_table(p, t);
             }
+            tables.extend(held);
         }
+        // Handed over before a look at the allocator is asked for, so that
+        // the look finds them freed (`trim_loop`).
+        self.shared.readers.freer.take_tables(tables, bytes);
+        self.note_freed(bytes);
         // The writer's forms go, and with them what the state publishes
         // of them: a block the writer holds no form for has none
         // published as the block. Left standing, the copies were the

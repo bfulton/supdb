@@ -454,7 +454,10 @@ The live table of `supdb-heldinplace` follows who writes it: the one writer's,
 with the block cache, the upkeep thread and ordered ingest, until a thread's
 handle writes or the writer itself puts, and then one every handle writes at
 once with no lock between them, sized from the store's keys as FASTER's log is,
-until the handles have gone and the writer has left it. So in the `threads`
+until the handles have gone and the writer has left it. The first the writer's
+own puts ask for has an index for four of the store's seals and no more, since
+the put that asks waits while it is zeroed; where they fill it, the next has
+the whole. So in the `threads`
 workloads its threads write through their own handles, as FASTER's sessions do,
 and in the loads and the scans it is the arm it was. The handles are claimed as
 handles that write, where the threads are given them and outside every clock

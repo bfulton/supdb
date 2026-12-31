@@ -215,6 +215,7 @@ fn a_forked_child_gives_up_what_was_handed_over() {
         #[cfg(feature = "testing")]
         bytes: 0,
         _segs: Vec::new(),
+        tables: Vec::new(),
     };
     freer.states.hand(super::RetireNode::alone(parts), freer);
     let none = || {

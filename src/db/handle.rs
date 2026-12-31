@@ -242,9 +242,10 @@ pub struct Reader {
     pub(super) layer_reads: std::cell::Cell<u64>,
     /// Of `layer_reads`, the ones `read_placed` answered.
     pub(super) placed_reads: std::cell::Cell<u64>,
-    /// Of the lean reads, the ones a tombstone in the live table's chain
-    /// ended: answered by the live table alone, whatever the store below
-    /// it holds (`point_live_ended_reads`).
+    /// Of the lean reads, the ones the live table ended, by a tombstone in
+    /// the key's chain or as a run of ordered ingest over the key: answered
+    /// by the live table alone, whatever the store below it holds
+    /// (`point_live_ended_reads`).
     pub(super) live_ended: std::cell::Cell<u64>,
     pub(super) ord_declined: std::cell::Cell<u64>,
     /// This handle's memo of decoded groups (`zfile::ZMemo`,
@@ -1353,6 +1354,11 @@ pub struct Db {
     /// handles (`share`), which is made whole before it is published
     /// (`fresh_table`).
     pub(super) share_flip: std::cell::Cell<bool>,
+    /// The next shared table made is for the writer's own puts, and its index
+    /// is sized for this many bytes of values where the options size it for
+    /// more (`share`, `TableFor::OwnPuts`); zero for the handles' table, and
+    /// for the one made where a table filled.
+    pub(super) share_puts_for: std::cell::Cell<usize>,
     /// An error from leaving order mid-batch, which `append` and `delete`
     /// cannot return: the next `commit` does. Also a rotation's, which
     /// comes after its commit's batch is written and must not be read as

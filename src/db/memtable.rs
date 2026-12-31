@@ -1437,6 +1437,11 @@ pub(super) struct MemTable {
     /// within a block's writes of it and below the limit. Unbounded until
     /// the writer sets it, before the table is published.
     pub(super) recs_bound: AtomicUsize,
+    /// Under `ordered`: the greatest key of the store as the run opened,
+    /// which every key of the run is above, as the fences' search compares
+    /// keys (`fence_word`), said before the table is published
+    /// (`Db::open_direct_table`). Nothing is below it as it stands made.
+    pub(super) above: (u128, u8),
 }
 
 /// `Shared::read_asks`: a scan the cache did not serve asks for the
@@ -1519,11 +1524,11 @@ pub(super) const SHARED_ENTRY_BYTES: usize = 64;
 
 /// The bytes a shared table's index is sized for an entry at, over a store of
 /// these segments: what a record of their mean key and value lays down. At
-/// `SHARED_ENTRY_BYTES` for every store, the index over three million keys of
-/// a hundred bytes was 128 MiB, zeroed before the first write is taken, for a
-/// table that is full by its bytes at a fifth of the slots. No more than four
-/// times that least, since the writes to come may be smaller than what is
-/// stored, and a table is full at half its slots.
+/// `SHARED_ENTRY_BYTES` for every store, a table of hundred-byte values is
+/// full by its bytes at a fifth of the slots, all of them zeroed before the
+/// first write is taken. No more than four times that least, since the writes
+/// to come may be smaller than what is stored, and a table is full at half its
+/// slots.
 pub(super) fn shared_entry_bytes(segs: &[std::sync::Arc<Seg>]) -> usize {
     let (keys, data) = segs.iter().fold((0u64, 0u64), |(k, d), s| {
         (
@@ -6028,6 +6033,7 @@ impl MemTable {
             closed: crate::sync::AtomicBool::new(false),
             settled: std::sync::atomic::AtomicBool::new(false),
             rewrite_hold: std::sync::atomic::AtomicU8::new(0),
+            above: (0, 0),
             slim: Slab::new(src(blocks::FOR_SLAB)),
             vals2: ByteArena::new(src(blocks::FOR_ARENA)),
             keys: ByteArena::new(src(blocks::FOR_ARENA)).ending_at(1 << 32),
@@ -6331,6 +6337,7 @@ impl MemTable {
             closed: crate::sync::AtomicBool::new(false),
             settled: std::sync::atomic::AtomicBool::new(false),
             rewrite_hold: std::sync::atomic::AtomicU8::new(0),
+            above: (0, 0),
         }
     }
 
@@ -7372,6 +7379,10 @@ impl MemTable {
         debug_assert!(
             self.is_empty() || self.key_of(self.entry(self.len() - 1)) < key,
             "an ordered memtable takes each key above its last"
+        );
+        debug_assert!(
+            !self.under_run(key),
+            "a key of a run is above every key the store held as it opened"
         );
         debug_assert!(
             key.len() <= usize::from(u16::MAX),
@@ -8469,6 +8480,30 @@ impl MemTable {
             return None;
         }
         self.probe(self.hash(key), key).filter(|&i| i < upto)
+    }
+
+    /// Whether `key` is below every key an ordered table holds or will hold,
+    /// by what the run was opened above (`above`): the common read beside a
+    /// run, told from the key alone. A key it does not say so of may be below
+    /// them still (`run_entry`).
+    #[inline(always)]
+    pub(super) fn under_run(&self, key: &[u8]) -> bool {
+        debug_assert!(self.ordered, "a run's table");
+        fence_word(key) < self.above
+    }
+
+    /// What an ordered table held to its first `upto` entries says of `key`:
+    /// `None` where the key is below all it holds, so that the older sources
+    /// alone may hold it, and else its entry for the key, if it has one, as
+    /// the one source that may. A run opens above the store's greatest key
+    /// and its keys rise (`Db::goes_direct`), and nothing older gains a key
+    /// while it stands.
+    pub(super) fn run_entry(&self, key: &[u8], upto: usize) -> Option<Option<Entry<'_>>> {
+        debug_assert!(self.ordered, "a run's table");
+        if self.held_to(upto) == 0 || key < self.key_of(self.entry(0)) {
+            return None;
+        }
+        Some(self.get(key, upto))
     }
 
     /// A hint to fetch the slot line `key` probes first, and its hash for

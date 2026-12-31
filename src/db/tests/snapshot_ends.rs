@@ -2789,6 +2789,84 @@ fn a_commit_frees_no_replaced_states_forms_itself() {
     }
 }
 
+/// The block tables handles dropped that are not freed yet.
+fn tables_waiting(sh: &Shared) -> usize {
+    let mut n = 0;
+    let states = &sh.readers.freer.states;
+    states.census(&sh.readers, |f| n += f.tables.len());
+    n
+}
+
+/// A block cache dropped whole is the trim thread's to free, and is said to be
+/// held until it is: past what a sweep frees itself, and where no more waits
+/// than may. Any other goes where it is dropped, as does every one of a store
+/// with no threads of its own.
+#[test]
+fn a_dropped_block_cache_is_the_trim_threads_to_free() {
+    // The cache dropped: its bytes, and the tables that wait for the thread.
+    let dropped = |db: &Db| {
+        let bytes = db.fs().cache_bytes.get();
+        let _op = db.op();
+        db.r.drop_blocks();
+        assert_eq!(db.fs().cache_bytes.get(), 0);
+        (bytes, tables_waiting(&db.shared))
+    };
+    for (what, waits, publish_in_background) in [
+        ("handed over", 0, true),
+        ("as much waits as may", super::GIVEN_MOST, true),
+        ("no thread of its own", 0, false),
+    ] {
+        let (dir, mut db) = wide_forms(
+            &format!("aside-cache-{waits}-{publish_in_background}"),
+            Options {
+                publish_in_background,
+                ..threaded()
+            },
+        );
+        let sh = db.shared.clone();
+        // The cache alone in holding its blocks: a landing's state has none,
+        // and the states before it, which have, are swept and freed.
+        db.seal().unwrap();
+        db.settle_work().unwrap();
+        let given = &sh.readers.freer.states.given_bytes;
+        swept(&sh, &sh.retired);
+        crate::bytes::wait_for("the states freed", || {
+            given.load(AtomicOrdering::Relaxed) == 0
+        });
+        assert_eq!(db.forms_in_states(), (0, false), "premise: {what}");
+        hold_frees(&sh, true);
+        given.fetch_add(waits, AtomicOrdering::Relaxed);
+        let before = given.load(AtomicOrdering::Relaxed);
+        let (bytes, waiting) = dropped(&db);
+        assert!(bytes >= FREED_HERE, "premise: much, {bytes}, {what}");
+        let handed = waits == 0 && publish_in_background;
+        assert_eq!(waiting > 0, handed, "{what}");
+        let told: u64 = db
+            .memory_census()
+            .iter()
+            .filter(|(k, _)| k.starts_with("rets_") && k.ends_with("_cap"))
+            .map(|(_, v)| v)
+            .sum();
+        assert_eq!(told > 0, handed, "{what}: {told} bytes told of");
+        let now = given.load(AtomicOrdering::Relaxed);
+        assert_eq!(now, before + if handed { bytes } else { 0 }, "{what}");
+        given.fetch_sub(waits, AtomicOrdering::Relaxed);
+        // And little of it, whose blocks the scan makes over again.
+        hold_frees(&sh, false);
+        crate::bytes::wait_for("the frees", || {
+            tables_waiting(&sh) == 0 && given.load(AtomicOrdering::Relaxed) == 0
+        });
+        hold_frees(&sh, true);
+        db.scan(b"", 10, |_, _| ()).unwrap();
+        let (bytes, waiting) = dropped(&db);
+        assert!((1..FREED_HERE).contains(&bytes), "premise: little, {bytes}");
+        assert_eq!(waiting, 0, "little of it, {what}");
+        hold_frees(&sh, false);
+        drop((db, sh));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// What the thread has not freed as the store closes the close frees.
 #[test]
 fn a_close_frees_what_was_handed_over() {

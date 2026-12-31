@@ -210,7 +210,7 @@ fn a_page_that_hands_nothing_ends_every_walk_under_a_cipher() {
         part_totals: cur.part_totals,
         piece_runs: cur.piece_runs.clone(),
         placed: cur.placed.clone(),
-        fence_words: cur.fence_words.clone(),
+        fences: cur.fences.clone(),
         segs_tombs: cur.segs_tombs,
         segs_bare: false,
         parts_scan: true,

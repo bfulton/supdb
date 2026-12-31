@@ -2368,11 +2368,20 @@ impl Db {
     }
 
     /// Whether the segment work's failure is kept and the seal queue
-    /// stopped; see `Shared::seal_wedged`.
+    /// stopped (`Shared::seal_wedged`), with the answer where this writer's
+    /// next commit takes it, or kept by the writer already: the flag is up
+    /// some instructions before the answer is there (`stop_over`), and a
+    /// commit between the two is ordered before the failure and answers `Ok`.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn seals_wedged(&self) -> bool {
         self.shared.seal_wedged.load(AtomicOrdering::Acquire)
+            && (self.lost.is_some()
+                || !self
+                    .shared
+                    .maint_err
+                    .load(AtomicOrdering::Acquire)
+                    .is_null())
     }
 
     /// A test's: while `on`, the store writes as a release from before the

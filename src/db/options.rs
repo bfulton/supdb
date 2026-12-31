@@ -3441,6 +3441,19 @@ impl Options {
     }
 }
 
+/// Whom a live table is made for (`Options::table_of`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum TableFor {
+    /// The one writer, which alone writes it.
+    Writer,
+    /// Every handle at once: a shared table (`SharedTable`).
+    Handles,
+    /// The writer's own puts, in a store that shares on demand: a shared
+    /// table as the handles' is, whose index is sized for this many bytes of
+    /// values where the options size it for more (`Db::share`).
+    OwnPuts(usize),
+}
+
 impl Options {
     /// A fresh live table: shared by the handles' writes where
     /// `shared_writers` says, its value arena capped at `cap` bytes, the
@@ -3453,13 +3466,18 @@ impl Options {
         landings: &AtomicU64,
         platform: Platform<'_>,
     ) -> std::io::Result<MemTable> {
-        self.table_of(self.shared_writers, pool, cap, standing, landings, platform)
+        let of = if self.shared_writers {
+            TableFor::Handles
+        } else {
+            TableFor::Writer
+        };
+        self.table_of(of, pool, cap, standing, landings, platform)
     }
 
-    /// A fresh live table of the kind asked for: `shared`, the handles'
-    /// (`SharedTable`), or the one writer's. `live_table` asks for what
-    /// `shared_writers` says, and a store that shares on demand
-    /// (`Atomicity::Write`) for what its writer last chose (`Db::fresh_table`).
+    /// A fresh live table for whoever is to write it (`TableFor`).
+    /// `live_table` asks for what `shared_writers` says, and a store that
+    /// shares on demand (`Atomicity::Write`) for what its writer last chose
+    /// (`Db::fresh_table`).
     ///
     /// Its top is the room's, read here where the tables that stand are in
     /// reach of the top last read (`room_near`) over what `standing` names, the
@@ -3473,7 +3491,7 @@ impl Options {
     /// blocks and its own being the rest, and for `SEAL_CAP_FLOOR` at least.
     pub(super) fn table_of(
         &self,
-        shared: bool,
+        of: TableFor,
         pool: &TablePool,
         cap: usize,
         standing: Standing<'_>,
@@ -3489,17 +3507,22 @@ impl Options {
                 last.reserve.load(AtomicOrdering::Relaxed),
             );
         }
-        let mut t = if shared {
+        let mut t = if of != TableFor::Writer {
             let cap = cap.max(4 * SHARED_STRIDE);
+            let slots_for = |bytes: usize| {
+                2 * bytes.min((room.top() / 2).max(SEAL_CAP_FLOOR))
+                    / shared_entry_bytes(standing.segs)
+            };
+            let whole = match self.shared_index_slots {
+                0 => slots_for(cap),
+                slots => slots,
+            };
             MemTable::new_shared(
                 self.block_shape(pool),
                 cap,
-                match self.shared_index_slots {
-                    0 => {
-                        2 * cap.min((room.top() / 2).max(SEAL_CAP_FLOOR))
-                            / shared_entry_bytes(standing.segs)
-                    }
-                    slots => slots,
+                match of {
+                    TableFor::OwnPuts(bytes) => whole.min(slots_for(bytes)),
+                    _ => whole,
                 },
                 true,
                 true,

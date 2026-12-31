@@ -2805,7 +2805,7 @@ impl State {
         (from, from + l0[from..].partition_point(same))
     }
 
-    /// `parts`, `piece_runs`, `placed` and `fence_words` for sorted segments
+    /// `parts`, `piece_runs`, `placed` and `fences` for sorted segments
     /// and their `l0_aligned`.
     #[allow(clippy::type_complexity)]
     pub(super) fn placing(
@@ -2815,13 +2815,13 @@ impl State {
         usize,
         Vec<(u32, u32)>,
         std::sync::Arc<[std::sync::Arc<Seg>]>,
-        std::sync::Arc<[(u128, u8)]>,
+        std::sync::Arc<Fences>,
     ) {
         let np = segs.partition_point(|s| s.level > 0);
-        let words = fence_words_of(segs[..np.saturating_sub(1)].iter().map(|p| p.hi.as_deref()));
+        let fences = Fences::of(segs[..np.saturating_sub(1)].iter().map(|p| p.hi.as_deref()));
         let l0 = &segs[np..];
         if l0.is_empty() || np == 0 {
-            return (np, Vec::new(), Default::default(), words);
+            return (np, Vec::new(), Default::default(), fences);
         }
         if !l0_aligned {
             // In the pieces' own order, which is by age here (`sort_segs`).
@@ -2834,7 +2834,7 @@ impl State {
                     (from, placed.len() as u32)
                 })
                 .collect();
-            return (np, runs, placed.into(), words);
+            return (np, runs, placed.into(), fences);
         }
         let runs = segs[..np]
             .iter()
@@ -2843,20 +2843,20 @@ impl State {
                 (from as u32, to as u32)
             })
             .collect();
-        (np, runs, Default::default(), words)
+        (np, runs, Default::default(), fences)
     }
 
     /// The partition whose range holds `key`: the first whose upper fence
     /// is above it. By the fences' words where the state has them, else by
     /// their bytes; the two agree for every fence a word holds
-    /// (`fence_word`).
+    /// (`Fences::place`).
     #[inline(always)]
     pub(super) fn part_of(&self, key: &[u8]) -> usize {
         let np = self.parts;
         if np <= 1 {
             return 0;
         }
-        part_by(Some(&*self.fence_words), np, key, || {
+        self.fences.part_by(np, key, || {
             self.segs[..np].partition_point(|s| s.hi.as_ref().is_some_and(|h| h.as_slice() <= key))
         })
     }

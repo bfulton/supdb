@@ -953,8 +953,9 @@ impl Reader {
         self.placed_reads.get()
     }
 
-    /// Of the reads `point_lean_reads` counts, the ones a tombstone in the
-    /// live table's chain ended, so that nothing below the live table was
+    /// Of the reads `point_lean_reads` counts, the ones the live table
+    /// ended, by a tombstone in the key's chain or as the run of ordered
+    /// ingest the key could be in alone, so that nothing below it was
     /// read: what share of a workload's gets a path that asked the live
     /// table first would answer there. A handle's own count.
     #[doc(hidden)]
@@ -2518,8 +2519,8 @@ impl Reader {
     /// `read_layers` with its sources asked in the order of what each
     /// costs: `None`, with nothing handed to
     /// `f`, for every store and key that read leaves to the general one,
-    /// and for a store with a frozen table that was a run of ordered
-    /// ingest, which is that read's.
+    /// and for a key a frozen table that was a run of ordered ingest may
+    /// hold, which `read_layers` reads.
     ///
     /// The key's partition and the pieces over it come from the state
     /// (`State::parts`, `pieces_placed`), and the partition's first hash
@@ -2547,11 +2548,22 @@ impl Reader {
         }
         let (segs, mem) = (&st.segs, &*st.mem);
         let (np, nf) = (st.parts, st.frozen.len());
-        if np == 0 || mem.ordered || nf > FROZEN_CAP {
+        if np == 0 || nf > FROZEN_CAP {
             return None;
         }
         if self.opts.zpages != ZPages::Off && self.z_on() {
             return None;
+        }
+        // A run of ordered ingest above the key is no source of it, and
+        // over the key the one there is.
+        let mut live_absent = live_absent;
+        if mem.ordered {
+            if !mem.under_run(key) {
+                if let Some(read) = self.read_run(mem, key, f) {
+                    return Some(read);
+                }
+            }
+            live_absent = true;
         }
         // The key's word (`KeyWord`), which every source of its seed takes,
         // and the key's partition and the pieces over it with the asks for the lines
@@ -2629,10 +2641,14 @@ impl Reader {
         let mut cut = false;
         for i in (0..nf).rev() {
             let fr = &*st.frozen[i];
+            since = i;
             if fr.ordered {
+                // A run frozen above the key is no source of it.
+                if fr.under_run(key) || fr.run_entry(key, MemTable::ALL).is_none() {
+                    continue;
+                }
                 return None;
             }
-            since = i;
             if let Some((_, e)) = fr.probe_entry(fr.hash_with(key, kw), key) {
                 (frozen_n[i], cut) = fr.live_small_hashed(e, SEE_ALL, &mut frozen[i])?;
                 if cut {
@@ -2827,6 +2843,27 @@ impl Reader {
         Some(Ok(n + live_n as u64))
     }
 
+    /// The read of `key` over a live table `mem` that is a run of ordered
+    /// ingest: `None` for a key below all the run holds, which the sources
+    /// under it hold alone, and else the whole read, the run being the one
+    /// source that may hold the key (`MemTable::run_entry`), with one value.
+    #[inline(never)]
+    pub(super) fn read_run<F: FnMut(&[u8])>(
+        &self,
+        mem: &MemTable,
+        key: &[u8],
+        f: &mut F,
+    ) -> Option<Result<u64>> {
+        let held = mem.run_entry(key, self.len_bound.get())?;
+        let value = held.and_then(|e| mem.chain_newest(e, self.wm()).flatten());
+        self.lone_reads.set(self.lone_reads.get() + 1);
+        self.live_ended.set(self.live_ended.get() + 1);
+        Some(Ok(value.map_or(0, |v| {
+            f(v);
+            1
+        })))
+    }
+
     /// A point read where the key's sources are the partition and the
     /// live table: `None`, with nothing handed to
     /// `f`, for every other store, which `read_sources` reads. With
@@ -2850,13 +2887,13 @@ impl Reader {
         // (`count_unshaped`).
         let segs = &st.segs;
         let mem = &*st.mem;
-        if !segs.last().is_some_and(|s| s.level > 0) || !st.frozen.is_empty() || mem.ordered {
+        if !segs.last().is_some_and(|s| s.level > 0) || !st.frozen.is_empty() {
             return None;
         }
         // A table that rewrites in place is read through a copy, which the
         // general read takes (`MemTable::live_values`), unless the lean
         // probe found nothing of the key there to copy.
-        let absent = live_absent;
+        let mut absent = live_absent;
         if !absent && mem.rewrites_now() {
             return None;
         }
@@ -2864,6 +2901,16 @@ impl Reader {
         // read.
         if self.opts.zpages != ZPages::Off && self.z_on() {
             return None;
+        }
+        // A run of ordered ingest above the key is no source of it, and
+        // over the key the one there is.
+        if mem.ordered {
+            if !mem.under_run(key) {
+                if let Some(read) = self.read_run(mem, key, f) {
+                    return Some(read);
+                }
+            }
+            absent = true;
         }
         // The key's word, which the live table and the partition both take.
         let kw = match pre {

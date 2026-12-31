@@ -2541,6 +2541,88 @@ fn a_shared_index_is_sized_by_the_records_the_store_holds() {
     assert_eq!(wide.slots.mark_bits, super::MARK_WORDS * 64 - 1);
 }
 
+/// Whatever the options size a shared table's index for, the one made for the
+/// writer's own puts has the slots of `OWN_PUTS_SEALS` of the store's seals.
+/// The one after it, where those puts fill it, has the whole size, and so has
+/// a handle's from the first; and once the writer has left its shared table,
+/// the next of its own is small again. Options that size it for less are kept
+/// to, by the slots or by the table's bytes.
+#[test]
+fn the_index_for_the_writers_own_puts_is_small_until_they_fill_it() {
+    const SEAL: usize = 256 << 10;
+    let own = 2 * super::flush::OWN_PUTS_SEALS * SEAL / 64;
+    // The table's bytes and the slots, as the options have them; what the
+    // writer's own puts find, and what a handle's.
+    for (bytes, slots, small, whole) in [
+        (64 << 20, 1 << 18, own, 1 << 18),
+        (64 << 20, 0, own, 2 << 20),
+        (64 << 20, own / 4, own / 4, own / 4),
+        (0, 0, 2 * SEAL / 64, 2 * SEAL / 64),
+    ] {
+        let what = format!("{bytes} bytes, {slots} slots");
+        let made = |name: &str| {
+            let d = crate::scratch::path(&format!("own-puts-{name}-{bytes}-{slots}"));
+            let _ = std::fs::remove_dir_all(&d);
+            let opts = super::Options {
+                sync: super::SyncPolicy::Unlogged,
+                atomicity: super::Atomicity::Write,
+                seal_bytes: SEAL,
+                seal_idle: false,
+                shared_table_bytes: bytes,
+                shared_index_slots: slots,
+                ..super::Options::default()
+            };
+            let mut db = super::Db::create(&d, opts).unwrap();
+            // The writer's own puts ask for a shared table below its greatest
+            // key alone.
+            db.append(b"~", b"");
+            db.commit().unwrap();
+            db.flush().unwrap();
+            (d, db)
+        };
+        let slots_of = |db: &super::Db| {
+            let _op = db.op();
+            let shared = db.mem().shared.is_some();
+            shared.then(|| db.mem().index().unwrap().slots.len())
+        };
+
+        let (d, mut db) = made("writer");
+        assert_eq!(slots_of(&db), None, "premise: {what}");
+        db.put(&key(0), b"");
+        assert_eq!(slots_of(&db), Some(small), "the first put's: {what}");
+        // Every put in one table until it is full.
+        let uid = |db: &super::Db| {
+            let _op = db.op();
+            db.mem().shared.as_ref().map(|t| t.uid)
+        };
+        let first = uid(&db);
+        let mut i = 1;
+        while uid(&db) == first && i < 1 << 20 {
+            db.put(&key(i), b"");
+            db.commit().unwrap();
+            i += 1;
+        }
+        assert!(i > small as u64 / 4, "filled by its puts: {what}, {i}");
+        assert_eq!(slots_of(&db), Some(whole), "the one after it: {what}");
+        db.flush().unwrap();
+        for _ in 0..4 {
+            db.commit().unwrap();
+        }
+        assert_eq!(slots_of(&db), None, "premise: left, {what}");
+        db.put(&key(0), b"");
+        assert_eq!(slots_of(&db), Some(small), "its own again: {what}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+
+        let (d, mut db) = made("handle");
+        let w = db.writer().unwrap();
+        assert!(w.put(&key(0), b"").unwrap());
+        assert_eq!(slots_of(&db), Some(whole), "a handle's: {what}");
+        drop((w, db));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A lean probe takes only the record of its own key where a slot
 /// under the key's tag names another key's record, as two keys that
 /// share a tag leave: one whose key is this key and one byte more, and

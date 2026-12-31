@@ -13,6 +13,13 @@ fn piece_room(share: u64, keys: u64) -> u64 {
     share + share / 4 + keys * 16 + share.clamp(8 << 10, 64 << 10)
 }
 
+/// How many of the tables a store would seal the index of the shared table
+/// made for the writer's own puts is sized for, at the most (`Db::share`).
+/// At one and at two, half a million operations of a mix whose keys lie
+/// scattered filled it over three million keys, and its seal cost more than
+/// the index had.
+pub(super) const OWN_PUTS_SEALS: usize = 4;
+
 /// `cut_ranges` over a seal's table: `mem` in `order`, or `stream`, the
 /// copy of it the seal writes from. A function of its own, handed what the
 /// seal's walk of the keys reads: a closure over it in the seal's body kept
@@ -379,6 +386,12 @@ impl Db {
     /// table is made whole; for the writer's own puts alone its pages come as
     /// they are written, since the commit that installs it is one of a mix's.
     ///
+    /// The index is zeroed whole in that commit all the same, and for those
+    /// puts it is sized for `OWN_PUTS_SEALS` of the tables the store would
+    /// seal, whatever the options size a table for: over three million keys
+    /// the index of a table that holds the store was 128 MiB, 16 ms of the
+    /// first put, for some two hundred thousand keys put. A table those puts
+    /// fill has earned its next the whole size (`share_puts_for`).
     pub(super) fn share(&mut self, whole: bool) -> Result<()> {
         self.share_next = true;
         // The mark the table this installs is made whole by, taken by
@@ -386,6 +399,12 @@ impl Db {
         // (`fresh_table`). A seal that makes none leaves it for the next
         // of these, which sets it again.
         self.share_flip.set(whole);
+        self.share_puts_for.set(if whole {
+            0
+        } else {
+            let seals_at = self.threshold_for(self.opts.seal_idle && self.read_mode.2);
+            OWN_PUTS_SEALS.saturating_mul(seals_at)
+        });
         self.seal()?;
         if self.share_next && self.mem().shared.is_none() {
             self.set_mem(std::sync::Arc::new(self.fresh_table()?));
@@ -457,7 +476,7 @@ impl Db {
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
             placed: cur.placed.clone(),
-            fence_words: cur.fence_words.clone(),
+            fences: cur.fences.clone(),
             segs_tombs: cur.segs_tombs,
             segs_bare: cur.segs_bare,
             parts_scan: cur.parts_scan,
@@ -479,8 +498,13 @@ impl Db {
         if shared && self.shared.shares && !self.r.sharing() {
             self.share_begins();
         }
+        let of = match (shared, self.share_puts_for.take()) {
+            (false, _) => TableFor::Writer,
+            (true, 0) => TableFor::Handles,
+            (true, bytes) => TableFor::OwnPuts(bytes),
+        };
         let mut t = self.opts.table_of(
-            shared,
+            of,
             &self.shared.table_pool,
             self.shared.shared_cap.load(AtomicOrdering::Relaxed),
             self.shared.standing(self.state()),
@@ -2363,7 +2387,7 @@ impl Db {
             parts: cur.parts,
             piece_runs: cur.piece_runs.clone(),
             placed: cur.placed.clone(),
-            fence_words: cur.fence_words.clone(),
+            fences: cur.fences.clone(),
             segs_tombs: cur.segs_tombs,
             segs_bare: cur.segs_bare,
             parts_scan: cur.parts_scan,
@@ -2799,7 +2823,7 @@ impl Db {
                 parts: cur.parts,
                 piece_runs: cur.piece_runs.clone(),
                 placed: cur.placed.clone(),
-                fence_words: cur.fence_words.clone(),
+                fences: cur.fences.clone(),
                 segs_tombs: cur.segs_tombs,
                 segs_bare: cur.segs_bare,
                 parts_scan: cur.parts_scan,

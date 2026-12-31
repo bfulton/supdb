@@ -159,6 +159,7 @@ impl Db {
             self.opts.segment.compact_records,
         );
         table.born = self.shared.readers.birth();
+        table.above = fence_word(&self.max_key_below);
         table
             .recs_bound
             .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);

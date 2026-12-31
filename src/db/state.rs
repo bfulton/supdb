@@ -224,12 +224,10 @@ pub(super) struct State {
     /// a piece is in the run of every partition it meets. Empty where every
     /// piece is aligned.
     pub(super) placed: std::sync::Arc<[std::sync::Arc<Seg>]>,
-    /// The upper fence of every partition but the last, which has none,
-    /// as a word and a length (`fence_word`), for the point read's search
-    /// (`State::part_of`); empty where a
-    /// fence is longer than a word, and then the search compares bytes.
-    /// Taken once where the segments are published (`State::placing`).
-    pub(super) fence_words: std::sync::Arc<[(u128, u8)]>,
+    /// The fences between the partitions, as the point read searches them
+    /// (`State::part_of`). Taken once where the segments are published
+    /// (`State::placing`).
+    pub(super) fences: std::sync::Arc<Fences>,
     /// Whether any live segment holds a tombstone, found once here: a
     /// read asked it of every segment, forty-one pointer chases a read
     /// at thirty million keys.
@@ -512,13 +510,16 @@ impl State {
             #[cfg(feature = "testing")]
             bytes,
             _segs: std::mem::take(&mut self.segs),
+            tables: Vec::new(),
         };
         freer.states.hand(RetireNode::alone(parts), freer);
     }
 }
 
 /// What a state hands over of itself (`State::hand_parts`): its forms, of
-/// `bytes` for a test's census, and its segments.
+/// `bytes` for a test's census, and its segments. Or a handle's block cache
+/// dropped whole (`Freer::take_tables`), which no other handle reaches: a
+/// form another holds too outlives it by its own count.
 pub(super) struct StateParts {
     /// The bytes that wait with it (`State::kept_alone`).
     pub(super) alone: usize,
@@ -526,6 +527,7 @@ pub(super) struct StateParts {
     #[cfg(feature = "testing")]
     pub(super) bytes: usize,
     pub(super) _segs: Vec<std::sync::Arc<Seg>>,
+    pub(super) tables: Vec<BlockTable>,
 }
 
 impl Drop for State {
@@ -2619,7 +2621,8 @@ pub(super) struct Freer {
     pub(super) open: crate::sync::AtomicBool,
     /// The store, and the trim's stride.
     pub(super) store: std::sync::OnceLock<(std::sync::Weak<Shared>, usize)>,
-    /// What states handed over of themselves (`State::hand_parts`):
+    /// What states handed over of themselves (`State::hand_parts`), and the
+    /// block caches handles dropped (`Freer::take_tables`):
     /// `RetireList::given` alone, nothing being retired here.
     pub(super) states: RetireList<StateParts>,
 }
@@ -2662,6 +2665,28 @@ impl Freer {
             start_trim_thread(&shared, *stride, slot);
         }
         shared.trim_thread.get().is_some()
+    }
+
+    /// A handle's block cache of `bytes`, dropped whole and out of its
+    /// counts, freed by the thread where it is more than a sweep frees itself
+    /// (`FREED_HERE`), and here where it is not, where as much waits as may
+    /// (`GIVEN_MOST`), or where there is no thread. What drops it is a commit
+    /// or a read: the first put after scans of three million keys freed the
+    /// blocks they had made inside itself, 13 to 29 ms.
+    pub(super) fn take_tables(&self, tables: Vec<BlockTable>, bytes: usize) {
+        let waits = self.states.given_bytes.load(AtomicOrdering::Relaxed);
+        if bytes < FREED_HERE || waits >= GIVEN_MOST || !self.ready() {
+            return;
+        }
+        let parts = StateParts {
+            alone: bytes,
+            forms: StateForms(Vec::new()),
+            #[cfg(feature = "testing")]
+            bytes,
+            _segs: Vec::new(),
+            tables,
+        };
+        self.states.hand(RetireNode::alone(parts), self);
     }
 
     /// Something has been put where the thread takes it: the thread woken,

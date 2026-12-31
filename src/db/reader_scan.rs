@@ -1623,6 +1623,15 @@ impl Reader {
                     .map(|m| (4, m.clone())),
             );
         });
+        // And the block caches dropped whole that wait to be freed.
+        rd.freer.states.census(rd, |f| {
+            let slots = f.tables.iter().flat_map(|t| t.slots.iter().chain(&t.dense));
+            for form in slots.flatten() {
+                if seen.forms.insert(std::sync::Arc::as_ptr(form) as usize) {
+                    rets.add(form);
+                }
+            }
+        });
         self.shared.retired_snaps.census(rd, |rs| {
             if seen.snaps.insert(rs.0 as usize) {
                 // SAFETY: the list holds the reference it was published with.

@@ -469,7 +469,8 @@ fn a_point_read_finds_its_partition_among_any_number() {
         let fences: Vec<Vec<u8>> = {
             let _op = db.op();
             let st = db.state();
-            assert_eq!(st.fence_words.len() + 1, st.parts, "a word for each fence");
+            let by_words = st.fences.part_by(st.parts, b"", || usize::MAX);
+            assert!(st.parts == 1 || by_words == 0, "a word for each fence");
             assert_eq!(st.parts, st.segs.len(), "no piece over the partitions");
             let his = st.segs.iter().filter_map(|s| s.hi.clone());
             his.map(|h| h.to_vec()).collect()
@@ -518,4 +519,128 @@ fn a_point_read_finds_its_partition_among_any_number() {
         counts[0] == 1 && counts[1..3].iter().all(|n| (2..4).contains(n)) && counts[8] > 8,
         "premise: {counts:?} partitions"
     );
+}
+
+/// A point read beside a run of ordered ingest answers what every source
+/// holds, by the read of the sources under the run alone or of the run alone
+/// (`MemTable::under_run`, `run_entry`): keys below what the run opened above,
+/// keys between that and the run's first, the run's own, those between and
+/// past them, keys that share their first sixteen bytes with the greatest key
+/// before the run, and the batch no commit has covered, which the writer reads
+/// and a handle does not. Over partitions alone, over pieces beside them, and
+/// with the run closed and its landing held, where a key the run may hold is
+/// the layered read's.
+#[test]
+fn a_point_read_beside_a_run_reads_one_side_of_it() {
+    type Model = std::collections::BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
+    for pieces in [false, true] {
+        let dir = crate::scratch::path(&format!("beside-run-{pieces}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let opts = Options {
+            partition_bytes: Some(64 << 10),
+            publish_in_background: false,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        let mut model = Model::new();
+        for k in (0..6_000u32).step_by(3) {
+            db.put(&key(k), &[b'v'; 100]);
+            model.insert(key(k), vec![vec![b'v'; 100]]);
+        }
+        // The greatest key, and the run's beside it, are of more than
+        // sixteen bytes and tie in the first of them.
+        let long = |n: u32| format!("key-900000000000/{n:03}").into_bytes();
+        assert_eq!(long(0)[..16], long(900)[..16]);
+        db.put(&long(100), b"greatest");
+        model.insert(long(100), vec![b"greatest".to_vec()]);
+        db.commit().unwrap();
+        db.flush().unwrap();
+        db.settle().unwrap();
+        if pieces {
+            for k in (0..6_000u32).step_by(300) {
+                db.append(&key(k), b"piece");
+                model.entry(key(k)).or_default().push(b"piece".to_vec());
+            }
+            db.commit().unwrap();
+            db.seal().unwrap();
+            db.settle_work().unwrap();
+        }
+        let r = db.reader().unwrap();
+        for k in [200, 300, 400] {
+            db.append(&long(k), b"run");
+            model.insert(long(k), vec![b"run".to_vec()]);
+        }
+        db.commit().unwrap();
+        db.append(&long(500), b"staged");
+        {
+            let _op = db.op();
+            let st = db.state();
+            assert!(st.mem.ordered && st.frozen.is_empty() && st.parts > 1);
+            assert_eq!(st.segs.len() > st.parts, pieces, "premise: the pieces");
+            assert!(st.mem.under_run(&key(5_999)), "told from the key alone");
+            assert!(!st.mem.under_run(&long(0)), "a tie is not");
+        }
+        let read = |r: &Reader, k: &[u8]| {
+            let mut got = Vec::new();
+            let n = r.read_all(k, |v| got.push(v.to_vec())).unwrap();
+            assert_eq!(n, got.len() as u64);
+            got
+        };
+        let asked: Vec<Vec<u8>> = (0..6_010)
+            .map(key)
+            .chain((0..600).step_by(50).map(long))
+            .chain([Vec::new(), b"z".to_vec()])
+            .collect();
+        // The run's keys, and past its first those it lacks: the run ends
+        // the read.
+        let over = |k: &&Vec<u8>| k.as_slice() >= long(200).as_slice();
+        let check = |r: &Reader, model: &Model, staged: bool, closed: bool| {
+            let lean = |r: &Reader| {
+                let (lone, layers) = r.point_lean_reads();
+                (
+                    lone + layers,
+                    r.point_placed_reads(),
+                    r.point_live_ended_reads(),
+                )
+            };
+            let before = lean(r);
+            for k in &asked {
+                let mut want = model.get(k).cloned().unwrap_or_default();
+                if staged && *k == long(500) {
+                    want.push(b"staged".to_vec());
+                }
+                assert_eq!(read(r, k), want, "{:?}", String::from_utf8_lossy(k));
+            }
+            let after = lean(r);
+            let (n, ended) = (asked.len() as u64, asked.iter().filter(over).count() as u64);
+            assert!(ended > 5, "premise: keys the run may hold");
+            assert_eq!(after.0 - before.0, n, "no read is the general one");
+            if closed {
+                assert_eq!(after.1 - before.1, n - ended, "those under the run");
+            } else {
+                assert_eq!(after.2 - before.2, ended, "the run's");
+                let placed = if pieces { n - ended } else { 0 };
+                assert_eq!(after.1 - before.1, placed, "those over a piece");
+            }
+        };
+        check(&r, &model, false, false);
+        check(&db, &model, true, false);
+        // The run closed, its landing held, by a write of a key under it.
+        db.hold_seal_landing(true);
+        db.append(&key(1), b"below");
+        db.commit().unwrap();
+        model.insert(long(500), vec![b"staged".to_vec()]);
+        model.insert(key(1), vec![b"below".to_vec()]);
+        {
+            let _op = db.op();
+            let st = db.state();
+            assert!(!st.mem.ordered && st.frozen.len() == 1 && st.frozen[0].ordered);
+        }
+        check(&r, &model, false, true);
+        check(&db, &model, false, true);
+        db.hold_seal_landing(false);
+        drop(r);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
