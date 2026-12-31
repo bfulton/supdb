@@ -224,10 +224,12 @@ pub(super) struct State {
     /// a piece is in the run of every partition it meets. Empty where every
     /// piece is aligned.
     pub(super) placed: std::sync::Arc<[std::sync::Arc<Seg>]>,
-    /// The fences between the partitions, as the point read searches them
-    /// (`State::part_of`). Taken once where the segments are published
-    /// (`State::placing`).
-    pub(super) fences: std::sync::Arc<Fences>,
+    /// The upper fence of every partition but the last, which has none,
+    /// as a word and a length (`fence_word`), for the point read's search
+    /// (`State::part_of`); empty where a
+    /// fence is longer than a word, and then the search compares bytes.
+    /// Taken once where the segments are published (`State::placing`).
+    pub(super) fence_words: std::sync::Arc<[(u128, u8)]>,
     /// Whether any live segment holds a tombstone, found once here: a
     /// read asked it of every segment, forty-one pointer chases a read
     /// at thirty million keys.

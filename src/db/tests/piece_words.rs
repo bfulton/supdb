@@ -469,8 +469,7 @@ fn a_point_read_finds_its_partition_among_any_number() {
         let fences: Vec<Vec<u8>> = {
             let _op = db.op();
             let st = db.state();
-            let by_words = st.fences.part_by(st.parts, b"", || usize::MAX);
-            assert!(st.parts == 1 || by_words == 0, "a word for each fence");
+            assert_eq!(st.fence_words.len() + 1, st.parts, "a word for each fence");
             assert_eq!(st.parts, st.segs.len(), "no piece over the partitions");
             let his = st.segs.iter().filter_map(|s| s.hi.clone());
             his.map(|h| h.to_vec()).collect()

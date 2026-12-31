@@ -339,7 +339,7 @@ fn a_state_with_pieces_over_two_partitions_is_weighed_with_its_segments() {
             part_totals: cur.part_totals,
             piece_runs: cur.piece_runs.clone(),
             placed: cur.placed.clone(),
-            fences: cur.fences.clone(),
+            fence_words: cur.fence_words.clone(),
             segs_tombs: cur.segs_tombs,
             segs_bare: cur.segs_bare,
             parts_scan: cur.parts_scan,

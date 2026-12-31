@@ -572,7 +572,7 @@ impl Db {
             let segs_tombs = false;
             let segs_bare = false;
             let parts_scan = false;
-            let (parts, piece_runs, placed, fences) = State::placing(&segs, l0_aligned);
+            let (parts, piece_runs, placed, fence_words) = State::placing(&segs, l0_aligned);
             let layout = segs
                 .iter()
                 .take_while(|s| s.level > 0)
@@ -617,7 +617,7 @@ impl Db {
                 parts,
                 piece_runs,
                 placed,
-                fences,
+                fence_words,
                 segs_tombs,
                 segs_bare,
                 parts_scan,
@@ -2857,7 +2857,7 @@ impl Db {
         // turns verify what is left and return it (`ATTN_LAZY`).
         let lazy_keys = segs.iter().any(|s| s.on_key_checks());
         let l0_aligned = sort_segs(&mut segs);
-        let (parts, piece_runs, placed, fences) = State::placing(&segs, l0_aligned);
+        let (parts, piece_runs, placed, fence_words) = State::placing(&segs, l0_aligned);
         // A store reopened under `Always` attaches the form files it finds
         // for its partitions. One that does not check out is counted and
         // the partition is read from the raw form until a settle builds it
@@ -3077,7 +3077,7 @@ impl Db {
             parts,
             piece_runs,
             placed,
-            fences,
+            fence_words,
             segs_tombs,
             segs_bare,
             parts_scan,

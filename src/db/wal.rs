@@ -4313,109 +4313,55 @@ pub(super) fn fence_above<'a>(prev: &[u8], k: &'a [u8]) -> Option<&'a [u8]> {
     fence_len_above(prev, k).map(|n| &k[..n])
 }
 
-/// The fences between a state's partitions, for the point read's search
-/// (`State::part_of`): the upper fence of every partition but the last, in
-/// order, each as a word and a length (`fence_word`), and a table that says
-/// where among them a key's word begins to look.
+/// The first of the fences `words` (`fence_word`) above `key`: the
+/// partition whose range holds it, where `words` are the upper fences of
+/// every partition but the last, in order (`State::part_of`).
 ///
-/// A search of the words alone is a step for each doubling of their number,
-/// and each step's branch goes either way as often: with the fourteen
-/// partitions of three million keys it was a twentieth of a read. The table
-/// cuts the span between the least fence and the greatest into `FENCE_SLOTS`
-/// parts of a power of two each and holds how many of the words lie under
-/// each, so that a key is one load and one compare from its place where its
-/// part has no more than one fence, as nearly every part has.
-#[derive(Default)]
-pub(super) struct Fences {
-    /// The least fence's word, and the log2 of a slot's span above it.
-    base: u128,
-    shift: u32,
-    /// How many of the fences lie below each slot's first word, and how many
-    /// there are; empty where the search has no words to go by (`of`).
-    under: Vec<u16>,
-    /// The fences, and one past every key after them.
-    words: Vec<(u128, u8)>,
+/// A fence or a key as the search compares it (`fence_word`) is its first sixteen
+/// bytes big-endian in a word, padded with zeros, and how many of them it
+/// has. For a fence `h` of sixteen bytes or fewer, `h <= k` exactly where
+/// `fence_word(h) <= fence_word(k)`: words that differ differ first at a
+/// byte both have, or where the shorter's padding meets a byte of the
+/// longer's above zero, which is the longer one sorting after its prefix;
+/// words that tie say the shorter is a prefix of the longer's first
+/// sixteen bytes and the rest of those are zeros, so the length orders
+/// them, and a key past sixteen bytes has the length of a word.
+#[inline(always)]
+pub(super) fn place_by_words(words: &[(u128, u8)], key: &[u8]) -> usize {
+    let k = fence_word(key);
+    words.partition_point(|&w| w <= k)
 }
 
-/// The slots of the table of `Fences`.
-const FENCE_SLOTS: usize = 1024;
-
-impl Fences {
-    /// Over the upper fences `his` of a state's partitions but the last;
-    /// none, so that the search compares the fences' bytes, where one is
-    /// longer than a word or missing, which no store a writer made names,
-    /// and a name decoded from a file can (`unhex`), or where they are more
-    /// than a slot counts.
-    pub(super) fn of<'a>(his: impl Iterator<Item = Option<&'a [u8]>>) -> std::sync::Arc<Fences> {
-        let words: Option<Vec<(u128, u8)>> = his
-            .map(|h| h.filter(|h| h.len() <= 16).map(fence_word))
-            .collect();
-        std::sync::Arc::new(words.and_then(Fences::over).unwrap_or_default())
-    }
-
-    fn over(mut words: Vec<(u128, u8)>) -> Option<Fences> {
-        let (base, top) = (words.first()?.0, words.last()?.0);
-        let n = u16::try_from(words.len()).ok()?;
-        let span = u128::BITS - (top - base).leading_zeros();
-        let shift = span.saturating_sub(FENCE_SLOTS.trailing_zeros());
-        let mut at = 0u16;
-        let mut under = Vec::with_capacity(FENCE_SLOTS + 1);
-        for slot in 0..FENCE_SLOTS as u128 {
-            // Past the greatest word there is, every fence is under it.
-            let from = base.checked_add(slot << shift);
-            while at < n && from.is_none_or(|from| words[usize::from(at)].0 < from) {
-                at += 1;
-            }
-            under.push(at);
-        }
-        under.push(n);
-        words.push((u128::MAX, u8::MAX));
-        Some(Fences {
-            base,
-            shift,
-            under,
-            words,
-        })
-    }
-
-    /// The first of the fences above `key`, which is the partition whose
-    /// range holds it.
-    ///
-    /// For a fence `h` of sixteen bytes or fewer, `h <= k` exactly where
-    /// `fence_word(h) <= fence_word(k)`: words that differ differ first at a
-    /// byte both have, or where the shorter's padding meets a byte of the
-    /// longer's above zero, which is the longer one sorting after its prefix;
-    /// words that tie say the shorter is a prefix of the longer's first
-    /// sixteen bytes and the rest of those are zeros, so the length orders
-    /// them, and a key past sixteen bytes has the length of a word.
-    #[inline(always)]
-    pub(super) fn place(&self, key: &[u8]) -> usize {
-        let k = fence_word(key);
-        let slot = (k.0.saturating_sub(self.base) >> self.shift).min(FENCE_SLOTS as u128 - 1);
-        let from = usize::from(self.under[slot as usize]);
-        let to = usize::from(self.under[slot as usize + 1]);
-        if to - from > 1 {
-            return from + self.words[from..to].partition_point(|&w| w <= k);
-        }
-        from + usize::from(self.words[from] <= k)
-    }
-
-    /// The partition of `np` that holds `key`: by the words where they are
-    /// the upper fences of all but the last, else by `bytes`, the search of
-    /// the fences' bytes.
-    #[inline(always)]
-    pub(super) fn part_by(&self, np: usize, key: &[u8], bytes: impl FnOnce() -> usize) -> usize {
-        // The one past every key is counted for the last partition.
-        if self.words.len() == np {
-            return self.place(key);
-        }
-        bytes()
+/// The partition of `np` that holds `key`: by `words` where they are the
+/// upper fences of all but the last (`fence_words_of`), else by `bytes`,
+/// the search of the fences' bytes.
+#[inline(always)]
+pub(super) fn part_by(
+    words: Option<&[(u128, u8)]>,
+    np: usize,
+    key: &[u8],
+    bytes: impl FnOnce() -> usize,
+) -> usize {
+    match words {
+        Some(w) if w.len() + 1 == np => place_by_words(w, key),
+        _ => bytes(),
     }
 }
 
-/// A fence or a key as the fences' search compares it (`Fences::place`): its
-/// first sixteen bytes big-endian in a word, padded with zeros, and how many
-/// of them it has.
+/// The upper fences `his` of a state's partitions but the last as words
+/// (`fence_word`), in order; empty where one is longer than a word or
+/// missing, which no store a writer made names, and a name decoded from a
+/// file can (`unhex`).
+pub(super) fn fence_words_of<'a>(
+    his: impl Iterator<Item = Option<&'a [u8]>>,
+) -> std::sync::Arc<[(u128, u8)]> {
+    let words: Option<Vec<(u128, u8)>> = his
+        .map(|h| h.filter(|h| h.len() <= 16).map(fence_word))
+        .collect();
+    words.unwrap_or_default().into()
+}
+
+/// See `place_by_words`.
 #[inline(always)]
 pub(super) fn fence_word(b: &[u8]) -> (u128, u8) {
     match b.first_chunk::<16>() {

@@ -123,14 +123,16 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   warm caches Supdb is ahead to a million and at 0.93 to 0.99 at three million. Three parts are known. The pass follows the mixes,
   whose writes leave a live table and pieces over the partitions, and a store
   that is then only read never folds them: with no mixes before it the pass
-  reads at 0.81 to 0.85 there. A mapped file has a page table entry for each 4
-  KiB, where FASTER's index and log are on pages of 2 MiB; what those entries'
-  misses cost is not counted. And more instructions lie between one get's last
-  miss and the next one's first than the processor holds, which a shorter search
-  for the partition cured at a cost to reads on AMD's processors. Candidate for
-  the first: a store folds the pieces its reads keep asking, at a stated cost in
-  bytes written; for the third, a form of the search that is level there. Done
-  when the second is counted, and the pass reads level at every size.
+  reads at 0.81 to 0.85 there. About a tenth of a mapped file's pages have a page
+  table entry of 4 KiB each, where FASTER's index and log are on pages of 2 MiB:
+  with every file on pages of 2 MiB the pass gains about four in a hundred. And
+  more instructions lie between one get's last miss and the next one's first than
+  the processor holds. Two shorter searches for the partition were tried: one
+  cost reads on AMD's processors, and a table of 1,024 slots, one look in place of
+  the search, cost 2 to 11% at two partitions on every processor and gained
+  nothing at three million keys. Candidate for the first: a store folds the pieces
+  its reads keep asking, at a stated cost in bytes written, which the pass earns
+  back after some eight reads a key. Done when the pass reads level at every size.
 - **A bound beside FASTER.** At three million keys under 1 GiB FASTER leads the
   shuffled load by about 2.4 times and the p99 of its commits by nearly
   four, where the ordered load leads both; the mixes, but A with scattered keys,
@@ -144,6 +146,15 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   or ahead under both bounds, or is stated as a price.
 - **The held log's small bursts.** FASTER takes the one-percent burst at
   10,000 keys at twice the rate. Done when it reads level in both orders.
+- **The sync that ends a scattered load.** `sync` under `SyncPolicy::Explicit`
+  after 100,000 scattered keys takes 28 ms, twice FASTER's: 4 to sort the table, 9
+  to copy it for the readers of a flush answered early, near half of that first
+  touches of the copy's pages, 14 to write the file, and under one for every sync
+  and rename (`SUPDB_DRAIN_STEPS=1`, `load_only supdb-heldinplace 100000 10
+  shuffled` of the suite's examples with `supdb/testing`, at `a25ae09fb`). Without the copy it
+  is 15% shorter at 10,000 keys, 6% at 100,000, level at 300,000 and 9% longer at a
+  million. Candidate: two threads share the sort and the file's writing where the
+  machine has them. Done when the load with its sync reads level at 100,000 keys.
 - **The held log's longest commits.** Loading scattered keys, one commit in a
   hundred takes Supdb two and a half times as long as FASTER's at 100,000 keys and
   up to twice at a million and three million; beside the reader of a full

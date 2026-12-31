@@ -948,6 +948,7 @@ impl Db {
     /// `SEAL_CAP_FLOOR`. The state held from the commit's start may still
     /// show a table a landing has since retired; a stale one only waits
     /// for the next commit.
+    #[inline(always)]
     pub(super) fn seal_while_idle(&self) -> bool {
         if !self.opts.seal_idle
             || self.mem_bytes < SEAL_CAP_FLOOR

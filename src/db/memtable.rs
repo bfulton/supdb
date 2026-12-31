@@ -2908,6 +2908,36 @@ impl Index {
     pub(super) fn word(hash: u64, id: usize) -> u64 {
         (hash & !0xffff_ffff) | (id as u64 + 1)
     }
+
+    /// Every slot of `old` in use, put in this index of more slots with
+    /// nothing in it; how many those were. A slot holds the half of the hash
+    /// that finds one, so no entry is read, and slots taken in `old`'s order
+    /// go into this index in as many runs forward as it is times the size,
+    /// where entries taken in theirs go anywhere in it. The slots in use are
+    /// gathered first, a few cache lines at a time and by no branch: near half
+    /// of them are, in no order a processor can guess.
+    pub(super) fn fill_from(&self, old: &Index) -> usize {
+        let mut words = [0u64; 256];
+        let mut moved = 0;
+        for slots in old.slots.chunks(words.len()) {
+            let mut n = 0;
+            for slot in slots {
+                let word = slot.load(AtomicOrdering::Relaxed);
+                words[n] = word;
+                n += usize::from(word != 0);
+            }
+            for &word in &words[..n] {
+                let mut i = slot_of(word, self.mask);
+                while self.slots[i].load(AtomicOrdering::Relaxed) != 0 {
+                    i = (i + 1) & self.mask;
+                    crate::flatindex::count_step(crate::flatindex::Steps::Live);
+                }
+                self.slots[i].store(word, AtomicOrdering::Relaxed);
+            }
+            moved += n;
+        }
+        moved
+    }
 }
 
 /// A block of the arena (`ByteArena`), as the shift of an offset that finds
@@ -6368,12 +6398,21 @@ impl MemTable {
             return self.held_to(bound);
         }
         match self.shared.as_deref() {
-            // None of the entries to a snapshot that leaves the table out
-            // (`Reader::live_left_out`), the one bound a shared table's reads
-            // have.
-            Some(_) if bound == 0 => 0,
-            Some(st) => self.len_claimed(st),
+            Some(st) => self.len_claimed_to(st, bound),
             None => self.entries.len().min(bound),
+        }
+    }
+
+    /// `log_end` of a table every handle writes: none of its entries to a
+    /// snapshot that leaves the table out (`Reader::live_left_out`), the one
+    /// bound such a table's reads have. Out of line, for the readers of every
+    /// other table.
+    #[cold]
+    #[inline(never)]
+    fn len_claimed_to(&self, st: &SharedTable, bound: usize) -> usize {
+        match bound {
+            0 => 0,
+            _ => self.len_claimed(st),
         }
     }
 
@@ -7582,7 +7621,7 @@ impl MemTable {
         }
     }
 
-    /// Writer: a table twice the size with every entry reinserted,
+    /// Writer: an index twice the size with every slot of the old one in it,
     /// published, the old one retired at the epoch the publish bumps.
     ///
     /// The old index is not an argument: what the rebuild needs of it is
@@ -7604,15 +7643,8 @@ impl MemTable {
             (old.slots.len() * 2, old.slots.src.clone())
         };
         let fresh = Index::with_slots(cap, src)?;
-        for id in 0..self.len() {
-            let hash = u64::from(self.fat(id).hash) << 32;
-            let mut i = slot_of(hash, fresh.mask);
-            while fresh.slots[i].load(AtomicOrdering::Relaxed) != 0 {
-                i = (i + 1) & fresh.mask;
-                crate::flatindex::count_step(crate::flatindex::Steps::Live);
-            }
-            fresh.slots[i].store(Index::word(hash, id), AtomicOrdering::Relaxed);
-        }
+        let moved = fresh.fill_from(self.index().expect("a hashed table has an index"));
+        debug_assert_eq!(moved, self.len(), "a slot of the index for each entry");
         let fresh = Box::into_raw(Box::new(fresh));
         let old = self.head.index.swap(fresh, AtomicOrdering::AcqRel);
         let tag = rd.bump();

@@ -108,6 +108,66 @@ fn a_growth_places_each_entry_once() {
     }
 }
 
+/// A doubled index filled from the one before it (`Index::fill_from`) names
+/// every entry that one did, once, with no vacant slot between where a probe
+/// for it starts and where it is: hashes as a store's come, hashes that all
+/// start at the last slot of the old index and wrap, hashes of one slot of the
+/// new one, and an old index with a slot in use at each end of what the fill
+/// gathers at a time.
+#[test]
+fn a_doubled_index_names_what_the_one_before_it_did() {
+    let old_slots = 4 * INDEX_FIRST_SLOTS;
+    let mask = old_slots - 1;
+    let src = || blocks::Source::new(false, None);
+    type Hash = fn(usize, usize) -> u64;
+    let hashes: [(&str, usize, Hash); 5] = [
+        ("drawn", old_slots / 2, |i, _| splitmix(i as u64)),
+        ("from the last slot", 700, |i, mask| {
+            (mask as u64 | ((i as u64 & 1) * (mask as u64 + 1))) << 32
+        }),
+        ("of one slot", 700, |_, _| 5 << 32),
+        ("every other slot", old_slots / 2, |i, _| {
+            (i as u64 * 2) << 32
+        }),
+        ("each end", 32, |i, _| {
+            (i as u64 * 128 + i as u64 % 2 * 127) << 32
+        }),
+    ];
+    for (name, n, hash) in hashes {
+        let old = Index::with_slots(old_slots, src()).unwrap();
+        let mut wraps = false;
+        for id in 0..n {
+            let word = Index::word(hash(id, mask), id);
+            let mut i = slot_of(word, mask);
+            while old.slots[i].load(AtomicOrdering::Relaxed) != 0 {
+                i = (i + 1) & mask;
+                wraps |= i == 0;
+            }
+            old.slots[i].store(word, AtomicOrdering::Relaxed);
+        }
+        if name == "from the last slot" {
+            assert!(wraps, "a run of the old index goes past its end");
+        }
+        let new = Index::with_slots(2 * old_slots, src()).unwrap();
+        assert_eq!(new.fill_from(&old), n, "{name}: how many it moved");
+        let used = new.slots.iter();
+        let used = used.filter(|s| s.load(AtomicOrdering::Relaxed) != 0);
+        assert_eq!(used.count(), n, "{name}: a slot an entry");
+        for id in 0..n {
+            let word = Index::word(hash(id, mask), id);
+            let mut i = slot_of(word, new.mask);
+            loop {
+                let at = new.slots[i].load(AtomicOrdering::Relaxed);
+                assert_ne!(at, 0, "{name}: entry {id} is past a vacant slot");
+                if at == word {
+                    break;
+                }
+                i = (i + 1) & new.mask;
+            }
+        }
+    }
+}
+
 /// An index made ahead of a table's writes (`MemTable::index_ahead`) is the
 /// size asked for, of the source the first one was, with the first one's
 /// bytes given back, and is not grown before it is half full. One no larger
