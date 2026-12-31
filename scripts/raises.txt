@@ -902,3 +902,5 @@ tests/data/sleeps.txt	tests/trims.rs a_cache_that_sheds_forms_gives_the_allocato
 tests/data/door.txt	thread src/bytes.rs *	0	4	a store's thread is made by the system's call (bytes::start_thread), whose handle stands in place of the standard library's: the engine's own count falls by 22
 tests/data/couplings.txt	src/db.rs vault::check code	4	5	a merge's failed input asks the cache for its failure before it is called damaged (input_failed), as a segment's failed open does
 tests/data/hidden.txt	Options::held_runs_whole	0	1	an arm: a run of ordered ingest under the held log written in whole pieces of 2 MiB, against one written at every commit (supdb-heldrunout)
+tests/data/hidden.txt	Options::shared_marks	0	1	an arm: the marks of a shared table's index, which say at once that it lacks a key, against none (supdb-heldsharedbignomarks)
+tests/data/sleeps.txt	tests/everysync.rs names_ahead	0	1	a seam hold in the file layer's hook ahead of a sync, on a thread of the store's: bounded, and silent if the names are never synced
