@@ -228,6 +228,65 @@ fn a_shared_table_is_asked_for_tombstones_until_it_is_settled() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A commit that began over a table a scan had closed and settled, its upkeep
+/// lent at its start, and that ends in a seal which shares the next table, for
+/// a handle whose write came after its look at the handles: the upkeep is home
+/// behind it, and lent to nobody while the shared table stands.
+#[test]
+fn a_commit_whose_seal_shares_a_table_leaves_the_upkeep_home() {
+    let d = crate::scratch::path("sharedcommit");
+    let _ = std::fs::remove_dir_all(&d);
+    let mut db = super::Db::create(
+        &d,
+        super::Options {
+            sync: super::SyncPolicy::Unlogged,
+            atomicity: super::Atomicity::Write,
+            direct_ingest: false,
+            // Every commit lends.
+            upkeep: super::Upkeep::Background(3),
+            ..super::Options::default()
+        },
+    )
+    .unwrap();
+    let w = std::rc::Rc::new(db.writer().unwrap());
+    assert!(w.put(b"k", b"one").unwrap());
+    db.commit().unwrap();
+    {
+        // As a scan that finds no handle writing closes and settles it
+        // (`leave_idle`).
+        let r = db.reader().unwrap();
+        let tag = {
+            let _e = r.entered();
+            super::close_to_writes(&r.mem().closed, &r.shared.readers)
+        };
+        let _e = r.entered();
+        let st = r.mem().shared.as_deref().unwrap();
+        let (seen, _) = r.shared.handle_writes();
+        st.idle_seen.store(seen, super::AtomicOrdering::Relaxed);
+        st.idle_tag.store(tag, super::AtomicOrdering::Release);
+        r.settle_idle(r.mem(), st, tag);
+        assert!(!r.sharing(), "premise: settled");
+        r.mem().full.store(true, super::AtomicOrdering::Release);
+    }
+    let (late, lent) = (w.clone(), db.upkeep_counts()[1]);
+    super::dirty::set_look(super::dirty::At::BeforeSync, move || {
+        assert!(!late.put(b"k", b"two").unwrap(), "premise: closed");
+    });
+    db.commit().unwrap();
+    assert_eq!(db.upkeep_counts()[1], lent + 1, "premise: it was lent");
+    {
+        let _e = db.entered();
+        assert!(db.r.sharing(), "premise: the seal shared the next table");
+        assert!(db.fs_home(), "lent while a shared table stands");
+    }
+    assert!(w.put(b"k", b"two").unwrap());
+    let mut got = Vec::new();
+    w.read_all(b"k", |v| got.push(v.to_vec())).unwrap();
+    assert_eq!(got, [b"two"]);
+    drop((w, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 thread_local! {
     /// A test's: run once by this thread's next shared insert between
     /// claiming its slot and making room for what it lays down

@@ -2002,7 +2002,7 @@ impl Reader {
     /// (`Db::append_pinned`). Every change of it is a publish, so
     /// whatever a handle keeps across its operations meets it as a new
     /// generation, where a handle drops its tables; the writer's own went
-    /// at its flip (`Db::share`), and it makes none while this holds, so
+    /// as it began (`Db::share_begins`), and it makes none while this holds, so
     /// it has none to carry out of the stretch.
     ///
     /// It holds too for as long as a snapshot leaves the live table out,
@@ -2602,7 +2602,7 @@ impl State {
     /// make. Asked of the tables themselves, so that no publish can make a
     /// state that says otherwise of what it holds; a table goes from open
     /// to settled and never back, and no state a table stands in open
-    /// holds a form (`Db::share`), so every form a state takes once its
+    /// holds a form (`Db::share_begins`), so every form a state takes once its
     /// tables have settled is made over what they hold for good. At most
     /// `FROZEN_CAP` tables beside the live one.
     pub(super) fn sharing(&self) -> bool {

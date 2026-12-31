@@ -723,7 +723,9 @@ EOF
 red in-flight src/db.rs db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for \
   "a write read the table open while the freeze found it out" <<'EOF'
     word.store(true, AtomicOrdering::Release);
+    WriteInFlight { word }
 =>
+    WriteInFlight { word }
 EOF
 
 red nests src/db.rs db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for \

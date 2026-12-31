@@ -2769,8 +2769,10 @@ impl Db {
                 // last commit that seals would leave the new state's upkeep
                 // to the first read after it. One that left it lent names the
                 // new state's commit to the thread and wakes it, since the
-                // carry across the freeze is the thread's to make.
-                if background {
+                // carry across the freeze is the thread's to make. Nothing is
+                // where the new state is one a shared table stands in, as
+                // `background` said of the state before it.
+                if background && !self.r.sharing() {
                     if !self.fs_home() {
                         self.hand_over_upkeep(false);
                         self.shared.upkeep.wake();

@@ -2158,6 +2158,10 @@ impl Db {
     /// commit while it has it, and woken for a batch worth waking it for;
     /// and what the commit does after its barrier decided: see `Hand`.
     pub(super) fn hand_over_upkeep(&mut self, syncs: bool) {
+        debug_assert!(
+            !self.r.sharing(),
+            "the upkeep handed over while a shared table stands"
+        );
         self.forms_back_for_handles();
         let Upkeep::Background(level) = self.opts.upkeep else {
             return;

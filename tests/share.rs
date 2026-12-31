@@ -2498,6 +2498,79 @@ fn idle_leave(name: &str, o: Options) {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A seal over a table a scan has closed and settled, with a handle that has
+/// asked for a write since, installs a shared table itself, with no look of a
+/// commit's before it: the store reads through its block cache until then, its
+/// upkeep lent to the thread that keeps it, and the shared table begins there
+/// as at the look. The writer's forms go, the upkeep is home and is lent to
+/// nobody while the table stands, and a value a handle writes over one that a
+/// form of the settled table held is what every scan after reads.
+#[test]
+fn a_seal_that_installs_a_shared_table_gives_up_the_forms_as_the_look_does() {
+    let _w = Watchdog::arm("the seal's shared table's test waited a minute");
+    let o = Options {
+        // Every commit lends, one with nothing in it too.
+        upkeep: supdb::Upkeep::Background(3),
+        ..options()
+    };
+    let (d, mut db, mut model) = loaded("seal-shares", o);
+    let w = db.writer().unwrap();
+    let r = db.reader().unwrap();
+    for i in 0..200 {
+        let (k, v) = (key(i * 3), format!("handle-{i}").into_bytes());
+        write(&mut db, || w.put(&k, &v));
+        model.insert(k, v);
+    }
+    db.commit().unwrap();
+    assert!(
+        scan_until(&r, &model, || r.stats().share_settled == 1),
+        "the scans never settled the table"
+    );
+    assert!(db.live_shared() && !db.sharing());
+    // Forms over the settled table, and the upkeep lent over them, which
+    // nothing takes back before the seal.
+    db.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+    assert!(
+        db.block_cache_bytes() > 0,
+        "no form over the settled table: the test has nothing to see go"
+    );
+    db.commit().unwrap();
+    let (k, v) = (key(6), b"after-the-close".to_vec());
+    assert!(!w.put(&k, &v).unwrap(), "a closed table took a write");
+    let (looked, takes) = (db.share_counts()[0], db.upkeep_counts()[1]);
+    db.seal().unwrap();
+    assert_eq!(
+        db.upkeep_counts()[1],
+        takes + 1,
+        "the seal that shared did not take back an upkeep that was lent"
+    );
+    assert!(db.sharing(), "the seal installed the one writer's table");
+    assert_eq!(db.share_counts()[0], looked, "the look installed it");
+    assert_eq!(
+        db.block_cache_bytes(),
+        0,
+        "the writer's forms stood through the seal that shared"
+    );
+    let passes = db.upkeep_counts();
+    for i in 0..200 {
+        let (k, v) = (key(i * 3), format!("over-{i}").into_bytes());
+        write(&mut db, || w.put(&k, &v));
+        model.insert(k, v);
+        if i % 20 == 0 {
+            db.commit().unwrap();
+            hold(&db, &model, "written over beside the shared table");
+        }
+    }
+    let now = db.upkeep_counts();
+    assert_eq!(
+        (now[0], now[1]),
+        (passes[0], passes[1]),
+        "the upkeep was lent beside the table the seal shared"
+    );
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A table a scan closed settles only once the writer's pin has moved past
 /// the close: the writer pins for each of its operations, and a write of
 /// its own that read the table open before the close is in one. Held

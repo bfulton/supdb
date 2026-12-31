@@ -2,8 +2,9 @@ use super::{
     close_to_writes, own_write_begins, write_is_out, write_reads_closed, Readers, RetireList,
 };
 use crate::litmus;
+use crate::sync::AtomicBool;
 use std::sync::atomic::{
-    AtomicBool, AtomicU64,
+    AtomicU64,
     Ordering::{Acquire, Relaxed, Release, SeqCst},
 };
 use std::sync::Arc;

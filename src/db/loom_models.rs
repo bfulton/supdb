@@ -31,12 +31,12 @@
 use super::{
     asleep_seen, close_to_writes, cursor_end_gone, cut_leaving, drop_unread, lend_back, lend_home,
     lend_out, lend_posts, lend_rouses, lend_sleeps, lend_taken, lend_wants, look_lives,
-    look_stands, move_and_sweep, name_and_read, publish_over, put_where_empty, raise_asleep,
-    release_and_sweep, retire_bumped, retire_in, seq_begin, seq_kept, seq_write_begin, shared_lock,
-    shared_release, shared_unlock, stop_over, sweep_quiet_lists, take_waiting, takes_staged,
-    tell_and_take, unless_leaving, waiter_named, waiter_out, write_begins, write_is_out,
-    write_nests, write_reads_closed, CommitMarks, Freer, QuietEnd, QuietList, Readers, RetireList,
-    RetireNode, LEND_BUSY, REACHED_OPEN,
+    look_stands, move_and_sweep, name_and_read, own_write_begins, publish_over, put_where_empty,
+    raise_asleep, release_and_sweep, retire_bumped, retire_in, seq_begin, seq_kept,
+    seq_write_begin, shared_lock, shared_release, shared_unlock, stop_over, sweep_quiet_lists,
+    take_waiting, takes_staged, tell_and_take, unless_leaving, waiter_named, waiter_out,
+    write_begins, write_is_out, write_nests, write_reads_closed, CommitMarks, Freer, QuietEnd,
+    QuietList, Readers, RetireList, RetireNode, LEND_BUSY, REACHED_OPEN,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;

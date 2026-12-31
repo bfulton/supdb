@@ -624,6 +624,32 @@ fn kept_from_its_answer(told: &Told, kind: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Has the first segment's sync of the run about to begin wait for the sync
+/// of its names, where the arm is held to the thread that makes that one
+/// (`Shape::early`): a table's names go to it where the segment work comes to
+/// the seal before the segments' own syncs have returned, and to that work's
+/// own thread otherwise, which a loaded machine makes of the seal it finds
+/// (one run of the arm beside two other test programs). A run whose names are
+/// never synced waits a while and goes on, for the premise to answer.
+fn names_ahead(s: &cutfs::Session, shape: Shape) {
+    if !shape.early {
+        return;
+    }
+    let begun = AtomicBool::new(false);
+    s.before_sync(Arc::new(move |what: &str, _: &Path| {
+        let on = common::panics::on();
+        if on.as_deref() == Some("supdb-names") {
+            begun.store(true, Ordering::SeqCst);
+        } else if what == "fsync" && on.as_deref() == Some("supdb-seal") {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !begun.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+            begun.store(true, Ordering::SeqCst);
+        }
+    }));
+}
+
 /// The enumeration over one arm.
 fn every_sync_of(arm: &Arm) {
     let Arm {
@@ -646,6 +672,7 @@ fn every_sync_of(arm: &Arm) {
         None
     }));
     let never = AtomicBool::new(false);
+    names_ahead(&s, *shape);
     let told = workload(&d, opts, &s, *shape, &never);
     let bad: Vec<_> = told.answers.iter().filter(|(_, r, _)| r.is_err()).collect();
     assert!(bad.is_empty(), "{name}: with nothing failed: {bad:?}");
@@ -716,6 +743,7 @@ fn every_sync_of(arm: &Arm) {
                 f2.store(true, Ordering::SeqCst);
                 Some(libc::EIO)
             }));
+            names_ahead(&s, *shape);
             let told = workload(&d, opts, &s, *shape, &fired);
             s.fault(Box::new(|_, _| None));
             let trail = s.cut_trail().unwrap_or_else(|| s.trail());

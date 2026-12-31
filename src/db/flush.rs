@@ -379,19 +379,7 @@ impl Db {
     /// table is made whole; for the writer's own puts alone its pages come as
     /// they are written, since the commit that installs it is one of a mix's.
     ///
-    /// The writer's tables go, the upkeep taken home for it, with what
-    /// the state publishes of them: from here until the shared tables have
-    /// settled no form is kept (`Reader::cache_on`), so they would stand
-    /// for the whole stretch as memory nothing reads. The states of the
-    /// stretch carry no form and keep no table for a look
-    /// (`replaced_from_in`), so nothing is carried out of it either: the
-    /// first form after it is made over tables nothing writes again, as
-    /// in a store just opened. A live table a scan settled
-    /// (`Reader::leave_idle`) is the one this freezes when a handle comes
-    /// back to it, and the forms made over it go here with the rest.
     pub(super) fn share(&mut self, whole: bool) -> Result<()> {
-        self.take_back_upkeep();
-        self.drop_blocks_for(6);
         self.share_next = true;
         // The mark the table this installs is made whole by, taken by
         // whichever of the seal and the line after it makes the table
@@ -488,6 +476,9 @@ impl Db {
     /// for the next.
     pub(super) fn fresh_table(&self) -> Result<MemTable> {
         let shared = self.opts.shared_writers || self.share_next;
+        if shared && self.shared.shares && !self.r.sharing() {
+            self.share_begins();
+        }
         let mut t = self.opts.table_of(
             shared,
             &self.shared.table_pool,
@@ -531,6 +522,29 @@ impl Db {
         Ok(t)
     }
 
+    /// Sharing on demand: the store about to have a shared table no scan has
+    /// closed, where none stood, whoever makes it -- the look that a handle's
+    /// write or the writer's own asked it of (`share`), or a seal over a table
+    /// a scan had closed, whose writer or handles have written since
+    /// (`handle_wrote`).
+    ///
+    /// The writer's tables go, the upkeep taken home for it, with what
+    /// the state publishes of them: from here until the shared tables have
+    /// settled no form is kept (`Reader::cache_on`), so they would stand
+    /// for the whole stretch as memory nothing reads. The states of the
+    /// stretch carry no form and keep no table for a look
+    /// (`replaced_from_in`), so nothing is carried out of it either: the
+    /// first form after it is made over tables nothing writes again, as
+    /// in a store just opened. A live table a scan settled
+    /// (`Reader::leave_idle`) is the one frozen when a handle comes
+    /// back to it, and the forms made over it go here with the rest.
+    #[cold]
+    #[inline(never)]
+    fn share_begins(&self) {
+        self.take_back_upkeep();
+        self.drop_blocks_for(6);
+    }
+
     /// Where the state a publish of `fresh` as the live table makes keeps
     /// tables from, for the upkeep's look (`replaced_from_in`): nowhere
     /// where `fresh` is a shared table or one stands in the state the
@@ -538,6 +552,10 @@ impl Db {
     #[inline]
     pub(super) fn kept_from(&self, fresh: &MemTable) -> Option<Keep> {
         let sharing = self.shared.shares && (fresh.shared.is_some() || self.state().sharing());
+        debug_assert!(
+            !sharing || self.fs_home(),
+            "the upkeep is lent as a shared table begins to stand (`share_begins`)"
+        );
         let from = Db::replaced_from_in(&self.opts, &self.shared, sharing);
         if self.shared.kept_hold.load(AtomicOrdering::Relaxed) & KEPT_HOLD_FREEZE != 0 {
             Db::freeze_held(&self.shared, from, self.state().lives);
