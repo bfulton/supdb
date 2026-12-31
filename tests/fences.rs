@@ -1798,7 +1798,7 @@ fn a_burst_the_writers_forms_cover_is_not_chained_through() {
         PointReads,
         /// Covered, and one, which the burst's writes soon outnumber.
         PointRead,
-        /// A shared live table (`Options::share_on_write`), a handle that
+        /// A shared live table (`Atomicity::Write`), a handle that
         /// writes alive through the burst: no form is kept over one, so no
         /// block the pieces overlay is covered.
         Shared,
@@ -1858,12 +1858,15 @@ fn a_burst_the_writers_forms_cover_is_not_chained_through() {
                 scan_forms_off_flip: store == Store::FormsOff,
                 scan_forms_off_stale_writes: 0,
                 sync: if store == Store::Shared {
-                    supdb::SyncPolicy::Explicit
+                    supdb::SyncPolicy::Unlogged
                 } else {
                     common::options().sync
                 },
-                held_frames: store != Store::Shared,
-                share_on_write: store == Store::Shared,
+                atomicity: if store == Store::Shared {
+                    supdb::Atomicity::Write
+                } else {
+                    supdb::Atomicity::Batch
+                },
                 ..common::options()
             },
         )

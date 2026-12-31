@@ -196,7 +196,7 @@ impl Db {
             let due = match self.opts.sync {
                 SyncPolicy::Always => staged,
                 SyncPolicy::EveryN(n) => staged && self.unsynced >= n,
-                SyncPolicy::Explicit => false,
+                SyncPolicy::Explicit | SyncPolicy::Unlogged => false,
             };
             if due {
                 if let Err(e) = self.sync_wal() {
@@ -283,13 +283,13 @@ impl Db {
         self.share_wrote || total != self.share_seen
     }
 
-    /// Sharing on demand (`Options::share_on_write`), looked at where a
+    /// Sharing on demand (`Atomicity::Write`), looked at where a
     /// commit begins, the one place the writer changes the kind of its
     /// live table for want of one.
     ///
-    /// The writer's own puts ask as a handle's writes do in a store that
-    /// overwrites in the shared table (`Options::put_in_place` with no
-    /// frames).
+    /// The writer's own puts ask as a handle's writes do, for a shared table
+    /// writes a put over the value it replaces, which the one writer's does
+    /// not.
     ///
     /// A handle writes when it is alive and has asked a write of a shared
     /// table since the look before (`Shared::handle_writes`): one alive
@@ -307,10 +307,18 @@ impl Db {
     /// and a store whose handles come and go pays for a leave only after
     /// as much work without them. An empty table is left at the second
     /// look to find no handle, since leaving it costs no seal.
+    #[inline(always)]
     pub(super) fn share_look(&mut self) -> Result<()> {
         if !self.shared.shares {
             return Ok(());
         }
+        self.share_looked()
+    }
+
+    /// `share_look` in a store that shares: out of line, since what it keeps
+    /// across its calls was every commit's of a store that does not.
+    #[inline(never)]
+    fn share_looked(&mut self) -> Result<()> {
         // A scan of everything asks for more entries than a count holds.
         let work = std::mem::take(&mut self.share_own)
             .saturating_add(self.r.share_scanned.take())
@@ -357,7 +365,8 @@ impl Db {
             return Ok(());
         }
         self.share_rent = self.share_rent.saturating_add(work);
-        if self.share_rent >= self.mem().len() as u64 {
+        let n = self.mem().len() as u64;
+        if self.share_rent >= n && !(n == 0 && self.shared.handle_waits()) {
             self.unshare()?;
         }
         Ok(())
@@ -389,7 +398,6 @@ impl Db {
         // (`fresh_table`). A seal that makes none leaves it for the next
         // of these, which sets it again.
         self.share_flip.set(whole);
-        self.look_dropped = false;
         self.seal()?;
         if self.share_next && self.mem().shared.is_none() {
             self.set_mem(std::sync::Arc::new(self.fresh_table()?));
@@ -488,9 +496,6 @@ impl Db {
             &self.shared.seal_counts.publishes,
             Platform::Unread(&self.shared.table_pool.3),
         )?;
-        // Where it begins in the log: nothing is staged when a table is
-        // made, so every record past this number is the new table's.
-        t.from.store(self.wal.seq, AtomicOrdering::Relaxed);
         // Where the thread that writes the full table out has a processor of
         // its own. On one, it takes the processor inside whichever commit is
         // long enough, and this makes the longest of a load's one longer: over
@@ -782,7 +787,7 @@ impl Db {
     /// (`Options::drain_syncs_beside`), and be answered on that sync: not
     /// over a log held in the process.
     pub(super) fn pays_beside(&self) -> bool {
-        self.opts.drain_syncs_beside && !matches!(self.opts.sync, SyncPolicy::Explicit)
+        self.opts.drain_syncs_beside && !self.opts.sync.by_hand()
     }
 
     /// `table`, a hashed memtable whose every write is committed and
@@ -1469,7 +1474,7 @@ impl Db {
     /// leaves the batch committed.
     pub fn sync(&mut self) -> crate::Result<()> {
         // With no frames, nothing but a segment holds a commit: the sync's
-        // promise is the drain's (`Options::held_frames`).
+        // promise is the drain's (`SyncPolicy::Unlogged`).
         if self.wal.frameless {
             return self.flush();
         }
@@ -2085,9 +2090,12 @@ impl Db {
         fresh: std::sync::Arc<MemTable>,
     ) -> bool {
         // A frozen table is read to its end, by every handle: nothing in
-        // one the writer alone wrote is past its last commit's mark.
+        // one the writer alone wrote is past its last commit's mark, but
+        // where each write is seen as it is made (`Atomicity::Write`).
         debug_assert!(
-            table.shared.is_some() || table.committed_at().1 == table.len(),
+            table.shared.is_some()
+                || table.committed_at().1 == table.len()
+                || self.opts.atomicity == Atomicity::Write,
             "a table is frozen at its mark: {} entries, {} committed",
             table.len(),
             table.committed_at().1
@@ -2287,21 +2295,10 @@ impl Db {
         rd.bump();
         rd.sync_pins();
         for slot in slots {
-            let mut spins = 0u32;
-            // A slot given back, its handle dropped after the list was
-            // read, has no write in flight either.
-            let word = &self.shared.write_counts[slot].writing;
-            while !write_is_out(&rd.slots[slot], word) {
-                spins += 1;
-                if spins < 64 {
-                    std::hint::spin_loop();
-                } else {
-                    if spins == 64 {
-                        hold.fetch_or(64, AtomicOrdering::AcqRel);
-                    }
-                    std::thread::yield_now();
-                }
-            }
+            // Said to a test that holds a write once the wait is one.
+            self.shared.write_out(slot, || {
+                hold.fetch_or(64, AtomicOrdering::AcqRel);
+            });
         }
     }
 
@@ -2820,11 +2817,11 @@ impl Db {
     }
 
     /// The puts this store's writer has made over the value a put left where
-    /// it lay, since the open: in its own table (`Options::put_in_place`) and
-    /// in the shared ones (`MemTable::rewrite_in_place`).
+    /// it lay, in a shared table, since the open
+    /// (`MemTable::rewrite_in_place`).
     #[doc(hidden)]
     pub fn puts_in_place(&self) -> u64 {
-        self.puts_in_place + self.shared_local.rewrites
+        self.shared_local.rewrites
     }
 
     /// A handle that writes: `reader`'s, counted among the handles that
@@ -2843,6 +2840,7 @@ impl Db {
     pub fn writer(&mut self) -> crate::Result<Reader> {
         let r = self.reader()?;
         r.may_write_shared()?;
+        r.asks_table();
         self.commit()?;
         Ok(r)
     }

@@ -2159,9 +2159,6 @@ fn a_short_scan_that_makes_a_table_keeps_the_cache_to_its_budget() {
         seal_bytes: 256 << 20,
         partition_bytes: Some(256 << 20),
         l0_trigger: 100,
-        // Unsealed keys the block cache serves, which it does no shared
-        // table's.
-        share_on_write: false,
         ..small()
     };
     const KEYS: u32 = 400_000;
@@ -3084,9 +3081,8 @@ type WriteOnARead = dyn Fn(&mut Db, &supdb::Reader, u32) -> supdb::Result<(bool,
 fn a_write_on_a_read_answers_the_failure_its_read_met(tag: &str, write: &WriteOnARead) {
     let n = 700u32;
     let opts = || Options {
-        sync: supdb::SyncPolicy::Explicit,
-        held_frames: false,
-        share_on_write: true,
+        sync: supdb::SyncPolicy::Unlogged,
+        atomicity: supdb::Atomicity::Write,
         ..tiny(7)
     };
     let dir = common::scratch_name(tag);
@@ -4781,10 +4777,13 @@ fn a_stated_memory_budget_holds_the_plaintext_cache() {
     let mut c = read_all(&db);
     assert!(c.budget <= STATED * 7 / 8, "what {STATED} leaves: {c:?}");
     // Beside other tests the cache runs past its budget for a moment, and
-    // what it held past it comes off the budget for a while (`spared`).
+    // what it held past it comes off the budget for a while (`spared`): so
+    // the budget is waited for until it is past `LEFT`, and what the table
+    // takes of it is read from there, not from a reading of the climb.
+    const LEFT: u64 = 14 << 20;
     common::wait_for("the budget past what the reads held over it", || {
         c = db.cipher_counts().unwrap().cache;
-        c.budget > STATED / 2
+        c.budget > LEFT
     });
     assert!(c.budget <= STATED * 7 / 8, "what {STATED} leaves: {c:?}");
     common::wait_for("the cache within what was stated", || {
@@ -4796,7 +4795,7 @@ fn a_stated_memory_budget_holds_the_plaintext_cache() {
     db.commit().unwrap();
     common::wait_for("the cache gave way to the table", || {
         let now = db.cipher_counts().unwrap().cache;
-        now.budget + (7 << 20) <= c.budget && now.held <= now.budget + (4 << 20)
+        now.budget + (7 << 20) <= LEFT && now.held <= now.budget + (4 << 20)
     });
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&dir);

@@ -1,8 +1,10 @@
-use super::{Readers, RetireList};
+use super::{
+    close_to_writes, own_write_begins, write_is_out, write_reads_closed, Readers, RetireList,
+};
 use crate::litmus;
 use std::sync::atomic::{
-    AtomicU64,
-    Ordering::{Acquire, Relaxed, Release},
+    AtomicBool, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release, SeqCst},
 };
 use std::sync::Arc;
 
@@ -269,4 +271,98 @@ fn a_snapshots_release_and_the_quiet_sweeps_look_never_miss_each_other() {
     let missed = rounds(ROUNDS, Pair::Release);
     litmus::line(&format!("quiet release: {ROUNDS} rounds, {missed} missed"));
     assert_eq!(missed, 0, "a release and a look that missed each other");
+}
+
+/// The rounds of `n` in which the writer's own write of a shared table
+/// (`own_write_begins`), its operation pinned before it, read the table open
+/// while the close a snapshot makes (`close_to_writes`, `Reader::still`) found
+/// no write in flight; with `barrier` off, the close's flag and its bump with
+/// no barrier behind them.
+fn own_writes(n: u64, asym: bool, barrier: bool) -> u64 {
+    let rd = Readers::new(asym);
+    assert_eq!(rd.asym, asym, "premise: the pins fenced as asked");
+    let slot = rd.claim().expect("a slot");
+    let (word, closed) = (AtomicBool::new(false), AtomicBool::new(false));
+    // The round both sides start on, the writer's rounds pinned and ended, and
+    // whether it read the table open.
+    let (go, ready, ended) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let open = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for i in 1..=n {
+                rd.pin(slot);
+                ready.store(i, Release);
+                wait(&go, i);
+                delay(jitter(i, 1));
+                let write = own_write_begins(&word, &rd);
+                let saw = !write_reads_closed(&closed);
+                open.store(saw, Relaxed);
+                ended.store(i, Release);
+                // In flight until the close has asked.
+                wait(&go, i + n);
+                drop(write);
+                rd.unpin(slot);
+                ended.store(i + n, Release);
+                wait(&go, i + 2 * n);
+            }
+        });
+        let mut missed = 0;
+        for i in 1..=n {
+            wait(&ready, i);
+            go.store(i, Release);
+            delay(jitter(i, 2));
+            if barrier {
+                close_to_writes(&closed, &rd);
+            } else {
+                closed.store(true, SeqCst);
+                rd.bump();
+            }
+            let out = write_is_out(&rd.slots[slot], &word);
+            wait(&ended, i);
+            missed += u64::from(out && open.load(Relaxed));
+            go.store(i + n, Release);
+            wait(&ended, i + n);
+            closed.store(false, SeqCst);
+            go.store(i + 2 * n, Release);
+        }
+        missed
+    })
+}
+
+/// The writer's own write of a shared table and the close a snapshot makes of
+/// it never miss each other: with the pins fenced by whoever sweeps, the word
+/// a plain store the close's barrier makes seen, and with them fencing
+/// themselves, both sides sequentially consistent.
+#[test]
+fn the_writers_own_write_and_a_snapshots_close_never_miss_each_other() {
+    let _alone = litmus::alone();
+    for asym in [true, false] {
+        if asym && !super::register_membarrier() {
+            println!("no membarrier on this kernel: the pins fence themselves");
+            continue;
+        }
+        let missed = own_writes(litmus::ROUNDS, asym, true);
+        litmus::line(&format!(
+            "own write, asym {asym}: {} rounds, {missed} missed",
+            litmus::ROUNDS
+        ));
+        assert_eq!(missed, 0, "a write and a close that missed each other");
+    }
+}
+
+/// The same pair without the close's barrier, whose outcome the processors
+/// show where a load can pass the store before it: rounds until some show it,
+/// asked for as the fenced pin's is
+/// (`a_fenced_reads_pin_and_a_look_without_its_barrier_can_miss_each_other`).
+#[test]
+fn the_writers_own_write_and_a_close_without_its_barrier_can_miss_each_other() {
+    let _alone = litmus::alone();
+    if !super::register_membarrier() {
+        println!("no membarrier on this kernel: the pins fence themselves");
+        return;
+    }
+    let (ran, missed) = litmus::missed_of(20_000_000, |n| own_writes(n, true, false));
+    litmus::line(&format!("own write bare: {ran} rounds, {missed} missed"));
+    #[cfg(all(not(any(supdb_emulated, supdb_cover)), target_arch = "x86_64"))]
+    assert!(missed > 0, "the processors never showed the pair's outcome");
 }

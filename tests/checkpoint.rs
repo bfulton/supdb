@@ -362,18 +362,21 @@ fn a_checkpoint_left_half_made_is_never_under_its_name_and_the_next_removes_it()
 fn a_checkpoint_beside_a_handle_that_writes_is_of_what_stood_at_the_call() {
     let shapes = [
         Options {
+            atomicity: supdb::Atomicity::Write,
             shared_writers: true,
             scan_block_cache: false,
             upkeep: supdb::Upkeep::Inline,
             direct_ingest: false,
             ..common::machine_options()
         },
-        common::machine_options(),
+        Options {
+            atomicity: supdb::Atomicity::Write,
+            ..common::machine_options()
+        },
     ];
     for (shape, o) in shapes.into_iter().enumerate() {
         let o = Options {
-            sync: supdb::SyncPolicy::Explicit,
-            held_frames: false,
+            sync: supdb::SyncPolicy::Unlogged,
             ..o
         };
         let (d, dest) = dirs(&format!("handles-{shape}"));

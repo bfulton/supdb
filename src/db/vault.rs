@@ -1849,9 +1849,6 @@ impl Vault {
     pub(crate) fn note_place(&self, _seq: u64, _place: Place) {
         match *self {}
     }
-    pub(crate) fn place_for(&self, _seq: u64) -> Option<Place> {
-        match *self {}
-    }
     pub(crate) fn holds_segments(&self) -> Result<bool> {
         match *self {}
     }
@@ -4903,8 +4900,10 @@ impl Vault {
         lock(&self.places).of_slot(covered, needs_log)
     }
 
-    /// The nearest place noted at `seq` or below it: where a walk of the
-    /// log for the records from `seq` on begins.
+    /// A test's: the nearest place noted at `seq` or below it, where a walk of
+    /// the log for the records from `seq` on begins. Its callers are Linux
+    /// tests'.
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn place_for(&self, seq: u64) -> Option<Place> {
         lock(&self.places).of(seq)
     }

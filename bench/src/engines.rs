@@ -1333,8 +1333,7 @@ pub struct Supdb {
     /// checkpoints, and the one supdb arm of its guarantee, `supdb-held`;
     /// and the cap its log spills at where the arm pins one
     /// (`Options::wal_hold_bytes`), `supdb-held1m` and `supdb-held8m`;
-    /// and the held log that builds no frames (`Options::held_frames`
-    /// off), `supdb-heldnoframes`.
+    /// and with no log at all (`SyncPolicy::Unlogged`), `supdb-heldnoframes`.
     held: bool,
     holdcap: Option<usize>,
     noframes: bool,
@@ -1351,15 +1350,14 @@ pub struct Supdb {
     /// `supdb-keyfirstread`, the pair against `supdb` that prices the
     /// open's check moved to the reads.
     key_firstread: bool,
-    /// A put of a value of the length it replaces overwritten in place
-    /// (`Options::put_in_place`), under the held log with no frames:
-    /// `supdb-heldinplace`, beside `supdb-heldnoframes`, which differs in the
-    /// overwrite alone and in what a thread's reader sees, and the arm that
-    /// stands with FASTER. Its puts go to a table every handle can write, so
-    /// each write is seen as it is made and never as a batch: the writer
-    /// reads each as it makes it, and a reader on a thread does too
-    /// (`Isolation::Dirty`). `supdb-heldpartinplace` is that with partitions
-    /// made at the flush, under a bound.
+    /// Each write whole by itself and no batch (`Atomicity::Write`), under
+    /// the policy that keeps no log: `supdb-heldinplace`, beside
+    /// `supdb-heldnoframes`, which keeps a commit's writes whole, and the arm
+    /// that stands with FASTER. Its puts go to a table every handle can write,
+    /// over the value a key had where the two are of one length, so each write
+    /// is seen as it is made: the writer reads each as it makes it, and a
+    /// reader on a thread does too. `supdb-heldpartinplace` is that with
+    /// partitions made at the flush, under a bound.
     inplace: bool,
     /// An arm: the live table written by every thread's handle at once
     /// (`Options::shared_writers`), under the held log with no frames, the
@@ -1382,9 +1380,6 @@ pub struct Supdb {
     /// ahead of the live table's probe (`Options::shared_fall_always`):
     /// `supdb-heldsharedbigfallalways`.
     sharedfallalways: bool,
-    /// The live table never shared with a handle's writes
-    /// (`Options::share_on_write` off): `supdb-heldnoshare`.
-    noshare: bool,
     /// An arm: the arm's own updates and reads made through a handle
     /// claimed to write (`Db::writer`), a write at a time with no batch
     /// behind a commit, as FASTER's session makes them:
@@ -1874,8 +1869,8 @@ struct Policy {
     /// The bytes the held log spills at (`Options::wal_hold_bytes`), the
     /// engine's where the arm pins none: `supdb-held1m`, `supdb-held8m`.
     holdcap: Option<usize>,
-    /// The held log with no frames (`Options::held_frames` off): a commit
-    /// builds none, and the arm's `sync`, its drain, is the store's.
+    /// No log (`SyncPolicy::Unlogged`): a commit builds no frames, and the
+    /// arm's `sync`, its drain, is the store's flush.
     /// `supdb-heldnoframes`.
     noframes: bool,
     /// The hash index left to its zero-page faults
@@ -1889,7 +1884,7 @@ struct Policy {
     /// (`Options::key_check` at `KeyCheck::AtFirstRead`):
     /// `supdb-keyfirstread`.
     key_firstread: bool,
-    /// Puts overwritten in place (`Options::put_in_place`):
+    /// Each write whole by itself (`Atomicity::Write`):
     /// `supdb-heldinplace` and `supdb-heldpartinplace`.
     inplace: bool,
     /// Every thread's handle writing the live table
@@ -1906,15 +1901,6 @@ struct Policy {
     /// ahead of the live table's probe (`Options::shared_fall_always`):
     /// `supdb-heldsharedbigfallalways`.
     sharedfallalways: bool,
-    /// The live table the one writer's whoever writes, a handle's write
-    /// refused (`Options::share_on_write` off), under the held log with no
-    /// frames: `supdb-heldnoshare`, `supdb-heldnoframes` as it was before
-    /// its table followed its writers, whose threads take the one writer
-    /// in turn. The engine shares on demand, and `supdb-heldnoframes` with
-    /// it: that arm is itself until a thread's handle writes and
-    /// `supdb-heldsharedbig` while one does, its shared table sized from
-    /// the store's keys as that arm's is.
-    noshare: bool,
     /// `supdb-heldhandle`: `supdb-heldnoframes` with its own
     /// updates and reads through a handle claimed to write, a write at a
     /// time and no batch behind a commit, which is FASTER's one level.
@@ -2048,7 +2034,6 @@ impl Default for Policy {
             sharedbig: false,
             sharedcapindex: false,
             sharedfallalways: false,
-            noshare: false,
             ownhandle: false,
             lazyforms: false,
             snapcarry: false,
@@ -4599,14 +4584,14 @@ impl Supdb {
             sharedbig,
             sharedcapindex,
             sharedfallalways,
-            noshare,
             ownhandle,
         } = policy;
-        // The table a held store with no frames makes for its handles'
-        // writes (`Options::share_on_write`) is sized as the big shared
-        // arm's is, from the store's keys, so that it holds the store as
-        // FASTER's log does.
-        let shares_big = held && noframes && !shared && !noshare;
+        // A store that takes each write by itself, from any handle.
+        let by_write = inplace || ownhandle || shared;
+        // The table it makes on demand for those writes is sized as the big
+        // shared arm's is, from the store's keys, so that it holds the store
+        // as FASTER's log does.
+        let shares_big = by_write && !shared;
         // What the engine ships, so an arm that pins nothing inherits it
         // rather than restating it and drifting from it.
         let base_seal_max_pct = supdb::Options::default().seal_max_pct;
@@ -4884,27 +4869,31 @@ impl Supdb {
             // buffer.
             sync: if durable {
                 supdb::SyncPolicy::Always
-            } else if held {
+            } else if held && noframes {
                 // Nothing written at a commit: the guarantee is FASTER's
                 // and the arm sits in its row (`Guarantee::Memory`).
+                supdb::SyncPolicy::Unlogged
+            } else if held {
+                // The same of a commit that returned, and a log to write.
                 supdb::SyncPolicy::Explicit
             } else {
                 supdb::SyncPolicy::EveryN(u32::MAX)
             },
             wal_hold_bytes: holdcap.unwrap_or(supdb::Options::default().wal_hold_bytes),
-            held_frames: !noframes,
             index_populated: !indexzeropage,
             key_check: if key_firstread {
                 supdb::KeyCheck::AtFirstRead
             } else {
                 supdb::Options::default().key_check
             },
-            put_in_place: inplace,
+            atomicity: if by_write {
+                supdb::Atomicity::Write
+            } else {
+                supdb::Atomicity::Batch
+            },
             shared_writers: shared,
-            share_on_write: !noshare,
-            // The big table's sizing for the table a held store with no
-            // frames shares on demand too, which holds the store as
-            // FASTER's log does: `shares_big`.
+            // The big table's sizing for the table a store shares on demand
+            // too, which holds the store as FASTER's log does: `shares_big`.
             shared_table_bytes: if sharedbig || shares_big {
                 shared_table_bytes()
             } else {
@@ -5123,7 +5112,6 @@ impl Supdb {
             sharedbig,
             sharedcapindex,
             sharedfallalways,
-            noshare,
             ownhandle,
             own: None,
             uncommitted: 0,
@@ -5908,9 +5896,7 @@ impl Engine for Supdb {
                 };
             }
             if self.noframes {
-                return if self.noshare {
-                    "supdb-heldnoshare"
-                } else if self.heldfiles {
+                return if self.heldfiles {
                     "supdb-heldfiles"
                 } else if self.heldrunout {
                     "supdb-heldrunout"
@@ -6864,8 +6850,8 @@ impl Engine for Supdb {
             // Seeks that hinted their stride window's directory: see
             // `Db::dir_prefetches`.
             ("dir_prefetches", db.dir_prefetches() as f64),
-            // Puts that overwrote a value where it lay: see
-            // `Options::put_in_place`, nothing under any other arm.
+            // Puts that overwrote a value where it lay, in a store that takes
+            // each write by itself: nothing under any other arm.
             ("puts_in_place", db.puts_in_place() as f64),
             // Where the writer's scans spent their time before walking,
             // in microseconds: see `Db::scan_phases`.
@@ -7314,7 +7300,7 @@ impl Engine for Supdb {
         // A store that shares on demand takes a thread's writes through
         // its handle as a shared one does, and its handles are claimed as
         // handles that write (`Db::writer`): the first claim installs the
-        // shared table (`Options::share_on_write`), here, where the
+        // shared table (`Atomicity::Write`), here, where the
         // threads are given their handles, outside the clock, as FASTER's
         // log is allocated whole at its store's open (`Sizing::log_whole`).
         // A refused write still commits and writes again
@@ -10942,7 +10928,6 @@ pub fn guarantee(arm: &str) -> Option<Guarantee> {
         | "supdb-heldsharedbigcapindex"
         | "supdb-heldsharedbigasym"
         | "supdb-heldsharedbigfallalways"
-        | "supdb-heldnoshare"
         | "supdb-heldhandle"
         | "supdb-heldpartinplace"
         | "supdb-heldfiles"
@@ -11420,22 +11405,6 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
         )?,
         "supdb-heldshared" => supdb_arm(
             |d| Supdb::create_held_shared(d, SharedShape::default()),
-            dir,
-        )?,
-        "supdb-heldnoshare" => supdb_arm(
-            |d| {
-                Supdb::with_policy(
-                    d,
-                    Policy {
-                        partition: false,
-                        durable: false,
-                        held: true,
-                        noframes: true,
-                        noshare: true,
-                        ..Policy::default()
-                    },
-                )
-            },
             dir,
         )?,
         "supdb-heldhandle" => supdb_arm(
@@ -12806,8 +12775,9 @@ mod tests {
         )
         .unwrap();
         let no = np.db.as_ref().unwrap().options().clone();
-        assert!(o.held_frames && !no.held_frames);
-        assert!(matches!(no.sync, supdb::SyncPolicy::Explicit));
+        assert_eq!(o.sync, supdb::SyncPolicy::Explicit);
+        assert_eq!(no.sync, supdb::SyncPolicy::Unlogged);
+        assert_eq!(no.atomicity, supdb::Atomicity::Batch);
         assert_eq!(no.wal_hold_bytes, o.wal_hold_bytes);
         drop((n, np));
         // The arms beside the held log with no frames, each that arm but for
@@ -12826,10 +12796,6 @@ mod tests {
         .unwrap();
         let fo = nof.db.as_ref().unwrap().options().clone();
         assert!(fo.scan_block_cache && fo.upkeep_alert && fo.index_populated);
-        assert!(
-            fo.share_on_write && fo.shared_table_bytes > 0 && fo.shared_index_slots > 0,
-            "the roster's arm shares its table on demand, sized as the big shared arm's"
-        );
         for (arm, differs) in [
             (
                 "supdb-heldnfnocache",
@@ -12838,7 +12804,6 @@ mod tests {
             ("supdb-heldnoalert", |a| !a.upkeep_alert),
             ("supdb-heldinline", |a| a.upkeep == supdb::Upkeep::Inline),
             ("supdb-heldindexzeropage", |a| !a.index_populated),
-            ("supdb-heldnoshare", |a| !a.share_on_write),
         ] {
             let e = open(arm, &root.join(arm), 1).unwrap();
             assert_eq!(e.name(), arm);
@@ -12856,10 +12821,6 @@ mod tests {
                 },
                 "supdb-heldindexzeropage" => Policy {
                     indexzeropage: true,
-                    ..Policy::default()
-                },
-                "supdb-heldnoshare" => Policy {
-                    noshare: true,
                     ..Policy::default()
                 },
                 _ => Policy {
@@ -12881,10 +12842,7 @@ mod tests {
             assert_eq!(a.name(), arm);
             let ao = a.db.as_ref().unwrap().options().clone();
             assert!(differs(&ao) && !differs(&fo), "{arm}: its option");
-            assert!(
-                !ao.held_frames && matches!(ao.sync, supdb::SyncPolicy::Explicit),
-                "{arm}"
-            );
+            assert_eq!(ao.sync, supdb::SyncPolicy::Unlogged, "{arm}");
         }
         // And the default arm's: the index left to its zero-page faults.
         let e = open("supdb-indexzeropage", &root.join("indexzeropage"), 1).unwrap();
@@ -12934,7 +12892,12 @@ mod tests {
             assert!(!f.transactions && !f.durable_commit, "{arm}: {f:?}");
             let o = e.db.as_ref().unwrap().options().clone();
             assert_eq!(o.partition_on_flush, partitions, "{arm}");
-            assert!(matches!(o.sync, supdb::SyncPolicy::Explicit) && !o.held_frames);
+            assert_eq!(o.sync, supdb::SyncPolicy::Unlogged, "{arm}");
+            assert_eq!(o.atomicity, supdb::Atomicity::Write, "{arm}");
+            assert!(
+                o.shared_table_bytes > 0 && o.shared_index_slots > 0,
+                "{arm}: its table sized as the big shared arm's"
+            );
             let (was, now) = ([7u8; 100], [9u8; 100]);
             let keys: Vec<Vec<u8>> = (0..300).map(|i| format!("{i:016}").into_bytes()).collect();
             let all = |v| keys.iter().map(|k| (k.as_slice(), v)).collect::<Vec<_>>();
@@ -13032,9 +12995,11 @@ mod tests {
         );
         assert!(so.shared_writers && !bo.shared_writers);
         assert!(!so.direct_ingest && bo.direct_ingest);
+        assert_eq!(so.atomicity, supdb::Atomicity::Write);
+        assert_eq!(bo.atomicity, supdb::Atomicity::Batch);
         for o in [&so, &bo] {
-            assert!(matches!(o.sync, supdb::SyncPolicy::Explicit));
-            assert!(!o.held_frames && !o.scan_block_cache && !o.put_in_place);
+            assert_eq!(o.sync, supdb::SyncPolicy::Unlogged);
+            assert!(!o.scan_block_cache);
             assert_eq!(o.upkeep, supdb::Upkeep::Inline);
         }
         assert!(so.shared_table_bytes == 0);
@@ -13099,8 +13064,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let key = b"0000000000000007".as_slice();
         let (was, a1, a2, b) = (vec![1u8; 100], vec![2u8; 70], vec![3u8; 40], vec![4u8; 50]);
-        // The durable arm, and the held log with its table the one writer's.
-        for arm in ["supdb", "supdb-heldnoshare"] {
+        // The durable arm, and the one that keeps no log.
+        for arm in ["supdb", "supdb-heldnoframes"] {
             let mut e = open(arm, &root.join(arm), 1).unwrap();
             e.write_batch(&[(key, was.as_slice())]).unwrap();
             e.sync().unwrap();
@@ -13181,12 +13146,11 @@ mod tests {
         for arm in [
             "supdb-ingest",
             "supdb-heldshared",
-            // The table shared on demand: the threads' first writes are
-            // refused by the one writer's table, the commit one of them
-            // makes installs a shared one, and each write is made again.
-            "supdb-heldnoframes",
+            // The table shared on demand: a thread's claim to write has the
+            // commit behind it install a shared one.
+            "supdb-heldinplace",
             // And the same store with its table the one writer's.
-            "supdb-heldnoshare",
+            "supdb-heldnoframes",
             "lmdb-nosync-writemap",
             "rocksdb-tuned-nosync",
         ] {

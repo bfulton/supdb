@@ -203,7 +203,7 @@ pub(super) struct Wal {
     /// them out (`Options::wal_hold_bytes`); none under a policy that
     /// writes every commit.
     pub(super) hold: Option<usize>,
-    /// Whether the log builds no frames (`Options::held_frames` off): a
+    /// Whether the log builds no frames (`SyncPolicy::Unlogged`): a
     /// record and a commit take their sequence numbers and write nothing.
     pub(super) frameless: bool,
     /// The records of the batch being staged with no frames, under
@@ -341,7 +341,9 @@ pub(super) const HOLD_COMPACT: usize = 64 << 10;
 /// `Options::wal_hold_bytes`); none under a policy that writes every
 /// commit.
 pub(super) fn wal_hold(opts: &Options) -> Option<(usize, bool)> {
-    matches!(opts.sync, SyncPolicy::Explicit).then_some((opts.wal_hold_bytes, opts.held_frames))
+    opts.sync
+        .by_hand()
+        .then_some((opts.wal_hold_bytes, opts.sync.logs()))
 }
 
 /// The largest commit that pre-writes, and that counts toward a run

@@ -636,20 +636,19 @@ fn a_one_file_life(name: &str) {
 /// below sees nothing of them, so they are counted on their own
 /// (`Db::mapped_bytes`): zero past every store's close.
 /// One store's life that shares its live table on demand
-/// (`Options::share_on_write`): scans that build the writer's block
-/// tables, a handle whose writes install a shared table over a table with
-/// writes in it -- the tables dropped at the flip, the frozen table
-/// sealed beside the shared one -- the writer's own writes and scans
-/// beside the handle, the handle gone and the shared table left once its
-/// rent is paid, the block cache built again over what landed, and a
-/// second handle's shared table live at the drop, with `left` a table
-/// frozen and still on its way to a segment beside it.
+/// (`Atomicity::Write`): scans that build the writer's block tables, a
+/// handle whose writes install a shared table over a table with writes in
+/// it -- the tables dropped at the flip, the frozen table sealed beside the
+/// shared one -- the writer's own writes and scans beside the handle, the
+/// handle gone and the shared table left once the scans beside no write
+/// have paid its rent, the block cache built again over what landed, and a
+/// second handle's shared table live at the drop, with `left` a table frozen
+/// and still on its way to a segment beside it.
 fn a_sharing_life(name: &str, left: bool) {
     let d = common::scratch(&format!("leak-{name}"));
     let opts = Options {
-        sync: supdb::SyncPolicy::Explicit,
-        held_frames: false,
-        share_on_write: true,
+        sync: supdb::SyncPolicy::Unlogged,
+        atomicity: supdb::Atomicity::Write,
         seal_bytes: 1 << 20,
         seal_max_pct: 0,
         partition_bytes: Some(256 << 10),
@@ -692,19 +691,16 @@ fn a_sharing_life(name: &str, left: bool) {
         if round == 1 {
             break;
         }
-        // The rent, and the store back to the one writer's table.
-        for i in 0..keys * 4 {
-            if !db.live_shared() {
+        // The rent, and the table left, by a scan or by the commit.
+        for turn in 0.. {
+            db.commit().unwrap();
+            if !db.sharing() {
                 break;
             }
-            db.put(&key(i % keys), &[10u8; 100]);
-            if i % 100 == 99 {
-                db.commit().unwrap();
-            }
+            assert!(turn < 100, "{name}: the store stayed shared");
+            scan_all(&db);
         }
-        db.commit().unwrap();
         db.settle().unwrap();
-        assert!(!db.sharing(), "{name}: the store stayed shared");
         scan_all(&db);
     }
     if left {

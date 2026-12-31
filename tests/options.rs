@@ -20,7 +20,9 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
-use supdb::{BackgroundIo, Db, KeyCheck, Options, ReadAdvice, Reader, SyncPolicy, Upkeep, ZPages};
+use supdb::{
+    Atomicity, BackgroundIo, Db, KeyCheck, Options, ReadAdvice, Reader, SyncPolicy, Upkeep, ZPages,
+};
 
 mod common;
 use common::{kv, scratch, vf};
@@ -66,7 +68,11 @@ const LIFES: [&str; 3] = ["encryption", "segment", "segment.seed"];
 fn values(name: &str) -> Vec<Value> {
     use {BackgroundIo as Io, ReadAdvice as Advice, SyncPolicy as Sync};
     match name {
-        "sync" => each(name, &[Sync::EveryN(1), Sync::EveryN(u32::MAX), Sync::Explicit], |o, v| o.sync = v),
+        "sync" => each(name, &[Sync::EveryN(1), Sync::EveryN(u32::MAX), Sync::Explicit, Sync::Unlogged], |o, v| o.sync = v),
+        // Writes seen one by one are of a store that logs none.
+        "atomicity" => each(name, &[Atomicity::Batch, Atomicity::Write], |o, v| {
+            (o.sync, o.atomicity) = (Sync::Unlogged, v)
+        }),
         "key_check" => each(name, &[KeyCheck::AtOpen, KeyCheck::AtFirstRead, KeyCheck::Never], |o, v| o.key_check = v),
         "memory_budget" => each(name, &[None], |o, v| o.memory_budget = v),
         "partition_on_flush" => each(name, &[true, false], |o, v| o.partition_on_flush = v),

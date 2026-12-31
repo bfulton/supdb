@@ -136,9 +136,8 @@ fn a_forked_childs_drop_of_a_handle_that_wrote_waits_for_nothing() {
     let d = crate::scratch::path("fork-wrote");
     let _ = std::fs::remove_dir_all(&d);
     let opts = super::Options {
-        share_on_write: true,
-        sync: super::SyncPolicy::Explicit,
-        held_frames: false,
+        atomicity: super::Atomicity::Write,
+        sync: super::SyncPolicy::Unlogged,
         ..super::Options::default()
     };
     let mut db = super::Db::create(&d, opts).unwrap();

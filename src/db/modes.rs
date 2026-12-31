@@ -146,13 +146,15 @@ use super::*;
 // before anything is logged past the run.
 
 /// When a commit is durable: at every commit (`Always`), at every `n`th
-/// (`EveryN`), or where the program says (`Explicit`).
+/// (`EveryN`), or where the program says, with the commits since then kept in
+/// a log (`Explicit`) or in no log (`Unlogged`).
 ///
 /// - Under `Always` and `EveryN` a commit's writes are in a file when it
 ///   returns, so the process's death takes none of them. A power cut takes
 ///   what no sync has covered: nothing under `Always`, at most the last
-///   `n - 1` commits under `EveryN(n)`. Under `Explicit` a commit may stand
-///   in the process alone until a `sync`, a `flush` or `close`.
+///   `n - 1` commits under `EveryN(n)`. Under `Explicit` and `Unlogged` a
+///   commit may stand in the process alone until a `sync`, a `flush` or
+///   `close`.
 /// - What is lost is lost whole and from the end: an open finds the commits
 ///   up to one of them and none after it, and what it finds is durable once
 ///   it returns.
@@ -177,8 +179,7 @@ pub enum SyncPolicy {
     /// under the other policies. A process's death, like a machine's,
     /// takes at most the commits since the last of those, the newest
     /// first and each whole, never in part, so what reopens is a prefix
-    /// of what was committed: what FASTER promises between two
-    /// checkpoints, for the caller who would otherwise pick it.
+    /// of what was committed.
     ///
     /// The frames the log holds (`Options::wal_hold_bytes` of them at
     /// most) are written to its file by a `sync`, which syncs them, and
@@ -216,6 +217,77 @@ pub enum SyncPolicy {
     /// file where the store is dropped; a `sync` after the failure answers
     /// it and promises nothing.
     Explicit,
+    /// Nothing at a commit, as under `Explicit`, and no log of it either: a
+    /// commit costs what its writes to memory do. A `sync` is a `flush`,
+    /// which writes everything committed so far into segments, and it, a
+    /// `flush` or the close promises everything committed before it. What
+    /// FASTER promises between two checkpoints.
+    ///
+    /// A process's death, like a machine's, and a store dropped without its
+    /// `close`, take the commits since the last of those but for what the
+    /// store sealed of its own accord meanwhile: what reopens is a prefix of
+    /// what was committed, each commit whole. `Options::wal_hold_bytes` bounds
+    /// nothing here, for nothing is held for a log; what is not yet durable
+    /// stands in the live table, whose size the seal's threshold bounds
+    /// (`Options::seal_bytes`).
+    ///
+    /// Choose it over `Explicit` where syncs are rare, or never made: a `sync`
+    /// here writes segments, where that one writes a log. It is the one policy
+    /// under which a store may take each write by itself, from any thread
+    /// ([`Atomicity::Write`]).
+    Unlogged,
+}
+
+/// What is seen and kept whole: a commit's writes together (`Batch`), or each
+/// write by itself (`Write`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Atomicity {
+    /// A commit's writes: a read under `Isolation::Latest` or
+    /// `Isolation::Snapshot` sees all of them or none, and so does an open
+    /// after a crash. `Db::rollback` drops what is staged, a commit that
+    /// fails has committed none of it, and a `Txn` is a transaction. The `Db`
+    /// is the one writer. The default.
+    #[default]
+    Batch,
+    /// Each write: every read sees it from when the call that made it returns,
+    /// through whichever handle, and a value a put replaces is written over
+    /// where it lies. Any `Reader` writes as well, from its own thread
+    /// (`Reader::put`, `append`, `delete`, `rmw`, `put_if`, `delete_if`), with
+    /// no lock between them. What FASTER promises of its records.
+    ///
+    /// Nothing is staged. A commit shows nothing that was not seen, and is
+    /// upkeep: it makes room where the live table is full, for the handles
+    /// that write too, so a store whose handles write is committed to now and
+    /// then by whoever holds the `Db`. `Db::rollback` drops nothing, a commit
+    /// that answers `Err` drops no write the store took, and a `Txn` applies
+    /// its writes one by one.
+    ///
+    /// A read sees each key as it was at one moment, and a scan sees each key
+    /// so, at moments of its own. A snapshot is of one moment
+    /// (`Reader::snapshot`): it closes the live table, which costs the store a
+    /// seal, and a handle's write after it waits for the writer's next commit.
+    ///
+    /// Taken with `SyncPolicy::Unlogged` alone, since nothing logs a handle's
+    /// write; an open under any other policy is refused
+    /// (`ErrorKind::Unsupported`). A crash leaves every write that had returned
+    /// by some moment, at or after the last `sync`, `flush` or close, and none
+    /// begun after it.
+    Write,
+}
+
+impl SyncPolicy {
+    /// Whether no commit is synced, or written out, for its own sake: what is
+    /// durable is the program's `sync`, `flush` or close to say.
+    #[inline]
+    pub(super) fn by_hand(self) -> bool {
+        matches!(self, SyncPolicy::Explicit | SyncPolicy::Unlogged)
+    }
+
+    /// Whether a commit builds the frames of a log.
+    #[inline]
+    pub(super) fn logs(self) -> bool {
+        self != SyncPolicy::Unlogged
+    }
 }
 
 /// What a log that holds its commits in the process is holding, and what

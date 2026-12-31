@@ -9,7 +9,7 @@
 
 use std::error::Error as _;
 use std::path::PathBuf;
-use supdb::{Db, ErrorKind, KeyCheck, Options, SyncPolicy};
+use supdb::{Atomicity, Db, ErrorKind, KeyCheck, Options, SyncPolicy};
 
 mod common;
 use common::{kv, scratch, vf};
@@ -620,7 +620,7 @@ fn a_misuse_is_not_damage() {
         .put(b"k", b"w")
         .expect_err("a handle of one writer's store");
     assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
-    assert!(e.to_string().contains("shared_writers"), "{e}");
+    assert!(e.to_string().contains("Atomicity::Write"), "{e}");
     drop(r);
     assert_eq!(value(&db), b"v", "and nothing written");
     drop(db);
@@ -629,7 +629,7 @@ fn a_misuse_is_not_damage() {
     // A number out of its bounds is one of them, whichever it is.
     let mut piece = plain();
     piece.segment.write_piece = 1 << 60;
-    let bad: [(&str, Options); 6] = [
+    let bad: [(&str, Options); 7] = [
         ("segment.write_piece is 1152921504606846976", piece),
         (
             "EveryN(0)",
@@ -645,17 +645,29 @@ fn a_misuse_is_not_damage() {
                 ..plain()
             },
         ),
+        // A write by itself is logged by none of the policies that log.
         (
-            "held_frames",
+            "SyncPolicy::Unlogged",
             Options {
-                held_frames: false,
+                sync: SyncPolicy::Always,
+                atomicity: Atomicity::Write,
                 ..plain()
             },
         ),
         (
-            "put_in_place",
+            "SyncPolicy::Unlogged",
             Options {
-                put_in_place: true,
+                sync: SyncPolicy::Explicit,
+                atomicity: Atomicity::Write,
+                ..plain()
+            },
+        ),
+        (
+            "adaptive_shape",
+            Options {
+                sync: SyncPolicy::Unlogged,
+                atomicity: Atomicity::Write,
+                adaptive_shape: true,
                 ..plain()
             },
         ),

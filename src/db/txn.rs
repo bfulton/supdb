@@ -14,9 +14,8 @@ use super::*;
 /// of each value, against an undo log over a hash table that may have grown
 /// under the transaction.
 ///
-/// In a store whose handles write its live table
-/// (`Options::shared_writers`, or a table shared on demand) `commit` applies
-/// the writes one by one: a read may see some of them, and a crash or a
+/// In a store that takes each write by itself (`Atomicity::Write`) `commit`
+/// applies the writes one by one: a read may see some of them, and a crash or a
 /// commit that fails may keep some (`Db::begin`).
 ///
 /// The plain `append` + `commit` path stays for callers that do not need
@@ -167,8 +166,7 @@ impl Txn<'_> {
     /// (`None` where it sees no value), and whether it was. A refused put
     /// stages nothing. The transaction holds the store's writer, so no
     /// write of the writer's comes between the check and the commit; in a
-    /// store whose handles write a shared live table
-    /// (`Options::shared_writers`) a handle's write of the key in between
+    /// store that takes each write by itself (`Atomicity::Write`) a handle's write of the key in between
     /// is not seen by the check, which `Db::put_if` and `Reader::put_if`
     /// make in one hold of the key.
     pub fn put_if(

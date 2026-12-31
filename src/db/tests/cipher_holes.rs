@@ -855,57 +855,6 @@ fn a_file_begun_after_a_covered_record_a_cut_took_ends_the_log() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A hole in the covered part of a live log: an open that goes on in the
-/// file keeps the place the slot said, for the slots it writes before it
-/// freezes a table of its own; and a batch that overwrote in place is
-/// dropped, the live table made again from the log from that place.
-#[test]
-fn an_open_over_a_covered_hole_makes_its_table_again_from_the_place() {
-    let dir = crate::scratch::path("remade");
-    let _ = std::fs::remove_dir_all(&dir);
-    let o = || Options {
-        put_in_place: true,
-        sync: SyncPolicy::Explicit,
-        wal_hold_bytes: 0,
-        scan_block_cache: false,
-        upkeep: Upkeep::Inline,
-        seal_rotates_wal: false,
-        ..opts()
-    };
-    let mut db = Db::create(&dir, o()).unwrap();
-    for c in 0..12 {
-        if c == 8 {
-            db.seal().unwrap();
-            db.settle().unwrap();
-        }
-        db.put(&key(c), &val(c));
-        db.commit().unwrap();
-    }
-    db.sync().unwrap();
-    let place = vault::under(&db.dir).unwrap().place_for(u64::MAX);
-    let log = db.wal_durable().0;
-    drop(db);
-    let mut bytes = std::fs::read(&log).unwrap();
-    bytes[WAL_SEALED_LEN + WAL_PAGE_HEAD + 20] ^= 1;
-    std::fs::write(&log, &bytes).unwrap();
-    let mut db = Db::open(&dir, o()).unwrap();
-    let kept = vault::under(&db.dir).unwrap().place_for(u64::MAX);
-    assert!(place.is_some());
-    assert_eq!(
-        kept.map(|p| (p.id, p.at, p.tag)),
-        place.map(|p| (p.id, p.at, p.tag))
-    );
-    db.put(&key(9), &val(9));
-    db.commit().unwrap();
-    let at = db.puts_in_place();
-    db.put(&key(9), &vec![0xee; val(9).len()]);
-    assert_eq!(db.puts_in_place(), at + 1, "the premise: written in place");
-    db.rollback().unwrap();
-    holds(&db, 12).unwrap();
-    drop(db);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// A run of ordered ingest closed and sealed, with commits after it in the
 /// same log file: the slot that covers the run says the place where its
 /// records end, so a hole among them costs none of the commits behind.

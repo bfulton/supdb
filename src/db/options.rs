@@ -218,10 +218,7 @@ pub(super) const ZPAGES_RETRY_MS: u64 = 60_000;
 /// the field, under `testing`.
 pub(super) const ZPAGES_MIN_BYTES: usize = zfile::ZMIN_RECS;
 
-/// What a store is made or opened with. `Options::default()` is what the
-/// documents describe, and `Db::create` and `Db::open` refuse a value out of
-/// its bounds by its name.
-/// What a store is opened with. `Options::default()` is the shape every
+/// What a store is made or opened with. `Options::default()` is the shape every
 /// figure of the README's is of, and a program sets what it needs beside it:
 /// `sync`, when a commit is durable, and `memory_budget`, what the store may
 /// hold in memory, are the two most programs look at. A value out of its
@@ -231,8 +228,13 @@ pub(super) const ZPAGES_MIN_BYTES: usize = zfile::ZMIN_RECS;
 pub struct Options {
     /// When a commit is made durable (`SyncPolicy`): `Always`, the default,
     /// syncs the log at every commit; `EveryN` every `n` commits; and
-    /// `Explicit` only at a `sync`, a `flush` or the close.
+    /// `Explicit` and `Unlogged` only at a `sync`, a `flush` or the close, the
+    /// first keeping a log of the commits since and the second none.
     pub sync: SyncPolicy,
+    /// What is seen and kept whole (`Atomicity`): the writes of a commit
+    /// (`Batch`, the default), or each write by itself, made from any thread
+    /// (`Write`), which `SyncPolicy::Unlogged` alone takes.
+    pub atomicity: Atomicity,
     /// How the store is kept under a key, if it is: in the clear, under
     /// the kernel's encryption of its directory, or under a cipher the
     /// caller supplies (`Encryption`). One of the three, and the choice is
@@ -2068,42 +2070,6 @@ pub struct Options {
     /// log with no frames.
     #[doc(hidden)]
     pub index_populated: bool,
-    /// Under the held log (`SyncPolicy::Explicit`), a put to a key the live
-    /// table holds one put's value of, of the new value's length, overwrites
-    /// that value's bytes where they lie, instead of laying down a tombstone
-    /// and a value after them, as FASTER updates a record in its mutable
-    /// region.
-    ///
-    /// With no frames (`held_frames` off) it is a store of single writes: each
-    /// is seen as it is made, by every reader, and a batch is neither seen
-    /// whole nor dropped whole. The writer's puts then go to the shared table
-    /// (`share_on_write`) as the writes of handles do, from the first of them
-    /// where the live table holds nothing (`Db::put_shares`) and from the
-    /// commit after it elsewhere (`Db::share_look`). A read there finds a
-    /// value in one load fewer than in the one writer's table, and nothing is
-    /// kept for a `Db::rollback`, which drops nothing the table took. Appends
-    /// ask for no such table, so a load keeps the one writer's and its runs of
-    /// ordered ingest, and the writer leaves the shared one once it has put
-    /// nothing for as much work as leaving costs.
-    ///
-    /// With frames a batch is what it is without the option, and the overwrite
-    /// is the one writer's: a put overwrites only while no handle the caller
-    /// made is live (`Db::put_pinned`), and appends beside one; a handle is
-    /// claimed only with nothing staged (`Db::reader`), so what it reads was
-    /// committed and stays as it read it. The write is still logged, so
-    /// whatever keeps a copy of the key's values reads its chain again, and it
-    /// is charged to the seal's count as the log's entry, the one thing it
-    /// grows: once a few of the log's files have closed behind the table it is
-    /// sealed, whatever it counts. The shape refuses the engine's threads that
-    /// read a live table's values beside the writer: the block cache and its
-    /// upkeep thread (`scan_block_cache`, `Upkeep::Inline` alone), the run
-    /// keeper and the kept merge snapshot. A batch with such a put holds no
-    /// copy of the value it overwrote, so a commit of it that fails, and a
-    /// `Db::rollback` of it, makes the live table again from the log, as an
-    /// open's replay makes it (`Db::remake_live`). Off: `supdb-held`'s shape,
-    /// a put appending.
-    #[doc(hidden)]
-    pub put_in_place: bool,
     /// The live table takes writes from handles on any thread
     /// at once, beside the writer's and with no lock between them
     /// (`Reader::put`, `Reader::append`, `Reader::delete`; `SharedTable`).
@@ -2118,8 +2084,8 @@ pub struct Options {
     /// (`Db::close_shared`). It needs the held log with no frames,
     /// since nothing logs a handle's write, and nothing that reads a live
     /// table's values beside the writer or keeps a copy of them:
-    /// `Upkeep::Inline`, and `scan_block_cache`, `direct_ingest`,
-    /// `put_in_place` and `adaptive_shape` off. A shared table stages
+    /// `Upkeep::Inline`, and `scan_block_cache` and `direct_ingest`
+    /// off, beside `Atomicity::Write`. A shared table stages
     /// nothing, the writer's own writes included: each is in the table as
     /// it lands, there is no batch for a commit to fail or a
     /// `Db::rollback` to drop, and a commit's `Err` drops no write the
@@ -2153,44 +2119,6 @@ pub struct Options {
     /// read found.
     #[doc(hidden)]
     pub shared_fall_always: bool,
-    /// The live table shared by the handles' writes while handles write,
-    /// and the one writer's otherwise: the form of the table follows who
-    /// writes it. A store opens with the one writer's table, its block
-    /// cache, its upkeep thread and its ordered ingest as its other
-    /// options say. A handle's write to such a table is answered `false`,
-    /// as a full shared table's is, and the writer's next commit, finding
-    /// a handle that writes, installs a shared one: the live table frozen
-    /// under it (an empty one replaced, a run of ordered ingest closed
-    /// first). A shared table isolates no read from a write, the writer's
-    /// own included, which lands in it as it is made and not at a commit.
-    /// While a state holds a shared table that may still be written, it
-    /// is read and written as a store opened with `shared_writers` is: no
-    /// block cache over it, nothing lent to the upkeep thread, no run of
-    /// ordered ingest opened, since each of those reads a live table's
-    /// values beside its one writer or keeps what a handle's write would
-    /// have to reach. The way back is the writer's: a seal that finds no
-    /// handle that writes makes the next table the one writer's, and a
-    /// commit that finds none, once the writer's own writes and scans
-    /// since the last one left have come to the table's entries, freezes
-    /// the shared table under one -- the seal that leaving costs paid for
-    /// by as much work in the form that suits it less. And it is the
-    /// scans', for a writer that does neither: once no handle writes,
-    /// the scans that ask for as many entries as the table holds close
-    /// it, and the store reads through its block cache once no write
-    /// that read the table open is still in it, the table live, its next
-    /// write sealing it as a full table's does. A table a freeze or a
-    /// close has settled is one nothing writes, so the store reads with
-    /// its block cache beside it, frozen or live.
-    ///
-    /// It acts only where a handle's write may go unlogged and nothing
-    /// else keeps a copy of a live table's values (`Options::shares`):
-    /// `SyncPolicy::Explicit` with `held_frames` off, and
-    /// `adaptive_shape` off. Elsewhere, and off, a
-    /// handle that writes is refused, as it was: on, the option changes
-    /// nothing of a store no handle writes. Off:
-    /// `supdb-heldnoshare`, whose threads take the one writer in turn.
-    #[doc(hidden)]
-    pub share_on_write: bool,
     /// A new store's segments kept in one file. A seal's and a
     /// merge's outputs, their ordered indexes and their form files are
     /// extents of the store's data file (`store.one`) and no file of the
@@ -2798,21 +2726,6 @@ pub struct Options {
     /// up with its writes reaches the cap in a burst alone. Nothing under
     /// the other policies.
     pub wal_hold_bytes: usize,
-    /// Under `SyncPolicy::Explicit`, whether a commit builds the frames the
-    /// log holds. Off, it builds none: the records take their sequence
-    /// numbers as they would, a `sync` is a `flush`, and what no drain has
-    /// covered is in the memtable alone, so a store dropped without its
-    /// close loses it, as the policy's promise already allowed and as
-    /// FASTER's store does without a checkpoint. The frames were a fifth
-    /// of an update's instructions -- 150 of 808, the records copied into
-    /// the buffer and the batch's CRC (`bench/examples/point_ops.rs` under
-    /// callgrind) -- for a buffer the drain that covers them drops
-    /// unwritten. A commit no durable manifest covers yet counts as one no
-    /// sync has covered, for whatever asks the log (`Db::owes_sync`, a
-    /// run's note, a drain's wait for its slot, a rotation's header).
-    /// Refused under every other policy, whose promise is the log.
-    #[doc(hidden)]
-    pub held_frames: bool,
     /// How many of the controller's builds ahead run at once
     /// (`zpages_land_pct`): the second in a slot of its own beside the
     /// builder's, which the controller's own jobs keep. An ordered load of
@@ -3547,7 +3460,7 @@ impl Options {
     /// A fresh live table of the kind asked for: `shared`, the handles'
     /// (`SharedTable`), or the one writer's. `live_table` asks for what
     /// `shared_writers` says, and a store that shares on demand
-    /// (`share_on_write`) for what its writer last chose (`Db::fresh_table`).
+    /// (`Atomicity::Write`) for what its writer last chose (`Db::fresh_table`).
     ///
     /// Its top is the room's, read here where the tables that stand are in
     /// reach of the top last read (`room_near`) over what `standing` names, the
@@ -3577,7 +3490,7 @@ impl Options {
                 last.reserve.load(AtomicOrdering::Relaxed),
             );
         }
-        let t = if shared {
+        let mut t = if shared {
             let cap = cap.max(4 * SHARED_STRIDE);
             MemTable::new_shared(
                 self.block_shape(pool),
@@ -3596,6 +3509,7 @@ impl Options {
         } else {
             MemTable::new(self.block_shape(pool))?
         };
+        t.put_asks |= self.shares();
         t.charge.set_room(room.top(), room.reserve());
         Ok(t)
     }
@@ -3809,17 +3723,22 @@ impl Options {
         top
     }
 
-    /// Whether the store shares its live table on demand
-    /// (`share_on_write`): the option, where a handle's write may go
-    /// unlogged -- the held log with no frames, which the open refuses
-    /// under any policy but `SyncPolicy::Explicit` -- and nothing keeps a
-    /// copy of a live table's values that such a write would have to
-    /// reach. The three things a shared table
+    /// Whether the sweep fences for the pins (`Readers`): the arm's, and that
+    /// of a store that takes each write by itself (`Atomicity::Write`), whose
+    /// writer says with a plain store that a write of its own is in flight
+    /// (`own_write_begins`), and whose every write by itself is an operation.
+    pub(super) fn sweep_fences(&self) -> bool {
+        self.asym_pins || self.atomicity == Atomicity::Write
+    }
+
+    /// Whether the store shares its live table on demand: where it takes each
+    /// write by itself (`Atomicity::Write`), but for the arm whose every table
+    /// is shared. The three things a shared table
     /// stands down while it stands -- the block cache, the upkeep thread
     /// and ordered ingest -- are no part of this: they are stood down by
     /// the state (`Reader::sharing`), not refused at the open.
     pub(super) fn shares(&self) -> bool {
-        self.share_on_write && !self.shared_writers && !self.held_frames && !self.adaptive_shape
+        self.atomicity == Atomicity::Write && !self.shared_writers
     }
 
     /// The cap a fresh shared live table's values take: `shared_table_bytes`
@@ -4427,6 +4346,7 @@ impl Default for Options {
     fn default() -> Options {
         Options {
             sync: SyncPolicy::Always,
+            atomicity: Atomicity::Batch,
             encryption: Encryption::None,
             // 32 MB seals over 64 MB partitions: measured at 1.129x the
             // ingest of 64 MB seals at identical device bytes and identical
@@ -4591,12 +4511,10 @@ impl Default for Options {
             frozen_bytes: 0,
             settle_apply_looks: true,
             index_populated: true,
-            put_in_place: false,
             shared_writers: false,
             shared_table_bytes: 0,
             shared_index_slots: 0,
             shared_fall_always: false,
-            share_on_write: true,
             one_file: false,
             forms_convert_yield: true,
             #[cfg(feature = "testing")]
@@ -4637,7 +4555,6 @@ impl Default for Options {
             forms_trim_bytes: 32 << 20,
             forms_fit_when_short: true,
             wal_hold_bytes: 64 << 20,
-            held_frames: true,
             #[cfg(feature = "testing")]
             zpages_ahead_builders: ZPAGES_AHEAD_BUILDERS,
             #[cfg(feature = "testing")]

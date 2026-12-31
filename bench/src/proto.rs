@@ -571,7 +571,7 @@ impl Engine for Logged {
 /// even readings of the entry's version, and a key the table does not hold
 /// is read from the base. A put of a key the table holds takes the version
 /// odd by a compare-and-swap, writes the value over the head's where the
-/// head is a put's value of its length (`Options::put_in_place`'s rule) and
+/// head is a put's value of its length (`Atomicity::Write`'s rule) and
 /// lays a tombstone and the value at the arena's end otherwise, and moves
 /// the version on. A put of a key it does not hold claims an entry, lays the
 /// key and both chunks down, and publishes the entry by a compare-and-swap

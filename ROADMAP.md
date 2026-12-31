@@ -702,6 +702,29 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 
 ### API and bindings
 
+- **Writes seen one by one under the policies that keep a log.**
+  `Atomicity::Batch` is taken with every `SyncPolicy`, and `Atomicity::Write`
+  with `Unlogged` alone, since nothing logs a handle's write. Three pairs are
+  refused, and each is worth opening only for what it would make faster:
+  - `Always`: a write is durable when its call returns, and the threads that wait
+    share one sync, where today each commit waits for a sync of its own. To
+    decide: whether the writers share a log, or each has one of its own, and
+    whether a read may see a write before its sync has returned, which under
+    `Batch` no other handle does.
+  - `Explicit`: a `sync` writes the log since the last one, where under
+    `Unlogged` it writes the live table into segments. The price is a frame a
+    write, and an overwrite in place now costs none.
+  - `EveryN`: a write outlives a killed process, so its frame reaches the
+    kernel before the call returns. That is a system call a write unless
+    several threads' frames go in one, so it may offer nothing over `Batch`
+    with a commit a write.
+
+  A log several threads write has to keep each key's writes in the order they
+  took effect, and a crash has to leave a set of writes the guide can state.
+  Done when each pair is priced against `Batch` with a commit a write, at one
+  thread and at several, `Always` beside RocksDB's group commit and `Explicit`
+  beside FASTER's checkpoints too, and is then opened, documented and held to its
+  crash states as the others are, or stays refused with its price recorded.
 - **The store in one file.** Segments, indexes and form files can be extents of
   one file (`Options::one_file`, off). Left: the log, the manifest's slots and
   the open run in the file, a checkpoint by copy, and a store made at a path
@@ -1126,9 +1149,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **Ordered ingest priced in the clear.** No arm of a plain store runs with
   `Options::direct_ingest` off. Done when one is in the roster and its row is
   read.
-- **Writers that share a barrier.** Whether concurrent writers share a sync, or
-  each has a log and a table of its own. Done when the design is chosen by a
-  pairing of each with RocksDB's group commit.
 - **Seals below 32 MB.** Done when a smaller seal is paired at the row's rungs
   and the threshold is chosen by it.
 - **The hash table at an exact load.** It is sized to a power of two. An exact

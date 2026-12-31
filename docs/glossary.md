@@ -207,7 +207,8 @@ The symbols of the [cost tables](design.md#amplification):
 - **held log.** Under `SyncPolicy::Explicit` a commit's frames stay in the
   process, a *held batch*, until a sync, a rotation or a cap writes them,
   which is a *spill*. A held batch that a durable manifest covers is dropped
-  unwritten (`WalHeld`, `Options::wal_hold_bytes`).
+  unwritten (`WalHeld`, `Options::wal_hold_bytes`). Under
+  `SyncPolicy::Unlogged` a commit has no frames.
 - **barrier.** A sync the device must complete: of a file's data, or of the
   directory to make a name durable (`Db::owes_sync`).
 - **run of ordered ingest.** Direct ingestion: keys arriving above the
@@ -236,9 +237,9 @@ The symbols of the [cost tables](design.md#amplification):
 - **live table.** The active memtable (`State::mem`).
 - **frozen table.** An immutable memtable: nothing writes it, and it stays
   readable until its seal lands (`State::frozen`, `FROZEN_CAP`).
-- **shared table.** A live table that handles on any thread may write, an
-  experiment. Its write locks are *stripes* (`SharedTable`,
-  `Options::shared_writers`).
+- **shared table.** A live table that handles on any thread may write, in a
+  store that takes each write by itself (`Atomicity::Write`). Its write locks
+  are *stripes* (`SharedTable`).
 - **seal.** (1) A memtable flush: a frozen table written out as segments on
   a *seal thread*, off the commit path. The *seal threshold* is the size at
   which a commit starts one, and it grows with the store (`Db::seal`,

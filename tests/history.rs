@@ -40,7 +40,9 @@ use std::collections::BTreeMap;
 use std::ops::{Range, RangeInclusive};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::Arc;
-use supdb::{CondWrite, Db, Isolation, Options, Reader, SyncPolicy, Upkeep, ZPages, ZStride};
+use supdb::{
+    Atomicity, CondWrite, Db, Isolation, Options, Reader, SyncPolicy, Upkeep, ZPages, ZStride,
+};
 
 mod common;
 use common::{kv, scratch, vf};
@@ -1046,8 +1048,7 @@ fn write_beside(name: &str, own_seeds: Range<u64>, o: impl Fn(&mut Draw) -> Opti
     for seed in seeds(own_seeds) {
         let mut d = Draw::new(seed, 0);
         let o = Options {
-            sync: SyncPolicy::Explicit,
-            held_frames: false,
+            sync: SyncPolicy::Unlogged,
             seal_max_pct: 0,
             ..o(&mut d)
         };
@@ -1152,6 +1153,7 @@ fn write_beside(name: &str, own_seeds: Range<u64>, o: impl Fn(&mut Draw) -> Opti
 #[test]
 fn handles_that_write_lose_nothing() {
     write_beside("shared", 0..4, |d| Options {
+        atomicity: Atomicity::Write,
         shared_writers: true,
         scan_block_cache: false,
         upkeep: Upkeep::Inline,
@@ -1164,7 +1166,7 @@ fn handles_that_write_lose_nothing() {
 #[test]
 fn handles_that_ask_to_write_lose_nothing() {
     write_beside("share", 10..14, |d| Options {
-        share_on_write: true,
+        atomicity: Atomicity::Write,
         ..small(d)
     });
 }
@@ -1186,8 +1188,8 @@ fn no_value_is_handed_to_two_read_modify_writes() {
         let what = format!("flushed {flushed}, {live} live");
         let dir = scratch("history-meet");
         let o = Options {
-            sync: SyncPolicy::Explicit,
-            held_frames: false,
+            sync: SyncPolicy::Unlogged,
+            atomicity: Atomicity::Write,
             shared_writers: true,
             scan_block_cache: false,
             direct_ingest: false,

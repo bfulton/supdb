@@ -2104,9 +2104,14 @@ impl Db {
         self.put_pinned(key, value)
     }
 
-    /// A put into the one writer's table of a store whose puts go to the
-    /// shared one (`Options::put_in_place` with no frames), which it asks
-    /// for: whether the put is answered here. Over a table that holds nothing
+    /// A put of a key no greater than the store's greatest, into a table that
+    /// has it ask where it goes (`MemTable::put_asks`) and is not shared:
+    /// whether it is answered here. A run of ordered ingest, which takes no
+    /// such key, is left first, and a run that cannot be refuses the put.
+    ///
+    /// In a store that takes each write by itself (`Atomicity::Write`) the
+    /// writer's puts go to the shared table, which this one asks for. Over a
+    /// table that holds nothing
     /// -- a store just opened, or drained -- the shared one is installed now
     /// and takes it, for there is nothing to seal; laid down first and sealed
     /// by the commit after it, the one put was a piece every read below the
@@ -2114,7 +2119,13 @@ impl Db {
     /// this one installs it (`Db::share_look`), and the put goes on as any.
     #[cold]
     #[inline(never)]
-    fn put_shares(&mut self, key: &[u8], value: &[u8]) -> bool {
+    fn put_asked(&mut self, key: &[u8], value: &[u8]) -> bool {
+        if self.mem().ordered && !self.leave_direct() {
+            return true;
+        }
+        if !self.shared.shares {
+            return false;
+        }
         self.share_puts[0] = true;
         if !self.mem().is_empty() {
             return false;
@@ -2136,18 +2147,16 @@ impl Db {
         if !self.writes_go() {
             return;
         }
-        if self.mem().shared.is_some() {
-            return self.write_shared_own(key, SharedWrite::Put(value));
+        if self.mem().put_asks {
+            if self.mem().shared.is_some() {
+                return self.write_shared_own(key, SharedWrite::Put(value));
+            }
+            if key <= self.max_key.as_slice() && self.put_asked(key, value) {
+                return;
+            }
         }
         if key > self.max_key.as_slice() {
             return self.put_above(key, value);
-        }
-        if self.mem().ordered && !self.leave_direct() {
-            return;
-        }
-        let in_place = self.opts.put_in_place;
-        if in_place && self.wal.frameless && self.put_shares(key, value) {
-            return;
         }
         let hash = self.mem().prefetch(key);
         // Room before the log's append, as `append_pinned` makes it.
@@ -2163,32 +2172,20 @@ impl Db {
             key <= self.max_key.as_slice(),
             "the greatest key fell inside a put"
         );
+        debug_assert!(
+            self.mem().shared.is_none() && !self.mem().ordered,
+            "a put into a table that takes none this way, and did not ask"
+        );
         self.wal.delete(key);
         self.wal.append(key, value);
-        // A put overwrites only while no handle the caller made is live
-        // (`Options::put_in_place`): a handle is made by the writer or by
-        // a live handle, so at a count of nothing none exists and none can
-        // appear before this put returns, and the acquire orders the put
-        // after the last read of whichever handle dropped last. An
-        // overwrite grows the table by its log's entry alone, which is
-        // what it is charged toward the seal.
-        let overwrite = in_place
-            && !self.wal.frameless
-            && self.shared.live_handles.load(AtomicOrdering::Acquire) == 0;
-        if self.r.mem().put(
+        self.r.mem().put(
             self.wkey.writing(),
             hash,
             key,
             value,
             &self.r.shared.readers,
-            overwrite,
-        ) {
-            self.mem_bytes += std::mem::size_of::<u32>();
-            self.puts_in_place += 1;
-            self.in_place_at = (self.state().lives, self.r.mem().marks.count());
-        } else {
-            self.mem_bytes += key.len() + 16 + key.len() + value.len();
-        }
+        );
+        self.mem_bytes += key.len() + 16 + key.len() + value.len();
     }
 
     /// End every value of `key` written before this point; later appends
@@ -2321,9 +2318,14 @@ impl Db {
             if self.mem().shared.is_none() {
                 return self.write_if(key, expect, w);
             }
+            // In flight for the write alone, as in `write_shared_own`.
+            let own = self.r.pin_slot.expect("the writer's pin");
+            let word = &self.r.shared.write_counts[own].writing;
+            let out = own_write_begins(word, &self.r.shared.readers);
             let done = self
                 .r
                 .cond_shared(&mut self.shared_local, self.r.state(), key, expect, w);
+            drop(out);
             let failed = match done {
                 Ok(CondWrite::Applied) => return Ok(true),
                 Ok(CondWrite::Refused) => return Ok(false),
@@ -2397,7 +2399,7 @@ impl Db {
     /// the seal, which a shared table's cap decides.
     pub(super) fn write_shared_own(&mut self, key: &[u8], w: SharedWrite<'_>) {
         self.share_own += 1;
-        if let (true, SharedWrite::Put(_)) = (self.opts.put_in_place, &w) {
+        if let (true, SharedWrite::Put(_)) = (self.shared.shares, &w) {
             self.share_puts[0] = true;
         }
         // A fresh table takes any write a full one refused: a table takes a
@@ -2422,6 +2424,13 @@ impl Db {
             // writes either (`Reader::leave_idle`): read after the
             // operation's pin, as a handle reads it, so that a write
             // that reads it open is one the close waits out.
+            //
+            // Said to be in flight for as long as the write is, and not for
+            // the seal below, for a snapshot that closes the table
+            // (`Reader::still`).
+            let own = self.r.pin_slot.expect("the writer's pin");
+            let word = &self.r.shared.write_counts[own].writing;
+            let out = own_write_begins(word, &self.r.shared.readers);
             if !write_reads_closed(&mem.closed) {
                 let l = &mut self.shared_local;
                 let hash = mem.hash(key);
@@ -2439,6 +2448,7 @@ impl Db {
                     return;
                 }
             }
+            drop(out);
             // Full for a block refused: the batch's refusal, not a seal and
             // a write again into a table that would meet it too. Once a
             // commit or a rollback has answered it for this table, a batch
@@ -2503,10 +2513,9 @@ impl Db {
     /// `Isolation::Dirty`, on another thread, sees what is staged when it
     /// begins, which may be some of the transaction's writes and not others.
     ///
-    /// None of this holds in a store whose handles write its live table
-    /// (`Options::shared_writers`, or a table shared on demand), which
-    /// stages nothing (`Db::commit`): the transaction's writes land one by
-    /// one, among the handles', and a crash may keep some of them.
+    /// None of this holds in a store that takes each write by itself
+    /// (`Atomicity::Write`): the transaction's writes land one by one, among
+    /// the handles', and a crash may keep some of them.
     pub fn begin(&mut self) -> Txn<'_> {
         Txn {
             db: self,
@@ -2580,12 +2589,11 @@ impl Db {
     /// refused before anything of its batch reaches the log. A commit
     /// whose check came before the failure is one made before it.
     ///
-    /// A store whose handles write its live table
-    /// (`Options::shared_writers`, or a table shared on demand) stages
-    /// nothing: each write is in the table as it lands, as a handle's is,
-    /// and a commit's `Err` there drops none of them. It is of a write the
-    /// store did not take, or of an earlier failure answered once, behind
-    /// which every write the store took stands.
+    /// A store that takes each write by itself (`Atomicity::Write`) stages
+    /// nothing, and a commit there is upkeep: it shows nothing that was not
+    /// seen, and its `Err` drops no write. That is of a write the store did
+    /// not take, or of an earlier failure answered once, behind which every
+    /// write the store took stands.
     pub fn commit(&mut self) -> crate::Result<()> {
         let _op = self.op();
         if let Some(e) = self.pending_err.take() {
@@ -2622,7 +2630,7 @@ impl Db {
             let due = match self.opts.sync {
                 SyncPolicy::Always => true,
                 SyncPolicy::EveryN(n) => self.unsynced >= n,
-                SyncPolicy::Explicit => false,
+                SyncPolicy::Explicit | SyncPolicy::Unlogged => false,
             };
             // A commit that does not sync marks here, before the upkeep
             // is handed over: nothing stands between its write and its
@@ -2824,20 +2832,16 @@ impl Db {
 
     /// The look at the handles failed (`share_look`), which seals where it
     /// changes the live table's kind, and a seal commits what is staged as
-    /// a commit does. A failure before the batch was committed dropped it,
-    /// and is this commit's answer; one after it, or with nothing staged,
-    /// is the next commit's (`Db::owe`), and this one goes on. Under a
-    /// failure the store keeps, a batch that could not be dropped is this
-    /// commit's to answer too; one the look committed is committed, which
+    /// a commit does. Nothing is dropped, since the store takes each write by
+    /// itself (`Atomicity::Write`): the failure is the next commit's
+    /// (`Db::owe`), and this one goes on. Under a failure the store keeps,
+    /// writes the look left staged are this commit's to answer; ones it
+    /// committed are committed, which
     /// is the answer, and the commit is over (`true`): the calls after it
     /// answer what is kept.
     #[inline(never)]
     pub(super) fn share_look_failed(&mut self, e: std::io::Error) -> Result<bool> {
-        if std::mem::take(&mut self.look_dropped) {
-            return Err(e);
-        }
         if self.lost.is_some() {
-            // Staged still where it could not be dropped (`rollback`).
             let mem = self.mem();
             if mem.shared.is_none() && mem.log_len() > mem.committed_log() {
                 return Err(e);
@@ -2848,10 +2852,8 @@ impl Db {
         Ok(false)
     }
 
-    /// A staged batch dropped: counted, and said to the look at the
-    /// handles, where its seal is what dropped it (`share_look_failed`).
-    pub(super) fn note_dropped(&mut self) {
-        self.look_dropped = true;
+    /// A staged batch dropped: counted.
+    pub(super) fn note_dropped(&self) {
         SealCounts::add(&self.shared.seal_counts.batches_dropped, 1);
     }
 
@@ -2902,6 +2904,18 @@ impl Db {
             // Of what the run holds, the commits before this one alone are to
             // be written, whoever writes them.
             d.w.0.out.let_go_past(d.kept_to);
+        }
+        if self.shared.shares {
+            // Each write of this store was seen as it was made
+            // (`Atomicity::Write`), and none is taken back: they are read on,
+            // and the failure is every later call's.
+            let e = if self.lost.is_some() {
+                e
+            } else {
+                self.keep(kept_answer(KEPT_RUN, &e))
+            };
+            self.run_takes_no_write();
+            return e;
         }
         let e = if self.lost.is_some() {
             e
@@ -3104,10 +3118,8 @@ impl Db {
     /// and is refused it. No commit makes such a batch durable, and no read
     /// but one under `Isolation::Dirty` sees it.
     ///
-    /// A store whose handles write its live table
-    /// (`Options::shared_writers`, or a table shared on demand) stages
-    /// nothing, and there is nothing for this to drop: each write is in
-    /// the table as it lands.
+    /// A store that takes each write by itself (`Atomicity::Write`) stages
+    /// nothing, and this drops nothing there.
     pub fn rollback(&mut self) -> crate::Result<()> {
         let _op = self.op();
         let pending = self.pending_err.take();
@@ -3176,6 +3188,12 @@ impl Db {
         if self.shared.forked.here() {
             return Ok(());
         }
+        // A store that takes each write by itself (`Atomicity::Write`) has
+        // no batch: what its writer's own table holds past the last commit
+        // was seen as it was made, is read on, and is the next commit's.
+        if self.opts.atomicity == Atomicity::Write {
+            return Ok(());
+        }
         let r = self.drop_staged_now();
         let mem = self.mem();
         let left = mem.shared.is_none() && mem.log_len() > mem.committed_log();
@@ -3190,20 +3208,14 @@ impl Db {
             return Ok(());
         }
         let mem = self.mem().clone();
-        if mem.shared.is_some() {
-            return Ok(());
-        }
         if mem.ordered {
             return self.drop_staged_run();
         }
         if mem.log_len() == mem.committed_log() {
             return Ok(());
         }
-        let over = self.in_place_at == (self.state().lives, mem.marks.count());
-        let again = over
-            || mem.outweighed(self.wkey.writing())
-                && !self.hole_stands(&mem)
-                && self.remade_is_gone();
+        let again =
+            mem.outweighed(self.wkey.writing()) && !self.hole_stands(&mem) && self.remade_is_gone();
         // A log that cannot be given room leaves the table as it was, for
         // the copy, whose refusal is the answer.
         if !again && self.drop_where_it_lies(&mem) {
@@ -3218,7 +3230,7 @@ impl Db {
         // dropped is (`rollback`).
         let mut fresh = match MemTable::new(self.opts.block_shape(&self.shared.table_pool)) {
             Ok(f) => f,
-            Err(_) if !over && self.drop_where_it_lies(&mem) => return Ok(()),
+            Err(_) if self.drop_where_it_lies(&mem) => return Ok(()),
             Err(e) => return Err(self.keep_lost(e)),
         };
         // The batch's table holds what the old one held: the top it was
@@ -3226,21 +3238,13 @@ impl Db {
         fresh
             .charge
             .set_room(mem.charge.top(), mem.charge.reserve());
-        fresh.from.store(
-            mem.from.load(AtomicOrdering::Relaxed),
-            AtomicOrdering::Relaxed,
-        );
         fresh
             .recs_bound
             .store(recs_bound(&self.opts), AtomicOrdering::Relaxed);
-        let bytes = if over {
-            self.remake_live(&fresh)
-        } else {
-            mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers)
-        };
+        let bytes = mem.copy_committed(self.wkey.writing(), &fresh, &self.r.shared.readers);
         let bytes = match bytes {
             Ok(bytes) => bytes,
-            Err(_) if !over && self.drop_where_it_lies(&mem) => return Ok(()),
+            Err(_) if self.drop_where_it_lies(&mem) => return Ok(()),
             Err(e) => return Err(self.keep_lost(e)),
         };
         // The writer's own tables and snapshot name the table that goes,
@@ -3329,109 +3333,6 @@ impl Db {
         }
         SealCounts::add(&self.shared.seal_counts.remakes_put_off, 1);
         false
-    }
-
-    /// The live table's committed writes made again in `fresh` from the
-    /// log, as an open's replay makes them, for a batch whose puts
-    /// overwrote committed values where they lay (`Options::put_in_place`):
-    /// the table holds no copy of what they overwrote. The log's files,
-    /// oldest first, and then the batches it holds unwritten
-    /// (`SyncPolicy::Explicit`), each frame at or past where the table
-    /// began (`MemTable::from`) applied, and `fresh` left marked committed
-    /// to its end. `Err` where the log does not reach the last commit.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn remake_live(&mut self, fresh: &MemTable) -> Result<usize> {
-        let from = fresh.from.load(AtomicOrdering::Relaxed);
-        let mut ids = Db::log_ids(&vault::names(&self.dir)?);
-        ids.retain(|&id| id <= self.wal_id);
-        let held = &self.wal.pending[self.wal.held_from..self.wal.batch_at];
-        let rd = &self.r.shared.readers;
-        let mut w = self.wkey.writing();
-        let mut bytes = 0usize;
-        let mut next = from;
-        let mut refused: Option<std::io::Error> = None;
-        {
-            let mut apply = |kind: u8, _: u64, k: &[u8], v: &[u8]| {
-                // A write's room first, as a replay makes it (`Db::open`):
-                // the first refusal kept and answered once the walk
-                // returns, with nothing applied past it.
-                if refused.is_some() {
-                    return;
-                }
-                let chunks = if kind == WAL_DEL {
-                    MemTable::DELETE_BYTES
-                } else {
-                    MemTable::append_bytes(v)
-                };
-                if let Err(e) = fresh.room(w.by_ref(), k.len(), chunks, rd) {
-                    refused = Some(e);
-                    return;
-                }
-                if kind == WAL_DEL {
-                    fresh.delete(w.by_ref(), fresh.hash(k), k, rd);
-                    bytes += k.len() + 16;
-                } else {
-                    fresh.append(w.by_ref(), fresh.hash(k), k, v, rd);
-                    bytes += k.len() + v.len();
-                }
-            };
-            // Under a cipher from the log's place at `from`, as an open's
-            // walk is: a store may hold covered holes before it.
-            let place = vault::under(&self.dir).and_then(|v| v.place_for(from));
-            for &id in &ids {
-                if place.is_some_and(|p| id < p.id) {
-                    continue;
-                }
-                let path = Db::wal_path(&self.dir, id);
-                next = Wal::replay(
-                    &path,
-                    id,
-                    next,
-                    from,
-                    true,
-                    place.filter(|p| p.id == id),
-                    None,
-                    &mut None,
-                    &Default::default(),
-                    &mut apply,
-                    |n, _| Ok(n),
-                )?
-                .0;
-            }
-            if !held.is_empty() {
-                let mut buf = wal_header(WAL_CHAINED).to_vec();
-                buf.extend_from_slice(held);
-                next = Wal::replay_frames(
-                    &buf,
-                    false,
-                    self.wal_id,
-                    next,
-                    from,
-                    true,
-                    &Default::default(),
-                    &mut apply,
-                    |n, _| Ok(n),
-                )?
-                .0;
-            }
-        }
-        if let Some(e) = refused {
-            return Err(e);
-        }
-        if next != self.wal.seq {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "put_in_place: a staged put overwrote a committed value where it lay, and \
-                     the log from where the live table began ({from}) reaches {next}, not the \
-                     last commit's {}; the store commits nothing more until it is reopened",
-                    self.wal.seq
-                ),
-            ));
-        }
-        fresh.commit(w);
-        Ok(bytes)
     }
 
     /// `max_key` counted again from what the store holds, after a batch
@@ -3596,7 +3497,7 @@ impl Db {
             let due = match self.opts.sync {
                 SyncPolicy::Always => true,
                 SyncPolicy::EveryN(n) => self.unsynced >= n,
-                SyncPolicy::Explicit => false,
+                SyncPolicy::Explicit | SyncPolicy::Unlogged => false,
             };
             if due
                 && (self.log_unsynced()
@@ -3769,7 +3670,7 @@ impl Db {
             // Whole pieces are the helper's to write, which on one processor
             // would write each in the way of a commit.
             let whole = self.opts.held_runs_whole
-                && self.opts.sync == SyncPolicy::Explicit
+                && self.opts.sync.by_hand()
                 && !memory_file
                 && self.opts.wal_hold_bytes >= 2 * HELD_RUN_PIECE
                 && crate::bytes::processors() > 1;
@@ -3907,7 +3808,7 @@ impl Db {
         let due = match self.r.opts.sync {
             SyncPolicy::Always => true,
             SyncPolicy::EveryN(n) => self.unsynced >= n,
-            SyncPolicy::Explicit => false,
+            SyncPolicy::Explicit | SyncPolicy::Unlogged => false,
         };
         if due {
             if after & RUN_LOGGED != 0 {

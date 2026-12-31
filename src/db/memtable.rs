@@ -1274,6 +1274,11 @@ pub(super) struct MemTable {
     /// a lookup there is a binary search, never a probe.
     pub(super) entries: Slab<MemEntry>,
     pub(super) ordered: bool,
+    /// Whether a put of the writer's asks where it goes before it goes into
+    /// this table (`Db::put_pinned`): a shared one, a run's, and any one
+    /// writer's table of a store that takes each write by itself
+    /// (`Options::table_of`). One test of the put into any other.
+    pub(super) put_asks: bool,
     /// The epoch the table was made at, before any state named it, where
     /// its maker says (`Db::fresh_table`), and zero where not: a snapshot
     /// whose end is short of it (`Slot::upto`) reaches nothing of the
@@ -1421,12 +1426,6 @@ pub(super) struct MemTable {
     /// A test's: an overwrite in place waits inside the record's lock while
     /// bit 0 stands (`Reader::hold_rewrites`); bit 1 says one is waiting there.
     pub(super) rewrite_hold: std::sync::atomic::AtomicU8,
-    /// The log's sequence where the table began: every record it holds
-    /// took a number at or past it, and every record the log took past it
-    /// is in it or staged. What a drop that cannot copy the table's
-    /// committed writes replays the log from (`Db::remake_live`).
-    /// Set by the writer before the table is published.
-    pub(super) from: AtomicU64,
     /// The table is full, and its owner freezes it at the next commit:
     /// set once, by whoever filled it -- a shared table's writer that met
     /// its cap (read by every put after it), and the one writer's append
@@ -3544,16 +3543,6 @@ impl ByteArena {
         // the lock that makes this thread the range's one writer, and
         // every reader of it copies it by atomic loads.
         unsafe { racy_copy_in(value.as_ptr(), p.add(w + CHUNK_HDR), value.len()) }
-    }
-
-    /// Writer: `value` over the value of the chunk at `off`, which is of
-    /// its length, while nothing else reads the table's values; the block
-    /// found as `overwrite_racy` finds it.
-    pub(super) fn overwrite(&self, _: Writing<'_>, off: usize, value: &[u8]) {
-        let (p, w) = self.block(off, CHUNK_HDR + value.len());
-        // SAFETY: inside the block, as `block` checked; the caller is the
-        // table's one writer, and no other thread reads its values.
-        unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), p.add(w + CHUNK_HDR), value.len()) }
     }
 
     /// Writer: `bytes` into a reserved range at `off`.
@@ -5833,6 +5822,7 @@ impl MemTable {
                 Slab::new(src(blocks::FOR_SLAB))
             },
             ordered: false,
+            put_asks: shared.is_some(),
             born: 0,
             after: 0,
             stream: false,
@@ -5866,7 +5856,6 @@ impl MemTable {
             unwritten: AtomicUsize::new(0),
             hole_bytes: AtomicUsize::new(0),
             bare_to: AtomicUsize::new(0),
-            from: AtomicU64::new(0),
             full: std::sync::atomic::AtomicBool::new(false),
             recs_bound: AtomicUsize::new(usize::MAX),
             retired: WriterOnly::new(Vec::new()),
@@ -6104,6 +6093,7 @@ impl MemTable {
             charge: charge.clone(),
             entries: Slab::new(src(blocks::FOR_SLAB)),
             ordered: true,
+            put_asks: true,
             born: 0,
             after: 0,
             stream: true,
@@ -6135,7 +6125,6 @@ impl MemTable {
             unwritten: AtomicUsize::new(0),
             hole_bytes: AtomicUsize::new(0),
             bare_to: AtomicUsize::new(0),
-            from: AtomicU64::new(0),
             full: std::sync::atomic::AtomicBool::new(false),
             recs_bound: AtomicUsize::new(usize::MAX),
             retired: WriterOnly::new(Vec::new()),
@@ -6177,6 +6166,10 @@ impl MemTable {
             return self.held_to(bound);
         }
         match self.shared.as_deref() {
+            // None of the entries to a snapshot that leaves the table out
+            // (`Reader::live_left_out`), the one bound a shared table's reads
+            // have.
+            Some(_) if bound == 0 => 0,
             Some(st) => self.len_claimed(st),
             None => self.entries.len().min(bound),
         }
@@ -6788,11 +6781,6 @@ impl MemTable {
     /// and five lookups of a block, and goes into the index at the slot
     /// where the probe for it found none (`index_insert_at`), where the
     /// insert walked the probe's slots again.
-    ///
-    /// Whether the put overwrote the key's value where it lies, which it
-    /// tries where `overwrite` says it may (`Options::put_in_place`,
-    /// `MemTable::overwrite`, `Db::put_pinned`), growing the table by its
-    /// log's entry alone.
     #[inline(always)]
     pub(super) fn put(
         &self,
@@ -6801,58 +6789,25 @@ impl MemTable {
         key: &[u8],
         value: &[u8],
         rd: &Readers,
-        overwrite: bool,
-    ) -> bool {
+    ) {
         assert!(!self.ordered, "a put never reaches an ordered memtable");
         let vacant = match self.probe_or_vacant(hash, key) {
             Ok(id) => {
                 let e = self.fat(id);
                 let head = e.chain_head();
-                if overwrite && self.overwrite(w.by_ref(), head, value) {
-                    self.log_write(w, id, false);
-                    return true;
-                }
                 let off = self.push_tomb_chunk(w.by_ref(), head, value);
                 e.head.store(off + 1, AtomicOrdering::Release);
                 #[cfg(test)]
                 super::dirty::look(super::dirty::At::HeadStored);
                 e.kept.store(TOMB_BELOW | 1, AtomicOrdering::Release);
                 self.log_write(w, id, false);
-                return false;
+                return;
             }
             Err(slot) => slot,
         };
         let id = self.new_put_entry(w.by_ref(), hash, key, value);
         self.index_insert_at(w.by_ref(), hash, id, vacant, rd);
         self.log_write(w, id, true);
-        false
-    }
-
-    /// Writer: `value` over the bytes of the chain's head at `head`, where
-    /// the head is a put's -- a value laid down in one reservation right
-    /// after the tombstone it is chained to (`push_tomb_chunk`), so that it
-    /// is the key's one live value and masks everything older -- and is
-    /// `value`'s length; false, with nothing written, otherwise. What a put
-    /// leaves is the same either way: the chain's one value, the new one,
-    /// over a tombstone. Sound only while no other thread reads the table's
-    /// values: no handle live (`Db::put_pinned`), and none of the engine's
-    /// threads that read a live table's values (`check_options`).
-    pub(super) fn overwrite(&self, w: Writing<'_>, head: u64, value: &[u8]) -> bool {
-        if head == NO_CHUNK || head < CHUNK_HDR as u64 {
-            return false;
-        }
-        // By the head's offset less the header, never the link's plus it:
-        // a key whose first write in the table was an append links to
-        // nothing (`NO_CHUNK`), and the sum overflows.
-        let c = self.vals.chunk(head as usize);
-        if c.len as usize != value.len() || head - CHUNK_HDR as u64 != c.prev {
-            return false;
-        }
-        if self.vals.chunk(c.prev as usize).len != TOMB_LEN {
-            return false;
-        }
-        self.vals.overwrite(w, head as usize, value);
-        true
     }
 
     /// End every value of `key` before this point: a tombstone chunk at the
@@ -9708,6 +9663,16 @@ impl MemTable {
 }
 
 impl MemTable {
+    /// Shared: whether no write has come to the table, and the table is open
+    /// to one (`Reader::leave_idle`, whose close a snapshot goes by). A write
+    /// that returned before this call claimed its entry before it, and the
+    /// claim and this load are of one word, so one found here is of a write
+    /// this call began beside, or before.
+    pub(super) fn unwritten(&self, st: &SharedTable) -> bool {
+        st.claimed.load(AtomicOrdering::SeqCst) == 0
+            && st.idle_tag.load(AtomicOrdering::Acquire) == 0
+    }
+
     /// Shared: whether the slab's length has reached every entry claimed,
     /// which it must have once every writer is out of the table; true of a
     /// table no writer shares.

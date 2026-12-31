@@ -125,8 +125,8 @@ fn a_count_the_stores_first_put_overtakes_counts_the_put_alone() {
     let mut db = super::Db::create(
         &d,
         super::Options {
-            sync: super::SyncPolicy::Explicit,
-            held_frames: false,
+            sync: super::SyncPolicy::Unlogged,
+            atomicity: super::Atomicity::Write,
             shared_writers: true,
             scan_block_cache: false,
             direct_ingest: false,
@@ -168,8 +168,8 @@ fn a_shared_table_is_asked_for_tombstones_until_it_is_settled() {
         let mut db = super::Db::create(
             &d,
             super::Options {
-                sync: super::SyncPolicy::Explicit,
-                held_frames: false,
+                sync: super::SyncPolicy::Unlogged,
+                atomicity: super::Atomicity::Write,
                 shared_writers: true,
                 scan_block_cache: false,
                 direct_ingest: false,
@@ -1212,9 +1212,9 @@ fn own_put_beside_a_claim(name: &str, scanned: bool) {
     let db = crate::db::Db::create(
         &dir,
         crate::Options {
+            atomicity: crate::Atomicity::Write,
             shared_writers: true,
-            sync: crate::SyncPolicy::Explicit,
-            held_frames: false,
+            sync: crate::SyncPolicy::Unlogged,
             scan_block_cache: false,
             upkeep: crate::db::Upkeep::Inline,
             direct_ingest: false,
@@ -1266,10 +1266,9 @@ fn own_put_beside_a_claim(name: &str, scanned: bool) {
 }
 
 /// A failure of the segment work that lands between a commit's own look
-/// for one and the seal its look at the handles makes: with a batch
-/// staged the seal drops it, and the commit answers the failure; with
-/// nothing staged nothing is lost, and the failure is the next commit's,
-/// a batch dropped before the look and answered then notwithstanding.
+/// for one and the seal its look at the handles makes: the store takes each
+/// write by itself, so the writes since the last commit stand, read as they
+/// were, and the failure is the next commit's to answer, once.
 #[test]
 fn a_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
     for (run, staged) in [(false, true), (false, false), (true, true), (true, false)] {
@@ -1278,22 +1277,18 @@ fn a_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
         let mut db = crate::db::Db::create(
             &dir,
             crate::Options {
-                share_on_write: true,
-                sync: crate::SyncPolicy::Explicit,
-                held_frames: false,
+                atomicity: crate::Atomicity::Write,
+                sync: crate::SyncPolicy::Unlogged,
                 direct_ingest: run,
                 ..Default::default()
             },
         )
         .unwrap();
-        db.append(b"k", b"rolled back");
-        db.rollback().unwrap();
         db.append(b"j", b"committed");
         db.commit().unwrap();
         assert_eq!(db.direct.is_some(), run, "premise");
         let r = db.reader().unwrap();
         assert!(!r.put(b"handle", b"v").unwrap(), "refused, and counted");
-        assert!(db.look_dropped, "premise: a drop before the look");
         if staged {
             db.append(b"k", b"x");
         }
@@ -1301,11 +1296,12 @@ fn a_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
         // Inside an operation, as the commit whose look it is.
         let op = db.op();
         let e = db.share_look().unwrap_err();
-        assert_eq!(db.share_look_failed(e).is_err(), staged);
+        assert!(!db.share_look_failed(e).unwrap(), "the commit goes on");
         drop(op);
-        assert_eq!(db.count(b"k").unwrap(), 0);
-        assert_eq!(db.commit().is_err(), !staged, "answered once");
+        assert_eq!(db.count(b"k").unwrap(), u64::from(staged));
+        assert!(db.commit().is_err(), "answered once");
         db.commit().unwrap();
+        assert_eq!(db.count(b"k").unwrap(), u64::from(staged));
         drop(r);
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -1325,9 +1321,8 @@ fn a_kept_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
         let mut db = crate::db::Db::create(
             &dir,
             crate::Options {
-                share_on_write: true,
-                sync: crate::SyncPolicy::Explicit,
-                held_frames: false,
+                atomicity: crate::Atomicity::Write,
+                sync: crate::SyncPolicy::Unlogged,
                 direct_ingest: run,
                 ..Default::default()
             },
@@ -1349,25 +1344,12 @@ fn a_kept_failure_met_by_the_look_is_this_commits_where_the_batch_went() {
         let got = db.share_look_failed(e);
         assert_eq!(got.is_err(), staged, "{what}");
         assert!(got.unwrap_or(true), "{what}: the commit is over");
-        if staged && !run {
-            // As a drop refused its fresh table leaves it.
-            let mem = db.r.mem();
-            mem.append(
-                db.wkey.writing(),
-                mem.hash(b"k"),
-                b"k",
-                b"x",
-                &db.r.shared.readers,
-            );
-            let e = db.answer_kept();
-            assert!(db.share_look_failed(e).is_err(), "{what}: staged still");
-        }
         drop(op);
         for _ in 0..2 {
             db.commit().expect_err("the kept failure");
         }
         assert_eq!(db.count(b"j").unwrap(), 1, "{what}");
-        assert_eq!(db.count(b"k").unwrap(), 0, "{what}");
+        assert_eq!(db.count(b"k").unwrap(), u64::from(staged), "{what}: seen");
         drop(r);
         drop(db);
         std::fs::remove_dir_all(&dir).unwrap();
@@ -2979,14 +2961,14 @@ fn a_wait_at_a_stripe_at_its_threads_end_goes_on() {
 /// the record stands, and its tag is the shorter's by a search over both.
 #[test]
 fn a_long_key_of_a_short_records_tag_is_asked_for_at_a_blocks_end() {
-    use crate::db::{Db, Options, SyncPolicy, Upkeep};
+    use crate::db::{Atomicity, Db, Options, SyncPolicy, Upkeep};
     let d = crate::scratch::path("long-tag");
     let _ = std::fs::remove_dir_all(&d);
     let mut db = Db::create(
         &d,
         Options {
-            sync: SyncPolicy::Explicit,
-            held_frames: false,
+            sync: SyncPolicy::Unlogged,
+            atomicity: Atomicity::Write,
             shared_writers: true,
             shared_table_bytes: 64 << 20,
             scan_block_cache: false,

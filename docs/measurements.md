@@ -97,12 +97,12 @@ log and syncs nothing, no cell is outside 0.84-1.13x.
 load,read,read-threaded,mixes,mixes-scrambled` at ten, a hundred and three
 hundred thousand keys, at `03a59d7`.
 
-### A held log that builds no frames
+### No log
 
-With `Options::held_frames` off a `sync` is a `flush`, and a drop loses what no
+Under `SyncPolicy::Unlogged` a `sync` is a `flush`, and a drop loses what no
 drain covered, which is the guarantee
 [FASTER](https://www.microsoft.com/en-us/research/project/faster/) gives
-(`supdb-heldnoframes`). The default builds frames.
+(`supdb-heldnoframes`). `Explicit` holds a log.
 
 - An update counts 597 instructions against 808 with frames and FASTER's 555.
   `point_ops supdb-held 100000 1 zipf 1` under callgrind toggled on
@@ -146,10 +146,9 @@ load itself does not resolve.
 
 ### A live table every handle writes
 
-With frames off, a handle's first write makes the writer's next commit install
-a shared table that every handle writes with no lock
-(`Options::share_on_write`), and a seal with no writing handle goes back to the
-one writer's table.
+Under `Atomicity::Write` a handle's first write, or a put of the writer's, makes
+the writer's next commit install a shared table that every handle writes with no
+lock, and a seal with no writing handle goes back to the one writer's table.
 
 - Against the one writer's table the threaded mixes read 1.4x to 9.5x on two and
   three threads, the read-modify-write mixes on one 2.3x to 4.1x, and A on one
@@ -1150,9 +1149,9 @@ every get to ask. With nothing before it (`--passes read-cold`, `--reps 10`, `6`
 and `4`) the held arm reads at 0.92 to 0.94 of FASTER's rate at a hundred thousand keys,
 0.81 to 0.85 at a million and 0.81 to 0.84 at three million.
 
-**The mixes.** A store that keeps no batch whole puts straight into the table
-every handle writes, over the value a key had where the two are of one length
-(`Options::put_in_place`). Beside the held arm, which keeps each batch, F reads
+**The mixes.** A store that takes each write by itself (`Atomicity::Write`) puts
+straight into the table every handle writes, over the value a key had where the
+two are of one length. Beside the held arm, which keeps each batch, F reads
 1.46 to 1.75 times at a hundred thousand keys and 1.09 to 1.19 at a million, and A
 1.13 to 1.28 and 0.98 to 1.23; B and C are not resolved. `pair.sh
 supdb-heldinplace supdb-heldnoframes SIZE --passes mixes,mixes-scrambled`,

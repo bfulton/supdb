@@ -1748,11 +1748,11 @@ fn a_read_while_a_cursor_rests_under_a_cipher_holds_what_it_reads() {
 /// The options of a store whose handles write (`Options::shared_writers`).
 fn shared() -> Options {
     Options {
-        sync: supdb::SyncPolicy::Explicit,
-        held_frames: false,
+        sync: supdb::SyncPolicy::Unlogged,
         scan_block_cache: false,
         upkeep: supdb::Upkeep::Inline,
         direct_ingest: false,
+        atomicity: supdb::Atomicity::Write,
         shared_writers: true,
         ..common::options()
     }

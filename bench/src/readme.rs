@@ -368,8 +368,8 @@ fn table(cells: &[Cell]) -> String {
             s,
             "\n\nAgainst FASTER nothing of Supdb's is durable until a `sync`, and each write is seen \
              by itself as it is made, as FASTER's is, where Supdb's other cells are of batches seen \
-             whole. Those {} cells are of a store that builds no log frames and writes a put over \
-             the value it replaces, by options its documentation hides",
+             whole. Those {} cells are of a store that keeps no log (`SyncPolicy::Unlogged`) and \
+             takes each write by itself (`Atomicity::Write`)",
             count(of_faster)
         );
         let handles = faster()
@@ -378,8 +378,7 @@ fn table(cells: &[Cell]) -> String {
         if handles > 0 {
             let _ = write!(
                 s,
-                "; {} of them are of threads that write through handles of their own, a mode the \
-                 crate marks as an experiment",
+                "; {} of them are of threads that write through handles of their own",
                 count(handles)
             );
         }
@@ -1772,12 +1771,10 @@ fn configured(cells: &[Cell]) -> Result<String, String> {
                  merging is left to the background threads (`Options::partition_on_flush` off)"
             }
             "supdb-heldinplace" => {
-                "against FASTER in memory: nothing is durable until a `sync` \
-                 (`SyncPolicy::Explicit`), a reader sees each write as it is made \
-                 (`Isolation::Dirty`), merging is left to the background threads, and two options \
-                 its documentation hides are moved: no log frames are built \
-                 (`Options::held_frames` off), and a put is written over a value of its length \
-                 (`Options::put_in_place`)"
+                "against FASTER in memory: no log is kept and nothing is durable until a `sync` \
+                 (`SyncPolicy::Unlogged`), each write is seen by itself as it is made \
+                 (`Atomicity::Write`), and merging is left to the background threads \
+                 (`Options::partition_on_flush` off)"
             }
             "supdb-heldpartinplace" => {
                 "against FASTER under a memory limit: the same, but for merging, which the flush \

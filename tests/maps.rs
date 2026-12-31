@@ -439,42 +439,6 @@ fn a_heavy_batch_whose_table_is_refused_is_dropped_where_it_lies() {
     }
 }
 
-/// A batch that wrote over committed values where they lay cannot be taken
-/// out where it lies, which would leave its bytes for theirs: refused its
-/// table, or a block of the copy, the failure is kept, and the store reads
-/// what was committed when it is opened again.
-#[test]
-fn a_batch_put_in_place_is_not_dropped_where_it_lies() {
-    for granted in 0..2 {
-        let d = common::scratch(&format!("drop-in-place-{granted}"));
-        let o = Options {
-            sync: supdb::SyncPolicy::Explicit,
-            put_in_place: true,
-            scan_block_cache: false,
-            upkeep: supdb::Upkeep::Inline,
-            ..opts()
-        };
-        let mut db = Db::create(&d, o.clone()).unwrap();
-        puts(&mut db, 512);
-        db.commit().unwrap();
-        db.sync().unwrap();
-        let want = all(&db);
-        db.put(b"key-000007", b"w");
-        assert!(db.puts_in_place() > 0, "premise: written over");
-        db.refuse_blocks(BlockSite::Any, granted, u64::MAX);
-        db.rollback().expect_err("no other way to drop it");
-        assert!(db.blocks_refused() > 0, "premise");
-        db.refuse_blocks(BlockSite::Any, 0, 0);
-        db.put(b"key-000008", b"next");
-        db.commit().expect_err("the failure is kept");
-        drop(db);
-        let db = Db::open(&d, o).unwrap();
-        assert_eq!(all(&db), want, "{granted}: reopened");
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
-    }
-}
-
 /// The drop of a batch with a write refused its block.
 #[test]
 fn a_refused_write_whose_drop_is_refused_keeps_the_failure() {
@@ -530,11 +494,11 @@ fn a_refused_fresh_table_fails_the_flush_and_freezes_nothing() {
 /// mapped on huge pages.
 fn shared_opts() -> Options {
     Options {
-        sync: supdb::SyncPolicy::Explicit,
-        held_frames: false,
+        sync: supdb::SyncPolicy::Unlogged,
         scan_block_cache: false,
         upkeep: supdb::Upkeep::Inline,
         direct_ingest: false,
+        atomicity: supdb::Atomicity::Write,
         shared_writers: true,
         ..common::options()
     }

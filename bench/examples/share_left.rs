@@ -1,7 +1,7 @@
 //! A store whose handles wrote and then stopped, scanned with no commit of
 //! the writer's: an arm's ordered load and its sync, a pass of puts through
 //! the threaded writers (`Engine::thread_writers`, which a store that shares
-//! on demand takes through handles that write, `Options::share_on_write`),
+//! on demand takes through handles that write, `Atomicity::Write`),
 //! the writers dropped, and then scan passes alone -- `size / 100` scans of
 //! a hundred entries from uniform starts each, the row's count at the rung
 //! -- with nothing written between them.
@@ -10,7 +10,7 @@
 //!
 //! `ARMS` is a comma-separated list, each arm a store of its own, made
 //! afresh every round, the arms run by turns with the order turned a place
-//! each round. `supdb-heldnoframes` shares on demand; `supdb-heldnoshare`
+//! each round. `supdb-heldinplace` shares on demand; `supdb-heldnoframes`
 //! takes the threads' puts through the one writer, so its scans are the
 //! block cache's after the same writes. Each round prints its passes'
 //! rates in thousands of scans a second and the arm's share counters
@@ -90,7 +90,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let arms: Vec<String> = args
         .get(1)
-        .map_or("supdb-heldnoframes,supdb-heldnoshare", |s| s.as_str())
+        .map_or("supdb-heldinplace,supdb-heldnoframes", |s| s.as_str())
         .split(',')
         .map(String::from)
         .collect();

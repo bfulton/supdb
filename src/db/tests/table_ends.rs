@@ -522,14 +522,6 @@ pub(super) fn replayed_into_several(
         let _op = db.op();
         assert!(!db.segs().is_empty(), "the filled tables sealed");
         assert!(!db.mem().is_empty(), "the last one is live");
-        assert_eq!(
-            db.segs()
-                .iter()
-                .filter_map(|s| Db::name_end_seq(&s.name))
-                .max(),
-            Some(db.mem().from.load(AtomicOrdering::Relaxed)),
-            "and begins where the segments end"
-        );
     }
     holds(&db, n, "sealed");
     db.crash();
@@ -574,9 +566,9 @@ fn a_grown_threshold_is_held_under_what_a_table_addresses() {
     // And the bytes a shared table is given by option, refused where its
     // records' offsets end.
     let shared = |bytes: usize| Options {
-        sync: crate::db::SyncPolicy::Explicit,
+        sync: crate::db::SyncPolicy::Unlogged,
+        atomicity: crate::db::Atomicity::Write,
         shared_writers: true,
-        held_frames: false,
         scan_block_cache: false,
         direct_ingest: false,
         upkeep: crate::db::Upkeep::Inline,

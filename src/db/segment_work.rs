@@ -2388,6 +2388,29 @@ pub(super) fn write_begins(word: &crate::sync::AtomicBool) -> WriteInFlight<'_> 
     WriteInFlight { word }
 }
 
+/// `write_begins` for the writer's own write of a shared table, which its
+/// operation pinned before the write knew the table was one: the word is set
+/// after the pin, and nothing the pin did orders it before the write's read of
+/// whether the table is closed. The one who closes the table for a snapshot
+/// (`Reader::still`) fences for both where the kernel lets it
+/// (`Readers::asym`): its barrier runs on this thread too, so either the word
+/// is seen by its read after, or the flag by this write's. Where the kernel
+/// does not, the store is sequentially consistent as the flag's and the reads
+/// are (`loom_models::the_writers_own_write_beside_a_snapshots_close`).
+#[inline(always)]
+pub(super) fn own_write_begins<'a>(
+    word: &'a crate::sync::AtomicBool,
+    rd: &Readers,
+) -> WriteInFlight<'a> {
+    if rd.asym {
+        word.store(true, AtomicOrdering::Release);
+        std::sync::atomic::compiler_fence(AtomicOrdering::SeqCst);
+    } else {
+        word.store(true, AtomicOrdering::SeqCst);
+    }
+    WriteInFlight { word }
+}
+
 /// The order a write made inside an operation of its handle's puts between
 /// its word and its read of whether the table is closed, where the pin that
 /// orders the two of any other write is older than either.

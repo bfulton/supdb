@@ -36,7 +36,7 @@ db.close()?;
 
 `Db::create` makes a new store and refuses a directory that holds one, which `Db::open` opens.
 
-The [usage guide](docs/rust.md) covers transactions, reader threads, snapshots, checkpoints, errors, and what each sync policy promises. A store can be [encrypted](docs/encryption.md).
+The [usage guide](docs/rust.md) covers transactions, reader threads, snapshots, checkpoints, errors, and the [durability and isolation](docs/rust.md#durability-and-isolation) a store can be opened with: a commit durable at once, every `n`th, or at a `sync`; and writes seen by the batch, or each by itself from any thread. A store can be [encrypted](docs/encryption.md).
 
 ## Status
 
@@ -51,7 +51,8 @@ Supdb is before 1.0, and is taken as a git dependency: it is not on crates.io. C
 Look elsewhere, or read [the design](docs/design.md) first:
 
 - For random writes into a store well past 10 GiB: every new byte is [written again](docs/design.md#amplification) as the store grows, more often the larger it is.
-- For many threads or several processes writing: a store has [one writer and one process](docs/design.md#the-data-model-and-the-api).
+- For several processes: [one has a store open](docs/rust.md#one-open-at-a-time) at a time.
+- For many threads writing batches: a store has [one writer](docs/design.md#the-data-model-and-the-api). Threads [write beside each other](docs/rust.md#writers-on-other-threads) only where each write is seen by itself and none is durable until a `sync`.
 - Where a restart must be quick: an open reads [every key section](docs/design.md#the-segment).
 - Where [disk space](docs/design.md#amplification) matters more than reads.
 - Where a store is several times the size of memory: point reads there are [about as fast as LMDB's](docs/measurements.md#beside-lmdb-and-rocksdb-at-four-times-the-bound), and a tenth slower on one thread.

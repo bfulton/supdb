@@ -44,7 +44,7 @@ Reader::unsealed_keys	-	introspection for tests and the suite: walks the memtabl
 Reader::levels	-	introspection for tests and the suite: the segments by level, once a call
 Reader::dir_prefetches	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Reader::options	-	the options a handle was opened with, no key
-Reader::reader	-	makes a handle, once a handle, the writer's refusal under Options::put_in_place before it
+Reader::reader	-	makes a handle, once a handle
 Db::cipher_counts	-	a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::cipher_mark	-	the mark a caller holds of a store under a cipher: two words the store keeps, read at no key, entry, block or step of an operation
 Db::create	-	makes a store, once a store
@@ -178,12 +178,12 @@ Db::copy_patches	-	main #30-#33: a test seam or a counter: reads or sets the sto
 Db::share_counts	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::share_populated	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
 Db::shares	-	main #30-#33: a test seam or a counter: reads or sets the store's bookkeeping, at no key, entry, block or step of an operation
-Db::writer	-	main #30: claims a handle that writes (Options::shared_writers, share_on_write), once a handle
-Reader::put	-	main #30: a write through a handle under the held log (Options::shared_writers, share_on_write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put
-Reader::append	-	main #30: a write through a handle under the held log (Options::shared_writers, share_on_write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put
-Reader::delete	-	main #30: a write through a handle under the held log (Options::shared_writers, share_on_write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put
+Db::writer	-	main #30: claims a handle that writes (Atomicity::Write), once a handle
+Reader::put	-	main #30: a write through a handle in a store that takes each write by itself (Atomicity::Write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put
+Reader::append	-	main #30: a write through a handle in a store that takes each write by itself (Atomicity::Write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put
+Reader::delete	-	main #30: a write through a handle in a store that takes each write by itself (Atomicity::Write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put
 Reader::rmw	shared_rmw,shared_rmw_resized,shared_rmw_appended
-Reader::put_if	-	a write on condition through a handle under the held log (Options::shared_writers, share_on_write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put, as Reader::put
+Reader::put_if	-	a write on condition through a handle in a store that takes each write by itself (Atomicity::Write), an operation on no probe of scripts/cost.sh: the gap, owed a probe beside the writer's own put, as Reader::put
 Reader::delete_if	-	the same write's delete, as Reader::delete
 Db::put_if	-	a write on condition: a look at the key's newest value (Reader::holds_newest), the gap, and Db::put's path past its pin, which work and land count through Db::put; no probe writes on condition
 Db::delete_if	-	the same write's delete: the same look, and Db::delete's path, which work counts

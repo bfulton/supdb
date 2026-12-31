@@ -606,9 +606,14 @@ pub(super) const ZGATE_Z: u8 = zselect::GATE_Z + 1;
 ///
 /// And the reads and scans the handle made over a store with pieces and no
 /// partition (`Options::adaptive_shape`, `Reader::merge_asked`).
+///
+/// And the count as it stood when the handle last asked for a table to write,
+/// by a write refused for want of one or by its claim: while the two are one
+/// the handle has yet to come back for it (`Shared::handle_waits`).
 #[repr(align(128))]
 pub(super) struct WriteCount {
     pub(super) count: AtomicU64,
+    pub(super) refused: AtomicU64,
     pub(super) writing: crate::sync::AtomicBool,
     pub(super) snapshot: std::sync::atomic::AtomicBool,
     pub(super) unshaped: AtomicU64,
@@ -618,6 +623,7 @@ impl WriteCount {
     pub(super) fn new() -> WriteCount {
         WriteCount {
             count: AtomicU64::new(0),
+            refused: AtomicU64::new(0),
             writing: crate::sync::AtomicBool::new(false),
             snapshot: std::sync::atomic::AtomicBool::new(false),
             unshaped: AtomicU64::new(0),
@@ -1179,9 +1185,8 @@ pub(super) struct Shared {
     /// its own apart (`Reader::mode_note`).
     pub(super) mode_scans: AtomicU64,
     pub(super) mode_points: AtomicU64,
-    /// Handles the caller made and still holds.
-    pub(super) live_handles: AtomicUsize,
-    /// Of those, the ones that have scanned: whom the forms are published
+    /// Of the handles the caller made and still holds, the ones that have
+    /// scanned: whom the forms are published
     /// for (`Reader::publishing`).
     pub(super) scan_handles: AtomicUsize,
     /// The caller's handles that keep block tables: the live ones less
@@ -3980,6 +3985,41 @@ impl Shared {
                 .wrapping_add(listed),
             !w.is_empty(),
         )
+    }
+
+    /// Whether a handle that is alive has asked for a table to write and not
+    /// yet come back for it (`WriteCount::refused`). The table a commit
+    /// installs for it is closed by no scan and left by no commit until a
+    /// write has come to it (`Reader::leave_idle`, `Db::share_look`): each
+    /// does so once it has found no handle writing twice, which short scans
+    /// and a writer that commits without rest have done before the handle
+    /// has made its write again, every time it asks.
+    pub(super) fn handle_waits(&self) -> bool {
+        let w = self.writer_slots.lock().unwrap_or_else(|e| e.into_inner());
+        w.iter().any(|&s| {
+            let c = &self.write_counts[s];
+            c.refused.load(AtomicOrdering::Acquire) == c.count.load(AtomicOrdering::Acquire)
+        })
+    }
+
+    /// The write in flight in `slot` waited out (`write_is_out`), by whoever
+    /// has closed the table it may have read open: a freeze, a snapshot.
+    /// `waits` is called once, where the wait outlasts a spin. A slot given
+    /// back, its handle dropped since the caller listed it, has none.
+    pub(super) fn write_out(&self, slot: usize, waits: impl Fn()) {
+        let (s, word) = (&self.readers.slots[slot], &self.write_counts[slot].writing);
+        let mut spins = 0u32;
+        while !write_is_out(s, word) {
+            spins += 1;
+            if spins < 64 {
+                std::hint::spin_loop();
+            } else {
+                if spins == 64 {
+                    waits();
+                }
+                std::thread::yield_now();
+            }
+        }
     }
 
     /// A job's writer told where its large arrays get their buffers, as

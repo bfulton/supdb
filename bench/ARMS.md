@@ -433,30 +433,28 @@ row from an ARM or macOS host has no `faster` cells.
 
 ## Supdb under FASTER's guarantee
 
-`supdb-heldinplace` is `supdb-ingest` opened under the one policy of the
-engine's that promises what FASTER does (`SyncPolicy::Explicit`) with its
-log building no frames (`Options::held_frames` off): a commit is in the
+`supdb-heldinplace` is `supdb-ingest` opened in the two modes that promise what
+FASTER does. No log is kept (`SyncPolicy::Unlogged`): a commit is in the
 memtable alone, the arm's `sync` is its drain as its sibling's is, and a
-process that is killed loses what it committed since. Its writes are seen one
-by one, as FASTER's are (`Options::put_in_place`): the writer reads each as it
-makes it, and a reader on a thread reads under `Isolation::Dirty`, with no
-commit between. No batch being kept, a put is written over the value it
-replaces where the two are of one length, and a commit shows nothing: it is the
-store's own upkeep, which the arm makes once in 64 puts, as often as FASTER's
-shim refreshes its session, and after each call that inserts. It is in the roster where `faster` is and in no
-other, the pair being what it is measured for.
+process that is killed loses what it committed since. Each write is whole by
+itself (`Atomicity::Write`): the writer reads each as it makes it, and so does a
+reader on a thread, with no commit between. No batch being kept, a put is
+written over the value it replaces where the two are of one length, and a commit
+shows nothing: it is the store's own upkeep, which the arm makes once in 64
+puts, as often as FASTER's shim refreshes its session, and after each call that
+inserts. It is in the roster where `faster` is and in no other, the pair being
+what it is measured for.
 
 `supdb-heldnoframes` is the arm that commits a batch whole under the same
-promise, and `supdb-held` is that with the frames the log holds, which the
-drain that covers them drops unwritten. Both promise more than FASTER, so no
-run sets either beside it, and both are kept for pricing.
+promise, and `supdb-held` is that with a log, held in the process, which the
+drain that covers it drops unwritten. Both promise more than FASTER, so no run
+sets either beside it, and both are kept for pricing.
 
-The live table of all three follows who writes it (`Options::share_on_write`,
-the engine's under this log): the one writer's, with the block cache, the upkeep
-thread and ordered ingest, until a thread's handle writes, or in
-`supdb-heldinplace` until the writer itself puts, and then one every handle writes
-at once with no lock between them, sized from the store's keys as FASTER's log
-is, until the handles have gone and the writer has left it. So in the `threads`
+The live table of `supdb-heldinplace` follows who writes it: the one writer's,
+with the block cache, the upkeep thread and ordered ingest, until a thread's
+handle writes or the writer itself puts, and then one every handle writes at
+once with no lock between them, sized from the store's keys as FASTER's log is,
+until the handles have gone and the writer has left it. So in the `threads`
 workloads its threads write through their own handles, as FASTER's sessions do,
 and in the loads and the scans it is the arm it was. The handles are claimed as
 handles that write, where the threads are given them and outside every clock
@@ -483,13 +481,12 @@ two read the same bytes of the device an operation in every read and mix,
 reads and mixes read 0.87x-1.24x, one repetition a sitting (the same with
 `10000000 --bound 1073741824 --ops-div 10 --passes load,read,read-threaded,mixes
 --reps 1`, and `--bound 1342177280`). Everywhere else FASTER's log grows inside
-the clock of the load that fills it, as supdb's table does. `supdb-heldnoshare`
-is `supdb-heldnoframes` with the table the one writer's whoever writes, its
-threads taking the writer in turn; and `supdb-heldsharedbig` is the arm whose
-every table is shared, with what a shared table refuses turned off for the
-store's life. `supdb-heldhandle` makes the arm's own updates a write at a time
-through such a handle, with no batch behind a commit, and never leaves the
-shared table. All three are for pricing.
+the clock of the load that fills it, as supdb's table does. In
+`supdb-heldnoframes` a thread's writes take the one writer in turn.
+`supdb-heldsharedbig` is the arm whose every table is shared, with what a shared
+table refuses turned off for the store's life, and `supdb-heldhandle` makes the
+arm's own updates through such a handle and never leaves the shared table. Both
+are for pricing.
 
 In `supdb-heldnoframes` a burst of its own writer's -- the lag sweep's -- is
 lent to the upkeep thread and never filed by a commit or waited for

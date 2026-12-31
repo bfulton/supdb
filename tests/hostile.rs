@@ -2590,11 +2590,11 @@ fn handle_refuses(key: &[u8], value: &[u8]) {
     let mut db = supdb::Db::create(
         &dir,
         supdb::Options {
-            sync: supdb::SyncPolicy::Explicit,
-            held_frames: false,
+            sync: supdb::SyncPolicy::Unlogged,
             scan_block_cache: false,
             upkeep: supdb::Upkeep::Inline,
             direct_ingest: false,
+            atomicity: supdb::Atomicity::Write,
             shared_writers: true,
             ..common::options()
         },

@@ -106,6 +106,8 @@
 #                     (`write_nests`): the mark is a store that no pin's
 #                     fence follows, so the write reads the table open
 #                     while the freeze reads the mark not yet there;
+#   own               the same mark of the writer's own write a release
+#                     (`own_write_begins`), its pin older than it as well;
 #   the look          the upkeep's look's store a release (`look_stands`):
 #                     the look reads the state before a publish's swap
 #                     while the publish reads the position before the look;
@@ -250,6 +252,7 @@ db::loom_models::what_is_handed_over_beside_a_close_is_freed_by_one_of_the_two
 db::loom_models::a_write_beside_a_close_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_beside_a_freeze_reads_it_closed_or_is_waited_for
 db::loom_models::a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for
+db::loom_models::the_writers_own_write_beside_a_snapshots_close
 db::loom_models::a_look_beside_a_publish_trims_what_it_read
 db::loom_models::a_stop_beside_an_error_that_waits_is_heard
 db::loom_models::a_commit_that_waits_beside_the_word_of_its_filing_is_woken_or_reads_it
@@ -729,6 +732,17 @@ red nests src/db.rs db::loom_models::a_write_inside_a_read_beside_a_freeze_reads
 }
 =>
 }
+EOF
+
+red own src/db.rs db::loom_models::the_writers_own_write_beside_a_snapshots_close \
+  "a write read the table open while the freeze found it out" <<'EOF'
+        word.store(true, AtomicOrdering::SeqCst);
+    }
+    WriteInFlight { word }
+=>
+        word.store(true, AtomicOrdering::Release);
+    }
+    WriteInFlight { word }
 EOF
 
 red mark src/db.rs db::loom_models::a_read_beside_a_dropped_batch_never_reads_its_chunk \

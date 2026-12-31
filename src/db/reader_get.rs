@@ -2328,7 +2328,9 @@ impl Reader {
 
     /// The read of `key` where the live table is a shared table of
     /// records, through the record's address: a shared table promises its
-    /// readers no isolation, so its reads honour no mark. A key with no
+    /// readers no isolation, so its reads honour no mark, and a snapshot
+    /// taken before its first write leaves it out whole
+    /// (`Reader::live_left_out`). A key with no
     /// record there is read below with the live table known not to hold
     /// it, and one the table holds an append of alone is read below the same
     /// way, its value there given last.
@@ -2340,6 +2342,9 @@ impl Reader {
         key: &[u8],
         mut f: F,
     ) -> Result<u64> {
+        if self.live_left_out() {
+            return self.read_below::<F, true>(st, key, true, None, f);
+        }
         let pre = self.fall_ask(st, key);
         let mut live_absent = false;
         let mut buf: LeanFrame = [std::mem::MaybeUninit::uninit(); LEAN_COPY];

@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use supdb::{Db, Options, SyncPolicy, Upkeep};
+use supdb::{Atomicity, Db, Options, SyncPolicy, Upkeep};
 
 mod common;
 use common::beside::Beside;
@@ -18,11 +18,11 @@ use common::{kv, scratch, vf, wait_for, Watchdog};
 /// that a test's writes fill it many times over.
 fn options(seal_bytes: usize) -> Options {
     Options {
-        sync: SyncPolicy::Explicit,
-        held_frames: false,
+        sync: SyncPolicy::Unlogged,
         scan_block_cache: false,
         upkeep: Upkeep::Inline,
         direct_ingest: false,
+        atomicity: Atomicity::Write,
         shared_writers: true,
         seal_bytes,
         seal_max_pct: 0,
@@ -1595,7 +1595,6 @@ fn a_put_made_while_its_key_is_read_is_no_value_of_the_read() {
             &d,
             Options {
                 shared_writers: !cache,
-                share_on_write: cache,
                 scan_block_cache: cache,
                 ..options(64 << 20)
             },
@@ -1738,8 +1737,8 @@ const KEY_READS: &[(&str, KeyRead)] = &[
             r.scan_prefix(k, usize::MAX, kv(f)).unwrap();
         })]
     }),
-    // A snapshot isolates none of its reads from the writes of a table still
-    // shared (`Options::shared_writers`): each answers one state.
+    // Each read of a snapshot answers one state; that they are all of one
+    // moment is `tests/share.rs`'s to hold.
     ("snapshot", |r, k| {
         r.snapshot();
         let got = vec![
@@ -2483,7 +2482,7 @@ fn a_handle_writes_only_where_the_store_shares_its_table() {
     .unwrap();
     let r = db.reader().unwrap();
     let e = r.put(b"k", b"v").unwrap_err().to_string();
-    assert!(e.contains("held_frames off"), "what is missing: {e}");
+    assert!(e.contains("Atomicity::Write"), "what is missing: {e}");
     drop(r);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
@@ -2614,7 +2613,7 @@ fn a_write_through_a_handle_whose_store_has_ended_is_refused() {
 }
 
 /// And where the live table at the end is the one writer's, which answers a
-/// handle's write by asking for a commit (`Options::share_on_write`).
+/// handle's write by asking for a commit (`Atomicity::Write`).
 #[test]
 fn a_write_past_the_end_of_a_store_that_shares_on_demand_is_refused() {
     for end in [End::Close, End::Drop, End::Crash] {
@@ -2623,7 +2622,6 @@ fn a_write_past_the_end_of_a_store_that_shares_on_demand_is_refused() {
             &d,
             Options {
                 shared_writers: false,
-                share_on_write: true,
                 ..options(256 << 10)
             },
         )
@@ -2735,8 +2733,11 @@ fn a_freeze_waits_out_a_write_made_past_a_snapshot_let_go_inside_an_operation() 
         db.flush().unwrap();
         let r = db.reader().unwrap();
         assert!(r.put(b"a", b"0").unwrap());
-        assert!(r.put(b"held", b"before").unwrap());
         r.snapshot();
+        // The table the snapshot closed replaced, and the key put in the one
+        // the write goes to, for it to overwrite there.
+        db.commit().unwrap();
+        db.put(b"held", b"before");
         // The put is held by the store's seam and the rmw at its overwrite.
         let rmw = matches!(how, LetGo::CursorRmw);
         let gate = db.reader().unwrap();
@@ -2874,12 +2875,11 @@ fn a_put_refused_under_a_cursor_lands_once_the_writer_has_committed() {
         &d,
         Options {
             shared_writers: false,
-            share_on_write: true,
             ..options(256 << 10)
         },
     )
     .unwrap();
-    db.put(b"a", b"1");
+    db.append(b"a", b"1");
     db.commit().unwrap();
     let r = db.reader().unwrap();
     let mut c = r.cursor(b"", usize::MAX);
@@ -3055,12 +3055,12 @@ fn a_close_waits_out_the_first_write_of_an_empty_table() {
 /// Handles that take a snapshot and let it go between their writes lose no
 /// write to a freeze that passed over their snapshots' pins: two threads
 /// each put keys of their own, a snapshot held and released before every
-/// put, while a third commits without rest, under a table small enough to
-/// freeze many times; every put that answered reads back.
+/// put, while a third commits without rest. A snapshot closes the table that
+/// the put before it wrote, so the store freezes one for every put or two;
+/// every put that answered reads back.
 #[test]
 fn writes_between_snapshots_are_lost_to_no_freeze_that_passed_them() {
-    const EACH: usize = 40_000;
-    // A hundred bytes a value, so that the table fills a dozen times.
+    const EACH: usize = 4_000;
     let wide = |t: usize, i: usize| format!("{t}-{i}-{:f<92}", "").into_bytes();
     let _w = Watchdog::arm("the snapshots' writers waited a minute: a freeze never let go");
     let d = scratch("snapshots-between-writes");
@@ -3108,7 +3108,7 @@ fn writes_between_snapshots_are_lost_to_no_freeze_that_passed_them() {
     // they have (the threads' test above).
     db.settle().unwrap();
     assert!(
-        db.seal_waits().joins >= seals0 + 30,
+        db.seal_waits().joins >= seals0 + EACH as u64 / 2,
         "the premise: the table froze {} times beside the writes, too few",
         db.seal_waits().joins - seals0
     );

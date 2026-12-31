@@ -628,7 +628,7 @@ impl Db {
             let shared = std::sync::Arc::new(Shared {
                 state: crate::sync::AtomicPtr::new(Box::into_raw(Box::new(state))),
                 pager: held.as_ref().map(|h| h.vault().pager().clone()),
-                readers: Readers::new(opts.asym_pins),
+                readers: Readers::new(opts.sweep_fences()),
                 retired: RetireList::of_states(),
                 raw_ahead: std::sync::atomic::AtomicBool::new(raw_ahead_on(data_bytes)),
                 advice: std::sync::atomic::AtomicU8::new(if starts_random {
@@ -777,7 +777,6 @@ impl Db {
                 scans_far_at: AtomicU64::new(u64::MAX),
                 mode_scans: AtomicU64::new(0),
                 mode_points: AtomicU64::new(0),
-                live_handles: AtomicUsize::new(0),
                 scan_handles: AtomicUsize::new(0),
                 table_handles: AtomicUsize::new(0),
                 shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
@@ -1052,8 +1051,6 @@ impl Db {
                 mem_bytes: 0,
                 filled_slots: 0,
                 open_replayed: [0; 2],
-                puts_in_place: 0,
-                in_place_at: (u64::MAX, u64::MAX),
                 remade_at: 0,
                 run_seed: None,
                 trim_at_close,
@@ -1071,7 +1068,6 @@ impl Db {
                 share_seen: 0,
                 share_wrote: false,
                 share_puts: [false; 2],
-                look_dropped: false,
                 max_key_stale: false,
                 max_key_high: false,
                 max_key_below: Vec::new(),
@@ -2412,7 +2408,7 @@ impl Db {
         // the shared table from the start (below).
         // Before the segments are opened: the open's first table reads no
         // merge's keys, and the tables after it read them.
-        let replay_table = |from: u64| {
+        let replay_table = || {
             let mem = opts.table_of(
                 false,
                 &block_pool,
@@ -2421,12 +2417,11 @@ impl Db {
                 &AtomicU64::new(0),
                 platform,
             )?;
-            mem.from.store(from, AtomicOrdering::Relaxed);
             mem.recs_bound
                 .store(recs_bound(&opts), AtomicOrdering::Relaxed);
             std::io::Result::Ok(mem)
         };
-        let mut mem = replay_table(sealed)?;
+        let mut mem = replay_table()?;
         // The tables the replay filled before the one it goes on in, each
         // with the sequence its records end below. The logs hold what every
         // table that stood at the crash held, the frozen ones beside the
@@ -2530,7 +2525,7 @@ impl Db {
                         // segment ends at a batch's end, where the next
                         // open's replay begins.
                         if !mem.takes(wkey.writing(), batch_bytes.get()) && !mem.is_empty() {
-                            match replay_table(seq) {
+                            match replay_table() {
                                 Ok(next) => {
                                     mem.commit(wkey.writing());
                                     filled.push((std::mem::replace(&mut mem, next), seq));
@@ -2701,18 +2696,7 @@ impl Db {
         // after. The builder ahead of the reader found it missing, reading
         // a reopened store at its watermark.
         mem.commit(wkey.writing());
-        // A table the replay laid nothing in begins where the walk ended:
-        // numbers a run holds and no frame does are behind it.
-        if mem.is_empty() {
-            mem.from.store(from, AtomicOrdering::Relaxed);
-        }
-        // Where the table is to be made again from the log
-        // (`Db::remake_live`) and the numbers of a run stand among what the
-        // replay laid into it, it is sealed as well: the log alone does not
-        // reach over a run's numbers, and a table begun after it asks
-        // nothing of them.
-        let seal_replayed =
-            (opts.shared_writers || opts.put_in_place && !covs.is_empty()) && !mem.is_empty();
+        let seal_replayed = opts.shared_writers && !mem.is_empty();
         let mem = if opts.shared_writers && mem.is_empty() {
             opts.live_table(
                 &block_pool,
@@ -3248,7 +3232,6 @@ impl Db {
             scans_far_at: AtomicU64::new(u64::MAX),
             mode_scans: AtomicU64::new(0),
             mode_points: AtomicU64::new(0),
-            live_handles: AtomicUsize::new(0),
             scan_handles: AtomicUsize::new(0),
             table_handles: AtomicUsize::new(0),
             shared_cap: AtomicUsize::new(opts.shared_cap(opts.seal_bytes)),
@@ -3524,8 +3507,6 @@ impl Db {
             mem_bytes,
             filled_slots: 0,
             open_replayed: [replay_log_bytes, (filled_bytes + mem_bytes) as u64],
-            puts_in_place: 0,
-            in_place_at: (u64::MAX, u64::MAX),
             remade_at: 0,
             run_seed: None,
             trim_at_close,
@@ -3543,7 +3524,6 @@ impl Db {
             share_seen: 0,
             share_wrote: false,
             share_puts: [false; 2],
-            look_dropped: false,
             max_key_stale: false,
             max_key_high: false,
             max_key_below: Vec::new(),

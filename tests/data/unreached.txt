@@ -179,7 +179,6 @@ src/db.rs	impl PieceWriter::fn put_encoded	10	untested
 src/db.rs	impl Db::fn drop_staged_run	9	untested
 src/db.rs	impl MemTable::fn stream_read_contig	9	untested
 src/db.rs	fn compact_run	8	untested
-src/db.rs	impl Db::fn remake_live	8	untested
 src/db.rs	impl DrainSteps::fn report	8	untested
 src/db.rs	impl Maint::fn z_join_asks	8	untested
 src/db.rs	impl Maint::fn z_redrop_look	8	untested

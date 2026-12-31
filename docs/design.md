@@ -86,7 +86,8 @@ segments.
 **Isolation.** Writes are serial: there is one `Db`, and a `Txn` borrows it
 exclusively, so no two transactions that write overlap. The `Db` reads its
 own staged writes. `Db::reader` makes a handle for another thread, whose
-isolation is one of three:
+isolation is one of three. In a store of batches (`Atomicity::Batch`, the
+default):
 
 | `Isolation` | what a read sees | in standard terms |
 |---|---|---|
@@ -94,19 +95,26 @@ isolation is one of three:
 | `Snapshot` | the store as of `Reader::snapshot`, until `Reader::release` | snapshot isolation; a prefix of the commit order, so a read-only transaction over it is serializable, and may be stale |
 | `Dirty` | the writer's staged batch as well, which may yet be rolled back | read uncommitted |
 
+A store opened with `Atomicity::Write` has no batches. Each write is whole by
+itself and takes effect at one moment of its call, whichever handle makes it, so
+one key's reads and writes are linearizable beside any number of writers. A scan
+reads each key at a moment of its own. A snapshot is of one moment for every key.
+
 **Durability.** After a power cut the store holds a prefix of the commit order,
 each batch whole, and the policy says how much of it. A process's death alone
-takes a returned commit under `Explicit` only.
+takes a returned commit under `Explicit` and `Unlogged` only.
 
 | `SyncPolicy` | of the commits that returned | another handle reads a batch |
 |---|---|---|
 | `Always`, the default | all | once its sync has returned |
 | `EveryN(n)` | all but the last `n - 1` at most | from its commit, or once its sync has returned where it makes one |
 | `Explicit` | all up to the last `sync`, `flush` or `close` | from its commit, durable or not |
+| `Unlogged` | the same, and a `sync` is a `flush` | the same |
 
-An experiment that no documented option opens lets handles write beside the
-writer (`Reader::put`). Such a write is read as it lands and is part of no
-batch, so neither these levels nor `rollback` hold.
+Under `Atomicity::Write`, which `Unlogged` alone takes, read a write for a commit:
+a crash leaves every write that had returned by some moment, the last `sync`,
+`flush` or `close` or a later one, and none begun after it. [The guide's
+tables](rust.md#durability-and-isolation) say which mode is for what.
 
 **Limits.** A key is at most 65,535 bytes (`MAX_KEY_LEN`), and a value is a
 little under 4 GiB (`MAX_VALUE_LEN`); a longer one is refused by its `commit`.

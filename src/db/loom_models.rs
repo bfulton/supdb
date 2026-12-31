@@ -1007,33 +1007,54 @@ fn a_write_beside_a_close_reads_it_closed_or_is_waited_for() {
 /// end of the run.
 #[test]
 fn a_write_beside_a_freeze_reads_it_closed_or_is_waited_for() {
-    write_beside_a_freeze(false);
+    write_beside_a_freeze(Written::ByAHandle);
 }
 
 /// The same of a write made inside an operation of its handle's, whose pin
 /// is older than its word and orders nothing of it (`write_nests`).
 #[test]
 fn a_write_inside_a_read_beside_a_freeze_reads_it_closed_or_is_waited_for() {
-    write_beside_a_freeze(true);
+    write_beside_a_freeze(Written::InsideARead);
+}
+
+/// The same of the writer's own write beside a snapshot's close
+/// (`Reader::still`), whose operation pinned before the write knew its table
+/// was a shared one (`own_write_begins`).
+#[test]
+fn the_writers_own_write_beside_a_snapshots_close() {
+    write_beside_a_freeze(Written::ByTheWriter);
 }
 
 #[cfg(test)]
-fn write_beside_a_freeze(inside: bool) {
+#[derive(Clone, Copy, PartialEq)]
+enum Written {
+    ByAHandle,
+    InsideARead,
+    ByTheWriter,
+}
+
+#[cfg(test)]
+fn write_beside_a_freeze(by: Written) {
     model(3, move || {
         let rd = Arc::new(Readers::with_slots(false, 1));
         let closed = Arc::new(AtomicBool::new(false));
         let word = Arc::new(AtomicBool::new(false));
         let slot = rd.claim_in(0..1).expect("a slot");
-        if inside {
+        if by != Written::ByAHandle {
             rd.pin(slot);
         }
         let (r, c, w) = (rd.clone(), closed.clone(), word.clone());
         let writer = loom::thread::spawn(move || {
-            std::mem::forget(write_begins(&w));
-            if inside {
-                write_nests();
-            } else {
-                r.pin(slot);
+            match by {
+                Written::ByAHandle => {
+                    std::mem::forget(write_begins(&w));
+                    r.pin(slot);
+                }
+                Written::InsideARead => {
+                    std::mem::forget(write_begins(&w));
+                    write_nests();
+                }
+                Written::ByTheWriter => std::mem::forget(own_write_begins(&w, &r)),
             }
             !write_reads_closed(&c)
         });

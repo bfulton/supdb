@@ -16068,7 +16068,7 @@ mod tests {
         assert!(Passes::all().threads_held && !Passes::paired().threads_held);
         for (arm, in_a_row) in [
             ("supdb-heldinplace", true),
-            ("supdb-heldnoshare", true),
+            ("supdb-heldnoframes", true),
             ("supdb", false),
             ("supdb-ingest", false),
             ("lmdb", false),

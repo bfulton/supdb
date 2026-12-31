@@ -136,14 +136,15 @@ nothing staged after, and keeps what a rollback drops while it is under way.
   system tells late; the open after it goes on.
 - `Options::sync` says when a commit is durable. `Always`, the default, has
   synced it when the call returns. `EveryN(n)` syncs once in `n` commits, so
-  a machine's crash takes at most the last `n - 1` that returned. `Explicit`
-  promises nothing until `sync`, `flush` or `close`, and a crash of the process
-  takes what came after the last of those too. Under each, what a crash leaves
-  is a prefix of the commits, every one whole.
+  a machine's crash takes at most the last `n - 1` that returned. `Explicit` and
+  `Unlogged` promise nothing until `sync`, `flush` or `close`, and a crash of the
+  process takes what came after the last of those too. Under each, what a crash
+  leaves is a prefix of the commits, every one whole. [Which to
+  open](#durability-and-isolation) is below.
 - Under a policy that syncs at the commit, no other handle reads a batch
   until its sync has returned. Between the syncs of `EveryN`, and under
-  `Explicit`, a handle reads a batch from its commit.
-- Under `EveryN` and `Explicit` a run of ordered appends keeps its records in
+  `Explicit` and `Unlogged`, a handle reads a batch from its commit.
+- Under every policy but `Always` a run of ordered appends keeps its records in
   memory until the device has taken them, so that no read depends on a page
   the device may yet refuse: a few megabytes where the device keeps up with
   the writer, and at most what a table holds before it is sealed, for each run
@@ -154,6 +155,38 @@ nothing staged after, and keeps what a rollback drops while it is under way.
   scattered over the whole key range rewrite the whole store. With
   `Options::partition_on_flush` off it writes the new data alone and leaves the
   rest to a merge in the background.
+
+### Durability and isolation
+
+Two options say what a store promises, and a handle says what it reads. The
+defaults promise the most.
+
+`Options::sync` is when a commit is durable:
+
+| `SyncPolicy` | a killed process loses | a power cut loses | for |
+|---|---|---|---|
+| `Always`, the default | nothing | nothing | data with no other copy |
+| `EveryN(n)` | nothing | the last `n - 1` commits at most | a device whose syncs bound the writer |
+| `Explicit` | commits since the last `sync`, `flush` or `close` | the same | a program with its own points to be durable at, which are cheap here: a `sync` writes a log |
+| `Unlogged` | the same, and so does a `Db` dropped without `close` | the same | data that can be made again: no commit pays for a log, and a `sync` costs a `flush` |
+
+`Options::atomicity` is what is seen, and kept by a crash, as a whole:
+
+| `Atomicity` | what is whole | who writes | `rollback` | a `Txn`'s commit |
+|---|---|---|---|---|
+| `Batch`, the default | a commit's writes together | the `Db` | drops what is staged | lands whole |
+| `Write` | each write by itself, seen by every read from when its call returns | [any handle, on its own thread](#writers-on-other-threads) | drops nothing | lands write by write |
+
+`Write` is taken with `SyncPolicy::Unlogged` alone, and an open under any other
+policy is refused (`ErrorKind::Unsupported`).
+
+`Reader::set_isolation` is what a handle reads:
+
+| `Isolation` | under `Batch` | under `Write` |
+|---|---|---|
+| `Latest`, the default | every commit before the read, and none of a batch in the making | every write before the read; a scan reads each key as it comes to it |
+| `Snapshot` | the last commit before `Reader::snapshot`, until `release` | every write before `Reader::snapshot`, until `release` |
+| `Dirty` | the writer's staged batch too | as `Latest` |
 
 ### Damage
 
@@ -425,6 +458,54 @@ fn beside() -> supdb::Result<()> {
     Ok(())
 }
 ```
+
+## Writers on other threads
+
+A store opened with `Atomicity::Write` takes writes from any thread, each through
+a handle of its own, with no lock between them. `Reader::put`, `append` and
+`delete` write; `put_if` and `delete_if` write where a key's newest value is
+the one expected; and `rmw` puts a value and hands over the ones it replaced.
+Each is whole, and every read sees it from when it returns.
+
+The `Db` is still held by one thread at a time, and does what no handle can:
+`sync`, `flush`, `close` and `commit`. A `commit` there shows nothing new. It
+makes room, and a handle's write answers `Ok(false)`, with nothing written, where
+it waits for that: the table is full, or a snapshot has closed it.
+
+```rust,no_run
+use std::sync::Mutex;
+use supdb::{Atomicity, Db, Options, SyncPolicy};
+
+fn from_four_threads() -> supdb::Result<()> {
+    let options = Options {
+        sync: SyncPolicy::Unlogged,
+        atomicity: Atomicity::Write,
+        ..Options::default()
+    };
+    let db = Mutex::new(Db::create(std::path::Path::new("./cache"), options)?);
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            let mine = db.lock().unwrap().writer().unwrap();   // a handle that writes
+            let db = &db;
+            s.spawn(move || {
+                for i in 0..100_000 {
+                    let key = format!("{t}:{i}");
+                    while !mine.put(key.as_bytes(), b"seen at once").unwrap() {
+                        db.lock().unwrap().commit().unwrap();   // room, and again
+                    }
+                }
+            });
+        }
+    });
+    db.into_inner().unwrap().close()    // and durable
+}
+```
+
+A snapshot there closes the table that every handle writes, where a write has
+come to it. That costs the store a seal and has the handles' next writes wait for
+a commit, so a program that takes one for every read has the wrong mode. Scans
+cost more too while threads write: the blocks that make a short scan cheap are of
+tables nothing writes, and stand down until the writes have stopped.
 
 ## Checkpoints
 

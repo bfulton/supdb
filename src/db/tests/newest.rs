@@ -28,9 +28,9 @@ fn formed(zpages: ZPages) -> Options {
 
 fn shared() -> Options {
     Options {
+        atomicity: Atomicity::Write,
         shared_writers: true,
-        sync: SyncPolicy::Explicit,
-        held_frames: false,
+        sync: SyncPolicy::Unlogged,
         scan_block_cache: false,
         upkeep: Upkeep::Inline,
         ..formed(ZPages::Off)

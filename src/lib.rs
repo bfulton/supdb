@@ -228,7 +228,7 @@ pub use db::vault::{
 pub use db::OneCounts;
 #[cfg(not(target_family = "wasm"))]
 pub use db::{
-    BackgroundIo, CondWrite, Cursor, Db, Encryption, Isolation, KeyCheck, Options, Page,
+    Atomicity, BackgroundIo, CondWrite, Cursor, Db, Encryption, Isolation, KeyCheck, Options, Page,
     ReadAdvice, Reader, ReaderStats, SegmentOptions, SegmentWrite, SegmentWriter, Stats,
     SyncPolicy, Txn, Upkeep, ZHeat, ZPages, ZStride, MAX_KEY_LEN, MAX_VALUE_LEN,
     MERGE_AHEAD_WINDOW, STORE_FORMAT, STORE_FORMAT_OLDEST,

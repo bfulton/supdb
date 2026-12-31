@@ -9083,10 +9083,9 @@ fn a_store_checked_at_first_read_returns_to_the_plain_mapping_once_verified() {
 fn a_store_that_shares_its_live_table_returns_its_segments_to_the_plain_mapping() {
     let (d, o) = first_read_store("first-read-shares");
     let o = Options {
-        share_on_write: true,
+        atomicity: supdb::Atomicity::Write,
         // Sharing is a held log's with no frames.
-        sync: supdb::SyncPolicy::Explicit,
-        held_frames: false,
+        sync: supdb::SyncPolicy::Unlogged,
         adaptive_shape: false,
         scan_block_cache: true,
         // The upkeep on a thread of its own, outside the writer's calls.
@@ -16996,8 +16995,7 @@ fn owed_store(name: &str, away: bool) -> (PathBuf, Options, Db) {
     let (order, key, val) = (owed_order(), owed_key, owed_val);
     let d = scratch(name);
     let o = Options {
-        sync: supdb::SyncPolicy::Explicit,
-        held_frames: false,
+        sync: supdb::SyncPolicy::Unlogged,
         partition_on_flush: false,
         seal_bytes: 64 << 10,
         // No merge of the seals' own: the first flush's is the one.
@@ -17086,8 +17084,7 @@ fn a_drain_owes_until_the_last_merge_in_flight_lands() {
     let mut db = Db::create(
         &d,
         Options {
-            sync: supdb::SyncPolicy::Explicit,
-            held_frames: false,
+            sync: supdb::SyncPolicy::Unlogged,
             partition_on_flush: false,
             seal_bytes: 16 << 10,
             partition_bytes: Some(8 << 10),
@@ -24818,7 +24815,7 @@ fn a_landing_asks_no_trim_where_the_room_holds_the_tables() {
     assert_eq!(stated, 0, "a stated memory's room asked {stated} trims");
 }
 
-/// A live table the handles write (`Options::share_on_write`) counts
+/// A live table the handles write (`Atomicity::Write`) counts
 /// nothing toward the writer's bytes, and is sealed by the room all the
 /// same: under a top its blocks pass and a threshold it never reaches, the
 /// writer's commits seal it at the top, each such seal the room's.
@@ -24834,10 +24831,9 @@ fn a_small_room_seals_a_table_the_handles_write() {
             seal_bytes: 256 << 20,
             seal_max_pct: 0,
             zpages_inject: Some(inject),
-            share_on_write: true,
+            atomicity: supdb::Atomicity::Write,
             // Sharing is a held log's with no frames.
-            sync: supdb::SyncPolicy::Explicit,
-            held_frames: false,
+            sync: supdb::SyncPolicy::Unlogged,
             adaptive_shape: false,
             ..common::machine_options()
         },
@@ -28689,9 +28685,8 @@ fn scans_that_meet_their_blocks_once_keep_no_forms_under(upkeep: supdb::Upkeep, 
     let d = scratch(&format!("forms-off-unreused-{upkeep:?}-{shares}"));
     let mut own = common::options();
     if shares {
-        own.sync = supdb::SyncPolicy::Explicit;
-        own.held_frames = false;
-        own.share_on_write = true;
+        own.sync = supdb::SyncPolicy::Unlogged;
+        own.atomicity = supdb::Atomicity::Write;
     }
     let mut db = Db::create(
         &d,
@@ -28796,8 +28791,10 @@ fn scans_that_meet_their_blocks_once_keep_no_forms_under(upkeep: supdb::Upkeep, 
     // neither the writer nor the handle gives them up while it lives.
     let h = db.reader().unwrap();
     if shares {
-        // Refused, and asks the next commit for a shared table.
-        assert!(!h.put(&key(1), b"never").unwrap());
+        // One that writes, into the shared table the writer's puts have
+        // asked for.
+        assert!(h.put(&key(1), b"handle").unwrap());
+        want.insert(key(1), "handle".into());
     }
     let before = db.forms_off_counts();
     write(&mut db, &mut want, &mut next);
@@ -30102,22 +30099,20 @@ fn a_landing_leaves_its_pieces_bounds_where_no_table_stands_to_read_them() {
     }
 }
 
-/// A read of several walks under `Isolation::Dirty` keeps every key
-/// committed before it began, where the last write before it was a put made
-/// in place (`Options::put_in_place`) over the oldest value of the live
-/// table and its callback writes to the store.
+/// A read of several walks in a store that takes each write by itself
+/// (`Atomicity::Write`) keeps every key written before it began, where the
+/// last write before it was a put made in place over the oldest value of the
+/// live table and its callback writes to the store.
 #[test]
-fn a_dirty_read_after_a_put_in_place_keeps_the_keys_put_before_it() {
+fn a_read_after_a_put_in_place_keeps_the_keys_put_before_it() {
     const N: u32 = 3000;
     let key = |i: u32| format!("k{i:05}").into_bytes();
     let d = scratch("put-in-place-dirty");
     let mut db = Db::create(
         &d,
         Options {
-            sync: supdb::SyncPolicy::Explicit,
-            put_in_place: true,
-            upkeep: supdb::Upkeep::Inline,
-            scan_block_cache: false,
+            sync: supdb::SyncPolicy::Unlogged,
+            atomicity: supdb::Atomicity::Write,
             ..common::options()
         },
     )
@@ -30131,7 +30126,6 @@ fn a_dirty_read_after_a_put_in_place_keeps_the_keys_put_before_it() {
     db.commit().unwrap();
     assert_eq!(db.puts_in_place(), before + 1, "the premise: in place");
     let r = db.reader().unwrap();
-    r.set_isolation(supdb::Isolation::Dirty);
     for what in ["range", "prefix", "cursor"] {
         let mut n = 0;
         let mut see = |k: &[u8], v: &[u8]| {
@@ -30161,45 +30155,19 @@ fn a_dirty_read_after_a_put_in_place_keeps_the_keys_put_before_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A store whose puts overwrite in place (`Options::put_in_place`) answers
-/// the last put of every key, by point read and by scan, while its puts
-/// overwrite and append in turn, across the seals its writes make and a
-/// close and reopen; it is refused where one of the engine's threads would
-/// read a live value as the writer overwrites it -- a policy that promises
-/// isolation, the block cache, an upkeep thread; and a handle is claimed
-/// only with nothing staged, reads what was committed, and is never beside
-/// an overwrite: the puts append while one lives, on its thread or another,
-/// and overwrite again once it is dropped.
+/// A store that takes each write by itself (`Atomicity::Write`), whose puts
+/// overwrite in place, answers the last put of every key, by point read and
+/// by scan, while its puts overwrite and append in turn, across the seals its
+/// writes make and a close and reopen; and a handle reads each put as it is
+/// made, whole, on its own thread and on another beside the overwrites.
 #[test]
 fn a_store_that_overwrites_its_puts_answers_the_last_put() {
     let opts = || Options {
-        sync: supdb::SyncPolicy::Explicit,
-        put_in_place: true,
-        upkeep: supdb::Upkeep::Inline,
-        scan_block_cache: false,
+        sync: supdb::SyncPolicy::Unlogged,
+        atomicity: supdb::Atomicity::Write,
         seal_bytes: 64 << 10,
         ..common::options()
     };
-    for (i, bad) in [
-        Options {
-            sync: supdb::SyncPolicy::Always,
-            ..opts()
-        },
-        Options {
-            scan_block_cache: true,
-            ..opts()
-        },
-        Options {
-            upkeep: supdb::Upkeep::Background(1),
-            ..opts()
-        },
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let d = scratch(&format!("put-in-place-refused-{i}"));
-        assert!(Db::create(&d, bad).is_err(), "combination {i} is refused");
-    }
     let d = scratch("put-in-place");
     let mut db = Db::create(&d, opts()).unwrap();
     let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
@@ -30249,12 +30217,9 @@ fn a_store_that_overwrites_its_puts_answers_the_last_put() {
             check(&db, &model, &format!("round {round}"));
         }
     }
-    // A store of partitions alone, whose scans emit the live table's keys
-    // from the snapshot's copies of their runs where the
-    // log says nothing has written them since: every key put once into a
-    // fresh table, then a scan, then overwrites of values the snapshot
-    // copied, with no seal between, then a scan. An overwrite is a write
-    // the log says so of, or the scan reads the copy.
+    // A store of partitions alone: every key put once into a fresh table,
+    // then a scan, then overwrites of the values it read, with no seal
+    // between, then a scan.
     db.flush().unwrap();
     for i in 0..400u32 {
         let k = format!("{:016}", i).into_bytes();
@@ -30275,30 +30240,35 @@ fn a_store_that_overwrites_its_puts_answers_the_last_put() {
             model.insert(k, v);
         }
         db.commit().unwrap();
+        // Every key the first turn writes holds the one value the fresh put
+        // left, of the length the turn writes, so each of its puts
+        // overwrote. The scans close the table from the second on, no handle
+        // writing it (`Reader::leave_idle`), and the turns after write into
+        // tables of their own.
+        if turn == 0 {
+            assert_eq!(
+                db.puts_in_place() - before,
+                (0..400).step_by(7).count() as u64,
+                "every put of the first turn overwrote"
+            );
+        }
     }
     check(&db, &model, "after overwrites");
-    // Every key a turn writes holds the one value the fresh put left, of
-    // the length the turn writes, so each of its puts overwrote.
-    assert_eq!(
-        db.puts_in_place() - before,
-        4 * (0..400).step_by(7).count() as u64,
-        "every put of the turns overwrote"
-    );
-    // A handle: refused with a put staged, claimed after the commit, and
-    // the puts beside it append.
+    // Every key in the live table again, past the scans that closed it: the
+    // commits install a table that takes them.
+    db.flush().unwrap();
+    for (k, v) in &model {
+        db.put(k, v);
+    }
+    db.commit().unwrap();
+    // A handle, claimed over a put no commit has followed, and read beside
+    // the puts.
     let k7 = b"0000000000000007".to_vec();
     let len7 = model[&k7].len();
-    let mut staged = b"staged".to_vec();
-    staged.resize(len7, b'.');
-    db.put(&k7, &staged);
-    assert!(db.reader().is_err(), "a handle refused with a put staged");
-    let lent: &supdb::Reader = &db;
-    assert!(
-        lent.reader().is_err(),
-        "and refused through the writer lent as the handle it reads by"
-    );
-    db.commit().unwrap();
-    model.insert(k7.clone(), staged);
+    let mut uncommitted = b"uncommitted".to_vec();
+    uncommitted.resize(len7, b'.');
+    db.put(&k7, &uncommitted);
+    model.insert(k7.clone(), uncommitted);
     let h = db.reader().unwrap();
     let before = db.puts_in_place();
     for i in (0..400u32).step_by(7) {
@@ -30308,17 +30278,16 @@ fn a_store_that_overwrites_its_puts_answers_the_last_put() {
         db.put(&k, &v);
         model.insert(k, v);
     }
-    db.commit().unwrap();
     assert_eq!(
-        db.puts_in_place(),
-        before,
-        "no overwrite while a handle lives"
+        db.puts_in_place() - before,
+        (0..400).step_by(7).count() as u64,
+        "every put overwrote beside the handle"
     );
     check(&db, &model, "beside a handle");
     for (k, want) in &model {
         let mut got = Vec::new();
         h.read_all(k, vf(&mut |v| got.push(v.to_vec()))).unwrap();
-        assert_eq!(got, vec![want.clone()], "the handle reads the last commit");
+        assert_eq!(got, vec![want.clone()], "the handle reads the last put");
     }
     // On another thread, reading as the writer puts values of one length
     // into the keys it reads: every value it reads is one of them whole.
@@ -30398,24 +30367,11 @@ fn a_store_that_overwrites_its_puts_answers_the_last_put() {
         "the handle read {n} times, and not a pass of the keys at each round's wait"
     );
     assert_eq!(
-        db.puts_in_place(),
-        before,
-        "no overwrite beside a handle on another thread"
+        db.puts_in_place() - before,
+        199 * keys.len() as u64,
+        "every put overwrote beside the handle's thread"
     );
     check(&db, &model, "after the handle's thread");
-    // The handle dropped with its thread: the puts overwrite again.
-    let before = db.puts_in_place();
-    for k in &keys {
-        let v = fill(7, 24);
-        db.put(k, &v);
-        model.insert(k.clone(), v);
-    }
-    db.commit().unwrap();
-    assert!(
-        db.puts_in_place() > before,
-        "the puts overwrite once the handle is gone"
-    );
-    check(&db, &model, "after the handle");
     db.flush().unwrap();
     check(&db, &model, "flushed");
     db.close().unwrap();

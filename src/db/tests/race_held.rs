@@ -1240,16 +1240,13 @@ fn a_freeze_forgets_the_blocks_that_were_marked() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A claim that panics before there is a handle gives back its slot and its
-/// count: kept, every commit after published for a handle nobody has.
+/// A claim that panics before there is a handle gives back its slot.
 #[test]
-fn a_claim_that_panics_gives_its_slot_and_its_count_back() {
+fn a_claim_that_panics_gives_its_slot_back() {
     let (d, mut db, h) = whole_tables("claim-panics");
     db.put(b"k00600", b"new");
     db.commit().unwrap();
-    let live = || db.shared.live_handles.load(AtomicOrdering::Relaxed);
     let next = db.reader().unwrap().slot;
-    assert_eq!(live(), 1, "the premise: one handle");
     {
         // A word every claim's look at the log moves.
         let _tables = db.r.fs().tables.borrow_mut();
@@ -1258,7 +1255,6 @@ fn a_claim_that_panics_gives_its_slot_and_its_count_back() {
         let claim = std::panic::AssertUnwindSafe(|| drop(db.reader()));
         std::panic::catch_unwind(claim).unwrap_err();
     }
-    assert_eq!(live(), 1, "the count");
     assert_eq!(db.reader().unwrap().slot, next, "the slot");
     drop((h, db));
     let _ = std::fs::remove_dir_all(&d);

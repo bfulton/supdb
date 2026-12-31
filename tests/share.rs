@@ -1,4 +1,4 @@
-//! The live table shared on demand (`Options::share_on_write`).
+//! The live table shared on demand (`Atomicity::Write`).
 //!
 //! A store opens with the one writer's table and everything that goes
 //! with it. A handle's write asks for a shared table, the writer's next
@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use supdb::db::BlockSite;
-use supdb::{Db, Options, SyncPolicy};
+use supdb::{Atomicity, Db, Options, SyncPolicy};
 
 mod common;
 use common::beside::Beside;
@@ -24,9 +24,8 @@ use common::{kv, vf, Watchdog};
 /// thread and ordered ingest, each of which a shared table stands down.
 fn options() -> Options {
     Options {
-        sync: SyncPolicy::Explicit,
-        held_frames: false,
-        share_on_write: true,
+        sync: SyncPolicy::Unlogged,
+        atomicity: Atomicity::Write,
         partition_bytes: Some(4 << 10),
         direct_puts: true,
         ..common::machine_options()
@@ -132,6 +131,14 @@ fn write(db: &mut Db, mut once: impl FnMut() -> supdb::Result<bool>) {
     panic!("a handle's write refused past every commit");
 }
 
+/// `v` as `k`'s one value, by the writer's calls that ask for no shared table
+/// as its puts do (`Atomicity::Write`): where a test has the one writer's
+/// table stand until a handle writes.
+fn lay(db: &mut Db, k: &[u8], v: &[u8]) {
+    db.delete(k);
+    db.append(k, v);
+}
+
 /// A store loaded in key order and written out of it, scanned so that its
 /// block cache holds forms, and with writes unsealed in its live table.
 fn loaded(name: &str, o: Options) -> (PathBuf, Db, Model) {
@@ -150,7 +157,7 @@ fn loaded(name: &str, o: Options) -> (PathBuf, Db, Model) {
     db.settle().unwrap();
     for i in (0..3000).step_by(7) {
         let (k, v) = (key(i * 2), format!("put-{i}").into_bytes());
-        db.put(&k, &v);
+        lay(&mut db, &k, &v);
         model.insert(k, v);
     }
     db.commit().unwrap();
@@ -212,7 +219,7 @@ fn a_handles_write_shares_the_table_and_the_writer_takes_it_back() {
         write(&mut db, || r.put(&k, &v));
         model.insert(k, v);
         let (k, v) = (key(i * 6), format!("writer-{i}").into_bytes());
-        db.put(&k, &v);
+        lay(&mut db, &k, &v);
         model.insert(k, v);
         if i % 50 == 49 {
             db.commit().unwrap();
@@ -241,7 +248,7 @@ fn a_handles_write_shares_the_table_and_the_writer_takes_it_back() {
     assert_eq!(db.share_counts()[1], 0);
     for i in 0..8000 {
         let (k, v) = (key(i % 6000), format!("rent-{i}").into_bytes());
-        db.put(&k, &v);
+        lay(&mut db, &k, &v);
         model.insert(k, v);
         if i % 100 == 99 {
             db.commit().unwrap();
@@ -314,7 +321,7 @@ fn pay_rent(db: &mut Db, model: &mut Model, tag: &str) {
             format!("writer-{:05}", i % 2000).into_bytes(),
             format!("{tag}-{i}").into_bytes(),
         );
-        db.put(&k, &v);
+        lay(db, &k, &v);
         model.insert(k, v);
         if i % 100 == 99 {
             db.commit().unwrap();
@@ -386,7 +393,7 @@ fn stood_down(name: &str, o: Options) {
         db.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
         for i in (0..3000).step_by(11) {
             let (k, v) = (key(i * 2), format!("again-{i}").into_bytes());
-            db.put(&k, &v);
+            lay(&mut db, &k, &v);
             model.insert(k, v);
         }
         db.commit().unwrap();
@@ -425,7 +432,7 @@ fn stood_down(name: &str, o: Options) {
             write(&mut db, || r.put(&k, &v));
             model.insert(k, v);
             let (k, v) = (key(i * 2 + 1), format!("own-{round}-{i}").into_bytes());
-            db.put(&k, &v);
+            lay(&mut db, &k, &v);
             model.insert(k, v);
         }
         db.commit().unwrap();
@@ -533,7 +540,7 @@ fn stood_down(name: &str, o: Options) {
     hold(&db, &model, "left, landing held");
     for i in (0..3000).step_by(13) {
         let (k, v) = (key(i * 2), format!("after-{i}").into_bytes());
-        db.put(&k, &v);
+        lay(&mut db, &k, &v);
         model.insert(k, v);
     }
     db.commit().unwrap();
@@ -785,15 +792,16 @@ fn a_run_of_ordered_ingest_closes_for_a_handle_that_asks() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A handle asks, and the run's file refuses the batch staged behind it
-/// as the look closes the run: the batch is dropped, and the call that
-/// looked -- a commit, or a claim of a handle that writes -- answers it,
-/// once. With a commit in the run before it and with none, where the
+/// A handle asks, and the run's file refuses the write made since the last
+/// commit as the look closes the run: the call that looked -- a commit, or a
+/// claim of a handle that writes -- answers it, every commit after it answers
+/// the failure as it is kept, and the write, which was seen as it was made,
+/// stays seen. With a commit in the run before it and with none, where the
 /// run's first write is the one that fails. Each commit on its file as it
 /// returns (`Options::held_runs_whole` off).
 #[test]
-fn a_batch_the_look_at_the_handles_drops_is_that_commits_error() {
-    let _w = Watchdog::arm("the dropped batch's test waited a minute");
+fn a_write_the_run_refuses_at_the_look_is_that_commits_error_and_stays() {
+    let _w = Watchdog::arm("the refused write's test waited a minute");
     for (before, claim) in [(true, false), (false, false), (true, true)] {
         let what = format!("a commit before: {before}, a claim: {claim}");
         let d = common::scratch("look-drops");
@@ -814,17 +822,16 @@ fn a_batch_the_look_at_the_handles_drops_is_that_commits_error() {
             db.commit()
         };
         assert!(!db.fail_no_run_write(), "{what}: the write was failed");
-        assert_eq!(db.seal_waits().batches_dropped, was + 1, "{what}");
-        assert!(got.is_err(), "{what}: Ok over a batch it dropped");
+        assert!(got.is_err(), "{what}: Ok over a write it could not lay");
         let first: &[Vec<u8>] = if before { &[b"a".to_vec()] } else { &[] };
-        assert_eq!(values(&db, &key(0)), first, "{what}");
-        assert!(values(&db, &key(1)).is_empty(), "{what}");
-        // Answered once: the batch staged again commits, and reads once.
-        db.append(&key(1), b"x");
-        db.commit().unwrap();
-        assert_eq!(values(&db, &key(1)), [b"x".to_vec()], "{what}");
-        write(&mut db, || r.put(b"handle", b"v"));
-        assert_eq!(values(&db, b"handle"), [b"v".to_vec()], "{what}");
+        for _ in 0..2 {
+            // Seen as they were made, and dropped by nothing.
+            assert_eq!(db.seal_waits().batches_dropped, was, "{what}");
+            assert_eq!(values(&db, &key(0)), first, "{what}");
+            assert_eq!(values(&db, &key(1)), [b"x".to_vec()], "{what}");
+            assert_eq!(handle_values(&r, &key(1)), [b"x".to_vec()], "{what}");
+            db.commit().expect_err("the kept failure");
+        }
         drop(r);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
@@ -880,10 +887,10 @@ fn a_held_runs_tail_refused_at_the_look_is_the_next_commits_error() {
 }
 
 /// A handle asks, and the look's close of the run meets a failure the store
-/// keeps, once the batch staged behind it is in the run and once not: the
+/// keeps, once the batch written behind it is in the run and once not: the
 /// batch it committed is committed, which the commit answers, and the one
-/// whose write was refused is dropped and answered. The calls after it
-/// answer what is kept.
+/// whose write was refused is answered as refused, seen all the same. The
+/// calls after it answer what is kept.
 #[test]
 fn a_batch_the_look_commits_is_answered_ok_beside_a_failure_the_store_keeps() {
     let _w = Watchdog::arm("the committed batch's test waited a minute");
@@ -910,49 +917,35 @@ fn a_batch_the_look_commits_is_answered_ok_beside_a_failure_the_store_keeps() {
         }
         let got = db.commit();
         assert_eq!(got.is_ok(), committed, "{got:?}");
-        let n = u64::from(!committed);
-        assert_eq!(db.seal_waits().batches_dropped, was + n, "{committed}");
-        let x: &[Vec<u8>] = if committed { &[b"x".to_vec()] } else { &[] };
-        assert_eq!(values(&db, &key(1)), x, "committed {committed}");
+        assert_eq!(db.seal_waits().batches_dropped, was, "{committed}");
+        assert_eq!(
+            values(&db, &key(1)),
+            [b"x".to_vec()],
+            "committed {committed}"
+        );
         for _ in 0..2 {
             db.append(&key(2), b"y");
             db.commit().expect_err("the kept failure");
         }
-        // Behind the look the table is the handles', whose writes are read
-        // as they land.
-        assert!(committed || values(&db, &key(2)).is_empty());
+        // Seen as they were made, for all that no commit answers them.
+        assert_eq!(values(&db, &key(2)), [b"y".to_vec(), b"y".to_vec()]);
         drop(r);
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
 }
 
-/// The option acts only where a handle's write may go unlogged: under a
-/// policy that logs, or with frames held, a handle's write is refused as
-/// it is without the option.
+/// A store that commits batches (`Atomicity::Batch`, the default) refuses a
+/// handle's write, whether it logs them or not.
 #[test]
-fn a_store_that_logs_its_writes_shares_nothing() {
+fn a_store_that_commits_batches_shares_nothing() {
     for (name, o) in [
+        ("logged", common::machine_options()),
         (
-            "durable",
+            "unlogged",
             Options {
-                share_on_write: true,
+                sync: SyncPolicy::Unlogged,
                 ..common::machine_options()
-            },
-        ),
-        (
-            "frames",
-            Options {
-                sync: SyncPolicy::Explicit,
-                share_on_write: true,
-                ..common::machine_options()
-            },
-        ),
-        (
-            "off",
-            Options {
-                share_on_write: false,
-                ..options()
             },
         ),
     ] {
@@ -1085,7 +1078,7 @@ fn handles_share_the_table_and_the_writer_takes_it_back_round_after_round() {
                     format!("beside-{round}-{i}").into_bytes(),
                 );
                 let mut db = db.lock().unwrap();
-                db.put(&k, &v);
+                lay(&mut db, &k, &v);
                 own.push((k, v));
                 if i % 20 == 19 {
                     db.commit().unwrap();
@@ -1647,7 +1640,7 @@ fn a_put_over_a_handles_key_above_the_writers_replaces_it() {
         assert!(!db.live_shared(), "the premise, the writer's own table");
         for i in 0..50 {
             let k = format!("zz-{i:05}").into_bytes();
-            db.put(&k, b"the writer's");
+            lay(&mut db, &k, b"the writer's");
             assert_eq!(values(&db, &k), [b"the writer's".to_vec()], "{name}: {i}");
             model.insert(k, b"the writer's".to_vec());
         }
@@ -1707,7 +1700,7 @@ fn a_run_begun_after_a_shared_table_is_not_served_without_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A store of single writes (`Options::put_in_place` with no frames): the
+/// A store that takes each write by itself (`Atomicity::Write`): the
 /// writer's puts ask for the shared table themselves, with no handle anywhere,
 /// where loads and appends ask for none. Over a live table that holds nothing
 /// the first put installs it and is its first write, with nothing sealed; over
@@ -1720,10 +1713,7 @@ fn a_run_begun_after_a_shared_table_is_not_served_without_it() {
 #[test]
 fn a_writer_that_overwrites_asks_for_the_shared_table_itself() {
     let _w = Watchdog::arm("the overwrites and the sharing waited a minute");
-    let o = || Options {
-        put_in_place: true,
-        ..options()
-    };
+    let o = options;
     let d = common::scratch("in-place");
     let mut db = Db::create(&d, o()).unwrap();
     let mut model = Model::new();
@@ -1800,16 +1790,15 @@ fn a_writer_that_overwrites_asks_for_the_shared_table_itself() {
     assert!(!db.sharing());
     hold(&db, &model, "the writer's again");
 
-    // Over a table with writes a put is laid down as any is, is dropped with
-    // its batch, and has the commit install the shared one.
+    // Over a table with writes a put is laid down as any is, is seen and
+    // kept as one in the shared table is, and has the commit install that.
     db.append(b"beneath", b"it");
     model.insert(b"beneath".to_vec(), b"it".to_vec());
     db.commit().unwrap();
-    let mut dropped = model.clone();
-    round(&mut db, &mut dropped, 5);
+    round(&mut db, &mut model, 5);
     assert!(!db.live_shared(), "the premise: the writer's own table");
     db.rollback().unwrap();
-    hold(&db, &model, "the batch dropped");
+    hold(&db, &model, "a rollback drops nothing");
     let before = db.puts_in_place();
     round(&mut db, &mut model, 6);
     round(&mut db, &mut model, 7);
@@ -1831,14 +1820,7 @@ fn a_writer_that_overwrites_asks_for_the_shared_table_itself() {
 fn a_first_put_refused_its_shared_table_is_the_commits_to_answer() {
     let _w = Watchdog::arm("the refused table waited a minute");
     let d = common::scratch("in-place-refused");
-    let mut db = Db::create(
-        &d,
-        Options {
-            put_in_place: true,
-            ..options()
-        },
-    )
-    .unwrap();
+    let mut db = Db::create(&d, options()).unwrap();
     let mut model = Model::new();
     for i in 0..500 {
         let (k, v) = (key(i), format!("loaded-{i:04}").into_bytes());
@@ -1865,32 +1847,16 @@ fn a_first_put_refused_its_shared_table_is_the_commits_to_answer() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// The option acts only where nothing keeps a copy of a live table's
-/// values that a handle's write would have to reach, and never beside the
-/// option that shares every table: a store with the hand-off of a live
-/// table refuses a handle's write as it did, and a store opened to share
-/// every table goes on sharing it with no handle writing.
+/// A store opened to share every table (`Options::shared_writers`) goes on
+/// sharing it with no handle writing: the choice is not the writer's to take
+/// back, with no handle writing or with nothing in the table.
 #[test]
-fn the_option_stands_down_beside_what_it_cannot_share_under() {
-    let d = common::scratch("shape");
-    let o = Options {
-        adaptive_shape: true,
-        ..options()
-    };
-    let mut db = Db::create(&d, o).unwrap();
-    let r = db.reader().unwrap();
-    assert!(r.put(b"k", b"v").is_err(), "a handle's write was taken");
-    db.commit().unwrap();
-    assert!(!db.sharing());
-    drop(r);
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
-    // Every table shared by option: the choice is not the writer's to take
-    // back, with no handle writing or with nothing in the table.
+fn a_store_that_shares_every_table_goes_on_with_no_handle_writing() {
     let d = common::scratch("always");
     let mut db = Db::create(
         &d,
         Options {
+            atomicity: Atomicity::Write,
             shared_writers: true,
             scan_block_cache: false,
             upkeep: supdb::Upkeep::Inline,
@@ -1975,54 +1941,53 @@ fn a_handle_claimed_to_write_writes_at_once() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// The claim commits what the writer has staged, as `commit` does: a
-/// handle under the watermark reads the staged value from the claim on and
-/// not before.
+/// The claim commits what the writer has written and not committed, as
+/// `commit` does: seen before the claim, and by every handle after it, in
+/// the table the claim froze to make room for the shared one.
 #[test]
-fn a_claim_to_write_commits_what_is_staged() {
-    let _w = Watchdog::arm("a claim over a staged batch waited a minute");
+fn a_claim_to_write_keeps_what_was_written_and_not_committed() {
+    let _w = Watchdog::arm("a claim over an uncommitted write waited a minute");
     let (d, mut db, mut model) = loaded("writer-staged", options());
     let h = db.reader().unwrap();
     let k = key(0);
-    let before = model[&k].clone();
-    db.put(&k, b"staged");
+    lay(&mut db, &k, b"staged");
+    assert!(!db.live_shared(), "the premise: the writer's own table");
     assert_eq!(
         handle_values(&h, &k),
-        vec![before],
-        "a staged put is no handle's to read"
+        vec![b"staged".to_vec()],
+        "a write is every handle's to read as it is made"
     );
     let w = db.writer().unwrap();
     model.insert(k.clone(), b"staged".to_vec());
     assert_eq!(
         handle_values(&h, &k),
         vec![b"staged".to_vec()],
-        "the claim committed it"
+        "the claim kept it"
     );
     assert!(w.put(&key(1), b"after").unwrap());
     model.insert(key(1), b"after".to_vec());
-    hold(&db, &model, "claimed over a staged batch");
+    hold(&db, &model, "claimed over an uncommitted write");
     drop((h, w));
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// No handle is claimed to write where none may write: a store whose
-/// writes are logged, which shares nothing, refuses the claim, and holds
-/// no slot for it after.
+/// No handle is claimed to write where none may write: a store that commits
+/// batches refuses the claim, and holds no slot for it after.
 #[test]
 fn a_claim_to_write_is_refused_where_no_handle_may_write() {
     let d = common::scratch("writer-refused");
     let mut db = Db::create(
         &d,
         Options {
-            held_frames: true,
+            atomicity: Atomicity::Batch,
             ..options()
         },
     )
     .unwrap();
     assert!(!db.shares());
     db.put(b"k", b"v");
-    assert!(db.writer().is_err(), "a claim to write a logged store");
+    assert!(db.writer().is_err(), "a claim to write a store of batches");
     // A refused claim's handle goes back: after twice as many refusals as
     // the reader table's first array has slots, the table has made no
     // slot past it, which it makes only where every slot is taken.
@@ -2514,7 +2479,7 @@ fn idle_leave(name: &str, o: Options) {
     // The writer's own write meets the closed table as a full one: sealed,
     // the next table the one writer's.
     let (k, v) = (key(9), b"the-writers-own".to_vec());
-    db.put(&k, &v);
+    lay(&mut db, &k, &v);
     model.insert(k, v);
     db.commit().unwrap();
     assert!(
@@ -2611,7 +2576,7 @@ fn a_closed_table_settles_only_past_the_writers_pin() {
         r.stats().share_settled
     ] == [2, 2]));
     let (k, v) = (key(5), b"over-the-empty".to_vec());
-    db.put(&k, &v);
+    lay(&mut db, &k, &v);
     model.insert(k, v);
     db.commit().unwrap();
     assert!(!db.live_shared());
@@ -2664,8 +2629,8 @@ fn a_conditional_write_meets_a_closed_table_as_a_full_one() {
     model.insert(held.clone(), b"the-writers".to_vec());
     db.commit().unwrap();
     assert!(
-        !db.live_shared(),
-        "the writer's conditional write took the closed table for its own"
+        db.sharing(),
+        "the writer's conditional put went to no table of its own"
     );
     hold(&db, &model, "the writer's conditional write");
     drop(r);
@@ -2770,7 +2735,7 @@ fn a_shared_tables_seal_lays_the_record_at_a_times_bytes() {
             "lays {lays}: the scans never settled the table"
         );
         let (k, v) = (key(3), b"the-writers".to_vec());
-        db.put(&k, &v);
+        lay(&mut db, &k, &v);
         model.insert(k, v);
         db.commit().unwrap();
         assert!(!db.live_shared(), "lays {lays}: the write sealed the table");
@@ -2907,5 +2872,375 @@ fn a_commit_inside_an_rmws_closure_replaces_a_table_a_scan_closed() {
     }
     assert_eq!(values(&db, b"held"), vec![b"landed".to_vec()]);
     drop((r, w, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store that takes each write by itself, by the documented options alone.
+fn by_write() -> Options {
+    Options {
+        sync: SyncPolicy::Unlogged,
+        atomicity: Atomicity::Write,
+        ..Options::default()
+    }
+}
+
+/// `r`'s number under each of `keys`, 0 where it reads none: one value a key.
+fn numbers(r: &supdb::Reader, keys: &[Vec<u8>]) -> Vec<u64> {
+    let one = |k: &Vec<u8>| match handle_values(r, k).as_slice() {
+        [] => 0,
+        [v] => u64::from_le_bytes(v.as_slice().try_into().unwrap()),
+        more => panic!("{} values of one put", more.len()),
+    };
+    keys.iter().map(one).collect()
+}
+
+/// A snapshot taken while two handles and the writer write is of one moment
+/// for every key, and stays there. Each of the three puts its round's number
+/// to its own eight keys in turn, over the round before, so that at any one
+/// moment those keys read as one step: the round from the first key to some
+/// key, and the round before it from there on. Every snapshot reads so, by
+/// point reads and by a scan, and reads the same again once the writers have
+/// moved on; taken by itself and inside the callback of a read.
+#[test]
+fn a_snapshot_beside_writers_is_of_one_moment_for_every_key() {
+    const KEYS: usize = 8;
+    const SNAPSHOTS: u64 = 300;
+    let _w = Watchdog::arm("a snapshot beside writers waited a minute");
+    let d = common::scratch("snapshot-moment");
+    let mut db = Db::create(&d, by_write()).unwrap();
+    let keys: Vec<Vec<Vec<u8>>> = (0..3)
+        .map(|w| {
+            (0..KEYS)
+                .map(|i| format!("w{w}-{i}").into_bytes())
+                .collect()
+        })
+        .collect();
+    let handles: Vec<_> = (0..2).map(|_| db.writer().unwrap()).collect();
+    let (r, now) = (db.reader().unwrap(), db.reader().unwrap());
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        for (w, h) in handles.into_iter().enumerate() {
+            let (mine, stop) = (&keys[w], &stop);
+            s.spawn(move || {
+                let mut round = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    round += 1;
+                    for k in mine {
+                        while !h.put(k, &round.to_le_bytes()).unwrap() {
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+            });
+        }
+        let (keys, halt) = (&keys, &stop);
+        let taker = s.spawn(move || {
+            struct Halt<'a>(&'a AtomicBool);
+            impl Drop for Halt<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            // The writers end with this thread, a failed check's included.
+            let _halt = Halt(halt);
+            let mut moved = [0u64; 3];
+            for n in 0..SNAPSHOTS {
+                if n % 2 == 0 {
+                    r.snapshot();
+                } else {
+                    let mut asked = false;
+                    r.scan(b"", 1, |_, _| {
+                        if !std::mem::replace(&mut asked, true) {
+                            r.snapshot();
+                        }
+                    })
+                    .unwrap();
+                    assert!(asked || n < 3, "the store holds a key by now");
+                    if !asked {
+                        r.snapshot();
+                    }
+                }
+                let saw: Vec<Vec<u64>> = keys.iter().map(|k| numbers(&r, k)).collect();
+                for (w, saw) in saw.iter().enumerate() {
+                    assert!(
+                        saw.windows(2).all(|p| p[0] >= p[1]) && saw[0] - saw[KEYS - 1] <= 1,
+                        "snapshot {n}: writer {w}'s keys as they were at no one moment: {saw:?}"
+                    );
+                }
+                // Once the store has moved on from it, or a while has passed.
+                for _ in 0..4000 {
+                    if (0..3).all(|w| numbers(&now, &keys[w]) != saw[w]) {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                for (w, saw) in saw.iter().enumerate() {
+                    moved[w] += u64::from(numbers(&now, &keys[w]) != *saw);
+                    assert_eq!(numbers(&r, &keys[w]), *saw, "snapshot {n} moved");
+                }
+                let mut scanned = Vec::new();
+                r.scan(b"", usize::MAX, |_, v| {
+                    scanned.push(u64::from_le_bytes(v.try_into().unwrap()))
+                })
+                .unwrap();
+                let want: Vec<u64> = saw.concat().into_iter().filter(|&v| v > 0).collect();
+                assert_eq!(scanned, want, "snapshot {n} by a scan");
+                r.release();
+            }
+            moved
+        });
+        let mut round = 0u64;
+        while !stop.load(Ordering::Relaxed) {
+            round += 1;
+            for k in &keys[2] {
+                db.put(k, &round.to_le_bytes());
+            }
+            db.commit().unwrap();
+        }
+        let moved = taker.join().unwrap();
+        assert!(
+            moved.iter().all(|&m| m >= SNAPSHOTS / 4),
+            "the premise: the writers moved past the snapshots {moved:?} times of {SNAPSHOTS}"
+        );
+    });
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The table a commit installs for a handle that asked for one -- by a write
+/// it was refused, or by its claim -- is there when the handle comes back,
+/// whatever is asked of the store meanwhile: scans, whose second to find no
+/// handle writing closes a table that holds nothing, and commits, whose
+/// second leaves one. A handle that went is waited for by neither.
+#[test]
+fn a_table_a_handle_asked_for_stands_until_it_writes() {
+    let d = common::scratch("asked-table");
+    let mut db = Db::create(&d, by_write()).unwrap();
+    for i in 0..400 {
+        db.append(&key(i), b"loaded");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let scans = db.reader().unwrap();
+    let meanwhile = |db: &mut Db| {
+        for i in 0..20 {
+            scans.scan(&key(i), 10, kv(&mut |_, _| {})).unwrap();
+            scans.scan(b"", usize::MAX, kv(&mut |_, _| {})).unwrap();
+            db.commit().unwrap();
+        }
+    };
+    let mut waiting = None;
+    for claimed in [false, true] {
+        let what = format!("claimed {claimed}");
+        let h = if claimed {
+            db.writer().unwrap()
+        } else {
+            let h = db.reader().unwrap();
+            assert!(!h.put(&key(0), b"v").unwrap(), "the premise: no table yet");
+            db.commit().unwrap();
+            h
+        };
+        meanwhile(&mut db);
+        assert!(db.sharing(), "{what}: the table went before the write came");
+        assert!(h.put(&key(0), b"v").unwrap(), "{what}: refused again");
+        assert_eq!(values(&db, &key(0)), [b"v".to_vec()]);
+        // The write has come: the table is left as any is, once the work
+        // beside no handle that writes comes to what it holds.
+        meanwhile(&mut db);
+        assert!(!db.sharing(), "{what}: held on past the write");
+        db.flush().unwrap();
+        waiting = Some(h);
+    }
+    // Asked for by a handle that then goes.
+    let h = waiting.unwrap();
+    assert!(!h.put(&key(1), b"v").unwrap(), "the premise: no table yet");
+    db.commit().unwrap();
+    assert!(db.sharing());
+    drop(h);
+    meanwhile(&mut db);
+    assert!(!db.sharing(), "a table nobody is coming for");
+    drop((scans, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// What a scan calls with each of its entries.
+type Each<'a> = &'a mut dyn FnMut(&[u8], &[u8]);
+
+/// Every read a handle has, over `keys` and what is about them: the answers
+/// of a point read and a count of each key, and of a scan of each kind.
+fn every_read(r: &supdb::Reader, keys: &[Vec<u8>]) -> Vec<Vec<Vec<u8>>> {
+    let mut all: Vec<Vec<Vec<u8>>> = keys.iter().map(|k| handle_values(r, k)).collect();
+    all.extend(
+        keys.iter()
+            .map(|k| vec![r.count(k).unwrap().to_le_bytes().to_vec()]),
+    );
+    let mut scans = |scan: &dyn Fn(Each)| {
+        let mut got = Vec::new();
+        scan(&mut |k, v| got.push([k, b"=", v].concat()));
+        all.push(got);
+    };
+    let (first, last) = (&keys[0], &keys[keys.len() - 1]);
+    scans(&|f| {
+        r.scan(b"", usize::MAX, kv(f)).unwrap();
+    });
+    scans(&|f| {
+        r.scan(first, 5, kv(f)).unwrap();
+    });
+    scans(&|f| {
+        r.scan_range(first, last, usize::MAX, kv(f)).unwrap();
+    });
+    scans(&|f| {
+        r.scan_prefix(b"key-", usize::MAX, kv(f)).unwrap();
+    });
+    all
+}
+
+/// A snapshot taken before any write has come to the table every handle
+/// writes leaves that table open: the next write lands in it with no commit
+/// asked, however many snapshots are taken first, and the snapshots see none
+/// of the writes by any read -- while the table is written, once a snapshot
+/// after the writes has closed it, once it is frozen and past the merge of
+/// what it held. One that closed it had handles that take one after another
+/// close every table before a write reached it, and the writes wait on.
+#[test]
+fn a_snapshot_before_a_tables_first_write_leaves_it_open_and_unread() {
+    let d = common::scratch("snapshot-unwritten");
+    let mut db = Db::create(&d, by_write()).unwrap();
+    for i in 0..400 {
+        db.append(&key(i), format!("old-{i}").as_bytes());
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let w = db.writer().unwrap();
+    assert!(
+        db.live_shared(),
+        "the premise: the table every handle writes"
+    );
+    let snaps: Vec<_> = (0..3).map(|_| db.reader().unwrap()).collect();
+    let keys: Vec<Vec<u8>> = [5, 6, 7, 8, 9].map(key).into();
+    let before = every_read(&w, &keys);
+    snaps.iter().for_each(|r| r.snapshot());
+    let hold = |when: &str| {
+        for r in &snaps {
+            // Twice, for what a scan leaves for the next.
+            for turn in 0..2 {
+                for (n, (now, was)) in every_read(r, &keys).iter().zip(&before).enumerate() {
+                    assert!(now == was, "{when}, turn {turn}: read {n} moved");
+                }
+            }
+        }
+    };
+    hold("unwritten");
+    let kinds: [&dyn Fn() -> supdb::Result<bool>; 5] = [
+        &|| w.put(&key(5), b"put"),
+        &|| w.append(&key(6), b"appended"),
+        &|| w.delete(&key(7)),
+        &|| w.put(b"key-000008-between", b"new"),
+        &|| w.rmw(&key(9), b"rmw", vf(&mut |_| ())),
+    ];
+    for write in kinds {
+        assert!(write().unwrap(), "a write waited for a commit");
+    }
+    let after = every_read(&w, &keys);
+    assert!(after != before, "the premise: the writes are there to see");
+    hold("written");
+    let late = db.reader().unwrap();
+    late.snapshot();
+    assert!(
+        !w.put(&key(5), b"closed").unwrap(),
+        "the premise: a snapshot past the writes closes the table"
+    );
+    hold("closed by a snapshot after");
+    assert!(every_read(&late, &keys) == after, "the snapshot after");
+    db.commit().unwrap();
+    assert!(w.put(&key(5), b"later").unwrap(), "a table of its own");
+    hold("frozen");
+    db.flush().unwrap();
+    db.settle().unwrap();
+    hold("merged");
+    assert!(
+        every_read(&late, &keys) == after,
+        "the snapshot after, merged"
+    );
+    snaps.iter().for_each(|r| r.release());
+    assert_eq!(handle_values(&snaps[0], &key(5)), [b"later".to_vec()]);
+    drop((snaps, late, w, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store that takes each write by itself shows every write of the `Db`'s
+/// own to every handle as its call returns, before any commit: into the one
+/// writer's table, whose appends it takes, and into the table every handle
+/// writes. A snapshot over either stays at the writes before it, a rollback
+/// drops nothing, a transaction's writes are its own until its commit, and
+/// what a `sync` covered is there at the next open.
+#[test]
+fn a_write_by_itself_is_seen_as_it_is_made_and_dropped_by_nothing() {
+    let d = common::scratch("write-by-itself");
+    let mut db = Db::create(&d, by_write()).unwrap();
+    let (r, old) = (db.reader().unwrap(), db.reader().unwrap());
+    assert_eq!(r.isolation(), supdb::Isolation::Latest);
+    let v = |s: &str| s.as_bytes().to_vec();
+    for shared in [false, true] {
+        let k = format!("key-{shared}").into_bytes();
+        if shared {
+            // A put over an empty table, or the commit after one, has the
+            // store share: both, so that whichever table stands is one.
+            db.flush().unwrap();
+            db.put(b"asks", b"");
+            db.commit().unwrap();
+            db.put(b"asks", b"");
+            assert!(
+                db.live_shared(),
+                "the premise: the table every handle writes"
+            );
+        }
+        db.append(&k, b"one");
+        assert_eq!(db.live_shared(), shared, "the premise: which table took it");
+        assert_eq!(
+            handle_values(&r, &k),
+            [v("one")],
+            "shared {shared}: as made"
+        );
+        old.snapshot();
+        db.append(&k, b"two");
+        assert_eq!(handle_values(&r, &k), [v("one"), v("two")]);
+        assert_eq!(handle_values(&old, &k), [v("one")], "shared {shared}: held");
+        db.rollback().unwrap();
+        let mut tx = db.begin();
+        tx.append(&k, b"none");
+        assert_eq!(handle_values(&r, &k).len(), 2, "the transaction's own yet");
+        tx.abort();
+        let mut tx = db.begin();
+        tx.append(&k, b"three");
+        tx.commit().unwrap();
+        let all = [v("one"), v("two"), v("three")];
+        assert_eq!(
+            handle_values(&r, &k),
+            all,
+            "shared {shared}: dropped nothing"
+        );
+        db.flush().unwrap();
+        assert_eq!(
+            handle_values(&old, &k),
+            [v("one")],
+            "shared {shared}: past a flush"
+        );
+        old.release();
+        assert_eq!(handle_values(&old, &k), all);
+        assert_eq!(values(&db, &k), all);
+    }
+    db.sync().unwrap();
+    drop((r, old));
+    drop(db);
+    let db = Db::open(&d, by_write()).unwrap();
+    for shared in [false, true] {
+        let k = format!("key-{shared}").into_bytes();
+        assert_eq!(values(&db, &k), [v("one"), v("two"), v("three")]);
+    }
+    drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

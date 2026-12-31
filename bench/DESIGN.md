@@ -659,10 +659,8 @@ figures.
 ## Arms
 
 An arm is a shipping supdb configuration or the comparator a user would
-otherwise pick, but for `supdb-heldinplace` and `supdb-heldpartinplace`, whose
-`Options::held_frames` and `Options::put_in_place` the documentation hides, and
-every comparison is of one guarantee: what a commit survives, and whether a
-batch is seen whole or each write by itself.
+otherwise pick, and every comparison is of one guarantee: what a commit
+survives, and whether a batch is seen whole or each write by itself.
 
 | guarantee | a commit survives | a batch is seen | the engine's arm |
 |---|---|---|---|

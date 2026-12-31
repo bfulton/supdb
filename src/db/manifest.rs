@@ -385,39 +385,28 @@ pub(super) fn check_options(opts: &mut Options) -> Result<()> {
              each, and SyncPolicy::Explicit at none",
         ));
     }
-    if !opts.held_frames && !matches!(opts.sync, SyncPolicy::Explicit) {
+    if opts.atomicity == Atomicity::Write && opts.sync != SyncPolicy::Unlogged {
         return Err(unsupported(
-            "held_frames off is a held log's shape: only SyncPolicy::Explicit keeps no frames",
+            "Atomicity::Write takes each write by itself, from any thread, and logs none: it \
+             needs SyncPolicy::Unlogged",
         ));
     }
-    if opts.put_in_place
-        && (!matches!(opts.sync, SyncPolicy::Explicit)
-            || opts.held_frames && (opts.scan_block_cache || opts.upkeep != Upkeep::Inline))
-    {
+    if opts.atomicity == Atomicity::Write && opts.adaptive_shape {
         return Err(unsupported(
-            "put_in_place overwrites a live table's values under the writer alone: \
-             it needs SyncPolicy::Explicit, Upkeep::Inline, and scan_block_cache off",
-        ));
-    }
-    if opts.put_in_place && !opts.held_frames && !opts.shares() {
-        return Err(unsupported(
-            "put_in_place with held_frames off overwrites in a shared table: it needs \
-             share_on_write on, and shared_writers and adaptive_shape off",
+            "adaptive_shape reads the live table beside its one writer: it needs \
+             Atomicity::Batch",
         ));
     }
     if opts.shared_writers
-        && (!matches!(opts.sync, SyncPolicy::Explicit)
-            || opts.held_frames
+        && (opts.atomicity != Atomicity::Write
             || opts.scan_block_cache
             || opts.direct_ingest
-            || opts.put_in_place
-            || opts.adaptive_shape
             || opts.upkeep != Upkeep::Inline)
     {
         return Err(unsupported(
             "shared_writers writes the live table from every thread with nothing logged: \
-             it needs SyncPolicy::Explicit with held_frames off, Upkeep::Inline, and \
-             scan_block_cache, direct_ingest, put_in_place and adaptive_shape off",
+             it needs Atomicity::Write, Upkeep::Inline, and scan_block_cache and \
+             direct_ingest off",
         ));
     }
     Ok(())

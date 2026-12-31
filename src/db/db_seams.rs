@@ -3,13 +3,12 @@
 
 use super::*;
 
-/// A caller's handle's slot and its count in `Shared::live_handles`, given
-/// back where a panic ends the claim before there is a `Reader` to.
+/// A caller's handle's slot, given back where a panic ends the claim before
+/// there is a `Reader` to.
 struct ClaimedSlot<'a>(&'a Shared, usize);
 
 impl Drop for ClaimedSlot<'_> {
     fn drop(&mut self) {
-        self.0.live_handles.fetch_sub(1, AtomicOrdering::Release);
         self.0.readers.release(self.1);
     }
 }
@@ -35,33 +34,14 @@ impl Reader {
     /// own asks for its own. The table grows past its first 256 slots as
     /// handles come (`Grown`), and the first 256 pin as cheaply as ever.
     ///
-    /// From the writer (`Db`), under `Options::put_in_place` with a log that
-    /// builds frames, refused while the live table holds a write no commit
-    /// has covered, since a put may have overwritten a committed value there,
-    /// and a handle under `Latest` or `Snapshot` would read the overwrite as
-    /// committed. A put overwrites
-    /// nothing while a handle is live (`Db::put_pinned`), so what a handle
-    /// claimed after a commit reads was committed, and stays as it read it,
-    /// and a handle claimed from a handle is refused nothing.
-    ///
     /// A handle may outlive the store, and reads on what it held. The last
     /// one of a store under a cipher ends the thread that gives the store's
     /// cache back, which until then keeps those reads within
     /// `StoreCipher::cache_bytes`.
     pub fn reader(&self) -> crate::Result<Reader> {
+        // The writer's forms are published for the handle from the state, which
+        // is read inside an operation alone (`publish_for_handle`).
         let _e = self.entered();
-        let mem = self.mem();
-        if self.opts.put_in_place
-            && self.opts.held_frames
-            && self.slot.is_none()
-            && !mem.ordered
-            && mem.log_len() > mem.committed_at().0
-        {
-            return Err(crate::Error::from(misuse(
-                "put_in_place: a handle is claimed with nothing staged, since a \
-                 staged put may have overwritten a committed value; commit first",
-            )));
-        }
         self.new_reader(true).map_err(crate::Error::from)
     }
 
@@ -257,10 +237,7 @@ impl Reader {
         // first array where the slot is.
         self.shared.write_counts.reach(slot);
         if counted {
-            self.shared
-                .live_handles
-                .fetch_add(1, AtomicOrdering::Relaxed);
-            // Until the handle is made, whose own drop gives them back.
+            // Until the handle is made, whose own drop gives it back.
             let claimed = ClaimedSlot(&self.shared, slot);
             self.publish_for_handle();
             std::mem::forget(claimed);
@@ -323,7 +300,7 @@ impl Reader {
             pin_slot: None,
             line: SlotLine::of(&self.shared.readers, Some(slot), None),
             depth: std::cell::Cell::new(0),
-            isolation: std::cell::Cell::new(Isolation::Latest),
+            isolation: std::cell::Cell::new(self.held_as(Isolation::Latest)),
             asked: std::cell::Cell::new(Isolation::Latest),
             page_snap: std::cell::Cell::new(false),
             snap_owed: std::cell::Cell::new(false),
@@ -2629,7 +2606,7 @@ impl Db {
             .store(micros, AtomicOrdering::Relaxed);
     }
 
-    /// Sharing on demand (`Options::share_on_write`), over the store's
+    /// Sharing on demand (`Atomicity::Write`), over the store's
     /// life: the shared tables the writer installed for handles that asked
     /// (`share`), the shared tables it left at the price of a freeze once
     /// their rent was paid (`unshare`), and the seals that made the next
@@ -2652,7 +2629,7 @@ impl Db {
     }
 
     /// Whether the store takes a handle's write by sharing its live table
-    /// on demand (`Options::share_on_write`, where it acts): a handle's
+    /// on demand (`Atomicity::Write`): a handle's
     /// write is then answered `false` by the one writer's table, and made
     /// again after a commit it lands in a shared one.
     #[doc(hidden)]

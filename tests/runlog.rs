@@ -1556,32 +1556,18 @@ fn a_held_commit_is_in_no_file_until_a_sync() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A held log with no frames (`Options::held_frames` off): a commit builds
+/// A store that logs nothing (`SyncPolicy::Unlogged`): a commit builds
 /// none, so nothing reaches the log's file and nothing is held; the store
 /// reads its commits; a process's death takes everything no drain covered,
 /// whole; a `sync` is a drain, and the store reopens with everything before
 /// it. A run of ordered ingest begun over a commit no drain covered does not
 /// say everything before it was synced: a crash takes the commit and the
 /// run, and the store opens, where a note that said so would have the open
-/// refuse a store with a record lost before the run. Under any other policy
-/// the option is refused, since their promise is the log.
+/// refuse a store with a record lost before the run.
 #[test]
 fn a_log_with_no_frames_writes_nothing_and_its_sync_drains() {
-    for sync in [SyncPolicy::Always, SyncPolicy::EveryN(4)] {
-        let d = scratch("frameless-refused");
-        let o = Options {
-            held_frames: false,
-            sync,
-            ..common::options()
-        };
-        assert!(
-            Db::create(&d, o).is_err(),
-            "{sync:?} took a log with no frames"
-        );
-        let _ = std::fs::remove_dir_all(&d);
-    }
     let opts = || Options {
-        held_frames: false,
+        sync: SyncPolicy::Unlogged,
         ..inline(explicit())
     };
     let d = scratch("frameless");
@@ -5481,8 +5467,8 @@ fn a_lost_sector_the_last_two_commits_share_takes_both_and_an_earlier_one_is_ref
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A batch dropped from a log that builds no frames (`Options::held_frames`
-/// off) gives back the sequence numbers its records took, as one dropped
+/// A batch dropped from a store that logs nothing (`SyncPolicy::Unlogged`)
+/// gives back the sequence numbers its records took, as one dropped
 /// from a log with frames does (`Wal::unstage`): a run of ordered ingest
 /// that begins after it, with nothing owed a sync, says in its note that
 /// everything before it was synced, and a number no record holds would
@@ -5499,8 +5485,11 @@ fn a_lost_sector_the_last_two_commits_share_takes_both_and_an_earlier_one_is_ref
 #[test]
 fn a_batch_dropped_from_a_log_with_no_frames_leaves_no_gap_before_a_run() {
     let held = |frames: bool| Options {
-        sync: SyncPolicy::Explicit,
-        held_frames: frames,
+        sync: if frames {
+            SyncPolicy::Explicit
+        } else {
+            SyncPolicy::Unlogged
+        },
         ..common::options()
     };
     // No write of the log is there to fail under a commit of a batch.

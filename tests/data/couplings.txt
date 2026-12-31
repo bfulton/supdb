@@ -89,7 +89,6 @@ src/db.rs	Db::log_refusal	vault::Place	code	1	S6	the place in the sealed log a s
 src/db.rs	Db::log_run	run logged	code	2	S4 (conditional; else stays)	
 src/db.rs	Db::maint_request	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
 src/db.rs	Db::next_wal_file	vault::real	code	1	S6	the log's pass-by-name surfaced in the engine (check 2.3)
-src/db.rs	Db::remake_live	vault::under	code	1	S6	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there and holds the first file it walks to it, the writer notes it at each freeze, and a refusal names it
 src/db.rs	LogWalk::<item>	vault::Place	code	1	S6	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there and holds the first file it walks to it, the writer notes it at each freeze, and a refusal names it
 src/db.rs	LogWalk::place	vault::Place	code	1	S6	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there and holds the first file it walks to it, the writer notes it at each freeze, and a refusal names it
 src/db.rs	Manifest::<item>	vault::Place	code	1	S6	the place in the sealed log a slot says its coverage ends at (vault::Place): the open reads the log from there and holds the first file it walks to it, the writer notes it at each freeze, and a refusal names it
@@ -152,8 +151,6 @@ src/db.rs	a_merge_that_failed_under_a_cipher_is_planned_again_after_a_while	vaul
 src/db.rs	a_promotion_that_failed_under_a_cipher_is_made_by_the_next_flush	crypt	test	2	stays	the promotion that failed, made again under a cipher: the test names the store's cipher in its options
 src/db.rs	a_promotion_that_failed_under_a_cipher_is_made_by_the_next_flush	vault::tests	test	1	stays	the promotion that failed, made again under a cipher: the test names the store's cipher in its options
 src/db.rs	a_store_an_old_look_appended_behind_a_hole_opens_to_what_it_held	vault::OLD_FORM	test	2	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
-src/db.rs	an_open_over_a_covered_hole_makes_its_table_again_from_the_place	sealed log/manifest	test	1	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
-src/db.rs	an_open_over_a_covered_hole_makes_its_table_again_from_the_place	vault::under	test	2	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	an_open_under_a_cipher_cuts_its_frames_only_where_a_record_may_stand_past	vault::OLD_FORM	test	2	stays	tests of the sealed log's place: a hole, a torn record, a lost header, another history's file, and the forms v0.1.0 wrote
 src/db.rs	begins_create	vault::MARKER	code	1	stays	what a creation a crash ended before its first slot landed leaves names the cipher's marker among its own files: the open reads such a directory as no store and a creation sweeps it, the marker under its name and its temp name
 src/db.rs	Db::open	attn/rest word	code	1	stays	the open names the mode: the bits every handle takes (Shared::attn_bits), ATTN_PAGED where the store is under a cipher, read by Reader::paged_bits

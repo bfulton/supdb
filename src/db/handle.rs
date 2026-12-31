@@ -1256,14 +1256,6 @@ pub struct Db {
     /// files, and the live table's bytes the replay rebuilt. Zero for a
     /// store `Db::create` made.
     pub(super) open_replayed: [u64; 2],
-    /// The puts that overwrote a value where it lay
-    /// (`Options::put_in_place`, `Db::puts_in_place`).
-    pub(super) puts_in_place: u64,
-    /// Where the last of them was made: the live table's number
-    /// (`State::lives`) and its count of commits (`MemTable::mark`). A
-    /// table at both holds a put no commit has covered over a value one
-    /// had, which a rollback cannot give back (`Db::drop_staged`).
-    pub(super) in_place_at: (u64, u64),
     /// The epoch past the live table a dropped batch had made again last
     /// (`Db::drop_staged`), zero for none: no other is made again while a
     /// pin from before it that reaches the live table stands, or a read in
@@ -1315,7 +1307,7 @@ pub struct Db {
     /// The writer's own strides of a shared live table
     /// (`Options::shared_writers`), as a handle that writes keeps its own.
     pub(super) shared_local: TableLocal,
-    /// Sharing on demand (`Options::share_on_write`): whether the next
+    /// Sharing on demand (`Atomicity::Write`): whether the next
     /// live table the writer makes is a shared one (`fresh_table`), chosen
     /// where a handle asked for one (`share`) and taken back where none
     /// writes (`unshare`, `seal`).
@@ -1335,12 +1327,8 @@ pub struct Db {
     pub(super) share_wrote: bool,
     /// Whether the writer has put since the last look, and whether it had by
     /// that look, where its own puts ask for the shared table as a handle's
-    /// do (`Options::put_in_place` with no frames).
+    /// do (`Atomicity::Write`).
     pub(super) share_puts: [bool; 2],
-    /// Whether the seal the look at the handles made has dropped the batch
-    /// staged behind it (`Db::share`, `Db::note_dropped`): the commit that
-    /// looked answers that failure itself (`share_look_failed`).
-    pub(super) look_dropped: bool,
     /// `max_key` is to be looked at before a run of ordered ingest is
     /// judged against it (`refresh_max_key`): it is short of the store's
     /// greatest key (`max_key_short`) or may be past it (`max_key_high`).
@@ -1450,7 +1438,7 @@ pub struct Db {
     /// (`cipher_mark`).
     pub(super) flushed: u64,
     /// The sequence the last commit with no frames ended at
-    /// (`Options::held_frames` off): that commit and every one before it
+    /// (`SyncPolicy::Unlogged`): that commit and every one before it
     /// are in the memtable alone until a manifest on the device covers it
     /// (`Shared::log_covered`), and until then the log answers as one with
     /// frames no sync has covered (`Db::log_unsynced`).
@@ -2622,14 +2610,8 @@ impl Drop for Reader {
                     .fetch_sub(1, AtomicOrdering::Relaxed);
             }
             if self.counted {
-                // A release: a writer that overwrites in place once the
-                // count reads nothing does so after this handle's reads
-                // (`Options::put_in_place`, `Db::put_pinned`).
-                self.shared
-                    .live_handles
-                    .fetch_sub(1, AtomicOrdering::Release);
-                // And one that kept tables: a handle's word for its forms
-                // is its claim's for its life (`forms_off_scan`).
+                // One that kept tables: a handle's word for its forms is its
+                // claim's for its life (`forms_off_scan`).
                 if !self.forms_off_now.get() {
                     self.shared
                         .table_handles
@@ -2659,22 +2641,22 @@ impl Drop for Reader {
 }
 
 impl Reader {
-    /// An experiment, refused (`ErrorKind::Refused`) in every store the
-    /// documented options open: it takes `SyncPolicy::Explicit` over a log
-    /// that holds no frames (`Options::held_frames` off), where a table is
-    /// shared with the handle that writes, or `Options::shared_writers`.
-    ///
-    /// Made from inside a read's callback, it moves the handle's own reads:
-    /// those begun after it, until the outermost read ends, are of the store
-    /// as it stood at the write.
-    ///
     /// `value` put to `key` from this handle's thread, beside the writer and
-    /// every other handle that writes, with no lock between them. Every read
-    /// takes it as it lands, and nothing of it is promised until the store's
-    /// `sync`, `flush` or close, as with any write under the held log.
-    /// `Ok(false)`, with nothing written, where the live table is full: the
-    /// writer's next `commit` freezes it, and the write is made again after
-    /// that. `ErrorKind::Refused`, with nothing written, for a key longer than
+    /// every other handle that writes, with no lock between them: for a store
+    /// opened with [`Atomicity::Write`], and refused (`ErrorKind::Refused`) in
+    /// any other, whose one writer is the `Db`.
+    ///
+    /// Every read takes the write as it lands, and nothing of it is promised
+    /// until the store's `sync`, `flush` or close, each of which covers every
+    /// write that returned before it was called.
+    ///
+    /// `Ok(false)`, with nothing written, where the live table takes no
+    /// handle's write until the `Db`'s next `commit`, which makes room: the
+    /// table is full, a reader holds a snapshot of it, or the writer has been
+    /// the only one to write. The caller has the writer commit, on whichever
+    /// thread holds it, and makes the write again.
+    ///
+    /// `ErrorKind::Refused`, with nothing written, for a key longer than
     /// [`MAX_KEY_LEN`] or a value longer than [`MAX_VALUE_LEN`], through a
     /// handle that holds a snapshot, and once the store has closed or dropped.
     ///
@@ -2756,6 +2738,9 @@ impl Reader {
         let mut l = std::mem::take(&mut *self.shared_local.borrow_mut());
         let r = self.cond_shared(&mut l, st, key, expect, w);
         *self.shared_local.borrow_mut() = l;
+        if matches!(r, Ok(CondWrite::Full)) {
+            self.asks_table();
+        }
         r
     }
 
@@ -3175,7 +3160,7 @@ impl Reader {
         let mem = &self.state().mem;
         if mem.shared.is_none() {
             // The one writer's table, in a store that shares on demand
-            // (`Options::share_on_write`): `false`, as a full shared table
+            // (`Atomicity::Write`): `false`, as a full shared table
             // answers, so the caller's remedy is the one it has for that
             // -- commit, and write again -- and the commit finds this
             // handle among the writers and installs a shared table
@@ -3204,7 +3189,11 @@ impl Reader {
                 return Ok(true);
             }
         }
-        mem.write_shared(&mut l, Some(&self.shared.readers), hash, key, w)
+        let done = mem.write_shared(&mut l, Some(&self.shared.readers), hash, key, w)?;
+        if !done {
+            self.asks_table();
+        }
+        Ok(done)
     }
 
     /// Under `Options::shared_writers`: `key`'s values given to `f`,
@@ -3281,6 +3270,7 @@ impl Reader {
                 }
                 // Full, or full for a block refused.
                 SharedRmw::Whole(false) => {
+                    self.asks_table();
                     return mem.full_answer().map_err(crate::Error::from);
                 }
                 SharedRmw::Spread => {}
@@ -3295,6 +3285,7 @@ impl Reader {
         }
         drop(l);
         let Some((below, live)) = self.rmw_spread(st, key, value, lacks, ask)? else {
+            self.asks_table();
             return Ok(false);
         };
         drop(w);
@@ -3329,7 +3320,25 @@ impl Reader {
                 "the store this handle writes to is closed: nothing is left to keep the write",
             ));
         }
+        self.asks_table();
         Ok(false)
+    }
+
+    /// This handle asks for a table to write: its write in progress found
+    /// none to take it, or it is claimed to write (`Db::writer`). It is to
+    /// come back once the writer's commit has installed one
+    /// (`Shared::handle_waits`). Nothing of the writer's own write, which
+    /// makes the table it lacks itself.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn asks_table(&self) {
+        if let Some(slot) = self.slot {
+            let c = &self.shared.write_counts[slot];
+            c.refused.store(
+                c.count.load(AtomicOrdering::Relaxed),
+                AtomicOrdering::Release,
+            );
+        }
     }
 
     /// A write inside an operation of its handle's: the handle's reads
@@ -3366,10 +3375,8 @@ impl Reader {
     pub(super) fn may_write_shared(&self) -> Result<&WriteCount> {
         if !self.opts.shared_writers && !self.shared.shares {
             return Err(misuse(
-                "a handle writes only to a store whose log holds no frames \
-                 (SyncPolicy::Explicit with Options::held_frames off) and that shares its live \
-                 table, on demand (Options::share_on_write, without adaptive_shape) or always \
-                 (Options::shared_writers)",
+                "a handle writes only to a store opened with Atomicity::Write, which takes \
+                 each write by itself; in this one the writer commits batches",
             ));
         }
         let Some(slot) = self.slot else {

@@ -18,7 +18,9 @@ use std::path::{Path, PathBuf};
 use supdb::Encryption;
 #[cfg(feature = "cipher")]
 use supdb::StoreCipher;
-use supdb::{Db, HelperFault, Options, Reader, SegmentOptions, SegmentWriter, SyncPolicy};
+use supdb::{
+    Atomicity, Db, HelperFault, Options, Reader, SegmentOptions, SegmentWriter, SyncPolicy,
+};
 
 mod common;
 #[cfg(feature = "cipher")]
@@ -13692,9 +13694,9 @@ fn what_a_handle_wrote_is_not_lost_when_the_newest_slot_is_damaged() {
         let d = scratch(&format!("oo-{tag}"));
         let c = scratch(&format!("oo-{tag}-kill"));
         let opts = Options {
-            sync: SyncPolicy::Explicit,
+            sync: SyncPolicy::Unlogged,
             direct_ingest: false,
-            held_frames: false,
+            atomicity: Atomicity::Write,
             shared_writers: true,
             scan_block_cache: false,
             upkeep: supdb::Upkeep::Inline,
@@ -15617,7 +15619,9 @@ fn a_runs_due_commit_over_a_log_that_owes_nothing_syncs_no_log() {
             let every = match sync {
                 SyncPolicy::EveryN(n) => n,
                 SyncPolicy::Always => 1,
-                SyncPolicy::Explicit => unreachable!("{p}: a policy with no due commit"),
+                SyncPolicy::Explicit | SyncPolicy::Unlogged => {
+                    unreachable!("{p}: a policy with no due commit")
+                }
             };
             assert_eq!(
                 dl_until_due(&mut db, &mut next, p),
@@ -22864,15 +22868,14 @@ fn a_held_logs_failed_commit_drops_its_batch() {
     }
 }
 
-/// A batch whose puts overwrote values where they lay is dropped as any
-/// is (`Options::put_in_place`): the live table made again from the log
-/// its commits went to, from where the table began -- the log's files,
-/// one a size rotation closed among them, and the batches it holds
-/// unwritten -- and nothing of what a seal took out of it made again. By
-/// a rollback and by a commit whose spill failed, in the clear and under
+/// A batch whose puts replaced committed values is dropped, those values
+/// read again: over a live table whose commits went to several files of the
+/// log, one a size rotation closed among them, and to batches the log holds
+/// unwritten, with nothing of what a seal took out of the table read twice.
+/// By a rollback and by a commit whose spill failed, in the clear and under
 /// a cipher; the store goes on, and reopens to what it read.
 #[test]
-fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() {
+fn a_batch_that_replaced_committed_values_is_dropped_and_they_are_read_again() {
     for (tag, cipher) in [
         ("clear", false),
         ("cipher", cfg!(all(target_os = "linux", feature = "cipher"))),
@@ -22880,9 +22883,6 @@ fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() 
         let d = scratch(&format!("dur-contract-in-place-{tag}"));
         let o = Options {
             sync: SyncPolicy::Explicit,
-            put_in_place: true,
-            scan_block_cache: false,
-            upkeep: supdb::Upkeep::Inline,
             wal_hold_bytes: 2 << 10,
             seal_bytes: 16 << 10,
             ..logged()
@@ -22937,16 +22937,13 @@ fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() 
         );
         let before = whole(&db);
         // Dropped by a rollback.
-        let at = db.puts_in_place();
         db.put(b"k001", b"vXXXXXXX");
         db.append(b"new", b"x");
-        assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
         db.rollback().unwrap();
         assert_eq!(whole(&db), before, "{tag}: the rollback");
         // Dropped by a commit that failed before its batch committed.
         db.put(b"k002", b"vYYYYYYY");
         db.append(b"big", &vec![b'b'; 4 << 10]);
-        assert_eq!(db.puts_in_place(), at + 2, "premise: overwritten in place");
         db.fail_next_wal_write(0);
         db.commit().expect_err("the spill's injected failure");
         assert_eq!(whole(&db), before, "{tag}: the failed commit");
@@ -22961,56 +22958,12 @@ fn a_batch_that_overwrote_in_place_is_dropped_and_the_table_made_from_the_log() 
         assert_eq!(whole(&db), after, "{tag}: the reopened store");
         // And dropped where the live table is the open's, made by its
         // replay from where the manifest left off.
-        let at = db.puts_in_place();
         db.put(b"k003", b"vWWWWWWW");
-        assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
         db.rollback().unwrap();
         assert_eq!(whole(&db), after, "{tag}: the rollback after the open");
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
-}
-
-/// Puts that overwrite where the value lay add nothing to the table, and
-/// their log is bounded all the same (`Options::put_in_place`): the table
-/// is sealed once a few files of the log have closed behind it.
-#[test]
-fn a_table_overwritten_in_place_is_sealed_by_its_log() {
-    let d = scratch("dur-in-place-log");
-    let o = Options {
-        sync: SyncPolicy::Explicit,
-        put_in_place: true,
-        scan_block_cache: false,
-        upkeep: supdb::Upkeep::Inline,
-        wal_hold_bytes: 0,
-        seal_bytes: 64 << 10,
-        ..logged()
-    };
-    let mut db = Db::create(&d, o).unwrap();
-    let mut most = 0;
-    for i in 0..4_000u32 {
-        let v = [i as u8; 1_000];
-        db.put(format!("k{:02}", i % 20).as_bytes(), &v);
-        db.commit().unwrap();
-        // The seals handed so far landed, whose files of the log go.
-        if i % 50 == 49 {
-            db.settle().unwrap();
-            most = most.max(wal_names(&d).len());
-        }
-    }
-    assert!(db.puts_in_place() > 2_000, "premise: overwritten in place");
-    let rotated = db.seal_waits().wal_rotations;
-    assert!(rotated > 40, "premise: {rotated} files of the log closed");
-    assert!(most <= 6, "{most} files of the log at once");
-    db.put(b"k01", b"dropped");
-    db.rollback().unwrap();
-    assert_eq!(
-        read_vec(&db, b"k01"),
-        vec![vec![(3_981u32) as u8; 1_000]],
-        "the last committed value"
-    );
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A segment's last key damaged on its file after the open is still the
@@ -23098,13 +23051,10 @@ fn a_put_past_a_dropped_batch_and_a_damaged_last_key_replaces() {
 /// table, which holds both sides of the run, is sealed at the open, and the
 /// table made again begins behind it. The store goes on.
 #[test]
-fn a_batch_is_dropped_in_place_in_a_store_opened_over_a_run() {
+fn a_batch_is_dropped_in_a_store_opened_over_a_run() {
     let d = scratch("dur-in-place-run");
     let opts = Options {
         sync: SyncPolicy::Explicit,
-        put_in_place: true,
-        scan_block_cache: false,
-        upkeep: supdb::Upkeep::Inline,
         wal_hold_bytes: 0,
         ..common::files(base())
     };
@@ -23142,7 +23092,6 @@ fn a_batch_is_dropped_in_place_in_a_store_opened_over_a_run() {
     for k in ["a", "c", "m", "d"] {
         db.put(k.as_bytes(), b"XXXXXXXX");
     }
-    assert!(db.puts_in_place() > 0, "premise: overwritten in place");
     db.rollback().unwrap();
     assert_eq!(whole(&db), before, "the rollback");
     db.put(b"a", b"after---");
@@ -23159,13 +23108,10 @@ fn a_batch_is_dropped_in_place_in_a_store_opened_over_a_run() {
 /// The same over a run with no frame of the log beside it: the open's table
 /// is empty, and begins behind the run.
 #[test]
-fn a_batch_is_dropped_in_place_in_a_store_opened_over_a_run_alone() {
+fn a_batch_is_dropped_in_a_store_opened_over_a_run_alone() {
     let d = scratch("dur-in-place-run-alone");
     let opts = Options {
         sync: SyncPolicy::Explicit,
-        put_in_place: true,
-        scan_block_cache: false,
-        upkeep: supdb::Upkeep::Inline,
         wal_hold_bytes: 0,
         ..common::files(base())
     };
@@ -23185,7 +23131,6 @@ fn a_batch_is_dropped_in_place_in_a_store_opened_over_a_run_alone() {
     let before = whole(&db);
     assert_eq!(before.len(), 2, "premise: the run and the log");
     db.put(b"d", b"XXXXXXXX");
-    assert!(db.puts_in_place() > 0, "premise: overwritten in place");
     db.rollback().unwrap();
     assert_eq!(whole(&db), before, "the rollback");
     db.put(b"d", b"after---");
@@ -23195,52 +23140,12 @@ fn a_batch_is_dropped_in_place_in_a_store_opened_over_a_run_alone() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A table made again from a log that does not reach the last commit --
-/// here the live log file gone from under the store -- is no table: the
-/// drop fails, the failure is kept, and nothing commits until a reopen.
-#[test]
-fn a_drop_whose_log_does_not_reach_the_last_commit_is_kept_as_a_failure() {
-    let d = scratch("dur-in-place-short-log");
-    let opts = Options {
-        sync: SyncPolicy::Explicit,
-        put_in_place: true,
-        scan_block_cache: false,
-        upkeep: supdb::Upkeep::Inline,
-        wal_hold_bytes: 0,
-        ..common::files(logged())
-    };
-    let mut db = Db::create(&d, opts).unwrap();
-    for i in 0..20u32 {
-        db.put(format!("k{i:03}").as_bytes(), format!("v{i:07}").as_bytes());
-        db.commit().unwrap();
-    }
-    db.sync().unwrap();
-    let live: Vec<std::path::PathBuf> = std::fs::read_dir(&d)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("wal-"))
-        .collect();
-    assert_eq!(live.len(), 1, "premise: one log file: {live:?}");
-    std::fs::remove_file(&live[0]).unwrap();
-    let at = db.puts_in_place();
-    db.put(b"k001", b"vXXXXXXX");
-    assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
-    let e = db
-        .rollback()
-        .expect_err("a table made from a log short of the last commit");
-    assert!(e.to_string().contains("not the last commit's"), "{e}");
-    db.put(b"k002", b"vYYYYYYY");
-    assert!(db.commit().is_err(), "a commit after the kept failure");
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
 /// The same where the live table is the open's and the log file it
 /// replayed from also holds frames a seal took before it: the table made
 /// again begins where the manifest left off, and nothing the segments
 /// hold is made again in it.
 #[test]
-fn a_batch_that_overwrote_in_place_after_an_open_is_dropped_from_where_the_open_began() {
+fn a_batch_after_an_open_is_dropped_down_to_what_the_open_replayed() {
     for (tag, cipher) in [
         ("clear", false),
         ("cipher", cfg!(all(target_os = "linux", feature = "cipher"))),
@@ -23248,9 +23153,6 @@ fn a_batch_that_overwrote_in_place_after_an_open_is_dropped_from_where_the_open_
         let d = scratch(&format!("dur-in-place-open-{tag}"));
         let o = Options {
             sync: SyncPolicy::Explicit,
-            put_in_place: true,
-            scan_block_cache: false,
-            upkeep: supdb::Upkeep::Inline,
             wal_hold_bytes: 2 << 10,
             seal_bytes: 16 << 10,
             ..logged()
@@ -23278,9 +23180,7 @@ fn a_batch_that_overwrote_in_place_after_an_open_is_dropped_from_where_the_open_
             "premise: a log file the open replayed: {names:?}"
         );
         let before = whole(&db);
-        let at = db.puts_in_place();
         db.put(b"k001", b"vXXXXXXX");
-        assert_eq!(db.puts_in_place(), at + 1, "premise: overwritten in place");
         db.rollback().unwrap();
         assert_eq!(
             db.seal_waits().wal_rotations,
@@ -24393,7 +24293,7 @@ fn a_created_stores_first_table_is_bound_by_its_records() {
 }
 
 /// A store kept in one file whose held log builds no frames
-/// (`Options::held_frames` off), a manifest slot's fdatasync failed after
+/// (`SyncPolicy::Unlogged`), a manifest slot's fdatasync failed after
 /// a put: the failure is kept, no slot is written after it, and the
 /// reopen holds what the slot that failed names, which the page cache
 /// holds whole. Where that slot is the flush's seal of the put, it covers
@@ -24417,8 +24317,7 @@ fn a_kept_slot_failure_with_no_frames(merge: bool) {
     let d = scratch(&format!("dur-kept-slot-noframes-{tag}"));
     let opts = Options {
         one_file: true,
-        sync: SyncPolicy::Explicit,
-        held_frames: false,
+        sync: SyncPolicy::Unlogged,
         promote: false,
         // The flush's drain leaves its merge to the background, which a
         // held landing would otherwise park the flush behind.

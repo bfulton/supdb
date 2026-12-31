@@ -48,7 +48,6 @@ fn the_index_population_reaches_every_index_a_table_grows() {
                 &k,
                 b"v",
                 &rd,
-                false,
             );
         }
         let ix = m.index().unwrap();
@@ -87,7 +86,7 @@ fn a_growth_places_each_entry_once() {
                 .unwrap();
             let w = unsafe { super::Writing::for_test() };
             if by_put {
-                m.put(w, mem_hash(&k), &k, b"v", &rd, false);
+                m.put(w, mem_hash(&k), &k, b"v", &rd);
             } else {
                 m.append(w, mem_hash(&k), &k, b"v", &rd);
             }
@@ -135,10 +134,10 @@ fn an_index_made_ahead_takes_a_tables_writes_without_a_doubling() {
     assert_eq!(m.charge.bytes(), first + 8 * (SLOTS - INDEX_FIRST_SLOTS));
     let key = |i: usize| format!("{i:016}").into_bytes();
     for i in 0..SLOTS / 2 {
-        put_roomed(&m, &rd, &key(i), &i.to_le_bytes(), false);
+        put_roomed(&m, &rd, &key(i), &i.to_le_bytes());
     }
     assert_eq!((slots(&m), occupied(&m)), (SLOTS, SLOTS / 2), "half full");
-    put_roomed(&m, &rd, &key(SLOTS / 2), b"", false);
+    put_roomed(&m, &rd, &key(SLOTS / 2), b"");
     assert_eq!(slots(&m), 2 * SLOTS, "past half");
     for i in 0..SLOTS / 2 {
         assert_eq!(table_values(&m, &key(i)), [i.to_le_bytes()], "{i}");
@@ -223,8 +222,8 @@ fn a_full_tables_successor_begins_with_half_its_index() {
 }
 
 /// One write of the one writer's table with the room the engine makes
-/// before it: a put, over the head's bytes where `overwrite` may.
-fn put_roomed(m: &MemTable, rd: &Readers, k: &[u8], v: &[u8], overwrite: bool) {
+/// before it: a put.
+fn put_roomed(m: &MemTable, rd: &Readers, k: &[u8], v: &[u8]) {
     m.room(
         unsafe { super::Writing::for_test() },
         k.len(),
@@ -232,14 +231,7 @@ fn put_roomed(m: &MemTable, rd: &Readers, k: &[u8], v: &[u8], overwrite: bool) {
         rd,
     )
     .unwrap();
-    m.put(
-        unsafe { super::Writing::for_test() },
-        mem_hash(k),
-        k,
-        v,
-        rd,
-        overwrite,
-    );
+    m.put(unsafe { super::Writing::for_test() }, mem_hash(k), k, v, rd);
 }
 
 /// The key's values in the table, oldest first.
@@ -254,12 +246,11 @@ fn table_values(m: &MemTable, k: &[u8]) -> Vec<Vec<u8>> {
 
 /// An empty value whose chunk ends its arena block exactly has no byte in
 /// the block, and the offset its bytes would start at is the next block's
-/// first, a block no write has made yet. It is read, written over by
-/// another put of nothing, both by its chunk's header; found
-/// by its own offset, each was a panic for an offset past what was
+/// first, a block no write has made yet. It is read by its chunk's header;
+/// found by its own offset, it was a panic for an offset past what was
 /// published, in the caller's read or on the seal's thread.
 #[test]
-fn an_empty_value_that_ends_its_arena_block_is_read_and_written_over() {
+fn an_empty_value_that_ends_its_arena_block_is_read() {
     let rd = Readers::new(false);
     let m = table();
     let block = 1usize << ARENA_SHIFT;
@@ -268,11 +259,11 @@ fn an_empty_value_that_ends_its_arena_block_is_read_and_written_over() {
     let fill = 4096 - MemTable::put_bytes(b"");
     for i in 0..block / 4096 - 1 {
         let k = format!("fill-{i:06}").into_bytes();
-        put_roomed(&m, &rd, &k, &vec![b'f'; fill], false);
+        put_roomed(&m, &rd, &k, &vec![b'f'; fill]);
     }
     let gap = 4096 - 2 * MemTable::put_bytes(b"");
-    put_roomed(&m, &rd, b"gap", &vec![b'g'; gap], false);
-    put_roomed(&m, &rd, b"last", b"", false);
+    put_roomed(&m, &rd, b"gap", &vec![b'g'; gap]);
+    put_roomed(&m, &rd, b"last", b"");
     assert_eq!(
         m.vals.tail(unsafe { super::Writing::for_test() }),
         block,
@@ -283,14 +274,8 @@ fn an_empty_value_that_ends_its_arena_block_is_read_and_written_over() {
         "premise: the block after it is not made"
     );
     assert_eq!(table_values(&m, b"last"), [b""]);
-    // Over itself, as a store with no handle live writes a put.
-    let head = m.get(b"last", MemTable::ALL).unwrap().head;
-    put_roomed(&m, &rd, b"last", b"", true);
-    assert_eq!(
-        m.get(b"last", MemTable::ALL).unwrap().head,
-        head,
-        "premise: the chain's head is where it was"
-    );
+    // And put again, which makes the block after it.
+    put_roomed(&m, &rd, b"last", b"");
     assert_eq!(table_values(&m, b"last"), [b""]);
 }
 
@@ -307,7 +292,7 @@ fn the_empty_key_after_a_full_key_block_makes_the_next() {
     for i in 0..block / klen {
         let mut k = vec![b'k'; klen];
         k[..8].copy_from_slice(&(i as u64).to_be_bytes());
-        put_roomed(&m, &rd, &k, b"", false);
+        put_roomed(&m, &rd, &k, b"");
     }
     assert_eq!(
         m.keys.tail(unsafe { super::Writing::for_test() }),
@@ -318,9 +303,9 @@ fn the_empty_key_after_a_full_key_block_makes_the_next() {
         m.keys.blocks[1].load(AtomicOrdering::Relaxed).is_null(),
         "premise: the block after it is not made"
     );
-    put_roomed(&m, &rd, b"", b"value", false);
+    put_roomed(&m, &rd, b"", b"value");
     assert_eq!(table_values(&m, b""), [b"value"]);
-    put_roomed(&m, &rd, b"after", b"value", false);
+    put_roomed(&m, &rd, b"after", b"value");
     assert_eq!(table_values(&m, b"after"), [b"value"]);
     assert_eq!(table_values(&m, b""), [b"value"]);
 }
@@ -371,7 +356,6 @@ fn the_hint_is_for_the_probes_slot() {
             k,
             b"v",
             &rd,
-            false,
         );
     }
     for (id, k) in keys.iter().enumerate() {
@@ -647,7 +631,6 @@ fn a_table_hashes_one_way_at_both_ends() {
             k,
             b"v",
             &rd,
-            false,
         );
     }
     for k in &keys {
@@ -657,165 +640,6 @@ fn a_table_hashes_one_way_at_both_ends() {
             m.get_with(m.hash_with(k, kw), k, MemTable::ALL).is_some(),
             "found by the reader's"
         );
-    }
-}
-
-/// A table that overwrites (`Options::put_in_place`) writes a put over
-/// the value a put left, where the lengths agree, and grows its arena
-/// by nothing; a value of another length, and a chain an append has
-/// grown past one value, take a tombstone and a value as before. Every
-/// read answers the last put either way, and a table that does not
-/// overwrite appends every put.
-#[test]
-fn a_put_overwrites_a_put_of_its_length_and_appends_anything_else() {
-    let rd = Readers::new(false);
-    for in_place in [true, false] {
-        let m = MemTable::new(BlockShape {
-            index_populated: true,
-            seed: crate::db::test_seed(),
-            pool: None,
-            tables: None,
-        })
-        .unwrap();
-        let k = b"overwritten-key".to_vec();
-        let wrote = |m: &MemTable, v: &[u8]| {
-            m.room(
-                unsafe { super::Writing::for_test() },
-                k.len(),
-                MemTable::put_bytes(v),
-                &rd,
-            )
-            .unwrap();
-            m.put(
-                unsafe { super::Writing::for_test() },
-                m.hash(&k),
-                &k,
-                v,
-                &rd,
-                in_place,
-            )
-        };
-        assert!(!wrote(&m, b"first"), "a new key's put appends");
-        let used = m.vals.used();
-        assert_eq!(wrote(&m, b"secnd"), in_place, "a put of the same length");
-        assert_eq!(m.vals.used() == used, in_place, "the arena is where it was");
-        assert_eq!(values(&m, &k), Some((vec![b"secnd".to_vec()], true)));
-        assert!(
-            !wrote(&m, b"longer value"),
-            "a put of another length appends"
-        );
-        assert_eq!(values(&m, &k), Some((vec![b"longer value".to_vec()], true)));
-        assert_eq!(wrote(&m, b"longer VALUE"), in_place, "and is a put's again");
-        assert_eq!(values(&m, &k), Some((vec![b"longer VALUE".to_vec()], true)));
-        // An append makes the chain two values: the head's predecessor
-        // is a value, not the tombstone, so the next put appends.
-        m.room(
-            unsafe { super::Writing::for_test() },
-            k.len(),
-            MemTable::append_bytes(b"extra value!"),
-            &rd,
-        )
-        .unwrap();
-        m.append(
-            unsafe { super::Writing::for_test() },
-            m.hash(&k),
-            &k,
-            b"extra value!",
-            &rd,
-        );
-        assert!(!wrote(&m, b"after append"), "a chain of two values");
-        assert_eq!(values(&m, &k), Some((vec![b"after append".to_vec()], true)));
-        // The writes are logged as writes either way.
-        assert_eq!(m.log_len(), 6);
-        // An empty value's chunk is a header alone, as long as a
-        // tombstone's, so a head appended right after one sits where a
-        // put's would: only the tombstone check tells them apart.
-        let j = b"empty-then-more".to_vec();
-        m.room(
-            unsafe { super::Writing::for_test() },
-            j.len(),
-            MemTable::append_bytes(b""),
-            &rd,
-        )
-        .unwrap();
-        m.append(
-            unsafe { super::Writing::for_test() },
-            m.hash(&j),
-            &j,
-            b"",
-            &rd,
-        );
-        m.room(
-            unsafe { super::Writing::for_test() },
-            j.len(),
-            MemTable::append_bytes(b"abc"),
-            &rd,
-        )
-        .unwrap();
-        m.append(
-            unsafe { super::Writing::for_test() },
-            m.hash(&j),
-            &j,
-            b"abc",
-            &rd,
-        );
-        m.room(
-            unsafe { super::Writing::for_test() },
-            j.len(),
-            MemTable::put_bytes(b"xyz"),
-            &rd,
-        )
-        .unwrap();
-        assert!(
-            !m.put(
-                unsafe { super::Writing::for_test() },
-                m.hash(&j),
-                &j,
-                b"xyz",
-                &rd,
-                in_place
-            ),
-            "no tombstone under the head"
-        );
-        assert_eq!(values(&m, &j), Some((vec![b"xyz".to_vec()], true)));
-        // A key whose first write in the table is an append: its one
-        // value links to nothing and stands over no tombstone, so an
-        // older source's values below it are live, and a put of its
-        // length appends the tombstone that masks them.
-        let a = b"appended-first".to_vec();
-        m.room(
-            unsafe { super::Writing::for_test() },
-            a.len(),
-            MemTable::append_bytes(b"abcd"),
-            &rd,
-        )
-        .unwrap();
-        m.append(
-            unsafe { super::Writing::for_test() },
-            m.hash(&a),
-            &a,
-            b"abcd",
-            &rd,
-        );
-        m.room(
-            unsafe { super::Writing::for_test() },
-            a.len(),
-            MemTable::put_bytes(b"wxyz"),
-            &rd,
-        )
-        .unwrap();
-        assert!(
-            !m.put(
-                unsafe { super::Writing::for_test() },
-                m.hash(&a),
-                &a,
-                b"wxyz",
-                &rd,
-                in_place
-            ),
-            "a value that links to nothing"
-        );
-        assert_eq!(values(&m, &a), Some((vec![b"wxyz".to_vec()], true)));
     }
 }
 
@@ -856,7 +680,6 @@ fn a_table_of_puts_alone_grows_its_index_at_half_load() {
             &k,
             format!("v{i}").as_bytes(),
             &rd,
-            false,
         );
         let now = m.index().unwrap().slots.len();
         if now != slots {
@@ -893,7 +716,6 @@ fn a_table_of_puts_alone_grows_its_index_at_half_load() {
             &k,
             format!("w{i}").as_bytes(),
             &rd,
-            false,
         );
     }
     for i in 0..20_000u32 {
@@ -940,7 +762,6 @@ fn two_keys_that_share_a_tag_are_two_entries() {
         &ka,
         b"a1",
         &rd,
-        false,
     );
     m.room(
         unsafe { super::Writing::for_test() },
@@ -955,7 +776,6 @@ fn two_keys_that_share_a_tag_are_two_entries() {
         &kb,
         b"b1",
         &rd,
-        false,
     );
     assert_eq!(m.len(), 2, "two keys, two entries");
     assert_eq!(values(&m, &ka), Some((vec![b"a1".to_vec()], true)));
@@ -979,7 +799,6 @@ fn two_keys_that_share_a_tag_are_two_entries() {
         &kb,
         b"b2",
         &rd,
-        false,
     );
     m.room(
         unsafe { super::Writing::for_test() },
@@ -994,7 +813,6 @@ fn two_keys_that_share_a_tag_are_two_entries() {
         &ka,
         b"a2",
         &rd,
-        false,
     );
     assert_eq!(m.len(), 2);
     assert_eq!(values(&m, &ka), Some((vec![b"a2".to_vec()], true)));

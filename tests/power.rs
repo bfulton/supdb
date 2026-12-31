@@ -823,8 +823,8 @@ fn write(db: &mut Db, c: usize) {
     }
 }
 
-/// Whether commit `c` of a history under `put_in_place` puts the pin: all
-/// but every fourth, which comes behind a dropped batch that overwrote it,
+/// Whether commit `c` of a history that drops batches (`DROPS`) puts the pin:
+/// all but every fourth, which comes behind a dropped batch that replaced it,
 /// so that what the drop left of it stands for the cuts to find.
 fn pinned(c: usize) -> bool {
     c % 4 != 3
@@ -912,8 +912,12 @@ fn c_of(db: &Reader, most: usize) -> usize {
         .unwrap_or_else(|| panic!("the store holds no prefix of {most} commits: {got:?}"))
 }
 
-/// The batches a history dropped after a put overwrote in place.
-static IN_PLACE_DROPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// The batches dropped by the histories this thread runs, where they drop
+    /// any: one that puts `pin` before every other commit, taken back by a
+    /// rollback.
+    static DROPS: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
 
 /// A history of `n` commits of three appends each under `opts`, with a
 /// seal, a flush or a sync every few: the count of commits that a call
@@ -957,24 +961,20 @@ fn history_in(
     let window = match opts.sync {
         SyncPolicy::Always => Some(1),
         SyncPolicy::EveryN(n) => Some(n.max(1) as usize),
-        SyncPolicy::Explicit => None,
+        SyncPolicy::Explicit | SyncPolicy::Unlogged => None,
     };
     let mut acked = 0;
     let mut done: usize = 0;
     for c in 0..n {
-        // Under `put_in_place`, a batch that overwrites the committed value
-        // of `pin` where it lies, dropped, before every other commit: the
-        // live table made again from the log (`Db::rollback`).
-        if opts.put_in_place {
+        // A batch that replaces the committed value of `pin`, dropped, before
+        // every other commit (`DROPS`).
+        if let Some(dropped) = DROPS.get() {
             if c % 2 == 1 {
-                let at = db.puts_in_place();
                 db.put(b"pin", format!("drop{c:04}").as_bytes());
-                if db.puts_in_place() > at {
-                    IN_PLACE_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
                 if db.rollback().is_err() {
                     break;
                 }
+                DROPS.set(Some(dropped + 1));
             }
             if pinned(c) {
                 db.put(b"pin", format!("pin-{c:04}").as_bytes());
@@ -1102,10 +1102,10 @@ fn holds_a_prefix(
     }
     for k in at_least..=at_most {
         let want = written(0..k);
-        // Under `put_in_place` commit c left `pin-{c}` where it put it
-        // (`pinned`), and the batch dropped before it nothing.
+        // Commit c left `pin-{c}` where it put it (`pinned`), and the batch
+        // dropped before it nothing.
         let want_pin: Vec<Vec<u8>> = (0..k)
-            .rfind(|&c| opts.put_in_place && pinned(c))
+            .rfind(|&c| DROPS.get().is_some() && pinned(c))
             .map(|c| format!("pin-{c:04}").into_bytes())
             .into_iter()
             .collect();
@@ -1556,26 +1556,17 @@ fn every_step_of_a_held_log_reopens_to_what_a_sync_promised() {
     every_step("cut-held", held(), 24, 2);
 }
 
-/// A held log under `put_in_place`, a batch that overwrote in place
-/// dropped before every other commit: the drop writes nothing, and a cut
-/// at every step, in the clear and under a cipher, reopens to what a sync
-/// promised, the overwritten key's value its last kept commit's.
+/// A held log, a batch that replaced a committed value dropped before every
+/// other commit: the drop writes nothing, and a cut at every step, in the
+/// clear and under a cipher, reopens to what a sync promised, the replaced
+/// key's value its last kept commit's.
 #[test]
-fn every_step_of_a_held_log_dropping_what_it_overwrote_in_place_reopens_to_what_a_sync_promised() {
-    let in_place = |o: Options| Options {
-        put_in_place: true,
-        scan_block_cache: false,
-        upkeep: supdb::Upkeep::Inline,
-        ..o
-    };
-    let at = IN_PLACE_DROPS.load(std::sync::atomic::Ordering::Relaxed);
-    every_step("cut-in-place", in_place(held()), 24, 2);
-    assert!(
-        IN_PLACE_DROPS.load(std::sync::atomic::Ordering::Relaxed) > at,
-        "premise: a dropped batch overwrote in place"
-    );
+fn every_step_of_a_held_log_dropping_what_it_replaced_reopens_to_what_a_sync_promised() {
+    DROPS.set(Some(0));
+    every_step("cut-dropped", held(), 24, 2);
     #[cfg(feature = "cipher")]
-    every_step("cut-in-place-cipher", in_place(cipher(held())), 24, 1);
+    every_step("cut-dropped-cipher", cipher(held()), 24, 1);
+    assert!(DROPS.take() > Some(0), "premise: a batch dropped");
 }
 
 #[test]

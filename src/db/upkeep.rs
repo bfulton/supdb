@@ -2228,9 +2228,8 @@ impl Db {
         let mut share = 0u64;
         // Under the held log a burst's batch is lent and never filed here
         // or waited for (`Options::held_bursts_lend`).
-        let burst_lent = self.opts.held_bursts_lend
-            && matches!(self.opts.sync, SyncPolicy::Explicit)
-            && batch >= UPKEEP_WAKE_WRITES;
+        let burst_lent =
+            self.opts.held_bursts_lend && self.opts.sync.by_hand() && batch >= UPKEEP_WAKE_WRITES;
         if level == 1
             && self.opts.upkeep_inline_bursts()
             && !burst_lent

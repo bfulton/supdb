@@ -43,7 +43,7 @@
 //! KEYS, up to 200,000, operations).
 
 use std::time::Instant;
-use supdb::{Db, Options, SyncPolicy, Upkeep};
+use supdb::{Atomicity, Db, Options, SyncPolicy, Upkeep};
 
 /// A word of `i`, mixed.
 fn mix(i: u64) -> u64 {
@@ -90,12 +90,12 @@ fn other_len(len: usize) -> usize {
     }
 }
 
-/// The store's options: every table shared, under the held log with no
-/// frames, as the suite's shared arm.
+/// The store's options: every table shared and no log, as the suite's shared
+/// arm.
 fn options() -> Options {
     Options {
-        sync: SyncPolicy::Explicit,
-        held_frames: false,
+        sync: SyncPolicy::Unlogged,
+        atomicity: Atomicity::Write,
         scan_block_cache: false,
         upkeep: Upkeep::Inline,
         direct_ingest: false,

@@ -437,6 +437,11 @@ fn arms() -> Vec<Arm> {
     if common::one_file_switch() || common::stride_switch() {
         return v;
     }
+    // No log: a commit syncs nothing and its answer promises nothing, and a
+    // `sync` is a flush.
+    let mut unlogged = arm("unlogged", base(SyncPolicy::Unlogged));
+    unlogged.kinds.retain(|k| !k.ends_with("by writer"));
+    v.push(unlogged);
     v.push(arm(
         "one",
         Options {
@@ -821,9 +826,10 @@ fn every_sync_of(arm: &Arm) {
         "{name}: no build at a merge's output finish failed in {runs} runs"
     );
     // Under a policy that syncs every commit each of those is one the
-    // reopen was held to (`Told::acked`).
+    // reopen was held to (`Told::acked`). A store that logs nothing makes no
+    // name on the writer's thread but at its creation.
     assert!(
-        guarded_ok > 0,
+        guarded_ok > 0 || opts.sync == SyncPolicy::Unlogged,
         "{name}: no commit answered Ok behind a guarded directory fsync that failed"
     );
     println!(

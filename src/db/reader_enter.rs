@@ -216,17 +216,10 @@ impl Reader {
                     // entry the read names, as the length bounds the log
                     // it reads: a snapshot over the table's raw length
                     // named the writer's staged keys, and a scan counted
-                    // them against its limit with nothing to emit. A
-                    // shared table whose length its readers carry
-                    // bounds nothing: its
-                    // reads are unbounded, and a walk reads the length as
-                    // it walks (`MemTable::len`), so a get or a put reads
-                    // no length.
-                    let (log, len, wm) = if mem.shared.as_deref().is_some_and(|st| st.lazy_len) {
-                        (usize::MAX, usize::MAX, SEE_ALL)
-                    } else {
-                        mem.committed_at()
-                    };
+                    // them against its limit with nothing to emit. A store
+                    // with a shared table reads as `Dirty` does
+                    // (`held_as`).
+                    let (log, len, wm) = mem.committed_at();
                     self.log_bound.set(log);
                     self.len_bound.set(len);
                     self.wm.set(wm);
@@ -1183,8 +1176,22 @@ impl Reader {
             }
             return;
         }
-        self.isolation_to(isolation);
+        self.isolation_to(self.held_as(isolation));
         self.asked.set(isolation);
+    }
+
+    /// What a read under `asked` is held to: that, but in a store that takes
+    /// each write by itself (`Atomicity::Write`), where nothing is staged, a
+    /// read under `Isolation::Latest` is held to every write made, as one
+    /// under `Isolation::Dirty` is. The handle keeps what was asked beside it
+    /// (`isolation_now`), so no read of any store asks which it is in.
+    #[inline]
+    pub(super) fn held_as(&self, asked: Isolation) -> Isolation {
+        if asked == Isolation::Latest && self.opts.atomicity == Atomicity::Write {
+            Isolation::Dirty
+        } else {
+            asked
+        }
     }
 
     /// What a read of this handle sees now (`set_isolation`).
@@ -1199,7 +1206,7 @@ impl Reader {
     pub(super) fn isolation_now(&self) -> Isolation {
         let asked = self.asked.get();
         debug_assert!(
-            asked
+            self.held_as(asked)
                 == match self.moved.get() {
                     Some(to) => to.isolation,
                     None => self.isolation.get(),
@@ -1292,19 +1299,18 @@ impl Reader {
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         self.moved_pin
             .set((isolation == Isolation::Snapshot).then(|| rd.pin_past(pin)));
-        // SAFETY: inside an operation of this handle's its slot is pinned
-        // from the operation's start, or from the snapshot it began under,
-        // before this state was published: not freed under this handle.
-        let mem = &unsafe { &*p }.mem;
-        let (p, (log, len, wm)) = match isolation {
+        let held = self.held_as(isolation);
+        let (p, (log, len, wm)) = match held {
             Isolation::Dirty => self.dirty_at(),
-            Isolation::Latest if mem.shared.as_deref().is_some_and(|st| st.lazy_len) => {
-                (p, (usize::MAX, usize::MAX, SEE_ALL))
-            }
-            Isolation::Latest | Isolation::Snapshot => (p, mem.committed_at()),
+            // SAFETY: inside an operation of this handle's its slot is pinned
+            // from the operation's start, or from the snapshot it began
+            // under, before this state was published: not freed under this
+            // handle.
+            Isolation::Latest => (p, unsafe { &*p }.mem.committed_at()),
+            Isolation::Snapshot => self.snapshot_at(p),
         };
         self.moved.set(Some(View {
-            isolation,
+            isolation: held,
             held: p,
             log,
             len,
@@ -1343,7 +1349,10 @@ impl Reader {
             // The store's own threads read under this isolation too, a table
             // that is frozen or what they correct by its log.
             let handle = self.slot.is_some_and(|s| s >= ENGINE_SLOTS);
-            if handle && !takes_staged(&rd.staged, now, &mem.dropping) {
+            // Nothing of a store that takes each write by itself is taken
+            // back (`Db::drop_staged`), so nothing is said of it.
+            let batches = self.opts.atomicity == Atomicity::Batch;
+            if batches && handle && !takes_staged(&rd.staged, now, &mem.dropping) {
                 return (p, mem.committed_at());
             }
             if let Some(at) = unless_leaving(&mem.leaving, || mem.written_at()) {
@@ -1491,7 +1500,7 @@ impl Reader {
         };
         // The move taken: what was asked is the handle's own until the
         // arms below make the move so.
-        self.asked.set(self.isolation.get());
+        let asked = self.asked.replace(self.isolation.get());
         match (self.isolation.get(), to.isolation) {
             (was, Isolation::Snapshot) => {
                 self.set_view(to);
@@ -1508,11 +1517,11 @@ impl Reader {
                 self.leave_by(by, census, true);
                 self.release();
                 self.isolation.set(to.isolation);
-                self.asked.set(to.isolation);
+                self.asked.set(asked);
             }
             _ => {
                 self.isolation_to(to.isolation);
-                self.asked.set(to.isolation);
+                self.asked.set(asked);
                 self.leave_by(by, census, true);
             }
         }
@@ -1649,15 +1658,102 @@ impl Reader {
         before_snapshots_load();
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         self.held.store(p, AtomicOrdering::Relaxed);
-        // SAFETY: pinned above, so not freed under this handle.
-        let mem = &unsafe { &*p }.mem;
-        let (log, len, wm) = mem.committed_at();
+        let (p, (log, len, wm)) = self.snapshot_at(p);
+        self.held.store(p, AtomicOrdering::Relaxed);
         self.log_bound.set(log);
         self.len_bound.set(len);
         self.wm.set(wm);
         self.isolation_to(Isolation::Snapshot);
         self.asked.set(Isolation::Snapshot);
         self.snapshot_settle(slot);
+    }
+
+    /// The state a snapshot is of and where it is bounded, `p` being the
+    /// state now, pinned: the last commit in it. In a store that takes each
+    /// write by itself (`Atomicity::Write`) it is of every write made, which
+    /// the writer's own table bounds as it does for a read
+    /// (`Reader::dirty_at`), and a table every handle writes, which bounds
+    /// nothing, is closed for it (`still`).
+    ///
+    /// Unless no write has come to that table (`MemTable::unwritten`): the
+    /// snapshot leaves the table out (`live_left_out`), whatever is written
+    /// to it after. A snapshot that closed it too had handles that take one
+    /// after another close each table the writer's commit had just installed
+    /// for a write, before the write was made: the writes got nowhere.
+    #[inline]
+    fn snapshot_at(&self, p: *mut State) -> (*mut State, (usize, usize, u64)) {
+        if self.opts.atomicity == Atomicity::Write {
+            let (p, at) = self.dirty_at();
+            // SAFETY: the handle's slot is pinned, from before this load, so
+            // the state is not freed under it.
+            let mem = &unsafe { &*p }.mem;
+            let Some(st) = mem.shared.as_deref() else {
+                return (p, at);
+            };
+            if mem.unwritten(st) {
+                return (p, (0, 0, SEE_ALL));
+            }
+            self.still(mem, st);
+            return (p, mem.committed_at());
+        }
+        // SAFETY: as above.
+        (p, unsafe { &*p }.mem.committed_at())
+    }
+
+    /// `mem`, the live table every handle writes, closed for a snapshot and
+    /// the writes in flight waited out, so that what the snapshot reads is
+    /// written no more: as a scan closes it (`leave_idle`), and settled here.
+    /// The store's next write takes a table of its own, a handle's once the
+    /// writer has committed.
+    ///
+    /// The writes are waited for by their words and not by their pins
+    /// (`write_is_out`), the writer's own among them: a pin is held by a read
+    /// as well, whose callback may be what takes this snapshot, on this
+    /// thread. A write's word is up for the write alone, in which nothing of
+    /// a caller's runs, and which waits for nobody's pin: under a cipher its
+    /// read below the table waits for the cache a breath at the most
+    /// (`Pager::breathe_swamped`).
+    #[cold]
+    #[inline(never)]
+    fn still(&self, mem: &MemTable, st: &SharedTable) {
+        if mem.settled.load(AtomicOrdering::Acquire) || self.shared.forked.here() {
+            return;
+        }
+        let rd = &self.shared.readers;
+        let first = st
+            .idle_tag
+            .compare_exchange(0, u64::MAX, AtomicOrdering::AcqRel, AtomicOrdering::Relaxed)
+            .is_ok();
+        if first {
+            let (now, _) = self.shared.handle_writes();
+            st.idle_seen.store(now, AtomicOrdering::Relaxed);
+        }
+        let tag = close_to_writes(&mem.closed, rd);
+        if first {
+            st.idle_tag.store(tag, AtomicOrdering::Release);
+        }
+        let mut slots = self
+            .shared
+            .writer_slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        slots.push(self.shared.writer_pin.load(AtomicOrdering::Acquire));
+        for slot in slots {
+            self.shared.write_out(slot, || {});
+        }
+        mem.advance_shared(st);
+        debug_assert!(
+            mem.shared_whole(),
+            "a table closed for a snapshot, its length short of its claimed entries"
+        );
+        mem.mark_settled();
+        // Where every table is shared (`Options::shared_writers`) no look at
+        // the handles replaces a closed one: a commit replaces a full one, and
+        // this one takes no more than that does.
+        if !self.shared.shares {
+            mem.full.store(true, AtomicOrdering::Release);
+        }
     }
 
     /// The snapshot this handle holds is given its end (`Slot::upto`): the
@@ -1834,7 +1930,7 @@ impl Reader {
             // SAFETY: the pin stands, and the snapshot's state under it.
             unsafe { &*held }.forms_bytes.load(AtomicOrdering::Relaxed)
         };
-        self.isolation.set(Isolation::Latest);
+        self.isolation.set(self.held_as(Isolation::Latest));
         self.asked.set(Isolation::Latest);
         self.snap_owed.set(false);
         let snap = attn_paged(self.attn.get()) && self.page_snap.replace(false);
@@ -1899,7 +1995,7 @@ impl Reader {
 
     /// Whether the state this operation holds is one a shared table
     /// stands in, in a store that shares on demand
-    /// (`Options::share_on_write`, `State::sharing`): it is then read and
+    /// (`Atomicity::Write`, `State::sharing`): it is then read and
     /// written as a store opened with `Options::shared_writers` is, with
     /// what that option refuses stood down -- the block cache (`cache_on`),
     /// the upkeep's loan (`Db::commit`) and ordered ingest
@@ -1908,9 +2004,26 @@ impl Reader {
     /// generation, where a handle drops its tables; the writer's own went
     /// at its flip (`Db::share`), and it makes none while this holds, so
     /// it has none to carry out of the stretch.
+    ///
+    /// It holds too for as long as a snapshot leaves the live table out,
+    /// which a form would be made over once the table is settled.
     #[inline]
     pub(super) fn sharing(&self) -> bool {
-        self.shared.shares && self.state().sharing()
+        if !self.shared.shares {
+            return false;
+        }
+        let st = self.state();
+        st.sharing() || (st.mem.shared.is_some() && self.live_left_out())
+    }
+
+    /// Whether this handle's reads leave out the live table, a shared one: a
+    /// snapshot's, taken where no write had come to the table yet
+    /// (`snapshot_at`), so that every write in it is one the snapshot does
+    /// not see. By the count its reads of the table are held to, which every
+    /// lookup but the lean one, and every walk, takes already.
+    #[inline(always)]
+    pub(super) fn live_left_out(&self) -> bool {
+        self.len_bound.get() == 0
     }
 
     /// Sharing on demand: the shared live table closed by a scan where no
@@ -1942,6 +2055,9 @@ impl Reader {
         let Some(st) = mem.shared.as_deref() else {
             return;
         };
+        if self.live_left_out() {
+            return;
+        }
         if mem.settled.load(AtomicOrdering::Acquire) {
             return;
         }
@@ -1972,7 +2088,7 @@ impl Reader {
         }
         let rent = rent.saturating_add(asked);
         self.idle_rent.set([uid, seen, rent]);
-        if rent < mem.len() as u64 {
+        if rent < mem.len() as u64 || (mem.unwritten(st) && self.shared.handle_waits()) {
             return;
         }
         if st

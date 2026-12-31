@@ -16255,22 +16255,21 @@ fn a_writers_conditional_put_is_a_read_of_the_censuss() {
 }
 
 /// And into a live table a handle's write has made shared
-/// (`Options::share_on_write`), where the writer's conditional put reads
+/// (`Atomicity::Write`), where the writer's conditional put reads
 /// below the table from inside its own operation with nothing entered
 /// above it, one level less deep than the one writer's: a read of the
 /// census's all the same.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_writers_conditional_put_into_a_shared_table_is_a_read_of_the_censuss() {
-    // Sharing is a held log's with no frames (`Options::share_on_write`).
     let (dir, mut db, model, inject) = auto_store_with(
         "census-writer-cond-shared",
         1 << 20,
         0.0,
         FAULT_40US,
         |o| {
-            o.sync = supdb::SyncPolicy::Explicit;
-            o.held_frames = false;
+            o.sync = supdb::SyncPolicy::Unlogged;
+            o.atomicity = supdb::Atomicity::Write;
         },
         |_| {},
     );
