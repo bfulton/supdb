@@ -250,14 +250,11 @@ ranges, up to 64 MiB of partitions at a time. A seal's landing starts one,
 a merge's the next while the store is scanned, or a range holds eight pieces
 or is due by its deletes. `flush` merges every range with a piece.
 
-A merge writes its partitions again whole. Where a due range's pieces hold less
-than a quarter of its partition's bytes and of its keys, a **gather** merges the
-newest with each other instead, their tombstones kept: each older piece no more
-than a quarter larger than those newer together. The pieces left double in size,
-and a dozen may stand. That is for a store whose tables are sealed small beside
-it, for whatever reason: the last four, spread even over it, bring less than a
-fifth (`gather::seals_small`). Elsewhere the partitions are written again, since
-each piece left is one more under a scan.
+A merge rewrites its partitions whole. Where tables are sealed small for the
+store (`gather::seals_small`) and a due range's pieces hold under a quarter of
+its partition's bytes and keys, a **gather** merges the newest with each other,
+keeping tombstones: each older piece at most a quarter larger than those newer
+together. The pieces left double in size, and a dozen may stand.
 
 Pieces may overlap, so a read considers each piece over its key, newest first.
 Each has a [blocked Bloom filter](https://doi.org/10.1007/978-3-540-72845-0_9)
