@@ -266,12 +266,17 @@ fn a_fenced_reads_pin_and_a_look_without_its_barrier_can_miss_each_other() {
     );
 }
 
+/// Under qemu-user the outcome is not asked for, as the writer's own write's
+/// is not where the pins fence themselves
+/// (`the_writers_own_write_and_a_snapshots_close_never_miss_each_other`).
 #[test]
 fn a_snapshots_release_and_the_quiet_sweeps_look_never_miss_each_other() {
     let _alone = litmus::alone();
     let missed = rounds(ROUNDS, Pair::Release);
     litmus::line(&format!("quiet release: {ROUNDS} rounds, {missed} missed"));
-    assert_eq!(missed, 0, "a release and a look that missed each other");
+    if !cfg!(supdb_emulated) {
+        assert_eq!(missed, 0, "a release and a look that missed each other");
+    }
 }
 
 /// The rounds of `n` in which the writer's own write of a shared table
@@ -333,7 +338,11 @@ fn own_writes(n: u64, asym: bool, barrier: bool) -> u64 {
 /// The writer's own write of a shared table and the close a snapshot makes of
 /// it never miss each other: with the pins fenced by whoever sweeps, the word
 /// a plain store the close's barrier makes seen, and with them fencing
-/// themselves, both sides sequentially consistent.
+/// themselves, both sides sequentially consistent. The second is not asked for
+/// under qemu-user (`supdb_emulated`), where the rounds still run: version 8.2
+/// on x86-64 puts no barrier between a releasing store and the acquiring load
+/// after it, which ARMv8 orders, and the same pair in C, with nothing of the
+/// store's, missed two to three times in five million rounds.
 #[test]
 fn the_writers_own_write_and_a_snapshots_close_never_miss_each_other() {
     let _alone = litmus::alone();
@@ -347,7 +356,9 @@ fn the_writers_own_write_and_a_snapshots_close_never_miss_each_other() {
             "own write, asym {asym}: {} rounds, {missed} missed",
             litmus::ROUNDS
         ));
-        assert_eq!(missed, 0, "a write and a close that missed each other");
+        if asym || !cfg!(supdb_emulated) {
+            assert_eq!(missed, 0, "a write and a close that missed each other");
+        }
     }
 }
 

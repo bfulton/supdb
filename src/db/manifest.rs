@@ -364,6 +364,7 @@ impl OpenTurn {
 /// stand beside each other.
 pub(super) fn check_options(opts: &mut Options) -> Result<()> {
     bounds::check(opts)?;
+    opts.respell()?;
     // A record no output can hold alone, its key the longest and its run
     // inline, which no cut ahead of a key can help (`Emitter::cut`): the
     // limit is the flat index's, or one a test lowered.

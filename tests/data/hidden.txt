@@ -101,6 +101,7 @@ Options::frozen_bytes	arm	supdb-frozencount, supdb-heldpartfrozencount
 Options::hash_seed	suite	set by the suite from SUPDB_HASH_SEED: the count's pin of every seed (scripts/cost.sh)
 Options::heads_owned	arm	supdb-headsmapped
 Options::held_bursts_lend	arm	supdb-heldfiles
+Options::held_frames	internal	the older name of SyncPolicy::Unlogged, set by the suite at the base this one is timed against; goes with the next change
 Options::held_runs_whole	arm	supdb-heldrunout
 Options::identity_by_keys	arm	supdb-identityblob, supdb-ingestidentityblob
 Options::idle_sleep	suite	set by the suite from SUPDB_IDLE_SLEEP=off: the count's threads kept from sleeping (scripts/cost.sh)
@@ -116,6 +117,7 @@ Options::ords_behind	internal	called across the crate's modules and by the tests
 Options::out_of_core_installed	arm	supdb-oocz
 Options::point_via_ord	arm	supdb-nocacheordread
 Options::publish_in_background	arm	supdb-ingestinline, supdb-inlinemaint
+Options::put_in_place	internal	the older name of Atomicity::Write, set by the suite at the base this one is timed against; goes with the next change
 Options::run_spare	arm	supdb-ingestruncreate, supdb-runcreate
 Options::scan_forms_off_counts_built	arm	supdb-formsoffbuilt
 Options::scan_forms_off_unreused	arm	supdb-formson
@@ -132,7 +134,9 @@ Options::settle_patch_at_cut	arm	supdb-settlenoahead, supdb-settlepatchwhole
 Options::settle_seek_ahead	arm	supdb-settlegallop, supdb-settlenoahead
 Options::settle_table_ahead	arm	supdb-settlenoahead, supdb-settletablenear
 Options::settle_value_ahead	arm	supdb-settlenoahead, supdb-settlevaluenear
+Options::share_on_write	internal	the handles' half of the older names, set by the suite at the base this one is timed against; goes with the next change
 Options::share_snapshot	arm	supdb-nosnap
+Options::shared_fall_always	internal	an arm gone from the suite, set by the suite at the base this one is timed against; goes with the next change
 Options::shared_index_slots	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
 Options::shared_marks	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym
 Options::shared_table_bytes	arm	supdb-heldshared, supdb-heldsharedbig, supdb-heldsharedbigasym

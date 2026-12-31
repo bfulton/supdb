@@ -3377,3 +3377,158 @@ fn a_lock_word_at_its_end_goes_round() {
         assert_eq!(copied(&m, &k), Some((vec![v.to_vec()], true)));
     }
 }
+
+/// The modes by the names they had in the suite this one is timed against
+/// (`Options::respell`): no frames is no log, beside a put in place or a table
+/// every thread writes each write by itself, and under a policy that logs a
+/// refusal that leaves the directory as it was.
+#[test]
+fn the_older_names_open_the_modes() {
+    use crate::db::{Atomicity, Db, Options, SyncPolicy, Upkeep};
+    let d = crate::scratch::path("older-names");
+    let _ = std::fs::remove_dir_all(&d);
+    let older = |sync, put_in_place, shared_writers, share_on_write| Options {
+        sync,
+        held_frames: false,
+        put_in_place,
+        shared_writers,
+        share_on_write,
+        scan_block_cache: false,
+        direct_ingest: false,
+        upkeep: Upkeep::Inline,
+        ..Options::default()
+    };
+    for sync in [SyncPolicy::Always, SyncPolicy::EveryN(8)] {
+        let e = Db::create(&d, older(sync, true, false, true))
+            .err()
+            .expect("a policy that logs");
+        assert!(
+            e.to_string().contains("held_frames off keeps no log"),
+            "{e}"
+        );
+        assert!(!d.exists(), "nothing made by a refused create");
+    }
+    let (batch, write) = (Atomicity::Batch, Atomicity::Write);
+    for (opts, atomicity, shares, puts_share) in [
+        (
+            older(SyncPolicy::Explicit, false, false, true),
+            batch,
+            true,
+            false,
+        ),
+        (
+            older(SyncPolicy::Explicit, false, false, false),
+            batch,
+            false,
+            false,
+        ),
+        (
+            older(SyncPolicy::Explicit, true, false, true),
+            write,
+            true,
+            true,
+        ),
+        (
+            older(SyncPolicy::Unlogged, true, false, false),
+            write,
+            true,
+            true,
+        ),
+        (
+            older(SyncPolicy::Explicit, false, true, true),
+            write,
+            false,
+            false,
+        ),
+    ] {
+        let db = Db::create(&d, opts).unwrap();
+        assert_eq!(db.opts.sync, SyncPolicy::Unlogged);
+        assert_eq!(db.opts.atomicity, atomicity);
+        assert_eq!(
+            (db.shared.shares, db.shared.puts_share),
+            (shares, puts_share)
+        );
+        drop(db);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+    // The names alone, and the modes alone, say nothing of each other.
+    let db = Db::create(
+        &d,
+        Options {
+            put_in_place: true,
+            shared_fall_always: true,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        (db.opts.sync, db.opts.atomicity),
+        (SyncPolicy::Always, batch)
+    );
+    assert!(!db.shared.shares && !db.shared.puts_share);
+    drop(db);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// `supdb-heldnoframes` by those names: the writer's puts stay in a table of
+/// its own, seen at its commit and dropped by a rollback, until a handle asks
+/// to write, and the commit after that shares the table with it.
+#[test]
+fn by_the_older_names_the_writer_batches_until_a_handle_writes() {
+    use crate::db::{Db, Options, SyncPolicy};
+    let d = crate::scratch::path("older-batches");
+    let _ = std::fs::remove_dir_all(&d);
+    let mut db = Db::create(
+        &d,
+        Options {
+            sync: SyncPolicy::Explicit,
+            held_frames: false,
+            ..Options::default()
+        },
+    )
+    .unwrap();
+    let r = db.reader().unwrap();
+    let value = |k: &[u8]| {
+        let mut got = Vec::new();
+        r.read_all(k, |v| got.push(v.to_vec())).unwrap();
+        got
+    };
+    for v in [b"one", b"two"] {
+        db.put(b"b", v);
+        db.put(b"a", v);
+        db.commit().unwrap();
+    }
+    let shared = |r: &crate::db::Reader| {
+        let _op = r.entered();
+        r.mem().shared.is_some()
+    };
+    assert!(
+        !shared(&r) && db.share_puts == [false; 2],
+        "the writer's puts ask for no shared table"
+    );
+    assert_eq!(value(b"a"), [b"two".to_vec()]);
+    db.put(b"a", b"not yet");
+    assert_eq!(value(b"a"), [b"two".to_vec()], "seen at its commit");
+    db.rollback().unwrap();
+    db.commit().unwrap();
+    assert_eq!(value(b"a"), [b"two".to_vec()], "dropped whole");
+    // The handle is answered to come again after a commit, which shares.
+    assert!(!r.put(b"a", b"three").unwrap());
+    db.commit().unwrap();
+    assert!(shared(&r), "shared for the handle");
+    assert!(r.put(b"a", b"three").unwrap());
+    db.put(b"b", b"three");
+    db.commit().unwrap();
+    assert_eq!(
+        (value(b"a"), value(b"b")),
+        (vec![b"three".to_vec()], vec![b"three".to_vec()])
+    );
+    assert!(shared(&r), "premise: written while shared");
+    assert_eq!(
+        db.share_puts, [false; 2],
+        "a put to it asks for no next one"
+    );
+    drop(r);
+    drop(db);
+    std::fs::remove_dir_all(&d).unwrap();
+}

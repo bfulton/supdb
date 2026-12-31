@@ -902,6 +902,7 @@ impl Reader {
             shared_lean_ops: self.lean_ops.get(),
             shared_rmw_below: self.rmw_below.get(),
             shared_marked_out: self.marked_out.get(),
+            shared_fall_asks: 0,
             cond_again: self.cond_again.get(),
             cache_bindings: ld(&sh.cache_bindings),
             cache_growths: ld(&sh.cache_growths),

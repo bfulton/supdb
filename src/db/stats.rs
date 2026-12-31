@@ -750,6 +750,9 @@ pub struct ReaderStats {
     /// Reads and read-modify-writes of this handle that a shared live
     /// table's marks sent below it, its index unprobed.
     pub shared_marked_out: u64,
+    /// Zero: the count of an arm that is gone (`Options::shared_fall_always`),
+    /// read by the suite this one is timed against.
+    pub shared_fall_asks: u64,
     /// Conditional writes this handle made again, having lost the key to
     /// another writer's write (`Reader::put_if`, `Reader::rmw`).
     pub cond_again: u64,

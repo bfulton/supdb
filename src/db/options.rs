@@ -2070,6 +2070,26 @@ pub struct Options {
     /// log with no frames.
     #[doc(hidden)]
     pub index_populated: bool,
+    /// The name `Atomicity::Write` had in the suite this one is timed
+    /// against: with `held_frames` off, the open takes it for that
+    /// (`Options::respell`), and alone it says nothing.
+    #[doc(hidden)]
+    pub put_in_place: bool,
+    /// With `held_frames` off, and `put_in_place` off, handles may write and
+    /// the writer still commits batches in a table of its own: the live table
+    /// is shared once a handle asks to write (`Options::shares`). It is the
+    /// shape `supdb-heldnoframes` had in the suite this one is timed against.
+    #[doc(hidden)]
+    pub share_on_write: bool,
+    /// Nothing: an arm that is gone from the suite, named by the suite this
+    /// one is timed against.
+    #[doc(hidden)]
+    pub shared_fall_always: bool,
+    /// The name `SyncPolicy::Unlogged` had in the suite this one is timed
+    /// against: off, under `SyncPolicy::Explicit`, the open takes it for that
+    /// (`Options::respell`), and refuses it under a policy that logs.
+    #[doc(hidden)]
+    pub held_frames: bool,
     /// The live table takes writes from handles on any thread
     /// at once, beside the writer's and with no lock between them
     /// (`Reader::put`, `Reader::append`, `Reader::delete`; `SharedTable`).
@@ -3535,7 +3555,7 @@ impl Options {
         } else {
             MemTable::new(self.block_shape(pool))?
         };
-        t.put_asks |= self.shares();
+        t.put_asks |= self.puts_share();
         t.charge.set_room(room.top(), room.reserve());
         Ok(t)
     }
@@ -3758,13 +3778,41 @@ impl Options {
     }
 
     /// Whether the store shares its live table on demand: where it takes each
-    /// write by itself (`Atomicity::Write`), but for the arm whose every table
-    /// is shared. The three things a shared table
+    /// write by itself (`puts_share`), or its handles alone do (`held_frames`
+    /// off beside `share_on_write`). The three things a shared table
     /// stands down while it stands -- the block cache, the upkeep thread
     /// and ordered ingest -- are no part of this: they are stood down by
     /// the state (`Reader::sharing`), not refused at the open.
     pub(super) fn shares(&self) -> bool {
+        let handles = !self.held_frames && self.share_on_write && !self.adaptive_shape;
+        self.puts_share() || (handles && !self.shared_writers)
+    }
+
+    /// Whether the writer's own puts ask for the shared table as a handle's
+    /// writes do: where the store takes each write by itself
+    /// (`Atomicity::Write`), but for the arm whose every table is shared.
+    pub(super) fn puts_share(&self) -> bool {
         self.atomicity == Atomicity::Write && !self.shared_writers
+    }
+
+    /// The modes said by the names they had in the suite this one is timed
+    /// against, which sets them on both engines: `held_frames` off is
+    /// `SyncPolicy::Unlogged`, and `put_in_place` or `shared_writers` beside
+    /// it `Atomicity::Write`.
+    pub(super) fn respell(&mut self) -> Result<()> {
+        if self.held_frames {
+            return Ok(());
+        }
+        if !matches!(self.sync, SyncPolicy::Explicit | SyncPolicy::Unlogged) {
+            return Err(unsupported(
+                "held_frames off keeps no log: it needs SyncPolicy::Explicit",
+            ));
+        }
+        self.sync = SyncPolicy::Unlogged;
+        if self.put_in_place || self.shared_writers {
+            self.atomicity = Atomicity::Write;
+        }
+        Ok(())
     }
 
     /// The cap a fresh shared live table's values take: `shared_table_bytes`
@@ -4537,6 +4585,10 @@ impl Default for Options {
             frozen_bytes: 0,
             settle_apply_looks: true,
             index_populated: true,
+            put_in_place: false,
+            share_on_write: true,
+            shared_fall_always: false,
+            held_frames: true,
             shared_writers: false,
             shared_table_bytes: 0,
             shared_index_slots: 0,

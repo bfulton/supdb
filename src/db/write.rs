@@ -2124,7 +2124,7 @@ impl Db {
         if self.mem().ordered && !self.leave_direct() {
             return true;
         }
-        if !self.shared.shares {
+        if !self.shared.puts_share {
             return false;
         }
         self.share_puts[0] = true;
@@ -2400,7 +2400,7 @@ impl Db {
     /// the seal, which a shared table's cap decides.
     pub(super) fn write_shared_own(&mut self, key: &[u8], w: SharedWrite<'_>) {
         self.share_own += 1;
-        if let (true, SharedWrite::Put(_)) = (self.shared.shares, &w) {
+        if let (true, SharedWrite::Put(_)) = (self.shared.puts_share, &w) {
             self.share_puts[0] = true;
         }
         // A fresh table takes any write a full one refused: a table takes a
@@ -2908,7 +2908,7 @@ impl Db {
             // be written, whoever writes them.
             d.w.0.out.let_go_past(d.kept_to);
         }
-        if self.shared.shares {
+        if self.shared.puts_share {
             // Each write of this store was seen as it was made
             // (`Atomicity::Write`), and none is taken back: they are read on,
             // and the failure is every later call's.

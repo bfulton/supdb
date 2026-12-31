@@ -1223,6 +1223,9 @@ pub(super) struct Shared {
     /// Whether the store shares its live table on demand
     /// (`Options::shares`), resolved at the open.
     pub(super) shares: bool,
+    /// Whether the writer's own puts ask for the shared table
+    /// (`Options::puts_share`), kept beside `shares`.
+    pub(super) puts_share: bool,
     /// Whether the store is closing, or gone (`Db::end_writes`): a handle's
     /// write that no table is there to take asks it, and is refused where
     /// it would be answered to come again after a commit.

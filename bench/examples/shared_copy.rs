@@ -43,7 +43,7 @@
 //! KEYS, up to 200,000, operations).
 
 use std::time::Instant;
-use supdb::{Atomicity, Db, Options, SyncPolicy, Upkeep};
+use supdb::{Db, Options, SyncPolicy, Upkeep};
 
 /// A word of `i`, mixed.
 fn mix(i: u64) -> u64 {
@@ -91,11 +91,12 @@ fn other_len(len: usize) -> usize {
 }
 
 /// The store's options: every table shared and no log, as the suite's shared
-/// arm.
+/// arm, by names the engine before the modes takes too: the counts of this
+/// probe are of both (`scripts/cost.sh`).
 fn options() -> Options {
     Options {
-        sync: SyncPolicy::Unlogged,
-        atomicity: Atomicity::Write,
+        sync: SyncPolicy::Explicit,
+        held_frames: false,
         scan_block_cache: false,
         upkeep: Upkeep::Inline,
         direct_ingest: false,
