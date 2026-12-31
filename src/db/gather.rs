@@ -7,9 +7,9 @@
 //! the table meets its limit or its share of a bound on memory: past it, four
 //! pieces of a megabyte had a partition of forty-five written again. There the
 //! pieces are merged into one first, and the partition when they come to its
-//! quarter. Where the threshold grows they are not, however few the writes to a
-//! range: such a store is small or in memory whole, its rewrites are cheap, and
-//! each piece left standing is one more under every scan.
+//! quarter. Where the last tables sealed were each a share of the store they are
+//! not, however little a range was given: the rewrites are paid for by what they
+//! bring, and each piece left standing is one more under every scan.
 
 use super::*;
 

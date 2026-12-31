@@ -254,7 +254,10 @@ A merge writes its partitions again whole. Where a due range's pieces hold less
 than a quarter of its partition's bytes and of its keys, a **gather** merges the
 newest with each other instead, their tombstones kept: each older piece no more
 than a quarter larger than those newer together. The pieces left double in size,
-and a dozen may stand.
+and a dozen may stand. That is for a store whose tables are sealed small beside
+it, for whatever reason: the last four, spread even over it, bring less than a
+fifth (`gather::seals_small`). Elsewhere the partitions are written again, since
+each piece left is one more under a scan.
 
 Pieces may overlap, so a read considers each piece over its key, newest first.
 Each has a [blocked Bloom filter](https://doi.org/10.1007/978-3-540-72845-0_9)

@@ -110,10 +110,10 @@ the open, and refuses a newer one by its version.
   nothing yet sealed, share one sorted order of the unsealed keys, where each
   sorted and kept its own.
 - Pieces that hold less than a quarter of their partition are merged with each
-  other, where each four of them had the partition written again. A store whose
-  writes are thin beside its partitions, one past about 9 GiB, under a memory
-  limit or written in a few ranges, writes less, and up to a dozen pieces may
-  stand over a range.
+  other, where each four of them had the partition written again. It is so in a
+  store whose tables are sealed small beside it, one past about 11 GiB, under a
+  memory limit or sealed often by its caller, which writes less, and up to a
+  dozen pieces may stand over a range.
 - A reader handle keeps groups decoded of the compact form up to an equal share
   of a sixty-fourth of the store's memory limit, among the handles that keep
   any, and 8 MiB at the most. It kept up to 8 MiB however many there were.

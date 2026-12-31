@@ -254,6 +254,11 @@ turns, each figure the least and the most of its rounds:
   `gather_share` at 0 beside it: no timed figure of 30 has an interval off level
   over six rounds of loads, reads and scans under the limit, and none of 92 over
   fifteen of loads, reads, scans and mixes at a hundred thousand keys in memory.
+- Where the tables are each a share of the store nothing is gathered. Gathered
+  there as well, as at `c0af4778c`, short scans with a few inserts between them
+  ran 7.4% slower than at `15b5e3a39`, which gathers nothing, over 27 runs at
+  300,000 keys in memory; at `fc41e2472` they are not slower. `PERF_BASE=15b5e3a39
+  sh bench/scripts/duet.sh all supdb-ingest:mixes:300000`.
 
 An earlier form merged a range's pieces at a count of three and counted the
 piece it made as one. The partition's merge then never came due but at a flush,
