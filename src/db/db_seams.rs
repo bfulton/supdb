@@ -2334,6 +2334,15 @@ impl Db {
         })
     }
 
+    /// A test's: whether the open direct run's helper keeps a failure, which
+    /// the run's next commit answers. `None` with no run open, or no helper.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn run_helper_refused(&self) -> Option<bool> {
+        let helper = self.direct.as_ref()?.w.0.out.helper.as_ref()?;
+        Some(helper.shared.error.load(AtomicOrdering::Acquire) != 0)
+    }
+
     /// A test's: the bytes the open direct run's file holds, and the bytes
     /// its writer holds for it -- records waiting for their marker, a
     /// buffer's bytes, a stream's tail short of a whole piece. `None` with

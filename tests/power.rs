@@ -5787,11 +5787,17 @@ fn of_a_merge(p: &Path) -> bool {
 /// index is read from memory.
 #[test]
 fn a_full_device_at_a_merges_write_leaves_the_merge_to_be_made_again() {
-    full_at_a_merges_write("full-merge", true);
-    full_at_a_merges_write("full-merge-later", false);
+    for partition in [true, false] {
+        full_at_a_merges_write("full-merge", true, partition);
+        full_at_a_merges_write("full-merge-later", false, partition);
+    }
 }
 
-fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
+/// Every write of a history's partitions refused in turn, or of their
+/// indexes: apart, since how many indexes are written behind their merges
+/// before the next merge replaces them is the background's timing, and the
+/// last flush's always is.
+fn full_at_a_merges_write(name: &str, partition_on_flush: bool, partition: bool) {
     const COMMITS: usize = 24;
     let opts = Options {
         partition_on_flush,
@@ -5800,9 +5806,8 @@ fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
     let d = scratch(name);
     let s = cutfs::watch(&[&d]);
     let (mut met, mut answered) = (0, 0);
-    // Of the writes refused, a partition's, and an index's behind its merge:
-    // the rest are an index's on the merge's thread.
-    let parts = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // Of the writes refused, an index's behind its merge: the rest are the
+    // merge's thread's.
     let behind = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     for k in 1.. {
         clear(&d);
@@ -5810,7 +5815,6 @@ fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
         let faults = s.faults();
         let mut db = Db::create(&d, opts.clone()).unwrap();
         let mut left = k;
-        let parts = parts.clone();
         let (late, was) = (
             behind.clone(),
             behind.load(std::sync::atomic::Ordering::Relaxed),
@@ -5819,16 +5823,18 @@ fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
             if !writes_to(w) {
                 return None;
             }
+            // Asked of every write (`of_a_merge`).
             let index = of_a_merge(p);
-            if left == 0 || !(index || on_a_merge() && a_merges_partition(p)) {
+            let hits = match partition {
+                true => on_a_merge() && a_merges_partition(p),
+                false => index,
+            };
+            if left == 0 || !hits {
                 return None;
             }
             left -= 1;
             if left == 0 && !on_a_merge() {
                 late.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            if left == 0 && a_merges_partition(p) {
-                parts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
             (left == 0).then_some(libc::ENOSPC)
         }));
@@ -5903,26 +5909,24 @@ fn full_at_a_merges_write(name: &str, partition_on_flush: bool) {
             break;
         }
     }
-    let parts = parts.load(std::sync::atomic::Ordering::Relaxed);
     let behind = behind.load(std::sync::atomic::Ordering::Relaxed);
+    let what = if partition { "partition" } else { "index" };
     eprintln!(
-        "{name}: {met} writes refused, {parts} a partition's, {behind} behind a merge, \
+        "{name}: {met} writes of a merge's {what} refused, {behind} behind a merge, \
          {answered} answered by a call"
     );
-    assert!(met > 3, "premise: a merge's writes were refused: {met}");
+    let least = if partition { 4 } else { 1 };
     assert!(
-        parts > 0 && parts < met,
-        "premise: a partition's and its index's: {parts} of {met}"
+        met >= least,
+        "premise: a merge's writes were refused: {met}"
     );
-    assert!(
-        behind > 0 || !partition_on_flush,
-        "premise: an index's behind its merge"
-    );
-    // Off, whether the settle is what meets it is the background's timing.
-    assert!(
-        answered > 0 || !partition_on_flush,
-        "premise: a flush met one"
-    );
+    // A flush that waits for its merge writes the index behind it, and is
+    // what a refused partition is told to. Off, whether the settle is what
+    // meets one is the background's timing.
+    if partition_on_flush {
+        let (late, told) = if partition { (0, met) } else { (met, 0) };
+        assert_eq!((behind, answered), (late, told), "{name}: {what}");
+    }
     drop(s);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -11242,6 +11246,10 @@ fn a_run_gives_up_no_block_behind_a_refused_writeback() {
             let due = db.run_written_and_held().map_or(0, |(w, _)| w / RUN_BLOCK);
             let due = if due < 2 { 0 } else { due.min(nth) };
             common::wait_for("the helper's wait", || waits.load(Ordering::SeqCst) >= due);
+            // Nor than the wait that was refused, until its answer is kept.
+            common::wait_for("the refusal kept", || {
+                due < nth || db.run_helper_refused() != Some(false)
+            });
             told.is_some()
         });
         assert!(
