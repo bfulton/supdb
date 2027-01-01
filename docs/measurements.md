@@ -32,7 +32,8 @@ commit's `bench`. In the commands:
   them. The README and the tables here call the second *mix A* and the first
   *mix A with adjacent hot keys*.
 - The *full rewrite* of the lag sweep is as many updates as the store has keys,
-  drawn with repeats at the commits cited here, which wrote 63% of them.
+  drawn with repeats at the commits cited here before `84e2f1306`, which wrote
+  63% of them, and each key once from there.
 - "Swapped" is the same command with its two arms the other way round, and "in
   the row's order" is the same with `--passes $ROW,lag`. `--ops-div N` runs one
   Nth of a pass's operations.
@@ -99,13 +100,13 @@ hundred thousand keys, at `03a59d7`.
 
 ### No log
 
-Under `SyncPolicy::Unlogged` a `sync` is a `flush`, and a drop loses what no
-drain covered, which is the guarantee
-[FASTER](https://www.microsoft.com/en-us/research/project/faster/) gives
-(`supdb-heldnoframes`). `Explicit` holds a log.
+Under `SyncPolicy::Unlogged` (`supdb-heldnoframes`) a `sync` is a `flush`, and a
+drop loses what no drain covered, as a drop of
+[FASTER](https://www.microsoft.com/en-us/research/project/faster/)'s store loses
+what came after its last checkpoint. `Explicit` holds a log.
 
-- An update counts 597 instructions against 808 with frames and FASTER's 555.
-  `point_ops supdb-held 100000 1 zipf 1` under callgrind toggled on
+- An update counts 597 instructions against 808 with frames. `point_ops
+  supdb-held 100000 1 zipf 1` under callgrind toggled on
   `point_ops::phase_updates`, at `f0f01e6`.
 - D, F and the scrambled A, D and F read 1.06-1.31x, A and the update bursts
   1.12-1.14x. `pair.sh supdb-heldnoframes supdb-held 300000 --reps 4 --passes
@@ -147,8 +148,9 @@ load itself does not resolve.
 ### A live table every handle writes
 
 Under `Atomicity::Write` a handle's first write, or a put of the writer's, makes
-the writer's next commit install a shared table that every handle writes with no
-lock, and a seal with no writing handle goes back to the one writer's table.
+the writer's next commit install a shared table. Every handle writes it with no
+lock but the key's own, and a seal goes back to the one writer's table where
+neither a handle nor the writer has written lately.
 
 - Against the one writer's table the threaded mixes read 1.4x to 9.5x on two and
   three threads, the read-modify-write mixes on one 2.3x to 4.1x, and A on one
@@ -247,9 +249,9 @@ the partition's slot and the pieces' filters as soon as the key is hashed, then
 the live table, the frozen tables, the pieces and the partition.
 
 - A get of a written store counts 838 instructions against 1,052 over the layers
-  as one, 497 for a store just loaded and 417 for FASTER. `POINT_OPS_LAND=1
-  point_ops ARM 100000 1 zipf 1` under callgrind toggled on
-  `point_ops::phase_reads_dirty`, at `95d2404`.
+  as one, and 497 for a store just loaded. `POINT_OPS_LAND=1 point_ops ARM
+  100000 1 zipf 1` under callgrind toggled on `point_ops::phase_reads_dirty`, at
+  `95d2404`.
 - The scrambled B, C, D and F read 1.05-1.21x and A 0.98x and 1.08x.
   `bench/scripts/pair.sh supdb-ingest supdb-ingestlayersasone 300000 --reps 6
   --passes load,read,read-threaded,mixes,mixes-scrambled`, at `95d2404`.
@@ -987,22 +989,24 @@ is near (`Options::scan_cache_copies_fit`).
   supdb,supdb-cacheeighth --reps 2`, at `7310dd0`), and with copies fitted 14-27
   in 11 of 12 against 64-832 (`pair.sh supdb-copiesfitchain supdb` in the same
   shape, at `e57fc5c`).
-- A store is near point reads for as many writes as there were of them, a
-  sixteenth of its keys at the least and two stores' at the most
-  (`PointsNear`). Near for two stores' whatever their number, three hundred
-  thousand of them before a full rewrite of three million keys under 1 GiB kept
-  the records' place from the copies through all of it, and the pass after it ran
-  at a tenth of LMDB's. By their number it runs at 1.98 and 2.08 times LMDB's:
-  `pair.sh supdb lmdb-nordahead 3000000 --bound 1073741824 --passes lag --ops-div
-  10 --reps 6`, at `6ad03f8a6`. After as many point reads as the rewrite writes it
-  runs at 0.23 and 0.37: `--passes read,scan,lag --reps 2` and no `--ops-div`
-  ([open](../ROADMAP.md#cells-a-comparator-wins)).
+- A store is near the `Db`'s own point reads for as many writes as there were of
+  them, a sixteenth of its keys at the least and two stores' at the most, and
+  near a handle's for two stores' whatever their number (`PointsNear`). Held
+  near for two stores' after the `Db`'s own too, three hundred thousand of them
+  before a full rewrite of three million consecutive numbers under 1 GiB kept
+  the records' place from the copies through all of it, and the pass after it
+  ran at a tenth of LMDB's. By their number it runs at 1.98 and 2.08 times
+  LMDB's: `pair.sh supdb lmdb-nordahead 3000000 --bound 1073741824 --passes lag
+  --ops-div 10 --reps 6`, at `6ad03f8a6`. After as many point reads as the
+  rewrite writes it runs at 0.23 and 0.37: `--passes read,scan,lag --reps 2` and
+  no `--ops-div` ([open](../ROADMAP.md#cells-a-comparator-wins)).
 - The copies then hold the memory the records had, and the point reads after the
-  scans wait for the records to be read back. Beside a rewrite they ran at 0.94
-  million a second against 1.26 where the store stays near for two stores' worth,
-  six runs of seven reading 110 to 137 bytes an operation from disk, against one
-  of seven. The full rewrite before them took 3.5 s against 4.3, and the scans
-  between ran at 32 million entries a second against 1.6. `bench run --scale ooc --bound 1073741824 --arms
+  scans wait for the records to be read back. Over three million consecutive
+  numbers they ran beside a rewrite at 0.94 million a second against 1.26 where
+  the store stays near for two stores' worth, six runs of seven reading 110 to
+  137 bytes an operation from disk, against one of seven. The full rewrite
+  before them took 3.5 s against 4.3, and the scans between ran at 32 million
+  entries a second against 1.6. `bench run --scale ooc --bound 1073741824 --arms
   supdb --bottom 3000000 --top 3000000 --reps 1 --passes load,lag,beside`, at
   `2e3f4535d` and `15b5e3a39` by turns, medians of seven each.
 
@@ -1092,8 +1096,8 @@ RocksDB without the suite's optimisation across its files.
 
 `supdb-heldinplace` over `faster` on one thread but where a row says more, the two
 sittings of a pairing, above one where Supdb is ahead; for a commit's p99 it is
-FASTER's latency over ours. Each side shows a write by itself as it is made and
-keeps nothing of a process that dies:
+FASTER's latency over ours. Each side shows a write by itself as it is made, and
+of a process that dies keeps what its last `sync` or checkpoint covered:
 
 | | 10,000 keys | 100,000 | 1,000,000 | 3,000,000 |
 |---|---|---|---|---|
@@ -1124,6 +1128,11 @@ load,read,read-threaded,read-cold,mixes,mixes-scrambled`, with `--reps 12`, `10`
 `10` and `6` from the smallest size to the largest, at `957ef50be`; and the updates
 `--passes load,lag`, with `--reps 6`, `4`, `3` and `2`, at `ae05b088d`.
 
+`supdb-heldinplace` stops the clock of its shuffled load with a merge still
+running. The suite's arm beside FASTER, `supdb-heldpartinplace`, writes its
+partitions at the flush and has that work inside the clock ([its
+arm](../bench/ARMS.md#supdb-under-fasters-guarantee)).
+
 **The size of a page.** FASTER's index and log are on pages of 2 MiB, put there
 from outside it ([its arm](../bench/ARMS.md#supdb-under-fasters-guarantee)).
 Supdb reads files through the page cache, which keeps a file in pages the size of
@@ -1140,9 +1149,8 @@ its record, and the processor begins the next get's first miss while the last
 one's second is on its way, where all that lies between fits its window. Over
 several partitions it does not: some 510 instructions lie between, and each get
 waits for the one before. A get that follows another at once takes 383 and 406 ns
-at a million keys against FASTER's 227 and 229, and 440 and 451 at three million
-against 229 (`cold_curve supdb-heldnoframes,faster SIZE 256 100`, its last bucket, at
-`61e1152a8`).
+at a million keys, and 440 and 451 at three million (`cold_curve
+supdb-heldnoframes,faster SIZE 256 100`, its last bucket, at `61e1152a8`).
 
 A read that found its partition in fewer instructions and asked for the slot as
 soon as the key's word there was known took three tenths less at a million keys
@@ -1155,11 +1163,9 @@ three partitions, it still cost an absent key at a million 4 to 10% on a 9V74 an
 a 7763 (`.github/look/topask.patch`, `supdb:read-absent:1000000`, at
 `d33ef7df4`).
 
-The suite's pass writes a key out before each get, which is past the window again,
-and follows the mixes, which leave a live table and pieces over the partitions for
-every get to ask. With nothing before it (`--passes read-cold`, `--reps 10`, `6`
-and `4`) the held arm reads at 0.92 to 0.94 of FASTER's rate at a hundred thousand keys,
-0.81 to 0.85 at a million and 0.81 to 0.84 at three million.
+The suite's pass writes a key out before each get, which is past the window
+again, and follows the mixes, which leave a live table and pieces over the
+partitions for every get to ask.
 
 **Updates between scans.** The scans of a store no handle writes have the table
 its writes went to written out, so each round of updates begins with a table of
@@ -1183,17 +1189,6 @@ against 281, and a put 392 against 265. `valgrind --tool=callgrind
 --toggle-collect=FN bench ab --arms supdb-heldinplace,faster --one-process --size
 10000 --reps 1 --passes mixes`, `FN` each arm's `Engine::get` and
 `Engine::update_batch`, at `957ef50be`.
-
-### Beside FASTER out of core
-
-The compact form keeps the keys that point reads touch in the page cache, where
-FASTER reads each miss of its in-memory tail from the device. Under 1 GiB at ten
-million keys FASTER holds a 256 MiB index and a 448 MiB tail of 1.36 GB of
-records. It takes the shuffled load and the full rewrite's burst, which cost it an
-append and no merge, and trails on the ordered load.
-`bench ab --arms supdb-heldpart,faster --size 10000000 --bound 1073741824
---ops-div 10 --reps 2 --passes load,read,read-threaded,mixes,mixes-scrambled,lag`,
-at `49db8b5`.
 
 ### Beside LMDB and RocksDB at four times the bound
 
@@ -1247,16 +1242,17 @@ read,read-threaded,scan,scan-threaded,mixes,mixes-scrambled`, and with
 
 Over random 64-bit ids (`--keys ids`) no dense stride form can be built, so the
 block form serves, and hot partitions served raw are what is left for a skewed
-mix. The newest bounded rows of ids are those at `5488cd3`. Under 1.25 GiB at
-ten million ids they read the one-thread scan pass at 0.94x of LMDB's, the
-threaded scans after the mixes level, and every point read and mix ahead on
-average, C with adjacent hot keys behind in one round of three; at three million
-they read the pass after a full rewrite behind. The older row at `a728c4c`, of
-an older engine, has LMDB ahead in the one-thread reads and in both C. With a
-bound of 1.5 GiB, which no row holds, the one-thread scan pass read 0.28x and
-0.54x, the threaded scans after the mixes 0.64-0.77x and the scrambled C 0.79x
-and 0.92x. `pair.sh supdb lmdb-nordahead 10000000 --bound 1610612736 --passes
-$ROW --keys ids --reps 2 --ops-div 10`, swapped, at `aa1f2cb`.
+mix. In the newest row of ten million ids under 1.25 GiB
+(`bench/runs/ooc/20270101T033918Z-6bee8d8.json`) point reads alone run at 0.53,
+0.86 and 0.92 of LMDB's rate on one, two and three threads, and scans alone at
+0.71, 0.73 and 0.71. Mix C with adjacent hot keys is level on average and behind
+in two rounds of three; every other mix is ahead, and so are the threaded scans
+after the mixes. At three million ids the pass after a full rewrite is behind,
+at 0.13 and 0.14 under 1 and 1.25 GiB. With a bound of 1.5 GiB, which no row of
+ids holds, the one-thread scan pass read 0.28x and 0.54x, the threaded scans
+after the mixes 0.64-0.77x and the scrambled C 0.79x and 0.92x. `pair.sh supdb
+lmdb-nordahead 10000000 --bound 1610612736 --passes $ROW --keys ids --reps 2
+--ops-div 10`, swapped, at `aa1f2cb`.
 
 ### The buffered scrambled E beside LMDB in memory
 

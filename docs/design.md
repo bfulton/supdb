@@ -1,23 +1,23 @@
 # Design
 
-[The glossary](glossary.md) defines its words and opens with [the literature's
-terms](glossary.md#the-standard-terms) beside the ones used here. [The file layout](layout.md) gives every file
-of a store in the clear to the byte. [`docs/measurements.md`](measurements.md)
-holds the measurements behind the decisions, each as the command that
-reproduces it at a commit, [`bench/DESIGN.md`](../bench/DESIGN.md) says how a
-quantity is measured, and [`ROADMAP.md`](../ROADMAP.md) holds what is open.
+[The glossary](glossary.md) defines its words, [the literature's
+terms](glossary.md#the-standard-terms) first. [The file layout](layout.md) gives
+every file of a store in the clear to the byte.
+[`docs/measurements.md`](measurements.md) holds the measurements behind the
+decisions, [`bench/DESIGN.md`](../bench/DESIGN.md) says how a quantity is
+measured, and [`ROADMAP.md`](../ROADMAP.md) holds what is open.
 
 ## What the store is
 
 Supdb is an embedded key-multivalue store: a key holds an ordered list of
-values, called its run. There is one writer, and any number of readers on
-other threads that take no lock.
+values, called its run. By default one thread writes, and any number of others
+read without a lock.
 
 The engine is a log-structured merge-tree (LSM-tree) of two levels. A commit
 appends to a write-ahead log and to a memtable. A full memtable is flushed
-to level 0 as sorted, immutable files whose key ranges may overlap.
-Compaction merges those into level 1, whose files, called partitions, cover
-disjoint key ranges.
+to level 0 as sorted, immutable files whose key ranges may overlap, and
+compaction merges those into level 1, whose files, called partitions, cover
+disjoint ones.
 
 ```text
  WRITE                                                 READ, newest to oldest
@@ -70,24 +70,22 @@ not to use it](../README.md#when-not-to-use-it).
 ## The data model and the API
 
 Keys and values are byte strings. `append` adds a value to a key's run, `put`
-replaces the run with one value, and `delete` removes it. Writes are staged
-until `commit`, which commits them as one batch: after a crash the batch is
-there whole or not at all. `sync`, `flush`, `close` and `checkpoint` commit what
-is staged first; `rollback`, a `commit` that fails, and a `Db` dropped without
-`close` drop it. A
-`Txn` builds a batch apart and commits it the same way. `put_if` is a
-compare-and-set on a key's newest value.
+replaces the run with one value, and `delete` removes it. By default writes are
+staged until `commit`, which commits them as one batch: after a crash the batch
+is there whole or not at all. `sync`, `flush`, `close` and `checkpoint` commit
+what is staged first; `rollback`, a `commit` that fails, and a `Db` dropped
+without `close` drop it. A `Txn` builds a batch apart and commits it the same
+way. `put_if` is a compare-and-set on a key's newest value.
 
 `read_all` hands a key's values to a callback in the order they were
 written, `count` counts them without reading them, and `scan` hands over keys from a
 starting key in key order. `flush` is a `sync` that also writes the commits into
 segments.
 
-**Isolation.** Writes are serial: there is one `Db`, and a `Txn` borrows it
-exclusively, so no two transactions that write overlap. The `Db` reads its
-own staged writes. `Db::reader` makes a handle for another thread, whose
-isolation is one of three. In a store of batches (`Atomicity::Batch`, the
-default):
+**Isolation.** In a store of batches (`Atomicity::Batch`, the default) writes
+are serial: there is one `Db`, and a `Txn` borrows it exclusively, so no two
+transactions that write overlap. The `Db` reads its own staged writes.
+`Db::reader` makes a handle for another thread, whose isolation is one of three:
 
 | `Isolation` | what a read sees | in standard terms |
 |---|---|---|
@@ -101,29 +99,23 @@ one key's reads and writes are linearizable beside any number of writers. A scan
 reads each key at a moment of its own. A snapshot is of one moment for every key.
 
 **Durability.** After a power cut the store holds a prefix of the commit order,
-each batch whole, and the policy says how much of it. A process's death alone
-takes a returned commit under `Explicit` and `Unlogged` only.
-
-| `SyncPolicy` | of the commits that returned | another handle reads a batch |
-|---|---|---|
-| `Always`, the default | all | once its sync has returned |
-| `EveryN(n)` | all but the last `n - 1` at most | from its commit, or once its sync has returned where it makes one |
-| `Explicit` | all up to the last `sync`, `flush` or `close` | from its commit, durable or not |
-| `Unlogged` | the same, and a `sync` is a `flush` | the same |
-
-Under `Atomicity::Write`, which `Unlogged` alone takes, read a write for a commit:
-a crash leaves every write that had returned by some moment, the last `sync`,
-`flush` or `close` or a later one, and none begun after it. [The guide's
-tables](rust.md#durability-and-isolation) say which mode is for what.
+each batch whole, and the policy says how much of it ([the guide's
+tables](rust.md#durability-and-isolation)): every commit that returned under
+`Always`, the default; all but the last `n - 1` at most under `EveryN(n)`; and
+all up to the last `sync`, `flush` or `close` under `Explicit` and `Unlogged`,
+where a process's death alone can take a returned commit too. Under
+`Atomicity::Write`, which `Unlogged` alone takes, a crash leaves every write that
+had returned by some moment, the last `sync`, `flush` or `close` or a later one,
+and none begun after it.
 
 **Limits.** A key is at most 65,535 bytes (`MAX_KEY_LEN`), and a value is a
 little under 4 GiB (`MAX_VALUE_LEN`); a longer one is refused by its `commit`.
 One segment's index records are bounded at 4 GiB (`flatindex::MAX_RECS`),
 and seals and merges cut their output below that. A batch is at most what one
 memtable holds, 4 GiB of keys, 16 GiB of values and 2^28 writes, or 4 GiB in a
-run of ordered ingest; a larger one is refused. The browser's reader refuses an
-object of 4 GiB or more. One process has a store open at a time. A process's
-memory mappings [bound a store's size](rust.md#a-stores-files).
+run of ordered ingest; a larger one is refused. One process has a store open at
+a time, and its memory mappings [bound the store's
+size](rust.md#a-stores-files).
 
 **Platforms.** The engine runs on [64-bit little-endian
 Unix](rust.md#using-supdb-from-rust).
@@ -239,8 +231,8 @@ A **run of ordered ingest** is the path for keys that arrive above the store's
 greatest key with an inline value, while the live table is empty and nothing
 else is staged. After a write of another kind the log takes them, until the
 table is sealed. They are already in their final order, so a commit appends them
-to a segment and syncs that file, not the log. The keys wait in an ordered table
-in memory for reads and scans. When the run closes, its file joins level 0 as it
+to a segment, and that file is synced where the log would be. The keys wait in an
+ordered table in memory for reads and scans. When the run closes, its file joins level 0 as it
 is. Under a cipher the file being written is in memory, so the batch goes
 through the log, and the run saves the sort and the merge.
 
@@ -248,13 +240,10 @@ Under `SyncPolicy::Explicit` a commit's frames are held in the process until
 a `sync`, a rotation or a size cap writes them. A held batch that a durable
 manifest comes to cover is never written to the log.
 
-There a run of ordered ingest holds its commits too, until 2 MiB of its records
-can be written at once, and the thread behind the run writes them. The page
-cache keeps a file in pages the size of the writes that made them, and a point
-read of a large store misses the processor's tables of addresses less the larger
-they are. At most `Options::wal_hold_bytes` wait for that thread. Where the
-process has one processor the thread would run in the commits' way, and each
-commit writes its own.
+There a run of ordered ingest holds its commits too, until the thread behind it
+can write 2 MiB of its records at once: the page cache keeps a file in pages the
+size of the writes that made them, and a point read of a large store costs less
+from large ones. On one processor each commit writes its own.
 
 ## Compaction and routing
 
@@ -376,8 +365,8 @@ merges that keep up: each takes four pieces beside a partition and writes both.
  bytes written per new byte  = 1 (log) + 1 (seal) + 1 + D / (4 M_t)     4.8 to 5.9
 ```
 
-This leaves out the format's overhead and forms rebuilt. At three million keys
-the table above measures 5.4 and the model gives 5.6.
+This leaves out the format's overhead and forms rebuilt: at three million keys
+it gives 5.6, and the table above measures 5.4.
 [Pairings](measurements.md#bytes-the-device-writes-beside-rocksdb) count the
 device's bytes to three million keys: 1.4 to 2.9 times RocksDB's for a shuffled
 load or random updates, two thirds of them for an ordered load. A leveled
@@ -414,7 +403,7 @@ built from the segment, and can be dropped and built again. Two are built:
   [LZ4](https://github.com/lz4/lz4), or, where the form still fits the memory
   that way, only its keys are packed. The first key of each page and a Bloom
   filter over every key are held in memory, so a point read touches at most one
-  page of the file and decodes one group: CPU spent to save page faults. It
+  page and decodes one group: CPU spent to save page faults. It
   needs a partition whose values are all inline (a key's together at most
   `Options::inline_bytes`), and a record too large for a page is read raw. Each handle keeps a small cache of decoded groups.
 - The **stride form** is a plain array of values: value `r` is at `r * width`,
@@ -430,8 +419,7 @@ or stride, and where memory is left the costliest partitions are served raw.
 
 A form file carries its segment's identity, mixed into every page's checksum.
 A page is checked once, before its first decode: LZ4 decodes damaged input
-into plausible bytes. If it fails, the file leaves service and the raw form
-answers. One that changes later and no longer reads is answered from the segment,
+into plausible bytes. If it fails, the raw form answers from then on. One that changes later and no longer reads is answered from the segment,
 or refused once where it gave out a wrong value; one that still reads can answer
 wrongly.
 
@@ -497,14 +485,13 @@ and merges, each by one compare-and-swap.
 Memory is reclaimed by epochs. A reader pins before each operation by
 recording the current epoch in its own slot of a reader table. A publisher
 that replaces something bumps the epoch, and frees what it replaced once no
-reader pinned before the bump reaches it. Neither side waits for the other: a
-pin holds memory alone, a snapshot's nothing published after it. Past a quarter
-of the cache's budget in replaced forms pinned, the writer publishes none.
-Only a cipher's cache waits for readers, before it frees plaintext it lent.
+reader pinned before the bump reaches it. Neither waits for the other: a
+pin holds memory alone, a snapshot's nothing published after it. Only a cipher's
+cache waits for readers, before it frees plaintext it lent.
 
 The pin and the publisher's sweep are each a store and then a load of the other
 side's word, the store-buffering shape, ordered by sequentially consistent
-accesses. The code for the pins, the publish and a shared table's stripes is
+accesses. The code for the pins, the publish and a shared table's locks is
 model-checked with [loom](https://github.com/tokio-rs/loom)
 (`src/db/loom_models.rs`).
 
@@ -550,17 +537,13 @@ failed: then what the device holds is unknown. Linux reports a writeback error
 once, so a second would answer `Ok` over bytes the device never took. A
 failed sync, a seal that fails, and a write that cannot be put back are kept
 (`Db::lost`), never retried: no manifest is written after them, and every later
-commit, `sync`, `flush` and `settle` answers the first failure until a reopen.
-Reads go on.
+commit, `sync`, `flush`, `settle` and `close` answers the first failure until a
+reopen. Reads go on.
 
-Two things are still synced after a failure, neither relying on the sync that
-failed: the directory, once a file whose name that sync may have lost has a
-second name (a [guard](glossary.md#tables-and-seals)); and a manifest slot
-written before the failure, which names only segments that were durable by then.
-
-The tests hold this: `tests/power.rs` cuts a store at every step under each
-sync policy, over a file layer that keeps only what a sync covered and tears
-the rest (`tests/cutfs`), and `tests/kill.rs` kills a child that commits.
+Two things are still synced after it, neither resting on the sync that failed:
+the directory, once a file whose name that sync may have lost has a second name
+(a [guard](glossary.md#tables-and-seals)); and a manifest slot written before,
+whose segments were all durable by then.
 
 One case is given up for speed: damage among the last sync's commits before a
 crash reads as a torn tail, since nothing durable names them
@@ -633,8 +616,8 @@ the encryption, and none of the encryption names a form.
 The read path (`blob`, `flatindex`, `block` and `bytes`) compiles to wasm with
 no engine in it. It is synchronous, since a lookup returns a borrow into the
 index: JavaScript fetches the ranges a read will touch over HTTP into a page
-cache, and the read then runs with no miss. [`web/README.md`](../web/README.md)
-describes the reader.
+cache, and the read then runs with no miss. It refuses an object of 4 GiB or
+more ([the reader](../web/README.md)).
 
 ## Formats and versions
 

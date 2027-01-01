@@ -13,13 +13,18 @@ the open, and refuses a newer one by its version.
   it, whether or not anything was written: try this release on a copy. Do not
   call v0.1.0's `Db::create` on a store's directory, which it does not refuse
   and writes over.
-- Hashes are keyed by a seed each store draws, so no input can be made to
-  collide in every store.
+- A segment this release writes is refused by v0.1.0's `Blob` and `SparseBlob`,
+  and by its browser module: deploy the new `supdb.wasm` before publishing one.
+  This release reads v0.1.0's.
+- Hashes are keyed by seeds each store draws, so no input can be made to collide
+  in every store. A segment v0.1.0 wrote keeps its unkeyed hashes until a merge
+  writes it again.
 
 ### Added
 
-- `SyncPolicy::Unlogged`: no log is kept, so no commit pays for one, and a `sync`
-  costs a `flush`. A process that is killed loses what it committed since.
+- `SyncPolicy::Unlogged`: no log is kept, so no commit pays for one, and a
+  `sync` costs a `flush`. A process that is killed loses what it committed
+  since. A `match` on a `SyncPolicy` needs an arm for it.
 - `Atomicity` and `Options::atomicity`: `Batch`, the default, shows and keeps a
   commit's writes together. `Write`, which `Unlogged` alone takes, shows each
   write by itself as its call returns, and takes writes from handles on any
@@ -33,8 +38,9 @@ the open, and refuses a newer one by its version.
 - `Db::stats` and `Reader::stats`: the store's counts as documented structs.
 - `Options::key_check`: a segment's keys checked against their checksums at
   the open, at the first read of each piece, or never.
-- `Db::cipher_mark`: a mark a caller keeps outside a store under a cipher,
-  by which its next open refuses an older copy of it.
+- `Db::cipher_mark`: a mark a caller keeps outside a store under a cipher. The
+  next open, given it by `StoreCipher::expect`, refuses an older copy of the
+  store.
 - `Db::rollback`: drops what is staged.
 - `Txn::put`: replaces a key's values, as `Db::put` does.
 - `Options::memory_budget`: the memory the store may take, stated by the
@@ -42,10 +48,16 @@ the open, and refuses a newer one by its version.
 - `crypt::KeyWrap`: `StoreCipher::new` takes a master key held elsewhere, by a
   service that wraps and unwraps the store's own.
 - `cipher_store_id`: the id of a store under a cipher, read without its key.
-- `SegmentOptions::seed`: the seed a segment's hashes are keyed by.
+- `SegmentOptions::seed`: the seed a segment's hashes are keyed by. A store
+  draws its own and does not read this one.
 - `Blob::key_hash`: how a file hashes a key, under its own seed.
 - Browser: the worker's `open` takes `integrity`, a Subresource Integrity string
   its module must hash to.
+- Browser: the worker answers `readConcat` and `dictReadConcat`, fetches by
+  itself what a read needs, and gives each row of a listing its key's bytes, as
+  `keyBytes`.
+- Browser: `CachedBytes.remove` and `removeFromOpfs`, and the worker's `remove`,
+  take what a name keeps out of the origin's storage.
 
 ### Changed
 
@@ -55,12 +67,26 @@ the open, and refuses a newer one by its version.
   batch again first, or it commits an empty batch and is answered `Ok`.
 - A transaction refused because a key or a value is too long also drops what was
   staged before `begin`, as any commit that fails does.
-- Every call of a store answers `supdb::Error`, whose `ErrorKind` tells damage
-  from misuse, a refused store and a failure of the system's. A mistake in a
-  call to a `SegmentWriter` is `ErrorKind::Refused`.
+- A failure of what a `commit` does once its batch is committed, a seal for one,
+  is answered by a later call. 0.1.0's `commit` answered it, over a batch that
+  was in the store.
+- Once a seal, a write of the manifest or a sync of the store's files has
+  failed, as on a full disk, every later `commit`, `sync`, `flush`, `settle` and
+  `close` answers `ErrorKind::Kept` until the store is opened again; reads go
+  on. After a seal that failed, 0.1.0 answered one `commit` and every `flush`
+  and `settle` with the failure, and took the other commits into its log.
+- Where a `commit` syncs, no other handle, but one under `Isolation::Dirty`,
+  reads its batch until the sync has returned. 0.1.0 showed it before, and went
+  on showing one whose sync had failed.
+- Every call of a store, of a segment's readers and writer, and of `crypt` and
+  `dirkey` answers `supdb::Error`, where 0.1.0 answered a `std::io::Error`, into
+  which it converts. Its `ErrorKind` tells damage from misuse, a refused store
+  and a failure of the system's. A mistake in a call to a `SegmentWriter` is
+  `ErrorKind::Refused`.
 - An error the system answered says what the store was doing and to which file,
-  and one a read met in a segment names the segment.
-- The calls that take a path take anything that is `AsRef<Path>`.
+  and one `read_all` met in a segment names the segment.
+- The calls that take a path take anything that is `AsRef<Path>`, but for
+  `SegmentWriter::create_with`, `write_sorted` and `recover_direct`.
 - `SegmentWriter::finish` refuses a segment that is not what its caller wrote:
   after a write or a sync that failed, after a value given with no key open, and
   where the inline limit, the head reserve or the marking changed after the
@@ -70,8 +96,15 @@ the open, and refuses a newer one by its version.
 - `SegmentWriter::mark` refuses a marker behind a key that has not exactly one
   inline value, or in a file with a head reserve: the recovery could not answer
   those.
+- `Db::create` takes a directory that is absent, empty or left by a creation
+  that never finished, and refuses any other with `ErrorKind::Exists`.
+  `Db::open` refuses a directory that holds no store, an empty one too, with
+  `ErrorKind::NoStore`. Each leaves what it refuses as found. 0.1.0's `create`
+  wrote over a store in the clear, and its `open` made one in an empty
+  directory.
 - `Db::open` refuses a store whose two manifest files are gone, and leaves it as
-  found. 0.1.0's opened one with the commits its log held.
+  found. 0.1.0's could open one that held no partition yet, with what its
+  segments and its log held, and refused any other.
 - A store under a cipher is refused at `create` and `open` where the kernel does
   not take back the pages of a memory file (`madvise` with `MADV_REMOVE`), as a
   sandbox may not. 0.1.0 opened there, and its cache then grew past its budget.
@@ -80,37 +113,42 @@ the open, and refuses a newer one by its version.
   `inline_bytes` over 1,073,741,823, `partition_bytes` under 1 KiB,
   `segment.block_size` over 1 GiB, `segment.write_piece` under 4 KiB or over
   64 MiB, and `SyncPolicy::EveryN(0)`, which it read as `EveryN(1)`.
-- `Db::create` and `Db::open` remove nothing they did not make: a directory
-  that is not a store is refused and left as found.
 - A symbolic link, a pipe or a device under the name of a store's file is
   refused, as `ErrorKind::Damaged`. 0.1.0 followed a link.
-- An open after the process that wrote the store was killed first has the device
-  take what that process left of its log, and reads it back from there. It takes
-  longer by that.
+- An open makes the commits it replays durable before it returns, under every
+  sync policy. After the process that wrote the store was killed, it first has
+  the device take what that process left of its log, and reads it back from
+  there.
 - A `put` of a key above every key in the store is written as an append is,
   once, to the file it stays in, where its value is at most
-  `Options::inline_bytes` and the store is in the clear.
-- Under `SyncPolicy::Explicit`, on a machine of more than one processor, keys
-  appended in order wait in the process for a write of 2 MiB that another thread
-  makes, as other commits under it wait for a `sync`. A process killed before one
-  loses the last of them, whole commits from the end and at most
-  `Options::wal_hold_bytes`; 0.1.0's lost none that had been written in order.
-  Such loads are faster, and so are point reads of the file they go to.
-- A store that point reads were made in gives the block cache of its scans its
-  room back once the writes after those reads outnumber them. 0.1.0 waited for
-  two stores' worth of writes. It shows where a memory limit leaves no room for
-  both the records and the scans' copies of them. Over consecutive numbers a full
-  rewrite and the scans after it are faster, and point reads after those scans are
-  slower until the records are read back from disk; the whole takes less time than
-  it did. Over random ids all three are as they were.
-- In a store of some ten thousand keys a read of a key it does not hold takes
-  longer, by some fifteen nanoseconds. In larger stores it takes less time than it
-  did, or as much.
+  `Options::inline_bytes`, the store is in the clear and the live table holds
+  nothing but such writes.
+- Under `SyncPolicy::Explicit`, in a store in the clear on more than one
+  processor, a process that is killed can lose the last commits of an ordered
+  load that no `sync` had covered, as it can those of any other load: whole
+  commits from the end, at most `Options::wal_hold_bytes` of them. 0.1.0's
+  ordered loads lost none to a kill.
+- Where a memory limit leaves no room for both a store's records and the copies
+  of them that the block cache keeps for scans, the copies take the records'
+  place sooner after point reads: once the writes outnumber the point reads the
+  `Db` made before them and come to a sixteenth of the store's keys. 0.1.0
+  waited for twice as many writes as the store has keys, which is still the most
+  a store waits for, and what it waits for after a point read through a handle.
+  Over keys that are consecutive numbers a full rewrite and the scans after it
+  are faster for it, and point reads after those scans slower until the records
+  are read back from disk. Over random ids none of the three moved, and where
+  memory holds both nothing changes.
+- The block cache's budget (`Options::scan_cache_bytes`, or the store's own
+  where none is given) bounds the writer's blocks, and again those of all the
+  handles together, which may come to twice it while some handles sit idle. In
+  0.1.0 each handle had the whole of it. A handle past its part merges most of
+  the blocks it scans, so a program that scans on many handles beside writes may
+  need a larger budget.
 - `settle` also merges what a delete made due and makes again work that was put
-  off, so it may take longer, and it answers `Err` where one of them cannot be
-  done. `commit` no longer answers a merge or a promotion that only wanted room:
-  `Stats::merges_put_off` and `Stats::merge_put_off_for` say so. An open begins
-  what is due by deletes a second after it.
+  off, and it answers `Err` where one of them cannot be done. `commit` no longer
+  answers a merge or a promotion that only wanted room: `Stats::merges_put_off`
+  and `Stats::merge_put_off_for` say so. An open begins what is due by deletes a
+  second after it.
 - Small and empty partitions that lie side by side are made one, so a store
   flushed in small batches, or emptied, keeps few files. Ranges are also merged
   by their deletes, with no `flush` asked for.
@@ -119,9 +157,10 @@ the open, and refuses a newer one by its version.
 - A read beside a load in random order asks only the unmerged segments that reach
   its key's partition. One such segment cut at bounds a merge had since moved made
   every read ask, and every scan walk, all of the store's.
-- A `flush` of a store of files on Linux no longer waits for the ordered indexes of
-  the segments it wrote. They stand in memory, 16 MiB at most, and are written a
-  moment later. A store killed before that makes them again at its next open.
+- On Linux, a `flush` of a store in the clear no longer waits for the ordered
+  indexes of the segments it wrote, except under `KeyCheck::Never`. Up to 16 MiB
+  of them stand in memory and are written a moment later. A store killed before
+  that makes them again at its next open.
 - An `open` of a large store checks its segments on several cores.
 - A store under a cipher writes only as many merge outputs and form files at
   once as an eighth of its memory limit holds, and at least one. A form file's
@@ -131,28 +170,26 @@ the open, and refuses a newer one by its version.
 - A store under a cipher is behind the `cipher` feature, and the tests' seams
   behind `testing`. Neither is on by default.
 - `StoreCipher::cache_bytes` counts whole pages of memory. A store read at
-  far-apart keys held up to about half as much again as the size stated; to
-  keep what it held, state that much.
-- A thread the system refuses is an error, or work done without it, and never a
-  panic. A panic of a store's own thread is raised once every thread of the
-  store has ended.
-- A merge or a promotion that fails leaves no file behind and is tried again,
+  far-apart keys held up to about twice the size stated; to keep what it held,
+  state that much.
+- A drop or a `close` raises a panic of one of the store's own threads only once
+  the threads that write its directory have ended.
+- A merge or a promotion that fails leaves no file behind, and is tried again
+  where the failure may pass. A failed sync in one is kept (`ErrorKind::Kept`),
   and a damaged segment keeps only its own range from being merged. On a
   filesystem without hard links a range is merged where it would have been
   promoted.
-- A block that cannot be read fails the scan that reads it, and no commit.
+- A block that cannot be read fails the scan that reads it, and the block
+  cache's work on it no longer fails a commit. A merge that meets it is still
+  answered by the next commit, once.
 - A panic of the caller's `Aead` or `KeyWrap` is an error of the store's call,
   with the panic's words. One in `decrypt` closes the store to use until it is
   opened again, as a tag that does not match does. 0.1.0 let it unwind.
-- A cursor answers a store's damage at the page that met it, where it handed
-  the page over.
 - An open refuses a store where a segment's last key does not read, under every
   `KeyCheck`; the option says so.
-- An open whose logs hold more than one memtable addresses replays them into
-  several, where it was refused.
-- A store past about 11 GiB of data with large values seals more often: the
-  memtable threshold that grows with a store is held to 1 GiB, a quarter of what
-  a segment's key section addresses.
+- A memtable is sealed at 1 GiB of keys, values and 32 bytes for each write,
+  also under an `Options::seal_bytes` above that. So a store past about 11 GiB
+  of data, or less where its values are small, seals more often.
 - A store opens, seals and reopens on a filesystem without hard links. A creation
   where a call the store needs is refused names the call and leaves no store.
 - A store in a child its process forked refuses `commit`, `sync`, `flush`, `seal`,
@@ -160,15 +197,15 @@ the open, and refuses a newer one by its version.
   of the parent's threads held.
 - `Reader::rmw` calls its closure once the put is made, with nothing held: the
   closure may read and write the store through any handle and ask the writer for
-  a commit, a flush or a close. A closure that panics leaves the put standing,
-  where it left the key unwritten, and a read of the key inside the closure sees
-  the new value, where it saw the old.
+  a commit, a flush or a close. A read of the key inside it sees the new value,
+  and a panic out of it leaves the put standing.
 - `Db::checkpoint` to a place another checkpoint is being made at answers
   `ErrorKind::Locked`.
-- `count` of a key with many values not yet sealed no longer walks them: its time
-  does not follow their number.
-- `put_if` and `delete_if` read the key's newest value alone, so a condition on a
-  key with many values costs what one on a key with few does.
+- `count` of a key with many values not yet sealed no longer walks them, except
+  under `Atomicity::Write`: its time does not follow their number.
+- `put_if` and `delete_if`, but for a transaction's under `Atomicity::Write`,
+  read the key's newest value alone, so a condition on a key with many values
+  costs what one on a key with few does.
 - `count_fixed` and `scan_counts_fixed` answer only a count the key's records
   state.
 - `read_all`, `count`, `count_hashed`, `intersect_fixed`, `scan_counts`,
@@ -183,10 +220,15 @@ the open, and refuses a newer one by its version.
 - What a store takes for its tables and caches is sized by the memory limit less
   what else the process holds, and follows a limit that moves while the store
   runs. The machine's memory is read on macOS too.
-- Compressed blocks are decoded with no unsafe code.
-- Browser: 0.1.0's module does not read a segment this release writes. Deploy the
-  new `supdb.wasm` before publishing one. A segment of a version the module does
-  not know is `Unsupported`, where it was `Damaged`.
+- A segment's compressed blocks are decoded with no unsafe code.
+- Browser: an error of the module has a `kind`, which 0.1.0's had not: a segment
+  of a version the module does not know is `Unsupported`, and an answer or an
+  object it has no memory for is `Io`, after which its readers stay open.
+  `openMemory` refuses an object of 2 GiB or more with an error that has none.
+  Errors keep their name, message and kind through the worker, and arguments out
+  of range are refused.
+- Browser: a name already open in the origin throws `SupdbInUse`, where 0.1.0
+  passed on the browser's own error.
 - Browser: `fetchIntoOpfs` keeps an object as `<escaped name>.object`, where 0.1.0
   kept it under `name`. The old file is left for the page to remove, and the
   browser's cache starts afresh.
@@ -194,23 +236,19 @@ the open, and refuses a newer one by its version.
   another length or another `ETag`; `versions: false` leaves the `ETag` out.
 - Browser: `generation` is the whole number, and an error past 2^53. The module's
   `supdb_generation` returns a `u64`.
-- Browser: an answer or an object the module has no memory for is an `Io` error,
-  and its readers stay open. Errors keep their name, message and kind through the
-  worker, and arguments out of range are refused.
 - `lz4_flex` is asked for without its `frame` feature, so a dependent builds
   one crate fewer.
-- An open makes the commits it replays durable before it returns, under every
-  sync policy. An open after a killed buffered store takes longer by that write.
 - The first open of a store 0.1.0 wrote makes every ordered index again, about 8
-  bytes a key, and goes on without one where the disk has no room.
-- That open also checks every key index before it writes, and after a kill reads
-  whole each segment whose records it is about to drop another copy of. One that
-  is damaged refuses the open, with every file as it was.
+  bytes a key, and keeps one in memory where the disk has no room for it.
+- That open also checks every key index of a store in the clear before it
+  writes. After a kill it reads whole each segment whose records it is about to
+  drop another copy of, but not under `KeyCheck::Never`. One that is damaged
+  refuses the open, with every file as it was.
 - A store in the clear holds a `flock` on its directory beside its `LOCK`. Where
   another program holds an exclusive one there, as `flock DIR program` does, an
   open waits up to three seconds for it and is then refused; beside a shared one
   the store opens.
-- The engine no longer compiles for a target that is 32-bit or big-endian. The
+- A build of the engine for a 32-bit or a big-endian target is refused. The
   browser's module is not touched by this.
 - `Blob::read_all_hashed`, `read_all_fixed_hashed` and `count_hashed`, and
   `FlatIndex::with_lookup_hashed`, `read_fixed_hashed` and `lookup_full_hashed`,
@@ -224,35 +262,43 @@ the open, and refuses a newer one by its version.
 
 ### Removed or renamed
 
-- `Options::verify_at_open`: use `Options::key_check`.
-- `BackgroundIo::Idle` is `BackgroundIo::Low`.
+- `Options::verify_at_open`: use `Options::key_check`, where `KeyCheck::Never`
+  is what `false` was.
+- `BackgroundIo::Idle` is gone. `BackgroundIo::Low` takes its place, and asks
+  for the best-effort class at its lowest level, not for the idle class.
 - `MmapBytes::open` is `unsafe`: its caller promises that nothing cuts or writes
   the file while it is mapped.
 - `Blob::block_extents`, `Blob::block_table_bytes`,
   `blob::sparse_open_ranges_via`, `blob::sparse_fence_ranges_via` and
   `Reader::form_choices` are gone.
-- `ordindex::OrdIndex::open` is no longer public: open a store, or map a file with
-  `MmapBytes::open`.
-- `Blob::lookup_hashed` is gone: call `Blob::lookup` or `Blob::with_lookup`.
+- `ordindex::OrdIndex::open` is no longer public, and no public call gives an
+  `OrdIndex`: a store reads its own. Look a key up by order with `Blob::seek` or
+  `Blob::scan`.
 - `ordindex::Builder::finish_from`, `OrdIndex::seek_in`, `OrdIndex::top_key_at`
-  and `OrdIndex::heads_all_resident` are no longer public: call
-  `Builder::finish` and `OrdIndex::seek`. `Composer::new` and `Composer::finish`
-  are the crate's own too: build an index with `Builder`.
+  and `OrdIndex::heads_all_resident` are no longer public: write an index with
+  `Builder::finish`. `Composer::new` and `Composer::finish` are the crate's own
+  too: build an index with `Builder`.
+- `Blob::lookup_hashed` is gone: call `Blob::lookup` or `Blob::with_lookup`.
 - `FlatIndex::decode_record`, `rank_for`, `dir_entries`, `dir_slot_of`,
-  `spare_dir`, `slot_for_insert`, `slot_value` and `set_bump`,
-  `FenceView::region_len`, `flatindex::is_block_section` and
-  `flatindex::decode_blocks` are no longer public: read a key section through
-  `Blob`, or by `FlatIndex::lookup` and `FlatIndex::with_lookup`.
+  `dir_state`, `spare_dir`, `slot_for_insert`, `slot_value` and `set_bump`,
+  `FlatIndex::DIR_STATE_AT` and `BUMP_AT`, `FenceView::region_len`,
+  `flatindex::is_block_section` and `flatindex::decode_blocks` are no longer
+  public, and `flatindex::Header` has no `bump`: read a key section through
+  `Blob`, or by `FlatIndex::lookup` and `FlatIndex::with_lookup`. These two,
+  `lookup_full` and `slot_of` no longer take the hash function.
 - Counters no program needs are no longer public: `Db::block_pool_misses`,
   `block_pool_on`, `forms_position`, `live_shared`, `mapped_resident_bytes`,
   `ord_rebuilt`, `phase_ns`, `run_remaps`, `same_blocks_asked`, `sharing`,
-  `snapshot_lean_builds`, `stream_recycled`, `sweep_walks` and `wal_durable`, and
-  `Reader::advice_random`, `block_state` and `ords_advised`. Others that the
-  benchmark suite reads are off the docs' page. `Db::stats` and `Reader::stats`
-  have the counts a program reads. The types of those counts, `db::zselect`,
-  `STORE_FORMAT_ONE` and `MERGE_AHEAD_WINDOW` are off the page as well.
+  `snapshot_lean_builds`, `stream_recycled`, `sweep_walks` and `wal_durable`,
+  and `Reader::advice_random`, `block_cache_kinds`, `block_cache_largest`,
+  `block_cache_size`, `block_cache_wide`, `block_state` and `ords_advised`.
+  Others that the benchmark suite reads are off the docs' page. `Db::stats` and
+  `Reader::stats` have the counts a program reads. The types of those counts,
+  `db::zselect`, `STORE_FORMAT_ONE` and `MERGE_AHEAD_WINDOW` are off the page as
+  well.
 - `flatindex` takes the seed a file is hashed under, and its calls for a section
-  with room to grow are gone.
+  with room to grow are gone. A type that implements `flatindex::Sect` has
+  `record_of` to give as well.
 
 ### Fixed
 
@@ -263,25 +309,29 @@ the open, and refuses a newer one by its version.
 - An open after a power cut that kept the later of the two names a run of ordered
   ingest had, and lost the first, takes the run by it, where it refused the store.
   So under `SyncPolicy::EveryN` and `Explicit`, where no sync had covered either.
-- An open passes over a log file that a power cut left empty, where it refused
-  the store.
 - A container's memory limit is found where the container sees its group at
   another path than the machine does. The store took the machine's memory for it.
 - A store with default options that is written over in random order beside scans
-  no longer outgrows a container of about three times what its records take. The
-  kernel often killed it there.
+  seldom outgrows a container of about three times what its records take. In a
+  smaller one the kernel can still kill it.
 - A read made while its thread ends answers, where it ended the process.
 - An error at the limit of open files or of memory mappings names the limit and
   what raises it.
 - A thread the system does not start is an error that names the thread and the
-  limits there are. Where a process had almost no memory mappings left, a create
-  or an open could end it as the thread began; the thread is refused instead.
+  limits there are, or work done without it, and never a panic. Where a process
+  had almost no memory mappings left, a create or an open could end it as the
+  thread began; the thread is refused instead.
 - A scan through a reader handle beside a writer sees every committed key and its
   newest values. Under the default options it could leave keys out, or hand over
   the values they replaced, with no error; point reads were right.
-- A read, a scan or a count of a key that another handle writes meanwhile answers
-  one state the key had. It could answer a put's value beside the older ones the
-  put replaced, and two `Reader::rmw` calls could be given the same value.
+- Where handles write (`Atomicity::Write`; 0.1.0 took such writes only under
+  options off its docs' page), a read, a scan or a count of a key answers one
+  state the key had. It could answer a put's value beside the older ones the put
+  replaced, and two `Reader::rmw` calls could be given the same value.
+- `Reader::set_isolation(Isolation::Snapshot)` takes a snapshot at the call, and
+  the handle sees no later commit until `release`. In 0.1.0 it held nothing, and
+  the handle's reads went on in the store's latest state, which could be freed
+  under them.
 - A store opened by a relative path stays in its directory when the process changes
   its own. Its later files, and commits answered `Ok`, went into whatever the same
   path meant there.
@@ -290,8 +340,9 @@ the open, and refuses a newer one by its version.
 - A `sync` under `SyncPolicy::EveryN` or `Explicit` answers a failure that only the
   store's own thread was told of. It could answer `Ok` over commits of an ordered
   load that the device had lost.
-- Commits of an ordered load that no sync has covered are read from memory. Under
-  `EveryN` and `Explicit`, one the device had refused could read as zeroes.
+- Commits of an ordered load are read from memory until the device has taken
+  them. Under `EveryN` and `Explicit`, one the device had refused could read as
+  zeroes.
 - A `flush` that fails leaves `SyncPolicy::EveryN(n)`'s count of unsynced commits as
   it stood. It began the count anew, so a power cut could take nearly twice `n`.
 - A committed empty value may stand anywhere in the live table. At the end of one of
@@ -308,8 +359,9 @@ the open, and refuses a newer one by its version.
   came in the short time between a merge's end and the removal of its inputs,
   and the merged file was damaged as well, the open removed the inputs, the one
   whole copy of those records, and then answered, or refused the store. It now
-  refuses the store with every file in place. After such a crash the open takes
-  as long as reading that merge's output does; any other is as it was. Under
+  refuses the store with every file in place. After such a crash, or one that
+  left an ordered load's file beside the segment made of it, the open takes as
+  long as reading the segments that may hold those records does. Under
   `KeyCheck::Never` nothing is read first.
 - An open past a damaged manifest slot that cannot read a segment the older slot
   does not name answers the error and leaves every file in place. At the limit of
@@ -321,7 +373,7 @@ the open, and refuses a newer one by its version.
 - Threads that read a store under a cipher past its cache's bound read what its
   files hold. A read could answer that a good file was damaged, or zeroes.
 - The writer's block cache makes room for the forms readers still hold and the
-  ones being built, and no longer empties itself during a long pass.
+  ones being built.
 - A store short of memory whose partitions a merge has made more or fewer no longer
   panics with an index out of bounds. A `commit`, or the writer's next scan, could;
   no acknowledged write was lost.
@@ -329,9 +381,10 @@ the open, and refuses a newer one by its version.
   below what one block of long values takes, as under a small
   `Options::scan_cache_bytes`. It could run for ever once a seal or a merge had
   landed.
-- A batch of more than one memtable addresses is refused at its `commit`, where
-  it panicked. One whose keys pass what a segment's key section holds is sealed
-  in several segments, where the store acknowledged it and then sealed nothing
+- A batch of more than one memtable addresses is refused at its `commit`, and an
+  open whose logs hold more than that replays them into several. Each panicked.
+  A batch whose keys pass what a segment's key section holds is sealed in
+  several segments, where the store acknowledged it and then sealed nothing
   more.
 - A scan or a seal over 4 GiB of unsealed keys answers an error, where it
   panicked.
@@ -352,33 +405,39 @@ the open, and refuses a newer one by its version.
 - A creation makes its directory's own name durable in the parent, and the first
   commit after a checkpoint is opened makes its log file's name durable. A power
   cut could take that commit, synced and answered `Ok`.
-- A store whose log file was gone, or had one bit flipped in a commit that later
-  ones followed, opened without those commits and with no error. The open now
-  refuses a store with no log file, and damage to a commit that a later write
-  knew was durable.
-- A read or a scan under `Isolation::Dirty` is of one moment, the staged batch as
-  far as it had come, also where the writer leaves an ordered load meanwhile.
+- A store whose log file was gone before anything had been sealed could open
+  empty, and one with a bit flipped in the last commit before a reopening
+  without that commit and those after it, both with no error. The open now
+  refuses a store whose log files are gone, where this release created it or has
+  sealed in it, and damage to a commit that a later write knew was durable.
+- Under `Atomicity::Batch`, a read or a scan under `Isolation::Dirty` is of one
+  moment, the staged batch as far as it had come, also where the writer leaves
+  an ordered load meanwhile.
 - A scan at a commit no longer hands over keys of an ordered load that were
   staged and not committed. One could, by a handle under `Isolation::Latest` or a
   snapshot, once a seal or a merge landed after the writer, or a handle under
   `Isolation::Dirty`, had scanned the batch, and also after the batch was rolled
   back; `read_all` and `count` were right.
-- Browser: `ensure` calls that overlap keep what each asked for. A read of a range
-  just ensured could throw `SupdbCacheMiss`.
+- Browser: `ensure` calls that overlap run one after another, each with up to
+  six requests at once, and what a call asked for stays until its caller next
+  awaits. A read of a range just ensured could throw `SupdbCacheMiss`. Name what
+  is read together in one `ensure`, and give the fetcher a timeout: a fetch that
+  never settles holds every later call.
 - Browser: a slot offset past 32 bits is refused, as natively, where it was cut.
 - Browser: an S3 key may hold any characters, but no segment `.` or `..`.
 - A scan made inside another scan's callback, through the same handle, no longer
-  panics in a store larger than memory.
+  panics. Under the default options it could in a store of any size, once
+  something was sealed.
 - `Db::reader` called inside a scan's callback no longer panics.
 - A scan over a tail of unsealed keys holds a part of the block cache's budget
   and no more: the copy of a block stays within an eighth of
-  `Options::scan_cache_bytes`, its build within what is free of it, and a walk
-  merges 4,096 keys at a time. The builds going on at one time, over every
-  handle, share half of the budget.
+  `Options::scan_cache_bytes`, its build within what is free of it, or an eighth
+  where less is free, and a walk merges 4,096 keys at a time. The builds going
+  on at one time, over every handle, share half of the budget.
 - Under `Upkeep::Inline`, a writer that stopped keeping the block forms its
   scans did not reuse keeps them again from its next commit once a reader handle
-  is there to scan them. They stayed off until the writer itself scanned, and
-  every handle built its own.
+  is there to scan them. They could stay off until the writer itself scanned,
+  and every handle then built its own.
 - With `ReadAdvice::Prefetch`, a scan asks for the values it walks and not for
   as many keys of every segment.
 - A scan no longer fails for a damaged block elsewhere in the partition.

@@ -22,7 +22,7 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 | partition boundary, separator key | fence | a shortened prefix of the first key above the partition |
 | compaction | merge | always from level 0 into level 1 |
 | trivial move | promotion | pieces of ascending keys become partitions by rename |
-| bulk or direct ingestion | run of ordered ingest | detected by the store, and each commit to it is durable |
+| bulk or direct ingestion | run of ordered ingest | detected by the store, and each commit to it is as durable as the sync policy makes it |
 | version, superversion | state | |
 | installing a version | landing | in two steps, readable and then durable |
 | manifest | manifest | written whole into two slots in turn, not a log of edits |
@@ -66,8 +66,8 @@ The symbols of the [cost tables](design.md#amplification):
   (`Db::commit`).
 - **staged.** Written since the last commit and not yet committed
   (`Db::rollback` drops it).
-- **commit.** The durability point: the batch is appended to the log and,
-  where the sync policy says so, synced (`Db::commit`).
+- **commit.** The durability point: the batch is taken whole, and written and
+  synced as the sync policy says (`Db::commit`).
 - **transaction.** A batch built apart from the store and committed as one
   (`Txn`).
 
@@ -212,9 +212,9 @@ The symbols of the [cost tables](design.md#amplification):
 - **barrier.** A sync the device must complete: of a file's data, or of the
   directory to make a name durable (`Db::owes_sync`).
 - **run of ordered ingest.** Direct ingestion: keys arriving above the
-  store's greatest go to a segment open for append, one sync a commit, and
-  not to the log. The file is a *run* until it closes and joins level 0
-  (`Options::direct_ingest`, `Direct`).
+  store's greatest go to a segment open for append, synced as the sync policy
+  says, and in the clear not to the log. The file is a *run* until it closes
+  and joins level 0 (`Options::direct_ingest`, `Direct`).
 - **commit marker.** What closes a batch inside a run's file, as a commit
   frame closes one in the log (`DIRECT_MARK_NAMED`).
 - **run note.** 32 bytes in a run's superblock page, written twice, that say
@@ -238,8 +238,8 @@ The symbols of the [cost tables](design.md#amplification):
 - **frozen table.** An immutable memtable: nothing writes it, and it stays
   readable until its seal lands (`State::frozen`, `FROZEN_CAP`).
 - **shared table.** A live table that handles on any thread may write, in a
-  store that takes each write by itself (`Atomicity::Write`). Its write locks
-  are *stripes* (`SharedTable`).
+  store that takes each write by itself (`Atomicity::Write`, `SharedTable`).
+  Each key's write lock is a word of its record (`MemTable::key_cells`).
 - **marks.** Bits beside a shared table's index, one set by each key's hash
   before the key can be found there. A read asks them first and goes below the
   table where its key's is not set (`Index::may_hold`).
