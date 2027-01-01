@@ -1,0 +1,12 @@
+bench: supdb 2a8b72d9a47507a7fbb486a86dfc9b4b67384e27-dirty with features: none
+bench: bound 1073741824 bytes in group /sys/fs/cgroup/memory/process_api/01a2d210-7175-709f-a7d7-bcd7d563888f/claude-code-bash/supdb-bench-19049
+bench: each pass in a group of its own with the bound on it, this process in none
+bench run: scale ooc on Intel(R) Xeon(R) Processor @ 2.10GHz (1 reps, rungs 3000000, arms faster, bound 1073741824 bytes, ops divided by 10; faster left out: the multi workload: its binding takes 16-byte keys and 100-byte values, and these are 20 and 100)
+bench run: up to 3000000 keys, 0.3 GB of records; 1.2 GB of disk, of 53.2 GB free; about 2 minutes of timed passes; the run takes longer than its timed passes, by what is done between them
+      0s  floors rep 0 (warmup)  wal    2756453 ops/s  mmap     2.28 GB/s  chase   7823531/s  page  0.85 us  seek p50      25 p99      85 us x1.00  again p50      24 p99      70 us x1.00
+      0s  floors rep 1  wal    3177619 ops/s  mmap     2.15 GB/s  chase   7870105/s  page  0.79 us  seek p50      32 p99      95 us x1.00  again p50      31 p99      73 us x1.00
+      0s  the scan floor's file stays for the seek floors, 0.3 GB
+     15s  size   3000000  rep 1  faster          load    2899979 ops/s  read    2910223/s  3t    8774368/s  scan         NaN/s  3t           0/s  mix100-A   3133852/s  prime  0.90 us/pg  rss 0.03 GB  counts load ok (0B/0mf/0rf), read_1t ok (0B/0mf/0rf), read-latency ok (0B/0mf/0rf), read_2t ok (0B/0mf/0rf), read_3t ok (0B/0mf/0rf), mix100-C ok (0B/0mf/0rf), mix100-B ok (0B/0mf/0rf), mix100-A ok (0B/0mf/0rf), mix100-F ok (0B/0mf/0rf), mix100-D ok (0B/0mf/0rf), mix100s-C ok (0B/0mf/0rf), mix100s-B ok (0B/0mf/0rf), mix100s-A ok (0B/0mf/0rf), mix100s-F ok (0B/0mf/0rf), mix100s-D ok (0B/0mf/0rf), load-shuffled ok (16384B/0mf/0rf), lag-burst_upd1pct ok (0B/0mf/0rf), lag-burst_upd10pct ok (0B/0mf/0rf), lag-burst_upd100pct ok (0B/0mf/0rf), beside-rewrite ok (0B/0mf/0rf), beside-10k ok (0B/0mf/0rf), beside-30k ok (0B/0mf/0rf), beside-100k ok (0B/0mf/0rf), load-put ok (0B/0mf/0rf), read-absent_1t ok (0B/0mf/0rf), read-absent_2t ok (0B/0mf/0rf), read-absent_3t ok (0B/0mf/0rf)
+     15s  size   3000000  rep 1  floors  seek p50      32 p99     106 us x1.00  again p50      25 p99      81 us x1.00
+     15s  banked rungs through 3000000 to /tmp/trycmp/fits/1gib-3m-numbered/ooc/20270101T164158Z-2a8b72d.json
+/tmp/trycmp/fits/1gib-3m-numbered/ooc/20270101T164158Z-2a8b72d.json
