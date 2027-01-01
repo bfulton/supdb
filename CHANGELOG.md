@@ -96,14 +96,13 @@ the open, and refuses a newer one by its version.
   loses the last of them, whole commits from the end and at most
   `Options::wal_hold_bytes`; 0.1.0's lost none that had been written in order.
   Such loads are faster, and so are point reads of the file they go to.
-- A store that many point reads were made in gives the block cache of its scans
-  its room back once the writes after those reads outnumber them. 0.1.0 waited for
-  two stores' worth of writes. Without a sync at each commit, writing a store of
-  millions of keys over after as many point reads is faster by it, and the first
-  scans after that are slower. Where a memory limit leaves no room for both the
-  records and the scans' copies of them, the rewrite and the scans after it are
-  faster, and point reads after those scans are slower until the records are read
-  back from disk. Either way the whole takes less time than it did.
+- A store that point reads were made in gives the block cache of its scans its
+  room back once the writes after those reads outnumber them. 0.1.0 waited for
+  two stores' worth of writes. It shows where a memory limit leaves no room for
+  both the records and the scans' copies of them. Over consecutive numbers a full
+  rewrite and the scans after it are faster, and point reads after those scans are
+  slower until the records are read back from disk; the whole takes less time than
+  it did. Over random ids all three are as they were.
 - In a store of some ten thousand keys a read of a key it does not hold takes
   longer, by some fifteen nanoseconds. In larger stores it takes less time than it
   did, or as much.

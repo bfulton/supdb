@@ -150,6 +150,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   flush, an [acceptable loss](bench/DESIGN.md#acceptable-losses) for what it
   buys; the bursts and the mixes are not decomposed. Done when each reads level
   or ahead under both bounds, or is stated as a price.
+- **Reads and commits beside a paced writer.** Beside updates offered at 10,000 to
+  100,000 a second, a thousand at a time, FASTER's reader leads
+  `supdb-heldinplace`'s by 10 to 24 in a hundred from a million keys and is level
+  below on average, and beside 10,000 a second at three million its p99.9 is a quarter of
+  Supdb's. At 100,000 a second the p99 of Supdb's commits is 1.1 to 1.9 times
+  FASTER's at every size. Done when each reads level in both orders.
 - **Small bursts between scans.** Where each write is taken by itself, FASTER
   takes a burst that updates one percent of the keys, after scans, at eight
   times the rate at 10,000 keys, twice at 100,000 and 1.2 to 1.4 times from a
@@ -196,8 +202,10 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   arms' are.
 - **The buffered arm against LMDB without sync.** LMDB leads the ordered load up
   to a million keys, by up to three tenths, and the p99 of its commits at every
-  size, Supdb's 1.4 to 2.2 times as long; Supdb leads the shuffled load and its
-  tail at every size. Done when each is won in both orders.
+  size, Supdb's 1.4 to 2.2 times as long. Beside a rewrite the p99.9 of Supdb's
+  reads is two to eleven times LMDB's to 300,000 keys, its rate and its p99 ahead
+  at nearly every size. Supdb leads the shuffled load and its tail at every size.
+  Done when each is won in both orders.
 - **The durable ordered load.** LMDB leads it on average at 10,000 to 30,000
   keys and at 300,000, by up to a fifth, and leads the p99 of its commits at
   ten million under both bounds, by more than half again. The shuffled load
