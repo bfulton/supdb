@@ -1,0 +1,9 @@
+n10 cap 1 exit 0 12:47:15
+n10 cap 2 exit 0 12:49:01
+h3 old 1 exit 0 12:49:26
+h3 cap 1 exit 0 12:49:51
+h3 old 2 exit 0 12:50:19
+h3 cap 2 exit 0 12:50:46
+h3 old 3 exit 0 12:51:16
+h3 cap 3 exit 0 12:51:39
+ALLDONE
