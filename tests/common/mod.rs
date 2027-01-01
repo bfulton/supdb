@@ -1297,7 +1297,9 @@ pub fn watchdog_exit(what: &str) -> ! {
 /// Exits the process unless dropped within a minute: for a test whose
 /// failure is a wait that never returns, so it reports itself rather
 /// than hanging. Dropped as the waits end, or by the unwind of a failure
-/// in them, so an assertion reports itself and not the watchdog.
+/// in them, so an assertion reports itself and not the watchdog. A test of
+/// many waits, whose whole length is the disk's to say, beats as they end
+/// (`beat`), so that the minute is of one wait and not of them all.
 pub struct Watchdog {
     done: Option<std::sync::mpsc::Sender<()>>,
     watch: Option<std::thread::JoinHandle<()>>,
@@ -1312,18 +1314,27 @@ impl Watchdog {
     pub fn arm_for(secs: u64, what: &'static str) -> Watchdog {
         let (done, rx) = std::sync::mpsc::channel::<()>();
         let watch = std::thread::spawn(move || {
-            // The drop's hang-up ends the wait; the bound with neither ends
-            // the process.
-            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                rx.recv_timeout(std::time::Duration::from_secs(secs))
-            {
-                watchdog_exit(what);
+            // A beat begins the bound again, and the drop's hang-up ends the
+            // wait; the bound with neither ends the process.
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+                    Ok(()) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => watchdog_exit(what),
+                }
             }
         });
         Watchdog {
             done: Some(done),
             watch: Some(watch),
         }
+    }
+
+    /// The bound begun again, from any thread of the test: a wait has ended
+    /// and the next begins.
+    pub fn beat(&self) {
+        let done = self.done.as_ref().expect("only the drop takes it");
+        done.send(()).expect("the watch outlives the test");
     }
 }
 

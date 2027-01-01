@@ -3018,17 +3018,49 @@ fn a_close_waits_out_the_first_write_of_an_empty_table() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A watchdog that has heard a beat still ends its program when no other
+/// comes: this test run again as a child, which beats once and is silent.
+#[test]
+fn a_watchdog_ends_its_program_once_the_beats_stop() {
+    const TEST: &str = "a_watchdog_ends_its_program_once_the_beats_stop";
+    const CHILD: &str = "SUPDB_BEATS_STOP";
+    if std::env::var_os(CHILD).is_some() {
+        let watch = Watchdog::arm_for(1, "the beats stopped");
+        watch.beat();
+        // An end of its own, for the parent to read if the watch has none.
+        let t = std::time::Instant::now();
+        while t.elapsed() < std::time::Duration::from_secs(30) {
+            std::thread::park_timeout(std::time::Duration::from_secs(30));
+        }
+        std::process::exit(0);
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", TEST, "--nocapture"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.code() == Some(101) && err.contains("watchdog: the beats stopped"),
+        "{:?}: {err}",
+        out.status
+    );
+}
+
 /// Handles that take a snapshot and let it go between their writes lose no
 /// write to a freeze that passed over their snapshots' pins: two threads
 /// each put keys of their own, a snapshot held and released before every
 /// put, while a third commits without rest. A snapshot closes the table that
 /// the put before it wrote, so the store freezes one for every put or two;
 /// every put that answered reads back.
+///
+/// Each freeze is a file written and synced, and some four thousand of them
+/// take as long as the disk does: the watch is of the writes' progress.
 #[test]
 fn writes_between_snapshots_are_lost_to_no_freeze_that_passed_them() {
     const EACH: usize = 4_000;
     let wide = |t: usize, i: usize| format!("{t}-{i}-{:f<92}", "").into_bytes();
-    let _w = Watchdog::arm("the snapshots' writers waited a minute: a freeze never let go");
+    let watch = Watchdog::arm("no snapshots' writer wrote for a minute: a freeze never let go");
     let d = scratch("snapshots-between-writes");
     let db = Db::create(&d, options(64 << 10)).unwrap();
     let handles: Vec<supdb::Reader> = (0..2).map(|_| db.reader().unwrap()).collect();
@@ -3048,7 +3080,7 @@ fn writes_between_snapshots_are_lost_to_no_freeze_that_passed_them() {
             .into_iter()
             .enumerate()
             .map(|(t, r)| {
-                let db = &db;
+                let (db, watch) = (&db, &watch);
                 s.spawn(move || {
                     for i in 0..EACH {
                         r.snapshot();
@@ -3058,14 +3090,22 @@ fn writes_between_snapshots_are_lost_to_no_freeze_that_passed_them() {
                         r.release();
                         let (k, v) = (own_key(t, i), wide(t, i));
                         write(db, || r.put(&k, &v));
+                        if i % 64 == 0 {
+                            watch.beat();
+                        }
                     }
                 })
             })
             .collect();
-        for w in writers {
-            w.join().unwrap();
+        {
+            // The freezer ends with the writers, a failed one's unwind
+            // included, so that its failure is the test's and not the
+            // watchdog's.
+            let _end = OnDrop(|| stop.store(true, std::sync::atomic::Ordering::Relaxed));
+            for w in writers {
+                w.join().unwrap();
+            }
         }
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
         freezer.join().unwrap();
     });
     let mut db = Arc::into_inner(db).unwrap().into_inner().unwrap();
