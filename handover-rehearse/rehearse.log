@@ -1,0 +1,37 @@
+stamp c3a1673fe311e25e441a7fb32b0b456c97d7ea63 rustc 1.100.0 (0ef1 | bare mount: None
+limit-1gib-3m-others: ok in 27 s: exit 0, killed False, unknown [], arms 3, rungs [10000], wrong [], gate 3 (it is whole, and bench gate gave its cells no verdict, for the reason above)
+    left out: 4 rows of this class, by the minimum length of a pass: no history of this row's
+    comparators: none below their window
+    disk bytes: 345 cells shown and judged by nothing, a price the design pays for its rates
+    not judged: 0 prior rows of this class, the window is 10 (899 quantities, no engine cell held to a band): no verdict on x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor/b1024m for want of 10 more
+limit-1gib-3m-durable-ids: ok in 65 s: exit 0, killed False, unknown [], arms 10, rungs [10000], wrong [], gate 3 (it is whole, and bench gate gave its cells no verdict, for the reason above)
+    left out: 1 row of this class, by the minimum length of a pass: no history of this row's
+    comparators: none below their window
+    disk bytes: 1516 cells shown and judged by nothing, a price the design pays for its rates
+    not judged: 0 prior rows of this class, the window is 10 (3862 quantities, no engine cell held to a band): no verdict on x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor/b1024m/kids for want of 10 more
+limit-1gib-3m-others-ids: ok in 26 s: exit 0, killed False, unknown [], arms 3, rungs [10000], wrong [], gate 3 (it is whole, and bench gate gave its cells no verdict, for the reason above)
+    left out: 1 row of this class, by the minimum length of a pass: no history of this row's
+    comparators: none below their window
+    disk bytes: 345 cells shown and judged by nothing, a price the design pays for its rates
+    not judged: 0 prior rows of this class, the window is 10 (899 quantities, no engine cell held to a band): no verdict on x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor/b1024m/kids for want of 10 more
+limit-1.25gib-3m-durable: ok in 65 s: exit 0, killed False, unknown [], arms 10, rungs [10000], wrong [], gate 3 (it is whole, and bench gate gave its cells no verdict, for the reason above)
+    left out: 8 rows of this class, by the minimum length of a pass: no history of this row's
+    comparators: none below their window
+    disk bytes: 1516 cells shown and judged by nothing, a price the design pays for its rates
+    not judged: 0 prior rows of this class, the window is 10 (3862 quantities, no engine cell held to a band): no verdict on x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor/b1280m for want of 10 more
+limit-1.25gib-3m-others: ok in 25 s: exit 0, killed False, unknown [], arms 3, rungs [10000], wrong [], gate 3 (it is whole, and bench gate gave its cells no verdict, for the reason above)
+    left out: 8 rows of this class, by the minimum length of a pass: no history of this row's
+    comparators: none below their window
+    disk bytes: 345 cells shown and judged by nothing, a price the design pays for its rates
+    not judged: 0 prior rows of this class, the window is 10 (899 quantities, no engine cell held to a band): no verdict on x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor/b1280m for want of 10 more
+limit-1.25gib-3m-durable-ids: ok in 65 s: exit 0, killed False, unknown [], arms 10, rungs [10000], wrong [], gate 3 (it is whole, and bench gate gave its cells no verdict, for the reason above)
+    left out: 1 row of this class, by the minimum length of a pass: no history of this row's
+    comparators: none below their window
+    disk bytes: 1516 cells shown and judged by nothing, a price the design pays for its rates
+    not judged: 0 prior rows of this class, the window is 10 (3862 quantities, no engine cell held to a band): no verdict on x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor/b1280m/kids for want of 10 more
+limit-1.25gib-3m-others-ids: ok in 26 s: exit 0, killed False, unknown [], arms 3, rungs [10000], wrong [], gate 3 (it is whole, and bench gate gave its cells no verdict, for the reason above)
+    left out: 1 row of this class, by the minimum length of a pass: no history of this row's
+    comparators: none below their window
+    disk bytes: 345 cells shown and judged by nothing, a price the design pays for its rates
+    not judged: 0 prior rows of this class, the window is 10 (902 quantities, no engine cell held to a band): no verdict on x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor/b1280m/kids for want of 10 more
+REHEARSED 7 kinds, 0 not ok
