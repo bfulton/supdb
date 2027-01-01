@@ -103,6 +103,9 @@ the open, and refuses a newer one by its version.
   records and the scans' copies of them, the rewrite and the scans after it are
   faster, and point reads after those scans are slower until the records are read
   back from disk. Either way the whole takes less time than it did.
+- In a store of some ten thousand keys a read of a key it does not hold takes
+  longer, by some fifteen nanoseconds. In larger stores it takes less time than it
+  did, or as much.
 - `settle` also merges what a delete made due and makes again work that was put
   off, so it may take longer, and it answers `Err` where one of them cannot be
   done. `commit` no longer answers a merge or a promotion that only wanted room:

@@ -290,12 +290,10 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   does not take. Done when rows of one commit hold the whole roster over
   numbers and over ids, in memory and under a limit, and the first version's
   row runs each mix in full.
-- **What the suite does not run.** No row holds the reads of absent keys
-  (`read-absent`), which cost the raw layout a page where a filter would cost
-  none. No workload of a row deletes a key or replays a trace of a real
-  application, and no row has several threads commit durably at once (`--passes
-  mixes-threaded` runs them and is kept out of the rows). Done when each is a
-  workload with a row, beside every comparator that can run it.
+- **What the suite does not run.** No workload of a row deletes a key or replays a
+  trace of a real application, and no row has several threads commit durably at
+  once (`--passes mixes-threaded` runs them and is kept out of the rows). Done
+  when each is a workload with a row, beside every comparator that can run it.
 - **Where the factor over RocksDB comes from.** At a million keys in memory
   Supdb's point reads on one thread run at 5.8 times RocksDB's rate, its scans at
   8.7 and mix E with adjacent hot keys at about a hundred times
@@ -1067,6 +1065,14 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   class, so on a machine whose every core is busy it builds next to nothing.
   Done when a store beside four busy threads has its forms within a stated
   bound, or the wait is an acceptable loss with what the class buys.
+- **An absent key in the smallest store.** At 10,000 keys a read of one takes 55
+  ns against the 40 of 0.1.0, which is behind or level from 30,000 and takes ten
+  times as long over a key that is there (`bench run --scale full --arms supdb
+  --top 10000 --bottom 10000 --reps 3 --passes load,read,read-absent`, and with
+  `supdb-v0`, at `2e3f4535d`). About half of the difference is the read's pin
+  (`Reader::enter` and `leave`, 15 in a hundred of the samples of `perf record -e
+  cpu-clock`, against 3 for 0.1.0's look for a newer state). Done when it reads
+  level, with every other read no slower.
 - **A scan over a block whose every key was rewritten.** It is level with
   `79a6f4b4d` at 10,000 and 30,000 keys, where another walk of the block's
   deltas (`722b787cd`) was 3 to 11 in a hundred faster on twelve hosted machines
