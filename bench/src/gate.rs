@@ -20,8 +20,9 @@
 //! Fewer than `MIN_HISTORY` prior rows, a full window: no band, the row is
 //! not judged, and the gate's last line says so (`Report::not_judged`),
 //! which is not a pass. A row whose passes were held to another minimum
-//! length than its own, or to none, is none of its history (`minimum`); a cell
-//! the row lacks is looked for in both.
+//! length than its own, or to none, is none of its history (`minimum`), nor is
+//! one whose syncs did not do what its own did (`flushed`); a cell the row
+//! lacks is looked for in them all.
 //!
 //! One thing stands between that rule and a verdict: the machine. A row
 //! is compared to rows of its class, and the class is the CPU model, the
@@ -359,6 +360,9 @@ pub struct Report {
     /// The rows of the class and scale that are no history of this one, their
     /// passes held to another minimum than its own (`history`).
     pub other_minimum: usize,
+    /// Those of its own minimum that are none either, by what their syncs
+    /// did (`flushed`).
+    pub other_syncs: usize,
     pub findings: Vec<Finding>,
     /// The row's kills, a retaken rep's among them: any one fails it.
     pub killed: Vec<Kill>,
@@ -543,12 +547,19 @@ impl Report {
             self.prior_rows,
             if self.prior_rows == 1 { "" } else { "s" },
         ));
-        if self.other_minimum > 0 {
-            out.push_str(&format!(
-                "left out: {} row{} of this class, by the minimum length of a pass: no history of this row's\n",
-                self.other_minimum,
-                if self.other_minimum == 1 { "" } else { "s" },
-            ));
+        for (left_out, by) in [
+            (self.other_minimum, "the minimum length of a pass"),
+            (
+                self.other_syncs,
+                "whether a sync flushed the device's cache",
+            ),
+        ] {
+            if left_out > 0 {
+                out.push_str(&format!(
+                    "left out: {left_out} row{} of this class, by {by}: no history of this row's\n",
+                    if left_out == 1 { "" } else { "s" },
+                ));
+            }
         }
         let floors: Vec<&Finding> = self
             .findings
@@ -955,10 +966,24 @@ fn unheld(row: &Row, arm: &str, size: Option<u64>, quantity: &str) -> bool {
 }
 
 /// The rows a row is judged against: those of its class (`of_class`) whose
-/// passes were held to the minimum its own were.
-fn history<'a>(row: &Row, class: &'a [Row]) -> Vec<&'a Row> {
-    let own = minimum(row);
-    class.iter().filter(|r| minimum(r) == own).collect()
+/// passes were held to the minimum its own were, and whose syncs did what its
+/// own did (`flushed`). Beside them, how many of the class the first left out,
+/// and how many of the rest the second.
+fn history<'a>(row: &Row, class: &'a [Row]) -> (Vec<&'a Row>, usize, usize) {
+    let (least, syncs) = (minimum(row), flushed(row));
+    let mut rows: Vec<&Row> = class.iter().filter(|r| minimum(r) == least).collect();
+    let of_its_minimum = rows.len();
+    rows.retain(|r| flushed(r) == syncs);
+    let left_out = of_its_minimum - rows.len();
+    (rows, class.len() - of_its_minimum, left_out)
+}
+
+/// Whether a row's syncs had the device flush its cache, which is a part of
+/// what each synced commit cost it. One whose mount lists no option is read
+/// with those that had not: off Linux every row is such a one, and so is every
+/// one from before rows said the mount.
+fn flushed(row: &Row) -> bool {
+    row.machine.sync_flushes() == Some(true)
 }
 
 /// The minimum length the first rows held to one had, in seconds: they record
@@ -1088,6 +1113,7 @@ fn alone(row: &Row) -> Report {
         scale: row.scale.as_str(),
         prior_rows: 0,
         other_minimum: 0,
+        other_syncs: 0,
         findings: Vec::new(),
         killed: row.killed.clone(),
         memory_killed: row.memory_killed.clone(),
@@ -1155,7 +1181,7 @@ fn windows<'a>(
 
 pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
     let class = of_class(row, runs)?;
-    let all = history(row, &class);
+    let (all, other_minimum, other_syncs) = history(row, &class);
 
     // Prior CIs and medians by key.
     let mut prior: HashMap<CellKey, Vec<(f64, f64)>> = HashMap::new();
@@ -1168,8 +1194,8 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
             .push(s.median_ci(CI_CONF));
         prior_med.entry(k).or_default().push(s.median());
     }
-    // Whether a cell is there is no matter of how long a pass lasted, so what
-    // a row lacks is read from the class's rows of every minimum.
+    // Whether a cell is there is no matter of how long a pass lasted or what a
+    // sync did, so what a row lacks is read from all of the class's rows.
     let mut held: HashMap<CellKey, usize> = HashMap::new();
     for (k, _) in windows(class.iter()) {
         *held.entry(k).or_default() += 1;
@@ -1309,7 +1335,8 @@ pub fn gate(row: &Row, runs: &Path) -> io::Result<Report> {
 
     Ok(Report {
         prior_rows: all.len().min(WINDOW),
-        other_minimum: class.len() - all.len(),
+        other_minimum,
+        other_syncs,
         findings,
         gone: gone(row, &held, &TAKEN_AWAY),
         share,
@@ -2963,6 +2990,68 @@ mod tests {
                 assert_eq!((code, prior, other), (1, WINDOW, WINDOW), "{text}");
                 assert!(!text.contains("not judged"), "{text}");
             }
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    /// A row is judged by the rows whose syncs did what its own did: ten of
+    /// the other kind are no window, however bad the row, and the gate says so.
+    /// One that lists no option of its mount is read with those whose syncs
+    /// flushed nothing, and one of another minimum too is counted once.
+    #[test]
+    fn a_row_whose_syncs_did_otherwise_is_not_history() {
+        let flush = [Some("ext4 rw,relatime"), Some("xfs rw")];
+        let bare = [
+            Some("ext4 rw,nobarrier,discard"),
+            Some("ext4 rw,barrier=0"),
+            Some("apfs"),
+            None,
+        ];
+        let on = |mut r: Row, mount: Option<&str>| {
+            r.machine.filesystem = mount.map(str::to_string);
+            r
+        };
+        let bad = row("20260201T000000Z", 4, [10.0; 5], [50.0; 5]);
+        for (own, alike, other) in [
+            (flush[0], &flush[..], &bare[..]),
+            (flush[1], &flush[..], &bare[..]),
+            (bare[0], &bare[..], &flush[..]),
+            (bare[2], &bare[..], &flush[..]),
+            (bare[3], &bare[..], &flush[..]),
+        ] {
+            let new = on(bad.clone(), own);
+            let (dir, rows) = fixture(0);
+            assert!(rows.is_empty());
+            let write = |mounts: &[Option<&str>], n: usize, month: u32| {
+                for (i, mount) in mounts.iter().cycle().take(n).enumerate() {
+                    let utc = format!("2026{month:02}10T{i:02}0000Z");
+                    let good = row(&utc, 4, [100.0, 101.0, 99.0, 100.5, 100.0], [5.0; 5]);
+                    on(good, *mount).write(&dir).unwrap();
+                }
+            };
+            let judge = || {
+                let r = gate(&new, &dir).unwrap();
+                let left_out = (r.other_minimum, r.other_syncs);
+                (r.exit_code(), r.prior_rows, left_out, r.render())
+            };
+            write(other, WINDOW, 1);
+            let (code, prior, left_out, text) = judge();
+            let wants = (3, 0, (0, WINDOW));
+            assert_eq!((code, prior, left_out), wants, "{own:?}: {text}");
+            let said = "left out: 10 rows of this class, by whether a sync flushed";
+            assert!(text.contains(said), "{own:?}: {text}");
+            write(alike, WINDOW - 1, 2);
+            let (code, prior, _, text) = judge();
+            assert_eq!((code, prior), (3, WINDOW - 1), "{own:?}: {text}");
+            write(&[own], 1, 3);
+            let (code, prior, left_out, text) = judge();
+            let wants = (1, WINDOW, (0, WINDOW));
+            assert_eq!((code, prior, left_out), wants, "{own:?}: {text}");
+            let mut both = on(row("20260410T000000Z", 4, [100.0; 5], [5.0; 5]), other[0]);
+            both.min_pass_secs = Some(0.2);
+            both.write(&dir).unwrap();
+            let (_, prior, left_out, text) = judge();
+            assert_eq!((prior, left_out), (WINDOW, (1, WINDOW)), "{own:?}: {text}");
             let _ = std::fs::remove_dir_all(dir);
         }
     }

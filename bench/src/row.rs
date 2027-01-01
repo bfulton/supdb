@@ -85,7 +85,8 @@ pub struct MachineInfo {
     /// The filesystem the stores are on and its mount's options, as the
     /// kernel lists them (`ext4 rw,relatime`), since what a sync costs is
     /// the filesystem's as much as the device's. Recorded and no part of
-    /// the class; none in a row from before the field.
+    /// the class, though the gate reads what a sync did from it
+    /// (`sync_flushes`); none in a row from before the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filesystem: Option<String>,
 }
@@ -778,6 +779,15 @@ impl MachineInfo {
             None => class,
         }
     }
+
+    /// Whether a sync of the run's stores had the device flush its cache, by
+    /// the options of their mount; none where the row lists none, as one from
+    /// before rows said the mount does, and one of a machine off Linux.
+    pub fn sync_flushes(&self) -> Option<bool> {
+        let (_, options) = self.filesystem.as_deref()?.split_once(' ')?;
+        let bare = |o| ["nobarrier", "barrier=0"].contains(&o);
+        Some(!options.split(',').any(bare))
+    }
 }
 
 /// Lowercase, alphanumerics and dots kept, runs of anything else collapsed
@@ -1096,6 +1106,24 @@ mod tests {
         row.build = "rustflags: -Ctarget-cpu=x86-64-v3".into();
         let back: Row = serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
         assert_eq!(back.build, row.build);
+    }
+
+    /// A mount that lists its options says what a sync there does; a row that
+    /// names a filesystem and no option, and one that names none, do not.
+    #[test]
+    fn what_a_sync_did_is_read_off_the_mount() {
+        let mut machine = Row::read(&first_banked_row()).unwrap().machine;
+        for (mount, flushes) in [
+            (Some("ext4 rw,relatime,discard"), Some(true)),
+            (Some("ext4 rw,nobarrier,discard"), Some(false)),
+            (Some("ext4 rw,relatime,barrier=0"), Some(false)),
+            (Some("ext4 rw,barrier=1"), Some(true)),
+            (Some("apfs"), None),
+            (None, None),
+        ] {
+            machine.filesystem = mount.map(str::to_string);
+            assert_eq!(machine.sync_flushes(), flushes, "{mount:?}");
+        }
     }
 
     /// What a commit holds and what filesystem it was made on are read off

@@ -286,10 +286,15 @@ def short_of(found, arms, rungs, passes, limit):
     ]
 
 
+def flushes_nothing(mount):
+    """Whether a row's mount is one where a sync flushes nothing."""
+    return bool({"nobarrier", "barrier=0"} & set(re.split("[ ,]", mount or "")))
+
+
 def wrong(row, arms, rungs, passes, found):
     """What a finished row does not hold of what was asked of it."""
-    mount = found["machine"].get("filesystem") or ""
-    if {"nobarrier", "barrier=0"} & set(re.split("[ ,]", mount)):
+    mount = found["machine"].get("filesystem")
+    if flushes_nothing(mount):
         return [f"its stores were on a disk that no sync flushed: {mount}"]
     if isinstance(row, Long):
         runs = {}
@@ -354,10 +359,11 @@ def told(said):
 
 def of_its_class(row, runs):
     """The most rows of the series that could judge a row on one machine: of
-    its scale, limit and keys, on one model of processor, and with their
+    its scale, limit and keys, on one model of processor, with their
     passes held to the plan's minimum, which a row says, or records seconds
-    where it is from before rows said it (`gate::minimum`). The
-    gate's class is narrower, so this many or fewer."""
+    where it is from before rows said it (`gate::minimum`), and on a mount
+    that says a sync there flushes, as a row of the plan is
+    (`gate::flushed`). The gate's class is narrower, so this many or fewer."""
     count = {}
     of = os.path.join(runs, row.scale)
     for f in os.listdir(of) if os.path.isdir(of) else ():
@@ -369,7 +375,9 @@ def of_its_class(row, runs):
         secs = any(re.match(r"secs(_|$)", m["quantity"]) for m in r["measurements"])
         minimum = r.get("min_pass_secs", MINIMUM if secs else None)
         of_row = r["machine"].get("mem_limit_bytes") or None, r.get("keys") or "Numbered", minimum
-        if of_row == (row.limit, keys, MINIMUM):
+        mount = r["machine"].get("filesystem") or ""
+        flushes = " " in mount and not flushes_nothing(mount)
+        if flushes and of_row == (row.limit, keys, MINIMUM):
             on = r["machine"].get("cpu_model"), r["machine"].get("cpus")
             count[on] = count.get(on, 0) + 1
     return max(count.values(), default=0)
@@ -873,18 +881,19 @@ def self_test():
     # held to the minimum, stand on one machine.
     with tempfile.TemporaryDirectory() as t:
         n = 0
-        def bank(times, scale="quick", held="secs", cpu="A", limit=None, keys=None, says=None):
+        def bank(times, scale="quick", held="secs", cpu="A", limit=None, keys=None, says=None, mount="ext4 rw"):
             nonlocal n
             os.makedirs(os.path.join(t, scale), exist_ok=True)
             for _ in range(times):
                 n += 1
                 with open(os.path.join(t, scale, f"{n}.json"), "w") as f:
-                    json.dump({"machine": {"cpu_model": cpu, "cpus": 4, "mem_limit_bytes": limit},
+                    json.dump({"machine": {"cpu_model": cpu, "cpus": 4, "mem_limit_bytes": limit, "filesystem": mount},
                                **({} if says is None else {"min_pass_secs": says}), "keys": keys, "measurements": [{"quantity": held}]}, f)
         w = all_["held-out"]
         nobody = lambda r: "nobody judges its cells" in judged_by(r, t)
         assert nobody(w) and of_its_class(w, t) == 0
-        for other in ({"held": "ops"}, {"scale": "full"}, {"limit": GIB}, {"keys": "Ids"}, {"says": 0.2}, {"says": 0.0}):
+        for other in ({"held": "ops"}, {"scale": "full"}, {"limit": GIB}, {"keys": "Ids"}, {"says": 0.2}, {"says": 0.0},
+                      {"mount": "ext4 rw,nobarrier"}, {"mount": "ext4 rw,barrier=0"}, {"mount": "apfs"}, {"mount": None}):
             bank(WINDOW, **other)
             assert of_its_class(w, t) == 0, other
         x = all_["memory-to-1m-durable"]

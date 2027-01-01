@@ -1570,24 +1570,14 @@ struct Storage {
 /// The stores' filesystem by what the rows recorded of it; none where they
 /// recorded nothing, and an error where they were on two.
 fn storage(rows: &[Row]) -> Result<Option<Storage>, String> {
-    let of: BTreeSet<(Option<&str>, Option<&str>)> = (rows.iter())
-        .map(|r| {
-            (
-                r.machine.filesystem.as_deref(),
-                r.machine.write_cache.as_deref(),
-            )
-        })
-        .collect();
     let mut kinds = BTreeSet::new();
-    for (mount, cache) in of {
-        let Some(mount) = mount else {
+    for m in rows.iter().map(|r| &r.machine) {
+        let Some(mount) = m.filesystem.as_deref() else {
             continue;
         };
-        let (kind, options) = mount.split_once(' ').unwrap_or((mount, ""));
-        let asks = !options
-            .split(',')
-            .any(|o| ["nobarrier", "barrier=0"].contains(&o));
-        kinds.insert((kind, asks, cache.unwrap_or("not said")));
+        let kind = mount.split(' ').next().unwrap_or(mount);
+        let cache = m.write_cache.as_deref().unwrap_or("not said");
+        kinds.insert((kind, m.sync_flushes().unwrap_or(true), cache));
     }
     let mut kinds = kinds.into_iter();
     let Some((kind, asks, cache)) = kinds.next() else {

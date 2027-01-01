@@ -110,7 +110,8 @@ fn a_row_of_todays_roster_holds_what_every_window_looks_for() {
             }
         }
         let report = gate::gate(&row, &runs).unwrap();
-        full += usize::from(report.prior_rows + report.other_minimum >= gate::MIN_HISTORY);
+        let of_class = report.prior_rows + report.other_minimum + report.other_syncs;
+        full += usize::from(of_class >= gate::MIN_HISTORY);
         assert!(report.gone.is_empty(), "{class}: {:#?}", report.gone);
     }
     assert!(full >= 2, "the premise, classes of a full window: {full}");
