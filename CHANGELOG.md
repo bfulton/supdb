@@ -139,6 +139,23 @@ the open, and refuses a newer one by its version.
   are faster for it, and point reads after those scans slower until the records
   are read back from disk. Over random ids none of the three moved, and where
   memory holds both nothing changes.
+- A store that is read by key and then written over with no scan between gives
+  up the copies of its records that scans read, once keeping them current has
+  cost more than making them again would. Without a sync, where 0.1.0 kept them, a
+  rewrite of millions of keys is several times faster for it, and the first
+  scans after it are slower, as they make the copies again; the two together
+  take less time. A store of a hundred thousand keys does both as fast as it
+  did.
+- A `commit` waits less for the thread that keeps those copies current. A writer
+  that commits as fast as it can is faster beside reads for it, and its longest
+  commits are shorter. Where it does not sync, the reads beside it are slower,
+  since more changes under them; beside a writer at a set rate they are as fast
+  as they were. A rewrite of millions of keys under a policy that syncs writes
+  somewhat more to the device than it did.
+- A burst that rewrites one key in a hundred, under a policy that syncs and a
+  memory limit near what the store takes, lasts longer than it did: about a
+  third longer at three million consecutive numbers under a gibibyte, and less
+  over random ids. The scans after it are as fast as they were.
 - The block cache's budget (`Options::scan_cache_bytes`, or the store's own
   where none is given) bounds the writer's blocks, and again those of all the
   handles together, which may come to twice it while some handles sit idle. In

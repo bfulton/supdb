@@ -343,6 +343,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 - **The first version's row stops a mix at five seconds.** The series does not,
   so a mix the first version runs in longer has the rate of its first five
   seconds. Done when that row runs each mix in full.
+- **The release before.** The gate holds a commit to `main`'s and the series to
+  its own past, so what many changes took together since a release shows
+  nowhere: a pairing of 0.2.0 with 0.1.0 by hand, both engines in one binary,
+  found cells behind that no check had named. Done when `bench ab` holds the
+  last release as an arm, fetched by its commit as the first version is, and a
+  pairing with it is read before a tag.
 - **What the suite does not run.** Only the long row of a store that moves
   deletes keys, and of Supdb's arms alone; no workload of a row replays a trace
   of a real application, and no row has several threads commit durably at once
@@ -686,6 +692,13 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   bound.** The writer waits in one `fdatasync` for a seal's writeback in some
   passes of a store of ten million keys. Done when its rate is resolved and
   the change that brought it named, or it is shown to be the host's.
+- **A burst of one percent under a bound.** At three million consecutive numbers
+  under 1 GiB a synced rewrite of one percent of the keys takes about a third
+  longer than it did in 0.1.0, and over random ids about an eighth. The commit
+  waits there for the thread that builds the copies scans read, whose processor
+  time for a write is up by more than a quarter. `7e479bd4b` was level with
+  0.1.0 and `60ed0fcf4` was not. The scans after it are as fast. Done when the
+  burst reads level with 0.1.0's, in one binary (*The release before*).
 - **A kill beside a rewrite, with no owner.** Under a 256 MiB bound one
   run in twenty-eight of three million keys is killed in `beside-rewrite`,
   the group's anonymous memory going from 83 to 252 MB in 0.58 s (`sh
