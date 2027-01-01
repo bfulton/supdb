@@ -4,3 +4,16 @@ round 1 noscan exit 0 16:09:13
 round 2 noscan exit 0 16:10:38
 round 2 put exit 0 16:12:01
 round 2 base exit 0 16:13:59
+round 3 base exit 0 16:15:58
+round 3 put exit 0 16:17:17
+round 3 noscan exit 0 16:18:30
+round 4 noscan exit 0 16:19:47
+round 4 put exit 0 16:21:11
+round 4 base exit 0 16:23:12
+round 5 base exit 0 16:25:14
+round 5 put exit 0 16:26:39
+round 5 noscan exit 0 16:28:01
+round 6 noscan exit 0 16:29:24
+round 6 put exit 0 16:30:51
+round 6 base exit 0 16:32:52
+ALLDONE

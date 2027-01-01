@@ -1,0 +1,37 @@
+bench: supdb 2a8b72d9a47507a7fbb486a86dfc9b4b67384e27-dirty with features: none
+bench run: scale full on Intel(R) Xeon(R) Processor @ 2.10GHz (1 reps, rungs 10000,30000,100000,300000,1000000,3000000, arms supdb-heldpartinplace)
+bench run: up to 3000000 keys, 0.3 GB of records; 2.6 GB of disk, of 54.1 GB free; about 7 minutes of timed passes; the run takes longer than its timed passes, by what is done between them
+      0s  floors rep 0 (warmup)  wal    1797198 ops/s  mmap    12.87 GB/s  chase   7653755/s  page  0.80 us
+      0s  floors rep 1  wal    2017738 ops/s  mmap    12.78 GB/s  chase   7576767/s  page  0.78 us
+      0s  reclaimed the scan floor's file, 0.3 GB
+snapshothold supdb-heldpartinplace 10000: disk 1523712 -> 1523712 -> 1523712 -> 3035136 (1.303 bytes a byte stored); anon 23728128 -> 23732224 -> 25292800 -> 29220864 (left out, the last two rewrites with nothing held grew it apart)
+      1s  size     10000  rep 0 (warmup)  supdb-heldpartinplace load    2688312 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  1.27 us/pg  rss 0.04 GB
+snapshothold supdb-heldpartinplace 10000: disk 1523712 -> 1523712 -> 1523712 -> 3035136 (1.303 bytes a byte stored); anon 28004352 -> 27537408 -> 29548544 -> 33443840 (left out, the last two rewrites with nothing held grew it apart)
+      3s  size     10000  rep 1  supdb-heldpartinplace load    2852931 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  1.69 us/pg  rss 0.04 GB
+      3s  banked rungs through 10000 to /tmp/suitecmp/out/put-4/passes/full/20270101T161947Z-2a8b72d.json
+snapshothold supdb-heldpartinplace 30000: disk 4661248 -> 4661248 -> 4661248 -> 9310208 (1.336 bytes a byte stored); anon 35528704 -> 35667968 -> 37236736 -> 48287744 (2.725 bytes a byte stored)
+      4s  size     30000  rep 0 (warmup)  supdb-heldpartinplace load    3294458 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  1.20 us/pg  rss 0.05 GB
+snapshothold supdb-heldpartinplace 30000: disk 4661248 -> 4661248 -> 4661248 -> 9310208 (1.336 bytes a byte stored); anon 39972864 -> 40013824 -> 40398848 -> 51351552 (3.037 bytes a byte stored)
+      5s  size     30000  rep 1  supdb-heldpartinplace load    3082262 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  1.74 us/pg  rss 0.05 GB
+      5s  banked rungs through 30000 to /tmp/suitecmp/out/put-4/passes/full/20270101T161947Z-2a8b72d.json
+snapshothold supdb-heldpartinplace 100000: disk 15847424 -> 15847424 -> 15847424 -> 31682560 (1.365 bytes a byte stored); anon 51314688 -> 55689216 -> 56737792 -> 98500608 (3.510 bytes a byte stored)
+      6s  size    100000  rep 0 (warmup)  supdb-heldpartinplace load    3542498 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  1.43 us/pg  rss 0.06 GB
+snapshothold supdb-heldpartinplace 100000: disk 15847424 -> 15847424 -> 15847424 -> 31682560 (1.365 bytes a byte stored); anon 57577472 -> 61865984 -> 62791680 -> 101920768 (3.293 bytes a byte stored)
+      8s  size    100000  rep 1  supdb-heldpartinplace load    3967808 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.91 us/pg  rss 0.07 GB
+      8s  banked rungs through 100000 to /tmp/suitecmp/out/put-4/passes/full/20270101T161947Z-2a8b72d.json
+snapshothold supdb-heldpartinplace 300000: disk 45211648 -> 45211648 -> 45211648 -> 90411008 (1.299 bytes a byte stored); anon 84148224 -> 95481856 -> 98328576 -> 213061632 (3.215 bytes a byte stored)
+     11s  size    300000  rep 0 (warmup)  supdb-heldpartinplace load    3515822 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  1.09 us/pg  rss 0.09 GB
+snapshothold supdb-heldpartinplace 300000: disk 45211648 -> 45211648 -> 45211648 -> 90411008 (1.299 bytes a byte stored); anon 98062336 -> 105676800 -> 108179456 -> 221876224 (3.195 bytes a byte stored)
+     14s  size    300000  rep 1  supdb-heldpartinplace load    3362562 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  1.00 us/pg  rss 0.08 GB
+     14s  banked rungs through 300000 to /tmp/suitecmp/out/put-4/passes/full/20270101T161947Z-2a8b72d.json
+snapshothold supdb-heldpartinplace 1000000: disk 149286912 -> 149286912 -> 149286912 -> 298561536 (1.287 bytes a byte stored); anon 134598656 -> 174804992 -> 187797504 -> 565440512 (3.144 bytes a byte stored)
+     23s  size   1000000  rep 0 (warmup)  supdb-heldpartinplace load    2329661 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.96 us/pg  rss 0.09 GB
+snapshothold supdb-heldpartinplace 1000000: disk 149286912 -> 149286912 -> 149286912 -> 298561536 (1.287 bytes a byte stored); anon 176898048 -> 208695296 -> 233574400 -> 611266560 (3.041 bytes a byte stored)
+     31s  size   1000000  rep 1  supdb-heldpartinplace load    7039891 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.95 us/pg  rss 0.14 GB
+     31s  banked rungs through 1000000 to /tmp/suitecmp/out/put-4/passes/full/20270101T161947Z-2a8b72d.json
+snapshothold supdb-heldpartinplace 3000000: disk 468795392 -> 468795392 -> 468795392 -> 937578496 (1.347 bytes a byte stored); anon 372748288 -> 519380992 -> 527745024 -> 1701761024 (3.350 bytes a byte stored)
+     57s  size   3000000  rep 0 (warmup)  supdb-heldpartinplace load    6921278 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.89 us/pg  rss 0.15 GB
+snapshothold supdb-heldpartinplace 3000000: disk 468795392 -> 468795392 -> 468795392 -> 937578496 (1.347 bytes a byte stored); anon 398598144 -> 526888960 -> 535302144 -> 1709256704 (3.349 bytes a byte stored)
+     83s  size   3000000  rep 1  supdb-heldpartinplace load    6761998 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.87 us/pg  rss 0.15 GB
+     83s  banked rungs through 3000000 to /tmp/suitecmp/out/put-4/passes/full/20270101T161947Z-2a8b72d.json
+/tmp/suitecmp/out/put-4/passes/full/20270101T161947Z-2a8b72d.json
