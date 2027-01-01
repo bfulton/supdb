@@ -1,0 +1,40 @@
+stamp c3a1673fe311e25e441a7fb32b0b456c97d7ea63 rustc 1.100.0 (0ef1 | bare mount: None
+memory-to-1m-durable: ok in 219 s: exit 0, killed False, unknown [], arms 12, rungs [10000], wrong [], gate 3 (it is whole, and bench gate gave its cells no verdict, for the reason above)
+    left out: 1 row of this class, by the minimum length of a pass: no history of this row's
+    left out: 5 rows of this class, by whether a sync flushed the device's cache: no history of this row's
+    comparators: none below their window
+    disk bytes: 2021 cells shown and judged by nothing, a price the design pays for its rates
+    not judged: 0 prior rows of this class, the window is 10 (3142 quantities, no engine cell held to a band): no verdict on x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor for want of 10 more
+memory-to-1m-others: ok in 154 s: exit 0, killed False, unknown [], arms 8, rungs [10000], wrong [], gate 3 (it is whole, and bench gate gave its cells no verdict, for the reason above)
+    left out: 1 row of this class, by the minimum length of a pass: no history of this row's
+    left out: 5 rows of this class, by whether a sync flushed the device's cache: no history of this row's
+    comparators: none below their window
+    disk bytes: 1379 cells shown and judged by nothing, a price the design pays for its rates
+    not judged: 0 prior rows of this class, the window is 10 (2121 quantities, no engine cell held to a band): no verdict on x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor for want of 10 more
+memory-to-1m-durable-ids: ok in 216 s: exit 0, killed False, unknown [], arms 12, rungs [10000], wrong [], gate 3 (it is whole, and bench gate gave its cells no verdict, for the reason above)
+    left out: 2 rows of this class, by the minimum length of a pass: no history of this row's
+    left out: 4 rows of this class, by whether a sync flushed the device's cache: no history of this row's
+    comparators: none below their window
+    disk bytes: 2021 cells shown and judged by nothing, a price the design pays for its rates
+    not judged: 0 prior rows of this class, the window is 10 (3142 quantities, no engine cell held to a band): no verdict on x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor/kids for want of 10 more
+memory-to-1m-others-ids: ok in 156 s: exit 0, killed False, unknown [], arms 8, rungs [10000], wrong [], gate 3 (it is whole, and bench gate gave its cells no verdict, for the reason above)
+    left out: 2 rows of this class, by the minimum length of a pass: no history of this row's
+    left out: 4 rows of this class, by whether a sync flushed the device's cache: no history of this row's
+    comparators: none below their window
+    disk bytes: 1379 cells shown and judged by nothing, a price the design pays for its rates
+    not judged: 0 prior rows of this class, the window is 10 (2122 quantities, no engine cell held to a band): no verdict on x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor/kids for want of 10 more
+held-out: ok in 385 s: exit 0, killed False, unknown [], arms 20, rungs [10000], wrong [], gate 3 (it is whole, and bench gate gave its cells no verdict, for the reason above)
+    left out: 17 rows of this class, by the minimum length of a pass: no history of this row's
+    comparators: none below their window
+    disk bytes: 3571 cells shown and judged by nothing, a price the design pays for its rates
+    not judged: 0 prior rows of this class, the window is 10 (5486 quantities, no engine cell held to a band): no verdict on x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor for want of 10 more
+first-version: ok in 409 s: exit 0, killed False, unknown [], arms 22, rungs [10000], wrong [], gate 3 (it is whole, and bench gate gave its cells no verdict, for the reason above)
+    comparators: none below their window
+    disk bytes: 3763 cells shown and judged by nothing, a price the design pays for its rates
+    not judged: 0 prior rows of this class, the window is 10 (5784 quantities, no engine cell held to a band): no verdict on x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor for want of 10 more
+limit-1gib-3m-durable: ok in 65 s: exit 0, killed False, unknown [], arms 10, rungs [10000], wrong [], gate 3 (it is whole, and bench gate gave its cells no verdict, for the reason above)
+    left out: 4 rows of this class, by the minimum length of a pass: no history of this row's
+    comparators: none below their window
+    disk bytes: 1516 cells shown and judged by nothing, a price the design pays for its rates
+    not judged: 0 prior rows of this class, the window is 10 (3858 quantities, no engine cell held to a band): no verdict on x86_64/intel-r-xeon-r-processor-2.30ghz/4c/16g/hypervisor/b1024m for want of 10 more
+REHEARSED 7 kinds, 0 not ok
