@@ -1,0 +1,12 @@
+   Compiling supdb-bench v0.2.0 (/tmp/suite/tree/bench)
+   Compiling supdb v0.2.0 (/tmp/suite/tree)
+    Finished `checked` profile [optimized + debuginfo] target(s) in 1m 47s
+     Running unittests src/lib.rs (/home/user/supdb/bench/target/checked/build/supdb-bench/c11ed16b18f2f9a4/out/supdb_bench-c11ed16b18f2f9a4)
+
+running 3 tests
+test engines::tests::the_dirkey_arm_asks_the_kernel_and_the_cipher_arms_a_cipher ... ok
+test engines::tests::the_cipher_arms_differ_from_supdb_cipher_in_their_one_option ... ok
+test engines::tests::the_memory_arms_differ_from_supdb_in_their_option_alone ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 470 filtered out; finished in 0.19s
+

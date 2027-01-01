@@ -1,0 +1,19 @@
+killed  newest-by-utc 101 ['cells::tests::two_rows_of_one_second_are_both_read'] 10
+killed  newest-first-of-two 101 ['cells::tests::two_rows_of_one_second_are_both_read'] 10
+killed  heaps-always 101 ['engines::tests::a_limited_rocksdb_is_given_one_heap'] 10
+killed  heaps-every-arm 101 ['engines::tests::a_limited_rocksdb_is_given_one_heap'] 10
+killed  faster-eighth 101 ['engines::tests::faster_divides_a_bound_between_its_index_and_its_log'] 10
+killed  scanflush-unset 101 ['engines::tests::a_comparators_settings_are_one_string', 'engines::tests::a_priced_rocksdb_arm_moves_the_one_setting_it_names', 'engines::tests::scans_over_old_versions_flush_the_arm_that_asks_for_it'] 12
+killed  scanflush-swapped 101 ['engines::tests::a_priced_rocksdb_arm_moves_the_one_setting_it_names', 'engines::tests::db_bench_is_handed_the_options_the_arm_opens_with', 'engines::tests::scans_over_old_versions_flush_the_arm_that_asks_for_it'] 12
+killed  scanflush-flushed-at-sync 101 ['engines::tests::scans_over_old_versions_flush_the_arm_that_asks_for_it'] 10
+killed  again-of-lmdb 101 ['readme::tests::a_load_made_twice_by_one_call_is_said_to_be'] 10
+killed  again-unsaid 101 ['readme::tests::a_load_made_twice_by_one_call_is_said_to_be'] 10
+killed  e-last-of-any 101 ['readme::tests::what_the_mixes_before_e_leave_rocksdb_is_said'] 10
+SURVIVED e-last-uncounted 101 [] 9
+killed  e-last-every-mix 101 ['readme::tests::what_the_mixes_before_e_leave_rocksdb_is_said'] 10
+killed  two-kinds 101 ['readme::tests::what_a_sync_reaches_is_told_by_the_mount'] 10
+killed  syncs-not-asked 101 ['gate::tests::a_row_whose_syncs_did_otherwise_is_not_history'] 10
+killed  syncs-unsaid-flushed 101 ['gate::tests::a_row_whose_syncs_did_otherwise_is_not_history'] 10
+killed  syncs-uncounted 101 ['gate::tests::a_row_whose_syncs_did_otherwise_is_not_history'] 10
+killed  sync-flushes-last-option 101 ['gate::tests::a_row_whose_syncs_did_otherwise_is_not_history', 'readme::tests::what_a_sync_reaches_is_told_by_the_mount', 'row::tests::what_a_sync_did_is_read_off_the_mount'] 12
+killed  asks-always 101 ['gate::tests::a_row_whose_syncs_did_otherwise_is_not_history', 'readme::tests::what_a_sync_reaches_is_told_by_the_mount', 'row::tests::what_a_sync_did_is_read_off_the_mount'] 12

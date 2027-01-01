@@ -1,0 +1,300 @@
+test readme::tests::a_choice_is_worth_its_rate_over_its_own_without_it ... ok
+test readme::tests::a_claim_no_row_was_counted_for_is_refused ... FAILED
+test readme::tests::a_count_sets_off_its_thousands ... ok
+test readme::tests::a_held_snapshots_bytes_are_said_as_they_were_counted ... ok
+test readme::tests::a_line_says_how_long_its_scans_are_and_every_mix_has_one ... ok
+test readme::tests::a_load_made_twice_by_one_call_is_said_to_be ... ok
+test readme::tests::a_loss_is_named_whichever_comparator_it_is_to ... ok
+test readme::tests::a_comparator_no_row_holds_is_named_until_one_does ... ok
+test readme::tests::a_measured_figure_outside_every_passage_is_refused ... FAILED
+test readme::tests::a_mix_is_named_by_how_it_draws_its_keys ... ok
+test readme::tests::a_loss_past_ten_times_is_named_by_its_own_ratio ... ok
+test readme::tests::a_named_row_without_the_rocksdb_that_stands_is_refused ... ok
+test readme::tests::a_named_row_that_lacks_what_it_should_hold_is_refused ... ok
+test readme::tests::a_range_near_one_has_one_number_of_decimals ... ok
+test readme::tests::a_page_is_written_from_its_rows ... FAILED
+test readme::tests::a_rate_offered_is_no_rate_of_a_round ... ok
+test readme::tests::a_rate_offered_and_not_held_is_said_and_given_no_factor ... ok
+test readme::tests::a_readme_with_no_rows_is_refused ... FAILED
+test readme::tests::a_readme_written_from_its_rows_passes ... FAILED
+test readme::tests::a_round_is_of_one_size ... ok
+test readme::tests::a_rate_over_a_competitors_is_of_its_line_and_its_place ... ok
+test readme::tests::a_row_of_the_buffered_arms_says_how_its_rocksdb_was_opened ... ok
+test readme::tests::a_rung_is_written_as_the_readme_writes_it ... ok
+test readme::tests::a_store_that_fits_under_its_limit_is_said_to ... ok
+test readme::tests::a_store_under_a_limit_is_said_by_what_it_loses ... ok
+test readme::tests::a_row_that_is_not_the_newest_is_said ... FAILED
+test readme::tests::a_writer_at_its_own_speed_is_told_by_what_it_would_count ... ok
+test readme::tests::a_tail_too_short_for_its_quantile_is_counted_apart ... ok
+test readme::tests::an_arm_that_prices_a_setting_is_in_no_count ... ok
+test readme::tests::cells_against_a_priced_setting_are_in_no_total ... ok
+test readme::tests::every_claim_has_a_line_and_every_row_a_command ... FAILED
+test readme::tests::every_rocksdb_run_is_tabled_and_one_ahead_is_named ... ok
+test readme::tests::every_figure_moved_is_named ... FAILED
+test readme::tests::fasters_bursts_from_before_the_read_through_are_told ... ok
+test readme::tests::how_long_a_pass_is_is_said_from_the_rows ... ok
+test readme::tests::reads_beside_a_writer_are_of_the_rate_offered_where_a_row_offers_one ... ok
+test readme::tests::rocksdbs_uncompressed_cells_under_a_limit_are_counted_apart ... ok
+test readme::tests::rounds_and_different_measurements_are_counted ... ok
+test readme::tests::rocksdbs_new_logs_under_a_limit_are_told ... ok
+test readme::tests::rows_without_the_rocksdb_that_stands_are_refused_by_its_name ... ok
+test readme::tests::the_band_is_of_one_commit_on_several_machines ... ok
+test readme::tests::the_best_of_rocksdbs_arms_is_priced ... ok
+test readme::tests::the_buffers_of_an_arm_that_prices_them_are_not_the_counted_ones ... ok
+test readme::tests::the_bytes_written_are_said_to_be_the_ordered_loads_while_no_other_is_counted ... ok
+test readme::tests::the_cells_are_counted_by_what_a_commit_survives ... ok
+test readme::tests::the_cells_fasters_checkpoint_holds_down_are_counted ... ok
+test readme::tests::the_cells_rocksdbs_allocation_decides_are_told ... ok
+test long::tests::the_second_a_mix_s_inserts_ended_in_is_in_its_line ... ok
+test readme::tests::the_held_out_workload_is_told_by_its_own_row ... ok
+test readme::tests::the_hours_are_of_every_round ... ok
+test readme::tests::the_keys_shape_is_a_passage_of_the_readmes ... FAILED
+test readme::tests::the_keys_shape_is_read_in_the_cells_both_shapes_hold ... ok
+test readme::tests::the_keys_shape_is_said_of_one_processor_alone ... ok
+test readme::tests::the_first_versions_share_is_what_bench_cells_counts ... ok
+test readme::tests::the_most_bytes_are_over_every_size ... ok
+test readme::tests::the_most_memory_is_of_the_largest_store ... ok
+test readme::tests::the_memory_a_held_snapshot_keeps_is_said ... ok
+test readme::tests::the_open_after_a_crash_is_of_the_largest_store ... ok
+test readme::tests::the_processors_a_pass_kept_busy_are_told ... ok
+test readme::tests::the_most_that_moved_is_of_every_engine_and_every_pair ... ok
+test readme::tests::the_rows_say_their_day_their_commit_and_their_bytes ... ok
+test readme::tests::the_tables_read_the_rocksdb_that_stands_in_a_row ... ok
+test readme::tests::the_write_buffers_counted_are_the_rows ... ok
+test readme::tests::what_a_sync_reaches_is_told_by_the_mount ... ok
+test readme::tests::what_chance_decides_is_counted_between_equal_arms ... ok
+test readme::tests::what_fasters_whole_pages_decide_is_told ... ok
+test readme::tests::what_faster_leads_in_is_named ... ok
+test readme::tests::what_is_held_is_of_one_arm_under_one_limit ... ok
+test readme::tests::what_it_loses_is_named_by_its_kinds ... ok
+test readme::tests::what_the_mixes_before_e_leave_rocksdb_is_said ... ok
+test readme::tests::what_the_rows_leave_out_is_said_until_a_row_holds_it ... ok
+test readme::tests::what_was_measured_on_is_the_rows_own ... ok
+test readme::tests::which_supdb_a_cell_is_of_is_counted ... ok
+test row::tests::a_banked_rows_mixes_are_read_under_todays_names ... ok
+test row::tests::a_bound_is_its_own_class ... ok
+test row::tests::a_key_shape_is_its_own_class ... ok
+test row::tests::a_row_round_trips ... ok
+test row::tests::a_row_short_of_what_was_asked_says_where ... ok
+test row::tests::a_rows_build_is_absent_before_the_field_and_kept_after ... ok
+test row::tests::a_rows_commits_and_filesystem_are_kept_and_an_older_rows_are_what_it_ran ... ok
+test row::tests::a_rows_file_holds_a_line_a_measurement ... ok
+test row::tests::a_workload_an_arm_is_short_of_is_said ... ok
+test row::tests::a_workload_the_row_says_why_it_lacks_is_not_short ... ok
+test row::tests::civil_dates ... ok
+test multi::tests::no_key_is_given_two_equal_values ... ok
+test row::tests::slugs ... ok
+test row::tests::what_a_sync_did_is_read_off_the_mount ... ok
+test run::tests::a_blockwatch_line_carries_the_census ... ok
+test readme::tests::what_it_is_worth_is_of_its_reads_and_what_it_pays_is_held ... ok
+test run::tests::a_coin_marks_what_its_splits_allow ... ok
+test readme::tests::rows_of_two_tuned_rocksdbs_are_refused ... ok
+test run::tests::a_cold_opens_drop_leaves_no_page_of_the_store_resident ... ok
+test run::tests::a_count_is_named_under_every_suffix_a_rate_carries ... ok
+test run::tests::a_duets_absent_reads_are_one_threads ... ok
+test run::tests::a_cold_opens_copy_keeps_the_holes_of_the_store ... ok
+test run::tests::a_duets_sides_read_their_stores_ahead_of_the_read_pass ... ok
+test run::tests::a_forced_form_that_is_not_in_use_is_refused ... ok
+test run::tests::a_forced_form_with_a_form_file_out_of_service_or_reads_gone_raw_is_refused ... ok
+test run::tests::a_kill_in_the_memory_pass_is_that_passes_under_a_limit_alone ... ok
+test run::tests::a_living_runs_directory_is_left ... ok
+test run::tests::a_load_nobody_asked_for_is_no_cell ... ok
+test row::tests::every_banked_row_keeps_its_class ... ok
+test run::tests::a_loads_commits_are_timed_whole ... ok
+test run::tests::a_mix_cut_short_is_held_to_the_writes_it_made ... ok
+test run::tests::a_bounded_passes_start_enters_the_row ... ok
+test run::tests::a_one_thread_pass_refuses_an_engine_that_answers_short ... ok
+test run::tests::a_missed_rate_leaves_its_counts_out_of_the_row_and_the_pairing ... ok
+test run::tests::a_pairings_records_are_told_from_its_quantities ... ok
+test run::tests::a_mix_refuses_an_engine_that_answers_wrong ... ok
+test run::tests::a_pass_makes_its_count_and_then_lasts_the_minimum ... ok
+test run::tests::a_pass_named_under_a_bound_is_one_that_runs_there ... ok
+test run::tests::a_pass_of_a_few_turns_reads_the_duets_clock ... ok
+test run::tests::a_pass_past_its_count_closes_on_the_minimum_by_halves ... ok
+test run::tests::a_duets_sides_load_together_and_as_often ... ok
+test run::tests::a_pass_short_of_room_above_its_bound_is_reported ... ok
+test run::tests::a_phases_cpu_is_every_threads_work_inside_it ... ok
+test run::tests::a_phases_mark_is_its_groups_counts ... ok
+test run::tests::a_quantity_the_gate_cannot_judge_is_refused_where_it_is_recorded - should panic ... ok
+test run::tests::a_reader_beside_the_rewrite_that_lies_or_fails_fails_the_pass ... ok
+test run::tests::a_removed_file_held_open_or_mapped_is_counted_once ... ok
+test run::tests::a_reopened_store_is_held_to_what_was_acknowledged ... ok
+test run::tests::a_replayed_pass_brings_back_what_it_left_out ... ok
+test run::tests::a_replayed_row_reads_the_store_through_before_each_family ... ok
+test run::tests::a_reps_order_gives_no_arm_one_predecessor ... ok
+test run::tests::a_rewrite_is_priced_to_the_end_of_its_sync ... ok
+test run::tests::a_rewrite_past_its_count_writes_the_keys_in_turn ... ok
+test run::tests::a_rewrites_updates_are_priced_in_the_bytes_the_device_wrote ... ok
+test run::tests::a_row_is_of_its_plans_keys_and_its_build ... ok
+test run::tests::a_row_names_the_arm_its_bound_has_no_room_for ... ok
+test run::tests::a_row_of_the_first_version_carries_its_librarys_stamp ... ok
+test run::tests::a_rungs_disk_need_follows_its_passes ... ok
+test run::tests::a_rungs_divisor_follows_its_stores_ratio_to_the_bound ... ok
+test run::tests::a_pass_holds_what_it_wrote_on_every_store_it_writes_over ... ok
+test run::tests::a_store_that_answers_a_value_of_before_is_refused ... ok
+test run::tests::a_stride_arm_with_no_stride_file_after_the_load_is_refused ... ok
+test run::tests::a_threaded_quantity_names_its_count_and_nothing_else_does ... ok
+test run::tests::a_windows_others_are_the_threads_alive_at_both_ends ... ok
+test run::tests::an_engine_that_writes_by_other_than_write_calls_gets_no_split ... ok
+test run::tests::every_quantity_the_runner_records_has_a_direction ... ok
+test run::tests::a_snapshot_held_across_a_rewrite_is_a_cell_of_the_row ... ok
+test run::tests::holm_holds_what_the_family_supports_and_stops_at_the_first_miss ... ok
+test run::tests::only_the_liar_reports_an_engine_a_tenth_worse ... ok
+test run::tests::only_the_threads_store_has_its_log_whole_from_the_open ... ok
+test run::tests::past_its_count_a_mix_inserts_no_new_key ... ok
+test run::tests::reads_beside_a_rewrite_are_timed_and_see_each_commit ... ok
+test run::tests::shares_sum_to_the_work_and_differ_by_at_most_one ... ok
+test run::tests::the_chase_floors_ring_is_one_cycle_through_every_line ... ok
+test run::tests::the_cold_premise_is_the_sign_test_at_the_pairings_level ... ok
+test run::tests::the_cold_reads_run_in_core_where_asked_and_read_better_the_higher ... ok
+test run::tests::the_devices_read_ios_and_ticks_are_its_first_and_fourth_fields ... ok
+test run::tests::the_divisor_floors_at_a_thousand_and_divides_nothing_at_quick_and_full ... ok
+test run::tests::the_lag_sweeps_bursts_write_each_key_once ... ok
+test run::tests::the_latest_mix_reads_the_keys_it_has_committed_and_no_others ... ok
+test run::tests::the_major_faults_are_the_tenth_field_past_the_comm ... ok
+test run::tests::the_ordered_load_asks_whether_a_stride_arm_built_the_stride_form ... ok
+test run::tests::a_pairing_carries_every_quantity_a_row_carries ... ok
+test run::tests::the_passes_parse_by_name_and_refuse_a_name_they_lack ... ok
+test run::tests::the_prime_under_a_bound_is_at_most_an_eighth_of_it ... ok
+test run::tests::the_read_phase_asks_whether_a_forced_arm_read_through_its_form ... ok
+test run::tests::the_read_rates_window_reads_no_clock_beside_a_get ... ok
+test run::tests::the_read_throughs_places_are_all_unless_named ... ok
+test run::tests::the_recovery_workloads_run_in_core_rows_and_elsewhere_by_name ... ok
+test run::tests::the_rungs_log_floor_writes_its_records_over_a_file_as_long ... ok
+test run::tests::the_scrambled_mixes_read_existing_keys_from_a_spread_head ... ok
+test run::tests::the_pass_refuses_a_forced_arm_that_covers_nothing_and_runs_one_that_does ... ok
+test run::tests::the_seek_floor_reads_the_same_offsets_each_time ... ok
+test run::tests::the_shuffled_load_asks_whether_a_forced_arm_covers_the_second_store ... ok
+test run::tests::the_snapshot_cell_is_the_held_rewrites_growth_past_the_controls ... ok
+test run::tests::the_snapshot_cell_waits_for_the_files_a_store_gives_back ... ok
+test run::tests::the_stop_seam_names_a_rep_or_an_arm_of_it ... ok
+test run::tests::the_thread_counts_stop_one_short_of_the_cores ... ok
+test run::tests::the_threads_store_alone_is_opened_with_its_log_whole ... ok
+test run::tests::the_time_a_run_says_it_takes_is_the_banked_rows ... ok
+test run::tests::the_warmup_rep_is_run_only_where_the_arms_share_the_process ... ok
+test run::tests::threaded_readers_read_the_loaded_store ... ok
+test run::tests::the_second_mix_family_reports_six_rates_under_its_pass ... ok
+test run::tests::what_a_load_leaves_running_is_read_before_it_is_waited_for ... ok
+test stats::tests::median_of_odd_and_even ... ok
+test stats::tests::the_interval_is_the_order_statistics_and_says_its_coverage ... ok
+test tests::a_bottom_drops_the_rungs_below_it ... ok
+test tests::every_scale_round_trips_by_name_and_has_its_reps ... ok
+test tests::ladder_is_one_three_ten ... ok
+test tests::the_ooc_ladder_is_the_two_rungs_either_side_of_the_bound ... ok
+test v0::tests::a_held_snapshot_is_the_engines_reader ... ok
+test v0::tests::each_arm_reads_back_every_value_it_wrote_under_threads ... ok
+test v0::tests::the_library_names_its_commit_and_its_compiler ... ok
+test workload::perm_tests::is_a_permutation ... ok
+test workload::perm_tests::is_not_the_identity ... ok
+test workload::tests::a_grown_zipfian_is_the_zipfian_over_the_grown_space ... ok
+test workload::tests::compressibility_is_actually_a_dial ... ok
+test workload::tests::every_generator_stays_in_range ... ok
+test workload::tests::keys_are_sixteen_digits_and_distinct ... ok
+test workload::tests::sequential_covers_the_space_in_order ... ok
+test workload::tests::the_hash_is_ycsbs_fnv ... ok
+test workload::tests::the_ids_are_spread_as_independent_draws_are ... ok
+test workload::tests::the_ids_ascend_with_the_index_and_an_insert_falls_among_them ... ok
+test workload::tests::the_latest_distribution_follows_the_newest_key ... ok
+test workload::tests::the_long_keys_agree_past_sixteen_bytes_and_ascend ... ok
+test workload::tests::the_scrambled_zipfian_spreads_the_hot_keys_it_keeps ... ok
+test workload::tests::the_scrambled_zipfians_constant_is_ycsbs_sum ... ok
+test workload::tests::values_do_not_share_an_identical_prefix ... ok
+test workload::tests::zipfian_is_skewed_and_uniform_is_not ... ok
+test run::tests::updates_offered_at_a_rate_are_made_at_it_and_timed_from_when_they_were_due ... ok
+test ycsb::tests::a_workload_ends_at_its_bound_and_not_before_its_minimum ... ok
+test ycsb::tests::a_wrong_answer_is_refused ... ok
+test ycsb::tests::e_runs_on_a_store_of_its_own_and_last ... ok
+test ycsb::tests::every_write_is_a_commit_of_its_own_in_ycsbs_proportions ... ok
+test wrote::tests::a_key_is_held_to_the_last_value_written_under_it ... ok
+test ycsb::tests::the_scans_are_of_one_to_a_hundred_entries ... ok
+test ycsb::tests::the_keys_are_drawn_as_ycsb_draws_them ... ok
+test run::tests::every_timed_pass_lasts_the_minimum_and_records_its_seconds ... ok
+test run::tests::a_pass_reads_its_store_through_before_each_phase_an_arm_reaches_by_another_road ... ok
+
+failures:
+
+---- readme::tests::a_claim_no_row_was_counted_for_is_refused stdout ----
+
+thread 'readme::tests::a_claim_no_row_was_counted_for_is_refused' (18361) panicked at src/readme.rs:4619:14:
+called `Result::unwrap()` on an `Err` value: "20261219T114529Z-31ad7f1.json: WITHOUT ROCKSDB: 20261219T114529Z-31ad7f1.json ran rocksdb-tuned under a memory limit without one heap (ARMS.md)"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- readme::tests::a_measured_figure_outside_every_passage_is_refused stdout ----
+
+thread 'readme::tests::a_measured_figure_outside_every_passage_is_refused' (18369) panicked at src/readme.rs:4619:14:
+called `Result::unwrap()` on an `Err` value: "20261219T114529Z-31ad7f1.json: WITHOUT ROCKSDB: 20261219T114529Z-31ad7f1.json ran rocksdb-tuned under a memory limit without one heap (ARMS.md)"
+
+---- readme::tests::a_page_is_written_from_its_rows stdout ----
+
+thread 'readme::tests::a_page_is_written_from_its_rows' (18373) panicked at src/readme.rs:4619:14:
+called `Result::unwrap()` on an `Err` value: "20261219T114529Z-31ad7f1.json: WITHOUT ROCKSDB: 20261219T114529Z-31ad7f1.json ran rocksdb-tuned under a memory limit without one heap (ARMS.md)"
+
+---- readme::tests::a_readme_with_no_rows_is_refused stdout ----
+
+thread 'readme::tests::a_readme_with_no_rows_is_refused' (18378) panicked at src/readme.rs:4619:14:
+called `Result::unwrap()` on an `Err` value: "20261219T114529Z-31ad7f1.json: WITHOUT ROCKSDB: 20261219T114529Z-31ad7f1.json ran rocksdb-tuned under a memory limit without one heap (ARMS.md)"
+
+---- readme::tests::a_readme_written_from_its_rows_passes stdout ----
+
+thread 'readme::tests::a_readme_written_from_its_rows_passes' (18379) panicked at src/readme.rs:4619:14:
+called `Result::unwrap()` on an `Err` value: "20261219T114529Z-31ad7f1.json: WITHOUT ROCKSDB: 20261219T114529Z-31ad7f1.json ran rocksdb-tuned under a memory limit without one heap (ARMS.md)"
+
+---- readme::tests::a_row_that_is_not_the_newest_is_said stdout ----
+
+thread 'readme::tests::a_row_that_is_not_the_newest_is_said' (18382) panicked at src/readme.rs:8131:43:
+called `Result::unwrap()` on an `Err` value: "20261219T114529Z-31ad7f1.json: WITHOUT ROCKSDB: 20261219T114529Z-31ad7f1.json ran rocksdb-tuned under a memory limit without one heap (ARMS.md)"
+
+---- readme::tests::every_claim_has_a_line_and_every_row_a_command stdout ----
+
+thread 'readme::tests::every_claim_has_a_line_and_every_row_a_command' (18390) panicked at src/readme.rs:7747:51:
+called `Result::unwrap()` on an `Err` value: "20261219T114529Z-31ad7f1.json: WITHOUT ROCKSDB: 20261219T114529Z-31ad7f1.json ran rocksdb-tuned under a memory limit without one heap (ARMS.md)"
+
+---- readme::tests::every_figure_moved_is_named stdout ----
+
+thread 'readme::tests::every_figure_moved_is_named' (18391) panicked at src/readme.rs:4619:14:
+called `Result::unwrap()` on an `Err` value: "20261219T114529Z-31ad7f1.json: WITHOUT ROCKSDB: 20261219T114529Z-31ad7f1.json ran rocksdb-tuned under a memory limit without one heap (ARMS.md)"
+
+---- readme::tests::the_keys_shape_is_a_passage_of_the_readmes stdout ----
+
+thread 'readme::tests::the_keys_shape_is_a_passage_of_the_readmes' (18411) panicked at src/readme.rs:6284:55:
+called `Result::unwrap()` on an `Err` value: "20261219T114529Z-31ad7f1.json: WITHOUT ROCKSDB: 20261219T114529Z-31ad7f1.json ran rocksdb-tuned under a memory limit without one heap (ARMS.md)"
+
+
+failures:
+    readme::tests::a_claim_no_row_was_counted_for_is_refused
+    readme::tests::a_measured_figure_outside_every_passage_is_refused
+    readme::tests::a_page_is_written_from_its_rows
+    readme::tests::a_readme_with_no_rows_is_refused
+    readme::tests::a_readme_written_from_its_rows_passes
+    readme::tests::a_row_that_is_not_the_newest_is_said
+    readme::tests::every_claim_has_a_line_and_every_row_a_command
+    readme::tests::every_figure_moved_is_named
+    readme::tests::the_keys_shape_is_a_passage_of_the_readmes
+
+test result: FAILED. 463 passed; 9 failed; 0 ignored; 0 measured; 0 filtered out; finished in 30.17s
+
+error: test failed, to rerun pass `--lib`
+     Running unittests src/main.rs (/home/user/supdb/bench/target/checked/build/supdb-bench/e95288d86e283b15/out/bench-e95288d86e283b15)
+
+running 4 tests
+test tests::an_argument_that_is_not_the_commands_is_refused ... ok
+test tests::a_row_a_command_would_not_read_is_refused ... ok
+test tests::the_usage_names_every_pass ... ok
+test tests::a_bound_not_in_whole_mebibytes_is_refused ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/plan.rs (/home/user/supdb/bench/target/checked/build/supdb-bench/5b7464e4ebdf29ea/out/plan-5b7464e4ebdf29ea)
+
+running 6 tests
+test the_plan_follows_the_arms_the_rungs_and_the_keys_asked_for ... ok
+test a_bound_leaves_out_an_arm_it_has_no_room_for ... ok
+test the_plan_is_the_roster_over_the_quick_ladder ... ok
+test the_plan_is_refused_where_the_run_is ... ok
+test the_top_and_the_floor_follow_the_records_asked_for ... ok
+test a_runs_rows_are_its_plan ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.72s
+
+error: 1 target failed:
+    `--lib`
