@@ -7850,6 +7850,7 @@ enum Moved {
     ScanFlush,
 }
 
+#[cfg(feature = "rocksdb")]
 impl Moved {
     /// Whether the arm's `sync` leaves its memtable be.
     fn keeps_memtable(self) -> bool {

@@ -2,7 +2,7 @@
 //! of its own: after an ordered load and its sync, at the end of the point
 //! reads and of the scans, and across mix A of the second family.
 //!
-//! Two quantities at each. The anonymous bytes (`RssAnon`) at their peak
+//! Three quantities at each. The anonymous bytes (`RssAnon`) at their peak
 //! since the point before, sampled every few milliseconds by a thread of
 //! the process: what the engine allocates, its caches and its write
 //! buffers, with the harness's own few megabytes, which are alike in every
@@ -11,9 +11,10 @@
 //! store's files, which the kernel takes back when it needs to. An engine
 //! that maps its files is answered for by the second where one that reads
 //! them into a cache of its own is by the first, so neither is read alone.
-//! The memory files an arm under a cipher keeps its plain text in are a third,
-//! where it has some: the kernel counts them with the page cache and cannot
-//! take them back.
+//! The third is the memory files as the phase ends, the plain text of a store
+//! under a cipher and the indexes of one in the clear whose files are still to
+//! be written: the kernel counts them with the page cache and cannot take them
+//! back.
 //!
 //! In memory the group has the machine's memory for its limit, which
 //! bounds nothing. A run on a host that lets it make no group has no cell of
@@ -50,7 +51,8 @@ pub struct Held {
     pub ops: u64,
     pub cache: Option<u64>,
     /// The memory files charged to the group as the phase ended
-    /// (`BoundStat::shmem`): a store's plain text under a cipher.
+    /// (`BoundStat::shmem`): a store's plain text under a cipher, and of a
+    /// store in the clear the indexes whose files are still to be written.
     #[serde(default)]
     pub shmem: Option<u64>,
 }
@@ -66,8 +68,9 @@ impl Memory {
             if let Some(c) = h.cache {
                 out.push((format!("cache_bytes_{}", h.point), c as f64));
             }
-            // An arm with none has no cell of it.
-            if let Some(b) = h.shmem.filter(|b| *b > 0) {
+            // An arm with none has a cell of zero: one left out would hold
+            // the reps that had some alone.
+            if let Some(b) = h.shmem {
                 out.push((format!("shmem_bytes_{}", h.point), b as f64));
             }
         }
@@ -371,8 +374,10 @@ mod tests {
         }
     }
 
+    /// Read and none is a cell of zero, so that a cell's samples are one a
+    /// rep whatever each held; not read is no cell.
     #[test]
-    fn a_point_is_two_quantities_and_one_where_no_group_is_read() {
+    fn a_point_is_what_was_read_at_it() {
         let m = Memory(vec![held("load", 5, 1), held("mix", 9, 1)]);
         let want = [
             ("anon_peak_bytes_load", 5.0),
@@ -383,7 +388,8 @@ mod tests {
         assert_eq!(m.quantities(), want.map(|(q, x)| (q.to_string(), x)));
         // Where the platform says nothing of it there is no cell, never none held.
         let m = Memory(vec![held("load", 0, 1), held("mix", 0, 1)]);
-        assert_eq!(m.quantities(), [("cache_bytes_load".to_string(), 7.0)]);
+        let none = [("cache_bytes_load", 7.0), ("shmem_bytes_mix", 0.0)];
+        assert_eq!(m.quantities(), none.map(|(q, x)| (q.to_string(), x)));
     }
 
     /// A group the run is in too is charged with every file the run read,

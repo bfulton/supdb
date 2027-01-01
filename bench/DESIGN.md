@@ -72,7 +72,7 @@ bytes unless a row says otherwise.
 | `beside-rewrite` | one thread reads while the writer updates every key once, in a random order (`beside` among the passes) | reads/s; updates/s; p50, p99 and p99.9 of a read; p99 and p99.9 of a commit; device bytes per byte updated |
 | `beside-10k`, `beside-30k`, `beside-100k` | the same reads while the writer is offered that many updates a second (`beside-paced` among the passes) | reads/s; p50, p99 and p99.9 of a read; p99 of a commit from when it was due, at 100,000 |
 | `multi` | keys of eight values: appended a value a round, then read whole, and read again with each read timed (`multi-latency`) | values/s; keys/s; p99 of a key's read |
-| `memory` | an ordered load, point reads, scans and mix A in a process of their own ([Memory](#memory)) | peak anonymous bytes and page cache at each |
+| `memory` | an ordered load, point reads, scans and mix A in a process of their own ([Memory](#memory)) | peak anonymous bytes, page cache and memory files at each |
 | `heldout` | random ids, one to sixteen values a key, 8 bytes to 4 KiB a value; in a release's row alone | the same |
 
 A read or a scan consumes what it returns: every value is copied into the
@@ -321,25 +321,27 @@ threaded ones do. A read that finds a value fails the pass.
 
 `memory` is an arm and a rep in a process of its own, on a store of its own
 (`memory.rs`): the ordered load and its sync, the point reads, the scans, and
-mix A of the second family. At the end of each it records two quantities.
+mix A of the second family. At the end of each it records three quantities.
 
 - `anon_peak_bytes_*`: the most anonymous memory (`RssAnon`) the process held
   across the phase, sampled every five milliseconds. The harness's own few
   megabytes are in it, alike for every arm.
 - `cache_bytes_*`: the page cache charged to the process's group, from its
   `memory.stat`, as the phase ends, and at its most across the mix.
+- `shmem_bytes_*`: the memory files charged to it, as the phase ends, which
+  the kernel cannot take back: the plain text of a store under a cipher, and
+  the indexes of a store in the clear whose files are still to be written.
 
 An engine that maps its files is answered for by the second, and one that
 reads them into a cache of its own by the first, so they are read together.
 Where a row the README names has the pass, `bench readme` prints a table that
-gives each engine the two of one arm in one row, the pair with the greatest
-sum, at the largest store in memory and under each limit.
-Both are recorded beside the bytes on disk, and neither is a cell or judged by
-the gate. The memory files an arm under a cipher keeps its plain text in are
-charged to the group as shared memory, which the kernel cannot take back: they
-are in neither, and are `shmem_bytes_*` where an arm has some. The kernel's own
-memory, page tables among it, is in none of the three, though a limit counts
-it.
+gives each engine the anonymous bytes and the files in memory, the page cache
+and the memory files together, of one arm in one row, the pair with the
+greatest sum, at the largest store in memory and under each limit.
+All are recorded beside the bytes on disk, and none is a cell or judged by
+the gate. The kernel's own memory, page tables among it, is in none of them,
+though a limit counts it. A row banked by a build that left a cell of none out
+has in `shmem_bytes_*` the reps that held some alone.
 
 **The bytes on disk** are the store's files, each at the lesser of the
 blocks the filesystem gave it and its length (`engines::held_bytes`), so

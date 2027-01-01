@@ -262,18 +262,17 @@ pub fn is_comparator(arm: &str) -> bool {
 /// A cell of a row: its workload, arm, rung and quantity.
 type CellKey = (String, String, Option<u64>, String);
 
-/// How a quantity of the page cache an engine holds begins.
-const PAGE_CACHE: &str = "cache_bytes_";
+/// How the quantities read from a pass's group begin: the page cache an
+/// engine holds, and its memory files.
+const OF_A_GROUP: [&str; 2] = ["cache_bytes_", "shmem_bytes_"];
 
 /// Whether a quantity is a point's of what an engine holds in memory
 /// (`memory::Memory::quantities`).
 pub fn is_memory(quantity: &str) -> bool {
-    ["anon_peak_bytes_", PAGE_CACHE, "shmem_bytes_"]
-        .iter()
-        .any(|p| {
-            let point = quantity.strip_prefix(p);
-            point.is_some_and(|p| crate::memory::POINTS.contains(&p))
-        })
+    ["anon_peak_bytes_"].iter().chain(&OF_A_GROUP).any(|p| {
+        let point = quantity.strip_prefix(p);
+        point.is_some_and(|p| crate::memory::POINTS.contains(&p))
+    })
 }
 
 /// The disk-byte quantities, shown in the row and the report and judged by
@@ -951,18 +950,18 @@ fn gone(row: &Row, held: &HashMap<CellKey, usize>, taken: &[&str]) -> Vec<String
 
 /// Whether a row accounts for lacking a memory cell: the limit killed that
 /// arm's memory pass at that rung and it left no cell of any point, or the
-/// cell is of the page cache and the row reads it of no arm, as a host that
-/// makes no group leaves it.
+/// cell is read from a pass's group and the row reads none of any arm's, as a
+/// host that makes no group leaves it.
 fn unheld(row: &Row, arm: &str, size: Option<u64>, quantity: &str) -> bool {
     let any = |of: &dyn Fn(&crate::row::Measurement) -> bool| {
         (row.measurements.iter())
             .any(|m| m.workload == crate::memory::WORKLOAD && !m.samples.is_empty() && of(m))
     };
     let killed = (row.memory_killed.iter()).any(|k| k.arm == arm && Some(k.size) == size);
-    let page_cache = |q: &str| q.starts_with(PAGE_CACHE);
+    let of_a_group = |q: &str| OF_A_GROUP.iter().any(|p| q.starts_with(p));
     is_memory(quantity)
         && (killed && !any(&|m| m.arm == arm && m.size == size)
-            || page_cache(quantity) && !any(&|m| page_cache(&m.quantity)))
+            || of_a_group(quantity) && !any(&|m| of_a_group(&m.quantity)))
 }
 
 /// The rows a row is judged against: those of its class (`of_class`) whose
@@ -2086,8 +2085,8 @@ mod tests {
     }
 
     /// A cell of memory a row lacks is accounted for by a kill of that arm at
-    /// that rung which left none of its cells, and a reading of the page
-    /// cache by a row that has it of no arm. Any other is gone.
+    /// that rung which left none of its cells, and a reading of a pass's group
+    /// by a row that has one of no arm. Any other is gone.
     #[test]
     fn a_memory_cell_is_gone_but_where_the_row_says_why() {
         let base = {
@@ -2117,19 +2116,19 @@ mod tests {
             retaken: false,
             memory: true,
         };
-        let held: HashMap<CellKey, usize> = [anon, cache]
-            .iter()
-            .map(|q| {
-                let w = crate::memory::WORKLOAD.to_string();
-                ((w, "supdb".into(), Some(10_000), q.to_string()), WINDOW)
-            })
-            .collect();
-        let left = |has: Vec<Measurement>, killed: Vec<crate::row::Kill>| {
+        let left_of = |qs: &[&str], has: Vec<Measurement>, killed: Vec<crate::row::Kill>| {
+            let held: HashMap<CellKey, usize> = (qs.iter())
+                .map(|q| {
+                    let w = crate::memory::WORKLOAD.to_string();
+                    ((w, "supdb".into(), Some(10_000), q.to_string()), WINDOW)
+                })
+                .collect();
             let mut r = base.clone();
             r.measurements = has;
             r.memory_killed = killed;
             super::gone(&r, &held, &[]).len()
         };
+        let left = |has, killed| left_of(&[anon, cache], has, killed);
         let both = |a: &str, z: u64| vec![cell(a, z, anon), cell(a, z, cache)];
         assert_eq!(left(both("supdb", 10_000), vec![]), 0);
         // The arm's own kill at the rung, and no other.
@@ -2146,6 +2145,10 @@ mod tests {
         let some = vec![cell("supdb", 10_000, anon), cell("lmdb", 10_000, cache)];
         assert_eq!(left(some, vec![]), 1);
         assert_eq!(left(vec![], vec![]), 1);
+        // The memory files are of the group the page cache is.
+        let files = |has| left_of(&["shmem_bytes_load"], has, vec![]);
+        assert_eq!(files(vec![cell("supdb", 10_000, anon)]), 0);
+        assert_eq!(files(both("supdb", 10_000)), 1);
     }
 
     /// A row that carries a kill fails the gate, a kill kept from a rep

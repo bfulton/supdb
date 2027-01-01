@@ -1478,9 +1478,9 @@ fn factors(rows: &[Row]) -> Result<String, String> {
         let _ = write!(s, " {ONE_AT_A_TIME}");
     }
     // Under a limit the arm that stands for RocksDB keeps no memtable.
-    if (cells.iter()).any(|(_, c)| {
-        c.stands && c.comparator.ends_with("-memtable") && MIX_E.1.contains(&&*c.workload)
-    }) {
+    if (cells.iter())
+        .any(|(_, c)| c.comparator.ends_with("-memtable") && MIX_E.1.contains(&&*c.workload))
+    {
         let _ = write!(s, " {E_COMES_LAST}");
     }
     s.push_str(&processors(rows));
@@ -1703,21 +1703,28 @@ pub fn bytes_per_byte(rows: &[Row], engine: &str, of: (&str, &str), from: u64) -
 
 /// The table of the most memory each engine holds a byte stored, at the
 /// largest store of the rows in memory and of those under each limit: the
-/// anonymous bytes at their peak across the load and across mix A, and the
-/// page cache of its files after the load and at its most across mix A. The
-/// two of a moment are one arm's in one row, the pair with the greatest sum,
-/// so that they are of a configuration that ran. None where no row holds the
-/// counts.
+/// anonymous bytes at their peak across the load and across mix A, and its
+/// files in memory: the page cache after the load and at its most across mix
+/// A, with the memory files as each ends, which the kernel cannot take back.
+/// The two of a moment are one arm's in one row, the pair with the greatest
+/// sum, so that they are of a configuration that ran. None where no row holds
+/// the counts.
 fn held_in_memory(rows: &[Row]) -> Option<String> {
     let engines = ["Supdb", "LMDB", "RocksDB", LZ4, "FASTER"];
-    let moments = [
+    let moments: [[(&str, &[&str]); 2]; 2] = [
         [
-            ("across the load, anonymous", "anon_peak_bytes_load"),
-            ("after the load, page cache", "cache_bytes_load"),
+            ("across the load, anonymous", &["anon_peak_bytes_load"]),
+            (
+                "after the load, files in memory",
+                &["cache_bytes_load", "shmem_bytes_load"],
+            ),
         ],
         [
-            ("across mix A, anonymous", "anon_peak_bytes_mix"),
-            ("across mix A, page cache", "cache_bytes_mix"),
+            ("across mix A, anonymous", &["anon_peak_bytes_mix"]),
+            (
+                "across mix A, files in memory",
+                &["cache_bytes_mix", "shmem_bytes_mix"],
+            ),
         ],
     ];
     let mut lines = String::new();
@@ -1734,10 +1741,12 @@ fn held_in_memory(rows: &[Row]) -> Option<String> {
             let mut held: BTreeMap<(usize, &str, u64), [Option<f64>; 2]> = BTreeMap::new();
             for (at, r) in of().enumerate() {
                 let record = (r.keys.key_len() + r.value_size) as f64;
-                for (i, (_, quantity)) in moment.into_iter().enumerate() {
-                    for (arm, _, size, v) in medians(r, crate::memory::WORKLOAD, quantity) {
+                for (i, (_, quantities)) in moment.into_iter().enumerate() {
+                    for (arm, _, size, v) in
+                        (quantities.iter()).flat_map(|q| medians(r, crate::memory::WORKLOAD, q))
+                    {
                         let cells = held.entry((at, arm, size)).or_default();
-                        cells[i] = Some(v / (size as f64 * record));
+                        *cells[i].get_or_insert(0.0) += v / (size as f64 * record);
                     }
                 }
             }
@@ -4815,7 +4824,7 @@ mod tests {
             [
                 "| In memory, 1M keys, across mix A, anonymous | 3.0x | not read | not run | \
                  not run | not run |",
-                "| In memory, 1M keys, across mix A, page cache | not read | 1.0x | not run | \
+                "| In memory, 1M keys, across mix A, files in memory | not read | 1.0x | not run | \
                  not run | not run |",
             ]
         );
@@ -4840,7 +4849,7 @@ mod tests {
             "| In memory, 1M keys, across mix A, anonymous | 3.0x | not read |",
             "| Under a memory limit of 0.25 GiB, 1M keys, across mix A, anonymous | killed | not \
              read |",
-            "| Under a memory limit of 0.25 GiB, 1M keys, across mix A, page cache | killed | 1.0x |",
+            "| Under a memory limit of 0.25 GiB, 1M keys, across mix A, files in memory | killed | 1.0x |",
         ] {
             assert!(said.contains(line), "{said}");
         }
@@ -4865,8 +4874,9 @@ mod tests {
     }
 
     /// An engine's two cells of a moment are one arm's in one row, the pair
-    /// that held the most, each limit has lines of its own, and the words say
-    /// which cell is a peak across the load and which is read after it.
+    /// that held the most, its memory files among its files, each limit has
+    /// lines of its own, and the words say which cell is a peak across the load
+    /// and which is read after it.
     #[test]
     fn what_is_held_is_of_one_arm_under_one_limit() {
         let held = |limit: Option<u64>, arms: &[(&str, f64, f64)]| {
@@ -4884,7 +4894,18 @@ mod tests {
         let two = held(None, &[("lmdb", 1.0, 3.0), ("lmdb-nosync", 2.0, 1.0)]);
         // Another machine's row, whose arm holds more of one and less in all.
         let other = held(None, &[("lmdb", 3.5, 0.2)]);
-        let small = held(Some(1 << 30), &[("lmdb", 0.5, 4.0)]);
+        // And an arm whose files are half of them memory files.
+        let mut small = held(
+            Some(1 << 30),
+            &[("lmdb", 0.5, 2.0), ("lmdb-nosync", 0.4, 3.0)],
+        );
+        let mut files = small.measurements[1].clone();
+        assert_eq!(
+            (&*files.arm, &*files.quantity),
+            ("lmdb", "cache_bytes_load")
+        );
+        files.quantity = "shmem_bytes_load".into();
+        small.measurements.push(files);
         let large = held(Some(1280 << 20), &[("lmdb", 5.0, 0.7)]);
         let said = held_in_memory(&[two, other, large, small]).unwrap();
         let cells: Vec<(&str, &str)> = said
@@ -4899,13 +4920,16 @@ mod tests {
             cells,
             [
                 ("| In memory, 1M keys, across the load, anonymous", "1.0x"),
-                ("| In memory, 1M keys, after the load, page cache", "3.0x"),
+                (
+                    "| In memory, 1M keys, after the load, files in memory",
+                    "3.0x"
+                ),
                 (
                     "| Under a memory limit of 1 GiB, 1M keys, across the load, anonymous",
                     "0.5x"
                 ),
                 (
-                    "| Under a memory limit of 1 GiB, 1M keys, after the load, page cache",
+                    "| Under a memory limit of 1 GiB, 1M keys, after the load, files in memory",
                     "4.0x"
                 ),
                 (
@@ -4913,7 +4937,7 @@ mod tests {
                     "5.0x"
                 ),
                 (
-                    "| Under a memory limit of 1.25 GiB, 1M keys, after the load, page cache",
+                    "| Under a memory limit of 1.25 GiB, 1M keys, after the load, files in memory",
                     "0.7x"
                 ),
             ]
@@ -5584,21 +5608,28 @@ mod tests {
     }
 
     /// What the order of the mixes leaves in RocksDB's memtable is said where
-    /// the arm that stands for it keeps one, and of mix E alone.
+    /// the arm that stands for it keeps one, and of mix E alone: not of a row
+    /// where the arm that does is one of its others.
     #[test]
     fn what_the_mixes_before_e_leave_rocksdb_is_said() {
-        let of = |w, rocks: &str| {
+        let (keeps, tuned) = ("rocksdb-tuned-memtable", "rocksdb-tuned");
+        let of = |w, rocks: &[&str], stands: &str| {
             let at = |arm, v| (arm, Durable, w, "ops_per_s", 10_000, v);
-            let mut r = row(&[at("supdb", 2.0), at(rocks, 1.0)]);
-            r.rocksdb_keeps = rocks.ends_with("-memtable");
-            factors(&[r]).unwrap()
+            let arms: Vec<_> = (rocks.iter().map(|a| at(*a, 1.0)))
+                .chain([at("supdb", 2.0)])
+                .collect();
+            let mut r = row(&arms);
+            r.rocksdb_keeps = stands == keeps;
+            factors(&[r]).unwrap().contains(E_COMES_LAST)
         };
-        assert!(of("mix100s-E", "rocksdb-tuned-memtable").contains(E_COMES_LAST));
-        for (w, rocks) in [
-            ("mix100s-A", "rocksdb-tuned-memtable"),
-            ("mix100s-E", "rocksdb-tuned"),
+        assert!(of("mix100s-E", &[keeps], keeps));
+        assert!(of("mix100s-E", &[tuned, keeps], keeps));
+        for (w, rocks, stands) in [
+            ("mix100s-A", &[keeps][..], keeps),
+            ("mix100s-E", &[tuned], tuned),
+            ("mix100s-E", &[tuned, keeps], tuned),
         ] {
-            assert!(!of(w, rocks).contains(E_COMES_LAST), "{w} {rocks}");
+            assert!(!of(w, rocks, stands), "{w} {rocks:?} {stands}");
         }
     }
 
