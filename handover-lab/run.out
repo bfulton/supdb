@@ -1,0 +1,1053 @@
+### mounted /dev/vda / ext4 rw,relatime,discard,nobarrier,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534 0 0
+## 21:30:33 load always 3000000
+r010 load 3000000 always: 1841163 ops/s, cpu 0.3903 us/op (writer 0.2812), p50 481 p99 1252 p999 2824 us
+   flush 0.0173 s
+## 21:30:35 load always 3000000
+r60e load 3000000 always: 1833219 ops/s, cpu 0.3943 us/op (writer 0.2938), p50 499 p99 1168 p999 2281 us
+   flush 0.0170 s
+## 21:30:37 load always 3000000
+r84e load 3000000 always: 1859225 ops/s, cpu 0.3987 us/op (writer 0.2951), p50 468 p99 1347 p999 4406 us
+   flush 0.0165 s
+## 21:30:39 load always 3000000
+rmain load 3000000 always: 1959421 ops/s, cpu 0.3741 us/op (writer 0.2714), p50 457 p99 1190 p999 2152 us
+   flush 0.0159 s
+## 21:30:40 load always 3000000
+rnew load 3000000 always: 1957336 ops/s, cpu 0.3792 us/op (writer 0.2794), p50 454 p99 1124 p999 2346 us
+   flush 0.0155 s
+## 21:30:42 load always 3000000
+rnosync load 3000000 always: 2043646 ops/s, cpu 0.3748 us/op (writer 0.2727), p50 433 p99 1133 p999 2116 us
+   flush 0.0161 s
+## 21:30:44 load always 3000000
+rlate load 3000000 always: 2035429 ops/s, cpu 0.3615 us/op (writer 0.2654), p50 434 p99 1148 p999 2358 us
+   flush 0.0155 s
+## 21:30:45 load always 3000000
+roff load 3000000 always: 1960975 ops/s, cpu 0.3653 us/op (writer 0.2705), p50 454 p99 1189 p999 2187 us
+   flush 0.0178 s
+## 21:30:47 load always 3000000
+r60e load 3000000 always: 2125925 ops/s, cpu 0.3392 us/op (writer 0.2441), p50 418 p99 1090 p999 2398 us
+   flush 0.0157 s
+## 21:30:49 load always 3000000
+r84e load 3000000 always: 1987674 ops/s, cpu 0.3809 us/op (writer 0.2769), p50 450 p99 1228 p999 2734 us
+   flush 0.0162 s
+## 21:30:50 load always 3000000
+rmain load 3000000 always: 2028580 ops/s, cpu 0.3652 us/op (writer 0.2672), p50 441 p99 1120 p999 2152 us
+   flush 0.0159 s
+## 21:30:52 load always 3000000
+rnew load 3000000 always: 1976537 ops/s, cpu 0.3776 us/op (writer 0.2809), p50 450 p99 1212 p999 2106 us
+   flush 0.0160 s
+## 21:30:54 load always 3000000
+rnosync load 3000000 always: 2052692 ops/s, cpu 0.3610 us/op (writer 0.2641), p50 439 p99 1063 p999 2559 us
+   flush 0.0159 s
+## 21:30:55 load always 3000000
+rlate load 3000000 always: 2067014 ops/s, cpu 0.3429 us/op (writer 0.2523), p50 432 p99 1064 p999 2223 us
+   flush 0.0155 s
+## 21:30:57 load always 3000000
+roff load 3000000 always: 2089493 ops/s, cpu 0.3518 us/op (writer 0.2551), p50 430 p99 1113 p999 2187 us
+   flush 0.0161 s
+## 21:30:59 load always 3000000
+r010 load 3000000 always: 1888603 ops/s, cpu 0.3931 us/op (writer 0.2811), p50 475 p99 1173 p999 3098 us
+   flush 0.0159 s
+## 21:31:00 load always 3000000
+r84e load 3000000 always: 2139618 ops/s, cpu 0.3461 us/op (writer 0.2494), p50 415 p99 1050 p999 2366 us
+   flush 0.0150 s
+## 21:31:02 load always 3000000
+rmain load 3000000 always: 2124967 ops/s, cpu 0.3585 us/op (writer 0.2621), p50 423 p99 1126 p999 1984 us
+   flush 0.0158 s
+## 21:31:03 load always 3000000
+rnew load 3000000 always: 2009046 ops/s, cpu 0.3579 us/op (writer 0.2595), p50 437 p99 1092 p999 3663 us
+   flush 0.0151 s
+## 21:31:05 load always 3000000
+rnosync load 3000000 always: 1975021 ops/s, cpu 0.3589 us/op (writer 0.2622), p50 453 p99 1209 p999 2676 us
+   flush 0.0151 s
+## 21:31:07 load always 3000000
+rlate load 3000000 always: 2020042 ops/s, cpu 0.3589 us/op (writer 0.2627), p50 442 p99 1171 p999 1892 us
+   flush 0.0196 s
+## 21:31:08 load always 3000000
+roff load 3000000 always: 2040778 ops/s, cpu 0.3612 us/op (writer 0.2613), p50 432 p99 1288 p999 2540 us
+   flush 0.0171 s
+## 21:31:10 load always 3000000
+r010 load 3000000 always: 2283249 ops/s, cpu 0.3489 us/op (writer 0.2468), p50 393 p99 946 p999 1836 us
+   flush 0.0155 s
+## 21:31:12 load always 3000000
+r60e load 3000000 always: 2203575 ops/s, cpu 0.3363 us/op (writer 0.2409), p50 406 p99 1031 p999 1871 us
+   flush 0.0146 s
+## 21:31:13 load always 3000000
+rmain load 3000000 always: 2146578 ops/s, cpu 0.3420 us/op (writer 0.2443), p50 418 p99 1116 p999 2231 us
+   flush 0.0151 s
+## 21:31:15 load always 3000000
+rnew load 3000000 always: 2296270 ops/s, cpu 0.3283 us/op (writer 0.2374), p50 389 p99 1021 p999 2485 us
+   flush 0.0152 s
+## 21:31:16 load always 3000000
+rnosync load 3000000 always: 2327742 ops/s, cpu 0.3219 us/op (writer 0.2335), p50 386 p99 998 p999 1947 us
+   flush 0.0148 s
+## 21:31:18 load always 3000000
+rlate load 3000000 always: 2331510 ops/s, cpu 0.3118 us/op (writer 0.2264), p50 379 p99 1064 p999 3238 us
+   flush 0.0150 s
+## 21:31:19 load always 3000000
+roff load 3000000 always: 2264195 ops/s, cpu 0.3167 us/op (writer 0.2243), p50 398 p99 1030 p999 2334 us
+   flush 0.0154 s
+## 21:31:20 load always 3000000
+r010 load 3000000 always: 2405519 ops/s, cpu 0.3192 us/op (writer 0.2194), p50 371 p99 844 p999 2102 us
+   flush 0.0166 s
+## 21:31:22 load always 3000000
+r60e load 3000000 always: 2473318 ops/s, cpu 0.3125 us/op (writer 0.2240), p50 362 p99 800 p999 2608 us
+   flush 0.0157 s
+## 21:31:23 load always 3000000
+r84e load 3000000 always: 2302431 ops/s, cpu 0.3317 us/op (writer 0.2359), p50 385 p99 1071 p999 2153 us
+   flush 0.0157 s
+## 21:31:25 load always 3000000
+rnew load 3000000 always: 2385892 ops/s, cpu 0.3247 us/op (writer 0.2316), p50 374 p99 939 p999 2390 us
+   flush 0.0159 s
+## 21:31:26 load always 3000000
+rnosync load 3000000 always: 2408396 ops/s, cpu 0.3240 us/op (writer 0.2286), p50 372 p99 928 p999 2243 us
+   flush 0.0160 s
+## 21:31:28 load always 3000000
+rlate load 3000000 always: 2297801 ops/s, cpu 0.3277 us/op (writer 0.2405), p50 388 p99 998 p999 2212 us
+   flush 0.0142 s
+## 21:31:29 load always 3000000
+roff load 3000000 always: 2091905 ops/s, cpu 0.3465 us/op (writer 0.2508), p50 428 p99 1115 p999 2701 us
+   flush 0.0152 s
+## 21:31:31 load always 3000000
+r010 load 3000000 always: 2484813 ops/s, cpu 0.3319 us/op (writer 0.2345), p50 352 p99 889 p999 1886 us
+   flush 0.0158 s
+## 21:31:32 load always 3000000
+r60e load 3000000 always: 2183433 ops/s, cpu 0.3409 us/op (writer 0.2428), p50 411 p99 1033 p999 2379 us
+   flush 0.0150 s
+## 21:31:34 load always 3000000
+r84e load 3000000 always: 2264103 ops/s, cpu 0.3244 us/op (writer 0.2315), p50 392 p99 1054 p999 2390 us
+   flush 0.0155 s
+## 21:31:35 load always 3000000
+rmain load 3000000 always: 2420260 ops/s, cpu 0.3134 us/op (writer 0.2271), p50 369 p99 938 p999 2135 us
+   flush 0.0152 s
+## 21:31:36 load always 3000000
+rnosync load 3000000 always: 2167812 ops/s, cpu 0.3482 us/op (writer 0.2500), p50 413 p99 1071 p999 2433 us
+   flush 0.0158 s
+## 21:31:38 load always 3000000
+rlate load 3000000 always: 2073613 ops/s, cpu 0.3515 us/op (writer 0.2573), p50 430 p99 1181 p999 2473 us
+   flush 0.0151 s
+## 21:31:40 load always 3000000
+roff load 3000000 always: 2169859 ops/s, cpu 0.3448 us/op (writer 0.2569), p50 402 p99 1119 p999 2811 us
+   flush 0.0161 s
+## 21:31:41 load always 3000000
+r010 load 3000000 always: 2370952 ops/s, cpu 0.3332 us/op (writer 0.2311), p50 372 p99 887 p999 2199 us
+   flush 0.0153 s
+## 21:31:43 load always 3000000
+r60e load 3000000 always: 2345222 ops/s, cpu 0.3104 us/op (writer 0.2226), p50 376 p99 988 p999 2313 us
+   flush 0.0153 s
+## 21:31:44 load always 3000000
+r84e load 3000000 always: 2325725 ops/s, cpu 0.3171 us/op (writer 0.2309), p50 372 p99 1104 p999 2141 us
+   flush 0.0158 s
+## 21:31:46 load always 3000000
+rmain load 3000000 always: 2109333 ops/s, cpu 0.3262 us/op (writer 0.2363), p50 412 p99 1125 p999 2519 us
+   flush 0.0156 s
+## 21:31:47 load always 3000000
+rnew load 3000000 always: 2242871 ops/s, cpu 0.3320 us/op (writer 0.2384), p50 388 p99 1056 p999 2893 us
+   flush 0.0151 s
+## 21:31:49 load always 3000000
+rlate load 3000000 always: 2394947 ops/s, cpu 0.3256 us/op (writer 0.2383), p50 366 p99 1045 p999 2182 us
+   flush 0.0150 s
+## 21:31:50 load always 3000000
+roff load 3000000 always: 2448007 ops/s, cpu 0.3078 us/op (writer 0.2253), p50 358 p99 1062 p999 2392 us
+   flush 0.0156 s
+## 21:31:51 load always 3000000
+r010 load 3000000 always: 2429994 ops/s, cpu 0.3134 us/op (writer 0.2181), p50 364 p99 938 p999 2335 us
+   flush 0.0181 s
+## 21:31:53 load always 3000000
+r60e load 3000000 always: 2294734 ops/s, cpu 0.3148 us/op (writer 0.2253), p50 392 p99 920 p999 2018 us
+   flush 0.0152 s
+## 21:31:54 load always 3000000
+r84e load 3000000 always: 2445984 ops/s, cpu 0.3284 us/op (writer 0.2411), p50 356 p99 1038 p999 2432 us
+   flush 0.0166 s
+## 21:31:56 load always 3000000
+rmain load 3000000 always: 2150146 ops/s, cpu 0.3643 us/op (writer 0.2694), p50 414 p99 1078 p999 2326 us
+   flush 0.0158 s
+## 21:31:57 load always 3000000
+rnew load 3000000 always: 2154715 ops/s, cpu 0.3422 us/op (writer 0.2479), p50 400 p99 1335 p999 2330 us
+   flush 0.0155 s
+## 21:31:59 load always 3000000
+rnosync load 3000000 always: 2334152 ops/s, cpu 0.3227 us/op (writer 0.2329), p50 375 p99 1064 p999 2502 us
+   flush 0.0147 s
+## 21:32:00 load always 3000000
+roff load 3000000 always: 2256133 ops/s, cpu 0.3285 us/op (writer 0.2405), p50 384 p99 1196 p999 2697 us
+   flush 0.0176 s
+## 21:32:02 load always 3000000
+r010 load 3000000 always: 2166106 ops/s, cpu 0.3564 us/op (writer 0.2503), p50 405 p99 1077 p999 2406 us
+   flush 0.0155 s
+## 21:32:03 load always 3000000
+r60e load 3000000 always: 2185301 ops/s, cpu 0.3392 us/op (writer 0.2424), p50 407 p99 1003 p999 2375 us
+   flush 0.0148 s
+## 21:32:05 load always 3000000
+r84e load 3000000 always: 2242850 ops/s, cpu 0.3168 us/op (writer 0.2240), p50 376 p99 1025 p999 2397 us
+   flush 0.0164 s
+## 21:32:06 load always 3000000
+rmain load 3000000 always: 2367413 ops/s, cpu 0.3417 us/op (writer 0.2500), p50 361 p99 1173 p999 2135 us
+   flush 0.0154 s
+## 21:32:08 load always 3000000
+rnew load 3000000 always: 2412719 ops/s, cpu 0.3059 us/op (writer 0.2192), p50 361 p99 1001 p999 2297 us
+   flush 0.0151 s
+## 21:32:09 load always 3000000
+rnosync load 3000000 always: 2202624 ops/s, cpu 0.3374 us/op (writer 0.2416), p50 399 p99 1141 p999 2481 us
+   flush 0.0158 s
+## 21:32:11 load always 3000000
+rlate load 3000000 always: 2352947 ops/s, cpu 0.3081 us/op (writer 0.2228), p50 375 p99 979 p999 2340 us
+   flush 0.0145 s
+## 21:32:12 load always 3000000
+r010 load 3000000 always: 2233540 ops/s, cpu 0.3474 us/op (writer 0.2483), p50 385 p99 1080 p999 2289 us
+   flush 0.0149 s
+## 21:32:14 load always 3000000
+r60e load 3000000 always: 2386703 ops/s, cpu 0.3053 us/op (writer 0.2170), p50 369 p99 1021 p999 2037 us
+   flush 0.0144 s
+## 21:32:15 load always 3000000
+r84e load 3000000 always: 2210444 ops/s, cpu 0.3240 us/op (writer 0.2321), p50 403 p99 1074 p999 2554 us
+   flush 0.0153 s
+## 21:32:17 load always 3000000
+rmain load 3000000 always: 2221474 ops/s, cpu 0.3645 us/op (writer 0.2708), p50 390 p99 1172 p999 2361 us
+   flush 0.0150 s
+## 21:32:18 load always 3000000
+rnew load 3000000 always: 2260933 ops/s, cpu 0.3357 us/op (writer 0.2405), p50 385 p99 1120 p999 3223 us
+   flush 0.0155 s
+## 21:32:20 load always 3000000
+rnosync load 3000000 always: 2254200 ops/s, cpu 0.3225 us/op (writer 0.2308), p50 386 p99 1064 p999 2702 us
+   flush 0.0147 s
+## 21:32:21 load always 3000000
+rlate load 3000000 always: 2351416 ops/s, cpu 0.3017 us/op (writer 0.2176), p50 374 p99 1014 p999 2747 us
+   flush 0.0142 s
+## 21:32:23 load always 3000000
+roff load 3000000 always: 2387604 ops/s, cpu 0.3045 us/op (writer 0.2216), p50 368 p99 1061 p999 2120 us
+   flush 0.0154 s
+## 21:32:24 load always 3000000
+r60e load 3000000 always: 2359565 ops/s, cpu 0.3188 us/op (writer 0.2285), p50 374 p99 996 p999 2216 us
+   flush 0.0145 s
+## 21:32:26 load always 3000000
+r84e load 3000000 always: 2156694 ops/s, cpu 0.3253 us/op (writer 0.2346), p50 404 p99 1043 p999 2555 us
+   flush 0.0165 s
+## 21:32:27 load always 3000000
+rmain load 3000000 always: 2236300 ops/s, cpu 0.3278 us/op (writer 0.2352), p50 394 p99 1020 p999 1952 us
+   flush 0.0150 s
+## 21:32:29 load always 3000000
+rnew load 3000000 always: 2230941 ops/s, cpu 0.3280 us/op (writer 0.2359), p50 396 p99 1050 p999 2450 us
+   flush 0.0153 s
+## 21:32:30 load always 3000000
+rnosync load 3000000 always: 2358574 ops/s, cpu 0.3276 us/op (writer 0.2391), p50 371 p99 967 p999 2515 us
+   flush 0.0143 s
+## 21:32:32 load always 3000000
+rlate load 3000000 always: 2461056 ops/s, cpu 0.3167 us/op (writer 0.2317), p50 361 p99 940 p999 2287 us
+   flush 0.0150 s
+## 21:32:33 load always 3000000
+roff load 3000000 always: 2201923 ops/s, cpu 0.3230 us/op (writer 0.2365), p50 402 p99 1140 p999 2650 us
+   flush 0.0143 s
+## 21:32:35 load always 3000000
+r010 load 3000000 always: 2495812 ops/s, cpu 0.3195 us/op (writer 0.2258), p50 361 p99 800 p999 2513 us
+   flush 0.0160 s
+## 21:32:36 burst always 3000000 0 16
+r010 always 3000000 first 44M/s burst med 30.9 ms mean 33.4 cpu 1.49 (w 0.47) commit p50 572 p90 1319 p99 15730 worst 6.2 ms scan 37M/s | 26 39 39 25 23 35 22 56 36 31 23 38 25 27 28 62
+   by commit, median/mean us: 878/884 689/726 673/662 555/661 577/574 504/589 513/552 546/558 558/535 582/621 578/618 549/2028 572/778 519/712 549/573 522/656 547/571 566/855 553/653 608/899 603/1280 594/1778 673/718 575/933 613/657 605/627 582/809 516/1380 569/927 6220/8158
+## 21:32:41 burst always 3000000 0 16
+r60e always 3000000 first 43M/s burst med 31.2 ms mean 33.7 cpu 1.42 (w 0.46) commit p50 662 p90 1291 p99 15895 worst 6.7 ms scan 36M/s | 31 40 28 42 26 24 26 54 29 34 24 38 25 25 32 64
+   by commit, median/mean us: 976/983 756/758 735/724 693/714 687/719 651/736 575/603 651/627 635/662 618/606 614/598 558/1956 640/649 687/664 667/888 682/1052 652/831 703/677 635/811 672/740 656/816 660/655 774/1016 673/2094 638/654 633/614 690/820 623/757 604/810 6668/8104
+## 21:32:47 burst always 3000000 0 16
+r84e always 3000000 first 45M/s burst med 28.6 ms mean 29.6 cpu 1.35 (w 0.46) commit p50 530 p90 1331 p99 7742 worst 5.9 ms scan 36M/s | 30 35 31 22 22 33 19 40 29 25 22 31 22 24 24 62
+   by commit, median/mean us: 735/761 719/690 586/581 487/533 475/483 512/589 497/487 483/504 512/543 496/508 504/513 531/2804 515/547 555/616 529/579 604/1056 616/1265 518/549 545/1238 567/1116 618/685 513/593 504/614 466/923 592/1881 459/504 534/699 538/1777 587/1196 3344/3297
+## 21:32:52 burst always 3000000 0 16
+rmain always 3000000 first 44M/s burst med 31.7 ms mean 33.8 cpu 1.52 (w 0.46) commit p50 601 p90 1491 p99 10841 worst 7.2 ms scan 35M/s | 33 36 27 32 24 23 39 54 24 33 24 32 24 43 26 67
+   by commit, median/mean us: 940/1064 721/742 656/718 615/683 551/574 581/713 551/561 524/548 540/1373 528/2088 584/648 675/938 599/1045 596/1112 649/1306 584/1236 717/931 599/849 599/622 641/836 622/630 593/775 609/1342 601/2500 743/758 577/621 598/857 544/667 665/1015 3879/4627
+## 21:32:58 burst always 3000000 0 16
+rnew always 3000000 first 44M/s burst med 30.3 ms mean 30.7 cpu 1.46 (w 0.48) commit p50 644 p90 1402 p99 6156 worst 3.8 ms scan 36M/s | 33 39 29 30 31 24 31 57 22 25 20 32 22 23 24 49
+   by commit, median/mean us: 1003/951 814/808 643/950 689/700 634/776 589/840 568/756 716/681 547/727 635/645 607/767 645/1867 630/687 640/638 620/775 637/677 658/1064 669/1211 701/976 676/793 668/733 645/738 625/775 624/719 601/2617 648/765 604/615 634/826 601/729 3213/3416
+## 21:33:03 burst always 3000000 0 16
+r60e always 3000000 first 44M/s burst med 30.5 ms mean 33.1 cpu 1.41 (w 0.43) commit p50 542 p90 1654 p99 11656 worst 6.1 ms scan 36M/s | 32 38 25 24 30 21 24 73 31 32 24 37 24 26 28 59
+   by commit, median/mean us: 753/803 628/621 575/587 571/588 500/506 542/587 492/496 478/866 522/685 526/655 498/500 554/2013 554/701 520/616 520/1601 520/850 607/989 488/731 570/841 576/955 566/775 578/643 559/2446 543/714 550/593 498/589 533/932 537/714 493/955 5944/7135
+## 21:33:09 burst always 3000000 0 16
+r84e always 3000000 first 40M/s burst med 25.9 ms mean 29.9 cpu 1.26 (w 0.43) commit p50 550 p90 1418 p99 8496 worst 5.1 ms scan 36M/s | 31 35 31 21 22 36 21 55 24 26 23 34 21 23 26 51
+   by commit, median/mean us: 762/825 667/658 565/597 575/591 486/505 618/675 513/590 552/561 510/522 523/549 490/1606 539/1463 560/574 544/591 483/586 508/680 564/1123 552/604 537/645 509/805 532/713 566/551 477/2371 643/1088 561/993 502/1334 571/602 590/1569 561/1225 3254/3234
+## 21:33:14 burst always 3000000 0 16
+rmain always 3000000 first 44M/s burst med 26.9 ms mean 30.6 cpu 1.30 (w 0.41) commit p50 531 p90 1696 p99 10163 worst 5.4 ms scan 37M/s | 32 46 34 23 25 35 23 43 23 25 22 32 22 27 26 50
+   by commit, median/mean us: 750/873 661/691 580/708 561/613 523/518 492/554 528/538 549/572 543/567 486/502 480/1940 523/1197 515/671 467/686 486/706 473/1215 593/741 558/729 539/586 707/952 478/560 475/647 463/867 576/1096 532/1944 550/674 511/590 683/1705 555/863 3397/4661
+## 21:33:20 burst always 3000000 0 16
+rnew always 3000000 first 44M/s burst med 28.0 ms mean 30.2 cpu 1.37 (w 0.44) commit p50 564 p90 1425 p99 7292 worst 3.9 ms scan 36M/s | 30 38 32 24 32 24 23 55 24 28 22 31 22 25 25 48
+   by commit, median/mean us: 854/871 645/694 556/604 563/592 531/541 573/589 539/524 517/602 535/1151 568/620 535/837 556/2357 518/538 509/765 562/1098 557/626 599/742 532/529 543/664 605/976 571/782 604/834 584/1144 643/3039 628/658 591/739 658/720 608/716 623/764 3448/3376
+## 21:33:25 burst always 3000000 0 16
+r010 always 3000000 first 36M/s burst med 30.2 ms mean 36.0 cpu 1.52 (w 0.48) commit p50 584 p90 1758 p99 13817 worst 6.6 ms scan 37M/s | 28 38 27 23 30 20 23 73 29 40 33 38 24 50 30 70
+   by commit, median/mean us: 942/900 725/755 760/753 733/710 553/639 573/683 560/749 584/956 579/712 515/1429 524/554 556/1976 631/843 657/702 528/569 479/776 552/1369 577/1767 769/755 654/758 621/856 549/667 532/2415 673/997 531/626 608/748 598/746 586/725 583/929 5297/7374
+## 21:33:31 burst always 3000000 0 16
+r84e always 3000000 first 43M/s burst med 29.0 ms mean 34.1 cpu 1.44 (w 0.51) commit p50 621 p90 1329 p99 13008 worst 6.7 ms scan 35M/s | 32 51 27 31 22 23 22 59 27 25 24 35 24 29 53 63
+   by commit, median/mean us: 939/996 652/710 689/688 648/659 588/630 582/674 575/585 546/586 554/678 577/1663 545/788 566/1983 573/1529 665/1238 596/602 554/686 724/926 646/947 580/612 622/931 697/719 661/1152 680/766 687/891 564/1628 664/2025 686/707 598/763 683/1086 3154/4789
+## 21:33:37 burst always 3000000 0 16
+rmain always 3000000 first 45M/s burst med 26.7 ms mean 30.3 cpu 1.33 (w 0.46) commit p50 575 p90 1343 p99 10098 worst 4.2 ms scan 35M/s | 30 34 34 22 25 44 25 48 24 27 22 33 20 22 27 49
+   by commit, median/mean us: 975/979 682/689 648/658 591/632 539/647 584/674 554/593 589/608 554/574 527/544 491/535 651/2536 545/593 480/527 528/563 545/1257 559/605 510/582 577/647 674/793 590/743 628/637 617/631 852/1340 557/1818 572/1384 527/599 1118/1149 539/754 3273/4445
+## 21:33:42 burst always 3000000 0 16
+rnew always 3000000 first 43M/s burst med 26.8 ms mean 30.5 cpu 1.34 (w 0.48) commit p50 609 p90 1366 p99 6912 worst 3.9 ms scan 36M/s | 31 33 31 22 34 23 23 46 24 27 22 33 23 25 27 65
+   by commit, median/mean us: 755/794 680/713 703/693 644/678 605/594 589/580 547/576 538/673 593/1128 597/580 610/858 625/2215 572/1490 542/540 664/951 748/862 694/725 596/615 617/645 542/1086 603/963 529/524 626/1253 729/2132 680/806 535/592 548/1026 622/729 594/932 3274/3072
+## 21:33:48 burst always 3000000 0 16
+r010 always 3000000 first 41M/s burst med 31.5 ms mean 36.4 cpu 1.56 (w 0.50) commit p50 617 p90 1259 p99 13154 worst 5.7 ms scan 37M/s | 28 38 34 25 32 20 22 74 29 32 27 38 25 27 37 93
+   by commit, median/mean us: 832/908 750/754 654/676 658/650 575/602 639/646 601/624 625/634 607/1026 614/3039 614/649 645/1475 528/578 568/575 583/872 570/749 604/892 606/633 611/857 612/690 556/869 572/1260 698/1203 553/2318 636/757 639/940 636/680 671/703 625/842 5668/7827
+## 21:33:54 burst always 3000000 0 16
+r60e always 3000000 first 42M/s burst med 29.2 ms mean 35.3 cpu 1.45 (w 0.48) commit p50 612 p90 1443 p99 16772 worst 6.6 ms scan 34M/s | 29 35 42 27 32 23 24 68 29 32 26 55 26 29 28 61
+   by commit, median/mean us: 923/904 715/797 623/689 611/631 629/610 631/707 634/610 623/741 588/1062 591/1044 572/1787 615/815 568/895 547/806 651/1768 588/804 586/787 607/670 667/998 794/896 575/569 622/2159 615/763 609/826 563/567 680/853 600/922 588/714 611/874 5995/7653
+## 21:34:00 burst always 3000000 0 16
+rmain always 3000000 first 42M/s burst med 32.4 ms mean 35.7 cpu 1.53 (w 0.50) commit p50 646 p90 1822 p99 11701 worst 6.8 ms scan 35M/s | 39 41 29 33 24 54 39 44 26 29 25 32 24 28 32 71
+   by commit, median/mean us: 949/1002 759/774 759/765 676/680 577/591 599/704 531/546 556/580 625/2469 609/2174 551/619 568/826 599/1346 647/867 594/1048 556/729 700/1686 575/1280 655/755 667/837 731/1111 633/730 596/701 645/752 750/2296 684/1131 675/698 722/916 754/1464 3239/4159
+## 21:34:06 burst always 3000000 0 16
+rnew always 3000000 first 37M/s burst med 28.9 ms mean 31.6 cpu 1.35 (w 0.47) commit p50 565 p90 1536 p99 6912 worst 5.1 ms scan 36M/s | 29 32 32 23 31 22 21 45 22 27 25 28 29 27 45 67
+   by commit, median/mean us: 782/845 776/752 640/715 640/641 544/588 634/650 538/540 515/699 496/893 498/903 528/741 560/2366 681/1239 628/1067 609/998 557/910 561/760 544/866 530/543 566/619 559/676 549/1156 626/917 539/565 589/1836 539/795 574/859 583/705 652/770 3675/4532
+## 21:34:12 burst always 3000000 0 16
+r010 always 3000000 first 42M/s burst med 35.3 ms mean 37.8 cpu 1.69 (w 0.50) commit p50 649 p90 1592 p99 13548 worst 8.1 ms scan 34M/s | 29 40 44 28 33 31 29 76 36 35 26 37 28 44 29 60
+   by commit, median/mean us: 917/935 747/794 825/831 723/734 618/626 605/676 669/675 673/704 703/1315 644/1066 657/2991 709/862 605/860 615/1543 612/636 561/673 655/846 676/725 608/745 598/1007 595/592 726/1276 611/723 591/719 728/2704 662/803 547/570 639/905 602/856 6970/7904
+## 21:34:18 burst always 3000000 0 16
+r60e always 3000000 first 37M/s burst med 35.2 ms mean 36.9 cpu 1.57 (w 0.49) commit p50 579 p90 1882 p99 14716 worst 7.7 ms scan 34M/s | 45 39 37 25 25 35 27 61 30 31 27 39 25 26 56 61
+   by commit, median/mean us: 863/1119 696/787 617/669 625/636 578/622 579/635 591/593 551/575 534/579 505/557 526/1776 594/1360 586/848 579/585 705/1059 606/1123 603/1053 563/574 594/748 603/1292 588/947 533/568 510/1434 764/2666 625/718 536/607 544/665 689/1063 556/1639 6634/7791
+## 21:34:24 burst always 3000000 0 16
+r84e always 3000000 first 41M/s burst med 30.0 ms mean 33.0 cpu 1.51 (w 0.55) commit p50 709 p90 1385 p99 5519 worst 4.6 ms scan 35M/s | 45 33 32 30 36 28 25 56 27 29 25 31 26 29 24 51
+   by commit, median/mean us: 879/1046 684/863 664/755 765/743 723/677 658/763 753/734 678/748 708/1015 756/1063 696/2232 672/859 657/715 695/1044 755/810 731/782 791/763 624/969 745/1406 711/1318 654/688 649/2544 765/840 655/806 727/788 652/773 650/706 767/927 791/858 3439/3162
+## 21:34:30 burst always 3000000 0 16
+rnew always 3000000 first 41M/s burst med 29.9 ms mean 33.6 cpu 1.44 (w 0.50) commit p50 635 p90 1422 p99 6846 worst 5.1 ms scan 34M/s | 37 38 37 23 35 22 25 58 25 29 22 36 30 26 29 65
+   by commit, median/mean us: 996/995 747/774 637/696 684/681 561/584 610/665 592/616 613/1004 598/801 577/622 557/727 622/2536 533/591 533/1117 660/791 568/758 623/985 527/675 543/790 724/965 663/799 652/973 699/1124 732/1107 783/2749 693/739 556/599 639/1047 642/1047 3858/4364
+## 21:34:36 burst always 3000000 0 16
+r010 always 3000000 first 41M/s burst med 28.8 ms mean 35.5 cpu 1.46 (w 0.47) commit p50 651 p90 1287 p99 15980 worst 5.9 ms scan 36M/s | 27 47 29 48 27 26 24 54 29 31 25 38 26 28 29 80
+   by commit, median/mean us: 939/905 733/741 714/765 638/704 608/620 626/690 596/614 599/649 664/678 652/621 596/2356 605/734 603/692 653/944 643/662 624/955 673/836 701/987 620/673 611/1085 617/646 668/1878 710/1355 686/781 638/696 723/966 606/631 661/808 625/817 5851/8581
+## 21:34:42 burst always 3000000 0 16
+r60e always 3000000 first 42M/s burst med 35.4 ms mean 39.7 cpu 1.82 (w 0.52) commit p50 732 p90 1495 p99 18313 worst 7.6 ms scan 34M/s | 42 43 30 41 30 26 47 59 33 35 25 38 27 27 29 105
+   by commit, median/mean us: 908/991 846/855 734/806 771/783 782/728 710/801 779/743 639/720 688/2191 665/2799 687/711 732/1008 694/1124 695/746 666/997 721/804 730/1226 752/906 685/1047 750/1011 814/788 672/858 717/813 746/1294 797/2106 751/808 669/687 785/1166 832/1906 5913/6770
+## 21:34:48 burst always 3000000 0 16
+r84e always 3000000 first 36M/s burst med 30.2 ms mean 32.8 cpu 1.53 (w 0.55) commit p50 710 p90 1382 p99 9161 worst 4.3 ms scan 34M/s | 39 40 29 30 44 30 24 44 24 31 23 35 25 25 26 56
+   by commit, median/mean us: 1072/1073 880/909 893/859 888/896 700/720 671/805 697/683 699/1194 713/977 650/652 702/2048 714/914 715/999 654/631 659/1357 674/730 677/918 664/673 732/897 777/1030 728/755 682/795 726/948 836/2051 667/808 635/637 654/867 736/841 707/1085 3286/3504
+## 21:34:54 burst always 3000000 0 16
+rmain always 3000000 first 33M/s burst med 30.0 ms mean 33.9 cpu 1.47 (w 0.52) commit p50 650 p90 1515 p99 7666 worst 4.2 ms scan 35M/s | 45 38 25 24 35 25 26 61 27 31 27 35 26 28 30 62
+   by commit, median/mean us: 908/1247 718/727 653/676 650/670 589/632 678/691 547/607 567/1059 624/1248 643/666 614/619 649/2757 653/708 592/801 665/834 687/1505 702/957 585/887 760/1089 700/809 614/706 648/870 608/749 536/650 657/2911 743/868 761/924 658/755 634/871 3764/3813
+### mounted /dev/vda / ext4 rw,relatime,discard,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534 0 0
+## 21:35:00 load always 3000000
+r010 load 3000000 always: 1591296 ops/s, cpu 0.4385 us/op (writer 0.3199), p50 568 p99 1401 p999 3356 us
+   flush 0.0201 s
+## 21:35:02 load always 3000000
+r60e load 3000000 always: 1477664 ops/s, cpu 0.4498 us/op (writer 0.3369), p50 611 p99 1740 p999 3314 us
+   flush 0.0185 s
+## 21:35:04 load always 3000000
+r84e load 3000000 always: 1453845 ops/s, cpu 0.4532 us/op (writer 0.3469), p50 610 p99 1943 p999 3951 us
+   flush 0.0174 s
+## 21:35:06 load always 3000000
+rmain load 3000000 always: 1712265 ops/s, cpu 0.4072 us/op (writer 0.3054), p50 521 p99 1706 p999 3300 us
+   flush 0.0174 s
+## 21:35:08 load always 3000000
+rnew load 3000000 always: 1720059 ops/s, cpu 0.3750 us/op (writer 0.2786), p50 520 p99 1435 p999 3187 us
+   flush 0.0167 s
+## 21:35:10 load always 3000000
+rnosync load 3000000 always: 1798613 ops/s, cpu 0.3794 us/op (writer 0.2806), p50 490 p99 1342 p999 3035 us
+   flush 0.0161 s
+## 21:35:12 load always 3000000
+rlate load 3000000 always: 1844595 ops/s, cpu 0.3641 us/op (writer 0.2713), p50 487 p99 1351 p999 3535 us
+   flush 0.0147 s
+## 21:35:14 load always 3000000
+roff load 3000000 always: 1696463 ops/s, cpu 0.3747 us/op (writer 0.2791), p50 532 p99 1341 p999 3258 us
+   flush 0.0153 s
+## 21:35:16 load always 3000000
+r60e load 3000000 always: 1860114 ops/s, cpu 0.3608 us/op (writer 0.2632), p50 480 p99 1270 p999 2906 us
+   flush 0.0164 s
+## 21:35:18 load always 3000000
+r84e load 3000000 always: 1766193 ops/s, cpu 0.3716 us/op (writer 0.2769), p50 469 p99 1935 p999 3875 us
+   flush 0.0161 s
+## 21:35:20 load always 3000000
+rmain load 3000000 always: 1891908 ops/s, cpu 0.3613 us/op (writer 0.2614), p50 470 p99 1372 p999 3251 us
+   flush 0.0159 s
+## 21:35:21 load always 3000000
+rnew load 3000000 always: 2066968 ops/s, cpu 0.3385 us/op (writer 0.2508), p50 424 p99 1171 p999 3185 us
+   flush 0.0213 s
+## 21:35:23 load always 3000000
+rnosync load 3000000 always: 2014639 ops/s, cpu 0.3289 us/op (writer 0.2398), p50 446 p99 1036 p999 2630 us
+   flush 0.0151 s
+## 21:35:25 load always 3000000
+rlate load 3000000 always: 1942272 ops/s, cpu 0.3408 us/op (writer 0.2489), p50 451 p99 1260 p999 2937 us
+   flush 0.0157 s
+## 21:35:26 load always 3000000
+roff load 3000000 always: 1982380 ops/s, cpu 0.3408 us/op (writer 0.2463), p50 448 p99 1348 p999 2777 us
+   flush 0.0175 s
+## 21:35:28 load always 3000000
+r010 load 3000000 always: 2037518 ops/s, cpu 0.3413 us/op (writer 0.2379), p50 441 p99 1094 p999 2675 us
+   flush 0.0190 s
+## 21:35:30 load always 3000000
+r84e load 3000000 always: 1894176 ops/s, cpu 0.3619 us/op (writer 0.2660), p50 477 p99 1122 p999 3031 us
+   flush 0.0149 s
+## 21:35:32 load always 3000000
+rmain load 3000000 always: 1962713 ops/s, cpu 0.3466 us/op (writer 0.2513), p50 459 p99 1144 p999 2930 us
+   flush 0.0160 s
+## 21:35:33 load always 3000000
+rnew load 3000000 always: 2117647 ops/s, cpu 0.3421 us/op (writer 0.2518), p50 416 p99 1132 p999 2771 us
+   flush 0.0165 s
+## 21:35:35 load always 3000000
+rnosync load 3000000 always: 1729127 ops/s, cpu 0.3823 us/op (writer 0.2765), p50 488 p99 1426 p999 18697 us
+   flush 0.0167 s
+## 21:35:37 load always 3000000
+rlate load 3000000 always: 1903223 ops/s, cpu 0.3514 us/op (writer 0.2617), p50 466 p99 1248 p999 2833 us
+   flush 0.0155 s
+## 21:35:39 load always 3000000
+roff load 3000000 always: 1802234 ops/s, cpu 0.3856 us/op (writer 0.2861), p50 493 p99 1488 p999 3306 us
+   flush 0.0160 s
+## 21:35:40 load always 3000000
+r010 load 3000000 always: 1895463 ops/s, cpu 0.3801 us/op (writer 0.2704), p50 464 p99 1351 p999 3200 us
+   flush 0.0156 s
+## 21:35:42 load always 3000000
+r60e load 3000000 always: 1885518 ops/s, cpu 0.3894 us/op (writer 0.2934), p50 471 p99 1160 p999 3120 us
+   flush 0.0157 s
+## 21:35:44 load always 3000000
+rmain load 3000000 always: 1910334 ops/s, cpu 0.3767 us/op (writer 0.2756), p50 469 p99 1229 p999 2991 us
+   flush 0.0149 s
+## 21:35:46 load always 3000000
+rnew load 3000000 always: 1792824 ops/s, cpu 0.3910 us/op (writer 0.2921), p50 504 p99 1396 p999 2902 us
+   flush 0.0146 s
+## 21:35:48 load always 3000000
+rnosync load 3000000 always: 1806846 ops/s, cpu 0.3764 us/op (writer 0.2772), p50 482 p99 1642 p999 2669 us
+   flush 0.0158 s
+## 21:35:49 load always 3000000
+rlate load 3000000 always: 1771652 ops/s, cpu 0.3967 us/op (writer 0.3013), p50 499 p99 1593 p999 3443 us
+   flush 0.0177 s
+## 21:35:51 load always 3000000
+roff load 3000000 always: 1741247 ops/s, cpu 0.3887 us/op (writer 0.2826), p50 507 p99 1594 p999 3349 us
+   flush 0.0160 s
+## 21:35:53 load always 3000000
+r010 load 3000000 always: 1651824 ops/s, cpu 0.4147 us/op (writer 0.3025), p50 548 p99 1465 p999 3125 us
+   flush 0.0164 s
+## 21:35:55 load always 3000000
+r60e load 3000000 always: 1807967 ops/s, cpu 0.3990 us/op (writer 0.2985), p50 495 p99 1379 p999 3058 us
+   flush 0.0157 s
+## 21:35:57 load always 3000000
+r84e load 3000000 always: 1769791 ops/s, cpu 0.4162 us/op (writer 0.3118), p50 508 p99 1476 p999 3352 us
+   flush 0.0149 s
+## 21:35:59 load always 3000000
+rnew load 3000000 always: 1746058 ops/s, cpu 0.3869 us/op (writer 0.2921), p50 512 p99 1333 p999 2859 us
+   flush 0.0168 s
+## 21:36:01 load always 3000000
+rnosync load 3000000 always: 1861666 ops/s, cpu 0.3716 us/op (writer 0.2717), p50 482 p99 1238 p999 2822 us
+   flush 0.0210 s
+## 21:36:03 load always 3000000
+rlate load 3000000 always: 1727231 ops/s, cpu 0.3873 us/op (writer 0.2899), p50 520 p99 1421 p999 3793 us
+   flush 0.0144 s
+## 21:36:05 load always 3000000
+roff load 3000000 always: 1712521 ops/s, cpu 0.3822 us/op (writer 0.2844), p50 520 p99 1446 p999 3878 us
+   flush 0.0163 s
+## 21:36:06 load always 3000000
+r010 load 3000000 always: 1805245 ops/s, cpu 0.4208 us/op (writer 0.3080), p50 507 p99 1531 p999 3042 us
+   flush 0.0156 s
+## 21:36:08 load always 3000000
+r60e load 3000000 always: 1755818 ops/s, cpu 0.3895 us/op (writer 0.2888), p50 511 p99 1446 p999 2914 us
+   flush 0.0157 s
+## 21:36:10 load always 3000000
+r84e load 3000000 always: 1755211 ops/s, cpu 0.3782 us/op (writer 0.2796), p50 498 p99 1716 p999 3542 us
+   flush 0.0158 s
+## 21:36:12 load always 3000000
+rmain load 3000000 always: 1859583 ops/s, cpu 0.3571 us/op (writer 0.2612), p50 482 p99 1228 p999 3207 us
+   flush 0.0174 s
+## 21:36:14 load always 3000000
+rnosync load 3000000 always: 2026948 ops/s, cpu 0.3405 us/op (writer 0.2484), p50 439 p99 1042 p999 2832 us
+   flush 0.0150 s
+## 21:36:16 load always 3000000
+rlate load 3000000 always: 1709856 ops/s, cpu 0.3938 us/op (writer 0.3003), p50 522 p99 1392 p999 3549 us
+   flush 0.0154 s
+## 21:36:17 load always 3000000
+roff load 3000000 always: 1762423 ops/s, cpu 0.3792 us/op (writer 0.2853), p50 509 p99 1392 p999 2859 us
+   flush 0.0153 s
+## 21:36:19 load always 3000000
+r010 load 3000000 always: 1772511 ops/s, cpu 0.4006 us/op (writer 0.2872), p50 502 p99 1372 p999 3306 us
+   flush 0.0158 s
+## 21:36:21 load always 3000000
+r60e load 3000000 always: 1878006 ops/s, cpu 0.3612 us/op (writer 0.2615), p50 484 p99 1042 p999 2754 us
+   flush 0.0163 s
+## 21:36:23 load always 3000000
+r84e load 3000000 always: 1817852 ops/s, cpu 0.3694 us/op (writer 0.2694), p50 499 p99 1299 p999 2858 us
+   flush 0.0238 s
+## 21:36:25 load always 3000000
+rmain load 3000000 always: 1841896 ops/s, cpu 0.3688 us/op (writer 0.2668), p50 481 p99 1241 p999 3209 us
+   flush 0.0150 s
+## 21:36:27 load always 3000000
+rnew load 3000000 always: 1960945 ops/s, cpu 0.3425 us/op (writer 0.2496), p50 452 p99 1152 p999 3424 us
+   flush 0.0152 s
+## 21:36:28 load always 3000000
+rlate load 3000000 always: 1825893 ops/s, cpu 0.3499 us/op (writer 0.2599), p50 486 p99 1338 p999 2702 us
+   flush 0.0151 s
+## 21:36:30 load always 3000000
+roff load 3000000 always: 1976621 ops/s, cpu 0.3540 us/op (writer 0.2651), p50 442 p99 1379 p999 2862 us
+   flush 0.0159 s
+## 21:36:32 load always 3000000
+r010 load 3000000 always: 1896941 ops/s, cpu 0.3705 us/op (writer 0.2647), p50 473 p99 1120 p999 2844 us
+   flush 0.0205 s
+## 21:36:34 load always 3000000
+r60e load 3000000 always: 1601272 ops/s, cpu 0.4060 us/op (writer 0.3020), p50 547 p99 2033 p999 4289 us
+   flush 0.0222 s
+## 21:36:36 load always 3000000
+r84e load 3000000 always: 1444939 ops/s, cpu 0.4346 us/op (writer 0.3285), p50 581 p99 2655 p999 5298 us
+   flush 0.0200 s
+## 21:36:38 load always 3000000
+rmain load 3000000 always: 1484316 ops/s, cpu 0.4417 us/op (writer 0.3290), p50 584 p99 1882 p999 4435 us
+   flush 0.0198 s
+## 21:36:40 load always 3000000
+rnew load 3000000 always: 1749779 ops/s, cpu 0.3869 us/op (writer 0.2885), p50 500 p99 1650 p999 3811 us
+   flush 0.0153 s
+## 21:36:42 load always 3000000
+rnosync load 3000000 always: 1684248 ops/s, cpu 0.4001 us/op (writer 0.3005), p50 522 p99 1588 p999 3454 us
+   flush 0.0165 s
+## 21:36:44 load always 3000000
+roff load 3000000 always: 1533794 ops/s, cpu 0.4197 us/op (writer 0.3180), p50 575 p99 1893 p999 3912 us
+   flush 0.0163 s
+## 21:36:46 load always 3000000
+r010 load 3000000 always: 1644657 ops/s, cpu 0.4014 us/op (writer 0.2904), p50 540 p99 1428 p999 3925 us
+   flush 0.0152 s
+## 21:36:48 load always 3000000
+r60e load 3000000 always: 1838530 ops/s, cpu 0.3990 us/op (writer 0.2970), p50 492 p99 1371 p999 2959 us
+   flush 0.0238 s
+## 21:36:50 load always 3000000
+r84e load 3000000 always: 1758415 ops/s, cpu 0.3771 us/op (writer 0.2778), p50 494 p99 1670 p999 4350 us
+   flush 0.0154 s
+## 21:36:52 load always 3000000
+rmain load 3000000 always: 1887858 ops/s, cpu 0.3501 us/op (writer 0.2560), p50 473 p99 1278 p999 3013 us
+   flush 0.0155 s
+## 21:36:54 load always 3000000
+rnew load 3000000 always: 2033588 ops/s, cpu 0.3407 us/op (writer 0.2490), p50 433 p99 1201 p999 2770 us
+   flush 0.0167 s
+## 21:36:55 load always 3000000
+rnosync load 3000000 always: 1880367 ops/s, cpu 0.3599 us/op (writer 0.2623), p50 468 p99 1294 p999 2729 us
+   flush 0.0159 s
+## 21:36:57 load always 3000000
+rlate load 3000000 always: 1837340 ops/s, cpu 0.3699 us/op (writer 0.2741), p50 476 p99 1408 p999 2861 us
+   flush 0.0179 s
+## 21:36:59 load always 3000000
+r010 load 3000000 always: 1951329 ops/s, cpu 0.3675 us/op (writer 0.2615), p50 453 p99 1217 p999 2670 us
+   flush 0.0208 s
+## 21:37:01 load always 3000000
+r60e load 3000000 always: 1753350 ops/s, cpu 0.3689 us/op (writer 0.2692), p50 507 p99 1361 p999 3089 us
+   flush 0.0155 s
+## 21:37:03 load always 3000000
+r84e load 3000000 always: 1927209 ops/s, cpu 0.3626 us/op (writer 0.2648), p50 455 p99 1533 p999 2845 us
+   flush 0.0165 s
+## 21:37:04 load always 3000000
+rmain load 3000000 always: 1663574 ops/s, cpu 0.3960 us/op (writer 0.2935), p50 534 p99 1673 p999 3098 us
+   flush 0.0147 s
+## 21:37:06 load always 3000000
+rnew load 3000000 always: 1807397 ops/s, cpu 0.3739 us/op (writer 0.2775), p50 484 p99 1427 p999 2846 us
+   flush 0.0152 s
+## 21:37:08 load always 3000000
+rnosync load 3000000 always: 1832172 ops/s, cpu 0.3555 us/op (writer 0.2588), p50 487 p99 1280 p999 2898 us
+   flush 0.0166 s
+## 21:37:10 load always 3000000
+rlate load 3000000 always: 2003752 ops/s, cpu 0.3486 us/op (writer 0.2550), p50 448 p99 1153 p999 2881 us
+   flush 0.0170 s
+## 21:37:12 load always 3000000
+roff load 3000000 always: 1793147 ops/s, cpu 0.3665 us/op (writer 0.2719), p50 489 p99 1594 p999 2880 us
+   flush 0.0160 s
+## 21:37:14 load always 3000000
+r60e load 3000000 always: 1992665 ops/s, cpu 0.3392 us/op (writer 0.2450), p50 452 p99 1062 p999 3052 us
+   flush 0.0153 s
+## 21:37:15 load always 3000000
+r84e load 3000000 always: 1951236 ops/s, cpu 0.3473 us/op (writer 0.2529), p50 459 p99 1237 p999 2828 us
+   flush 0.0156 s
+## 21:37:17 load always 3000000
+rmain load 3000000 always: 1920024 ops/s, cpu 0.3694 us/op (writer 0.2687), p50 464 p99 1313 p999 3224 us
+   flush 0.0161 s
+## 21:37:19 load always 3000000
+rnew load 3000000 always: 1971232 ops/s, cpu 0.3474 us/op (writer 0.2535), p50 446 p99 1289 p999 2706 us
+   flush 0.0154 s
+## 21:37:21 load always 3000000
+rnosync load 3000000 always: 1878144 ops/s, cpu 0.3664 us/op (writer 0.2674), p50 474 p99 1266 p999 2532 us
+   flush 0.0158 s
+## 21:37:22 load always 3000000
+rlate load 3000000 always: 1813710 ops/s, cpu 0.3664 us/op (writer 0.2726), p50 486 p99 1235 p999 2917 us
+   flush 0.0155 s
+## 21:37:24 load always 3000000
+roff load 3000000 always: 1752400 ops/s, cpu 0.3653 us/op (writer 0.2720), p50 506 p99 1430 p999 3323 us
+   flush 0.0159 s
+## 21:37:26 load always 3000000
+r010 load 3000000 always: 2044939 ops/s, cpu 0.3440 us/op (writer 0.2389), p50 433 p99 1038 p999 2927 us
+   flush 0.0153 s
+## 21:37:28 burst always 3000000 0 16
+r010 always 3000000 first 32M/s burst med 30.2 ms mean 33.2 cpu 1.41 (w 0.46) commit p50 632 p90 1252 p99 14254 worst 5.7 ms scan 37M/s | 30 42 30 28 35 22 24 58 32 31 24 34 26 26 28 61
+   by commit, median/mean us: 959/956 867/826 723/767 673/765 596/640 615/750 593/597 622/1032 597/790 644/875 618/1827 695/841 534/579 596/975 576/605 656/1126 632/774 723/990 620/633 680/702 622/784 644/860 595/746 736/935 593/1729 594/636 556/602 621/760 698/791 5417/6833
+## 21:37:34 burst always 3000000 0 16
+r60e always 3000000 first 43M/s burst med 33.7 ms mean 37.8 cpu 1.61 (w 0.51) commit p50 649 p90 1453 p99 17273 worst 6.8 ms scan 37M/s | 36 39 29 35 26 23 37 97 32 34 26 38 28 28 31 66
+   by commit, median/mean us: 866/943 697/756 696/745 678/706 644/762 663/867 622/666 591/650 621/653 677/663 681/1899 679/1018 609/1086 600/940 649/696 594/701 655/730 672/1189 581/914 653/931 665/1129 634/912 620/673 640/1365 666/3725 738/931 644/648 637/670 735/1084 6094/7593
+## 21:37:39 burst always 3000000 0 16
+r84e always 3000000 first 38M/s burst med 34.6 ms mean 34.4 cpu 1.62 (w 0.54) commit p50 706 p90 1604 p99 7162 worst 4.6 ms scan 32M/s | 35 36 37 25 43 26 22 46 30 28 37 36 28 28 30 64
+   by commit, median/mean us: 911/1299 808/920 733/761 707/746 762/769 730/729 687/708 662/746 628/1091 650/786 614/645 678/2539 668/740 708/757 665/1291 679/704 707/753 643/666 792/1002 743/969 739/1319 737/847 725/965 753/1236 805/2560 824/906 672/774 662/853 834/1139 3253/3397
+## 21:37:45 burst always 3000000 0 16
+rmain always 3000000 first 41M/s burst med 27.0 ms mean 31.5 cpu 1.34 (w 0.48) commit p50 689 p90 1262 p99 10258 worst 3.9 ms scan 35M/s | 39 43 27 35 26 26 25 46 26 29 25 35 24 25 24 48
+   by commit, median/mean us: 1039/1116 846/836 758/850 755/762 710/711 702/771 660/708 666/729 703/713 705/664 704/1684 655/1119 676/712 665/679 645/670 669/725 680/1038 673/746 727/816 702/743 687/983 714/791 639/718 630/2111 699/843 676/760 663/788 680/721 636/928 3281/4582
+## 21:37:52 burst always 3000000 0 16
+rnew always 3000000 first 43M/s burst med 29.5 ms mean 33.3 cpu 1.35 (w 0.48) commit p50 641 p90 1517 p99 9665 worst 4.1 ms scan 35M/s | 30 60 31 23 32 21 24 61 26 31 27 36 25 28 25 53
+   by commit, median/mean us: 853/887 696/719 739/720 662/857 670/692 630/651 594/614 625/670 652/1311 610/636 611/2048 661/881 722/1357 631/654 664/935 614/758 676/835 588/630 668/845 699/831 679/950 637/1612 601/1096 646/784 677/2215 591/1190 604/1483 624/695 627/1021 3416/3248
+## 21:37:58 burst always 3000000 0 16
+r60e always 3000000 first 46M/s burst med 35.4 ms mean 37.6 cpu 1.59 (w 0.49) commit p50 698 p90 1355 p99 15809 worst 5.4 ms scan 36M/s | 32 37 31 38 30 24 26 78 35 35 28 42 27 27 50 60
+   by commit, median/mean us: 1063/1039 813/819 739/768 691/781 648/711 677/732 676/676 715/1535 659/1013 645/674 657/1727 700/958 698/1356 656/716 678/931 613/855 637/761 640/789 603/1155 705/932 663/786 665/801 664/856 781/931 853/2421 860/874 801/765 747/966 790/1248 5203/7465
+## 21:38:04 burst always 3000000 0 16
+r84e always 3000000 first 42M/s burst med 32.4 ms mean 34.0 cpu 1.58 (w 0.49) commit p50 669 p90 1518 p99 8681 worst 5.4 ms scan 35M/s | 35 39 35 45 26 27 40 48 25 30 26 32 25 28 29 54
+   by commit, median/mean us: 998/1046 741/754 623/681 669/684 644/649 594/667 647/654 595/640 545/664 596/568 644/743 689/2242 683/1150 601/865 672/1854 650/850 683/776 630/651 684/774 669/844 722/1604 614/814 975/2376 773/1402 730/762 766/807 709/922 616/688 779/1092 3623/4306
+## 21:38:10 burst always 3000000 0 16
+rmain always 3000000 first 43M/s burst med 29.6 ms mean 30.4 cpu 1.36 (w 0.42) commit p50 602 p90 1137 p99 6305 worst 4.0 ms scan 35M/s | 28 34 30 23 30 20 25 46 24 30 23 33 23 24 41 54
+   by commit, median/mean us: 950/989 773/779 721/746 678/736 636/648 614/669 598/598 569/641 609/1137 592/661 575/960 602/2342 595/585 582/811 607/1188 571/796 553/593 581/564 557/751 705/926 610/591 569/578 652/1044 613/1889 588/632 515/584 578/844 546/624 624/796 3448/4272
+## 21:38:16 burst always 3000000 0 16
+rnew always 3000000 first 43M/s burst med 27.5 ms mean 33.1 cpu 1.44 (w 0.46) commit p50 649 p90 1234 p99 5404 worst 3.9 ms scan 36M/s | 34 40 32 23 33 22 24 55 22 26 25 32 22 25 27 87
+   by commit, median/mean us: 1031/1018 701/797 663/748 699/713 630/657 632/647 624/584 640/785 727/1097 651/936 652/2285 626/2984 639/617 614/607 631/748 640/840 670/1137 657/916 775/1069 666/665 682/966 638/687 659/805 620/2284 636/791 580/614 671/1170 600/621 665/828 3358/2968
+## 21:38:22 burst always 3000000 0 16
+r010 always 3000000 first 43M/s burst med 31.2 ms mean 35.7 cpu 1.52 (w 0.49) commit p50 647 p90 1559 p99 16092 worst 6.9 ms scan 36M/s | 28 44 31 39 23 30 23 58 28 33 26 37 29 28 50 63
+   by commit, median/mean us: 913/908 825/802 666/759 627/661 654/641 598/658 555/588 629/695 630/621 628/673 605/1730 670/1149 628/1099 708/773 693/874 610/863 655/1085 664/1075 634/645 695/806 661/746 600/685 567/814 584/835 647/2507 594/1006 631/626 638/845 680/836 6090/8207
+## 21:38:28 burst always 3000000 0 16
+r84e always 3000000 first 43M/s burst med 25.7 ms mean 29.7 cpu 1.26 (w 0.43) commit p50 598 p90 1330 p99 6790 worst 3.7 ms scan 38M/s | 29 33 30 22 32 21 25 60 23 26 23 32 22 23 25 52
+   by commit, median/mean us: 905/924 760/768 660/671 608/636 594/603 590/665 580/715 597/718 584/1015 624/938 565/1838 599/1119 564/820 556/552 565/1212 578/656 585/621 585/593 592/717 692/1217 588/593 575/584 613/2822 685/793 628/683 555/714 514/711 585/721 675/839 3183/2828
+## 21:38:34 burst always 3000000 0 16
+rmain always 3000000 first 43M/s burst med 31.8 ms mean 29.6 cpu 1.43 (w 0.43) commit p50 551 p90 1313 p99 10088 worst 5.4 ms scan 37M/s | 34 35 32 22 23 34 19 42 22 33 21 33 23 22 24 56
+   by commit, median/mean us: 782/776 713/721 647/625 627/627 590/590 569/657 551/534 583/595 524/539 531/533 512/493 591/2450 549/554 541/539 578/927 548/634 604/1085 582/746 582/725 550/799 510/744 506/535 529/726 479/890 514/1932 514/878 526/811 529/798 555/744 3752/4986
+## 21:38:40 burst always 3000000 0 16
+rnew always 3000000 first 38M/s burst med 32.2 ms mean 35.4 cpu 1.55 (w 0.50) commit p50 666 p90 1944 p99 9835 worst 4.2 ms scan 34M/s | 39 38 34 28 34 23 24 55 25 29 53 32 28 27 24 74
+   by commit, median/mean us: 1044/1188 792/847 695/929 720/831 633/769 654/689 721/742 720/850 736/1184 685/863 702/1005 599/2330 637/1328 606/781 629/712 637/749 798/1061 625/773 723/984 675/870 690/974 616/1215 642/968 627/2358 675/780 650/1441 621/683 618/826 734/904 3567/4174
+## 21:38:46 burst always 3000000 0 16
+r010 always 3000000 first 44M/s burst med 35.2 ms mean 37.0 cpu 1.69 (w 0.54) commit p50 702 p90 1668 p99 15741 worst 6.5 ms scan 35M/s | 34 37 37 25 35 35 23 56 31 35 27 43 29 31 49 67
+   by commit, median/mean us: 949/972 869/831 710/763 732/766 704/740 673/901 634/651 637/641 677/842 681/714 604/630 639/2278 600/671 643/874 802/1216 696/1316 702/1069 733/1149 742/723 689/802 685/656 685/841 733/1101 772/923 711/2014 731/1107 805/737 725/1010 735/859 5789/7701
+## 21:38:52 burst always 3000000 0 16
+r60e always 3000000 first 43M/s burst med 33.7 ms mean 36.2 cpu 1.55 (w 0.50) commit p50 683 p90 1332 p99 16407 worst 5.6 ms scan 36M/s | 34 40 42 26 34 21 25 70 28 32 26 38 26 25 50 61
+   by commit, median/mean us: 981/1047 745/764 776/741 697/761 691/661 662/726 596/623 713/939 648/908 726/825 659/1776 739/1309 672/860 684/1042 668/736 711/924 647/742 681/859 751/811 764/1003 747/867 645/728 677/732 636/741 639/2070 605/640 678/684 684/895 612/1024 5562/8223
+## 21:38:58 burst always 3000000 0 16
+rmain always 3000000 first 43M/s burst med 27.8 ms mean 35.2 cpu 1.39 (w 0.50) commit p50 690 p90 1456 p99 7905 worst 3.7 ms scan 35M/s | 35 40 27 38 28 25 27 64 24 28 26 30 23 27 26 93
+   by commit, median/mean us: 986/991 688/783 725/748 756/729 731/696 611/723 656/655 617/1433 638/2296 655/2810 683/721 725/797 675/1136 622/808 671/1238 654/681 747/858 846/961 707/840 692/1241 694/734 744/841 705/2121 774/836 657/673 621/1382 697/852 732/1165 722/888 3152/2981
+## 21:39:04 burst always 3000000 0 16
+rnew always 3000000 first 44M/s burst med 31.4 ms mean 39.3 cpu 1.48 (w 0.48) commit p50 681 p90 1511 p99 18941 worst 4.0 ms scan 35M/s | 62 37 42 26 35 23 21 45 53 28 24 31 23 24 27 129
+   by commit, median/mean us: 1035/1455 748/852 687/716 657/1005 755/767 641/707 616/622 625/1035 663/1077 611/1247 732/1038 743/2753 622/2636 692/1530 650/800 626/2046 649/716 626/783 683/1249 688/794 670/712 747/2226 694/2429 714/1778 701/714 728/875 646/752 613/815 632/745 2959/2970
+## 21:39:10 burst always 3000000 0 16
+r010 always 3000000 first 43M/s burst med 29.7 ms mean 34.6 cpu 1.54 (w 0.53) commit p50 687 p90 1165 p99 15668 worst 5.8 ms scan 35M/s | 26 44 29 39 24 23 26 56 28 32 26 38 29 31 30 74
+   by commit, median/mean us: 959/947 803/819 760/792 745/746 626/656 627/712 687/683 699/723 643/692 646/1614 642/704 649/1987 624/642 620/621 685/817 674/1074 774/805 642/770 748/1072 741/881 687/814 630/726 657/1991 733/759 666/952 671/630 677/805 661/701 736/798 5781/7121
+## 21:39:16 burst always 3000000 0 16
+r60e always 3000000 first 43M/s burst med 30.8 ms mean 33.7 cpu 1.48 (w 0.46) commit p50 600 p90 1472 p99 9826 worst 6.3 ms scan 36M/s | 29 37 36 26 31 22 23 56 31 38 25 41 28 29 26 61
+   by commit, median/mean us: 918/1025 721/717 602/633 617/639 580/555 547/646 623/605 607/769 568/968 552/735 617/1584 641/1614 535/583 565/560 653/1355 583/830 565/573 535/545 682/730 638/1922 604/819 612/603 680/964 572/1761 587/690 563/762 611/784 631/885 604/964 5567/6456
+## 21:39:22 burst always 3000000 0 16
+r84e always 3000000 first 41M/s burst med 27.3 ms mean 33.2 cpu 1.35 (w 0.48) commit p50 667 p90 1194 p99 9401 worst 4.2 ms scan 35M/s | 37 49 36 23 25 37 26 51 25 26 23 32 22 27 25 67
+   by commit, median/mean us: 1020/1031 827/838 811/801 728/758 699/663 639/742 716/695 665/647 678/652 633/705 619/619 695/2555 664/1494 660/669 635/657 592/740 648/693 639/1112 607/1312 610/799 685/936 673/736 644/712 621/2495 679/709 667/902 618/667 640/1034 711/1228 3176/4180
+## 21:39:28 burst always 3000000 0 16
+rnew always 3000000 first 40M/s burst med 30.9 ms mean 34.8 cpu 1.49 (w 0.52) commit p50 700 p90 1661 p99 6580 worst 4.5 ms scan 34M/s | 38 31 35 25 30 25 33 51 30 31 24 34 25 31 26 88
+   by commit, median/mean us: 972/934 884/898 815/794 732/780 716/701 654/718 608/635 677/831 658/1018 700/1024 700/2447 711/2884 669/688 652/893 629/754 627/1134 715/836 733/1011 1058/1188 680/860 628/745 642/997 680/2079 756/775 673/784 670/819 769/989 694/756 666/843 3335/3289
+## 21:39:34 burst always 3000000 0 16
+r010 always 3000000 first 43M/s burst med 33.2 ms mean 37.4 cpu 1.53 (w 0.55) commit p50 688 p90 1227 p99 21370 worst 5.6 ms scan 36M/s | 27 37 33 25 33 21 25 74 30 33 26 41 25 29 54 85
+   by commit, median/mean us: 1007/1010 815/813 800/817 719/731 659/655 680/732 663/690 789/771 698/1135 678/967 679/2295 670/1296 677/851 707/745 628/984 705/866 723/784 628/648 653/703 662/967 660/889 651/743 758/786 679/699 688/2265 610/1077 713/712 674/680 684/1162 5418/8400
+## 21:39:40 burst always 3000000 0 16
+r60e always 3000000 first 31M/s burst med 34.3 ms mean 39.9 cpu 1.55 (w 0.51) commit p50 657 p90 1671 p99 18049 worst 7.1 ms scan 37M/s | 33 34 41 28 33 23 22 72 43 32 25 36 57 29 63 65
+   by commit, median/mean us: 949/2083 761/1401 698/735 666/692 669/663 656/2937 625/652 613/681 672/1049 588/1012 646/974 609/1813 590/922 667/2171 611/778 604/589 637/634 603/694 697/1187 780/2310 670/641 646/864 646/830 613/688 638/623 673/790 541/620 629/887 621/2306 5092/6140
+## 21:39:46 burst always 3000000 0 16
+r84e always 3000000 first 40M/s burst med 27.1 ms mean 31.4 cpu 1.31 (w 0.45) commit p50 613 p90 1179 p99 8717 worst 4.8 ms scan 35M/s | 39 36 26 33 23 27 38 42 24 26 21 32 23 23 24 64
+   by commit, median/mean us: 1082/1055 734/776 704/715 613/669 683/669 627/659 573/584 581/589 577/605 574/593 633/654 657/2164 625/1552 621/626 562/559 592/763 574/618 596/1225 558/1203 706/795 609/743 605/720 535/606 735/2374 625/869 569/1018 584/628 640/1105 678/916 3164/3872
+## 21:39:52 burst always 3000000 0 16
+rmain always 3000000 first 44M/s burst med 27.6 ms mean 30.6 cpu 1.35 (w 0.47) commit p50 611 p90 1222 p99 6970 worst 4.1 ms scan 36M/s | 33 29 31 22 32 23 24 50 24 28 25 33 24 22 24 65
+   by commit, median/mean us: 875/865 708/713 646/665 577/599 679/658 580/655 599/581 550/574 562/950 588/912 619/2480 599/767 674/1181 585/730 589/600 614/654 673/780 607/703 611/775 594/1299 696/1070 599/2062 562/690 583/616 757/1081 619/606 559/615 577/645 712/1006 3380/3609
+## 21:39:58 load always 1000000
+r010 load 1000000 always: 2082807 ops/s, cpu 0.3227 us/op (writer 0.2433), p50 437 p99 863 p999 3045 us
+   flush 0.0130 s
+## 21:39:58 load always 1000000
+rmain load 1000000 always: 1966758 ops/s, cpu 0.3442 us/op (writer 0.2535), p50 465 p99 1108 p999 2653 us
+   flush 0.0134 s
+## 21:39:59 load always 1000000
+rnew load 1000000 always: 2117946 ops/s, cpu 0.3400 us/op (writer 0.2530), p50 412 p99 1109 p999 2689 us
+   flush 0.0122 s
+## 21:40:00 load always 1000000
+rmain load 1000000 always: 1983503 ops/s, cpu 0.3422 us/op (writer 0.2623), p50 461 p99 1047 p999 2761 us
+   flush 0.0129 s
+## 21:40:00 load always 1000000
+rnew load 1000000 always: 1925329 ops/s, cpu 0.3429 us/op (writer 0.2469), p50 461 p99 1267 p999 2823 us
+   flush 0.0144 s
+## 21:40:01 load always 1000000
+r010 load 1000000 always: 2122565 ops/s, cpu 0.3056 us/op (writer 0.2256), p50 428 p99 929 p999 2585 us
+   flush 0.0123 s
+## 21:40:01 load always 1000000
+rnew load 1000000 always: 2046941 ops/s, cpu 0.3196 us/op (writer 0.2425), p50 440 p99 998 p999 2744 us
+   flush 0.0119 s
+## 21:40:02 load always 1000000
+r010 load 1000000 always: 2128284 ops/s, cpu 0.3040 us/op (writer 0.2178), p50 426 p99 910 p999 2532 us
+   flush 0.0144 s
+## 21:40:02 load always 1000000
+rmain load 1000000 always: 2237419 ops/s, cpu 0.2898 us/op (writer 0.2134), p50 405 p99 953 p999 2924 us
+   flush 0.0119 s
+## 21:40:03 load always 1000000
+r010 load 1000000 always: 2321763 ops/s, cpu 0.2818 us/op (writer 0.2036), p50 394 p99 721 p999 2412 us
+   flush 0.0126 s
+## 21:40:03 load always 1000000
+rmain load 1000000 always: 2115553 ops/s, cpu 0.3109 us/op (writer 0.2247), p50 429 p99 1035 p999 2237 us
+   flush 0.0130 s
+## 21:40:04 load always 1000000
+rnew load 1000000 always: 2079415 ops/s, cpu 0.3135 us/op (writer 0.2353), p50 440 p99 978 p999 2358 us
+   flush 0.0117 s
+## 21:40:05 load always 1000000
+rmain load 1000000 always: 2298162 ops/s, cpu 0.2907 us/op (writer 0.2181), p50 396 p99 981 p999 2187 us
+   flush 0.0127 s
+## 21:40:05 load always 1000000
+rnew load 1000000 always: 2008051 ops/s, cpu 0.3104 us/op (writer 0.2312), p50 457 p99 1029 p999 2676 us
+   flush 0.0145 s
+## 21:40:06 load always 1000000
+r010 load 1000000 always: 2274196 ops/s, cpu 0.2887 us/op (writer 0.2147), p50 400 p99 841 p999 2947 us
+   flush 0.0120 s
+## 21:40:06 load always 1000000
+rnew load 1000000 always: 2234170 ops/s, cpu 0.2937 us/op (writer 0.2185), p50 400 p99 1009 p999 2855 us
+   flush 0.0126 s
+## 21:40:07 load always 1000000
+r010 load 1000000 always: 2413595 ops/s, cpu 0.2940 us/op (writer 0.2192), p50 376 p99 711 p999 2201 us
+   flush 0.0125 s
+## 21:40:07 load always 1000000
+rmain load 1000000 always: 2196248 ops/s, cpu 0.2970 us/op (writer 0.2211), p50 407 p99 1017 p999 2919 us
+   flush 0.0123 s
+## 21:40:08 load always 1000000
+r010 load 1000000 always: 2151994 ops/s, cpu 0.2945 us/op (writer 0.2122), p50 423 p99 860 p999 2602 us
+   flush 0.0127 s
+## 21:40:08 load always 1000000
+rmain load 1000000 always: 2210400 ops/s, cpu 0.2965 us/op (writer 0.2217), p50 407 p99 977 p999 2362 us
+   flush 0.0119 s
+## 21:40:09 load always 1000000
+rnew load 1000000 always: 2029679 ops/s, cpu 0.3281 us/op (writer 0.2470), p50 435 p99 1156 p999 3198 us
+   flush 0.0130 s
+## 21:40:09 load always 1000000
+rmain load 1000000 always: 1912671 ops/s, cpu 0.3382 us/op (writer 0.2478), p50 470 p99 1114 p999 2697 us
+   flush 0.0135 s
+## 21:40:10 load always 1000000
+rnew load 1000000 always: 2109519 ops/s, cpu 0.3095 us/op (writer 0.2308), p50 425 p99 983 p999 3011 us
+   flush 0.0123 s
+## 21:40:11 load always 1000000
+r010 load 1000000 always: 2063146 ops/s, cpu 0.3173 us/op (writer 0.2308), p50 439 p99 986 p999 2966 us
+   flush 0.0128 s
+## 21:40:11 absent none 1000000 5000000 2
+r010 load 1000000 none: 6927583 ops/s, cpu 0.2123 us/op (writer 0.1443), p50 113 p99 275 p999 758 us
+   flush 0.0149 s
+   absent 84.7 ns a get (17.6 of them the key's), 0 bytes 0
+   absent 84.2 ns a get (17.7 of them the key's), 0 bytes 0
+   there 327.0 ns a get (17.7 of them the key's), 500000000 bytes 0
+   there 313.7 ns a get (17.7 of them the key's), 500000000 bytes 0
+## 21:40:16 absent none 1000000 5000000 2
+rmain load 1000000 none: 6239888 ops/s, cpu 0.2510 us/op (writer 0.1601), p50 128 p99 317 p999 948 us
+   flush 0.0139 s
+   absent 86.0 ns a get (17.7 of them the key's), 0 bytes 0
+   absent 84.0 ns a get (17.8 of them the key's), 0 bytes 0
+   there 317.2 ns a get (17.7 of them the key's), 500000000 bytes 0
+   there 314.9 ns a get (18.4 of them the key's), 500000000 bytes 0
+## 21:40:21 absent none 1000000 5000000 2
+rnew load 1000000 none: 5526580 ops/s, cpu 0.2756 us/op (writer 0.1805), p50 144 p99 498 p999 2327 us
+   flush 0.0148 s
+   absent 83.3 ns a get (17.7 of them the key's), 0 bytes 0
+   absent 83.7 ns a get (17.7 of them the key's), 0 bytes 0
+   there 314.8 ns a get (17.7 of them the key's), 500000000 bytes 0
+   there 313.6 ns a get (17.7 of them the key's), 500000000 bytes 0
+## 21:40:26 absent none 1000000 5000000 2
+rmain load 1000000 none: 6554904 ops/s, cpu 0.2376 us/op (writer 0.1522), p50 122 p99 315 p999 697 us
+   flush 0.0144 s
+   absent 80.0 ns a get (17.7 of them the key's), 0 bytes 0
+   absent 81.3 ns a get (17.8 of them the key's), 0 bytes 0
+   there 325.5 ns a get (17.7 of them the key's), 500000000 bytes 0
+   there 345.9 ns a get (17.9 of them the key's), 500000000 bytes 0
+## 21:40:31 absent none 1000000 5000000 2
+rnew load 1000000 none: 5761561 ops/s, cpu 0.2626 us/op (writer 0.1732), p50 142 p99 358 p999 801 us
+   flush 0.0142 s
+   absent 86.3 ns a get (17.7 of them the key's), 0 bytes 0
+   absent 91.0 ns a get (17.7 of them the key's), 0 bytes 0
+   there 326.7 ns a get (18.4 of them the key's), 500000000 bytes 0
+   there 337.8 ns a get (21.4 of them the key's), 500000000 bytes 0
+## 21:40:36 absent none 1000000 5000000 2
+r010 load 1000000 none: 6201100 ops/s, cpu 0.2322 us/op (writer 0.1586), p50 129 p99 328 p999 2013 us
+   flush 0.0135 s
+   absent 80.8 ns a get (17.7 of them the key's), 0 bytes 0
+   absent 83.3 ns a get (17.7 of them the key's), 0 bytes 0
+   there 336.1 ns a get (17.6 of them the key's), 500000000 bytes 0
+   there 346.7 ns a get (17.8 of them the key's), 500000000 bytes 0
+## 21:40:42 absent none 1000000 5000000 2
+rnew load 1000000 none: 5613068 ops/s, cpu 0.2708 us/op (writer 0.1779), p50 142 p99 346 p999 675 us
+   flush 0.0137 s
+   absent 89.3 ns a get (17.8 of them the key's), 0 bytes 0
+   absent 95.1 ns a get (17.7 of them the key's), 0 bytes 0
+   there 374.3 ns a get (17.8 of them the key's), 500000000 bytes 0
+   there 523.6 ns a get (18.4 of them the key's), 500000000 bytes 0
+## 21:40:48 absent none 1000000 5000000 2
+r010 load 1000000 none: 4846042 ops/s, cpu 0.2936 us/op (writer 0.2055), p50 175 p99 359 p999 745 us
+   flush 0.0141 s
+   absent 101.1 ns a get (17.9 of them the key's), 0 bytes 0
+   absent 87.7 ns a get (18.0 of them the key's), 0 bytes 0
+   there 366.2 ns a get (17.8 of them the key's), 500000000 bytes 0
+   there 352.0 ns a get (22.9 of them the key's), 500000000 bytes 0
+## 21:40:54 absent none 1000000 5000000 2
+rmain load 1000000 none: 5179421 ops/s, cpu 0.2778 us/op (writer 0.1922), p50 174 p99 364 p999 970 us
+   flush 0.0151 s
+   absent 104.1 ns a get (22.2 of them the key's), 0 bytes 0
+   absent 105.6 ns a get (23.6 of them the key's), 0 bytes 0
+   there 376.9 ns a get (23.7 of them the key's), 500000000 bytes 0
+   there 368.6 ns a get (23.7 of them the key's), 500000000 bytes 0
+## 21:41:00 absent none 1000000 5000000 2
+r010 load 1000000 none: 5523398 ops/s, cpu 0.2617 us/op (writer 0.1802), p50 151 p99 431 p999 692 us
+   flush 0.0162 s
+   absent 85.9 ns a get (17.8 of them the key's), 0 bytes 0
+   absent 102.1 ns a get (24.0 of them the key's), 0 bytes 0
+   there 399.5 ns a get (24.0 of them the key's), 500000000 bytes 0
+   there 370.1 ns a get (17.9 of them the key's), 500000000 bytes 0
+## 21:41:05 absent none 1000000 5000000 2
+rmain load 1000000 none: 5528278 ops/s, cpu 0.2749 us/op (writer 0.1793), p50 146 p99 369 p999 763 us
+   flush 0.0134 s
+   absent 88.7 ns a get (18.0 of them the key's), 0 bytes 0
+   absent 82.6 ns a get (17.7 of them the key's), 0 bytes 0
+   there 328.5 ns a get (17.7 of them the key's), 500000000 bytes 0
+   there 338.2 ns a get (17.8 of them the key's), 500000000 bytes 0
+## 21:41:11 absent none 1000000 5000000 2
+rnew load 1000000 none: 5242771 ops/s, cpu 0.2887 us/op (writer 0.1885), p50 165 p99 371 p999 1498 us
+   flush 0.0141 s
+   absent 90.4 ns a get (20.0 of them the key's), 0 bytes 0
+   absent 113.5 ns a get (18.1 of them the key's), 0 bytes 0
+   there 355.9 ns a get (24.0 of them the key's), 500000000 bytes 0
+   there 520.3 ns a get (17.8 of them the key's), 500000000 bytes 0
+## 21:41:17 absent none 1000000 5000000 2
+rmain load 1000000 none: 5684145 ops/s, cpu 0.2494 us/op (writer 0.1755), p50 156 p99 314 p999 1080 us
+   flush 0.0159 s
+   absent 84.0 ns a get (17.7 of them the key's), 0 bytes 0
+   absent 84.5 ns a get (17.7 of them the key's), 0 bytes 0
+   there 340.6 ns a get (17.9 of them the key's), 500000000 bytes 0
+   there 418.4 ns a get (17.8 of them the key's), 500000000 bytes 0
+## 21:41:23 absent none 1000000 5000000 2
+rnew load 1000000 none: 6272796 ops/s, cpu 0.2399 us/op (writer 0.1587), p50 129 p99 343 p999 747 us
+   flush 0.0143 s
+   absent 95.2 ns a get (17.8 of them the key's), 0 bytes 0
+   absent 113.3 ns a get (24.5 of them the key's), 0 bytes 0
+   there 404.0 ns a get (23.0 of them the key's), 500000000 bytes 0
+   there 362.6 ns a get (22.9 of them the key's), 500000000 bytes 0
+## 21:41:29 absent none 1000000 5000000 2
+r010 load 1000000 none: 6265833 ops/s, cpu 0.2355 us/op (writer 0.1577), p50 130 p99 379 p999 871 us
+   flush 0.0141 s
+   absent 87.6 ns a get (17.8 of them the key's), 0 bytes 0
+   absent 83.0 ns a get (17.7 of them the key's), 0 bytes 0
+   there 424.5 ns a get (17.7 of them the key's), 500000000 bytes 0
+   there 394.3 ns a get (17.8 of them the key's), 500000000 bytes 0
+## 21:41:35 absent none 1000000 5000000 2
+rnew load 1000000 none: 4784643 ops/s, cpu 0.3065 us/op (writer 0.2086), p50 168 p99 444 p999 994 us
+   flush 0.0180 s
+   absent 90.1 ns a get (18.0 of them the key's), 0 bytes 0
+   absent 85.7 ns a get (17.8 of them the key's), 0 bytes 0
+   there 401.0 ns a get (17.7 of them the key's), 500000000 bytes 0
+   there 395.8 ns a get (17.7 of them the key's), 500000000 bytes 0
+## 21:41:41 absent none 1000000 5000000 2
+r010 load 1000000 none: 5703430 ops/s, cpu 0.2618 us/op (writer 0.1751), p50 145 p99 359 p999 680 us
+   flush 0.0150 s
+   absent 114.5 ns a get (18.5 of them the key's), 0 bytes 0
+   absent 107.7 ns a get (25.7 of them the key's), 0 bytes 0
+   there 351.9 ns a get (22.7 of them the key's), 500000000 bytes 0
+   there 388.0 ns a get (20.7 of them the key's), 500000000 bytes 0
+## 21:41:47 absent none 1000000 5000000 2
+rmain load 1000000 none: 5284424 ops/s, cpu 0.2652 us/op (writer 0.1880), p50 161 p99 387 p999 1168 us
+   flush 0.0175 s
+   absent 98.1 ns a get (17.7 of them the key's), 0 bytes 0
+   absent 161.9 ns a get (19.5 of them the key's), 0 bytes 0
+   there 530.6 ns a get (21.0 of them the key's), 500000000 bytes 0
+   there 458.6 ns a get (20.7 of them the key's), 500000000 bytes 0
+## 21:41:54 absent none 3000000 5000000 2
+r010 load 3000000 none: 4418766 ops/s, cpu 0.3219 us/op (writer 0.2244), p50 198 p99 433 p999 837 us
+   flush 0.0150 s
+   absent 189.5 ns a get (17.9 of them the key's), 0 bytes 0
+   absent 221.4 ns a get (17.7 of them the key's), 0 bytes 0
+   there 604.0 ns a get (23.5 of them the key's), 500000000 bytes 0
+   there 607.1 ns a get (21.6 of them the key's), 500000000 bytes 0
+## 21:42:04 absent none 3000000 5000000 2
+rmain load 3000000 none: 5606914 ops/s, cpu 0.2717 us/op (writer 0.1744), p50 148 p99 436 p999 1659 us
+   flush 0.0151 s
+   absent 175.0 ns a get (17.7 of them the key's), 0 bytes 0
+   absent 257.7 ns a get (17.7 of them the key's), 0 bytes 0
+   there 588.8 ns a get (18.6 of them the key's), 500000000 bytes 0
+   there 567.2 ns a get (20.1 of them the key's), 500000000 bytes 0
+## 21:42:13 absent none 3000000 5000000 2
+rnew load 3000000 none: 5768219 ops/s, cpu 0.2658 us/op (writer 0.1720), p50 151 p99 361 p999 896 us
+   flush 0.0201 s
+   absent 177.4 ns a get (18.0 of them the key's), 0 bytes 0
+   absent 165.5 ns a get (26.1 of them the key's), 0 bytes 0
+   there 394.8 ns a get (26.3 of them the key's), 500000000 bytes 0
+   there 477.6 ns a get (17.8 of them the key's), 500000000 bytes 0
+## 21:42:21 absent none 3000000 5000000 2
+rmain load 3000000 none: 6558892 ops/s, cpu 0.2448 us/op (writer 0.1521), p50 121 p99 312 p999 619 us
+   flush 0.0160 s
+   absent 185.0 ns a get (18.2 of them the key's), 0 bytes 0
+   absent 186.2 ns a get (17.7 of them the key's), 0 bytes 0
+   there 411.5 ns a get (17.7 of them the key's), 500000000 bytes 0
+   there 422.1 ns a get (19.3 of them the key's), 500000000 bytes 0
+## 21:42:28 absent none 3000000 5000000 2
+rnew load 3000000 none: 5730957 ops/s, cpu 0.2697 us/op (writer 0.1731), p50 137 p99 370 p999 851 us
+   flush 0.0164 s
+   absent 210.4 ns a get (18.0 of them the key's), 0 bytes 0
+   absent 253.6 ns a get (17.8 of them the key's), 0 bytes 0
+   there 549.4 ns a get (18.9 of them the key's), 500000000 bytes 0
+   there 549.9 ns a get (17.8 of them the key's), 500000000 bytes 0
+## 21:42:37 absent none 3000000 5000000 2
+r010 load 3000000 none: 4882241 ops/s, cpu 0.3052 us/op (writer 0.2039), p50 180 p99 400 p999 664 us
+   flush 0.0248 s
+   absent 187.7 ns a get (18.2 of them the key's), 0 bytes 0
+   absent 178.4 ns a get (17.7 of them the key's), 0 bytes 0
+   there 413.2 ns a get (17.7 of them the key's), 500000000 bytes 0
+   there 421.5 ns a get (17.9 of them the key's), 500000000 bytes 0
+## 21:42:45 absent none 3000000 5000000 2
+rnew load 3000000 none: 5612839 ops/s, cpu 0.2740 us/op (writer 0.1763), p50 144 p99 364 p999 922 us
+   flush 0.0149 s
+   absent 187.9 ns a get (18.1 of them the key's), 0 bytes 0
+   absent 175.8 ns a get (17.6 of them the key's), 0 bytes 0
+   there 398.0 ns a get (17.7 of them the key's), 500000000 bytes 0
+   there 486.1 ns a get (17.9 of them the key's), 500000000 bytes 0
+## 21:42:53 absent none 3000000 5000000 2
+r010 load 3000000 none: 4996812 ops/s, cpu 0.2939 us/op (writer 0.1984), p50 177 p99 386 p999 887 us
+   flush 0.0174 s
+   absent 183.6 ns a get (17.8 of them the key's), 0 bytes 0
+   absent 182.4 ns a get (17.7 of them the key's), 0 bytes 0
+   there 394.2 ns a get (17.7 of them the key's), 500000000 bytes 0
+   there 392.3 ns a get (17.8 of them the key's), 500000000 bytes 0
+## 21:43:00 absent none 3000000 5000000 2
+rmain load 3000000 none: 5834291 ops/s, cpu 0.2675 us/op (writer 0.1702), p50 134 p99 368 p999 768 us
+   flush 0.0135 s
+   absent 189.4 ns a get (17.9 of them the key's), 0 bytes 0
+   absent 194.8 ns a get (17.7 of them the key's), 0 bytes 0
+   there 407.9 ns a get (18.6 of them the key's), 500000000 bytes 0
+   there 451.2 ns a get (17.9 of them the key's), 500000000 bytes 0
+## 21:43:08 absent none 3000000 5000000 2
+r010 load 3000000 none: 5335710 ops/s, cpu 0.2817 us/op (writer 0.1852), p50 157 p99 384 p999 866 us
+   flush 0.0141 s
+   absent 180.6 ns a get (17.9 of them the key's), 0 bytes 0
+   absent 194.9 ns a get (17.7 of them the key's), 0 bytes 0
+   there 398.4 ns a get (17.6 of them the key's), 500000000 bytes 0
+   there 397.2 ns a get (17.7 of them the key's), 500000000 bytes 0
+## 21:43:15 absent none 3000000 5000000 2
+rmain load 3000000 none: 6284021 ops/s, cpu 0.2505 us/op (writer 0.1587), p50 124 p99 341 p999 730 us
+   flush 0.0119 s
+   absent 184.0 ns a get (18.2 of them the key's), 0 bytes 0
+   absent 182.4 ns a get (17.7 of them the key's), 0 bytes 0
+   there 447.8 ns a get (18.0 of them the key's), 500000000 bytes 0
+   there 514.7 ns a get (17.8 of them the key's), 500000000 bytes 0
+## 21:43:23 absent none 3000000 5000000 2
+rnew load 3000000 none: 5864491 ops/s, cpu 0.2663 us/op (writer 0.1692), p50 132 p99 352 p999 1238 us
+   flush 0.0150 s
+   absent 178.7 ns a get (17.9 of them the key's), 0 bytes 0
+   absent 236.6 ns a get (17.8 of them the key's), 0 bytes 0
+   there 572.9 ns a get (22.3 of them the key's), 500000000 bytes 0
+   there 579.0 ns a get (18.3 of them the key's), 500000000 bytes 0
+## 21:43:32 absent none 3000000 5000000 2
+rmain load 3000000 none: 5967110 ops/s, cpu 0.2615 us/op (writer 0.1670), p50 132 p99 349 p999 816 us
+   flush 0.0147 s
+   absent 182.1 ns a get (17.8 of them the key's), 0 bytes 0
+   absent 184.1 ns a get (17.8 of them the key's), 0 bytes 0
+   there 406.7 ns a get (17.7 of them the key's), 500000000 bytes 0
+   there 429.8 ns a get (17.8 of them the key's), 500000000 bytes 0
+## 21:43:40 absent none 3000000 5000000 2
+rnew load 3000000 none: 5930956 ops/s, cpu 0.2646 us/op (writer 0.1681), p50 132 p99 352 p999 810 us
+   flush 0.0130 s
+   absent 185.1 ns a get (17.8 of them the key's), 0 bytes 0
+   absent 187.4 ns a get (17.7 of them the key's), 0 bytes 0
+   there 434.4 ns a get (17.6 of them the key's), 500000000 bytes 0
+   there 475.9 ns a get (17.8 of them the key's), 500000000 bytes 0
+## 21:43:47 absent none 3000000 5000000 2
+r010 load 3000000 none: 5460554 ops/s, cpu 0.2784 us/op (writer 0.1807), p50 147 p99 360 p999 1490 us
+   flush 0.0164 s
+   absent 177.3 ns a get (24.5 of them the key's), 0 bytes 0
+   absent 203.8 ns a get (17.7 of them the key's), 0 bytes 0
+   there 459.6 ns a get (27.1 of them the key's), 500000000 bytes 0
+   there 404.8 ns a get (27.1 of them the key's), 500000000 bytes 0
+## 21:43:55 absent none 3000000 5000000 2
+rnew load 3000000 none: 5446774 ops/s, cpu 0.2806 us/op (writer 0.1808), p50 145 p99 408 p999 1255 us
+   flush 0.0143 s
+   absent 187.0 ns a get (17.7 of them the key's), 0 bytes 0
+   absent 204.2 ns a get (17.7 of them the key's), 0 bytes 0
+   there 436.8 ns a get (27.6 of them the key's), 500000000 bytes 0
+   there 413.6 ns a get (24.8 of them the key's), 500000000 bytes 0
+## 21:44:03 absent none 3000000 5000000 2
+r010 load 3000000 none: 5155217 ops/s, cpu 0.2930 us/op (writer 0.1922), p50 155 p99 415 p999 777 us
+   flush 0.0158 s
+   absent 187.7 ns a get (17.9 of them the key's), 0 bytes 0
+   absent 183.1 ns a get (17.7 of them the key's), 0 bytes 0
+   there 398.0 ns a get (21.8 of them the key's), 500000000 bytes 0
+   there 506.0 ns a get (17.8 of them the key's), 500000000 bytes 0
+## 21:44:11 absent none 3000000 5000000 2
+rmain load 3000000 none: 4806141 ops/s, cpu 0.3166 us/op (writer 0.2070), p50 170 p99 408 p999 943 us
+   flush 0.0194 s
+   absent 185.8 ns a get (17.8 of them the key's), 0 bytes 0
+   absent 185.5 ns a get (17.7 of them the key's), 0 bytes 0
+   there 460.3 ns a get (17.7 of them the key's), 500000000 bytes 0
+   there 559.7 ns a get (18.0 of them the key's), 500000000 bytes 0
+## 21:44:20 after none 3000000 0 1
+r010 first scan 0.0 ms:
+r010 none 3000000 first 45M/s rewrite 4.58 s then M/s by 50 ms, by 500 ms from 0.5 s: 56.3 60.2 64.7 65.1 35.0 62.4 37.9 62.1 20.9 64.4 67.4 72.6 80.4 81.9 79.6 77.7 78.8 | 0.3M at 6 ms 1.0M at 19 ms 3.0M at 53 ms 10.0M at 163 ms 30.0M at 570 ms | cpu 5.06 s of 4
+## 21:44:31 after none 3000000 0 1
+rmain first scan 0.0 ms:
+rmain none 3000000 first 44M/s rewrite 4.86 s then M/s by 50 ms, by 500 ms from 0.5 s: 57.9 61.7 70.8 57.7 63.0 58.0 68.1 59.6 70.9 67.0 70.6 81.8 74.3 75.5 75.2 78.3 78.2 | 0.3M at 5 ms 1.0M at 21 ms 3.0M at 51 ms 10.0M at 157 ms 30.0M at 476 ms | cpu 4.94 s of 4
+## 21:44:43 after none 3000000 0 1
+rnew first scan 0.0 ms:
+rnew none 3000000 first 43M/s rewrite 4.80 s then M/s by 50 ms, by 500 ms from 0.5 s: 53.5 61.6 66.2 61.7 58.9 66.0 61.5 47.5 65.2 66.1 72.4 75.4 72.7 71.1 70.1 69.2 68.2 | 0.3M at 6 ms 1.0M at 20 ms 3.0M at 55 ms 10.0M at 163 ms 30.0M at 495 ms | cpu 4.98 s of 4
+## 21:44:55 after none 3000000 0 1
+rmain first scan 0.0 ms:
+rmain none 3000000 first 40M/s rewrite 4.79 s then M/s by 50 ms, by 500 ms from 0.5 s: 62.8 52.8 69.4 60.2 69.6 59.7 64.4 69.9 73.5 82.6 79.7 79.4 80.2 75.0 78.6 77.8 77.8 | 0.3M at 5 ms 1.0M at 17 ms 3.0M at 48 ms 10.0M at 161 ms 30.0M at 461 ms | cpu 4.85 s of 4
+## 21:45:06 after none 3000000 0 1
+rnew first scan 0.0 ms:
+rnew none 3000000 first 43M/s rewrite 4.75 s then M/s by 50 ms, by 500 ms from 0.5 s: 62.5 62.6 70.1 65.0 74.4 65.7 72.2 73.7 73.8 83.9 78.2 80.2 81.0 71.8 74.6 75.7 78.4 | 0.3M at 5 ms 1.0M at 17 ms 3.0M at 48 ms 10.0M at 154 ms 30.0M at 438 ms | cpu 4.86 s of 4
+## 21:45:18 after none 3000000 0 1
+r010 first scan 0.0 ms:
+r010 none 3000000 first 44M/s rewrite 4.63 s then M/s by 50 ms, by 500 ms from 0.5 s: 48.3 58.0 53.2 57.6 32.5 59.4 32.6 32.8 34.4 43.0 58.0 73.0 73.5 74.9 72.9 75.9 75.9 | 0.3M at 6 ms 1.0M at 20 ms 3.0M at 60 ms 10.0M at 185 ms 30.0M at 685 ms | cpu 5.44 s of 4
+## 21:45:30 after none 3000000 0 1
+rnew first scan 0.0 ms:
+rnew none 3000000 first 44M/s rewrite 4.86 s then M/s by 50 ms, by 500 ms from 0.5 s: 50.1 54.2 42.0 53.0 47.2 62.8 57.1 64.8 52.6 65.2 70.3 78.5 73.5 76.5 64.2 60.3 63.8 | 0.3M at 6 ms 1.0M at 19 ms 3.0M at 59 ms 10.0M at 201 ms 30.0M at 539 ms | cpu 5.06 s of 4
+## 21:45:42 after none 3000000 0 1
+r010 first scan 0.0 ms:
+r010 none 3000000 first 38M/s rewrite 5.20 s then M/s by 50 ms, by 500 ms from 0.5 s: 49.5 52.4 52.3 47.3 43.1 36.0 11.9 42.2 6.7 51.4 58.1 72.1 70.8 72.1 74.5 77.5 72.1 | 0.3M at 5 ms 1.0M at 23 ms 3.0M at 60 ms 10.0M at 199 ms 30.0M at 696 ms | cpu 5.33 s of 4
+## 21:45:54 after none 3000000 0 1
+rmain first scan 0.0 ms: maint_cpu_us +15
+rmain none 3000000 first 44M/s rewrite 5.35 s then M/s by 50 ms, by 500 ms from 0.5 s: 48.0 53.4 44.3 60.3 55.5 51.8 67.0 54.1 54.4 49.8 66.7 72.9 69.7 60.1 60.4 61.3 60.1 | 0.3M at 5 ms 1.0M at 18 ms 3.0M at 61 ms 10.0M at 195 ms 30.0M at 551 ms | cpu 5.14 s of 4
+## 21:46:07 after none 3000000 0 1
+r010 first scan 0.0 ms:
+r010 none 3000000 first 44M/s rewrite 4.65 s then M/s by 50 ms, by 500 ms from 0.5 s: 54.9 70.7 51.6 66.4 59.3 56.6 59.7 36.0 52.7 51.6 62.4 68.0 70.5 69.7 74.1 75.9 67.0 | 0.3M at 5 ms 1.0M at 22 ms 3.0M at 54 ms 10.0M at 167 ms 30.0M at 543 ms | cpu 5.24 s of 4
+## 21:46:19 after none 3000000 0 1
+rmain first scan 0.0 ms:
+rmain none 3000000 first 36M/s rewrite 5.09 s then M/s by 50 ms, by 500 ms from 0.5 s: 56.7 57.7 68.3 66.8 60.3 67.3 43.7 63.5 46.5 55.3 76.0 85.3 82.9 88.0 87.8 83.8 80.1 | 0.3M at 6 ms 1.0M at 18 ms 3.0M at 53 ms 10.0M at 163 ms 30.0M at 513 ms | cpu 5.04 s of 4
+## 21:46:31 after none 3000000 0 1
+rnew first scan 0.0 ms:
+rnew none 3000000 first 45M/s rewrite 4.60 s then M/s by 50 ms, by 500 ms from 0.5 s: 47.3 64.9 63.4 51.9 57.9 65.9 69.1 63.6 65.1 67.1 73.3 72.3 74.6 70.5 75.5 74.8 71.2 | 0.3M at 5 ms 1.0M at 24 ms 3.0M at 59 ms 10.0M at 174 ms 30.0M at 488 ms | cpu 4.94 s of 4
+## 21:46:43 after always 3000000 0 1
+r010 first scan 1.7 ms:
+r010 always 3000000 first 44M/s rewrite 3.29 s then M/s by 50 ms, by 500 ms from 0.5 s: 62.0 58.9 67.5 74.6 0.0 51.1 53.3 22.7 64.1 61.2 75.8 62.1 65.1 64.7 66.6 64.9 60.0 | 0.3M at 6 ms 1.0M at 18 ms 3.0M at 48 ms 10.0M at 158 ms 30.0M at 561 ms | cpu 5.07 s of 4
+## 21:46:54 after always 3000000 0 1
+rmain first scan 1.8 ms: pass_us@21 +1720 pass_us@23 +1 fill_passes +1 fill_cuts +1 settle_placed +4000 upkeep_behind_writes -4000
+rmain always 3000000 first 46M/s rewrite 3.52 s then M/s by 50 ms, by 500 ms from 0.5 s: 51.3 56.4 68.5 56.7 64.8 66.6 67.3 47.9 27.2 38.3 43.8 49.7 55.2 48.8 49.1 50.9 49.5 | 0.3M at 6 ms 1.0M at 19 ms 3.0M at 58 ms 10.0M at 170 ms 30.0M at 584 ms | cpu 5.00 s of 4
+## 21:47:05 after always 3000000 0 1
+rnew first scan 0.4 ms: pass_us@22 +564 pass_us@23 +1 fill_passes +1 fill_cuts +1 settle_placed +1000 upkeep_behind_writes -1000
+rnew always 3000000 first 44M/s rewrite 3.34 s then M/s by 50 ms, by 500 ms from 0.5 s: 55.8 55.7 57.3 48.6 64.3 64.2 67.1 69.1 73.6 78.7 78.4 76.5 77.2 81.3 79.4 81.2 81.0 | 0.3M at 5 ms 1.0M at 20 ms 3.0M at 53 ms 10.0M at 183 ms 30.0M at 479 ms | cpu 4.94 s of 4
+## 21:47:16 after always 3000000 0 1
+rmain first scan 1.0 ms: maint_cpu_us +199 pass_us@21 +1672 pass_us@22 +1 fill_passes +1 fill_deferred +1 settle_placed +6000 upkeep_behind_writes -4000
+rmain always 3000000 first 47M/s rewrite 3.23 s then M/s by 50 ms, by 500 ms from 0.5 s: 45.4 65.1 55.7 56.7 48.6 58.9 64.0 62.1 73.9 74.2 78.6 76.8 74.0 83.1 83.2 77.8 46.1 | 0.3M at 5 ms 1.0M at 20 ms 3.0M at 63 ms 10.0M at 179 ms 30.0M at 497 ms | cpu 4.94 s of 4
+## 21:47:27 after always 3000000 0 1
+rnew first scan 0.6 ms: pass_us@22 +753 pass_us@24 +1 fill_passes +1 fill_cuts +1 settle_placed +2000 upkeep_behind_writes -2000
+rnew always 3000000 first 45M/s rewrite 3.19 s then M/s by 50 ms, by 500 ms from 0.5 s: 64.9 70.6 59.8 66.3 74.4 72.2 70.0 71.8 75.4 82.1 84.0 78.4 75.1 78.2 77.4 77.0 78.0 | 0.3M at 5 ms 1.0M at 17 ms 3.0M at 47 ms 10.0M at 154 ms 30.0M at 434 ms | cpu 4.91 s of 4
+## 21:47:37 after always 3000000 0 1
+r010 first scan 0.0 ms:
+r010 always 3000000 first 42M/s rewrite 3.42 s then M/s by 50 ms, by 500 ms from 0.5 s: 40.7 61.8 48.8 34.8 50.8 18.8 29.1 39.1 52.8 45.8 64.7 68.4 71.9 70.9 69.3 69.3 70.8 | 0.3M at 6 ms 1.0M at 31 ms 3.0M at 66 ms 10.0M at 219 ms 30.0M at 683 ms | cpu 5.17 s of 4
+## 21:47:48 after always 3000000 0 1
+rnew first scan 0.3 ms: pass_us@22 +691 pass_us@24 +1 fill_passes +1 fill_cuts +1 settle_placed +1000 upkeep_behind_writes -1000
+rnew always 3000000 first 43M/s rewrite 3.44 s then M/s by 50 ms, by 500 ms from 0.5 s: 58.8 60.9 65.1 63.3 66.9 64.9 66.6 65.3 66.6 76.2 76.1 65.6 65.5 62.7 60.2 62.1 63.1 | 0.3M at 4 ms 1.0M at 17 ms 3.0M at 51 ms 10.0M at 161 ms 30.0M at 464 ms | cpu 4.91 s of 4
+## 21:47:59 after always 3000000 0 1
+r010 first scan 0.0 ms:
+r010 always 3000000 first 44M/s rewrite 3.42 s then M/s by 50 ms, by 500 ms from 0.5 s: 37.4 61.7 56.0 50.0 49.3 52.3 48.7 52.2 51.5 58.4 58.9 55.3 64.0 67.6 67.3 72.3 71.2 | 0.3M at 5 ms 1.0M at 30 ms 3.0M at 69 ms 10.0M at 195 ms 30.0M at 572 ms | cpu 5.36 s of 4
+## 21:48:10 after always 3000000 0 1
+rmain first scan 0.4 ms: pass_us@21 +427 pass_us@23 +1 fill_passes +1 fill_cuts +1 settle_placed +1000 upkeep_behind_writes -1000
+rmain always 3000000 first 45M/s rewrite 3.36 s then M/s by 50 ms, by 500 ms from 0.5 s: 49.3 56.0 55.6 57.1 56.7 69.2 71.5 61.4 71.8 53.3 69.7 79.6 82.4 78.7 81.4 79.1 76.7 | 0.3M at 5 ms 1.0M at 19 ms 3.0M at 59 ms 10.0M at 183 ms 30.0M at 499 ms | cpu 5.08 s of 4
+## 21:48:22 after always 3000000 0 1
+r010 first scan 0.3 ms:
+r010 always 3000000 first 45M/s rewrite 3.45 s then M/s by 50 ms, by 500 ms from 0.5 s: 55.2 62.3 54.0 18.2 39.3 50.5 47.9 52.2 57.2 57.7 52.9 50.1 53.8 53.6 54.0 49.9 52.6 | 0.3M at 5 ms 1.0M at 21 ms 3.0M at 54 ms 10.0M at 210 ms 30.0M at 649 ms | cpu 5.37 s of 4
+## 21:48:33 after always 3000000 0 1
+rmain first scan 0.2 ms: pass_us@21 +369 pass_us@22 +1 fill_passes +1 fill_cuts +1 settle_placed +1000 upkeep_behind_writes -1000
+rmain always 3000000 first 45M/s rewrite 3.42 s then M/s by 50 ms, by 500 ms from 0.5 s: 59.0 46.0 62.7 65.9 60.9 67.7 55.9 65.9 61.3 62.1 72.6 72.1 73.3 69.0 71.7 71.4 75.9 | 0.3M at 4 ms 1.0M at 19 ms 3.0M at 51 ms 10.0M at 175 ms 30.0M at 494 ms | cpu 5.06 s of 4
+## 21:48:44 after always 3000000 0 1
+rnew first scan 0.3 ms: pass_us@22 +441 fill_passes +1 fill_cuts +1 settle_placed +1000 upkeep_behind_writes -1000
+rnew always 3000000 first 44M/s rewrite 3.39 s then M/s by 50 ms, by 500 ms from 0.5 s: 55.2 57.5 71.3 65.7 69.1 67.5 65.7 65.7 71.6 77.7 73.6 74.2 77.2 68.2 70.6 66.9 58.8 | 0.3M at 5 ms 1.0M at 18 ms 3.0M at 53 ms 10.0M at 161 ms 30.0M at 457 ms | cpu 4.88 s of 4
+## 21:48:55 lag none 3000000 0 1
+r010 none load 2558K/s scan 44.5M/s | 1%: 0.0553s cpu 1.83 (w 1.80) p50 1537 p99 6439 scan 45.8M/s | 10%: 0.4994s cpu 2.25 (w 1.76) p50 1357 p99 14650 scan 35.3M/s | 100%: 4.3679s cpu 2.43 (w 1.52) p50 1013 p99 12695 scan 59.3M/s
+## 21:49:04 lag none 3000000 0 1
+rmain none load 2587K/s scan 33.3M/s | 1%: 0.0851s cpu 2.85 (w 2.83) p50 2696 p99 8451 scan 31.3M/s | 10%: 0.6153s cpu 2.64 (w 2.18) p50 1979 p99 14132 scan 36.9M/s | 100%: 4.2971s cpu 2.69 (w 1.50) p50 1000 p99 11714 scan 50.7M/s
+## 21:49:12 lag none 3000000 0 1
+rnew none load 2806K/s scan 44.7M/s | 1%: 0.0529s cpu 1.78 (w 1.76) p50 1537 p99 4689 scan 45.6M/s | 10%: 0.4773s cpu 2.10 (w 1.70) p50 1403 p99 10717 scan 37.8M/s | 100%: 3.9418s cpu 2.45 (w 1.37) p50 922 p99 11844 scan 62.2M/s
+## 21:49:20 lag none 3000000 0 1
+rmain none load 3112K/s scan 32.8M/s | 1%: 0.0696s cpu 2.34 (w 2.32) p50 1993 p99 5792 scan 39.9M/s | 10%: 0.5240s cpu 2.35 (w 1.85) p50 1379 p99 12683 scan 35.7M/s | 100%: 4.4406s cpu 2.79 (w 1.55) p50 1033 p99 11940 scan 54.9M/s
+## 21:49:29 lag none 3000000 0 1
+rnew none load 2978K/s scan 43.3M/s | 1%: 0.0540s cpu 1.81 (w 1.80) p50 1546 p99 4583 scan 32.6M/s | 10%: 0.5869s cpu 2.64 (w 2.07) p50 1479 p99 14078 scan 28.6M/s | 100%: 4.3589s cpu 2.71 (w 1.53) p50 956 p99 10960 scan 61.2M/s
+## 21:49:37 lag none 3000000 0 1
+r010 none load 2591K/s scan 41.0M/s | 1%: 0.0612s cpu 2.03 (w 2.01) p50 1681 p99 5114 scan 45.0M/s | 10%: 0.5310s cpu 2.41 (w 1.89) p50 1389 p99 16094 scan 36.7M/s | 100%: 4.4593s cpu 2.44 (w 1.54) p50 1028 p99 14327 scan 46.7M/s
+## 21:49:46 lag none 3000000 0 1
+rnew none load 2492K/s scan 44.2M/s | 1%: 0.0531s cpu 1.78 (w 1.77) p50 1533 p99 4743 scan 44.5M/s | 10%: 0.4699s cpu 2.09 (w 1.67) p50 1339 p99 10421 scan 36.1M/s | 100%: 4.1998s cpu 2.73 (w 1.45) p50 996 p99 11727 scan 63.2M/s
+## 21:49:54 lag none 3000000 0 1
+r010 none load 2369K/s scan 33.8M/s | 1%: 0.0570s cpu 1.92 (w 1.90) p50 1597 p99 5138 scan 45.1M/s | 10%: 0.5239s cpu 2.38 (w 1.85) p50 1451 p99 15502 scan 35.6M/s | 100%: 4.3335s cpu 2.36 (w 1.51) p50 1033 p99 13441 scan 58.6M/s
+## 21:50:03 lag none 3000000 0 1
+rmain none load 2620K/s scan 34.1M/s | 1%: 0.0657s cpu 2.16 (w 2.15) p50 1854 p99 4975 scan 42.6M/s | 10%: 0.4883s cpu 2.21 (w 1.72) p50 1388 p99 12487 scan 35.9M/s | 100%: 4.4426s cpu 2.79 (w 1.55) p50 1078 p99 12500 scan 56.7M/s
+## 21:50:12 lag none 3000000 0 1
+r010 none load 2879K/s scan 42.1M/s | 1%: 0.0528s cpu 1.77 (w 1.76) p50 1512 p99 5000 scan 44.1M/s | 10%: 0.5153s cpu 2.39 (w 1.84) p50 1432 p99 18132 scan 35.3M/s | 100%: 4.6619s cpu 2.52 (w 1.62) p50 1092 p99 13264 scan 59.9M/s
+## 21:50:21 lag none 3000000 0 1
+rmain none load 2678K/s scan 37.7M/s | 1%: 0.0564s cpu 1.90 (w 1.88) p50 1600 p99 4866 scan 41.2M/s | 10%: 0.5152s cpu 2.30 (w 1.83) p50 1467 p99 12137 scan 33.6M/s | 100%: 4.2592s cpu 2.64 (w 1.49) p50 1006 p99 10790 scan 50.7M/s
+## 21:50:29 lag none 3000000 0 1
+rnew none load 2903K/s scan 41.4M/s | 1%: 0.0538s cpu 1.80 (w 1.78) p50 1545 p99 4702 scan 45.1M/s | 10%: 0.4318s cpu 1.95 (w 1.53) p50 1278 p99 10381 scan 39.3M/s | 100%: 4.1592s cpu 2.59 (w 1.46) p50 973 p99 11451 scan 50.6M/s
+ALLDONE
