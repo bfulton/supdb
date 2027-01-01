@@ -232,10 +232,11 @@ have had others ([which](README.md#what-the-readme-counts)).
 named RocksDB page or on a pairing in the suite's shape read by its rounds --
 worse where most rounds go against it in both sittings, level otherwise --
 that shows RocksDB better with it on a workload and worse on none; anything
-else is RocksDB's default. The Bloom filter's bits, the background jobs and
-the cached index and filter blocks stand on the guide's word alone. An arm
-moves each of the others by itself (`engines::ROCKS_PRICED`), but the buffers
-and level 0, which `-smallbuffers` moves together. [`EVIDENCE.md`
+else is RocksDB's default. The Bloom filter's bits and the background jobs
+stand on the guide's word alone, and the cached index and filter blocks on
+that and on a trial without them (*the guide's store in memory*, below). An
+arm moves each of the others by itself (`engines::ROCKS_PRICED`), but the
+buffers and level 0, which `-smallbuffers` moves together. [`EVIDENCE.md`
 ](EVIDENCE.md#rocksdbs-settings-paired) has the pairings.
 
 **The pin is an exception to it.** At a million keys reads on three threads
@@ -327,6 +328,21 @@ at 0.78x, 0.78x, 0.94x, 0.93x, 0.97x and 0.99x and mix C at 0.69x-0.85x
 (`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-pointlookup SIZE
 --passes load,read,read-threaded,scan,scan-threaded,mixes,beside`, and the
 same of `rocksdb-tuned-mmapreads`, at `4bbfc626b`).
+
+**The guide's store in memory.** `rocksdb-tuned-mmapreads` keeps the block
+cache, and the guide's example of a store in memory has none: its files are
+mapped, its index and filter blocks are outside a cache, and it has a restart
+point every four keys. That whole, and the index and filter blocks alone taken
+out of the cache, were each run beside the tuned arms, and neither is taken.
+At one and three million keys, the sizes at which `rocksdb-tuned-memtable` has
+table files for them to act on, the first reads at 0.94x and 0.92x of it and
+scans at 0.95x and 0.83x, the second at 0.87x and 0.91x and at 0.81x and 0.94x,
+and their mixes run from 0.83x to 1.26x. Below, where nothing of theirs is
+read, the same passes moved by up to 1.19x, so the mixes' lean is not resolved
+(`bench run --scale full --arms rocksdb-tuned-memtable,rocksdb-tuned --bottom
+10000 --top 3000000 --reps 1 --passes
+load,read,read-threaded,scan,scan-threaded,mixes,mixes-scrambled`, three rounds,
+scratch builds of `2a8b72d9a`).
 
 Nor was the flush that scans ask for. RocksDB can flush a memtable once a scan
 steps over many versions in it that it does not return
