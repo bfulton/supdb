@@ -1,0 +1,8 @@
+bench: supdb 2a8b72d9a47507a7fbb486a86dfc9b4b67384e27 with features: none
+bench run: scale full on Intel(R) Xeon(R) Processor @ 2.30GHz (1 reps, rungs 3000000, arms supdb-heldinplace,supdb-heldpartinplace,faster, ids for keys; faster left out: the multi workload: its binding takes 16-byte keys and 100-byte values, and these are 20 and 100)
+bench run: up to 3000000 keys, 0.3 GB of records; 2.6 GB of disk, of 54.6 GB free; about 14 minutes of timed passes; the run takes longer than its timed passes, by what is done between them
+      0s  floors rep 0 (warmup)  wal    3020030 ops/s  mmap    13.57 GB/s  chase   7927994/s  page  0.74 us
+      0s  floors rep 1  wal    3073219 ops/s  mmap    13.47 GB/s  chase   7835960/s  page  0.82 us
+      0s  reclaimed the scan floor's file, 0.3 GB
+loadphases supdb-heldinplace size 3000000 commits 3000 ms 216.32 first 0.29 max 1.05 sync 17.16 total 355.10 | commits cpu 335.8 flt 1073 | sync cpu 0.8 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 3000000 device_mb 440.6108 handed_mb 455.2207 process_mb 440.0128 after_sync_mb 0.1434 device 440610816 handed 455220736
