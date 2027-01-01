@@ -3018,13 +3018,16 @@ pub(super) struct ByteArena {
     /// single writer's tail is `tail`.
     pub(super) shared_tail: AtomicUsize,
     pub(super) blocks: Box<[AtomicPtr<u8>]>,
+    /// Each block's length, which it is freed by: no less than the bytes of the
+    /// arena in it, and more for one made longer (`Source::alloc_led`).
     pub(super) caps: Box<[AtomicUsize]>,
     /// Writer-only: the tail, and the blocks recycled (`ArenaTail`).
     pub(super) tail: WriterOnly<ArenaTail>,
     /// Shared: the leading blocks made before any writer reserved
-    /// (`MemTable::populate_shared`), each a block's bytes. A range of
-    /// over half a block starts past them: it takes one allocation over
-    /// block-aligned blocks of its own, which a block made ahead is not.
+    /// (`MemTable::populate_shared`, `MemTable::paged`), each for a block's
+    /// bytes. A range of over half a block starts past them: it takes one
+    /// allocation over block-aligned blocks of its own, which a block made
+    /// ahead is not.
     pub(super) made_ahead: AtomicUsize,
     /// Where the blocks come from: mapped from the kernel, and the store's
     /// pool (`BLOCK_POOL_BYTES`).
@@ -3207,11 +3210,7 @@ impl ByteArena {
         if !self.blocks[b].load(AtomicOrdering::Acquire).is_null() {
             return Ok(());
         }
-        let p = if b == 0 {
-            self.src.alloc_first(cap)?
-        } else {
-            self.src.alloc(cap, false)?
-        };
+        let p = self.src.alloc(cap, false)?;
         self.caps[b].store(cap, AtomicOrdering::Release);
         if self.blocks[b]
             .compare_exchange(
@@ -6144,13 +6143,21 @@ impl MemTable {
 
     /// Shared, before the table is published and with nothing in it: what its
     /// first writes touch of its records and entries comes a page at a time
-    /// (`Source::led`, `Source::unpooled`). A store scanned between its puts
-    /// makes a table for every few of them, and most of a millisecond of each
-    /// was zeroing what the table never wrote.
-    pub(super) fn paged(mut self) -> MemTable {
-        self.vals.src = self.vals.src.clone().led();
+    /// (`Source::alloc_led`, `Source::unpooled`). A store scanned between its
+    /// puts makes a table for every few of them, and most of a millisecond of
+    /// each was zeroing what the table never wrote. Its first block is made
+    /// here, where the table is, since a table like it is made for the write
+    /// that comes next: what makes every other block of every table asks
+    /// nothing of it.
+    pub(super) fn paged(mut self) -> std::io::Result<MemTable> {
         self.entries.src = self.entries.src.clone().unpooled();
-        self
+        let vals = &self.vals;
+        if let Some((p, len)) = vals.src.alloc_led(vals.block_len())? {
+            vals.caps[0].store(len, AtomicOrdering::Release);
+            vals.blocks[0].store(p, AtomicOrdering::Release);
+            vals.made_ahead.store(1, AtomicOrdering::Release);
+        }
+        Ok(self)
     }
 
     /// Shared, before the table is published: every block of the value
@@ -6182,7 +6189,7 @@ impl MemTable {
         if n * block + entries.div_ceil(SLAB_BLOCK) * slab > room {
             (n, entries) = (n.min(room / 2 / block), 0);
         }
-        self.vals.made_ahead.store(n, AtomicOrdering::Release);
+        self.vals.made_ahead.fetch_max(n, AtomicOrdering::Release);
         let mut bytes = 0;
         for b in 0..n {
             self.vals.install_shared(b, block)?;

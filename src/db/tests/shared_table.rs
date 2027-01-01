@@ -2723,6 +2723,45 @@ fn a_put_between_scans_takes_the_pages_it_writes() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The first value of a table for the writer's own puts, longer than a block:
+/// it starts past the block made with the table, which is one block's, and a
+/// small one after it reads back beside it.
+#[test]
+fn a_first_value_past_a_block_starts_past_the_one_made_ahead() {
+    let d = crate::scratch::path("own-puts-long");
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = super::Options {
+        sync: super::SyncPolicy::Unlogged,
+        atomicity: super::Atomicity::Write,
+        seal_bytes: 64 << 20,
+        ..super::Options::default()
+    };
+    let mut db = super::Db::create(&d, opts).unwrap();
+    db.append(b"~", b"");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let block = 1usize << super::ARENA_SHIFT;
+    let long: Vec<u8> = (0..block + block / 2).map(|i| (i % 251) as u8).collect();
+    db.put(&key(1), &long);
+    db.put(&key(2), b"short");
+    {
+        let _op = db.op();
+        let m = db.mem();
+        assert!(m.shared.is_some(), "premise: a shared table");
+        if cfg!(unix) {
+            assert_eq!(m.vals.made_ahead.load(Relaxed), 1, "premise: one ahead");
+        }
+        assert!(m.vals.shared_used() > 2 * block, "{}", m.vals.shared_used());
+    }
+    for (k, want) in [(key(1), &long[..]), (key(2), b"short")] {
+        let mut got = Vec::new();
+        db.read_all(&k, |v| got = v.to_vec()).unwrap();
+        assert!(got == want, "{} bytes of {}", got.len(), want.len());
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A lean probe takes only the record of its own key where a slot
 /// under the key's tag names another key's record, as two keys that
 /// share a tag leave: one whose key is this key and one byte more, and

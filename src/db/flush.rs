@@ -152,23 +152,25 @@ impl Db {
         // Sharing on demand: a seal makes the next table, so it is where
         // leaving the shared form costs nothing, and with no handle that
         // writes the next table is the one writer's.
-        if self.share_next && !self.handle_wrote() {
-            self.share_next = false;
-            self.shared.share_counts[2].fetch_add(1, AtomicOrdering::Relaxed);
-            // The handles' writes taken as seen here: a seal of a table a
-            // scan closed found none since the close, and the writes
-            // before it, in the closed table, are no handle's ask of the
-            // one writer's table at the next look (`share_look`).
-            self.share_seen = self.shared.handle_writes().0;
-            self.share_wrote = false;
-            self.share_puts = [false; 2];
-        }
-        // A table a scan closed was not filled, so with no handle that writes
-        // the next is for the writer's own puts as the first was (`share`). At
-        // the whole size, a store scanned between its puts zeroed the index of
-        // a table that holds the store for every few of them.
-        if self.share_next && self.scan_closed().is_some() && !self.handle_alone_wrote() {
-            self.share_puts_for.set(self.own_puts_bytes());
+        if self.share_next {
+            if !self.handle_wrote() {
+                self.share_next = false;
+                self.shared.share_counts[2].fetch_add(1, AtomicOrdering::Relaxed);
+                // The handles' writes taken as seen here: a seal of a table a
+                // scan closed found none since the close, and the writes
+                // before it, in the closed table, are no handle's ask of the
+                // one writer's table at the next look (`share_look`).
+                self.share_seen = self.shared.handle_writes().0;
+                self.share_wrote = false;
+                self.share_puts = [false; 2];
+            } else if self.scan_closed().is_some() && !self.handle_alone_wrote() {
+                // A table a scan closed was not filled, so with no handle that
+                // writes the next is for the writer's own puts as the first was
+                // (`share`). At the whole size, a store scanned between its
+                // puts zeroed the index of a table that holds the store for
+                // every few of them.
+                self.share_puts_for.set(self.own_puts_bytes());
+            }
         }
         // A table a sync handed to a seal is already going: what is live
         // after this is a fresh table, and empty.

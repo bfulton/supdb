@@ -3567,9 +3567,9 @@ impl Options {
                 true,
             )
             .map(|t| if self.shared_marks { t } else { t.unmarked() })
-            .map(|t| match of {
+            .and_then(|t| match of {
                 TableFor::OwnPuts(_) => t.paged(),
-                _ => t,
+                _ => Ok(t),
             })?
         } else {
             MemTable::new(self.block_shape(pool))?

@@ -847,12 +847,6 @@ pub(crate) struct Source {
     /// blocks of its length are not, but for those made there for a run's
     /// table (`BlockPool::stock`).
     huge: bool,
-    /// An arena's first block on huge pages begins `LEAD` before the first of
-    /// them (`alloc_first`).
-    led: bool,
-    /// A mapped block is mapped fresh and unmapped, and the pool neither asked
-    /// for it nor given it.
-    unpooled: bool,
     /// What its blocks are for (`FOR_ARENA` and the rest), as a test's
     /// refusal names them (`Refusal`).
     role: u8,
@@ -866,8 +860,6 @@ impl Source {
             charge: None,
             populate: false,
             huge: false,
-            led: false,
-            unpooled: false,
             role: 0,
         }
     }
@@ -908,27 +900,19 @@ impl Source {
         self
     }
 
-    /// This source for an arena little of which may be written: the first
-    /// block it maps on huge pages begins `LEAD` before one (`alloc_first`).
-    /// Where a mapping's address is not this module's to choose it does not.
-    pub(crate) fn led(mut self) -> Source {
-        self.led = cfg!(unix);
-        self
+    /// Whether a block of `len` bytes from this source is mapped on huge
+    /// pages.
+    fn maps_huge(&self, len: usize) -> bool {
+        self.huge && maps(len, self.mapped) && len >= HUGE
     }
 
     /// This source with its mapped blocks straight from the kernel and back,
     /// for zeroed blocks little of which may be written: the kernel zeroes a
     /// page as it is first written, where a pooled block is zeroed whole as it
-    /// is handed out.
+    /// is handed out. It has no pool, and so no test's refusal (`Refusal`).
     pub(crate) fn unpooled(mut self) -> Source {
-        self.unpooled = true;
+        self.pool = None;
         self
-    }
-
-    /// Whether a block of `len` bytes from this source is mapped on huge
-    /// pages.
-    fn maps_huge(&self, len: usize) -> bool {
-        self.huge && maps(len, self.mapped) && len >= HUGE
     }
 
     /// This source with its zeroed mapped blocks populated for writing or
@@ -1031,7 +1015,7 @@ impl Source {
             // Asked before the pool, so a test's refusal meets every block
             // a structure asks for, pooled or not.
             self.ask(BY_MAP)?;
-            if let Some(pool) = self.pool.as_ref().filter(|_| !self.unpooled) {
+            if let Some(pool) = &self.pool {
                 if let Some(p) = pool.take(len) {
                     if zeroed {
                         // SAFETY: a block of `len` bytes the pool held, no
@@ -1053,39 +1037,38 @@ impl Source {
         alloc(len, zeroed, self.mapped)
     }
 
-    /// `alloc(len, false)` for an arena's first block. A led source's is on
-    /// huge pages but for its first `LEAD` bytes, which are the last of the
-    /// huge page before them and mapped alone, so that they come a page of
-    /// 4 KiB at a time: a table of a few writes takes the pages it writes, and
-    /// not the two megabytes the kernel zeroes for its first. The mapping is
-    /// `LEAD` longer than the block, since the kernel backs a whole huge page
-    /// or none, and charged at its length.
-    pub(crate) fn alloc_first(&self, len: usize) -> std::io::Result<*mut u8> {
-        if !(self.led && self.maps_huge(len)) {
-            return self.alloc(len, false);
+    /// A block for the first `len` bytes of an arena little of which may be
+    /// written, with the length to free it by: on huge pages but for its first
+    /// `LEAD` bytes, which are the last of the huge page before them and mapped
+    /// alone, so that they come a page of 4 KiB at a time. A table of a few
+    /// writes takes the pages it writes, and not the two megabytes the kernel
+    /// zeroes for its first. It is `LEAD` longer than asked, since the kernel
+    /// backs a whole huge page or none. None where the source maps no block of
+    /// the length on huge pages, or a mapping's address is not this module's to
+    /// choose.
+    pub(crate) fn alloc_led(&self, len: usize) -> std::io::Result<Option<(*mut u8, usize)>> {
+        if !(cfg!(unix) && self.maps_huge(len)) {
+            return Ok(None);
         }
         self.ask(BY_HUGE)?;
-        let p = alloc_huge(len + LEAD, LEAD)?;
+        let len = len + LEAD;
+        let p = alloc_huge(len, LEAD)?;
         if let Some(c) = &self.charge {
-            c.add(len + LEAD);
+            c.add(len);
         }
-        Ok(p)
+        Ok(Some((p, len)))
     }
 
     /// `free(p, len, mapped)`, to the pool where it has room.
     ///
     /// # Safety
-    /// As `free`: `p` came from this source's `alloc` or `alloc_first` with
-    /// this `len`, and nothing reads it after.
+    /// As `free`: `p` came from this source's `alloc` with this `len`, and
+    /// nothing reads it after.
     pub(crate) unsafe fn free(&self, p: *mut u8, len: usize) {
-        // `alloc_first`'s, by its address: every other huge block begins at a
-        // huge page.
-        let first = self.led && self.maps_huge(len) && !(p as usize).is_multiple_of(HUGE);
-        let len = if first { len + LEAD } else { len };
         if let Some(c) = &self.charge {
             c.sub(len);
         }
-        if maps(len, self.mapped) && !self.maps_huge(len) && !self.unpooled {
+        if maps(len, self.mapped) && !self.maps_huge(len) {
             if let Some(pool) = &self.pool {
                 if pool.give(p, len) || pool.give_for_longer(p, len) {
                     return;
@@ -2497,10 +2480,6 @@ fn map(len: usize) -> Option<*mut u8> {
 /// A transparent huge page's bytes, the alignment `map_huge` maps at.
 pub(crate) const HUGE: usize = 2 << 20;
 
-/// The bytes of a led arena's first block that lie before its first huge page
-/// (`Source::alloc_first`), some four thousand small records of a table.
-pub(crate) const LEAD: usize = 256 << 10;
-
 /// What a writer's first touch of a huge page may take, twice in a row, before
 /// its store's writers ask for no more (`BlockPool::large_took`): longer than
 /// the 512 small pages in its place take on any processor `huge_is_cheap` was
@@ -2545,14 +2524,19 @@ fn maker() -> [u8; 12] {
     name
 }
 
+/// The bytes of a table's first block that lie before its first huge page
+/// (`Source::alloc_led`), some four thousand small records of it.
+pub(crate) const LEAD: usize = 256 << 10;
+
 /// `len` bytes mapped as `map` maps them, the byte at `lead`, itself under
-/// `HUGE`, at a multiple of `HUGE`, and advised `MADV_HUGEPAGE`, so that the kernel can back every
-/// whole `HUGE` of it with one page, which a mapping at an address the
-/// kernel chose leaves to the extents that happen to be aligned. Mapped
-/// `HUGE` longer and the excess on either side unmapped, so the mapping is
-/// exactly `[p, p + len)` and `unmap` gives it back as `map`'s. The advice
-/// is advice: a kernel without huge pages leaves the pages small. `None`
-/// where the kernel refuses the mapping, with `errno` left for the caller.
+/// `HUGE`, at a multiple of `HUGE`, and advised `MADV_HUGEPAGE`, so that the
+/// kernel can back every whole `HUGE` of it with one page, which a mapping at
+/// an address the kernel chose leaves to the extents that happen to be
+/// aligned. Mapped `HUGE` longer and the excess on either side unmapped, so
+/// the mapping is exactly `[p, p + len)` and `unmap` gives it back as `map`'s.
+/// The advice is advice: a kernel without huge pages leaves the pages small.
+/// `None` where the kernel refuses the mapping, with `errno` left for the
+/// caller.
 #[cfg(unix)]
 fn map_huge(len: usize, lead: usize) -> Option<*mut u8> {
     // SAFETY: an anonymous private mapping of `len + HUGE` bytes, no file,
@@ -3297,57 +3281,40 @@ mod tests {
         }
     }
 
-    /// A led source's first block begins `LEAD` before a huge page: its first
-    /// bytes come a small page at a time, and the rest whole. It is charged
-    /// for all it maps, and gives all of it back; no other block of the source
-    /// is led, and none is where the source is not or the block is small.
+    /// A led block begins `LEAD` before a huge page: its first bytes come a
+    /// small page at a time, and the rest whole. It is charged for all it
+    /// maps, and freed by the length handed back with it, past the pool. A
+    /// source that maps none of the length on huge pages has none to give.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_led_first_block_comes_a_small_page_at_a_time() {
+    fn a_led_block_comes_a_small_page_at_a_time() {
         let len = 2 * HUGE;
         let charge = std::sync::Arc::new(Charge::new(&Default::default()));
         let pool = std::sync::Arc::new(BlockPool::new(4 * len, true));
         let plain = Source::new(true, Some(pool.clone())).charged(&charge);
-        let src = plain.clone().huge(true).led();
-        let p = src.alloc_first(len).unwrap();
+        let src = plain.clone().huge(true);
+        let (p, whole) = src.alloc_led(len).unwrap().expect("a led block");
+        assert_eq!(whole, len + LEAD, "the length it is freed by");
         assert_eq!((p as usize + LEAD) % HUGE, 0, "a huge page after the lead");
-        assert_eq!(charge.bytes(), len + LEAD);
-        assert_eq!(
-            live().iter().find(|b| b.0 == p as usize).unwrap().1,
-            len + LEAD
-        );
-        // SAFETY: `len` bytes just mapped.
-        let s = unsafe { std::slice::from_raw_parts_mut(p, len) };
+        assert_eq!(charge.bytes(), whole);
+        assert_eq!(live().iter().find(|b| b.0 == p as usize).unwrap().1, whole);
+        // SAFETY: `whole` bytes just mapped.
+        let s = unsafe { std::slice::from_raw_parts_mut(p, whole) };
         s[0] = 1;
         s[LEAD - 1] = 2;
         #[cfg(not(supdb_emulated))]
         assert!(resident_of(p, len) <= LEAD / 2, "{}", resident_of(p, len));
         s[len - 1] = 3;
+        s[whole - 1] = 4;
         assert_eq!((s[0], s[LEAD - 1], s[len - 1]), (1, 2, 3));
-        let q = src.alloc(len, false).unwrap();
-        assert_eq!(q as usize % HUGE, 0, "no block after the first is led");
-        // SAFETY: from this source with this length, both.
-        unsafe {
-            src.free(q, len);
-            assert_eq!(
-                charge.bytes(),
-                len + LEAD,
-                "a block at a huge page has no lead"
-            );
-            src.free(p, len);
-        }
+        // SAFETY: from this source with this length.
+        unsafe { src.free(p, whole) };
         assert_eq!(charge.bytes(), 0);
+        assert_eq!(pool.counts().0, 0, "given to the pool");
         assert!(!live().iter().any(|b| b.0 == p as usize), "still counted");
-        assert_eq!(resident_of(p, len + LEAD), 0, "still mapped");
-        for (src, len) in [
-            (plain.clone().huge(true), len),
-            (plain.clone().led(), len),
-            (src, HUGE / 2),
-        ] {
-            let p = src.alloc_first(len).unwrap();
-            assert_eq!(charge.bytes(), len);
-            // SAFETY: as above.
-            unsafe { src.free(p, len) };
+        assert_eq!(resident_of(p, whole), 0, "still mapped");
+        for (src, len) in [(plain, len), (src, HUGE / 2)] {
+            assert!(src.alloc_led(len).unwrap().is_none());
             assert_eq!(charge.bytes(), 0);
         }
     }
