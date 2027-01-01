@@ -1,0 +1,42 @@
+[
+  {
+    "workload": "chase-floor",
+    "arm": "floor",
+    "guarantee": "buffered",
+    "quantity": "ops_per_s",
+    "unit": "chases/s",
+    "samples": [
+      5760845.607325832
+    ]
+  },
+  {
+    "workload": "page-floor",
+    "arm": "floor",
+    "guarantee": "buffered",
+    "quantity": "pages_per_s",
+    "unit": "pages/s",
+    "samples": [
+      1235337.9023142077
+    ]
+  },
+  {
+    "workload": "scan-floor",
+    "arm": "floor",
+    "guarantee": "buffered",
+    "quantity": "bytes_per_s",
+    "unit": "B/s",
+    "samples": [
+      15835070640.796165
+    ]
+  },
+  {
+    "workload": "wal-floor",
+    "arm": "floor",
+    "guarantee": "durable",
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      2519334.9509983053
+    ]
+  }
+]

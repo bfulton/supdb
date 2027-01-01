@@ -1,0 +1,3643 @@
+[
+  {
+    "workload": "beside-100k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "commit_p999_us",
+    "unit": "µs",
+    "samples": [
+      287.294
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      258.047
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      100.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      8021255.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "p50_us",
+    "unit": "µs",
+    "samples": [
+      0.061
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "p999_us",
+    "unit": "µs",
+    "samples": [
+      0.335
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      0.17
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "reads",
+    "unit": "reads",
+    "samples": [
+      7921255.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "reads_per_s",
+    "unit": "ops/s",
+    "samples": [
+      7921285.227624428
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "rewrites",
+    "unit": "rewrites",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      1.000115643
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "updates_per_s",
+    "unit": "ops/s",
+    "samples": [
+      99988.43703717571
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "commit_p999_us",
+    "unit": "µs",
+    "samples": [
+      755.665
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      755.665
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      5.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      3868828.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "p50_us",
+    "unit": "µs",
+    "samples": [
+      0.07
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "p999_us",
+    "unit": "µs",
+    "samples": [
+      0.252
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      0.131
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "reads",
+    "unit": "reads",
+    "samples": [
+      3863828.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "reads_per_s",
+    "unit": "ops/s",
+    "samples": [
+      7726006.018702635
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "rewrites",
+    "unit": "rewrites",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.500134594
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "updates_per_s",
+    "unit": "ops/s",
+    "samples": [
+      9997.308844426785
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "commit_p999_us",
+    "unit": "µs",
+    "samples": [
+      1143.285
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      1143.285
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      15.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      3685244.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "p50_us",
+    "unit": "µs",
+    "samples": [
+      0.071
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "p999_us",
+    "unit": "µs",
+    "samples": [
+      0.325
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      0.161
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "reads",
+    "unit": "reads",
+    "samples": [
+      3670244.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "reads_per_s",
+    "unit": "ops/s",
+    "samples": [
+      7339998.730364632
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "rewrites",
+    "unit": "rewrites",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.50012599
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "updates_per_s",
+    "unit": "ops/s",
+    "samples": [
+      29992.442504337756
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "commit_p999_us",
+    "unit": "µs",
+    "samples": [
+      406.46
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      137.215
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      634.0
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "device_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      0.04182989676403265
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      1193720.0
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "p50_us",
+    "unit": "µs",
+    "samples": [
+      0.117
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "p999_us",
+    "unit": "µs",
+    "samples": [
+      0.487
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      0.333
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "reads",
+    "unit": "reads",
+    "samples": [
+      560614.0
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "reads_per_s",
+    "unit": "ops/s",
+    "samples": [
+      5608461.229933845
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "rewrites",
+    "unit": "rewrites",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100007241
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "updates_per_s",
+    "unit": "ops/s",
+    "samples": [
+      6330601.601138062
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "load_merge_in_flight",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "load_seal_in_flight",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "memtable_entries",
+    "unit": "entries",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "read_merge_in_flight",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "read_seal_in_flight",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "shuffled_merge_in_flight",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "shuffled_seal_in_flight",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_upd100pct",
+    "unit": "µs/op",
+    "samples": [
+      0.6525555555555556
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_upd10pct",
+    "unit": "µs/op",
+    "samples": [
+      0.9966666666666667
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_upd1pct",
+    "unit": "µs/op",
+    "samples": [
+      4.61
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_upd100pct",
+    "unit": "ops",
+    "samples": [
+      9000.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_upd10pct",
+    "unit": "ops",
+    "samples": [
+      900.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_upd1pct",
+    "unit": "ops",
+    "samples": [
+      100.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_upd100pct",
+    "unit": "s",
+    "samples": [
+      0.004533954
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_upd10pct",
+    "unit": "s",
+    "samples": [
+      0.000869007
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_upd1pct",
+    "unit": "s",
+    "samples": [
+      0.000456377
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "bytes_on_disk_per_byte",
+    "unit": "B/B",
+    "samples": [
+      1.313544827586207
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      305.151
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      290.0
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.3974103448275862
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "device_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      1.3064827586206897
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "fs_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      0.0020870689655172413
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "handed_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      1.3043956896551725
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      290000.0
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      2861638.364142258
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.101340548
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      307.199
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      280.0
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.43268214285714285
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      280000.0
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      2773420.069008436
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100958381
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      502.849
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      70.0
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.8383857142857143
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "device_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      1.3806344827586208
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      70000.0
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      659238.0396773339
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.106183193
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "anon_peak_bytes_load",
+    "unit": "B",
+    "samples": [
+      12451840.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "anon_peak_bytes_mix",
+    "unit": "B",
+    "samples": [
+      15335424.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "anon_peak_bytes_read",
+    "unit": "B",
+    "samples": [
+      12451840.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "anon_peak_bytes_scan",
+    "unit": "B",
+    "samples": [
+      12451840.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cache_bytes_load",
+    "unit": "B",
+    "samples": [
+      1441792.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cache_bytes_mix",
+    "unit": "B",
+    "samples": [
+      1527808.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cache_bytes_read",
+    "unit": "B",
+    "samples": [
+      1445888.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cache_bytes_scan",
+    "unit": "B",
+    "samples": [
+      1445888.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "shmem_bytes_load",
+    "unit": "B",
+    "samples": [
+      81920.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "shmem_bytes_read",
+    "unit": "B",
+    "samples": [
+      81920.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "shmem_bytes_scan",
+    "unit": "B",
+    "samples": [
+      81920.0
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.1406526869168689
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      714462.0
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      7144451.533832832
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100002358
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.09078284187641758
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      1105319.0
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      11052910.471894166
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100002529
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.07339023428671322
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      1367171.0
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      13671497.955066718
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100001551
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.08081902117768595
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      1239040.0
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      12387125.83489932
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100026432
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      1.5181854652527043
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      132111.0
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      1304727.077031813
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.101255659
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.15152132695698378
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      662448.0
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      6624239.540104695
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.10000363
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.16655800632669285
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      601262.0
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      6012390.627297569
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100003815
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.12172439811321628
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      864116.0
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      8640883.664540408
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100003198
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.15017973038187632
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      665163.0
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      6651538.275287184
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100001379
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.08765150383851933
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      1145103.0
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      11450818.274370106
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100001849
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      1.6446081533800831
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      118503.0
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      1182610.6034014553
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100204581
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.1786419367782781
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      560725.0
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      5607032.054664035
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100003887
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_1t",
+    "unit": "µs/op",
+    "samples": [
+      0.09767934130672591
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_1t",
+    "unit": "ops",
+    "samples": [
+      1041213.0
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "values/s",
+    "samples": [
+      1413229.197058946
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "reads_per_s_1t",
+    "unit": "keys/s",
+    "samples": [
+      10412078.77257244
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_1t",
+    "unit": "s",
+    "samples": [
+      0.100000492
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      1.8572066666666667
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      150000.0
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.10613989599999998
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.14731651419505606
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      687669.0
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      0.166
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100000557
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_1t",
+    "unit": "µs/op",
+    "samples": [
+      0.051752353960200954
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      0.08427867306847045
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      0.05718482207477056
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_1t",
+    "unit": "ops",
+    "samples": [
+      1941303.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      2384328.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      5261536.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "reads_per_s_1t",
+    "unit": "reads/s",
+    "samples": [
+      19412772.39251035
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "reads_per_s_2t",
+    "unit": "reads/s",
+    "samples": [
+      23841570.797789507
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "reads_per_s_3t",
+    "unit": "reads/s",
+    "samples": [
+      52613224.95533131
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_1t",
+    "unit": "s",
+    "samples": [
+      0.100001327
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      0.100007169
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      0.100004058
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_1t",
+    "unit": "µs/op",
+    "samples": [
+      0.05618085612705387
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      0.0567147580207433
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      0.06760692484072534
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_1t",
+    "unit": "ops",
+    "samples": [
+      1788029.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      3539167.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      4442326.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "reads_per_s_1t",
+    "unit": "reads/s",
+    "samples": [
+      17880163.050842337
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "reads_per_s_2t",
+    "unit": "reads/s",
+    "samples": [
+      35375248.10232594
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "reads_per_s_3t",
+    "unit": "reads/s",
+    "samples": [
+      44419943.6070103
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_1t",
+    "unit": "s",
+    "samples": [
+      0.10000071
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      0.100046422
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      0.100007466
+    ]
+  },
+  {
+    "workload": "read-cold",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      4992.0
+    ]
+  },
+  {
+    "workload": "read-cold",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "reads_per_s",
+    "unit": "reads/s",
+    "samples": [
+      1831153.1532919484
+    ]
+  },
+  {
+    "workload": "read-cold",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.002726151000000001
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.11831994051301631
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      848589.0
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      0.105
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100000719
+    ]
+  },
+  {
+    "workload": "recover",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cold_open_first_read_us",
+    "unit": "µs",
+    "samples": [
+      1.632
+    ]
+  },
+  {
+    "workload": "recover",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cold_open_firstread_first_read_us",
+    "unit": "µs",
+    "samples": [
+      1.634
+    ]
+  },
+  {
+    "workload": "recover",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cold_open_firstread_ms",
+    "unit": "ms",
+    "samples": [
+      1.250565
+    ]
+  },
+  {
+    "workload": "recover",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cold_open_firstread_read_bytes",
+    "unit": "B",
+    "samples": [
+      8192.0
+    ]
+  },
+  {
+    "workload": "recover",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cold_open_ms",
+    "unit": "ms",
+    "samples": [
+      0.6903210000000001
+    ]
+  },
+  {
+    "workload": "recover",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cold_open_noverify_first_read_us",
+    "unit": "µs",
+    "samples": [
+      2.836
+    ]
+  },
+  {
+    "workload": "recover",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cold_open_noverify_ms",
+    "unit": "ms",
+    "samples": [
+      0.905152
+    ]
+  },
+  {
+    "workload": "recover",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cold_open_noverify_read_bytes",
+    "unit": "B",
+    "samples": [
+      8192.0
+    ]
+  },
+  {
+    "workload": "recover",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cold_open_read_bytes",
+    "unit": "B",
+    "samples": [
+      8192.0
+    ]
+  },
+  {
+    "workload": "recover",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "open_ms",
+    "unit": "ms",
+    "samples": [
+      1.585784
+    ]
+  },
+  {
+    "workload": "recover",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "replayed_log_bytes",
+    "unit": "B",
+    "samples": [
+      4312.0
+    ]
+  },
+  {
+    "workload": "recover",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "replayed_table_bytes",
+    "unit": "B",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "recover",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "seal_threshold_bytes",
+    "unit": "B",
+    "samples": [
+      33554432.0
+    ]
+  },
+  {
+    "workload": "recover",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "unrecovered_batches",
+    "unit": "batches",
+    "samples": [
+      10.0
+    ]
+  },
+  {
+    "workload": "recover-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cold_open_first_read_us",
+    "unit": "µs",
+    "samples": [
+      1.865
+    ]
+  },
+  {
+    "workload": "recover-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cold_open_firstread_first_read_us",
+    "unit": "µs",
+    "samples": [
+      2.344
+    ]
+  },
+  {
+    "workload": "recover-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cold_open_firstread_ms",
+    "unit": "ms",
+    "samples": [
+      0.660075
+    ]
+  },
+  {
+    "workload": "recover-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cold_open_firstread_read_bytes",
+    "unit": "B",
+    "samples": [
+      8192.0
+    ]
+  },
+  {
+    "workload": "recover-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cold_open_ms",
+    "unit": "ms",
+    "samples": [
+      0.570337
+    ]
+  },
+  {
+    "workload": "recover-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cold_open_noverify_first_read_us",
+    "unit": "µs",
+    "samples": [
+      1.5710000000000002
+    ]
+  },
+  {
+    "workload": "recover-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cold_open_noverify_ms",
+    "unit": "ms",
+    "samples": [
+      0.547872
+    ]
+  },
+  {
+    "workload": "recover-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cold_open_noverify_read_bytes",
+    "unit": "B",
+    "samples": [
+      8192.0
+    ]
+  },
+  {
+    "workload": "recover-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cold_open_read_bytes",
+    "unit": "B",
+    "samples": [
+      8192.0
+    ]
+  },
+  {
+    "workload": "recover-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "open_ms",
+    "unit": "ms",
+    "samples": [
+      1.26705
+    ]
+  },
+  {
+    "workload": "recover-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "replayed_log_bytes",
+    "unit": "B",
+    "samples": [
+      24.0
+    ]
+  },
+  {
+    "workload": "recover-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "replayed_table_bytes",
+    "unit": "B",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "recover-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "seal_threshold_bytes",
+    "unit": "B",
+    "samples": [
+      33554432.0
+    ]
+  },
+  {
+    "workload": "recover-shuffled",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "unrecovered_batches",
+    "unit": "batches",
+    "samples": [
+      10.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.44196082234290146
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      0.8010914715332424
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      0.47414347097440807
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "entries_per_s",
+    "unit": "entries/s",
+    "samples": [
+      226861420.58564794
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "entries_per_s_2t",
+    "unit": "entries/s",
+    "samples": [
+      250833865.56561106
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "entries_per_s_3t",
+    "unit": "entries/s",
+    "samples": [
+      634530480.1462663
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      226864.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      250854.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      634888.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100001137
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      0.100008027
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      0.100056344
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_upd0pct",
+    "unit": "µs/op",
+    "samples": [
+      0.7110846970758248
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_upd100pct",
+    "unit": "µs/op",
+    "samples": [
+      0.7261146496815286
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_upd10pct",
+    "unit": "µs/op",
+    "samples": [
+      1.365949013845262
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_upd1pct",
+    "unit": "µs/op",
+    "samples": [
+      1.0317919075144508
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "entries_per_s_upd0pct",
+    "unit": "entries/s",
+    "samples": [
+      141337763.29457116
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "entries_per_s_upd100pct",
+    "unit": "entries/s",
+    "samples": [
+      138158735.847567
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "entries_per_s_upd10pct",
+    "unit": "entries/s",
+    "samples": [
+      74175852.49956183
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "entries_per_s_upd1pct",
+    "unit": "entries/s",
+    "samples": [
+      97224983.02667755
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_upd0pct",
+    "unit": "ops",
+    "samples": [
+      141339.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_upd100pct",
+    "unit": "ops",
+    "samples": [
+      138160.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_upd10pct",
+    "unit": "ops",
+    "samples": [
+      74177.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_upd1pct",
+    "unit": "ops",
+    "samples": [
+      97226.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_upd0pct",
+    "unit": "s",
+    "samples": [
+      0.100000875
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_upd100pct",
+    "unit": "s",
+    "samples": [
+      0.100000915
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_upd10pct",
+    "unit": "s",
+    "samples": [
+      0.100001547
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_upd1pct",
+    "unit": "s",
+    "samples": [
+      0.100001046
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "updates_per_s_upd100pct",
+    "unit": "ops/s",
+    "samples": [
+      1985022.3447348606
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "updates_per_s_upd10pct",
+    "unit": "ops/s",
+    "samples": [
+      1035664.8450472781
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "updates_per_s_upd1pct",
+    "unit": "ops/s",
+    "samples": [
+      219117.08959916912
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      0.8668779446874142
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      0.495996452281371
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "entries_per_s_2t",
+    "unit": "entries/s",
+    "samples": [
+      236632905.58560547
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "entries_per_s_3t",
+    "unit": "entries/s",
+    "samples": [
+      606487426.8942525
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      236655.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      606587.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      0.100009337
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      0.100016418
+    ]
+  },
+  {
+    "workload": "snapshot-hold",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "kept_disk_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      1.3029517241379311
+    ]
+  },
+  {
+    "workload": "snapshot-hold",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "kept_memory_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      3.35448275862069
+    ]
+  },
+  {
+    "workload": "threads-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_1t",
+    "unit": "µs/op",
+    "samples": [
+      0.18253753901463998
+    ]
+  },
+  {
+    "workload": "threads-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      0.19100928411964077
+    ]
+  },
+  {
+    "workload": "threads-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      0.21884549133532682
+    ]
+  },
+  {
+    "workload": "threads-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_1t",
+    "unit": "ops",
+    "samples": [
+      559085.0
+    ]
+  },
+  {
+    "workload": "threads-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      1047703.0
+    ]
+  },
+  {
+    "workload": "threads-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      1374143.0
+    ]
+  },
+  {
+    "workload": "threads-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s_1t",
+    "unit": "ops/s",
+    "samples": [
+      5590604.460652089
+    ]
+  },
+  {
+    "workload": "threads-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s_2t",
+    "unit": "ops/s",
+    "samples": [
+      10475629.82731728
+    ]
+  },
+  {
+    "workload": "threads-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s_3t",
+    "unit": "ops/s",
+    "samples": [
+      13740266.611625994
+    ]
+  },
+  {
+    "workload": "threads-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_1t",
+    "unit": "s",
+    "samples": [
+      0.100004392
+    ]
+  },
+  {
+    "workload": "threads-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      0.100013366
+    ]
+  },
+  {
+    "workload": "threads-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      0.100008467
+    ]
+  },
+  {
+    "workload": "threads-A-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_1t",
+    "unit": "µs/op",
+    "samples": [
+      0.11988981794659416
+    ]
+  },
+  {
+    "workload": "threads-A-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      0.16533745208820544
+    ]
+  },
+  {
+    "workload": "threads-A-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      0.18199829054217534
+    ]
+  },
+  {
+    "workload": "threads-A-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_1t",
+    "unit": "ops",
+    "samples": [
+      837886.0
+    ]
+  },
+  {
+    "workload": "threads-A-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      1215254.0
+    ]
+  },
+  {
+    "workload": "threads-A-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      1644966.0
+    ]
+  },
+  {
+    "workload": "threads-A-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s_1t",
+    "unit": "ops/s",
+    "samples": [
+      8378616.014701652
+    ]
+  },
+  {
+    "workload": "threads-A-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s_2t",
+    "unit": "ops/s",
+    "samples": [
+      12142679.051768849
+    ]
+  },
+  {
+    "workload": "threads-A-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s_3t",
+    "unit": "ops/s",
+    "samples": [
+      16447738.246263307
+    ]
+  },
+  {
+    "workload": "threads-A-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_1t",
+    "unit": "s",
+    "samples": [
+      0.100002912
+    ]
+  },
+  {
+    "workload": "threads-A-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      0.100081209
+    ]
+  },
+  {
+    "workload": "threads-A-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      0.100011684
+    ]
+  },
+  {
+    "workload": "threads-RMW",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_1t",
+    "unit": "µs/op",
+    "samples": [
+      0.14740914942218653
+    ]
+  },
+  {
+    "workload": "threads-RMW",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      0.15321779968146718
+    ]
+  },
+  {
+    "workload": "threads-RMW",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      0.1884792254335043
+    ]
+  },
+  {
+    "workload": "threads-RMW",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_1t",
+    "unit": "ops",
+    "samples": [
+      682054.0
+    ]
+  },
+  {
+    "workload": "threads-RMW",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      1310383.0
+    ]
+  },
+  {
+    "workload": "threads-RMW",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      1596351.0
+    ]
+  },
+  {
+    "workload": "threads-RMW",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s_1t",
+    "unit": "ops/s",
+    "samples": [
+      6820457.131445853
+    ]
+  },
+  {
+    "workload": "threads-RMW",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s_2t",
+    "unit": "ops/s",
+    "samples": [
+      13103013.027137758
+    ]
+  },
+  {
+    "workload": "threads-RMW",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s_3t",
+    "unit": "ops/s",
+    "samples": [
+      15961700.262424245
+    ]
+  },
+  {
+    "workload": "threads-RMW",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_1t",
+    "unit": "s",
+    "samples": [
+      0.100001215
+    ]
+  },
+  {
+    "workload": "threads-RMW",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      0.100006235
+    ]
+  },
+  {
+    "workload": "threads-RMW",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      0.100011338
+    ]
+  },
+  {
+    "workload": "threads-RMW-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_1t",
+    "unit": "µs/op",
+    "samples": [
+      0.105863939109617
+    ]
+  },
+  {
+    "workload": "threads-RMW-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      0.1399051428683752
+    ]
+  },
+  {
+    "workload": "threads-RMW-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      0.1411668332738811
+    ]
+  },
+  {
+    "workload": "threads-RMW-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_1t",
+    "unit": "ops",
+    "samples": [
+      950692.0
+    ]
+  },
+  {
+    "workload": "threads-RMW-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      1424458.0
+    ]
+  },
+  {
+    "workload": "threads-RMW-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      2127759.0
+    ]
+  },
+  {
+    "workload": "threads-RMW-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s_1t",
+    "unit": "ops/s",
+    "samples": [
+      9506831.776601113
+    ]
+  },
+  {
+    "workload": "threads-RMW-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s_2t",
+    "unit": "ops/s",
+    "samples": [
+      14243479.40634627
+    ]
+  },
+  {
+    "workload": "threads-RMW-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s_3t",
+    "unit": "ops/s",
+    "samples": [
+      21261149.391010415
+    ]
+  },
+  {
+    "workload": "threads-RMW-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_1t",
+    "unit": "s",
+    "samples": [
+      0.100000928
+    ]
+  },
+  {
+    "workload": "threads-RMW-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      0.100007727
+    ]
+  },
+  {
+    "workload": "threads-RMW-uniform",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      0.100077327
+    ]
+  },
+  {
+    "workload": "ycsb1-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.17029290978813674
+    ]
+  },
+  {
+    "workload": "ycsb1-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      588304.0
+    ]
+  },
+  {
+    "workload": "ycsb1-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      5882827.6299225595
+    ]
+  },
+  {
+    "workload": "ycsb1-A",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.10000361
+    ]
+  },
+  {
+    "workload": "ycsb1-B",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.09867344691427943
+    ]
+  },
+  {
+    "workload": "ycsb1-B",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      1017072.0
+    ]
+  },
+  {
+    "workload": "ycsb1-B",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      10170652.060044238
+    ]
+  },
+  {
+    "workload": "ycsb1-B",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100000668
+    ]
+  },
+  {
+    "workload": "ycsb1-C",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.0867570687670739
+    ]
+  },
+  {
+    "workload": "ycsb1-C",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      1153808.0
+    ]
+  },
+  {
+    "workload": "ycsb1-C",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      11537976.619729487
+    ]
+  },
+  {
+    "workload": "ycsb1-C",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100000896
+    ]
+  },
+  {
+    "workload": "ycsb1-D",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.2237984223336559
+    ]
+  },
+  {
+    "workload": "ycsb1-D",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      545616.0
+    ]
+  },
+  {
+    "workload": "ycsb1-D",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      5456087.161236398
+    ]
+  },
+  {
+    "workload": "ycsb1-D",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100001335
+    ]
+  },
+  {
+    "workload": "ycsb1-E",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      1.0562591478289152
+    ]
+  },
+  {
+    "workload": "ycsb1-E",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      98384.0
+    ]
+  },
+  {
+    "workload": "ycsb1-E",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      983579.1253085943
+    ]
+  },
+  {
+    "workload": "ycsb1-E",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100026523
+    ]
+  },
+  {
+    "workload": "ycsb1-F",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.19874869201255668
+    ]
+  },
+  {
+    "workload": "ycsb1-F",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      504592.0
+    ]
+  },
+  {
+    "workload": "ycsb1-F",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      5045908.041197942
+    ]
+  },
+  {
+    "workload": "ycsb1-F",
+    "arm": "supdb-heldpartinplace",
+    "guarantee": "memory",
+    "size": 10000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100000237
+    ]
+  }
+]
