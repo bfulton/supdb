@@ -6313,8 +6313,10 @@ fn run_concurrent(seed: u64, secs_ops: usize) -> Result<(u64, u64), String> {
     );
     // Per key: the (epoch, n) the writer has committed, and has begun to
     // commit, written ahead of the call that commits it: a handle at its
-    // latest sees nothing the writer has only staged. Under the stride form
-    // n is how many times the key was put.
+    // latest sees nothing the writer has only staged. In a store under
+    // `Atomicity::Write` a write is its own commit: begun ahead of its call,
+    // and every handle's to see once the call is back. Under the stride form n
+    // is how many times the key was put.
     let committed: Arc<Vec<AtomicU64>> =
         Arc::new((0..keys.len()).map(|_| AtomicU64::new(0)).collect());
     let begun: Arc<Vec<AtomicU64>> = Arc::new((0..keys.len()).map(|_| AtomicU64::new(0)).collect());
@@ -6492,6 +6494,7 @@ fn run_concurrent(seed: u64, secs_ops: usize) -> Result<(u64, u64), String> {
         }));
     }
     // The writer.
+    let by_write = shares(&cfg);
     let mut staged: Vec<usize> = Vec::new();
     // Ahead of every call that commits what is staged.
     let begin = |staged: &[usize], epoch: &[u32], n: &[u32]| {
@@ -6507,17 +6510,28 @@ fn run_concurrent(seed: u64, secs_ops: usize) -> Result<(u64, u64), String> {
             db.zpages_convert_ask(step / 53);
         }
         let i = rng.below(keys.len());
+        let ahead = |e: u32, n: u32| {
+            if by_write {
+                begun[i].store(pack(e, n), Ordering::SeqCst);
+            }
+        };
         if stride {
             n[i] += 1;
+            ahead(epoch[i], n[i]);
             db.put(&keys[i], &cvalue(epoch[i], n[i], STRIDE_PAD));
         } else if rng.chance(4) {
+            ahead(epoch[i] + 1, 0);
             db.delete(&keys[i]);
             epoch[i] += 1;
             n[i] = 0;
         } else {
             let pad = rng.below(60);
+            ahead(epoch[i], n[i] + 1);
             db.append(&keys[i], &cvalue(epoch[i], n[i], pad));
             n[i] += 1;
+        }
+        if by_write {
+            committed[i].store(pack(epoch[i], n[i]), Ordering::SeqCst);
         }
         staged.push(i);
         if rng.chance(8) {
