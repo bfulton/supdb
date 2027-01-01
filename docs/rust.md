@@ -506,7 +506,10 @@ as its key is in the table those writes go to. A program that writes the same ke
 over and over wants a table that holds them all:
 `Options::shared_table_bytes` is its size, and by default it is written out
 as a segment at a tenth of the store or 32 MiB, whichever is less, until the store
-is large. A `sync` writes it out too, so such a program syncs seldom.
+is large. A `sync` writes it out too, so such a program syncs seldom. Where the
+number of keys is known, `Options::shared_index_slots` at three a key or more makes
+the table's index large enough from the start. Under a limit on memory neither
+takes more than the limit leaves the table.
 
 A snapshot there closes the table that every handle writes, where a write has
 come to it. That costs the store a seal and has the handles' next writes wait for

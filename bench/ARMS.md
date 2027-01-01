@@ -455,17 +455,19 @@ The live table of `supdb-heldinplace` follows who writes it: the one writer's,
 with the block cache, the upkeep thread and ordered ingest, until a thread's
 handle writes or the writer itself puts, and then one every handle writes at
 once with no lock between them, sized from the store's keys as FASTER's log is
-(`Options::shared_table_bytes`), until the handles have gone and the writer has left it. The first the writer's
-own puts ask for has an index for four of the store's seals and no more, since
-the put that asks waits while it is zeroed; where they fill it, the next has
-the whole. So in the `threads`
-workloads its threads write through their own handles, as FASTER's sessions do,
-and in the loads and the scans it is the arm it was. The handles are claimed as
-handles that write, where the threads are given them and outside every clock
-(`Db::writer`, `Engine::thread_writers`): the claim installs the shared table
-and makes it whole, its index and its arena populated, so that a cell times its
-operations and not the first touches of a table made inside it. FASTER's store
-for those workloads is opened with its log allocated and zeroed whole
+(`Options::shared_table_bytes`), with an index of three slots a key as FASTER's
+is sized for them (`Options::shared_index_slots`), which a bound holds to the
+room it leaves the table, until the handles have gone and the writer has left
+it. The first the writer's own puts ask for has an index for four of the store's
+seals and no more, since the put that asks waits while it is zeroed; where they
+fill it, the next has the whole. So in the `threads` workloads its threads write
+through their own handles, as FASTER's sessions do, and in the loads and the
+scans it is the arm it was. The handles are claimed as handles that write, where
+the threads are given them and outside every clock (`Db::writer`,
+`Engine::thread_writers`): the claim installs the shared table and makes it
+whole, its index and its arena populated, so that a cell times its operations
+and not the first touches of a table made inside it. FASTER's store for those
+workloads is opened with its log allocated and zeroed whole
 (`Sizing::log_whole`, FASTER's own `pre_allocate_log`), for the same reason:
 left to itself it takes each 32 MiB page as its tail comes near, on the thread
 that moves it. Supdb's shared table asks the kernel for pages of 2 MiB. FASTER

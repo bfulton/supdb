@@ -2138,12 +2138,18 @@ pub struct Options {
     /// No more than 4,294,967,294, since the table's records are named by
     /// thirty-two-bit offsets.
     pub shared_table_bytes: usize,
-    /// Under `shared_writers`: the slots a shared table's index
-    /// is made with, rounded up to a power of two; zero sizes it from the
-    /// table's cap, two slots for each record of the mean size of the
-    /// store's own (`shared_entry_bytes`). A table finds itself full where
-    /// its entries pass half its slots, as by the cap.
-    #[doc(hidden)]
+    /// Under `Atomicity::Write`, the slots of the index of the table that
+    /// `shared_table_bytes` sizes, eight bytes each and rounded up to a power of
+    /// two. Zero, the default, takes two for each record that table holds, at the
+    /// mean size of the store's own.
+    ///
+    /// A table whose keys pass half its slots is written out as one whose bytes
+    /// are full is. So a program that knows how many keys it writes over and over
+    /// gives it three slots a key or more, and a put or a read of one of them then
+    /// looks at fewer slots. The index is zeroed whole as the table is made, by
+    /// the write that asks for the table. Under a bound on memory it is no larger
+    /// than one for the records that half of the room the bound leaves the table
+    /// would hold, whatever is asked for here.
     pub shared_index_slots: usize,
     /// Whether a shared table's index keeps two bits a slot beside its
     /// slots, a mark by each key's hash, and a read asks the mark before it
@@ -3523,7 +3529,10 @@ impl Options {
     /// grown: sized for a cap the top is far under, it is most of what the
     /// table may take, in this one and in the one made while it seals. So it
     /// is sized for half the top's bytes where the cap is more, the entries'
-    /// blocks and its own being the rest, and for `SEAL_CAP_FLOOR` at least.
+    /// blocks and its own being the rest, and for `SEAL_CAP_FLOOR` at least. Slots
+    /// asked for by number (`shared_index_slots`) are held to the same: taken as
+    /// asked, three slots a key of a store of ten million were 256 MiB in one
+    /// write, and under a bound of 1 GiB ended the process.
     pub(super) fn table_of(
         &self,
         of: TableFor,
@@ -3550,7 +3559,7 @@ impl Options {
             };
             let whole = match self.shared_index_slots {
                 0 => slots_for(cap),
-                slots => slots,
+                slots => slots.min(slots_for(usize::MAX)),
             };
             MemTable::new_shared(
                 self.block_shape(pool),

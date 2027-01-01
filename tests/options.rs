@@ -103,6 +103,9 @@ fn values(name: &str) -> Vec<Value> {
         "shared_table_bytes" => each(name, &[1, 64 << 10, 4 << 20], |o, v| {
             (o.sync, o.atomicity, o.shared_table_bytes) = (Sync::Unlogged, Atomicity::Write, v)
         }),
+        "shared_index_slots" => each(name, &[1, 1 << 10, 1 << 16], |o, v| {
+            (o.sync, o.atomicity, o.shared_index_slots) = (Sync::Unlogged, Atomicity::Write, v)
+        }),
         // Between the ends of these, a size the life passes many times.
         "scan_cache_bytes" => each(name, &[16 << 10], |o, v| o.scan_cache_bytes = v),
         "seal_sync_every" => each(name, &[8 << 10], |o, v| o.seal_sync_every = v),

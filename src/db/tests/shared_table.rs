@@ -2623,6 +2623,63 @@ fn the_index_for_the_writers_own_puts_is_small_until_they_fill_it() {
     }
 }
 
+/// An index asked for by its slots is held to the memory the store may take as
+/// one sized from the table's bytes is, for a handle's writes and for the
+/// writer's own; and one that fits is made as asked.
+#[test]
+fn an_index_asked_for_by_slots_is_held_to_the_memory_the_store_may_take() {
+    const MEMORY: u64 = 256 << 20;
+    // Its words are as many bytes as the whole of the memory.
+    let asked = MEMORY as usize / 8;
+    let made = |slots: usize, by_handle: bool| {
+        let d = crate::scratch::path(&format!("index-held-{slots}-{by_handle}"));
+        let _ = std::fs::remove_dir_all(&d);
+        let opts = super::Options {
+            sync: super::SyncPolicy::Unlogged,
+            atomicity: super::Atomicity::Write,
+            memory_budget: Some(MEMORY),
+            // So large that the writer's own first table is sized for no less.
+            seal_bytes: 1 << 30,
+            seal_idle: false,
+            shared_table_bytes: 1 << 30,
+            shared_index_slots: slots,
+            ..super::Options::default()
+        };
+        let mut db = super::Db::create(&d, opts).unwrap();
+        db.append(b"~", b"");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        if by_handle {
+            let w = db.writer().unwrap();
+            assert!(w.put(&key(0), b"").unwrap());
+        } else {
+            db.put(&key(0), b"");
+        }
+        let got = {
+            let _op = db.op();
+            let t = db.mem();
+            assert!(t.shared.is_some(), "premise: a shared table");
+            (t.index().unwrap().slots.len(), t.charge.top())
+        };
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+        got
+    };
+    for by_handle in [true, false] {
+        let (slots, top) = made(asked, by_handle);
+        assert!(
+            top < MEMORY as usize,
+            "premise: the store has a room, {top}"
+        );
+        assert!(
+            slots * 8 <= top / 4,
+            "{slots} slots in a table that may take {top}, {by_handle}"
+        );
+        assert_eq!(slots, made(0, by_handle).0, "as by its bytes, {by_handle}");
+        assert_eq!(made(1 << 12, by_handle).0, 1 << 12, "as asked, {by_handle}");
+    }
+}
+
 /// A table made for the writer's own puts takes the memory its writes touch:
 /// one put after scans has the pages of its record and of its entry, and
 /// neither a huge page for its first record nor the whole of a block of

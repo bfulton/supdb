@@ -24,8 +24,9 @@ the open, and refuses a newer one by its version.
   commit's writes together. `Write`, which `Unlogged` alone takes, shows each
   write by itself as its call returns, and takes writes from handles on any
   thread (`Db::writer`).
-- `Options::shared_table_bytes`: under `Atomicity::Write`, how much the table those
-  writes go to holds before it is written out.
+- `Options::shared_table_bytes` and `Options::shared_index_slots`: under
+  `Atomicity::Write`, how much the table those writes go to holds before it is
+  written out, and how large its index is made.
 - `Reader::scan_range` and `Reader::scan_prefix`: a scan to an end key, and
   over the keys that share a prefix.
 - `Reader::cursor`: a position in the store that outlives a call.
