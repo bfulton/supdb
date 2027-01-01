@@ -997,6 +997,14 @@ is near (`Options::scan_cache_copies_fit`).
   10 --reps 6`, at `6ad03f8a6`. After as many point reads as the rewrite writes it
   runs at 0.23 and 0.37: `--passes read,scan,lag --reps 2` and no `--ops-div`
   ([open](../ROADMAP.md#cells-a-comparator-wins)).
+- The copies then hold the memory the records had, and the point reads after the
+  scans wait for the records to be read back. Beside a rewrite they ran at 0.94
+  million a second against 1.26 where the store stays near for two stores' worth,
+  six runs of seven reading 110 to 137 bytes an operation from disk, against one
+  of seven. The full rewrite before them took 3.5 s against 4.3, and the scans
+  between ran at 32 million entries a second against 1.6. `bench run --scale ooc --bound 1073741824 --arms
+  supdb --bottom 3000000 --top 3000000 --reps 1 --passes load,lag,beside`, at
+  `2e3f4535d` and `15b5e3a39` by turns, medians of seven each.
 
 ### Heads held in memory for partitions left raw
 

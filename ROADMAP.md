@@ -176,6 +176,8 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   keys the pass after a full rewrite with as many point reads before it runs at
   0.23 and 0.37 of LMDB's
   ([measured](docs/measurements.md#the-block-caches-budget-grows-into-the-room)).
+  With fewer before it the copies have the place, and the point reads after the
+  scans run at three quarters of their rate while the records are read back.
   Done when scans count toward it, and that pass reads level, with the point
   reads after it no slower.
 - **Buffered bursts.** RocksDB without a sync leads all three update bursts at

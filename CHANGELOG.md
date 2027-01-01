@@ -99,7 +99,10 @@ the open, and refuses a newer one by its version.
   its room back once the writes after those reads outnumber them. 0.1.0 waited for
   two stores' worth of writes. Without a sync at each commit, writing a store of
   millions of keys over after as many point reads is faster by it, and the first
-  scans after that are slower. The two together take less time than they did.
+  scans after that are slower. Where a memory limit leaves no room for both the
+  records and the scans' copies of them, the rewrite and the scans after it are
+  faster, and point reads after those scans are slower until the records are read
+  back from disk. Either way the whole takes less time than it did.
 - `settle` also merges what a delete made due and makes again work that was put
   off, so it may take longer, and it answers `Err` where one of them cannot be
   done. `commit` no longer answers a merge or a promotion that only wanted room:
