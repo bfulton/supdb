@@ -1,0 +1,4501 @@
+[
+  {
+    "workload": "beside-100k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p999_us",
+    "unit": "µs",
+    "samples": [
+      2561.013
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      2015.231
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      100.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      607774.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p50_us",
+    "unit": "µs",
+    "samples": [
+      1.895
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p999_us",
+    "unit": "µs",
+    "samples": [
+      22.783
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      3.567
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads",
+    "unit": "reads",
+    "samples": [
+      507774.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s",
+    "unit": "ops/s",
+    "samples": [
+      507761.1978169194
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "rewrites",
+    "unit": "rewrites",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      1.000097397
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s",
+    "unit": "ops/s",
+    "samples": [
+      99990.26124852516
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p999_us",
+    "unit": "µs",
+    "samples": [
+      6483.888
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      6483.888
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      5.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      260929.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p50_us",
+    "unit": "µs",
+    "samples": [
+      1.815
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p999_us",
+    "unit": "µs",
+    "samples": [
+      34.303
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      3.775
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads",
+    "unit": "reads",
+    "samples": [
+      255929.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s",
+    "unit": "ops/s",
+    "samples": [
+      511706.14506097935
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "rewrites",
+    "unit": "rewrites",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.500162514
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s",
+    "unit": "ops/s",
+    "samples": [
+      9996.75077608875
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p999_us",
+    "unit": "µs",
+    "samples": [
+      1552.249
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      1552.249
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      15.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      257710.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p50_us",
+    "unit": "µs",
+    "samples": [
+      1.895
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p999_us",
+    "unit": "µs",
+    "samples": [
+      31.615
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      4.863
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads",
+    "unit": "reads",
+    "samples": [
+      242710.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s",
+    "unit": "ops/s",
+    "samples": [
+      485462.0934471986
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "rewrites",
+    "unit": "rewrites",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.50011747
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s",
+    "unit": "ops/s",
+    "samples": [
+      29992.95345551517
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      163.52862128531987
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p999_us",
+    "unit": "µs",
+    "samples": [
+      23068.671
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      3735.551
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      1000.0
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "device_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      23.094201379310345
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0008762556459124514
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      1195998.0
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p50_us",
+    "unit": "µs",
+    "samples": [
+      4.047
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p999_us",
+    "unit": "µs",
+    "samples": [
+      184.319
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      55.551
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      3.599417390330084
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      432.3082361258395
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads",
+    "unit": "reads",
+    "samples": [
+      195998.0
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s",
+    "unit": "ops/s",
+    "samples": [
+      176155.5190848994
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0021973280891774065
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "rewrites",
+    "unit": "rewrites",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      1.112958391
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s",
+    "unit": "ops/s",
+    "samples": [
+      898506.1868319208
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "group_bytes",
+    "unit": "B",
+    "samples": [
+      1310720.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "load_merge_in_flight",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "load_seal_in_flight",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "memtable_entries",
+    "unit": "entries",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_div",
+    "unit": "1",
+    "samples": [
+      10.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "process_bytes",
+    "unit": "B",
+    "samples": [
+      12378112.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_merge_in_flight",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_seal_in_flight",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "room_above_bytes",
+    "unit": "B",
+    "samples": [
+      13900242944.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "shuffled_merge_in_flight",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "shuffled_seal_in_flight",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "store_to_bound",
+    "unit": "B/B",
+    "samples": [
+      0.8642673492431641
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd100pct",
+    "unit": "B/op",
+    "samples": [
+      619.4835911111111
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd10pct",
+    "unit": "B/op",
+    "samples": [
+      34.05596444444444
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd1pct",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd100pct",
+    "unit": "µs/op",
+    "samples": [
+      3.968834
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd10pct",
+    "unit": "µs/op",
+    "samples": [
+      1.2806377777777778
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd1pct",
+    "unit": "µs/op",
+    "samples": [
+      0.64829
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd100pct",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd10pct",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd1pct",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd100pct",
+    "unit": "ops",
+    "samples": [
+      9000000.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd10pct",
+    "unit": "ops",
+    "samples": [
+      900000.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd1pct",
+    "unit": "ops",
+    "samples": [
+      100000.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd100pct",
+    "unit": "B/op",
+    "samples": [
+      0.009102222222222222
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd10pct",
+    "unit": "B/op",
+    "samples": [
+      0.004551111111111111
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd1pct",
+    "unit": "B/op",
+    "samples": [
+      0.04096
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd100pct",
+    "unit": "us/io",
+    "samples": [
+      614.5439762781577
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd10pct",
+    "unit": "us/io",
+    "samples": [
+      2385.321100917431
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd1pct",
+    "unit": "us/io",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd100pct",
+    "unit": "refaults/op",
+    "samples": [
+      0.014266333333333334
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd10pct",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd1pct",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd100pct",
+    "unit": "s",
+    "samples": [
+      15.597559155
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd10pct",
+    "unit": "s",
+    "samples": [
+      0.974824098
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd1pct",
+    "unit": "s",
+    "samples": [
+      0.112631371
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      87.834624
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bytes_on_disk_per_byte",
+    "unit": "B/B",
+    "samples": [
+      2.166699255172414
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      1728.511
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.5935839
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "device_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      2.0076544
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "fs_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      0.025072356034482757
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "handed_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      1.9825820439655173
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      10000000.0
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      1337102.8514396618
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0008192
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      200.60198300283287
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0036736
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      7.478856237
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      182.0311552
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      1867.775
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.6540624
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      1e-7
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      10000000.0
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      1186420.3240406548
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      2.0230144
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      5112.167606768735
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0093202
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      8.428716027
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      577.7178624
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      10878.975
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      3.8842089
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "device_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      9.442734786206897
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      10000000.0
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      456073.8533682576
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0126976
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      1772.0116312576952
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0921557
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      21.926273401
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "anon_peak_bytes_load",
+    "unit": "B",
+    "samples": [
+      58363904.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "anon_peak_bytes_mix",
+    "unit": "B",
+    "samples": [
+      73867264.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "anon_peak_bytes_read",
+    "unit": "B",
+    "samples": [
+      31076352.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "anon_peak_bytes_scan",
+    "unit": "B",
+    "samples": [
+      36937728.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cache_bytes_load",
+    "unit": "B",
+    "samples": [
+      1247703040.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cache_bytes_mix",
+    "unit": "B",
+    "samples": [
+      1003167744.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cache_bytes_read",
+    "unit": "B",
+    "samples": [
+      1001238528.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cache_bytes_scan",
+    "unit": "B",
+    "samples": [
+      1001238528.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "shmem_bytes_load",
+    "unit": "B",
+    "samples": [
+      10199040.0
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      2.7076985846028307
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      832050.505391292
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.200308754
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      1.4839138325915042
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      185128.0
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      1849625.1958260504
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.02212523227172551
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100089467
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.5034328807050822
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      432290.0
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      4322831.5263486225
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100001584
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      1.055091690290574
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      180608.0
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      1802230.5436925057
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100213594
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      3.079223841552317
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      537329.0970864893
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.310176763
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      2.715756568486863
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      902376.2098878107
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.18469791
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      2.1014117971764055
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      753567.4921472622
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.221170634
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      1.009592406290212
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      179517.0
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      1787054.752053806
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100454113
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.35696456374606783
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      283241.0
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      2832376.7195735453
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100001175
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      1.419243161513677
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      1441222.2421043238
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.115642817
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      3.3824032351935296
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      271977.1482472032
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.612797807
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      2.4778870442259113
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      637006.9900153291
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.261640771
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_1t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_1t",
+    "unit": "µs/op",
+    "samples": [
+      5.45028
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_1t",
+    "unit": "faults/op",
+    "samples": [
+      0.075344
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_1t",
+    "unit": "ops",
+    "samples": [
+      125000.0
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "values/s",
+    "samples": [
+      610915.870829433
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_1t",
+    "unit": "B/op",
+    "samples": [
+      6146.162688
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_1t",
+    "unit": "us/io",
+    "samples": [
+      80.76624385192855
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_1t",
+    "unit": "keys/s",
+    "samples": [
+      95171.9704781268
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_1t",
+    "unit": "refaults/op",
+    "samples": [
+      1.500528
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_1t",
+    "unit": "s",
+    "samples": [
+      1.313411915
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      131.8895616
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      2.0287377
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      10000000.0
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0110592
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      400.5859375
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0322025
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      16.368865956
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      3.53432
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.000696
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      125000.0
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      69.631
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      13.828096
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      158.53658536585365
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.003376
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.450245286
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_1t",
+    "unit": "B/op",
+    "samples": [
+      984.424448
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_1t",
+    "unit": "µs/op",
+    "samples": [
+      1.708468
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      0.4398465
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      0.43768233333333334
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_1t",
+    "unit": "faults/op",
+    "samples": [
+      0.014425
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_2t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_3t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_1t",
+    "unit": "ops",
+    "samples": [
+      1000000.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      2000000.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      3000000.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_1t",
+    "unit": "B/op",
+    "samples": [
+      59.211776
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_1t",
+    "unit": "us/io",
+    "samples": [
+      3430.186013656699
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_1t",
+    "unit": "reads/s",
+    "samples": [
+      543022.4448781256
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_2t",
+    "unit": "reads/s",
+    "samples": [
+      4508362.688184469
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_3t",
+    "unit": "reads/s",
+    "samples": [
+      6743800.124446491
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_1t",
+    "unit": "refaults/op",
+    "samples": [
+      0.061983
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_2t",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_3t",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_1t",
+    "unit": "s",
+    "samples": [
+      1.841544506
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      0.443620032
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      0.444853042
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_1t",
+    "unit": "B/op",
+    "samples": [
+      14.917632
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_1t",
+    "unit": "µs/op",
+    "samples": [
+      1.345265
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      0.608092
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      0.462432
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_1t",
+    "unit": "faults/op",
+    "samples": [
+      0.003154
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_2t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_3t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_1t",
+    "unit": "ops",
+    "samples": [
+      1000000.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      2000000.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      3000000.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_1t",
+    "unit": "B/op",
+    "samples": [
+      13.04576
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_1t",
+    "unit": "us/io",
+    "samples": [
+      53.5607420706164
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_1t",
+    "unit": "reads/s",
+    "samples": [
+      1610355.3371760556
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_2t",
+    "unit": "reads/s",
+    "samples": [
+      4746502.282888417
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_3t",
+    "unit": "reads/s",
+    "samples": [
+      8439423.901181594
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_1t",
+    "unit": "refaults/op",
+    "samples": [
+      0.003396
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_2t",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_3t",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_1t",
+    "unit": "s",
+    "samples": [
+      0.620980958
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      0.421362907
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      0.355474501
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.465981
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      1000000.0
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      0.691
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.463481307
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      2.972406924631653
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      2.581579
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      2.6460323333333333
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s",
+    "unit": "entries/s",
+    "samples": [
+      34137961.18184124
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_2t",
+    "unit": "entries/s",
+    "samples": [
+      77237849.70893838
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_3t",
+    "unit": "entries/s",
+    "samples": [
+      109881272.09512076
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_2t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_3t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      34139.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      2000000.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      3000000.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_2t",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_3t",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100003043
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      2.589404039
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      2.730219575
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd0pct",
+    "unit": "B/op",
+    "samples": [
+      33085.44
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd100pct",
+    "unit": "B/op",
+    "samples": [
+      22962.176
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd10pct",
+    "unit": "B/op",
+    "samples": [
+      0.8192
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd1pct",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd0pct",
+    "unit": "µs/op",
+    "samples": [
+      26.0639
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd100pct",
+    "unit": "µs/op",
+    "samples": [
+      124.5803
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd10pct",
+    "unit": "µs/op",
+    "samples": [
+      29.9851
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd1pct",
+    "unit": "µs/op",
+    "samples": [
+      7.750585994726047
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_upd0pct",
+    "unit": "entries/s",
+    "samples": [
+      2837745.786349758
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_upd100pct",
+    "unit": "entries/s",
+    "samples": [
+      1150726.362069629
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_upd10pct",
+    "unit": "entries/s",
+    "samples": [
+      2259088.161444127
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_upd1pct",
+    "unit": "entries/s",
+    "samples": [
+      13651732.699073752
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd0pct",
+    "unit": "faults/op",
+    "samples": [
+      0.1789
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd100pct",
+    "unit": "faults/op",
+    "samples": [
+      0.1063
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd10pct",
+    "unit": "faults/op",
+    "samples": [
+      0.1785
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd1pct",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd0pct",
+    "unit": "ops",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd100pct",
+    "unit": "ops",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd10pct",
+    "unit": "ops",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd1pct",
+    "unit": "ops",
+    "samples": [
+      13652.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd0pct",
+    "unit": "B/op",
+    "samples": [
+      2057.0112
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd100pct",
+    "unit": "B/op",
+    "samples": [
+      2449.408
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd10pct",
+    "unit": "B/op",
+    "samples": [
+      10456.2688
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd1pct",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd0pct",
+    "unit": "us/io",
+    "samples": [
+      738.0582092868251
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd100pct",
+    "unit": "us/io",
+    "samples": [
+      18605.212968849333
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd10pct",
+    "unit": "us/io",
+    "samples": [
+      112.2397155916709
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd0pct",
+    "unit": "refaults/op",
+    "samples": [
+      8.3451
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd100pct",
+    "unit": "refaults/op",
+    "samples": [
+      6.1226
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd10pct",
+    "unit": "refaults/op",
+    "samples": [
+      2.5531
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd1pct",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd0pct",
+    "unit": "s",
+    "samples": [
+      0.352392383
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd100pct",
+    "unit": "s",
+    "samples": [
+      0.86901633
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd10pct",
+    "unit": "s",
+    "samples": [
+      0.442656474
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd1pct",
+    "unit": "s",
+    "samples": [
+      0.100001958
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s_upd100pct",
+    "unit": "ops/s",
+    "samples": [
+      577013.3589853982
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s_upd10pct",
+    "unit": "ops/s",
+    "samples": [
+      923243.4875650766
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s_upd1pct",
+    "unit": "ops/s",
+    "samples": [
+      887852.1064970434
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      3.5809985
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      3.4496633333333335
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_2t",
+    "unit": "entries/s",
+    "samples": [
+      55299357.044495426
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_3t",
+    "unit": "entries/s",
+    "samples": [
+      85855302.31243129
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_2t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_3t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      2000000.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      3000000.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_2t",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_3t",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      3.616678578
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "supdb",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      3.49425128
+    ]
+  }
+]

@@ -1,0 +1,4996 @@
+[
+  {
+    "workload": "beside-100k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p999_us",
+    "unit": "µs",
+    "samples": [
+      4812.462
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      3686.399
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      100.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      116711.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p50_us",
+    "unit": "µs",
+    "samples": [
+      67.071
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p999_us",
+    "unit": "µs",
+    "samples": [
+      413.695
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      212.991
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      1565.9493963722357
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      61.02505457947811
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads",
+    "unit": "reads",
+    "samples": [
+      16711.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s",
+    "unit": "ops/s",
+    "samples": [
+      16709.290856766132
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.381446478909443
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "rewrites",
+    "unit": "rewrites",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      1.000129364
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s",
+    "unit": "ops/s",
+    "samples": [
+      99987.065273288
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p999_us",
+    "unit": "µs",
+    "samples": [
+      2182.996
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      2182.996
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      5.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      13562.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p50_us",
+    "unit": "µs",
+    "samples": [
+      65.023
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p999_us",
+    "unit": "µs",
+    "samples": [
+      577.535
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      216.063
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      6879.72157498894
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      61.703002879473466
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads",
+    "unit": "reads",
+    "samples": [
+      8562.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s",
+    "unit": "ops/s",
+    "samples": [
+      17109.077804520453
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      1.6788821707712729
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "rewrites",
+    "unit": "rewrites",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.500075498
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s",
+    "unit": "ops/s",
+    "samples": [
+      9998.4902679635
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p999_us",
+    "unit": "µs",
+    "samples": [
+      3148.927
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      3148.927
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      15.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      25900.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p50_us",
+    "unit": "µs",
+    "samples": [
+      52.991
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p999_us",
+    "unit": "µs",
+    "samples": [
+      272.383
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      168.959
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      4605.3905791505795
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      43.67373153500321
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads",
+    "unit": "reads",
+    "samples": [
+      10900.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s",
+    "unit": "ops/s",
+    "samples": [
+      21782.59958023812
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      1.1235521235521235
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "rewrites",
+    "unit": "rewrites",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.500193169
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s",
+    "unit": "ops/s",
+    "samples": [
+      29988.414335982263
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.01981947631291934
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p999_us",
+    "unit": "µs",
+    "samples": [
+      4358.143
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      3063.807
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      1000.0
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "device_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      2.084122482758621
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      1033327.0
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p50_us",
+    "unit": "µs",
+    "samples": [
+      66.559
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p999_us",
+    "unit": "µs",
+    "samples": [
+      1044.479
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      246.783
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      343.7529610665356
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      72.87384549677006
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads",
+    "unit": "reads",
+    "samples": [
+      33327.0
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s",
+    "unit": "ops/s",
+    "samples": [
+      14903.536701067487
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.08299308931248288
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "rewrites",
+    "unit": "rewrites",
+    "samples": [
+      4.0
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      2.236576622
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s",
+    "unit": "ops/s",
+    "samples": [
+      447111.88973520446
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "block_cache_bytes",
+    "unit": "B",
+    "samples": [
+      447392426.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "group_bytes",
+    "unit": "B",
+    "samples": [
+      1310720.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "load_pending_compaction_bytes",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "load_running_compactions",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "load_running_flushes",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "load_stall_us",
+    "unit": "µs",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "load_stalls_l0_delays",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "load_stalls_l0_stops",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "load_stalls_memtable_delays",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "load_stalls_memtable_stops",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "load_stalls_pending_bytes_delays",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "load_stalls_pending_bytes_stops",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "memtable_entries",
+    "unit": "entries",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_div",
+    "unit": "1",
+    "samples": [
+      10.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "process_bytes",
+    "unit": "B",
+    "samples": [
+      12316672.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_pending_compaction_bytes",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_running_compactions",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_running_flushes",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "room_above_bytes",
+    "unit": "B",
+    "samples": [
+      13910622208.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "shuffled_pending_compaction_bytes",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "shuffled_running_compactions",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "shuffled_running_flushes",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "shuffled_stall_us",
+    "unit": "µs",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "shuffled_stalls_l0_delays",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "shuffled_stalls_l0_stops",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "shuffled_stalls_memtable_delays",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "shuffled_stalls_memtable_stops",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "shuffled_stalls_pending_bytes_delays",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "shuffled_stalls_pending_bytes_stops",
+    "unit": "1",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "sst_files_below_l0",
+    "unit": "files",
+    "samples": [
+      42.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "sst_levels",
+    "unit": "levels",
+    "samples": [
+      3.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "store_to_bound",
+    "unit": "B/B",
+    "samples": [
+      0.8642673492431641
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "write_buffer_bytes",
+    "unit": "B",
+    "samples": [
+      31956601.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd100pct",
+    "unit": "B/op",
+    "samples": [
+      369.3986702222222
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd10pct",
+    "unit": "B/op",
+    "samples": [
+      149.5768177777778
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd1pct",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd100pct",
+    "unit": "µs/op",
+    "samples": [
+      3.969280111111111
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd10pct",
+    "unit": "µs/op",
+    "samples": [
+      3.049147777777778
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd1pct",
+    "unit": "µs/op",
+    "samples": [
+      1.62455
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd100pct",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd10pct",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd1pct",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd100pct",
+    "unit": "ops",
+    "samples": [
+      9000000.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd10pct",
+    "unit": "ops",
+    "samples": [
+      900000.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd1pct",
+    "unit": "ops",
+    "samples": [
+      100000.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd100pct",
+    "unit": "B/op",
+    "samples": [
+      1.585152
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd10pct",
+    "unit": "B/op",
+    "samples": [
+      1.9114666666666664
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd1pct",
+    "unit": "B/op",
+    "samples": [
+      4.13696
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd100pct",
+    "unit": "us/io",
+    "samples": [
+      1160.790631389801
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd10pct",
+    "unit": "us/io",
+    "samples": [
+      564.066852367688
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd1pct",
+    "unit": "us/io",
+    "samples": [
+      178.21782178217822
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd100pct",
+    "unit": "refaults/op",
+    "samples": [
+      0.09018933333333332
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd10pct",
+    "unit": "refaults/op",
+    "samples": [
+      0.03652444444444444
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd1pct",
+    "unit": "refaults/op",
+    "samples": [
+      0.00003
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd100pct",
+    "unit": "s",
+    "samples": [
+      25.307000886
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd10pct",
+    "unit": "s",
+    "samples": [
+      2.027926306
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd1pct",
+    "unit": "s",
+    "samples": [
+      0.198377322
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0008192
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bytes_on_disk_per_byte",
+    "unit": "B/B",
+    "samples": [
+      0.989872551724138
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      1589.247
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.6239106
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "device_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      2.059740689655172
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "fs_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      0.04355187844827586
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "handed_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      2.0161888112068964
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      10000000.0
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      1578615.2321797076
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0012288
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      200.0
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      1.7e-6
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      6.334665849
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0024576
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      1556.479
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.6116361
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      10000000.0
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      1525944.3218923125
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      333.3333333333333
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      1.1e-6
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      6.553319054
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      13.6617984
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      4259.839
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      3.1664581
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "device_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      4.148111006896552
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      10000000.0
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      418678.4428566653
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.2592768
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      661.0169491525423
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0033373
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      23.884678494
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "anon_peak_bytes_load",
+    "unit": "B",
+    "samples": [
+      75563008.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "anon_peak_bytes_mix",
+    "unit": "B",
+    "samples": [
+      473628672.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "anon_peak_bytes_read",
+    "unit": "B",
+    "samples": [
+      461524992.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "anon_peak_bytes_scan",
+    "unit": "B",
+    "samples": [
+      461524992.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cache_bytes_load",
+    "unit": "B",
+    "samples": [
+      1198080000.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cache_bytes_mix",
+    "unit": "B",
+    "samples": [
+      858054656.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cache_bytes_read",
+    "unit": "B",
+    "samples": [
+      857964544.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cache_bytes_scan",
+    "unit": "B",
+    "samples": [
+      858132480.0
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      5.511852976294048
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      137728.9893090978
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      755.243545512909
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      62.880593063277736
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.17938764122471754
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      1.21010835
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      6.665752668494663
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      107531.31130784642
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      1470.723202553595
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      53.71213764187089
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.35855928288143424
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      1.54993925
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      7.846370307259385
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      88635.63860876499
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      2027.3930652138697
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      51.96784194209448
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.49496901006197985
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      1.880361022
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      26.935584128831746
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      20410.46702343475
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      10383.167201665598
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      52.34278280210672
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      2.534448931102138
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      8.165761215
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      89.93108413783172
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      9453.819614897551
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      2469.760180479639
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      136.57338808687186
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.6024707950584098
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      17.629593835
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      9.53759292481415
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      71399.87971968902
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      1457.747100505799
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      71.06670419363918
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.3508972982054036
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      2.334275641
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.049151901696196605
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      11.736648526702949
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      49921.627116029165
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      3410.232667534665
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      58.38505442410255
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.8275903448193104
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      3.338573072
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      18.753604492791016
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      29773.59927132139
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      6498.766138467723
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      54.11333949069798
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      1.5861088277823443
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      5.597811621
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      20.83764632470735
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      27188.17413728005
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      7095.519376961246
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      54.171490430154414
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      1.7323045353909292
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      6.130128458
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      9.112013775972448
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      70094.11061377705
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      2047.5944968110064
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      65.86192291401949
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.4993970012059976
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      2.377760393
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      41.72132455735088
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      14921.199351387682
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      9506.198971602056
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      61.712337982688254
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      2.3203453593092815
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      11.169812565
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      20.0995578008844
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      28452.310018983248
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      6664.137711724577
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      53.23946403659605
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      1.621988756022488
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      5.857766905
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_1t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_1t",
+    "unit": "µs/op",
+    "samples": [
+      54.134928
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_1t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_1t",
+    "unit": "ops",
+    "samples": [
+      125000.0
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "values/s",
+    "samples": [
+      397207.5465491003
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_1t",
+    "unit": "B/op",
+    "samples": [
+      6051.987456
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_1t",
+    "unit": "us/io",
+    "samples": [
+      95.63705724702416
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_1t",
+    "unit": "keys/s",
+    "samples": [
+      12505.766672884543
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_1t",
+    "unit": "refaults/op",
+    "samples": [
+      1.477536
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_1t",
+    "unit": "s",
+    "samples": [
+      9.995388789
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      13.819904
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      3.2450761
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      10000000.0
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.2732032
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      587.0020964360587
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0033806
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      25.175755312
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      49.709816
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      125000.0
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      294.911
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      5833.555968
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      93.27511347937636
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      1.424208
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      9.308701908
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_1t",
+    "unit": "B/op",
+    "samples": [
+      0.004096
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_1t",
+    "unit": "µs/op",
+    "samples": [
+      14.11921
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      20.4032365
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      21.394102666666665
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_1t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_2t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_3t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_1t",
+    "unit": "ops",
+    "samples": [
+      1000000.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      2000000.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      3000000.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_1t",
+    "unit": "B/op",
+    "samples": [
+      3387.236352
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      8507.09504
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      10425.952938666667
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_1t",
+    "unit": "us/io",
+    "samples": [
+      54.855230416079934
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_2t",
+    "unit": "us/io",
+    "samples": [
+      61.08405802858615
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_3t",
+    "unit": "us/io",
+    "samples": [
+      77.86208232914704
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_1t",
+    "unit": "reads/s",
+    "samples": [
+      44045.45595283499
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_2t",
+    "unit": "reads/s",
+    "samples": [
+      45098.48088615555
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_3t",
+    "unit": "reads/s",
+    "samples": [
+      49166.43248797303
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_1t",
+    "unit": "refaults/op",
+    "samples": [
+      0.826962
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_2t",
+    "unit": "refaults/op",
+    "samples": [
+      2.0769355
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_3t",
+    "unit": "refaults/op",
+    "samples": [
+      2.545398666666667
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_1t",
+    "unit": "s",
+    "samples": [
+      22.703817644
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      44.347391768
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      61.017239775
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_1t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.002048
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_1t",
+    "unit": "µs/op",
+    "samples": [
+      0.703222
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      0.622618
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      0.551976
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_1t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_2t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_3t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_1t",
+    "unit": "ops",
+    "samples": [
+      1000000.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      2000000.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      3000000.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_1t",
+    "unit": "B/op",
+    "samples": [
+      4.296704
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      7.575552
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      7.506602666666667
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_1t",
+    "unit": "us/io",
+    "samples": [
+      186.36363636363637
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_2t",
+    "unit": "us/io",
+    "samples": [
+      160.6217616580311
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_3t",
+    "unit": "us/io",
+    "samples": [
+      145.8153580672994
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_1t",
+    "unit": "reads/s",
+    "samples": [
+      1351103.162829415
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_2t",
+    "unit": "reads/s",
+    "samples": [
+      2459919.749570625
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_3t",
+    "unit": "reads/s",
+    "samples": [
+      3821276.2355690696
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_1t",
+    "unit": "refaults/op",
+    "samples": [
+      0.001049
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_2t",
+    "unit": "refaults/op",
+    "samples": [
+      0.0018495
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_3t",
+    "unit": "refaults/op",
+    "samples": [
+      0.001832666666666667
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_1t",
+    "unit": "s",
+    "samples": [
+      0.740135933
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      0.813034653
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      0.785078025
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      14.120442
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      1000000.0
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      145.407
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      3411.120128
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      53.3482956670786
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.832793
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      22.43608544
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      56.1366
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      57.5386305
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      57.203764
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s",
+    "unit": "entries/s",
+    "samples": [
+      1111822.769099874
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_2t",
+    "unit": "entries/s",
+    "samples": [
+      1782220.2218532157
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_3t",
+    "unit": "entries/s",
+    "samples": [
+      2318966.17552764
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_2t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_3t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      2000000.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      3000000.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      17437.0816
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      17866.733568
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      17773.555712
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      51.05800610590588
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_2t",
+    "unit": "us/io",
+    "samples": [
+      64.02637741102251
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_3t",
+    "unit": "us/io",
+    "samples": [
+      77.85913759330828
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      4.2571
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_2t",
+    "unit": "refaults/op",
+    "samples": [
+      4.3619955
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_3t",
+    "unit": "refaults/op",
+    "samples": [
+      4.339247
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.899423926
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      112.219577327
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      129.367993016
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd0pct",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd100pct",
+    "unit": "B/op",
+    "samples": [
+      50098.9952
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd10pct",
+    "unit": "B/op",
+    "samples": [
+      17981.0304
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd1pct",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd0pct",
+    "unit": "µs/op",
+    "samples": [
+      91.5958
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd100pct",
+    "unit": "µs/op",
+    "samples": [
+      313.6105
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd10pct",
+    "unit": "µs/op",
+    "samples": [
+      232.6257
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd1pct",
+    "unit": "µs/op",
+    "samples": [
+      91.3461
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_upd0pct",
+    "unit": "entries/s",
+    "samples": [
+      761633.8233659966
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_upd100pct",
+    "unit": "entries/s",
+    "samples": [
+      330949.6559704359
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_upd10pct",
+    "unit": "entries/s",
+    "samples": [
+      462740.00497391826
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_upd1pct",
+    "unit": "entries/s",
+    "samples": [
+      689280.8610567099
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd0pct",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd100pct",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd10pct",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd1pct",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd0pct",
+    "unit": "ops",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd100pct",
+    "unit": "ops",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd10pct",
+    "unit": "ops",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd1pct",
+    "unit": "ops",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd0pct",
+    "unit": "B/op",
+    "samples": [
+      7610.368
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd100pct",
+    "unit": "B/op",
+    "samples": [
+      31082.9056
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd10pct",
+    "unit": "B/op",
+    "samples": [
+      25887.1296
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd1pct",
+    "unit": "B/op",
+    "samples": [
+      17183.5392
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd0pct",
+    "unit": "us/io",
+    "samples": [
+      117.57332664828276
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd100pct",
+    "unit": "us/io",
+    "samples": [
+      185.0244167118828
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd10pct",
+    "unit": "us/io",
+    "samples": [
+      141.87703989875442
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd1pct",
+    "unit": "us/io",
+    "samples": [
+      71.86137982353567
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd0pct",
+    "unit": "refaults/op",
+    "samples": [
+      1.858
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd100pct",
+    "unit": "refaults/op",
+    "samples": [
+      19.82
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd10pct",
+    "unit": "refaults/op",
+    "samples": [
+      10.7111
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd1pct",
+    "unit": "refaults/op",
+    "samples": [
+      4.1952
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd0pct",
+    "unit": "s",
+    "samples": [
+      1.3129669
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd100pct",
+    "unit": "s",
+    "samples": [
+      3.021607613
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd10pct",
+    "unit": "s",
+    "samples": [
+      2.161040734
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd1pct",
+    "unit": "s",
+    "samples": [
+      1.450787417
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s_upd100pct",
+    "unit": "ops/s",
+    "samples": [
+      355632.81641084776
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s_upd10pct",
+    "unit": "ops/s",
+    "samples": [
+      443803.10928320297
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s_upd1pct",
+    "unit": "ops/s",
+    "samples": [
+      504089.87777342816
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0013653333333333334
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      63.5258905
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      62.29876566666667
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_2t",
+    "unit": "entries/s",
+    "samples": [
+      1706117.5247864646
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_3t",
+    "unit": "entries/s",
+    "samples": [
+      2254052.045883144
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_2t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_3t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      2000000.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      3000000.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      18281.351168
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      18508.305749333333
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_2t",
+    "unit": "us/io",
+    "samples": [
+      61.35596875519104
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_3t",
+    "unit": "us/io",
+    "samples": [
+      74.35465697026747
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_2t",
+    "unit": "refaults/op",
+    "samples": [
+      4.4632205
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_3t",
+    "unit": "refaults/op",
+    "samples": [
+      4.518629333333333
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      117.225218717
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "rocksdb-tuned-smallbuffers",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      133.093643755
+    ]
+  }
+]

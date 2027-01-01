@@ -1,0 +1,4204 @@
+[
+  {
+    "workload": "beside-100k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      244112.0
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      5.258283366
+    ]
+  },
+  {
+    "workload": "beside-100k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s",
+    "unit": "ops/s",
+    "samples": [
+      19017.613361539024
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p999_us",
+    "unit": "µs",
+    "samples": [
+      63645.826
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      63645.826
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      5.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.2988354859199661
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      23615.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p50_us",
+    "unit": "µs",
+    "samples": [
+      2.591
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p999_us",
+    "unit": "µs",
+    "samples": [
+      933.887
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      335.871
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      1224.0301503281812
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      62.06603372537906
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads",
+    "unit": "reads",
+    "samples": [
+      18615.0
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s",
+    "unit": "ops/s",
+    "samples": [
+      37233.73290512613
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.2988354859199661
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.50012947
+    ]
+  },
+  {
+    "workload": "beside-10k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s",
+    "unit": "ops/s",
+    "samples": [
+      9997.411270325663
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      41601.0
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.784777419
+    ]
+  },
+  {
+    "workload": "beside-30k",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s",
+    "unit": "ops/s",
+    "samples": [
+      19113.69980435179
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p999_us",
+    "unit": "µs",
+    "samples": [
+      513083.728
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      488636.415
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      1000.0
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "device_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      68.1619244137931
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.3112653793218501
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      2397700.0
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p50_us",
+    "unit": "µs",
+    "samples": [
+      2.719
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p999_us",
+    "unit": "µs",
+    "samples": [
+      22282.239
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      1081.343
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      1274.942993702298
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      266.1803701088406
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads",
+    "unit": "reads",
+    "samples": [
+      1397700.0
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s",
+    "unit": "ops/s",
+    "samples": [
+      7219.137481665821
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.3112653793218501
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      193.610261104
+    ]
+  },
+  {
+    "workload": "beside-rewrite",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s",
+    "unit": "ops/s",
+    "samples": [
+      5165.015502266372
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "appended_per_record",
+    "unit": "1",
+    "samples": [
+      1.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "group_bytes",
+    "unit": "B",
+    "samples": [
+      1310720.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_div",
+    "unit": "1",
+    "samples": [
+      10.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "process_bytes",
+    "unit": "B",
+    "samples": [
+      12394496.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "room_above_bytes",
+    "unit": "B",
+    "samples": [
+      13910548480.0
+    ]
+  },
+  {
+    "workload": "bound-start",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "store_to_bound",
+    "unit": "B/B",
+    "samples": [
+      0.8642673492431641
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd100pct",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd10pct",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd1pct",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd100pct",
+    "unit": "µs/op",
+    "samples": [
+      22.74225611111111
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd10pct",
+    "unit": "µs/op",
+    "samples": [
+      22.33650888888889
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd1pct",
+    "unit": "µs/op",
+    "samples": [
+      21.85371
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd100pct",
+    "unit": "faults/op",
+    "samples": [
+      0.3261253333333333
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd10pct",
+    "unit": "faults/op",
+    "samples": [
+      0.31588555555555553
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd1pct",
+    "unit": "faults/op",
+    "samples": [
+      0.30203
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd100pct",
+    "unit": "ops",
+    "samples": [
+      9000000.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd10pct",
+    "unit": "ops",
+    "samples": [
+      900000.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd1pct",
+    "unit": "ops",
+    "samples": [
+      100000.0
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd100pct",
+    "unit": "B/op",
+    "samples": [
+      1335.8098204444443
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd10pct",
+    "unit": "B/op",
+    "samples": [
+      1293.8672355555557
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd1pct",
+    "unit": "B/op",
+    "samples": [
+      1237.11488
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd100pct",
+    "unit": "us/io",
+    "samples": [
+      57.430184499556916
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd10pct",
+    "unit": "us/io",
+    "samples": [
+      55.98722462776603
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd1pct",
+    "unit": "us/io",
+    "samples": [
+      55.85537860477436
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd100pct",
+    "unit": "refaults/op",
+    "samples": [
+      0.32612544444444447
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd10pct",
+    "unit": "refaults/op",
+    "samples": [
+      0.31588555555555553
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd1pct",
+    "unit": "refaults/op",
+    "samples": [
+      0.30204
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd100pct",
+    "unit": "s",
+    "samples": [
+      1404.363609632
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd10pct",
+    "unit": "s",
+    "samples": [
+      51.970433208
+    ]
+  },
+  {
+    "workload": "lag-burst",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd1pct",
+    "unit": "s",
+    "samples": [
+      6.452208883
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bytes_on_disk_per_byte",
+    "unit": "B/B",
+    "samples": [
+      1.1106233379310344
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      1433.599
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.3836966
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "device_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      1.3876400551724135
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "fs_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      0.1022800551724138
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "handed_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      1.28536
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      1e-7
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      10000000.0
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      1224707.310935117
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0008192
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      500.0
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      8e-7
+    ]
+  },
+  {
+    "workload": "load",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      8.16521622
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      2047.999
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      0.6201906
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      3e-7
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      10000000.0
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      879383.4741586779
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0028672
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      285.7142857142857
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      2.3e-6
+    ]
+  },
+  {
+    "workload": "load-put",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      11.371603281
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commit_p99_us",
+    "unit": "µs",
+    "samples": [
+      404750.335
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "commits",
+    "unit": "commits",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      17.5886189
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "device_bytes_per_byte",
+    "unit": "B/B",
+    "samples": [
+      62.562738317241376
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0589355
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      10000000.0
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      12883.67653721132
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      241.403904
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      55.80073468902972
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0589385
+    ]
+  },
+  {
+    "workload": "load-shuffled",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      776.175959643
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "anon_peak_bytes_load",
+    "unit": "B",
+    "samples": [
+      9953280.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "anon_peak_bytes_mix",
+    "unit": "B",
+    "samples": [
+      10493952.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "anon_peak_bytes_read",
+    "unit": "B",
+    "samples": [
+      9953280.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "anon_peak_bytes_scan",
+    "unit": "B",
+    "samples": [
+      9953280.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cache_bytes_load",
+    "unit": "B",
+    "samples": [
+      1288359936.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cache_bytes_mix",
+    "unit": "B",
+    "samples": [
+      1290047488.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cache_bytes_read",
+    "unit": "B",
+    "samples": [
+      1288364032.0
+    ]
+  },
+  {
+    "workload": "memory",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cache_bytes_scan",
+    "unit": "B",
+    "samples": [
+      1288364032.0
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      6.673060653878692
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      71889.20544887336
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-A",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      2.318387009
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      2.216533566932866
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      471697.99172330735
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-B",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.353334131
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      1.6006767986464028
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      1232961.009197676
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-C",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.135176213
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      1.727954544090912
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      509455.4970202889
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-D",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.327147319
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      2.657952684094632
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      445236.28550250607
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-E",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.374333821
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      6.734500530998938
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      71322.62440876494
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100-F",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      2.336804084
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      9.821650356699289
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.000875998248003504
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      45134.66214060682
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      3.5880888238223525
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      150.68493150684932
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.000875998248003504
+    ]
+  },
+  {
+    "workload": "mix100s-A",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      3.692660853
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      2.516352967294065
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.001001997996004008
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      242315.4720726791
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      4.104183791632416
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      161.67664670658684
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.001001997996004008
+    ]
+  },
+  {
+    "workload": "mix100s-B",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.68780998
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      1.2738514522970954
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      785663.7889588092
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-C",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.21213527
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      1.5363389273221453
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.000227999544000912
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      837058.8404044842
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.9338861322277356
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      157.89473684210526
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.000227999544000912
+    ]
+  },
+  {
+    "workload": "mix100s-D",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.199110256
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      3.2750694498611
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.002663994672010656
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      252919.28772470387
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      10.911722176555648
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      171.17117117117118
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.002663994672010656
+    ]
+  },
+  {
+    "workload": "mix100s-E",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.658973072
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      10.083831832336337
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.000785998428003144
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      166667.0
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      44589.2741719468
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      3.2194495611008778
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      145.0381679389313
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.000785998428003144
+    ]
+  },
+  {
+    "workload": "mix100s-F",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      3.737827159
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_1t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_1t",
+    "unit": "µs/op",
+    "samples": [
+      9.09456
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_1t",
+    "unit": "faults/op",
+    "samples": [
+      0.269952
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_1t",
+    "unit": "ops",
+    "samples": [
+      125000.0
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "values/s",
+    "samples": [
+      13000.150820455434
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_1t",
+    "unit": "B/op",
+    "samples": [
+      1105.723392
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_1t",
+    "unit": "us/io",
+    "samples": [
+      50.61640587956377
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_1t",
+    "unit": "keys/s",
+    "samples": [
+      51654.552103211354
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_1t",
+    "unit": "refaults/op",
+    "samples": [
+      0.269952
+    ]
+  },
+  {
+    "workload": "multi",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_1t",
+    "unit": "s",
+    "samples": [
+      2.419922251
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      17.7641359
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0633324
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      10000000.0
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      259.4131968
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      53.07476477619199
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0633353
+    ]
+  },
+  {
+    "workload": "multi-append",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      769.221845047
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      8.82476
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.266384
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      125000.0
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      136.191
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      1091.108864
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io",
+    "unit": "us/io",
+    "samples": [
+      47.630488317616674
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.266384
+    ]
+  },
+  {
+    "workload": "multi-latency",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      2.252205575
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_1t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_1t",
+    "unit": "µs/op",
+    "samples": [
+      1.556918
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      1.567302
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      1.5583336666666667
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_1t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_2t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_3t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_1t",
+    "unit": "ops",
+    "samples": [
+      1000000.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      2000000.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      3000000.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_1t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_1t",
+    "unit": "reads/s",
+    "samples": [
+      642266.2585873848
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_2t",
+    "unit": "reads/s",
+    "samples": [
+      1254329.3711334656
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_3t",
+    "unit": "reads/s",
+    "samples": [
+      1892177.1629987091
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_1t",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_2t",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_3t",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_1t",
+    "unit": "s",
+    "samples": [
+      1.5569866650000002
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      1.594477532
+    ]
+  },
+  {
+    "workload": "read",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      1.585475218
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_1t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_1t",
+    "unit": "µs/op",
+    "samples": [
+      1.72041
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      1.586813
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      1.5442366666666667
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_1t",
+    "unit": "faults/op",
+    "samples": [
+      0.000435
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_2t",
+    "unit": "faults/op",
+    "samples": [
+      0.0002155
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_3t",
+    "unit": "faults/op",
+    "samples": [
+      0.00016666666666666666
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_1t",
+    "unit": "ops",
+    "samples": [
+      1000000.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      2000000.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      3000000.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_1t",
+    "unit": "B/op",
+    "samples": [
+      1.78176
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.882688
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.6826666666666666
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_1t",
+    "unit": "us/io",
+    "samples": [
+      195.4022988505747
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_2t",
+    "unit": "us/io",
+    "samples": [
+      194.8955916473318
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_3t",
+    "unit": "us/io",
+    "samples": [
+      186.0
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_1t",
+    "unit": "reads/s",
+    "samples": [
+      557798.4746881342
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_2t",
+    "unit": "reads/s",
+    "samples": [
+      1216046.983969543
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "reads_per_s_3t",
+    "unit": "reads/s",
+    "samples": [
+      1863517.389034532
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_1t",
+    "unit": "refaults/op",
+    "samples": [
+      0.000435
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_2t",
+    "unit": "refaults/op",
+    "samples": [
+      0.0002155
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_3t",
+    "unit": "refaults/op",
+    "samples": [
+      0.00016666666666666666
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_1t",
+    "unit": "s",
+    "samples": [
+      1.792762163
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      1.644673295
+    ]
+  },
+  {
+    "workload": "read-absent",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      1.609858871
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      1.660657
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      1000000.0
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "p99_us",
+    "unit": "µs",
+    "samples": [
+      2.367
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "read-latency",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      1.661436306
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op",
+    "unit": "µs/op",
+    "samples": [
+      3.987321079701766
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      3.9061875
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      3.831935666666667
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s",
+    "unit": "entries/s",
+    "samples": [
+      25080578.14467561
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_2t",
+    "unit": "entries/s",
+    "samples": [
+      50572829.97416838
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_3t",
+    "unit": "entries/s",
+    "samples": [
+      77092849.17460266
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_2t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_3t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops",
+    "unit": "ops",
+    "samples": [
+      25081.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      2000000.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      3000000.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_2t",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_3t",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs",
+    "unit": "s",
+    "samples": [
+      0.100001682
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      3.95469267
+    ]
+  },
+  {
+    "workload": "scan",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      3.891411502
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd0pct",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd100pct",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd10pct",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_upd1pct",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd0pct",
+    "unit": "µs/op",
+    "samples": [
+      48.6596
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd100pct",
+    "unit": "µs/op",
+    "samples": [
+      54.7683
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd10pct",
+    "unit": "µs/op",
+    "samples": [
+      50.9365
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_upd1pct",
+    "unit": "µs/op",
+    "samples": [
+      39.227
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_upd0pct",
+    "unit": "entries/s",
+    "samples": [
+      878056.8679483753
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_upd100pct",
+    "unit": "entries/s",
+    "samples": [
+      817028.0155262579
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_upd10pct",
+    "unit": "entries/s",
+    "samples": [
+      892138.8356804898
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_upd1pct",
+    "unit": "entries/s",
+    "samples": [
+      1316341.472820697
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd0pct",
+    "unit": "faults/op",
+    "samples": [
+      1.8389
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd100pct",
+    "unit": "faults/op",
+    "samples": [
+      1.8283
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd10pct",
+    "unit": "faults/op",
+    "samples": [
+      1.807
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_upd1pct",
+    "unit": "faults/op",
+    "samples": [
+      1.3689
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd0pct",
+    "unit": "ops",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd100pct",
+    "unit": "ops",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd10pct",
+    "unit": "ops",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_upd1pct",
+    "unit": "ops",
+    "samples": [
+      10000.0
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd0pct",
+    "unit": "B/op",
+    "samples": [
+      7532.1344
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd100pct",
+    "unit": "B/op",
+    "samples": [
+      7488.7168
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd10pct",
+    "unit": "B/op",
+    "samples": [
+      7401.472
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_upd1pct",
+    "unit": "B/op",
+    "samples": [
+      5607.0144
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd0pct",
+    "unit": "us/io",
+    "samples": [
+      47.25651204524444
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd100pct",
+    "unit": "us/io",
+    "samples": [
+      50.2652737515725
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd10pct",
+    "unit": "us/io",
+    "samples": [
+      45.82180409518539
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_upd1pct",
+    "unit": "us/io",
+    "samples": [
+      39.66688582073198
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd0pct",
+    "unit": "refaults/op",
+    "samples": [
+      1.8389
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd100pct",
+    "unit": "refaults/op",
+    "samples": [
+      1.8283
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd10pct",
+    "unit": "refaults/op",
+    "samples": [
+      1.807
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_upd1pct",
+    "unit": "refaults/op",
+    "samples": [
+      1.3689
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd0pct",
+    "unit": "s",
+    "samples": [
+      1.138878399
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd100pct",
+    "unit": "s",
+    "samples": [
+      1.223948238
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd10pct",
+    "unit": "s",
+    "samples": [
+      1.12090177
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_upd1pct",
+    "unit": "s",
+    "samples": [
+      0.759681299
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s_upd100pct",
+    "unit": "ops/s",
+    "samples": [
+      6408.5967040675205
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s_upd10pct",
+    "unit": "ops/s",
+    "samples": [
+      17317.538924448672
+    ]
+  },
+  {
+    "workload": "scan-lag",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "updates_per_s_upd1pct",
+    "unit": "ops/s",
+    "samples": [
+      15498.568290849304
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.002048
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "bg_read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_2t",
+    "unit": "µs/op",
+    "samples": [
+      4.138532
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "cpu_us_per_op_3t",
+    "unit": "µs/op",
+    "samples": [
+      4.08642
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_2t",
+    "unit": "entries/s",
+    "samples": [
+      48123747.08952209
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "entries_per_s_3t",
+    "unit": "entries/s",
+    "samples": [
+      69566568.28130496
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_2t",
+    "unit": "faults/op",
+    "samples": [
+      0.0000145
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "majfaults_per_op_3t",
+    "unit": "faults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_2t",
+    "unit": "ops",
+    "samples": [
+      2000000.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_3t",
+    "unit": "ops",
+    "samples": [
+      3000000.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_2t",
+    "unit": "B/op",
+    "samples": [
+      0.059392
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_bytes_per_op_3t",
+    "unit": "B/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "read_us_per_io_2t",
+    "unit": "us/io",
+    "samples": [
+      133.33333333333334
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_2t",
+    "unit": "refaults/op",
+    "samples": [
+      0.000015
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "refaults_per_op_3t",
+    "unit": "refaults/op",
+    "samples": [
+      0.0
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_2t",
+    "unit": "s",
+    "samples": [
+      4.155952354
+    ]
+  },
+  {
+    "workload": "scan-mixed",
+    "arm": "lmdb-nordahead",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "secs_3t",
+    "unit": "s",
+    "samples": [
+      4.312416257
+    ]
+  }
+]

@@ -1,0 +1,63 @@
+[
+  {
+    "workload": "page-floor",
+    "arm": "floor",
+    "guarantee": "buffered",
+    "quantity": "pages_per_s",
+    "unit": "pages/s",
+    "samples": [
+      381327.1824464373
+    ]
+  },
+  {
+    "workload": "seek-floor",
+    "arm": "floor",
+    "guarantee": "buffered",
+    "quantity": "p50_us",
+    "unit": "us",
+    "samples": [
+      55.811
+    ]
+  },
+  {
+    "workload": "seek-floor",
+    "arm": "floor",
+    "guarantee": "buffered",
+    "quantity": "p99_us",
+    "unit": "us",
+    "samples": [
+      216.109
+    ]
+  },
+  {
+    "workload": "seek-floor-again",
+    "arm": "floor",
+    "guarantee": "buffered",
+    "quantity": "p50_us",
+    "unit": "us",
+    "samples": [
+      38.797000000000004
+    ]
+  },
+  {
+    "workload": "seek-floor-again",
+    "arm": "floor",
+    "guarantee": "buffered",
+    "quantity": "p99_us",
+    "unit": "us",
+    "samples": [
+      129.06300000000002
+    ]
+  },
+  {
+    "workload": "wal-floor-rung",
+    "arm": "floor",
+    "guarantee": "durable",
+    "size": 10000000,
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      3142562.110147493
+    ]
+  }
+]

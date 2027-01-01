@@ -1,0 +1,10 @@
+[
+  [
+    "supdb-heldpartinplace",
+    "beside-30k reads, tails and bytes read at 10000000, rep 1: it took 26643 updates a second of the 30000 offered"
+  ],
+  [
+    "supdb-heldpartinplace",
+    "beside-100k reads, tails and bytes read at 10000000, rep 1: it took 63987 updates a second of the 100000 offered"
+  ]
+]

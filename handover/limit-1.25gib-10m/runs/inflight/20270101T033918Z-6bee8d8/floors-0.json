@@ -1,0 +1,98 @@
+[
+  {
+    "workload": "chase-floor",
+    "arm": "floor",
+    "guarantee": "buffered",
+    "quantity": "ops_per_s",
+    "unit": "chases/s",
+    "samples": [
+      5910939.927815883,
+      6230424.826896762,
+      4215824.587223593
+    ]
+  },
+  {
+    "workload": "page-floor",
+    "arm": "floor",
+    "guarantee": "buffered",
+    "quantity": "pages_per_s",
+    "unit": "pages/s",
+    "samples": [
+      1253253.9932172524,
+      1070568.666420631,
+      1020079.8332010086
+    ]
+  },
+  {
+    "workload": "scan-floor",
+    "arm": "floor",
+    "guarantee": "buffered",
+    "quantity": "bytes_per_s",
+    "unit": "B/s",
+    "samples": [
+      1718351115.4799957,
+      1296526685.818072,
+      1415861325.151777
+    ]
+  },
+  {
+    "workload": "seek-floor",
+    "arm": "floor",
+    "guarantee": "buffered",
+    "quantity": "p50_us",
+    "unit": "us",
+    "samples": [
+      31.645,
+      48.497,
+      43.943999999999996
+    ]
+  },
+  {
+    "workload": "seek-floor",
+    "arm": "floor",
+    "guarantee": "buffered",
+    "quantity": "p99_us",
+    "unit": "us",
+    "samples": [
+      160.731,
+      405.89,
+      156.666
+    ]
+  },
+  {
+    "workload": "seek-floor-again",
+    "arm": "floor",
+    "guarantee": "buffered",
+    "quantity": "p50_us",
+    "unit": "us",
+    "samples": [
+      46.379,
+      42.574000000000005,
+      44.245
+    ]
+  },
+  {
+    "workload": "seek-floor-again",
+    "arm": "floor",
+    "guarantee": "buffered",
+    "quantity": "p99_us",
+    "unit": "us",
+    "samples": [
+      160.927,
+      199.47,
+      157.148
+    ]
+  },
+  {
+    "workload": "wal-floor",
+    "arm": "floor",
+    "guarantee": "durable",
+    "quantity": "ops_per_s",
+    "unit": "ops/s",
+    "samples": [
+      2141157.8435226004,
+      1665120.5190087412,
+      1534566.9020988976
+    ]
+  }
+]
