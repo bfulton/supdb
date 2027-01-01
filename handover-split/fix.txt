@@ -1,0 +1,10 @@
+multi.py as pushed does not build: with more than one vendored engine under
+bench/, each becomes a member of the suite's workspace and two members may not
+share the name `supdb` ("two packages named `supdb` in this workspace").
+After multi.py, at the root of the tree:
+
+sed -i 's/^\[workspace\]$/[workspace]\nexclude = ["vendor"]/' bench/Cargo.toml
+
+A fresh worktree also lacks FASTER's fetched sources, which the suite's build
+needs: copy bench/vendor/faster/src and bench/vendor/faster/COMMIT from a
+checkout that has them, or run `sh bench/scripts/faster.sh` in the worktree.
