@@ -190,7 +190,9 @@ the open, and refuses a newer one by its version.
   `KeyCheck`; the option says so.
 - A memtable is sealed at 1 GiB of keys, values and 32 bytes for each write,
   also under an `Options::seal_bytes` above that. So a store past about 11 GiB
-  of data, or less where its values are small, seals more often.
+  of data, or less where its values are small, seals more often. The table that
+  handles write under `Atomicity::Write` is as large as
+  `Options::shared_table_bytes` asks.
 - A store opens, seals and reopens on a filesystem without hard links. A creation
   where a call the store needs is refused names the call and leaves no store.
 - A store in a child its process forked refuses `commit`, `sync`, `flush`, `seal`,

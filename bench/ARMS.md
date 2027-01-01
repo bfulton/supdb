@@ -334,13 +334,14 @@ steps over many versions in it that it does not return
 `rocksdb-tuned-scanflush` and `rocksdb-tuned-nosync-scanflush` are the two arms
 that keep their memtable with it set, to fifty versions in one step of a scan,
 or fifty in all at two a step. Over those, mix E with adjacent hot keys runs at
-1.7x-2.1x, 2.2x-2.9x and 3.7x-4.1x at a hundred thousand, three hundred thousand
-and a million keys. With scattered hot keys mixes B and C run at 0.62x-0.94x
-from ten to three hundred thousand keys, and at 1.07x-1.37x at a million. The
-other cells are level (two machines, three rounds on each: `bench run --scale
-full --arms ARM,ARM-SCANFLUSH --bottom 10000 --top 1000000 --reps 1 --passes
-load,read,scan,mixes,mixes-scrambled,lag`). So a RocksDB
-set for mix E alone is that much nearer to Supdb there than a row says.
+1.4x-2.5x, 1.9x-2.7x and 4.1x-5.1x at a hundred thousand, three hundred thousand
+and a million keys. With scattered hot keys mixes B and C run at 0.49x-0.88x
+from ten to three hundred thousand keys and at 1.09x-1.50x at a million, and mix
+D at 0.65x-1.03x. The other cells lean neither way (two machines, three rounds on
+each: `bench run --scale full --arms ARM,ARM-SCANFLUSH --bottom 10000 --top
+1000000 --reps 3 --passes load,read,scan,mixes,mixes-scrambled,lag`, at
+`818c70674`). So a RocksDB set for mix E alone is that much nearer to Supdb there
+than a row says.
 
 ## FASTER
 
