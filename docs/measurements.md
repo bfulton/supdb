@@ -250,6 +250,12 @@ turns, each figure the least and the most of its rounds:
   1.25x and 1.44x the operations, two rounds. `bench long --workloads
   updates-uniform --arms supdb --size 8000000 --secs 60 --runs 1 --bound
   268435456`.
+- The same two at `fc41e2472`, which gathers only where the tables sealed are small
+  for the store: 1.17-1.27x, 1.27-1.93x and level, the scans 2.90-4.26x,
+  11.6-17.7x and 1.29-1.47x, three rounds, and the minute 1.29x and 1.52x. In one
+  build that gathers by that rule or always, two rounds each, the rule holds for
+  every plan of the bursts. Where every key is due an update the two differ by 8%,
+  and two runs of one of them by up to 14%.
 - Where nothing thin is written it costs nothing that shows. The second engine with
   `gather_share` at 0 beside it: no timed figure of 30 has an interval off level
   over six rounds of loads, reads and scans under the limit, and none of 92 over
