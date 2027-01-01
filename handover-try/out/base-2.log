@@ -1,0 +1,37 @@
+bench: supdb 2a8b72d9a47507a7fbb486a86dfc9b4b67384e27-dirty with features: none
+bench run: scale full on Intel(R) Xeon(R) Processor @ 2.80GHz (1 reps, rungs 10000,30000,100000,300000,1000000,3000000, arms rocksdb-tuned-memtable,rocksdb-tuned)
+bench run: up to 3000000 keys, 0.3 GB of records; 1.2 GB of disk, of 54.1 GB free; about 14 minutes of timed passes; the run takes longer than its timed passes, by what is done between them
+      0s  floors rep 0 (warmup)  wal    1159906 ops/s  mmap     6.26 GB/s  chase   8629086/s  page  1.05 us
+      1s  floors rep 1  wal    1282918 ops/s  mmap     9.60 GB/s  chase   8573583/s  page  1.36 us
+      1s  reclaimed the scan floor's file, 0.3 GB
+      3s  size     10000  rep 0 (warmup)  rocksdb-tuned-memtable load     870117 ops/s  read    1457544/s  3t    2982550/s  scan     9074816/s  3t    12714151/s  mix100-A    304604/s  prime  1.62 us/pg  rss 0.03 GB
+      6s  size     10000  rep 0 (warmup)  rocksdb-tuned   load     504886 ops/s  read     748560/s  3t    1144305/s  scan     6248188/s  3t     8958407/s  mix100-A    256298/s  prime  1.37 us/pg  rss 0.04 GB
+      9s  size     10000  rep 1  rocksdb-tuned-memtable load     881107 ops/s  read    1549058/s  3t    2553803/s  scan     9253340/s  3t    12395438/s  mix100-A    279152/s  prime  1.24 us/pg  rss 0.04 GB
+     12s  size     10000  rep 1  rocksdb-tuned   load     542934 ops/s  read     792973/s  3t    1536706/s  scan     6407562/s  3t     9047504/s  mix100-A    265743/s  prime  1.06 us/pg  rss 0.04 GB
+     12s  banked rungs through 10000 to /tmp/trycmp/out/base-2/passes/full/20270101T184439Z-2a8b72d.json
+     15s  size     30000  rep 0 (warmup)  rocksdb-tuned-memtable load     911718 ops/s  read    1201580/s  3t    2744999/s  scan     8626484/s  3t    12180598/s  mix100-A    281281/s  prime  1.15 us/pg  rss 0.04 GB
+     20s  size     30000  rep 0 (warmup)  rocksdb-tuned   load     631652 ops/s  read     653265/s  3t    1283309/s  scan     6356905/s  3t     9349430/s  mix100-A    251802/s  prime  1.36 us/pg  rss 0.04 GB
+     24s  size     30000  rep 1  rocksdb-tuned-memtable load     874276 ops/s  read    1138783/s  3t    2625552/s  scan     8591349/s  3t    12254861/s  mix100-A    263671/s  prime  1.19 us/pg  rss 0.05 GB
+     29s  size     30000  rep 1  rocksdb-tuned   load     648546 ops/s  read     646517/s  3t    1253519/s  scan     6102487/s  3t     7613816/s  mix100-A    242816/s  prime  1.33 us/pg  rss 0.05 GB
+     29s  banked rungs through 30000 to /tmp/trycmp/out/base-2/passes/full/20270101T184439Z-2a8b72d.json
+     38s  size    100000  rep 0 (warmup)  rocksdb-tuned-memtable load     707402 ops/s  read     440476/s  3t    1306081/s  scan     3269805/s  3t    11952270/s  mix100-A    245717/s  prime  1.64 us/pg  rss 0.05 GB
+     48s  size    100000  rep 0 (warmup)  rocksdb-tuned   load     728364 ops/s  read     499156/s  3t     957651/s  scan     3107445/s  3t     8721268/s  mix100-A    284688/s  prime  1.17 us/pg  rss 0.05 GB
+     56s  size    100000  rep 1  rocksdb-tuned-memtable load    1029085 ops/s  read     757567/s  3t    1705610/s  scan     7910108/s  3t    20133333/s  mix100-A    302861/s  prime  1.32 us/pg  rss 0.06 GB
+     64s  size    100000  rep 1  rocksdb-tuned   load     684109 ops/s  read     490529/s  3t     967407/s  scan     5445832/s  3t    12377398/s  mix100-A    245311/s  prime  1.35 us/pg  rss 0.06 GB
+     65s  banked rungs through 100000 to /tmp/trycmp/out/base-2/passes/full/20270101T184439Z-2a8b72d.json
+     90s  size    300000  rep 0 (warmup)  rocksdb-tuned-memtable load     846998 ops/s  read     581107/s  3t    1181631/s  scan     6460736/s  3t    11632413/s  mix100-A    262071/s  prime  1.74 us/pg  rss 0.06 GB
+    128s  size    300000  rep 0 (warmup)  rocksdb-tuned   load     620933 ops/s  read     267283/s  3t     817224/s  scan     3210776/s  3t     6551256/s  mix100-A    187863/s  prime  1.20 us/pg  rss 0.06 GB
+    153s  size    300000  rep 1  rocksdb-tuned-memtable load    1054004 ops/s  read     588748/s  3t    1251217/s  scan     3759705/s  3t    10610205/s  mix100-A    244671/s  prime  1.33 us/pg  rss 0.07 GB
+    181s  size    300000  rep 1  rocksdb-tuned   load     687901 ops/s  read     419654/s  3t    1339986/s  scan     5818053/s  3t    15565960/s  mix100-A    257643/s  prime  1.30 us/pg  rss 0.07 GB
+    181s  banked rungs through 300000 to /tmp/trycmp/out/base-2/passes/full/20270101T184439Z-2a8b72d.json
+    300s  size   1000000  rep 0 (warmup)  rocksdb-tuned-memtable load     789994 ops/s  read     206154/s  3t     635120/s  scan     2692147/s  3t     9986838/s  mix100-A    295604/s  prime  1.16 us/pg  rss 0.07 GB
+    416s  size   1000000  rep 0 (warmup)  rocksdb-tuned   load     790605 ops/s  read     331062/s  3t     751481/s  scan     4745274/s  3t     7855413/s  mix100-A    295051/s  prime  1.66 us/pg  rss 0.07 GB
+    518s  size   1000000  rep 1  rocksdb-tuned-memtable load     854313 ops/s  read     335186/s  3t     748893/s  scan     4933323/s  3t    11559973/s  mix100-A    305866/s  prime  1.13 us/pg  rss 0.08 GB
+    638s  size   1000000  rep 1  rocksdb-tuned   load     822435 ops/s  read     338847/s  3t     885808/s  scan     4895841/s  3t     9088990/s  mix100-A    244751/s  prime  1.36 us/pg  rss 0.08 GB
+    638s  banked rungs through 1000000 to /tmp/trycmp/out/base-2/passes/full/20270101T184439Z-2a8b72d.json
+   1070s  size   3000000  rep 0 (warmup)  rocksdb-tuned-memtable load    1010904 ops/s  read     307899/s  3t     593884/s  scan     4880197/s  3t     7993273/s  mix100-A    283392/s  prime  1.67 us/pg  rss 0.08 GB
+   1519s  size   3000000  rep 0 (warmup)  rocksdb-tuned   load     933914 ops/s  read     277140/s  3t     781705/s  scan     3306155/s  3t     7198668/s  mix100-A    206263/s  prime  1.84 us/pg  rss 0.08 GB
+   1948s  size   3000000  rep 1  rocksdb-tuned-memtable load     799235 ops/s  read     234382/s  3t     676474/s  scan     4036647/s  3t     8819616/s  mix100-A    213053/s  prime  1.74 us/pg  rss 0.09 GB
+   2380s  size   3000000  rep 1  rocksdb-tuned   load     868330 ops/s  read     260787/s  3t     688623/s  scan     4255097/s  3t     7265319/s  mix100-A    247776/s  prime  1.70 us/pg  rss 0.09 GB
+   2380s  banked rungs through 3000000 to /tmp/trycmp/out/base-2/passes/full/20270101T184439Z-2a8b72d.json
+/tmp/trycmp/out/base-2/passes/full/20270101T184439Z-2a8b72d.json
