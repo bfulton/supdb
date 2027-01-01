@@ -1,3 +1,7 @@
 base 1 exit 0 16:38:02
 scanflush 1 exit 0 16:42:07
 scanflush 2 exit 0 16:45:59
+base 2 exit 0 16:50:22
+base 3 exit 0 16:54:49
+scanflush 3 exit 0 16:58:52
+ALLDONE

@@ -1,0 +1,52 @@
+bench: supdb 2a8b72d9a47507a7fbb486a86dfc9b4b67384e27-dirty with features: none
+bench run: scale full on Intel(R) Xeon(R) Processor @ 2.30GHz (1 reps, rungs 10000,30000,100000,300000,1000000, arms rocksdb-tuned-memtable,rocksdb-tuned-nosync-memtable, ids for keys)
+bench run: up to 1000000 keys, 0.1 GB of records; 0.9 GB of disk, of 54.1 GB free; about 5 minutes of timed passes; the run takes longer than its timed passes, by what is done between them
+      0s  floors rep 0 (warmup)  wal    2353159 ops/s  mmap    13.07 GB/s  chase   7433004/s  page  0.77 us
+      0s  floors rep 1  wal    2614841 ops/s  mmap    12.82 GB/s  chase   7741084/s  page  0.77 us
+      0s  reclaimed the scan floor's file, 0.1 GB
+snapshothold rocksdb-tuned-memtable 10000: disk 1323008 -> 1331200 -> 1339392 -> 2473984 (0.971 bytes a byte stored); anon 21151744 -> 23392256 -> 25530368 -> 27701248 (0.028 bytes a byte stored)
+      3s  size     10000  rep 0 (warmup)  rocksdb-tuned-memtable load    1772416 ops/s  read    2072950/s  3t          0/s  scan    10924270/s  3t           0/s  mix100-A    668057/s  prime  1.13 us/pg  rss 0.04 GB
+snapshothold rocksdb-tuned-nosync-memtable 10000: disk 1323008 -> 1331200 -> 1339392 -> 2478080 (0.975 bytes a byte stored); anon 27611136 -> 29741056 -> 29872128 -> 30007296 (left out, the last two rewrites with nothing held grew it apart)
+      5s  size     10000  rep 0 (warmup)  rocksdb-tuned-nosync-memtable load    2939152 ops/s  read    2087072/s  3t          0/s  scan    10798576/s  3t           0/s  mix100-A   1303200/s  prime  0.83 us/pg  rss 0.04 GB
+snapshothold rocksdb-tuned-memtable 10000: disk 1323008 -> 1331200 -> 1339392 -> 2473984 (0.971 bytes a byte stored); anon 34095104 -> 36237312 -> 36352000 -> 36405248 (left out, the last two rewrites with nothing held grew it apart)
+      8s  size     10000  rep 1  rocksdb-tuned-memtable load    2205331 ops/s  read    2095924/s  3t          0/s  scan    10836809/s  3t           0/s  mix100-A    728082/s  prime  0.74 us/pg  rss 0.05 GB
+snapshothold rocksdb-tuned-nosync-memtable 10000: disk 1323008 -> 1331200 -> 1339392 -> 2478080 (0.975 bytes a byte stored); anon 36352000 -> 36425728 -> 36532224 -> 36593664 (0.000 bytes a byte stored)
+     10s  size     10000  rep 1  rocksdb-tuned-nosync-memtable load    3090872 ops/s  read    2133636/s  3t          0/s  scan    10827933/s  3t           0/s  mix100-A   1315419/s  prime  0.75 us/pg  rss 0.05 GB
+     10s  banked rungs through 10000 to /tmp/scantry/out/base-3/passes/full/20270101T165022Z-2a8b72d.json
+snapshothold rocksdb-tuned-memtable 30000: disk 3842048 -> 3850240 -> 3858432 -> 7249920 (0.972 bytes a byte stored); anon 40677376 -> 40796160 -> 40927232 -> 41009152 (0.000 bytes a byte stored)
+     13s  size     30000  rep 0 (warmup)  rocksdb-tuned-memtable load    1944626 ops/s  read    1775035/s  3t          0/s  scan    10712819/s  3t           0/s  mix100-A    720175/s  prime  0.77 us/pg  rss 0.05 GB
+snapshothold rocksdb-tuned-nosync-memtable 30000: disk 3842048 -> 3850240 -> 3858432 -> 7249920 (0.972 bytes a byte stored); anon 40792064 -> 40865792 -> 40923136 -> 40992768 (0.004 bytes a byte stored)
+     16s  size     30000  rep 0 (warmup)  rocksdb-tuned-nosync-memtable load    2965500 ops/s  read    1793685/s  3t          0/s  scan    10602776/s  3t           0/s  mix100-A   1224537/s  prime  0.76 us/pg  rss 0.05 GB
+snapshothold rocksdb-tuned-memtable 30000: disk 3842048 -> 3850240 -> 3858432 -> 7249920 (0.972 bytes a byte stored); anon 45006848 -> 45096960 -> 45162496 -> 45191168 (0.000 bytes a byte stored)
+     18s  size     30000  rep 1  rocksdb-tuned-memtable load    1986622 ops/s  read    1771245/s  3t          0/s  scan    10722191/s  3t           0/s  mix100-A    701921/s  prime  0.79 us/pg  rss 0.06 GB
+snapshothold rocksdb-tuned-nosync-memtable 30000: disk 3842048 -> 3850240 -> 3858432 -> 7249920 (0.972 bytes a byte stored); anon 45080576 -> 45051904 -> 45121536 -> 45170688 (0.000 bytes a byte stored)
+     21s  size     30000  rep 1  rocksdb-tuned-nosync-memtable load    3094942 ops/s  read    1721828/s  3t          0/s  scan    10602830/s  3t           0/s  mix100-A   1273299/s  prime  0.73 us/pg  rss 0.06 GB
+     21s  banked rungs through 30000 to /tmp/scantry/out/base-3/passes/full/20270101T165022Z-2a8b72d.json
+snapshothold rocksdb-tuned-memtable 100000: disk 12623872 -> 12632064 -> 12640256 -> 23920640 (0.972 bytes a byte stored); anon 49405952 -> 49504256 -> 49713152 -> 49819648 (0.000 bytes a byte stored)
+     25s  size    100000  rep 0 (warmup)  rocksdb-tuned-memtable load    1953650 ops/s  read    1246190/s  3t          0/s  scan    10423505/s  3t           0/s  mix100-A    593263/s  prime  0.76 us/pg  rss 0.06 GB
+snapshothold rocksdb-tuned-nosync-memtable 100000: disk 12623872 -> 12632064 -> 12640256 -> 23920640 (0.972 bytes a byte stored); anon 49586176 -> 49483776 -> 49664000 -> 49725440 (0.000 bytes a byte stored)
+     28s  size    100000  rep 0 (warmup)  rocksdb-tuned-nosync-memtable load    2889134 ops/s  read    1256510/s  3t          0/s  scan     8470830/s  3t           0/s  mix100-A   1090288/s  prime  0.75 us/pg  rss 0.06 GB
+snapshothold rocksdb-tuned-memtable 100000: disk 12623872 -> 12632064 -> 12640256 -> 23920640 (0.972 bytes a byte stored); anon 53547008 -> 53473280 -> 53583872 -> 53796864 (0.009 bytes a byte stored)
+     32s  size    100000  rep 1  rocksdb-tuned-memtable load    1968425 ops/s  read    1186461/s  3t          0/s  scan    10266089/s  3t           0/s  mix100-A    653317/s  prime  0.75 us/pg  rss 0.07 GB
+snapshothold rocksdb-tuned-nosync-memtable 100000: disk 12623872 -> 12632064 -> 12640256 -> 23920640 (0.972 bytes a byte stored); anon 53190656 -> 53399552 -> 53571584 -> 53768192 (0.002 bytes a byte stored)
+     36s  size    100000  rep 1  rocksdb-tuned-nosync-memtable load    2817472 ops/s  read    1207602/s  3t          0/s  scan    10385743/s  3t           0/s  mix100-A   1115362/s  prime  0.76 us/pg  rss 0.07 GB
+     36s  banked rungs through 100000 to /tmp/scantry/out/base-3/passes/full/20270101T165022Z-2a8b72d.json
+snapshothold rocksdb-tuned-memtable 300000: disk 37629952 -> 37638144 -> 37646336 -> 71462912 (0.972 bytes a byte stored); anon 98267136 -> 100294656 -> 102739968 -> 105234432 (0.001 bytes a byte stored)
+     45s  size    300000  rep 0 (warmup)  rocksdb-tuned-memtable load    1773269 ops/s  read     785052/s  3t          0/s  scan     9419560/s  3t           0/s  mix100-A    502055/s  prime  0.75 us/pg  rss 0.08 GB
+snapshothold rocksdb-tuned-nosync-memtable 300000: disk 37629952 -> 37638144 -> 37646336 -> 71462912 (0.972 bytes a byte stored); anon 105062400 -> 105160704 -> 105390080 -> 105533440 (0.000 bytes a byte stored)
+     54s  size    300000  rep 0 (warmup)  rocksdb-tuned-nosync-memtable load    2927812 ops/s  read     825222/s  3t          0/s  scan     9546870/s  3t           0/s  mix100-A    983125/s  prime  0.74 us/pg  rss 0.08 GB
+snapshothold rocksdb-tuned-memtable 300000: disk 37629952 -> 37638144 -> 37646336 -> 71462912 (0.972 bytes a byte stored); anon 109633536 -> 109723648 -> 109826048 -> 109940736 (0.000 bytes a byte stored)
+     63s  size    300000  rep 1  rocksdb-tuned-memtable load    1905715 ops/s  read     789159/s  3t          0/s  scan     9464723/s  3t           0/s  mix100-A    487756/s  prime  0.78 us/pg  rss 0.09 GB
+snapshothold rocksdb-tuned-nosync-memtable 300000: disk 37629952 -> 37638144 -> 37646336 -> 71462912 (0.972 bytes a byte stored); anon 109289472 -> 109383680 -> 109473792 -> 110080000 (0.015 bytes a byte stored)
+     72s  size    300000  rep 1  rocksdb-tuned-nosync-memtable load    2867909 ops/s  read     834675/s  3t          0/s  scan     9716162/s  3t           0/s  mix100-A    961810/s  prime  0.76 us/pg  rss 0.09 GB
+     72s  banked rungs through 300000 to /tmp/scantry/out/base-3/passes/full/20270101T165022Z-2a8b72d.json
+snapshothold rocksdb-tuned-memtable 1000000: disk 125001728 -> 125022208 -> 125042688 -> 237678592 (0.971 bytes a byte stored); anon 369205248 -> 371331072 -> 374099968 -> 373870592 (0.000 bytes a byte stored)
+    121s  size   1000000  rep 0 (warmup)  rocksdb-tuned-memtable load    1594937 ops/s  read     407966/s  3t          0/s  scan     6451066/s  3t           0/s  mix100-A    523644/s  prime  0.74 us/pg  rss 0.08 GB
+snapshothold rocksdb-tuned-nosync-memtable 1000000: disk 125001728 -> 125026304 -> 125046784 -> 237682688 (0.971 bytes a byte stored); anon 356630528 -> 359682048 -> 364871680 -> 367919104 (0.000 bytes a byte stored)
+    169s  size   1000000  rep 0 (warmup)  rocksdb-tuned-nosync-memtable load    2591428 ops/s  read     406739/s  3t          0/s  scan     6416552/s  3t           0/s  mix100-A    687013/s  prime  0.76 us/pg  rss 0.08 GB
+snapshothold rocksdb-tuned-memtable 1000000: disk 125001728 -> 125022208 -> 125042688 -> 237678592 (0.971 bytes a byte stored); anon 372891648 -> 375992320 -> 378724352 -> 381902848 (0.004 bytes a byte stored)
+    218s  size   1000000  rep 1  rocksdb-tuned-memtable load    1732147 ops/s  read     410979/s  3t          0/s  scan     5816176/s  3t           0/s  mix100-A    593421/s  prime  0.76 us/pg  rss 0.09 GB
+snapshothold rocksdb-tuned-nosync-memtable 1000000: disk 125001728 -> 125026304 -> 125046784 -> 237682688 (0.971 bytes a byte stored); anon 360148992 -> 363200512 -> 365985792 -> 369164288 (0.003 bytes a byte stored)
+    267s  size   1000000  rep 1  rocksdb-tuned-nosync-memtable load    2698413 ops/s  read     410114/s  3t          0/s  scan     6367776/s  3t           0/s  mix100-A    715614/s  prime  0.75 us/pg  rss 0.09 GB
+    267s  banked rungs through 1000000 to /tmp/scantry/out/base-3/passes/full/20270101T165022Z-2a8b72d.json
+/tmp/scantry/out/base-3/passes/full/20270101T165022Z-2a8b72d.json
