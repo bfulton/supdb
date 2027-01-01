@@ -1,0 +1,10 @@
+pair.sh: sitting 1, supdb-15b5e3a39,supdb-020, 22:37:14
+room.sh: page cache dropped; the group this shell is in holds 392 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d304-4742-730c-a2ae-5cb104eca38a/claude-code-bash)
+pair.sh: sitting 2, supdb-020,supdb-15b5e3a39, 22:42:41
+room.sh: page cache dropped; the group this shell is in holds 392 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d304-4742-730c-a2ae-5cb104eca38a/claude-code-bash)
+pair.sh: done 22:48:15; tables in /tmp/pairx/burst1/mainbranch-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-15b5e3a39,supdb-020, 22:48:15
+room.sh: page cache dropped; the group this shell is in holds 392 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d304-4742-730c-a2ae-5cb104eca38a/claude-code-bash)
+pair.sh: sitting 2, supdb-020,supdb-15b5e3a39, 22:50:52
+room.sh: page cache dropped; the group this shell is in holds 392 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d304-4742-730c-a2ae-5cb104eca38a/claude-code-bash)
+pair.sh: done 22:53:31; tables in /tmp/pairx/burst1/mainbranch-ids-3000000-{1,2}.out

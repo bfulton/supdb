@@ -1,0 +1,75 @@
+
+quantity                               supdb-010     supdb-020      B/A B above A   sign p
+bound-start group_bytes             1572864.0000  1572864.0000   1.000x     2/2      0.500
+bound-start ops_div                       1.0000        1.0000   1.000x     0/0      1.000
+bound-start process_bytes          13260800.0000 13090816.0000   0.987x     4/10     0.754
+bound-start room_above_bytes       13684731904.0000 13684348928.0000   1.000x     5/10     1.000
+bound-start store_to_bound                0.3241        0.3241   1.000x     0/0      1.000
+lag-burst bg_read_bytes_per_op_upd100pct      543.4376      526.0978   0.968x     5/10     1.000
+lag-burst bg_read_bytes_per_op_upd10pct        0.0000        0.0152     NaNx     7/7      0.016  *
+lag-burst bg_read_bytes_per_op_upd1pct        0.0000        0.0000     NaNx     0/0      1.000
+lag-burst cpu_us_per_op_upd100pct         5.4820        4.8981   0.893x     0/10     0.002  *
+lag-burst cpu_us_per_op_upd10pct          2.5713        2.6951   1.048x     7/10     0.344
+lag-burst cpu_us_per_op_upd1pct           1.8879        2.4038   1.273x     9/10     0.021  *
+lag-burst majfaults_per_op_upd100pct        0.0000        0.0000     NaNx     0/0      1.000
+lag-burst majfaults_per_op_upd10pct        0.0000        0.0000     NaNx     0/0      1.000
+lag-burst majfaults_per_op_upd1pct        0.0000        0.0000     NaNx     0/0      1.000
+lag-burst ops_upd100pct             2700000.0000  2700000.0000   1.000x     0/0      1.000
+lag-burst ops_upd10pct               270000.0000   270000.0000   1.000x     0/0      1.000
+lag-burst ops_upd1pct                 30000.0000    30000.0000   1.000x     0/0      1.000
+lag-burst read_bytes_per_op_upd100pct        0.0228        0.0212   0.933x     2/9      0.180
+lag-burst read_bytes_per_op_upd10pct        0.0152        0.0152   1.000x     0/0      1.000
+lag-burst read_bytes_per_op_upd1pct        0.0000        0.0000     NaNx     0/3      0.250
+lag-burst read_us_per_io_upd100pct      553.6181      347.0162   0.627x     2/10     0.109
+lag-burst read_us_per_io_upd10pct         0.0000      166.6667     NaNx     4/5      0.375
+lag-burst refaults_per_op_upd100pct        0.1018        0.0750   0.736x     3/10     0.344
+lag-burst refaults_per_op_upd10pct        0.0000        0.0000     NaNx     0/0      1.000
+lag-burst refaults_per_op_upd1pct         0.0000        0.0000     NaNx     0/0      1.000
+lag-burst secs_upd100pct                  5.6052        5.1948   0.927x     1/10     0.021
+lag-burst secs_upd10pct                   0.3878        0.4231   1.091x     8/10     0.109
+lag-burst secs_upd1pct                    0.0404        0.0531   1.315x     9/10     0.021
+prime us_per_page                         0.9750        0.9756   1.001x     5/10     1.000
+scan-lag bg_read_bytes_per_op_upd0pct        0.0000        0.0000     NaNx     0/0      1.000
+scan-lag bg_read_bytes_per_op_upd100pct     2866.9952    11978.6837   4.178x    10/10     0.002  *
+scan-lag bg_read_bytes_per_op_upd10pct        0.0000        0.0000     NaNx     1/2      1.000
+scan-lag bg_read_bytes_per_op_upd1pct        0.0000        0.0000     NaNx     0/0      1.000
+scan-lag cpu_us_per_op_upd0pct            2.2512        3.2412   1.440x     4/10     0.754
+scan-lag cpu_us_per_op_upd100pct         19.4385       46.0199   2.367x     9/10     0.021  *
+scan-lag cpu_us_per_op_upd10pct           4.4583        4.3559   0.977x     3/10     0.344
+scan-lag cpu_us_per_op_upd1pct            3.8272        3.9364   1.029x     5/10     1.000
+scan-lag entries_per_s_upd0pct     45021310.5427 34714188.1025   0.771x     6/10     0.754
+scan-lag entries_per_s_upd100pct   13862295.8711  3317160.4777   0.239x     0/10     0.002  *
+scan-lag entries_per_s_upd10pct    25342573.9939 26027686.2550   1.027x     5/10     1.000
+scan-lag entries_per_s_upd1pct     28341336.3366 27099602.1467   0.956x     5/10     1.000
+scan-lag majfaults_per_op_upd0pct         0.0000        0.0000     NaNx     1/1      1.000
+scan-lag majfaults_per_op_upd100pct        0.0026        0.0101   3.835x     5/10     1.000
+scan-lag majfaults_per_op_upd10pct        0.0000        0.0000     NaNx     0/0      1.000
+scan-lag majfaults_per_op_upd1pct         0.0000        0.0000     NaNx     0/0      1.000
+scan-lag ops_upd0pct                  45023.0000    34717.0000   0.771x     6/10     0.754
+scan-lag ops_upd100pct                30000.0000    30000.0000   1.000x     0/0      1.000
+scan-lag ops_upd10pct                 30000.0000    30000.0000   1.000x     0/0      1.000
+scan-lag ops_upd1pct                  30000.0000    30000.0000   1.000x     3/5      1.000
+scan-lag read_bytes_per_op_upd0pct        0.0000        0.0000     NaNx     1/1      1.000
+scan-lag read_bytes_per_op_upd100pct      166.3659      442.0949   2.657x     8/10     0.109
+scan-lag read_bytes_per_op_upd10pct        0.0000        0.0000     NaNx     0/0      1.000
+scan-lag read_bytes_per_op_upd1pct        0.0000        0.0000     NaNx     0/0      1.000
+scan-lag read_us_per_io_upd100pct       181.6378      459.4090   2.529x    10/10     0.002  *
+scan-lag read_us_per_io_upd10pct          0.0000        0.0000     NaNx     0/0      1.000
+scan-lag refaults_per_op_upd0pct          0.0000        0.0000     NaNx     1/1      1.000
+scan-lag refaults_per_op_upd100pct        0.7103        1.0006   1.409x     6/10     0.754
+scan-lag refaults_per_op_upd10pct         0.0000        0.0000     NaNx     0/0      1.000
+scan-lag refaults_per_op_upd1pct          0.0000        0.0000     NaNx     0/0      1.000
+scan-lag secs_upd0pct                     0.1000        0.1000   1.000x     6/10     0.754
+scan-lag secs_upd100pct                   0.2554        0.9078   3.554x    10/10     0.002
+scan-lag secs_upd10pct                    0.1184        0.1153   0.974x     5/10     1.000
+scan-lag secs_upd1pct                     0.1059        0.1107   1.046x     5/10     1.000
+scan-lag updates_per_s_upd100pct     481744.1057   519813.2441   1.079x     9/10     0.021  *
+scan-lag updates_per_s_upd10pct      696164.1363   638247.0373   0.917x     2/10     0.109
+scan-lag updates_per_s_upd1pct       744084.4125   565338.0267   0.760x     1/10     0.021  *
+scan-lag weighted_ms_upd100pct         6119.7645     6878.4422   1.124x    10/10     0.002  *
+scan-lag weighted_ms_upd10pct           632.6100      651.7681   1.030x     7/10     0.344
+scan-lag weighted_ms_upd1pct            256.4297      267.3746   1.043x     8/10     0.109
+scan-lag weighted_ms_updall            7009.7481     7767.5193   1.108x    10/10     0.002  *
+
+70 quantities: 20 are the pass's own records, and of the rest 11 are marked *, where a coin marks about 1.1; 0 marked **, which holds for the table as a whole (Holm)
+10 pairs can mark nothing **, every pair one way or not: 50 quantities want 11
