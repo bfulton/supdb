@@ -1,0 +1,30 @@
+
+quantity                               supdb-010     supdb-020      B/A B above A   sign p
+bound-start load_merge_in_flight          0.0000        0.0000     NaNx     0/0      1.000
+bound-start load_seal_in_flight           0.0000        0.0000     NaNx     0/0      1.000
+bound-start memtable_entries              0.0000        0.0000     NaNx     0/0      1.000
+bound-start read_merge_in_flight          0.0000        0.0000     NaNx     0/0      1.000
+bound-start read_seal_in_flight           0.0000        0.0000     NaNx     0/0      1.000
+bound-start shuffled_merge_in_flight        0.0000        0.0000     NaNx     0/0      1.000
+bound-start shuffled_seal_in_flight        0.0000        0.0000     NaNx     0/0      1.000
+load bytes_on_disk_per_byte               1.3085        1.2811   0.979x     0/8      0.008  *
+load commit_p99_us                     1957.8870     2064.3830   1.054x     3/7      1.000
+load commits                           3000.0000     3000.0000   1.000x     0/0      1.000
+load cpu_us_per_op                        0.6757        0.6496   0.961x     1/8      0.070
+load device_bytes_per_byte                1.3818        1.3574   0.982x     0/8      0.008  *
+load fs_bytes_per_byte                    0.0733        0.0073   0.099x     0/8      0.008  *
+load handed_bytes_per_byte                1.3085        1.3502   1.032x     8/8      0.008  *
+load ops                            3000000.0000  3000000.0000   1.000x     0/0      1.000
+load ops_per_s                      1088393.9608  1083420.4251   0.995x     4/8      1.000
+load secs                                 2.7566        2.7696   1.005x     4/8      1.000
+load-shuffled commit_p99_us            4136.9590     3424.2550   0.828x     1/8      0.070
+load-shuffled commits                  3000.0000     3000.0000   1.000x     0/0      1.000
+load-shuffled cpu_us_per_op               2.4257        2.3360   0.963x     3/8      0.727
+load-shuffled device_bytes_per_byte        5.6475        5.7422   1.017x     4/8      1.000
+load-shuffled ops                   3000000.0000  3000000.0000   1.000x     0/0      1.000
+load-shuffled ops_per_s              563464.2107   588243.0863   1.044x     5/8      0.727
+load-shuffled secs                        5.3263        5.1003   0.958x     3/8      0.727
+prime us_per_page                         1.2928        1.3499   1.044x     5/8      0.727
+
+25 quantities: 14 are the pass's own records, and of the rest 4 are marked *, where a coin marks about 0.1; 0 marked **, which holds for the table as a whole (Holm)
+8 pairs can mark nothing **, every pair one way or not: 11 quantities want 9

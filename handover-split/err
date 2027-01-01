@@ -1,0 +1,31 @@
+pair.sh: sitting 1, supdb-010,supdb-020, 21:01:56
+pair.sh: sitting 2, supdb-020,supdb-010, 21:04:35
+pair.sh: done 21:07:08; tables in /tmp/pairx/out/load-020-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010,supdb-15b5e3a39, 21:07:08
+pair.sh: sitting 2, supdb-15b5e3a39,supdb-010, 21:09:44
+pair.sh: done 21:12:17; tables in /tmp/pairx/out/load-15b5e3a39-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010,supdb-60ed0fcf4, 21:12:17
+pair.sh: sitting 2, supdb-60ed0fcf4,supdb-010, 21:14:50
+pair.sh: done 21:17:24; tables in /tmp/pairx/out/load-60ed0fcf4-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010,supdb-7e479bd4b, 21:17:24
+pair.sh: sitting 2, supdb-7e479bd4b,supdb-010, 21:19:53
+pair.sh: done 21:22:33; tables in /tmp/pairx/out/load-7e479bd4b-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-020-nosync, 21:22:33
+pair.sh: sitting 2, supdb-020-nosync,supdb-010-nosync, 21:23:52
+pair.sh: done 21:25:31; tables in /tmp/pairx/out/absent-020-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-15b5e3a39-nosync, 21:25:31
+pair.sh: sitting 2, supdb-15b5e3a39-nosync,supdb-010-nosync, 21:27:06
+pair.sh: done 21:28:42; tables in /tmp/pairx/out/absent-15b5e3a39-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-60ed0fcf4-nosync, 21:28:42
+pair.sh: sitting 2, supdb-60ed0fcf4-nosync,supdb-010-nosync, 21:30:09
+pair.sh: done 21:31:34; tables in /tmp/pairx/out/absent-60ed0fcf4-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-7e479bd4b-nosync, 21:31:34
+pair.sh: sitting 2, supdb-7e479bd4b-nosync,supdb-010-nosync, 21:32:55
+pair.sh: done 21:34:12; tables in /tmp/pairx/out/absent-7e479bd4b-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-020-nosync, 21:34:12
+pair.sh: sitting 2, supdb-020-nosync,supdb-010-nosync, 21:36:24
+pair.sh: done 21:38:33; tables in /tmp/pairx/out/after-ycsb-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-020-nosync, 21:38:33
+pair.sh: sitting 2, supdb-020-nosync,supdb-010-nosync, 21:39:52
+pair.sh: done 21:41:11; tables in /tmp/pairx/out/after-mixes-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-020-nosync, 21:41:11

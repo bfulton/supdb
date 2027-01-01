@@ -1,0 +1,17 @@
+
+quantity                           supdb-010-nosync supdb-020-nosync      B/A B above A   sign p
+prime us_per_page                         0.8831        0.8493   0.962x     4/8      1.000
+read-absent cpu_us_per_op_1t              0.2547        0.2633   1.034x     5/8      0.727
+read-absent cpu_us_per_op_2t              0.2227        0.2263   1.016x     6/8      0.289
+read-absent cpu_us_per_op_3t              0.1945        0.2255   1.159x     6/8      0.289
+read-absent ops_1t                  3000000.0000  3000000.0000   1.000x     0/0      1.000
+read-absent ops_2t                  6000000.0000  6000000.0000   1.000x     0/0      1.000
+read-absent ops_3t                  9000000.0000  9000000.0000   1.000x     0/0      1.000
+read-absent reads_per_s_1t          4051837.2765  3792831.8464   0.936x     0/8      0.008  **
+read-absent reads_per_s_2t          8670109.5583  8247158.0761   0.951x     2/8      0.289
+read-absent reads_per_s_3t         14239207.2849 11783095.4151   0.828x     2/8      0.289
+read-absent secs_1t                       0.7418        0.7910   1.066x     8/8      0.008
+read-absent secs_2t                       0.6921        0.7281   1.052x     6/8      0.289
+read-absent secs_3t                       0.6321        0.7666   1.213x     6/8      0.289
+
+13 quantities: 7 are the pass's own records, and of the rest 1 are marked *, where a coin marks about 0.0; 1 marked **, which holds for the table as a whole (Holm)

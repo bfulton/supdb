@@ -1,0 +1,42 @@
+
+quantity                           supdb-020-nosync supdb-010-nosync      B/A B above A   sign p
+mix100-A cpu_us_per_op                    0.6361        0.6639   1.044x     4/4      0.125
+mix100-A ops                         500000.0000   500000.0000   1.000x     0/0      1.000
+mix100-A ops_per_s                  2204913.5464  2120605.1140   0.962x     1/4      0.625
+mix100-A secs                             0.2268        0.2358   1.040x     3/4      0.625
+mix100-B cpu_us_per_op                    0.4459        0.4436   0.995x     3/4      0.625
+mix100-B ops                         500000.0000   500000.0000   1.000x     0/0      1.000
+mix100-B ops_per_s                  2851269.2678  2872821.5883   1.008x     2/4      1.000
+mix100-B secs                             0.1754        0.1741   0.993x     2/4      1.000
+mix100-C cpu_us_per_op                    0.3794        0.3785   0.998x     2/4      1.000
+mix100-C ops                         500000.0000   500000.0000   1.000x     0/0      1.000
+mix100-C ops_per_s                  3327522.4186  3330974.5206   1.001x     2/4      1.000
+mix100-C secs                             0.1503        0.1501   0.999x     2/4      1.000
+mix100-D cpu_us_per_op                    0.5831        0.6191   1.062x     4/4      0.125
+mix100-D ops                         500000.0000   500000.0000   1.000x     0/0      1.000
+mix100-D ops_per_s                  1780200.5097  1684704.9688   0.946x     0/4      0.125
+mix100-D secs                             0.2810        0.2972   1.058x     4/4      0.125
+mix100-E cpu_us_per_op                    1.3913        1.4560   1.046x     3/4      0.625
+mix100-E ops                         500000.0000   500000.0000   1.000x     0/0      1.000
+mix100-E ops_per_s                   874766.6893   840435.3651   0.961x     1/4      0.625
+mix100-E secs                             0.5719        0.5950   1.040x     3/4      0.625
+mix100-F cpu_us_per_op                    0.7090        0.7422   1.047x     3/4      0.625
+mix100-F ops                         500000.0000   500000.0000   1.000x     0/0      1.000
+mix100-F ops_per_s                  1914866.7821  1827201.6662   0.954x     1/4      0.625
+mix100-F secs                             0.2616        0.2737   1.046x     3/4      0.625
+prime us_per_page                         0.8934        0.8936   1.000x     2/4      1.000
+read-absent cpu_us_per_op_1t              0.2745        0.2591   0.944x     1/4      0.625
+read-absent cpu_us_per_op_2t              0.2584        0.2377   0.920x     0/4      0.125
+read-absent cpu_us_per_op_3t              0.2419        0.2239   0.925x     0/4      0.125
+read-absent ops_1t                  3000000.0000  3000000.0000   1.000x     0/0      1.000
+read-absent ops_2t                  6000000.0000  6000000.0000   1.000x     0/0      1.000
+read-absent ops_3t                  9000000.0000  9000000.0000   1.000x     0/0      1.000
+read-absent reads_per_s_1t          3659001.3973  3954110.1103   1.081x     3/4      0.625
+read-absent reads_per_s_2t          7622953.9229  8194875.9756   1.075x     4/4      0.125
+read-absent reads_per_s_3t         12175374.7958 12765347.6733   1.048x     4/4      0.125
+read-absent secs_1t                       0.8201        0.7605   0.927x     1/4      0.625
+read-absent secs_2t                       0.7871        0.7323   0.930x     0/4      0.125
+read-absent secs_3t                       0.7394        0.7051   0.954x     0/4      0.125
+
+37 quantities: 19 are the pass's own records, and of the rest 0 are marked *; 0 marked **, which holds for the table as a whole (Holm)
+4 pairs can mark nothing **, every pair one way or not: 18 quantities want 10

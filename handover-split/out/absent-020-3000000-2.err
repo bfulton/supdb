@@ -1,0 +1,11 @@
+bench: supdb 7762c564f0377701b27fca9e3907e76f006fb5b2-dirty with features: none
+bench ab: supdb-020-nosync against supdb-010-nosync at 3000000 keys, scans of 100, 8 pairs after a warmup, passes read-absent
+    11s  rep 0/8 (warmup)
+    21s  rep 1/8
+    31s  rep 2/8
+    42s  rep 3/8
+    54s  rep 4/8
+    65s  rep 5/8
+    77s  rep 6/8
+    88s  rep 7/8
+    98s  rep 8/8

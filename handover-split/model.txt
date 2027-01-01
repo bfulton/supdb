@@ -1,0 +1,6 @@
+Measured on: Intel(R) Xeon(R) Processor @ 2.10GHz
+/dev/vda / ext4 rw,relatime,discard,nobarrier,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534 0 0
+
+The container restarted between 21:41 and 21:43 UTC, after ten of the twelve
+pairings, and came back as Intel(R) Xeon(R) Processor @ 2.60GHz. after-lag was
+cut in its first sitting and after-beside never began: neither has a table.
