@@ -1,0 +1,30 @@
+
+quantity                               supdb-010 supdb-7e479bd4b      B/A B above A   sign p
+mix100-A cpu_us_per_op                    0.8016        0.7576   0.945x     0/6      0.031  *
+mix100-A ops                         500000.0000   500000.0000   1.000x     0/0      1.000
+mix100-A ops_per_s                   973249.1208  1051438.9176   1.080x     5/6      0.219
+mix100-A secs                             0.5138        0.4756   0.926x     1/6      0.219
+mix100-B cpu_us_per_op                    0.4278        0.4113   0.961x     2/6      0.688
+mix100-B ops                         500000.0000   500000.0000   1.000x     0/0      1.000
+mix100-B ops_per_s                  2415442.8678  2528770.5820   1.047x     4/6      0.688
+mix100-B secs                             0.2070        0.1977   0.955x     2/6      0.688
+mix100-C cpu_us_per_op                    0.3264        0.3216   0.986x     1/6      0.219
+mix100-C ops                         500000.0000   500000.0000   1.000x     0/0      1.000
+mix100-C ops_per_s                  3872680.5747  3928798.7572   1.014x     5/6      0.219
+mix100-C secs                             0.1291        0.1273   0.986x     1/6      0.219
+mix100-D cpu_us_per_op                    0.5688        0.5529   0.972x     2/6      0.688
+mix100-D ops                         500000.0000   500000.0000   1.000x     0/0      1.000
+mix100-D ops_per_s                  1653976.7380  1706594.2242   1.032x     4/6      0.688
+mix100-D secs                             0.3023        0.2930   0.969x     2/6      0.688
+mix100-E cpu_us_per_op                    1.3724        1.3305   0.969x     1/6      0.219
+mix100-E ops                         500000.0000   500000.0000   1.000x     0/0      1.000
+mix100-E ops_per_s                   865000.3285   893178.5550   1.033x     6/6      0.031  *
+mix100-E secs                             0.5780        0.5598   0.968x     0/6      0.031
+mix100-F cpu_us_per_op                    0.8124        0.8002   0.985x     1/6      0.219
+mix100-F ops                         500000.0000   500000.0000   1.000x     0/0      1.000
+mix100-F ops_per_s                  1025132.0247  1050203.0986   1.024x     5/6      0.219
+mix100-F secs                             0.4878        0.4762   0.976x     1/6      0.219
+prime us_per_page                         0.6977        0.7113   1.020x     4/6      0.688
+
+25 quantities: 13 are the pass's own records, and of the rest 2 are marked *, where a coin marks about 0.4; 0 marked **, which holds for the table as a whole (Holm)
+6 pairs can mark nothing **, every pair one way or not: 12 quantities want 9

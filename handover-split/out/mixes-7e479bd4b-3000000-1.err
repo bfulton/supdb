@@ -1,0 +1,9 @@
+bench: supdb 7762c564f0377701b27fca9e3907e76f006fb5b2-dirty with features: none
+bench ab: supdb-010 against supdb-7e479bd4b at 3000000 keys, scans of 100, 6 pairs after a warmup, passes mixes
+    12s  rep 0/6 (warmup)
+    23s  rep 1/6
+    35s  rep 2/6
+    47s  rep 3/6
+    58s  rep 4/6
+    70s  rep 5/6
+    82s  rep 6/6
