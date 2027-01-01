@@ -2668,6 +2668,7 @@ fn a_put_between_scans_takes_the_pages_it_writes() {
         )
     };
     let (mut before, mut first) = (None, None);
+    let mut charges = Vec::new();
     for i in 0..3 {
         db.put(&key(i), b"v");
         db.commit().unwrap();
@@ -2682,8 +2683,10 @@ fn a_put_between_scans_takes_the_pages_it_writes() {
         }
         let slots = {
             let _op = db.op();
+            charges.push(db.mem().charge.clone());
             db.mem().index().unwrap().slots.len()
         };
+        assert!(charges[i as usize].bytes() > len + LEAD, "{i}: all it maps");
         assert_eq!(*first.get_or_insert(slots), slots, "{i}: the index's size");
         // Scans, until one closes the table: the next put is to another.
         let r = db.reader().unwrap();
@@ -2720,6 +2723,9 @@ fn a_put_between_scans_takes_the_pages_it_writes() {
     assert_eq!(firsts(&db).1 as usize % HUGE, 0, "a handle's");
     assert!(slots > first.unwrap(), "a handle's: {slots} slots");
     drop((w, db));
+    // What each maps goes back whole, the bytes past its first block's too.
+    let left: Vec<usize> = charges.iter().map(|c| c.bytes()).collect();
+    assert_eq!(left, [0, 0, 0], "bytes of dropped tables");
     let _ = std::fs::remove_dir_all(&d);
 }
 
