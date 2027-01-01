@@ -1,0 +1,13 @@
+fits-readcache 1.25gib-10m-numbered more=2 exit 0 17:06:01
+fits-readcache 1.25gib-10m-ids more=2 exit 0 17:11:56
+fits-readcache 1gib-3m-numbered more=2 exit 0 17:12:23
+fits-readcache 1gib-3m-ids more=2 exit 0 17:12:50
+fits-readcache 1.25gib-3m-ids more=2 exit 0 17:13:08
+fits-readcache 1.25gib-10m-ids-again more=2 exit 0 17:19:06
+fits-readcache-base 1.25gib-10m-numbered more=0 exit 0 17:26:01
+fits-readcache-base 1.25gib-10m-ids more=0 exit 0 17:32:05
+fits-readcache-base 1gib-3m-numbered more=0 exit 0 17:32:39
+fits-readcache-base 1gib-3m-ids more=0 exit 0 17:33:12
+fits-readcache-base 1.25gib-3m-ids more=0 exit 0 17:33:30
+fits-readcache-base 1.25gib-10m-ids-again more=0 exit 0 17:39:10
+ALLDONE
