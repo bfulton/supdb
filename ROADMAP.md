@@ -285,33 +285,30 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   `616ee66b6`), the default read 3.5 times slower than the stride form held from
   the start, both before the store grew and after it had shrunk again. Done when
   the default is within a tenth of the best layout held in both phases.
-- **Rows the defaults were not chosen on.** The rows behind the README's table
-  are of consecutive numbers, which Supdb has a layout for, and of one 100-byte
-  value a key, which it keeps inside the record. Done when a full row and both
-  bounded rows of random ids, a row of 1 KB values and a release's held-out row
-  are committed at the engine the README quotes, its results say what they read,
-  and the rows of ids carry the counts that show RocksDB is a tree of levels
-  (`sst_levels`, `appended_per_record`).
-- **The README's rows are older than the suite.** None holds
-  `rocksdb-plain`, RocksDB's own form for a store all in memory. Its rows
-  of random ids are of older commits than its table's, and its row of the first
-  version is taken under a limit of five seconds on a mix, which the series
-  does not take. Done when rows of one commit hold the whole roster over
-  numbers and over ids, in memory and under a limit, and the first version's
-  row runs each mix in full.
+- **Rows the defaults were not chosen on.** The rows behind the README, over
+  consecutive numbers, which Supdb has a layout for, and over random ids, all
+  hold one 100-byte value a key, which it keeps inside the record. Done when a
+  row of 1 KB values, in memory and under both bounds, is committed at the
+  engine the README quotes, and the rows of ids hold `appended_per_record`
+  beside the `sst_levels` they have, the two counts that show RocksDB is a tree
+  of levels.
+- **The first version's row stops a mix at five seconds.** The series does not,
+  so a mix the first version runs in longer has the rate of its first five
+  seconds. Done when that row runs each mix in full.
 - **What the suite does not run.** No workload of a row deletes a key or replays a
   trace of a real application, and no row has several threads commit durably at
   once (`--passes mixes-threaded` runs them and is kept out of the rows). Done
   when each is a workload with a row, beside every comparator that can run it.
 - **Where the factor over RocksDB comes from.** At a million keys in memory
-  Supdb's point reads on one thread run at 5.8 times RocksDB's rate, its scans at
-  8.7 and mix E with adjacent hot keys at about a hundred times
-  (`bench/runs/full/20261219T134122Z-4c44eb6.json`). The instructions, the
+  Supdb's point reads on one thread run at 6.5 times RocksDB's rate, or 2.1
+  times that of its form for a store all in memory (`rocksdb-plain`), and mix E
+  with adjacent hot keys at 75 times
+  (`bench/runs/full/20270101T033739Z-6bee8d8.json`). The instructions, the
   misses and the keys RocksDB steps over are
   [counted](docs/measurements.md#beside-rocksdb-and-lmdb-in-memory), and give
   each factor's direction and not its size. Done when the bytes each engine
-  copies stand beside them (`bench/examples/read_cost.rs` runs each read
-  alone), and the parts give the measured ratio or the text says what is left.
+  copies stand beside them (`bench/examples/read_cost.rs` runs each read alone),
+  and the parts give the measured ratio or the text says what is left.
 - **A row from one dedicated machine.** The rows come from virtual machines of
   three CPU models, with no hardware counters and no more than three reader
   threads. Most of their stores in memory are smaller than the host's shared
@@ -372,12 +369,10 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   its own, with a read cache before the first. Its code is `core/f2.h` at the
   commit `bench/vendor/faster/PIN` names, and has not been compiled here. Done
   when an arm runs it in the bounded roster, or a pairing says why not.
-- **The shuffled load's bytes, written and kept.** The suite counts the bytes
-  the shuffled load writes (`load-shuffled device_bytes_per_byte`) and no
-  committed row holds them; [`docs/design.md`](docs/design.md#amplification)
-  gives a model, and the pairings that counted the bytes. Bytes on disk are read after the ordered load alone, where
-  LMDB fills its pages. Done when a full row has both for every engine, the
-  model beside the first.
+- **The shuffled load's bytes on disk.** The rows hold the bytes the device
+  takes for a shuffled load, beside the [model](docs/design.md#amplification).
+  Bytes on disk are read after the ordered load alone, where LMDB fills its
+  pages. Done when a full row has them after the shuffled load for every engine.
 - **Latency past one quantity.** The full rows carry the p50, p99 and p99.9 of
   a read and the p99 and p99.9 of a commit beside a rewrite. Done when they
   are drawn as figures.

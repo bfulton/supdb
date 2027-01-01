@@ -341,10 +341,11 @@ Measured beside the table, an ordered load of three million keys:
 
 | bytes a byte of keys and values | Supdb | LMDB | RocksDB, leveled |
 |---|---|---|---|
-| written to the device | 1.38 | 1.36 | 2.10 |
-| kept on disk | 1.31 | 1.11 | 1.01 |
+| written to the device | 1.34 | 1.36 | 2.07 |
+| the same, loaded in a random order | 5.43 | 52.18 | 2.69 |
+| kept on disk | 1.31 | 1.11 | 0.99 |
 
-<!-- rows: bench/runs/full/20261219T180759Z-4c44eb6.json -->
+<!-- rows: bench/runs/full/20270101T033822Z-6bee8d8.json -->
 
 **Read.** A range is merged at four pieces, so there are normally up to three,
 and more while merges are behind. The standard formula for a blocked filter of
@@ -367,7 +368,7 @@ every 64th entry is in memory, the directory and the records.
 | above that, to about 9 GiB | 8.75% of *D* | the estimated file size over 4 × `Options::l0_trigger` |
 | past it | about 0.8 GiB | a table's records at a quarter of the index's limit, 1 GiB (`MemTable::recs_bound`), 32 bytes of each overhead |
 
-No committed row measures this model yet. Take new keys drawn uniformly, and
+Take new keys drawn uniformly, and
 merges that keep up: each takes four pieces beside a partition and writes both.
 
 ```text
@@ -375,11 +376,13 @@ merges that keep up: each takes four pieces beside a partition and writes both.
  bytes written per new byte  = 1 (log) + 1 (seal) + 1 + D / (4 M_t)     4.8 to 5.9
 ```
 
-This leaves out the format's overhead and forms rebuilt. [Pairings](measurements.md#bytes-the-device-writes-beside-rocksdb)
-count the device's bytes to three million keys: 1.4 to 2.9 times RocksDB's for a
-shuffled load or random updates, two thirds of them for an ordered load. A
-leveled LSM-tree bounds the factor by adding levels; this one grows the
-memtable, and so keeps the one level a read has to probe.
+This leaves out the format's overhead and forms rebuilt. At three million keys
+the table above measures 5.4 and the model gives 5.6.
+[Pairings](measurements.md#bytes-the-device-writes-beside-rocksdb) count the
+device's bytes to three million keys: 1.4 to 2.9 times RocksDB's for a shuffled
+load or random updates, two thirds of them for an ordered load. A leveled
+LSM-tree bounds the factor by adding levels; this one grows the memtable, and so
+keeps the one level a read has to probe.
 **Past about 9 GiB the table stands still and the factor grows with the
 store:** in the suite's shape, 16-byte keys and 100-byte values, the model
 gives 6 at 10 GiB, 35 at 100 GiB and 330 at 1 TiB. Under a memory limit the

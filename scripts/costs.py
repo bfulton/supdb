@@ -20,9 +20,11 @@ import sys
 DESIGN = "docs/design.md"
 SIZE = 3_000_000
 ARMS = ("supdb", "lmdb", "rocksdb-tuned")
+# Each line of the measured table: its workload and its quantity.
 CELLS = {
-    "written to the device": "device_bytes_per_byte",
-    "kept on disk": "bytes_on_disk_per_byte",
+    "written to the device": ("load", "device_bytes_per_byte"),
+    "the same, loaded in a random order": ("load-shuffled", "device_bytes_per_byte"),
+    "kept on disk": ("load", "bytes_on_disk_per_byte"),
 }
 MIB, GIB = 1 << 20, 1 << 30
 # The suite's shape: a 16-byte key and a 100-byte value.
@@ -84,6 +86,7 @@ class Model:
             f"| past it | about {self.cap / GIB:.1f} GiB |",
             f"{lo:.1f} to {hi:.1f} for D of 8 MiB to {full:.0f} GiB",
             f"{lo + 2:.1f} to {hi + 2:.1f}\n",
+            f"and the model gives {self.written(SIZE * SHAPE):.1f}",
             f"Past about {full:.0f} GiB the table stands still",
             f"gives {self.written(10 * GIB):.0f} at 10 GiB, "
             f"{self.written(100 * GIB):.0f} at 100 GiB and "
@@ -111,15 +114,15 @@ def check(text, model):
         row = json.load(f)["measurements"]
     if "an ordered load of three million keys" not in joined:
         bad.append("the measured table does not state its size")
-    for label, quantity in CELLS.items():
+    for label, (workload, quantity) in CELLS.items():
         want = []
         for arm in ARMS:
             got = [
                 m["samples"] for m in row
-                if (m["workload"], m["quantity"], m.get("size"), m["arm"]) == ("load", quantity, SIZE, arm)
+                if (m["workload"], m["quantity"], m.get("size"), m["arm"]) == (workload, quantity, SIZE, arm)
             ]
             if len(got) != 1 or not got[0]:
-                bad.append(f"{named[0]}: no {quantity} of {arm} at {SIZE}")
+                bad.append(f"{named[0]}: no {workload} {quantity} of {arm} at {SIZE}")
                 continue
             want.append(f"{statistics.median(got[0]):.2f}")
         line = f"| {label} | " + " | ".join(want) + " |"
