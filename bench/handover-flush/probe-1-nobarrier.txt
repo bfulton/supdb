@@ -1,0 +1,6 @@
+Fri Jan  1 15:50:04 UTC 2027
+write back
+Intel(R) Xeon(R) Processor @ 2.60GHz
+mount: /dev/vda / ext4 rw,relatime,discard,nobarrier,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534 0 0
+fdatasync x200: median 0.171 ms, p99 0.474 ms
+stat writes/flushes/flush_ms before (123, 0, 0) after (661, 0, 0) flushes moved 0

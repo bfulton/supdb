@@ -1,0 +1,31 @@
+Intel(R) Xeon(R) Processor @ 2.60GHz
+1-nobarrier before 2027-01-01T15:50:20Z
+/dev/vda / ext4 rw,relatime,discard,nobarrier,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534 0 0
+stat writes flushes flush_ms: 1495 201 6
+1-nobarrier after exit=0 2027-01-01T16:02:02Z
+/dev/vda / ext4 rw,relatime,discard,nobarrier,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534 0 0
+stat writes flushes flush_ms: 19243545 201 6
+Intel(R) Xeon(R) Processor @ 2.60GHz
+2-barrier before 2027-01-01T16:02:03Z
+/dev/vda / ext4 rw,relatime,discard,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534 0 0
+stat writes flushes flush_ms: 19243546 202 6
+2-barrier after exit=0 2027-01-01T16:13:19Z
+/dev/vda / ext4 rw,relatime,discard,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534 0 0
+stat writes flushes flush_ms: 38535554 544422 23613
+Intel(R) Xeon(R) Processor @ 2.60GHz
+3-barrier before 2027-01-01T16:13:19Z
+/dev/vda / ext4 rw,relatime,discard,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534 0 0
+stat writes flushes flush_ms: 38535555 544423 23613
+3-barrier after exit=0 2027-01-01T16:24:14Z
+/dev/vda / ext4 rw,relatime,discard,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534 0 0
+stat writes flushes flush_ms: 58006354 1137600 46517
+Intel(R) Xeon(R) Processor @ 2.60GHz
+4-nobarrier before 2027-01-01T16:24:14Z
+/dev/vda / ext4 rw,relatime,discard,nobarrier,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534 0 0
+stat writes flushes flush_ms: 58006355 1137600 46517
+4-nobarrier after exit=0 2027-01-01T16:34:53Z
+/dev/vda / ext4 rw,relatime,discard,nobarrier,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534 0 0
+stat writes flushes flush_ms: 77310545 1137600 46517
+end restored 2027-01-01T16:34:53Z
+/dev/vda / ext4 rw,relatime,discard,nobarrier,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534 0 0
+stat writes flushes flush_ms: 77310546 1137600 46517

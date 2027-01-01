@@ -1,0 +1,73 @@
+bench: supdb 6bee8d8a1b93ddb9516cc2bcd43394064a4a06ae with features: none
+bench run: scale full on Intel(R) Xeon(R) Processor @ 2.60GHz (2 reps, rungs 10000,30000,100000,300000,1000000, arms supdb,lmdb,rocksdb-tuned-memtable,rocksdb-tuned)
+bench run: up to 1000000 keys, 0.1 GB of records; 0.5 GB of disk, of 52.3 GB free; about 15 minutes of timed passes; the run takes longer than its timed passes, by what is done between them
+      0s  floors rep 0 (warmup)  wal    2480324 ops/s  mmap    11.97 GB/s  chase   9092470/s  page  0.75 us
+      0s  floors rep 1  wal    2742839 ops/s  mmap    12.08 GB/s  chase   9553495/s  page  0.71 us
+      0s  floors rep 2  wal    2697013 ops/s  mmap    12.16 GB/s  chase   9585479/s  page  0.77 us
+      0s  reclaimed the scan floor's file, 0.1 GB
+      2s  size     10000  rep 0 (warmup)  supdb           load    1577659 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.70 us/pg  rss 0.04 GB
+      5s  size     10000  rep 0 (warmup)  lmdb            load    1491774 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.73 us/pg  rss 0.04 GB
+      7s  size     10000  rep 0 (warmup)  rocksdb-tuned-memtable load    1492655 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.77 us/pg  rss 0.04 GB
+      9s  size     10000  rep 0 (warmup)  rocksdb-tuned   load     921563 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.73 us/pg  rss 0.04 GB
+     11s  size     10000  rep 1  supdb           load    1783271 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.71 us/pg  rss 0.05 GB
+     13s  size     10000  rep 1  lmdb            load    1712547 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.80 us/pg  rss 0.05 GB
+     16s  size     10000  rep 1  rocksdb-tuned-memtable load    1615975 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.74 us/pg  rss 0.05 GB
+     18s  size     10000  rep 1  rocksdb-tuned   load     984857 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.75 us/pg  rss 0.05 GB
+     20s  size     10000  rep 2  lmdb            load    1823688 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.73 us/pg  rss 0.05 GB
+     22s  size     10000  rep 2  supdb           load    1689959 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.73 us/pg  rss 0.05 GB
+     25s  size     10000  rep 2  rocksdb-tuned   load     932761 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.76 us/pg  rss 0.05 GB
+     27s  size     10000  rep 2  rocksdb-tuned-memtable load    1623712 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.74 us/pg  rss 0.05 GB
+     27s  banked rungs through 10000 to handover-flush/4-nobarrier/passes/full/20270101T162414Z-6bee8d8.json
+     29s  size     30000  rep 0 (warmup)  supdb           load    1823842 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.70 us/pg  rss 0.06 GB
+     32s  size     30000  rep 0 (warmup)  lmdb            load    1723962 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.71 us/pg  rss 0.06 GB
+     35s  size     30000  rep 0 (warmup)  rocksdb-tuned-memtable load    1654147 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.71 us/pg  rss 0.06 GB
+     38s  size     30000  rep 0 (warmup)  rocksdb-tuned   load    1065860 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.74 us/pg  rss 0.06 GB
+     40s  size     30000  rep 1  supdb           load    1780236 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.73 us/pg  rss 0.06 GB
+     43s  size     30000  rep 1  lmdb            load    1622191 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.82 us/pg  rss 0.06 GB
+     46s  size     30000  rep 1  rocksdb-tuned-memtable load    1585776 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.74 us/pg  rss 0.06 GB
+     49s  size     30000  rep 1  rocksdb-tuned   load    1000112 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.91 us/pg  rss 0.06 GB
+     52s  size     30000  rep 2  lmdb            load    1764767 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.73 us/pg  rss 0.07 GB
+     54s  size     30000  rep 2  supdb           load    1580578 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.78 us/pg  rss 0.07 GB
+     57s  size     30000  rep 2  rocksdb-tuned   load    1109517 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.73 us/pg  rss 0.07 GB
+     60s  size     30000  rep 2  rocksdb-tuned-memtable load    1560111 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.91 us/pg  rss 0.07 GB
+     60s  banked rungs through 30000 to handover-flush/4-nobarrier/passes/full/20270101T162414Z-6bee8d8.json
+     63s  size    100000  rep 0 (warmup)  supdb           load    1950158 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.69 us/pg  rss 0.08 GB
+     68s  size    100000  rep 0 (warmup)  lmdb            load    1748644 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.70 us/pg  rss 0.08 GB
+     72s  size    100000  rep 0 (warmup)  rocksdb-tuned-memtable load    1681107 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.73 us/pg  rss 0.08 GB
+     76s  size    100000  rep 0 (warmup)  rocksdb-tuned   load    1124656 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.71 us/pg  rss 0.08 GB
+     79s  size    100000  rep 1  supdb           load    1804895 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.73 us/pg  rss 0.08 GB
+     85s  size    100000  rep 1  lmdb            load    1495176 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.72 us/pg  rss 0.08 GB
+     88s  size    100000  rep 1  rocksdb-tuned-memtable load    1645770 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.71 us/pg  rss 0.08 GB
+     93s  size    100000  rep 1  rocksdb-tuned   load    1143835 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.70 us/pg  rss 0.08 GB
+     98s  size    100000  rep 2  lmdb            load    1679777 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.72 us/pg  rss 0.09 GB
+    101s  size    100000  rep 2  supdb           load    1695996 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.73 us/pg  rss 0.09 GB
+    105s  size    100000  rep 2  rocksdb-tuned   load    1134407 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.71 us/pg  rss 0.09 GB
+    109s  size    100000  rep 2  rocksdb-tuned-memtable load    1584741 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.70 us/pg  rss 0.09 GB
+    109s  banked rungs through 100000 to handover-flush/4-nobarrier/passes/full/20270101T162414Z-6bee8d8.json
+    114s  size    300000  rep 0 (warmup)  supdb           load    1865692 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.70 us/pg  rss 0.09 GB
+    131s  size    300000  rep 0 (warmup)  lmdb            load    1536749 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.77 us/pg  rss 0.09 GB
+    140s  size    300000  rep 0 (warmup)  rocksdb-tuned-memtable load    1564306 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.78 us/pg  rss 0.09 GB
+    149s  size    300000  rep 0 (warmup)  rocksdb-tuned   load    1209950 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.71 us/pg  rss 0.10 GB
+    154s  size    300000  rep 1  supdb           load    1771801 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.76 us/pg  rss 0.10 GB
+    171s  size    300000  rep 1  lmdb            load    1635248 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.72 us/pg  rss 0.10 GB
+    180s  size    300000  rep 1  rocksdb-tuned-memtable load    1394181 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.74 us/pg  rss 0.10 GB
+    189s  size    300000  rep 1  rocksdb-tuned   load    1121575 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.72 us/pg  rss 0.10 GB
+    206s  size    300000  rep 2  lmdb            load    1623856 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.73 us/pg  rss 0.10 GB
+    211s  size    300000  rep 2  supdb           load    1915407 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.71 us/pg  rss 0.10 GB
+    221s  size    300000  rep 2  rocksdb-tuned   load    1050982 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.75 us/pg  rss 0.10 GB
+    229s  size    300000  rep 2  rocksdb-tuned-memtable load    1616790 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.77 us/pg  rss 0.10 GB
+    229s  banked rungs through 300000 to handover-flush/4-nobarrier/passes/full/20270101T162414Z-6bee8d8.json
+    241s  size   1000000  rep 0 (warmup)  supdb           load    1960930 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.78 us/pg  rss 0.12 GB
+    311s  size   1000000  rep 0 (warmup)  lmdb            load    1656932 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.72 us/pg  rss 0.12 GB
+    337s  size   1000000  rep 0 (warmup)  rocksdb-tuned-memtable load    1438591 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.75 us/pg  rss 0.13 GB
+    365s  size   1000000  rep 0 (warmup)  rocksdb-tuned   load    1406194 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.77 us/pg  rss 0.13 GB
+    377s  size   1000000  rep 1  supdb           load    1948322 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.77 us/pg  rss 0.14 GB
+    450s  size   1000000  rep 1  lmdb            load    1430460 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.85 us/pg  rss 0.14 GB
+    478s  size   1000000  rep 1  rocksdb-tuned-memtable load    1324816 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.77 us/pg  rss 0.14 GB
+    506s  size   1000000  rep 1  rocksdb-tuned   load     952320 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.80 us/pg  rss 0.14 GB
+    575s  size   1000000  rep 2  lmdb            load    1655175 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.84 us/pg  rss 0.14 GB
+    586s  size   1000000  rep 2  supdb           load    2040168 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.74 us/pg  rss 0.13 GB
+    613s  size   1000000  rep 2  rocksdb-tuned   load    1356183 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.77 us/pg  rss 0.13 GB
+    639s  size   1000000  rep 2  rocksdb-tuned-memtable load    1442110 ops/s  read        NaN/s  3t          0/s  scan         NaN/s  3t           0/s  mix100-A         0/s  prime  0.73 us/pg  rss 0.13 GB
+    639s  banked rungs through 1000000 to handover-flush/4-nobarrier/passes/full/20270101T162414Z-6bee8d8.json
+handover-flush/4-nobarrier/passes/full/20270101T162414Z-6bee8d8.json
