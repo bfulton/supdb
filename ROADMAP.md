@@ -218,6 +218,15 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   scans run at three quarters of their rate while the records are read back.
   Done when scans count toward it, and that pass reads level, with the point
   reads after it no slower.
+- **A rewrite with no read before it keeps the scans' copies.** Without a sync a
+  full rewrite of three million keys takes 4.3 to 4.5 s while the copies scans
+  read are kept current, and 1.1 to 1.3 s where the store gives them up, as it
+  does once point reads came first (`Db::unscanned_look`). Made again, they
+  cost the first thirty thousand scans after it half a second
+  (`bench/scripts/pair.sh SUPDB_REWARM=none supdb-nosync supdb-nosync 3000000
+  --passes lag --reps 5`, and without the variable, at `c3a1673fe`). Done when a
+  rewrite gives them up by what it is writing, whoever read before it, with the
+  scans after a small burst no slower.
 - **Buffered bursts.** In memory RocksDB without a sync leads the burst that
   updates ten percent of the keys, after scans, at nearly every size, by up to
   three quarters, and the burst of one percent from 30,000 keys, by up to three
