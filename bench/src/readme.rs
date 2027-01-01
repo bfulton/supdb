@@ -3333,14 +3333,18 @@ pub fn timed_hours(r: &Row) -> Option<f64> {
 /// should give, and a line for each row, with the machine it was taken on,
 /// the command that takes it again, and the time and the disk that asks.
 fn claims(said: &[Said], named: &Named, band: &Band) -> Result<String, String> {
-    let mut letters = BTreeMap::new();
+    let mut letters: BTreeMap<&str, Vec<char>> = BTreeMap::new();
     let mut takes = String::new();
-    let mut n = 0u8;
+    // A row two counts name is one row, of one letter.
+    let mut lettered: BTreeMap<&str, char> = BTreeMap::new();
     for key in ["rows", "ids", "numbered", "first-version"] {
         for (path, r) in named.get(key).ok_or(format!("no {key}"))? {
-            let letter = char::from(b'A' + n);
-            n += 1;
-            letters.entry(key).or_insert_with(Vec::new).push(letter);
+            let next = char::from(b'A' + lettered.len() as u8);
+            let letter = *lettered.entry(path).or_insert(next);
+            letters.entry(key).or_default().push(letter);
+            if letter != next {
+                continue;
+            }
             let holds = |w: &str| r.measurements.iter().any(|m| m.workload == w);
             let record = r.keys.key_len() + r.value_size;
             let need = crate::run::disk_for(rungs(&[r])?.1 * record as u64, holds("snapshot-hold"));
@@ -3358,15 +3362,16 @@ fn claims(said: &[Said], named: &Named, band: &Band) -> Result<String, String> {
         }
     }
     let mut lines = String::new();
-    let mut here = letters.clone();
+    let mut here: BTreeSet<char> = lettered.into_values().collect();
     for s in said.iter().filter(|s| s.page == Page::Readme) {
         let (keys, section, gives) = expected(s.what, band)?;
-        here.retain(|k, _| !keys.contains(k));
-        let rows: Vec<String> = keys
+        let rows: BTreeSet<char> = keys
             .iter()
             .flat_map(|k| letters.get(k).into_iter().flatten())
-            .map(char::to_string)
+            .copied()
             .collect();
+        here.retain(|l| !rows.contains(l));
+        let rows: Vec<String> = rows.iter().map(char::to_string).collect();
         let at = if section.is_empty() {
             "../README.md".to_string()
         } else {
@@ -3379,11 +3384,7 @@ fn claims(said: &[Said], named: &Named, band: &Band) -> Result<String, String> {
             rows.join(", ")
         );
     }
-    let here: Vec<String> = here
-        .into_values()
-        .flatten()
-        .map(|l| l.to_string())
-        .collect();
+    let here: Vec<String> = here.iter().map(char::to_string).collect();
     let here = if here.is_empty() {
         String::new()
     } else {
@@ -5544,8 +5545,8 @@ mod tests {
         ids.keys = KeyShape::Ids;
         let mut of = Beside {
             first: rows("first-version").remove(0),
-            ids: rows("ids"),
-            numbered: rows("numbered"),
+            ids: vec![ids],
+            numbered: vec![numbered],
             band: rows("band"),
         };
         let what = "what the keys' shape changes";
@@ -5554,9 +5555,9 @@ mod tests {
             let at = said.iter().find(|s| s.what == what);
             at.map(|s| s.page == Page::Readme)
         };
-        assert_eq!(on(&of), None, "no one processor took these for all three");
-        (of.ids, of.numbered) = (vec![ids], vec![numbered]);
         assert_eq!(on(&of), Some(true));
+        of.ids[0].machine.cpu_model = "another".into();
+        assert_eq!(on(&of), None, "no one processor took both");
     }
 
     /// The bound on Supdb's cache is read in memory, over the rows that hold
@@ -6758,11 +6759,31 @@ mod tests {
             let line = format!("\n| [{}](", capital(s.what));
             assert_eq!(table.matches(&line).count(), 1, "{}", s.what);
         }
+        // A row has one line, whatever counts name it.
+        let shapes: BTreeSet<&str> = [IDS, NUMBERED]
+            .into_iter()
+            .flat_map(str::split_whitespace)
+            .collect();
+        let mut named = shapes.clone();
+        named.extend(ROWS);
+        named.insert(FIRST);
+        assert_eq!(table.matches("](runs/").count(), named.len());
+        let letter = |p: &str| -> char {
+            let at = format!("]({p}) |");
+            let mut of = table.lines().filter(|l| l.contains(&at));
+            let line = of.next().unwrap_or_else(|| panic!("no line of {p}"));
+            line.chars().nth(2).unwrap()
+        };
+        let letters: BTreeSet<char> = named.iter().map(|p| letter(p)).collect();
+        assert_eq!(letters.len(), named.len(), "{table}");
         // The README's sentence on random ids is of the rows of both shapes.
-        assert!(table.contains("| E, F, G, H, I, J, K, L |"), "{table}");
+        let both: BTreeSet<char> = shapes.iter().map(|p| letter(p)).collect();
+        let both: Vec<String> = both.iter().map(char::to_string).collect();
+        assert!(
+            table.contains(&format!("| {} |", both.join(", "))),
+            "{table}"
+        );
         assert!(!table.contains("counted on this page alone"), "{table}");
-        let named = ROWS.len() + 4 + 4 + 1;
-        assert_eq!(table.matches("](runs/").count(), named);
         for (row, command) in [
             (
                 ROWS[0],
@@ -6773,7 +6794,7 @@ mod tests {
                 "target/release/bench run --scale full --bottom 3000000 --top 3000000 --arms supdb,",
             ),
             (
-                ROWS[2],
+                "runs/ooc/20261219T114529Z-31ad7f1.json",
                 "sh scripts/ooc.sh 1073741824 --bottom 3000000 --top 10000000 --arms \
                  supdb,supdb-nocache,",
             ),
@@ -6781,11 +6802,11 @@ mod tests {
                 "runs/ooc/20261202T072813Z-5488cd3.json",
                 "sh scripts/ooc.sh 1342177280 --bottom 3000000 --top 10000000 --keys ids --arms ",
             ),
-            // Three arms of the roster's, and no other.
+            // Its own arms and no other, one the roster has dropped last.
             (
                 "runs/full/20261204T032744Z-acf1c2a.json",
                 "target/release/bench run --scale full --top 3000000 --keys ids --arms \
-                 supdb-heldnoframes,faster",
+                 faster,supdb-heldnoframes",
             ),
         ] {
             let r = Row::read(&here().join(row)).unwrap();
@@ -6822,7 +6843,7 @@ mod tests {
             wrong[0].starts_with("how each claim is checked: "),
             "{wrong:?}"
         );
-        let text = named_rows().replace("20261219T180759Z", "20260101T000000Z");
+        let text = named_rows().replace(ROWS[1], "runs/full/20260101T000000Z-4c44eb6.json");
         let e = said_of(&text, here()).unwrap_err();
         assert!(e.contains("20260101T000000Z-4c44eb6.json: "), "{e}");
     }
@@ -7076,7 +7097,7 @@ mod tests {
     /// with what fetches it.
     #[test]
     fn a_row_that_is_not_the_newest_is_said() {
-        let old = Row::read(&here().join(ROWS[1])).unwrap();
+        let old = Row::read(&here().join(ROWS[0])).unwrap();
         let mut new = old.clone();
         assert!(stands_for(&new, &old));
         new.keys = KeyShape::Ids;
@@ -7089,9 +7110,6 @@ mod tests {
         assert!(!stands_for(&new, &old));
         assert!(stands_for(&old, &new));
 
-        let older = "runs/full/20261201T200633Z-5488cd3.json";
-        let newer = "runs/full/20261219T180759Z-4c44eb6.json";
-        let whole = |p: &str| Row::read(&here().join(p)).unwrap();
         let root = std::env::temp_dir().join(format!("supdb-next-readme-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("runs/full")).unwrap();
@@ -7102,20 +7120,32 @@ mod tests {
             std::fs::create_dir_all(root.join(p).parent().unwrap()).unwrap();
             std::fs::copy(here().join(p), root.join(p)).unwrap();
         }
-        let text = named_rows();
+        // A row of `old` at another time, in the scratch copy.
+        let at = |utc: &str| -> String {
+            let mut row = old.clone();
+            row.utc = utc.into();
+            let name = format!("runs/full/{}", row.file_name());
+            std::fs::write(root.join(&name), serde_json::to_string(&row).unwrap()).unwrap();
+            name
+        };
+        // The rows the shapes are compared over are as old as their twins.
+        let text = named_rows().replace(
+            &format!("numbered: {NUMBERED}"),
+            &format!("numbered: {}", at("20200101T000000Z")),
+        );
         let of = |notes: Vec<String>| -> Vec<String> {
             let newest = |n: &String| n.contains("not the newest");
             notes.into_iter().filter(newest).collect()
         };
         assert_eq!(of(notes(&text, &root).unwrap()), Vec::<String>::new());
-        let mut row = whole(newer);
-        row.utc = "20270101T000000Z".into();
-        let name = root.join("runs/full").join(row.file_name());
-        std::fs::write(&name, serde_json::to_string(&row).unwrap()).unwrap();
+        let newer = at("29990101T000000Z");
         let said = of(notes(&text, &root).unwrap());
         assert_eq!(said.len(), 1, "{said:?}");
-        assert!(said[0].starts_with(newer) && said[0].contains(&row.file_name()));
-        assert!(!said[0].contains(older));
+        let newer = newer.trim_start_matches("runs/full/");
+        assert!(
+            said[0].starts_with(ROWS[0]) && said[0].contains(newer),
+            "{said:?}"
+        );
         // A repository of its own, which holds none of the commits.
         let git = std::process::Command::new("git")
             .args(["init", "-q"])
@@ -7124,7 +7154,12 @@ mod tests {
         assert!(git.unwrap().success());
         let said = notes(&text, &root).unwrap();
         let lacks = |n: &&String| n.contains("this clone does not hold");
-        assert!(said.iter().filter(lacks).count() >= 5, "{said:?}");
+        let commits: BTreeSet<&str> = text
+            .split_whitespace()
+            .filter_map(|p| p.strip_suffix(".json")?.rsplit('-').next())
+            .collect();
+        assert!(commits.len() > 2, "{commits:?}");
+        assert_eq!(said.iter().filter(lacks).count(), commits.len(), "{said:?}");
         assert!(said
             .iter()
             .any(|n| n.contains("git fetch origin '+refs/pull/")));
