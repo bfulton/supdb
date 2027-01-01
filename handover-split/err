@@ -1,0 +1,24 @@
+pair.sh: sitting 1, supdb-010,supdb-020, 21:01:05
+pair.sh: sitting 2, supdb-020,supdb-010, 21:01:21
+pair.sh: done 21:01:36; tables in /tmp/pairx/out/lag-020-10000-{1,2}.out
+pair.sh: sitting 1, supdb-010,supdb-15b5e3a39, 21:01:36
+pair.sh: sitting 2, supdb-15b5e3a39,supdb-010, 21:01:52
+pair.sh: done 21:02:08; tables in /tmp/pairx/out/lag-15b5e3a39-10000-{1,2}.out
+pair.sh: sitting 1, supdb-010,supdb-60ed0fcf4, 21:02:08
+pair.sh: sitting 2, supdb-60ed0fcf4,supdb-010, 21:02:24
+pair.sh: done 21:02:40; tables in /tmp/pairx/out/lag-60ed0fcf4-10000-{1,2}.out
+pair.sh: sitting 1, supdb-010,supdb-7e479bd4b, 21:02:40
+pair.sh: sitting 2, supdb-7e479bd4b,supdb-010, 21:02:55
+pair.sh: done 21:03:11; tables in /tmp/pairx/out/lag-7e479bd4b-10000-{1,2}.out
+pair.sh: sitting 1, supdb-010,supdb-020, 21:03:11
+pair.sh: sitting 2, supdb-020,supdb-010, 21:08:26
+pair.sh: done 21:13:21; tables in /tmp/pairx/out/lag-020-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010,supdb-15b5e3a39, 21:13:21
+pair.sh: sitting 2, supdb-15b5e3a39,supdb-010, 21:18:08
+pair.sh: done 21:22:59; tables in /tmp/pairx/out/lag-15b5e3a39-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010,supdb-60ed0fcf4, 21:22:59
+pair.sh: sitting 2, supdb-60ed0fcf4,supdb-010, 21:28:31
+pair.sh: done 21:34:01; tables in /tmp/pairx/out/lag-60ed0fcf4-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010,supdb-7e479bd4b, 21:34:01
+pair.sh: sitting 2, supdb-7e479bd4b,supdb-010, 21:40:08
+pair.sh: done 21:45:53; tables in /tmp/pairx/out/lag-7e479bd4b-3000000-{1,2}.out

@@ -1,0 +1,7 @@
+bench: supdb 7762c564f0377701b27fca9e3907e76f006fb5b2-dirty with features: none
+bench ab: supdb-010 against supdb-15b5e3a39 at 3000000 keys, scans of 100, 4 pairs after a warmup, passes lag,beside
+    57s  rep 0/4 (warmup)
+   115s  rep 1/4
+   174s  rep 2/4
+   230s  rep 3/4
+   287s  rep 4/4
