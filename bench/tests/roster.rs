@@ -18,7 +18,11 @@ fn todays() -> BTreeSet<(String, String, bool)> {
     let out = std::env::temp_dir().join(format!("supdb-next-roster-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&out);
     let mut arms = vec!["supdb", "supdb-ingest"];
-    arms.extend(engines::ARMS.iter().filter(|a| **a == "supdb-heldinplace"));
+    arms.extend(
+        engines::ARMS
+            .iter()
+            .filter(|a| **a == "supdb-heldpartinplace"),
+    );
     let status = Command::new(env!("CARGO_BIN_EXE_bench"))
         .args(["run", "--scale", "quick", "--reps", "1", "--top", "10000"])
         .args(["--bottom", "10000", "--min-pass-ms", "1", "--arms"])

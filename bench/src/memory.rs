@@ -151,6 +151,7 @@ pub fn in_child(
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("memory-pass")
         .arg(&file)
+        .envs(engines::heaps(arm, group.is_some()))
         .stdin(std::process::Stdio::null());
     #[cfg(unix)]
     if let Some(g) = &group {

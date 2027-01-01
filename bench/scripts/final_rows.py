@@ -17,8 +17,10 @@ in one figure, so each such set is taken on one model of processor
 (`together`, which `--list` prints): `--cpu` is that model as `--machine`
 prints it, the one given for the whole set, and a machine of another is refused, as is a tree with uncommitted
 changes, a compiler that is not `rust-toolchain.toml`'s and a machine busy
-with something else. A disk too small for a rung ends the run, whose log says
-what it needs.
+with something else. So is a disk mounted to flush nothing at a sync
+(`nobarrier`): no commit there is durable, and each looks cheaper than it is to
+a store that is. A disk too small for a rung ends the run, whose log says what
+it needs.
 
 A row is the figures of the engine at its commit. Whether that engine got
 slower is `perf`'s to say (`scripts/check.sh perf`), which `main.yml` runs at
@@ -100,18 +102,19 @@ LONG_ARMS, LONG_RUNS = 5, 3
 
 
 def rows():
-    """Every row by name. The rung that takes hours in memory is two rows,
+    """Every row by name. Each of the stores a machine is hours at is two rows,
     by what a commit survives: a cell is between two arms of one guarantee."""
     K, M = 1000, 1000 * 1000
-    pairs = {
-        "memory-to-1m": Row(None, M),
-        "memory-3m-durable": Row(3 * M, 3 * M, arms="durable"),
-        "memory-3m-others": Row(3 * M, 3 * M, arms="others"),
-        "limit-1gib-3m": Row(3 * M, 3 * M, GIB),
-        "limit-1gib-10m": Row(10 * M, 10 * M, GIB),
-        "limit-1.25gib-3m": Row(3 * M, 3 * M, GIB * 5 // 4),
-        "limit-1.25gib-10m": Row(10 * M, 10 * M, GIB * 5 // 4),
+    stores = {
+        "memory-to-1m": (None, M),
+        "memory-3m": (3 * M, 3 * M),
+        "limit-1gib-3m": (3 * M, 3 * M, GIB),
+        "limit-1gib-10m": (10 * M, 10 * M, GIB),
+        "limit-1.25gib-3m": (3 * M, 3 * M, GIB * 5 // 4),
+        "limit-1.25gib-10m": (10 * M, 10 * M, GIB * 5 // 4),
     }
+    halves = "durable", "others"
+    pairs = {f"{n}-{h}": Row(*of, arms=h) for n, of in stores.items() for h in halves}
     all_ = dict(pairs)
     all_.update({n + "-ids": r.ids() for n, r in pairs.items()})
     all_["held-out"] = Row(None, 300 * K, extra=["--release"], scale="quick")
@@ -162,9 +165,27 @@ def command(row, arms, bench, out, ledger):
     return run + row.options(arms) + ["--out", out]
 
 
-def refusals(model, asked, stamp, head, dirty, pinned, busy, says):
+def unflushed(path, mounts):
+    """The mount a path is on (`/proc/mounts`) where a sync there asks the
+    device for no flush of its cache, None where it asks for one."""
+    on = None
+    for point, options in (line.split()[1:4:2] for line in mounts.splitlines()):
+        # The last a path is under is the one it is on: it hides what was there.
+        if (path + "/").startswith(point.rstrip("/") + "/"):
+            on = point, options.split(",")
+    return on[0] if on and {"nobarrier", "barrier=0"} & set(on[1]) else None
+
+
+def unflushed_here(path):
+    with open("/proc/mounts") as f:
+        return unflushed(os.path.realpath(path), f.read())
+
+
+def refusals(model, asked, stamp, head, dirty, pinned, busy, says, bare):
     """Why a row is not started here; empty where it may be."""
     no = []
+    if bare:
+        no.append(f"{bare} is mounted to flush nothing at a sync (`nobarrier`). As root: mount -o remount,barrier=1 {bare}")
     if model != asked:
         no.append(f"this machine's processor is {model!r}, and the row is of {asked!r}")
     if dirty:
@@ -224,7 +245,7 @@ def written(arm, passes, limit):
         out -= {w for w in out if w.startswith("scan") and w != "scan-lag" or re.match(r"(mix100s?|ycsb1)-E", w)}
     if faster:
         out -= {w for p in ("recover", "multi", "heldout") for w in WRITES[p]}
-    elif arm != "supdb-heldinplace":
+    elif arm != "supdb-heldpartinplace":
         out -= set(WRITES["threads-held"])
     return out - set(WRITES["read-cold"]) if limit else out
 
@@ -267,6 +288,9 @@ def short_of(found, arms, rungs, passes, limit):
 
 def wrong(row, arms, rungs, passes, found):
     """What a finished row does not hold of what was asked of it."""
+    mount = found["machine"].get("filesystem") or ""
+    if {"nobarrier", "barrier=0"} & set(re.split("[ ,]", mount)):
+        return [f"its stores were on a disk that no sync flushed: {mount}"]
     if isinstance(row, Long):
         runs = {}
         for r in found["runs"]:
@@ -537,6 +561,7 @@ def take(name, cpu):
         pinned,
         busy(),
         "rocksdb_keeps:" in open(f"{HERE}/src/run.rs").read(),
+        unflushed_here(os.path.dirname(bench)),
     )
     if no:
         print(f"{name}: refused: " + "\n  ".join(no))
@@ -668,8 +693,8 @@ def stand_in(a):
 def self_test_whole(name):
     """A row from its first call to its verdict, cut once, in a tree that
     stands in for the repository."""
-    global HERE, busy
-    was = HERE, busy, os.environ["PATH"]
+    global HERE, busy, unflushed_here
+    was = HERE, busy, unflushed_here, os.environ["PATH"]
     with tempfile.TemporaryDirectory() as t:
         me = f"{sys.executable} -I {os.path.realpath(__file__)} --stand-in"
         for path, text in {
@@ -689,8 +714,8 @@ def self_test_whole(name):
             os.chmod(f"{t}/{path}", 0o755)
         said = io.StringIO()
         try:
-            HERE, busy = f"{t}/bench", lambda: []
-            os.environ["PATH"] = f"{t}/bin:" + was[2]
+            HERE, busy, unflushed_here = f"{t}/bench", lambda: [], lambda _: None
+            os.environ["PATH"] = f"{t}/bin:" + was[3]
             with contextlib.redirect_stdout(said):
                 codes = []
                 if isinstance(rows()[name], Row):
@@ -706,7 +731,7 @@ def self_test_whole(name):
                     if codes[-1] == RUNS:
                         os.waitpid(pid, 0)
         finally:
-            HERE, busy, os.environ["PATH"] = was
+            HERE, busy, unflushed_here, os.environ["PATH"] = was
         said = said.getvalue()
         assert ("what a pass writes: load\n" in said) == isinstance(rows()[name], Row), said
         assert codes == [RUNS, RUNS, 0] and "taken up from" in said, (name, codes, said)
@@ -722,15 +747,20 @@ def self_test():
     all_ = rows()
     roster = ["supdb", "supdb-nocache", "lmdb", "rocksdb-tuned", "rocksdb-tuned-memtable", "rocksdb-plain",
               "supdb-nosync", "supdb-ingest", "lmdb-nosync-writemap", "rocksdb-tuned-nosync",
-              "rocksdb-tuned-nosync-memtable", "supdb-heldinplace", "faster"]
-    # The two halves of a rung are its roster, no arm in both.
-    d, o = (arms_of(all_[f"memory-3m-{k}"], roster) for k in ("durable", "others"))
-    assert d == roster[:6] and o == roster[6:], (d, o)
-    assert arms_of(all_["memory-to-1m"], roster) == []
+              "rocksdb-tuned-nosync-memtable", "supdb-heldpartinplace", "faster"]
+    # The two halves of a store's are its roster, no arm in both.
+    of = {n.removesuffix("-ids").rsplit("-", 1)[0] for n, r in all_.items() if r.arms != "all"}
+    assert len(of) == 6, of
+    for n in of:
+        d, o = (arms_of(all_[f"{n}-{h}"], roster) for h in ("durable", "others"))
+        assert d == roster[:6] and o == roster[6:], (n, d, o)
+    assert arms_of(all_["held-out"], roster) == []
     assert arms_of(all_["first-version"], roster)[-2:] == ["supdb-v0", "supdb-v0held"]
     # A row and its twin are of one model, and so is all the bounded figure's.
-    assert together("memory-to-1m") == together("memory-to-1m-ids") == ["memory-to-1m", "memory-to-1m-ids"]
-    assert len(together("limit-1gib-3m")) == 8 and "limit-1.25gib-3m-ids" in together("limit-1gib-10m")
+    pair = ["memory-3m-others", "memory-3m-others-ids"]
+    assert together(pair[0]) == together(pair[1]) == pair
+    limited = together("limit-1gib-10m-others")
+    assert len(limited) == 16 and "limit-1.25gib-3m-durable-ids" in limited
     assert together("long-moves") == ["long-moves"]
     # A long sitting is taken up from its own row, and is whole with every
     # run of every arm, or its word on why an arm has none.
@@ -745,20 +775,20 @@ def self_test():
         assert len(wrong(w, [], [], [], bad)) == 1, bad
     # A row and its twin differ in the keys alone.
     twins = [n for n in all_ if n.endswith("-ids")]
-    assert len(twins) == 7
+    assert len(twins) == 12
     for n in twins:
         a, b = (command(all_[k], [], "bench", "out", None) for k in (n[:-4], n))
         assert [x for x in b if x not in ("--keys", "ids")] == a, (a, b)
-    c = command(all_["limit-1gib-10m"], [], "bench", "out", None)
+    c = command(all_["limit-1gib-10m-durable"], [], "bench", "out", None)
     assert c == ["sh", "scripts/ooc.sh", "1073741824", "--top", "10000000", "--bottom", "10000000", "--out", "out"], c
     c = command(all_["memory-3m-durable"], d, "bench", "out", None)
     assert c[:4] == ["bench", "run", "--scale", "full"] and c[c.index("--arms") + 1] == ",".join(d), c
-    assert command(all_["limit-1gib-3m"], [], "bench", "out", "at") == ["sh", "scripts/ooc.sh", "1073741824", "--resume", "at"]
+    assert command(all_["limit-1gib-3m-others"], [], "bench", "out", "at") == ["sh", "scripts/ooc.sh", "1073741824", "--resume", "at"]
     # Each thing a row is refused for, alone.
-    ok = dict(model="A", asked="A", stamp="abc1 rustc 1.2.3 (x); f", head="abc1", dirty="", pinned="1.2.3", busy=[], says=True)
+    ok = dict(model="A", asked="A", stamp="abc1 rustc 1.2.3 (x); f", head="abc1", dirty="", pinned="1.2.3", busy=[], says=True, bare=None)
     assert refusals(**ok) == []
     for k, v in [("model", "B"), ("stamp", "abd1 rustc 1.2.3 (x)"), ("stamp", "abc1-dirty rustc 1.2.3 (x)"),
-                 ("stamp", "abc1 rustc 1.2.4 (x)"), ("dirty", " M a"), ("busy", ["cc"]), ("says", False)]:
+                 ("stamp", "abc1 rustc 1.2.4 (x)"), ("dirty", " M a"), ("busy", ["cc"]), ("says", False), ("bare", "/")]:
         assert len(refusals(**{**ok, k: v})) == 1, (k, v)
     # A finished row is held to what was asked of it.
     def made(**kw):
@@ -775,7 +805,7 @@ def self_test():
             ms.append({**ms[0], "workload": kw["workload"]})
         r.update({k: kw[k] for k in ("keys", "value_size") if k in kw})
         return r
-    r = all_["limit-1gib-10m"]
+    r = all_["limit-1gib-10m-durable"]
     of = [10000000], ["load-put"]
     assert wrong(r, ["supdb", "lmdb"], *of, made()) == []
     assert len(wrong(r, ["supdb", "lmdb", "faster"], *of, made())) == 1
@@ -812,7 +842,7 @@ def self_test():
     assert v0(cell, {**cell, "size": 2, "samples": [1.0]}) == ["it has 1 of 3 reps of read of supdb-v0 at 2"]
     # What each arm writes of a plan, as a run of every arm wrote it.
     every = list(WRITES)
-    lacks = lambda a, limit=None: set(written("supdb-heldinplace", every, None)) - written(a, every, limit)
+    lacks = lambda a, limit=None: set(written("supdb-heldpartinplace", every, None)) - written(a, every, limit)
     held = set(WRITES["threads-held"])
     no_scan = {"scan", "scan on threads", "scan-mixed", "mix100-E", "mix100s-E", "ycsb1-E"}
     assert lacks("supdb") == lacks("lmdb") == held
@@ -857,7 +887,8 @@ def self_test():
         for other in ({"held": "ops"}, {"scale": "full"}, {"limit": GIB}, {"keys": "Ids"}, {"says": 0.2}, {"says": 0.0}):
             bank(WINDOW, **other)
             assert of_its_class(w, t) == 0, other
-        assert of_its_class(all_["memory-to-1m"], t) == WINDOW and not nobody(all_["memory-to-1m"])
+        x = all_["memory-to-1m-durable"]
+        assert of_its_class(x, t) == WINDOW and not nobody(x)
         bank(WINDOW - 1)
         bank(WINDOW - 1, cpu="B")
         assert of_its_class(w, t) == WINDOW - 1 and nobody(w)
@@ -889,6 +920,19 @@ def self_test():
         assert ledger_of(t) == f"{t}/inflight/20-a"
         assert found_row(t) == (f"{t}/killed/ooc/x.json", True)
     assert not alive(os.getppid()) and not alive(1 << 30)
+    # No row is of a disk that no sync flushes: none starts there, and one that
+    # was taken there does not stand.
+    mounts = "\n".join((
+        "/dev/a / ext4 rw,nobarrier 0 0", "/dev/b /home ext4 rw 0 0", "/dev/c /home/x ext4 rw,barrier=0 0 0",
+        "/dev/d /mnt/a ext4 rw,nobarrier 0 0", "/dev/e /mnt ext4 rw 0 0"))
+    for path, on in (("/", "/"), ("/homes", "/"), ("/home", None), ("/home/x/y", "/home/x"), ("/home/xy", None), ("/mnt/a", None)):
+        assert unflushed(path, mounts) == on, path
+    (said,) = refusals(**{**ok, "bare": "/"})
+    assert said.endswith("mount -o remount,barrier=1 /"), said
+    for mount, stands in (("ext4 rw,nobarrier,discard", False), ("ext4 rw,barrier=0", False), ("ext4 rw,discard", True)):
+        row_ = made()
+        row_["machine"]["filesystem"] = mount
+        assert (wrong(r, both, *of, row_) == []) == stands, mount
     # Every row, cut once, taken up and told to stand. A run is looked for in
     # Linux's /proc, and a row is taken there alone.
     if sys.platform != "linux":
@@ -896,7 +940,7 @@ def self_test():
         return 0
     banked = {n: self_test_whole(n) for n in all_}
     assert banked["first-version"] == "bench/runs/first-version/quick/r.json", banked
-    assert banked["limit-1gib-3m"] == "bench/runs/ooc/r.json" and banked["held-out"] == "bench/runs/quick/r.json"
+    assert banked["limit-1gib-3m-others"] == "bench/runs/ooc/r.json" and banked["held-out"] == "bench/runs/quick/r.json"
     print("final_rows.py self-test: ok")
     return 0
 

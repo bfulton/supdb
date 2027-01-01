@@ -53,7 +53,7 @@ pub const ARMS: [&str; 5] = [
     "supdb",
     "lmdb",
     "rocksdb-tuned-memtable",
-    "supdb-heldinplace",
+    "supdb-heldpartinplace",
     "faster",
 ];
 pub const LIMITED_ARMS: [&str; 5] = [
@@ -536,6 +536,7 @@ fn in_child(mut spec: Spec, bound: Option<&Bound>, n: u64) -> Result<LongRun, St
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("long-pass")
         .arg(&file)
+        .envs(engines::heaps(&spec.arm, group.is_some()))
         .stdin(std::process::Stdio::null());
     if let Some(g) = &group {
         g.join_before_exec(&mut cmd);

@@ -66,7 +66,7 @@ bytes unless a row says otherwise.
 | `mix100s-A..F` | the same mixes with YCSB's key distributions | ops/s for each mix |
 | `read-cold` | point reads with every core's caches emptied first ([Warm and cold reads](#warm-and-cold-reads)) | reads/s |
 | `threads` | gets and updates (`A`) or read-modify-writes (`RMW`) from several threads, scrambled Zipfian or uniform | ops/s for each thread count |
-| `scan-lag` | a burst of updates until 0, 1, 10 and 100% of the keys have been written again, none twice, then scans at each, with no sync between | entries/s of each point's scans; updates/s of its burst |
+| `scan-lag` | a burst of updates until 0, 1, 10 and 100% of the keys have been written again, none twice, then scans at each, with no sync between; the arm beside FASTER scans at the last alone | entries/s of each point's scans; updates/s of its burst |
 | `snapshot-hold` | every key updated with nothing held, then again under a held snapshot | what the snapshot kept: bytes on disk and anonymous bytes, per byte stored |
 | `recover`, `recover-shuffled` | a store whose writer was killed, opened again ([Recovery](#recovery)) | open ms; first read µs; batches lost; a cold open's ms and bytes read |
 | `beside-rewrite` | one thread reads while the writer updates every key once, in a random order (`beside` among the passes) | reads/s; updates/s; p50, p99 and p99.9 of a read; p99 and p99.9 of a commit; device bytes per byte updated |
@@ -135,17 +135,21 @@ queued: supdb seals its live table and joins the merges its seals handed on,
 RocksDB waits out the flushes and compactions its writes queued, LMDB has
 none and FASTER takes a checkpoint. The RocksDB arms not named for keeping
 their memtable (`-memtable`) flush it there first. `supdb` partitions what it
-sealed before it answers; the arms that leave that to the background
-(`supdb-ingest`, `supdb-heldinplace`) stop with a merge running. What an engine
-still runs then is recorded in the row's audit and not waited for, for every
-engine alike (`Engine::background`).
+sealed before it answers, and so does the arm beside FASTER; `supdb-ingest`, which
+leaves that to the background, stops with a merge running. What an engine still
+runs then is read as the clock stops, before anything waits for it, and recorded
+in the row's audit and not timed, for every engine alike (`Engine::background`).
+After a shuffled load the store is settled, and the audit has how long that took
+(`shuffled_settle_us`).
 
 Supdb's loads give their keys to `append`, in either order. LMDB's ordered
 load uses `MDB_APPEND`, its call for keys that come in order, and every other
 load puts. RocksDB's call for sorted keys, an `SstFileWriter`'s file ingested,
 puts nothing in the store until a finished file is ingested, and the load
 commits every thousand records, so RocksDB loads by its write batches.
-`load-put` makes the ordered load by `put` on every engine.
+`load-put` makes the ordered load by `put` on every engine. RocksDB and FASTER
+have one call for a new key and for a value replaced, so to them it is `load`
+over again.
 
 Two byte quantities are read when the guarantee is met.
 
@@ -263,8 +267,9 @@ as many point reads of keys drawn at random as the read pass is planned to make.
 FASTER has no ordered scan, so its first mix would follow its point reads where
 every other arm's follows threaded scans that have pushed the store's index out
 of the last-level cache, and its bursts a burst where every other arm's follow
-scans. The step brings every arm to the state the arm with no scans already
-begins in, and [`EVIDENCE.md`](EVIDENCE.md) has what it moves.
+scans. So Supdb's arm beside it scans behind its last burst alone
+(`run::scanned_at`). The step brings every arm to the state the arm with no scans
+already begins in, and [`EVIDENCE.md`](EVIDENCE.md) has what it moves.
 
 `scan-mixed` has two shapes on `supdb-nocache` at the small rungs: a rep whose
 segments the first family left merged into the partitions reads several times
@@ -429,8 +434,10 @@ was acknowledged and one more is staged. That is a process's death and not a
 machine's: what it handed the kernel is there, synced or not. The store is
 then opened under the arm's own options. It is timed after both loads,
 because they leave different things: the ordered load a run's file to walk,
-the shuffled load a log to replay. RocksDB replays its log, and LMDB's file
-is consistent at every commit.
+the shuffled load a log to replay. Supdb finishes the first as a segment and
+keeps the second in its live table. RocksDB replays its log and, as it ships,
+writes what it read to a table file before it answers
+(`avoid_flush_during_recovery`). LMDB's file is consistent at every commit.
 
 Outside the clock the opened store is held to what was acknowledged. The batches
 it holds are a prefix of those acknowledged, each whole, every key of it with
@@ -502,7 +509,7 @@ A pass of a row lasts seconds, and says nothing of what an engine does by the
 minute. `bench long` runs one workload for ten minutes, `moves` for seven phases
 of three, and records every second of it (`long.rs`, `line.rs`). Its rows are
 its own, under `runs/long/`: no gate judges them, and they are in no count of
-cells. No row of it is committed yet.
+cells.
 
 | workload | shape |
 |---|---|
@@ -599,7 +606,7 @@ engine counts a commit's with a scan's.
 Each run is a process of its own, in a group of its own where it is under a
 limit. The runs are drawn apart and never averaged, each with its own marks, and
 the figure says how many a line stands on. In memory the arms are `supdb`,
-`lmdb`, `rocksdb-tuned-memtable`, `supdb-heldinplace` and `faster`
+`lmdb`, `rocksdb-tuned-memtable`, `supdb-heldpartinplace` and `faster`
 (`long::ARMS`). The limited sitting is at a quarter of the store's records, and
 its arms are those the bounded roster draws: `supdb`, `lmdb-nordahead`,
 `rocksdb-tuned-lz4`, `supdb-heldpartinplace` and `faster` (`long::LIMITED_ARMS`).
@@ -658,15 +665,16 @@ figures.
 
 ## Arms
 
-An arm is a shipping supdb configuration or the comparator a user would
-otherwise pick, and every comparison is of one guarantee: what a commit
+An arm is a Supdb configuration or the comparator a user would otherwise pick;
+`supdb-settle`, `supdb-nosnap` and `supdb-cache256tofit` set an option the
+documentation hides. Every comparison is of one guarantee: what a commit
 survives, and whether a batch is seen whole or each write by itself.
 
 | guarantee | a commit survives | a batch is seen | the engine's arm |
 |---|---|---|---|
 | durable per batch | a machine's crash | whole | `supdb`, the default |
 | buffered | its process's death | whole | `supdb-nosync` |
-| in memory | nothing until a checkpoint | a write at a time | `supdb-heldinplace`; `supdb-heldpartinplace` under a limit |
+| in memory | nothing until a checkpoint | a write at a time | `supdb-heldpartinplace` |
 
 [`ARMS.md`](ARMS.md#the-rosters) names every arm of the rosters. It has each
 arm's configuration, the reason or the measurement behind each setting, what
@@ -681,22 +689,23 @@ reopen a store. Such an arm has no
 cell in those workloads. Block checksums are matched downward, since LMDB has
 none: every arm that can leave them off at a read does.
 
-**A comparator runs one stated configuration**, the same in both groups but
-for the sync and what a sync decides. LMDB runs as it opens, writing through
-its map where commits are not synced, and loads in order with `MDB_APPEND`.
-RocksDB runs at its defaults except where its own tuning guide, or a pairing
-in the suite's shape, says it does better. For its write buffers, whose size
-serves its loads or its reads, an arm beside it in the row runs the other. The
-pin of level 0, from its guide, costs it scans and loads at a million keys
-([`EVIDENCE.md`](EVIDENCE.md)). FASTER runs at its own benchmark's index and a
-log of four times the records, more than its benchmark's 2.9, and under a
-bound its index, its overflow and its log divide it, with an arm beside it
-that gives a third of the log's memory to its read cache. Every engine is asked
-one operation at a time on each thread, so FASTER's asynchronous reads of the
-device are waited for one by one. `faster`'s read cache and log compaction
-are off, as it ships them, and F2 is not run.
-`rocksdb-plain` is RocksDB's own form for a store that is all in memory,
-PlainTable files. `lmdb` alone stands for LMDB there.
+**A comparator runs one stated configuration**, the same in both groups but for
+the sync and what a sync decides. LMDB runs as it opens, writing through its map
+where commits are not synced, and loads in order with `MDB_APPEND`. RocksDB runs
+at its defaults except where its own tuning guide, or a pairing in the suite's
+shape, says it does better. For its write buffers, whose size serves its loads
+or its reads, an arm beside it in the row runs the other. The pin of level 0,
+from its guide, costs it scans and mix A at a million keys and gains it reads on
+several threads ([`EVIDENCE.md`](EVIDENCE.md)). Under a memory limit it has one
+heap of glibc's ([`ARMS.md`](ARMS.md#versions)). FASTER runs at its own
+benchmark's index and a log of four times the records, more than its benchmark's
+2.9, and under a bound its index, its overflow and its log divide it, with an
+arm beside it that gives a third of the log's memory to its read cache. Every
+engine is asked one operation at a time on each thread, so FASTER's asynchronous
+reads of the device are waited for one by one. `faster`'s read cache and log
+compaction are off, as it ships them, and F2 is not run. `rocksdb-plain` is
+RocksDB's own form for a store that is all in memory, PlainTable files. `lmdb`
+alone stands for LMDB there.
 
 **A cache is matched like a guarantee.** Supdb reads through the kernel's page
 cache, as LMDB does. Its [block cache](../docs/glossary.md) holds merged
@@ -754,7 +763,10 @@ the memory line. The committed full rows were stopped at three million keys, in
 memory. A rung's time grows faster than its keys, and by a different factor for
 each engine, so a run is sized from the arm slowest at the rung wanted. A
 release's rows are those `scripts/final_rows.py --list` prints, `held-out`
-among them, each taken on a quiet machine at the commit tagged.
+among them, each taken on a quiet machine at a commit whose engine is the
+release's, and on a filesystem whose syncs flush the device's cache: on one
+mounted `nobarrier` no commit is durable, and every engine's looks cheaper than
+it is.
 
 ### The bounded scale
 
@@ -874,7 +886,8 @@ comparator wins is an open target in `ROADMAP.md`.
 - **The cold point read at ten thousand keys.** Supdb's cold get makes three
   dependent loads where FASTER's makes two: the live table, the partition's
   slot and its record. It buys an open that builds nothing, and one format
-  for every reader.
+  for every reader. At more keys than that it is [an open
+  cell](../ROADMAP.md#cells-a-comparator-wins).
 - **The cold open's bytes under the key check.** The default reads and checks
   every key section at the open. It buys the reads after it, whose first
   thousand would otherwise each wait on a check. `KeyCheck::AtFirstRead` is
@@ -898,9 +911,11 @@ comparator wins is an open target in `ROADMAP.md`.
 - **The held log's scan after a lent burst.** The scan straight after a burst
   pays for the block forms the burst did not file. It buys the burst at the
   writer's own rate.
-- **The bounded held arm's shuffled load.** `supdb-heldpartinplace` partitions at the
-  flush, most of its shuffled load under a bound. It buys the scans a smaller
-  bound leaves ([`ARMS.md`](ARMS.md#supdb-under-fasters-guarantee)).
+- **The bounded held arm's shuffled load.** `supdb-heldpartinplace` partitions
+  at the flush, most of its shuffled load under a bound. It buys the scans a
+  smaller bound leaves ([`ARMS.md`](ARMS.md#supdb-under-fasters-guarantee)). In
+  memory, where no bound takes those scans, its shuffled load is [an open
+  cell](../ROADMAP.md#cells-a-comparator-wins).
 - **The bounded full rewrite's pace.** Where the store is many times its
   bound, a writer waits for its merges once the pieces standing cost more
   than one table's share (`Db::pieces_over`). It buys the pass, which the
@@ -1434,12 +1449,7 @@ what a commit holds:
 ![Supdb, LMDB and RocksDB over the ladder, every commit durable](../docs/figures/full/latest/full-overview.svg)
 
 The same panels over random ids, from the newest such row of theirs, drawn
-into `latest-ids/`. A picture is of its row's commit, and the two are of
-different ones: the ids row's RocksDB had four write buffers of 128 MiB and
-no flush after a load, so up to a million keys its reads are of its memtable
-and its open after a crash replays the whole load, where the numbered row's
-had buffers sized to the store and flushed. So the two pictures' RocksDB
-panels differ by how RocksDB was configured as well as by the keys:
+into `latest-ids/`:
 
 ![Supdb, LMDB and RocksDB over the ladder of random ids, every commit durable](../docs/figures/full/latest-ids/full-overview.svg)
 

@@ -113,7 +113,7 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         // What an engine holds in memory (`memory`).
         q if is_memory(q) => false,
         // The audit's (`is_audit`): named, and judged by nobody.
-        "group_bytes" | "process_bytes" => false,
+        "group_bytes" | "process_bytes" | crate::run::MALLOC_HEAPS => false,
         "room_above_bytes"
         | "appended_per_record"
         | "sst_levels"
@@ -123,7 +123,8 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         | "write_buffer_bytes"
         | "ops_div" => true,
         "load_stall_us" | "shuffled_stall_us" | "memtable_entries" => false,
-        // The background work a load's `sync` left running: a record.
+        // The background work a load's `sync` left running, and how long the
+        // wait for the shuffled load's took: a record.
         "load_seal_in_flight"
         | "load_merge_in_flight"
         | "load_running_compactions"
@@ -131,6 +132,7 @@ pub fn higher_is_better(quantity: &str) -> Option<bool> {
         | "load_pending_compaction_bytes"
         | "shuffled_seal_in_flight"
         | "shuffled_merge_in_flight"
+        | "shuffled_settle_us"
         | "shuffled_running_compactions"
         | "shuffled_running_flushes"
         | "shuffled_pending_compaction_bytes"
@@ -848,10 +850,17 @@ fn fmt(v: f64) -> String {
 /// name: a cell of one is not looked for in a row (`gone`), though the
 /// window's rows hold it. A change that takes one away names it here, and
 /// one no window holds any more is taken out.
-/// `supdb-forms` is in no roster, its one setting being every arm's; and a
-/// pass of as many threads as the machine has cores is not made
-/// (`run::thread_counts`), which on four cores was these two.
-pub const TAKEN_AWAY: [&str; 3] = ["supdb-forms", "reads_per_s_4t", "entries_per_s_4t"];
+/// `supdb-forms` is in no roster, its one setting being every arm's; nor is
+/// `supdb-heldnoframes`, which keeps a batch whole and promises more than
+/// FASTER it stood beside; and a pass of as many threads as the machine has
+/// cores is not made (`run::thread_counts`), which on four cores was the other
+/// two.
+pub const TAKEN_AWAY: [&str; 4] = [
+    "supdb-forms",
+    "supdb-heldnoframes",
+    "reads_per_s_4t",
+    "entries_per_s_4t",
+];
 
 /// The cell that asks today what `quantity` of `workload` asked in a banked
 /// row, where the cell was renamed when what it holds changed: a series of

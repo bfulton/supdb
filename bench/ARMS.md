@@ -27,8 +27,7 @@ process's death alone, or neither until the arm's `sync`.
 | `supdb-cache256tofit` | bounded | a crash | the same, counted and kept to fit (`Options::forms_to_fit`) |
 | `supdb-nosync` | in core | its process | the default with no sync at a commit |
 | `supdb-ingest` | in core | its process | that, with partitioning left to the background (`Options::partition_on_flush` off) |
-| `supdb-heldinplace` | in core | neither | `supdb-ingest` with nothing durable before a `sync`, no log frames built, each write seen as it is made and a put written over the value it replaces |
-| `supdb-heldpartinplace` | bounded | neither | the same, partitioning at the flush as the default does |
+| `supdb-heldpartinplace` | both | neither | `supdb-nosync` with nothing durable before a `sync`, no log, each write seen as it is made and a put written over the value it replaces |
 | `lmdb` | in core | a crash | LMDB as it opens |
 | `lmdb-nordahead` | bounded | a crash | `MDB_NORDAHEAD` |
 | `lmdb-nosync-writemap` | in core | its process | `MDB_NOSYNC` and `MDB_WRITEMAP` |
@@ -181,17 +180,25 @@ load,read,scan,mixes-scrambled`, at `804436a97`). A switch of the suite's
 RocksDB to jemalloc is made with the row that priced it, never by the table
 alone.
 
-Under a small limit it is the allocator that ends RocksDB. In the long pass of
-uniform updates over ten million keys under 276 MiB
-(`bench long --workloads updates-uniform --quarter`, at `15b5e3a39`)
-`rocksdb-tuned-lz4` is killed within 65 seconds in each of the row's three runs,
-and within 105 in each of the three of the row at `6bee8d8a1`.
-With glibc held to one heap (`MALLOC_ARENA_MAX=1`, `--arms rocksdb-tuned-lz4`)
-it ends three runs of three on the same machine, at 219,000 to 237,000 updates a
-second. On another, three minutes a run and the two in turn (`--secs 180 --runs
-1`, at `a2d0b9dd1`), it is killed in three of three without the setting and in
-none of three with it. So the row's kills say nothing of what RocksDB needs, and
-are no win of Supdb's.
+Under a memory limit every arm of RocksDB's has one heap of glibc's
+(`MALLOC_ARENA_MAX=1` in its process, `engines::heaps`). By default glibc gives
+each thread a heap of its own and gives back little of what is freed in one, so
+blocks that RocksDB reads on one thread and drops on another stay the process's,
+past the budget of the block cache, and the kernel's cache of its files goes
+without the room. Over the default, at ten million keys under 1 GiB and, over
+random ids, under 1.25 GiB, one heap has `rocksdb-tuned-lz4` read points at
+1.2x, 2.7x-3.8x and 3.4x-4.5x on one, two and three threads, scan at 2.3x-4.6x,
+run the mixes at 1.2x-4.3x and load at 0.9x-1.5x, and it is ahead of jemalloc in
+most of them (`bench run --scale ooc --bound 1342177280 --keys ids --arms
+rocksdb-tuned-lz4 --top 10000000 --bottom 10000000 --reps 1 --passes
+load,read,read-threaded,scan,scan-threaded,mixes,mixes-scrambled`, and `--bound
+1073741824 --keys numbered`, with `MALLOC_ARENA_MAX=1` and without it in turn, at
+`2a8b72d9a`). Without it `rocksdb-tuned-lz4` is killed within 105 seconds in each
+of six runs of the long pass of uniform updates over ten million keys under 276
+MiB (the rows of `bench long --workloads updates-uniform --quarter` at
+`15b5e3a39` and at `6bee8d8a1`), and with it ends three of three there. A pass
+under a limit records the heaps it ended with (`malloc_heaps`), and a row under
+a limit that gave RocksDB more than one counts for no cell of RocksDB's.
 
 ## RocksDB's settings
 
@@ -207,11 +214,13 @@ have had others ([which](README.md#what-the-readme-counts)).
 | `max_background_jobs` | 2 | 6 | the guide |
 | `block_size` | 4 KiB | 16 KiB | the guide; paired |
 | `bytes_per_sync` | 0 | 1 MiB | the guide; paired |
-| block cache size | 32 MiB | a third of the machine's memory in core, a third of the bound under one | the guide: "about 1/3 of your total memory budget"; paired |
+| block cache size | 32 MiB | a third of the machine's memory in core, a third of the bound under one | the guide: "about 1/3 of your total memory budget"; paired in core alone |
 | block cache kind | LRU | HyperClockCache in core, LRU under a bound | paired; an exception to the rule below |
 | `recycle_log_file_num` | 0 | 1 where commits are durable, 0 elsewhere | `options.h`; paired in core and under a bound |
 | write buffers and level 0 | two of 64 MiB; compacted at 4 files, slowed at 20, stopped at 36 | the same | paired; the arms of small buffers show the other answer |
 | compression | Snappy where it is linked | none; LZ4 at every level in `rocksdb-tuned-lz4` | the build links no Snappy; the guide has LZ4, and ZSTD at the last level |
+| a memtable flushed for the scans that step over its old versions (`memtable_op_scan_flush_trigger`) | off | off | paired: one mix gains by it and two lose |
+| glibc's heaps | one for each thread, up to eight for each processor | the same in core, one under a memory limit | [paired](#versions) |
 
 **The rule.** A departure from RocksDB's defaults stays on a quote from a
 named RocksDB page or on a pairing in the suite's shape read by its rounds --
@@ -279,10 +288,10 @@ retired log holds nothing of the store and is not among its bytes on disk.
 
 **Keys of several values** (`multi`) are kept in the faster of two forms for
 each comparator: LMDB's duplicates (`MDB_DUPSORT`), and for RocksDB
-composite keys read by an ordered scan. LMDB's form for values of one
-length, `MDB_DUPFIXED` read by `MDB_GET_MULTIPLE`, is not tried. LMDB
-returns a key's values in the order of their bytes, and Supdb in the order
-they were added.
+composite keys read by an ordered scan. Neither LMDB's form for values of one
+length, `MDB_DUPFIXED` read by `MDB_GET_MULTIPLE`, nor RocksDB's merge operator
+that appends to a key's value is tried. LMDB returns a key's values in the order
+of their bytes, and Supdb in the order they were added.
 
 The options the guide lists that RocksDB already opens with
 (`format_version` but for its newest, which changes custom compression
@@ -313,6 +322,20 @@ at 0.78x, 0.78x, 0.94x, 0.93x, 0.97x and 0.99x and mix C at 0.69x-0.85x
 --passes load,read,read-threaded,scan,scan-threaded,mixes,beside`, and the
 same of `rocksdb-tuned-mmapreads`, at `4bbfc626b`).
 
+Nor was the flush that scans ask for. RocksDB can flush a memtable once a scan
+steps over many versions in it that it does not return
+(`memtable_op_scan_flush_trigger` and `memtable_avg_op_scan_flush_trigger`).
+`rocksdb-tuned-scanflush` and `rocksdb-tuned-nosync-scanflush` are the two arms
+that keep their memtable with it set, to fifty versions in one step of a scan,
+or fifty in all at two a step. Over those, mix E with adjacent hot keys runs at
+1.7x-2.1x, 2.2x-2.9x and 3.7x-4.1x at a hundred thousand, three hundred thousand
+and a million keys. With scattered hot keys mixes B and C run at 0.62x-0.94x
+from ten to three hundred thousand keys, and at 1.07x-1.37x at a million. The
+other cells are level (two machines, three rounds on each: `bench run --scale
+full --arms ARM,ARM-SCANFLUSH --bottom 10000 --top 1000000 --reps 1 --passes
+load,read,scan,mixes,mixes-scrambled,lag`). So a RocksDB
+set for mix E alone is that much nearer to Supdb there than a row says.
+
 ## FASTER
 
 `faster` is Microsoft's FASTER, its C++ store: the comparator a user would
@@ -323,8 +346,7 @@ returns and reaches the device at a checkpoint, so a process that is killed
 loses what it wrote since, where a buffered arm's every commit is in the
 kernel. Its isolation is weaker too: each write is seen by itself as it is
 made, and there is no batch that is seen whole. That is a guarantee of its own,
-`supdb-heldinplace` the engine's arm of it, and `supdb-heldpartinplace` under a
-bound.
+and `supdb-heldpartinplace` is the engine's arm of it.
 It has no ordered scan and the arm does not reopen a store, so it runs no
 scan workload, no mix E and no recovery workload, and its row has no cell
 there. A load's window ends where the arm's guarantee is met, which for
@@ -389,13 +411,18 @@ entries at ten thousand and 928 at a hundred thousand, none at a million,
 and with the bytes none at any of the three.
 
 A store larger than memory is what FASTER's log is made for -- its tail in
-memory, the rest read from the device with `O_DIRECT`, past the page cache
--- and it sizes its index and that tail at open and reads nothing of the
-group it runs in, so the pass tells it the bound beside the key count and it
-divides the bound (`engines::faster_sizes`): the index at its own
-benchmark's ratio rounded down, the two 64 MiB pages of overflow buckets it
-allocates at open, an eighth of the bound for the process, and the rest to
-the log in whole pages.
+memory, the rest read from the device with `O_DIRECT`, past the page cache --
+and it sizes its index and that tail at open and reads nothing of the group it
+runs in, so the pass tells it the bound beside the key count and it divides
+the bound (`engines::faster_sizes`): the index at its own benchmark's ratio
+rounded down, the two 64 MiB pages of overflow buckets it allocates at open, a
+sixteenth of the bound for the process, and the rest to the log in whole
+pages. A sixteenth is room enough: at three and at ten million keys under 1
+GiB and under 1.25 GiB every pass of a row ends with it, the read cache's arm
+below included. With an eighth, two pages of 32 MiB fewer for the log,
+`faster` reads points at ten million random ids under 1.25 GiB at 0.81x, 0.88x
+and 0.89x on one to three threads, and runs the mixes at 0.87x-1.02x (two
+rounds, a scratch build of `2a8b72d9a`).
 
 Every engine is asked one operation at a time on each thread, so FASTER's
 asynchronous reads of the device are waited for one by one, where its
@@ -434,8 +461,8 @@ row from an ARM or macOS host has no `faster` cells.
 
 ## Supdb under FASTER's guarantee
 
-`supdb-heldinplace` is `supdb-ingest` opened in the two modes that promise what
-FASTER does. No log is kept (`SyncPolicy::Unlogged`): a commit is in the
+`supdb-heldpartinplace` is `supdb-nosync` opened in the two modes that promise
+what FASTER does. No log is kept (`SyncPolicy::Unlogged`): a commit is in the
 memtable alone, the arm's `sync` is its drain as its sibling's is, and a
 process that is killed loses what it committed since. Each write is whole by
 itself (`Atomicity::Write`): the writer reads each as it makes it, and so does a
@@ -444,30 +471,32 @@ written over the value it replaces where the two are of one length, and a commit
 shows nothing: it is the store's own upkeep, which the arm makes once in 64
 puts, as often as FASTER's shim refreshes its session, and after each call that
 inserts. It is in the roster where `faster` is and in no other, the pair being
-what it is measured for.
+what it is measured for. Its lag sweep scans behind the last burst alone
+(`run::scanned_at`), since FASTER, which has no scan, makes its bursts one after
+another.
 
 `supdb-heldnoframes` is the arm that commits a batch whole under the same
 promise, and `supdb-held` is that with a log, held in the process, which the
 drain that covers it drops unwritten. Both promise more than FASTER, so no run
 sets either beside it, and both are kept for pricing.
 
-The live table of `supdb-heldinplace` follows who writes it: the one writer's,
-with the block cache, the upkeep thread and ordered ingest, until a thread's
-handle writes or the writer itself puts, and then one every handle writes at
-once with no lock between them, sized from the store's keys as FASTER's log is
-(`Options::shared_table_bytes`), with an index of three slots a key as FASTER's
-is sized for them (`Options::shared_index_slots`), which a bound holds to the
-room it leaves the table, until the handles have gone and the writer has left
-it. The first the writer's own puts ask for has an index for four of the store's
-seals and no more, since the put that asks waits while it is zeroed; where they
-fill it, the next has the whole. So in the `threads` workloads its threads write
-through their own handles, as FASTER's sessions do, and in the loads and the
-scans it is the arm it was. The handles are claimed as handles that write, where
-the threads are given them and outside every clock (`Db::writer`,
-`Engine::thread_writers`): the claim installs the shared table and makes it
-whole, its index and its arena populated, so that a cell times its operations
-and not the first touches of a table made inside it. FASTER's store for those
-workloads is opened with its log allocated and zeroed whole
+The live table of `supdb-heldpartinplace` follows who writes it: the one
+writer's, with the block cache, the upkeep thread and ordered ingest, until a
+thread's handle writes or the writer itself puts, and then one every handle
+writes at once with no lock but the key's own, sized from the store's keys as
+FASTER's log is (`Options::shared_table_bytes`), with an index of three slots a
+key as FASTER's is sized for them (`Options::shared_index_slots`), which a bound
+holds to the room it leaves the table, until the handles have gone and the
+writer has left it. The first the writer's own puts ask for has an index for
+four of the store's seals and no more, since the put that asks waits while it is
+zeroed; where they fill it, the next has the whole. So in the `threads`
+workloads its threads write through their own handles, as FASTER's sessions do,
+and in the loads and the scans it is the arm it was. The handles are claimed as
+handles that write, where the threads are given them and outside every clock
+(`Db::writer`, `Engine::thread_writers`): the claim installs the shared table
+and makes it whole, its index and its arena populated, so that a cell times its
+operations and not the first touches of a table made inside it. FASTER's store
+for those workloads is opened with its log allocated and zeroed whole
 (`Sizing::log_whole`, FASTER's own `pre_allocate_log`), for the same reason:
 left to itself it takes each 32 MiB page as its tail comes near, on the thread
 that moves it. Supdb's shared table asks the kernel for pages of 2 MiB. FASTER
@@ -496,21 +525,22 @@ are for pricing.
 
 In `supdb-heldnoframes` a burst of its own writer's -- the lag sweep's -- is
 lent to the upkeep thread and never filed by a commit or waited for
-(`Options::held_bursts_lend`, the engine's under this log), so the burst
-cells are the writer's rate, as FASTER's are of a store that files nothing
-and scans nothing, and the scan pass straight after a burst is the one that
-pays for the block forms the burst did not file ([Acceptable
+(`Options::held_bursts_lend`, the engine's under this log), so the burst cells
+are the writer's rate, as FASTER's are of a store that files nothing and scans
+nothing, and the scan pass straight after a burst is the one that pays for the
+block forms the burst did not file ([Acceptable
 losses](DESIGN.md#acceptable-losses)). That pass has no cell in `faster` to
-stand beside, and reads against the arm's own rows. `supdb-heldfiles` files
-a burst's batches in their commits, as the engine does under every other
-policy; `supdb-heldnfnocache`, with no block cache, files nothing at all.
+stand beside, and reads against the arm's own rows. `supdb-heldfiles` files a
+burst's batches in their commits, as the engine does in a commit of `EveryN`
+that does not sync; `supdb-heldnfnocache`, with no block cache, files nothing at
+all.
 
 An ordered load's commits are kept in the run's table until two mebibytes of
 its records can be written at once, by the thread behind the run
 (`Options::held_runs_whole`, the engine's under this log), so that the page
 cache keeps the run's file in pages of 2 MiB, as FASTER's shim asks for its log.
 `supdb-heldrunout` writes each commit to the file as it returns, as the engine
-does under every other policy, and under this one on a single processor.
+does under `Always` and `EveryN`, and under this policy on a single processor.
 
 The two differ on the ordered scan, which `faster` has not got, and on the
 reopen, which its arm does not do. The check that holds a guarantee's arms
@@ -522,42 +552,37 @@ difference on any other axis, and a `faster` that had what its neighbour
 lacked are each refused. So the comparison is over the workloads both arms
 have, the loads, the point reads, the mixes without a scan and the update
 bursts, and a figure of the group is drawn where both have the cell;
-`supdb-heldinplace` runs the scan workloads, E and the recovery workloads
+`supdb-heldpartinplace` runs the scan workloads, E and the recovery workloads
 as well, with nothing beside it there and no figure, and what a killed
 process cost it is its `unrecovered_batches`: of a shuffled load, every
 batch no seal's manifest covered, which at a rung that seals nothing is all
-of them; of an ordered load the last two mebibytes and what the thread that
-writes them is behind by.
+of them; of an ordered load of numbered keys the last two mebibytes and what the
+thread that writes them is behind by, and of one over random ids none, since the
+key the suite stages last closes the run.
 
 `supdb-held1m` and `supdb-held8m` pin the bytes the held log spills at
 (`Options::wal_hold_bytes`) where the arm takes the engine's; both are in
 no roster.
 
-The in-core roster's arm of the guarantee is the buffered arm's shape,
-which leaves partitioning a flush to the background; the bounded roster's,
-`supdb-heldpartinplace`, partitions at the flush, as `supdb` does everywhere. That
-shape pays its shuffled load for its scans. With the partitioning the flush
-is 2.4 to 2.9 s of a shuffled load of 4.1 to 4.5 at three million keys
-under 1.25 GiB, and without it 0.6 to 1.7 of 2.4 to 3.2: `supdb-heldpart`
-reads 0.66 to 0.73 million keys a second and `supdb-held` 0.93 to 1.23,
-which beside FASTER, which has no ordered scan, reads 0.94 to 1.16 against
-0.91 to 1.01. At ten million keys the two read 0.57 and 0.95, and
-`supdb-held` 1.17 and 1.30 beside FASTER's 1.07 and 1.11
-(`SUPDB_LOAD_PHASES=1 bench ab --arms supdb-heldpart,supdb-held --size
-3000000 --bound 1342177280 --passes load,read,scan,mixes --reps 2 --ops-div
-10`, and `--arms supdb-held,faster --passes load --reps 3`, each in both
-orders, and at `--size 10000000 --reps 1`, at `035e0e59`). The read, the
-scan and the mixes after the load do not tell the two apart at three
-million keys, where the arm run first leads by a tenth in either order.
-What the partitioning buys is the scans a smaller bound leaves: at ten
-million keys under 1 GiB the lag sweep's scan after the load reads 2.5 and
-3.1 million entries a second with it and 0.27 and 0.30 without, at seven
-and thirteen times the major faults, and the scan after the one-percent
+The arm writes its partitions at the flush, as `supdb` does everywhere
+(`Options::partition_on_flush`), so that a load's clock stops with the store in
+the shape it is read in. `supdb-heldinplace`, opened by name, leaves them to a
+merge behind it, which a shuffled load's clock then leaves out: the arm's
+shuffled load over it is 0.90x and 1.07x at a hundred thousand keys, 0.69x and
+0.76x at three hundred thousand, 0.53x and 0.55x at a million, and 0.36x and
+0.27x at three million, numbered and over random ids. Ordered loads and point
+reads tell the two apart at no size (`bench run --scale full --arms
+supdb-heldpartinplace,supdb-heldinplace,faster`, five rounds to a million keys
+and four at three million, `--reps 1` a round, at `2a8b72d9a`). What the
+partitioning buys is the scans a small bound leaves. On the two arms that keep a
+batch whole, at ten million keys under 1 GiB, the lag sweep's scan after the load
+reads 2.5 and 3.1 million entries a second with it and 0.27 and 0.30 without, at
+seven and thirteen times the major faults, and the scan after the one-percent
 burst 7.9 and 8.2 million against 0.56 and 0.39 (`bench ab --arms
 supdb-heldpart,supdb-held --size 10000000 --bound 1073741824 --ops-div 10
---reps 1 --passes load,lag`, and in the other order). So the shuffled load
-under a bound is a price the bounded roster's arm pays for scans in order
-under that bound ([Acceptable losses](DESIGN.md#acceptable-losses)).
+--reps 1 --passes load,lag`, in both orders, at `035e0e59`). So the shuffled load
+under a bound is a price the arm pays for scans in order under that bound
+([Acceptable losses](DESIGN.md#acceptable-losses)).
 
 ## Supdb's durable arms
 
@@ -649,10 +674,12 @@ returns, and what the engine still runs there is recorded, for every engine
 alike: supdb's seal and merge in flight, RocksDB's compactions and flushes
 running and the compaction bytes it estimates pending, by load
 (`load_merge_in_flight`, `shuffled_running_compactions` and the rest of the
-audit's `load_` and `shuffled_` names, read after the `sync` and outside the
-clock, `Engine::background`). LMDB's commit does all its work and FASTER's
-adapter starts none its writes do not finish, so neither has any. The gate
-judges none of it.
+audit's `load_` and `shuffled_` names, read where the clock stops and before
+anything waits for it, `Engine::background`). After a shuffled load the pass
+then waits for all of it, outside the clock, and records how long that took
+(`shuffled_settle_us`). LMDB's commit does all its work and FASTER's adapter
+starts none its writes do not finish, so neither has any. The gate judges none
+of it.
 
 **When a load's bytes are read.** Its bytes on disk are read after the read
 pass, outside every clock: reads write nothing, so it is the load's store,

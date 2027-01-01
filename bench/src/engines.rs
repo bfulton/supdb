@@ -21,8 +21,8 @@
 //!     `ALLOWED_GAPS` names by arm and axis. `supdb` and `lmdb` sync each commit;
 //!     `supdb-ingest` and `lmdb-nosync-writemap` do not. Checksums are matched
 //!     downward, since LMDB has none to turn on. A batch is atomic in every arm
-//!     but FASTER's and the one beside it (`supdb-heldinplace`), whose readers
-//!     see each write as it is made.
+//!     but FASTER's and the one beside it (`supdb-heldpartinplace`), whose
+//!     readers see each write as it is made.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -832,7 +832,7 @@ pub struct Supdb {
     /// the store, so that it goes first.
     own: Option<supdb::Reader>,
     /// The writes since the arm's last commit, where a commit is upkeep alone
-    /// (`supdb-heldinplace`).
+    /// (`supdb-heldpartinplace`).
     uncommitted: usize,
     db: Option<supdb::Db>,
     path: PathBuf,
@@ -1329,11 +1329,11 @@ pub struct Supdb {
     /// `supdb-zstrideallslab`.
     zmemoslab: bool,
     /// The log held in the process, with nothing written or synced at a
-    /// commit (`SyncPolicy::Explicit`): what FASTER promises between two
-    /// checkpoints, and the one supdb arm of its guarantee, `supdb-held`;
-    /// and the cap its log spills at where the arm pins one
-    /// (`Options::wal_hold_bytes`), `supdb-held1m` and `supdb-held8m`;
-    /// and with no log at all (`SyncPolicy::Unlogged`), `supdb-heldnoframes`.
+    /// commit (`SyncPolicy::Explicit`), what FASTER promises between two
+    /// checkpoints: `supdb-held`; and the cap its log spills at where the arm
+    /// pins one (`Options::wal_hold_bytes`), `supdb-held1m` and
+    /// `supdb-held8m`; and with no log at all (`SyncPolicy::Unlogged`),
+    /// `supdb-heldnoframes`.
     held: bool,
     holdcap: Option<usize>,
     noframes: bool,
@@ -1351,13 +1351,13 @@ pub struct Supdb {
     /// open's check moved to the reads.
     key_firstread: bool,
     /// Each write whole by itself and no batch (`Atomicity::Write`), under
-    /// the policy that keeps no log: `supdb-heldinplace`, beside
-    /// `supdb-heldnoframes`, which keeps a commit's writes whole, and the arm
-    /// that stands with FASTER. Its puts go to a table every handle can write,
-    /// over the value a key had where the two are of one length, so each write
-    /// is seen as it is made: the writer reads each as it makes it, and a
-    /// reader on a thread does too. `supdb-heldpartinplace` is that with
-    /// partitions made at the flush, under a bound.
+    /// the policy that keeps no log: `supdb-heldpartinplace`, the arm that
+    /// stands with FASTER, beside `supdb-heldpart`'s batches kept whole. Its
+    /// puts go to a table every handle can write, over the value a key had
+    /// where the two are of one length, so each write is seen as it is made:
+    /// the writer reads each as it makes it, and a reader on a thread does
+    /// too. `supdb-heldinplace` is that with its partitions left to the
+    /// background, and its load's clock ends with their merge running.
     inplace: bool,
     /// An arm: the live table written by every thread's handle at once
     /// (`Options::shared_writers`), under the held log with no frames, the
@@ -2229,7 +2229,7 @@ pub const CIPHER_REFUSED: &str = "the arm keeps its store under a cipher, and th
 
 impl Supdb {
     /// The commit of a batch of `n` puts or deletes. Where each write is seen
-    /// as it is made (`supdb-heldinplace`) it shows nothing and is the store's
+    /// as it is made (`supdb-heldpartinplace`) it shows nothing and is the store's
     /// upkeep alone, made once in `UPKEEP_EVERY` of them, however many calls
     /// they came in. `write_batch`, which the count by function runs through
     /// (`scripts/cost.sh`), commits at each call in every arm.
@@ -7843,6 +7843,18 @@ enum Moved {
     /// and flushes nothing, so that a store no larger than a write buffer
     /// is read from memory and a crashed one is replayed from its log.
     Memtable,
+    /// That, and the memtable flushed by RocksDB for the scans that step
+    /// over versions in it that they do not return: fifty in one step, or
+    /// fifty in all at two a step or more (`memtable_op_scan_flush_trigger`,
+    /// `memtable_avg_op_scan_flush_trigger`).
+    ScanFlush,
+}
+
+impl Moved {
+    /// Whether the arm's `sync` leaves its memtable be.
+    fn keeps_memtable(self) -> bool {
+        matches!(self, Moved::Memtable | Moved::ScanFlush)
+    }
 }
 
 /// The tuned arm a priced one is, but for the setting it moves.
@@ -7860,7 +7872,7 @@ enum Tuned {
 /// it differs from, and the setting it moves. The rosters hold
 /// `-smallbuffers` everywhere, `-memtable` in core and
 /// `rocksdb-tuned-lz4-block4k` under a bound.
-const ROCKS_PRICED: [(&str, Tuned, Moved); 32] = [
+const ROCKS_PRICED: [(&str, Tuned, Moved); 34] = [
     (
         "rocksdb-tuned-smallbuffers",
         Tuned::Durable,
@@ -7955,6 +7967,12 @@ const ROCKS_PRICED: [(&str, Tuned, Moved); 32] = [
         Tuned::Buffered,
         Moved::Memtable,
     ),
+    ("rocksdb-tuned-scanflush", Tuned::Durable, Moved::ScanFlush),
+    (
+        "rocksdb-tuned-nosync-scanflush",
+        Tuned::Buffered,
+        Moved::ScanFlush,
+    ),
     (
         "rocksdb-tuned-norecyclelog",
         Tuned::Durable,
@@ -8005,6 +8023,9 @@ struct RocksSettings {
     no_checksum: bool,
     pin_l0: bool,
     recycle: Option<usize>,
+    /// The versions of the memtable's a scan steps over before RocksDB
+    /// flushes it: in one step, and a step on average.
+    scan_flush: Option<(u32, u32)>,
 }
 
 /// The tuned RocksDB's settings for the store and the bound `s` says, its
@@ -8061,6 +8082,9 @@ fn rocks_settings(s: &Sizing, sync: bool, moved: Option<Moved>) -> Res<RocksSett
             Some(Moved::RecycleFour) => Some(4),
             _ => sync.then_some(1),
         },
+        // Off in RocksDB, which names no value to begin from: these are of
+        // the range its own stress test draws from (`tools/db_crashtest.py`).
+        scan_flush: is(Moved::ScanFlush).then_some((50, 2)),
     })
 }
 
@@ -8137,13 +8161,17 @@ pub fn db_bench_flags(arm: &str, keys: u64) -> Res<String> {
         flags.push(format!("--memtable_bloom_size_ratio={share}"));
         flags.push("--memtable_whole_key_filtering=true".to_string());
     }
+    if let Some((one, _)) = set.scan_flush {
+        flags.push(format!("--memtable_op_scan_flush_trigger={one}"));
+    }
     Ok(flags.join(" "))
 }
 
 /// The options the store db_bench opens under `db_bench_flags` may differ
 /// from the arm's in: the log files kept to be written over, for which it
-/// has no flag and which its store does without; the name it gives the same
-/// filter; and what no read, load or scan of its reaches. Without the log
+/// has no flag and which its store does without; the versions a scan may
+/// step over on average, for which it has none either; the name it gives the
+/// same filter; and what no read, load or scan of its reaches. Without the log
 /// file kept, the suite's ordered load, a thousand records a sync as its own
 /// is, runs at 0.98x twice, 0.93x and 0.82x, 1.02x and 0.98x, and 0.97x and
 /// 0.98x at ten, thirty, a hundred and three hundred thousand keys, slower in
@@ -8151,8 +8179,9 @@ pub fn db_bench_flags(arm: &str, keys: u64) -> Res<String> {
 /// second (`bench/scripts/pair.sh rocksdb-tuned rocksdb-tuned-norecyclelog SIZE
 /// --passes load --reps 6`, at `d3bb704e7`).
 #[cfg(feature = "rocksdb")]
-const DB_BENCH_ALONE: [&str; 5] = [
+const DB_BENCH_ALONE: [&str; 6] = [
     "recycle_log_file_num",
+    "memtable_avg_op_scan_flush_trigger",
     "filter_policy",
     "listeners",
     "create_missing_column_families",
@@ -8391,8 +8420,10 @@ impl Rocks {
         // the store's reads are by prefix); and a prefix Bloom filter over
         // the memtable (`memtable_prefix_bloom_size_ratio = 0.1`).
         let prefix = if tuned { sizing().prefix as usize } else { 0 };
+        let mut scan_flush = None;
         if tuned {
             let set = rocks_settings(&sizing(), sync, moved)?;
+            scan_flush = set.scan_flush;
             let mut bbo = rocksdb::BlockBasedOptions::default();
             let cache = if set.hyper {
                 // The charge zero: RocksDB sizes its table as it runs.
@@ -8477,6 +8508,15 @@ impl Rocks {
             }
         }
         let db = rocksdb::DB::open(&o, path).map_err(|e| e.to_string())?;
+        // The binding has no setter for these two, which RocksDB takes while
+        // a store is open as well.
+        if let Some((one, mean)) = scan_flush {
+            db.set_options(&[
+                ("memtable_op_scan_flush_trigger", &one.to_string()),
+                ("memtable_avg_op_scan_flush_trigger", &mean.to_string()),
+            ])
+            .map_err(|e| e.to_string())?;
+        }
         let read = rocks_read();
         Ok(Rocks {
             prefix,
@@ -8901,7 +8941,7 @@ impl Engine for Rocks {
         // engine's default `sync` seals its own live table and lands it
         // (`Supdb::sync`): the reads after a load are of files and not of
         // memory tables, and the row's `memtable_entries` says so. The arms
-        // that keep the memtable (`Moved::Memtable`) flush nothing here, and
+        // that keep the memtable (`Moved::keeps_memtable`) flush nothing here, and
         // their reads are of it. The flush is the load's, in
         // its window, as the engine's seal is, and syncs the tables it
         // writes, so the log that held the same records is not synced as
@@ -8916,7 +8956,7 @@ impl Engine for Rocks {
         if self.moved == Some(Moved::NoCompactionWait) {
             return self.db.flush().map_err(|e| e.to_string());
         }
-        if self.moved == Some(Moved::Memtable) {
+        if self.moved.is_some_and(Moved::keeps_memtable) {
             self.db.flush_wal(true).map_err(|e| e.to_string())?;
             return self.settle();
         }
@@ -9767,11 +9807,11 @@ fn faster_copy(table: u64) -> u64 {
 /// (512 MiB); the two pages of overflow buckets the index allocates and
 /// zeroes at open, 2^20 of them at 64 bytes each (`MallocFixedPageSize`,
 /// whose first allocation adds the page after it), 128 MiB whatever the
-/// keys; an eighth of the bound left for the process around it; and the
-/// rest to the log, in whole pages, at the default fraction or less, to
-/// keep the four read-only pages the log needs. A bound too small for that
-/// is refused rather than sized into a store that cannot hold its own
-/// minimum.
+/// keys; a sixteenth of the bound left for the process around it, in which
+/// every pass of a row runs (`ARMS.md`); and the rest to the log, in whole
+/// pages, at the default fraction or less, to keep the four read-only pages
+/// the log needs. A bound too small for that is refused rather than sized into
+/// a store that cannot hold its own minimum.
 pub fn faster_sizes(keys: u64, bound: Option<u64>) -> Res<(u64, u64, f64)> {
     const PAGE: u64 = FASTER_PAGE;
     const HEAD_PAGES: u64 = FASTER_HEAD_PAGES;
@@ -9787,7 +9827,7 @@ pub fn faster_sizes(keys: u64, bound: Option<u64>) -> Res<(u64, u64, f64)> {
     };
     let table = faster_table(keys);
     let left = bound
-        .checked_sub(table * FASTER_BUCKET + FASTER_OVERFLOW + bound / 8)
+        .checked_sub(table * FASTER_BUCKET + FASTER_OVERFLOW + bound / 16)
         .ok_or_else(|| format!("a bound of {bound} bytes leaves FASTER no log beside its index"))?;
     let pages = left / PAGE;
     // At least two mutable pages beside the read-only ones.
@@ -10529,11 +10569,12 @@ use crate::row::Guarantee;
 /// Linux x86-64): the store a user would otherwise pick for point gets and
 /// puts alone. Its guarantee is its own (`Guarantee::Memory`): a write is
 /// in the process until a checkpoint, and seen by itself as it is made, in
-/// no batch. `supdb-heldinplace` is ahead of it, the one supdb arm of that
-/// guarantee here (`SyncPolicy::Explicit`, its readers under
-/// `Isolation::Dirty`), and in the
-/// roster where `faster` is and nowhere else, since the pair is what it is
-/// measured for. The two differ on the scan FASTER has not and the reopen
+/// no batch. `supdb-heldpartinplace` is ahead of it, the one supdb arm of
+/// that guarantee here (`SyncPolicy::Unlogged`, `Atomicity::Write`), and in
+/// the roster where `faster` is and nowhere else, since the pair is what it
+/// is measured for. It is `supdb` in all but the promise: a flush joins the
+/// merges behind it, so what a load leaves to do is done inside its clock,
+/// as FASTER's is. The two differ on the scan FASTER has not and the reopen
 /// its arm does not do, which the matching check is told by name
 /// (`ALLOWED_GAPS`).
 ///
@@ -10573,7 +10614,7 @@ pub const ARMS: [&str; 18] = roster!();
 /// `ARMS` as a host that builds FASTER has it, named on every host: the
 /// order the figures draw a row's curves in (`drawn_order`), since a row is
 /// drawn wherever it is read and not only where it was measured.
-pub const ARMS_EVERYWHERE: [&str; 20] = roster!("supdb-heldinplace", "faster");
+pub const ARMS_EVERYWHERE: [&str; 20] = roster!("supdb-heldpartinplace", "faster");
 
 /// The arms a bounded run (`Scale::Ooc`) measures by default: the default
 /// and the three shipping options whose difference is what a read past
@@ -10599,10 +10640,8 @@ pub const ARMS_EVERYWHERE: [&str; 20] = roster!("supdb-heldinplace", "faster");
 /// weaker configuration. The buffered group is not here: a bounded row is
 /// about reads from the device, and a buffered load reads nothing a
 /// durable one does not. FASTER's group is, where FASTER is built, with
-/// `supdb-heldpartinplace` beside it -- `supdb` under FASTER's promise, the
-/// bounded roster's own shape, where the in-core roster's
-/// `supdb-heldinplace` is the buffered arm's: a store larger than memory is
-/// what FASTER's log is made for, its tail in memory and the rest read from the device past
+/// `supdb-heldpartinplace` beside it as in core: a store larger than memory
+/// is what FASTER's log is made for, its tail in memory and the rest read from the device past
 /// the page cache, so its reads past the bound are a different engine's
 /// answer to the same question, with its index and the in-memory part of
 /// its log divided from the bound (`faster_sizes`), and beside it with a
@@ -10679,6 +10718,17 @@ const NO_LMDB: &str = "this build holds LMDB's 1.0 line in the 0.9 line's place 
 /// load (`run::one_pass`).
 pub fn write_once(arm: &str) -> bool {
     arm.starts_with("supdb-segment")
+}
+
+/// What the environment of a process that runs `arm` has over this one's:
+/// under a memory limit, one allocator heap for an arm of RocksDB's. glibc
+/// gives each of a process's threads a heap of its own and gives back little
+/// of what is freed in one, so blocks RocksDB reads on one thread and drops
+/// on another stay the process's, past the budget of its block cache, and the
+/// page cache goes without the room (`ARMS.md`). The pass counts the heaps it
+/// ends with (`run::malloc_heaps`).
+pub fn heaps(arm: &str, limited: bool) -> Option<(&'static str, &'static str)> {
+    (limited && arm.starts_with("rocksdb")).then_some(("MALLOC_ARENA_MAX", "1"))
 }
 
 pub fn guarantee(arm: &str) -> Option<Guarantee> {
@@ -12294,7 +12344,7 @@ pub fn every_arm() -> Vec<&'static str> {
 /// arms of FASTER's guarantee are in this build's rosters only where
 /// FASTER is built (`cfg(faster)`, Linux on x86-64), and a figure is
 /// drawn from a row wherever the row is read: ordered by this build's
-/// rosters, a row that carried `supdb-heldinplace` drew it by its place in
+/// rosters, a row that carried `supdb-heldpartinplace` drew it by its place in
 /// the roster on the host that measured it and by its name on ARM and
 /// macOS, and the committed figures failed their check on both.
 pub fn drawn_order() -> Vec<&'static str> {
@@ -12435,6 +12485,17 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "no arm of that name:\n{}", bad.join("\n"));
+    }
+
+    /// One allocator heap is asked for an arm of RocksDB's under a memory
+    /// limit, and for no other arm, and for none in memory.
+    #[test]
+    fn a_limited_rocksdb_is_given_one_heap() {
+        for arm in [&ARMS_EVERYWHERE[..], &OOC_ARMS_EVERYWHERE].concat() {
+            let one = ("MALLOC_ARENA_MAX", "1");
+            let limited = arm.starts_with("rocksdb").then_some(one);
+            assert_eq!((heaps(arm, true), heaps(arm, false)), (limited, None));
+        }
     }
 
     /// `ARMS.md`'s table of the rosters has a line for each of their arms
@@ -13826,19 +13887,19 @@ mod tests {
             faster_sizes(10_000_000, None).unwrap(),
             (8_388_608, 6 << 30, 0.9)
         );
-        // Under a bound: the index rounded down, its two overflow pages, an
-        // eighth left, and the rest in whole pages with exactly four read-only ones
-        // where the default fraction would leave fewer, as FASTER counts them.
+        // Under a bound: the index rounded down, its two overflow pages, a
+        // sixteenth left, and the rest in whole pages with exactly four read-only
+        // ones where the default fraction would leave fewer, as FASTER counts them.
         for (keys, bound, table, pages) in [
-            (10_000_000u64, 1024 * MIB, 4_194_304u64, 16u64),
-            (10_000_000, 1280 * MIB, 4_194_304, 23),
-            (3_000_000, 1024 * MIB, 1_048_576, 22),
-            (1_000_000, 4096 * MIB, 262_144, 107),
-            (10_000_000, 768 * MIB, 4_194_304, 9),
+            (10_000_000u64, 1024 * MIB, 4_194_304u64, 18u64),
+            (10_000_000, 1280 * MIB, 4_194_304, 25),
+            (3_000_000, 1024 * MIB, 1_048_576, 24),
+            (1_000_000, 4096 * MIB, 262_144, 115),
+            (10_000_000, 768 * MIB, 4_194_304, 10),
         ] {
             let (t, log, f) = faster_sizes(keys, Some(bound)).unwrap();
             assert_eq!((t, log), (table, pages * 32 * MIB), "{keys} under {bound}");
-            assert!(t * 64 + 128 * MIB + log + bound / 8 <= bound);
+            assert!(t * 64 + 128 * MIB + log + bound / 16 <= bound);
             let mutable = (f * pages as f64) as u64;
             assert!(
                 mutable >= 2 && pages - mutable >= 4,
@@ -13856,11 +13917,11 @@ mod tests {
         // Of the same memory, the copy its checkpoint makes of the index and
         // of a page of its overflow is left free, and a third of the rest of
         // the log's is the read cache's, or the six pages it takes at the
-        // least, none of it taken from the eighth.
+        // least, none of it taken from the sixteenth.
         for (keys, bound, left, cache) in [
-            (10_000_000, 1280 * MIB, 7, 6),
-            (3_000_000, 1024 * MIB, 12, 6),
-            (3_000_000, 1280 * MIB, 17, 8),
+            (10_000_000, 1280 * MIB, 9, 6),
+            (3_000_000, 1024 * MIB, 14, 6),
+            (3_000_000, 1280 * MIB, 18, 9),
         ] {
             let whole = faster_sizes(keys, Some(bound)).unwrap();
             let ((t, log, f), c) = faster_cache_sizes(whole).unwrap();
@@ -13868,7 +13929,7 @@ mod tests {
             assert_eq!((log, c), (left * 32 * MIB, cache * 32 * MIB), "{bound}");
             assert_eq!((f * left as f64) as u64, left - 4, "{bound}");
             let copied = t * 64 + 64 * MIB;
-            let took = t * 64 + 128 * MIB + log + c + copied + bound / 8;
+            let took = t * 64 + 128 * MIB + log + c + copied + bound / 16;
             assert!(took <= bound && bound - took < 64 * MIB, "{keys}: {took}");
         }
         for bound in [768 * MIB, 1024 * MIB] {
@@ -14202,17 +14263,19 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         #[cfg(faster)]
         {
-            assert!(ARMS.contains(&"supdb-heldinplace") && ARMS.contains(&"faster"));
-            assert!(
-                !ARMS.contains(&"supdb-heldnoframes"),
-                "both held arms in the roster"
-            );
-            let pair = ["supdb-heldinplace".to_string(), "faster".to_string()];
+            let held = |a: &&&str| guarantee(a) == Some(Guarantee::Memory);
+            for roster in [&ARMS[..], &OOC_ARMS] {
+                let of: Vec<&str> = roster.iter().filter(held).copied().collect();
+                let beside = of.iter().filter(|a| a.starts_with("supdb"));
+                assert_eq!(beside.collect::<Vec<_>>(), [&"supdb-heldpartinplace"]);
+                assert!(of.contains(&"faster"), "{of:?}");
+            }
+            let pair = ["supdb-heldpartinplace".to_string(), "faster".to_string()];
             assert_eq!(check_matched(&pair, &root), Ok(()));
         }
         #[cfg(not(faster))]
         assert!(
-            !ARMS.contains(&"supdb-heldinplace") && !ARMS.contains(&"supdb-heldnoframes"),
+            (ARMS.iter().chain(&OOC_ARMS)).all(|a| guarantee(a) != Some(Guarantee::Memory)),
             "the held arm without its pair"
         );
         let whole: Vec<String> = ARMS.iter().map(|a| a.to_string()).collect();
@@ -14569,6 +14632,38 @@ mod tests {
         }
     }
 
+    /// The arm that has RocksDB flush its memtable for the scans has it
+    /// flushed by a scan over keys written many times since the load, where
+    /// the arm that keeps its memtable alone keeps it.
+    #[cfg(feature = "rocksdb")]
+    #[test]
+    fn scans_over_old_versions_flush_the_arm_that_asks_for_it() {
+        let root = std::env::temp_dir().join(format!("supdb-bench-scanf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (moved, flushed) in [(Moved::Memtable, false), (Moved::ScanFlush, true)] {
+            let mut e = Rocks::create_moved(&root, Tuned::Buffered, moved).unwrap();
+            let keys: Vec<Vec<u8>> = (0..100).map(|i| format!("{i:016}").into_bytes()).collect();
+            let items: Vec<(&[u8], &[u8])> =
+                keys.iter().map(|k| (&k[..], &[9u8; 100][..])).collect();
+            for _ in 0..100 {
+                e.write_batch(&items).unwrap();
+            }
+            e.sync().unwrap();
+            assert_eq!(e.memtable_entries(), Some(10_000), "kept by the sync");
+            assert!(e.range(&keys[0], 100).unwrap() > 0);
+            // RocksDB marks the memtable at the scan, asks for its flush at
+            // the write after it and makes it at the next.
+            for _ in 0..2 {
+                e.write_batch(&items[..1]).unwrap();
+            }
+            e.settle().unwrap();
+            let kept = e.memtable_entries().unwrap() > 1;
+            assert_eq!(!kept, flushed, "{moved:?}: {:?}", e.memtable_entries());
+            drop(e);
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+    }
+
     /// What the row says a RocksDB arm was opened with is what the arm
     /// opens with that a stock store does not, and moves with a setting.
     #[test]
@@ -14712,8 +14807,10 @@ mod tests {
                     assert_eq!(set[*name], v, "{arm} at {keys}: {name}");
                 }
                 // RocksDB sizes the arena's blocks from the buffer, and
-                // db_bench has no flag for the logs it writes over.
+                // db_bench has no flag for the logs it writes over, nor for
+                // the versions a scan steps over on average.
                 let said = [
+                    "memtable_avg_op_scan_flush_trigger",
                     "filter_policy",
                     "data_block_index_type",
                     "arena_block_size",
@@ -14821,6 +14918,13 @@ mod tests {
             // A wait is no option of RocksDB's.
             (Moved::NoCompactionWait, &[]),
             (Moved::Memtable, &[]),
+            (
+                Moved::ScanFlush,
+                &[
+                    ("memtable_avg_op_scan_flush_trigger", "2"),
+                    ("memtable_op_scan_flush_trigger", "50"),
+                ],
+            ),
         ];
         for (m, _) in moves {
             assert!(ROCKS_PRICED.iter().any(|(.., of)| of == m), "{m:?}");

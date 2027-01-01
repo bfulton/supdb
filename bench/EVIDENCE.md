@@ -222,10 +222,11 @@ every other arm's follows threaded scans that have pushed the store's index
 out of the last-level cache. The read-through (`run::rewarm`) gives every arm
 the state FASTER's mixes already begin in, reached by the arm's own reads.
 
-It was priced at a hundred thousand keys by eight alternated pairs in both
-orders (`SUPDB_REWARM=none` against `SUPDB_REWARM=mixes,scrambled,lag`,
-`bench ab --arms supdb-heldnoframes,faster --size 100000 --reps 30`, at
-`cdf0f3c`). The control is the cells before the first read-through.
+It was priced at a hundred thousand keys, each arm against itself, by eight
+alternated pairs in both orders (`SUPDB_REWARM=none` against
+`SUPDB_REWARM=mixes,scrambled,lag`, `bench ab --arms supdb-heldnoframes,faster
+--size 100000 --reps 30`, at `cdf0f3c`). The control is the cells before the
+first read-through.
 
 | rate with the step over without | supdb-heldnoframes | FASTER |
 |---|---|---|
@@ -287,28 +288,21 @@ reach, read 0.86-1.20x (`bench ab --arms supdb-heldnoframes,faster` and
 load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,lag`
 against the same with `read-cold`, alternated in two sittings, at `4999261`).
 
-**Against FASTER**, every arm of the roster in both orders (`pair.sh ARM
-faster SIZE --passes
-load,read,read-threaded,scan,scan-threaded,mixes,scan-mixed,mixes-scrambled,read-cold
---reps 4`, at `4999261`). FASTER's rate over the arm's:
+**Beside FASTER** the arm of its promise is behind in this cell at every size of
+the full rows, by a twentieth at ten thousand keys, which is an [acceptable
+loss](DESIGN.md#acceptable-losses), and by more from there, which is an [open
+cell](../ROADMAP.md#cells-a-comparator-wins).
 
-| arm | 10K keys | 100K | 300K |
-|---|---|---|---|
-| supdb-heldnoframes | 1.11, 1.13 | 1.01, 0.96 | 0.95, 0.94 |
-| the other supdb arms | 1.05-1.23 | 0.93-1.02 | 0.92-1.03 |
-| LMDB, with sync and without | 1.40-1.69 | 1.47-1.52 | 1.58-1.81 |
-| RocksDB, with sync and without | 3.56-3.87 | 4.32-4.78 | 4.95-5.15 |
-
-**The loss at ten thousand keys.** The held arm's cold get waits on three
-dependent loads: the live table's slot (a quarter of the get's samples), then
-in the partition behind it the slot (a fifth of that read's) and the record's
-header (half). FASTER's waits on two, its hash bucket's entry and its record's
-header, 36% and 46% of its samples (`SUPDB_LAG_MARK=1 perf record -e cpu-clock
--c 50000 -k CLOCK_MONOTONIC` over `bench ab --arms supdb-heldnoframes,faster
---size 10000 --reps 30` and the row's passes with `read-cold`, at `4999261`,
-with a mark at each round's edges that was not kept). At this size the mixes'
-updates leave a large share of the store in the live table. The loss is an
-[acceptable one](DESIGN.md#acceptable-losses).
+**The loss at ten thousand keys.** The cold get of the arm that stood beside
+FASTER then (`supdb-heldnoframes`) waits on three dependent loads: the live
+table's slot (a quarter of the get's samples), then in the partition behind it
+the slot (a fifth of that read's) and the record's header (half). FASTER's waits
+on two, its hash bucket's entry and its record's header, 36% and 46% of its
+samples (`SUPDB_LAG_MARK=1 perf record -e cpu-clock -c 50000 -k CLOCK_MONOTONIC`
+over `bench ab --arms supdb-heldnoframes,faster --size 10000 --reps 30` and the
+row's passes with `read-cold`, at `4999261`, with a mark at each round's edges
+that was not kept). At this size the mixes' updates leave a large share of the
+store in the live table.
 
 ### No cell where the host names no last-level cache
 
@@ -369,14 +363,14 @@ layout are at least a minute apart.
 
 ### The first commit of a mix
 
-A sync asks the device to flush its write cache, and the flush covers every
-byte the device took since the last one, whoever wrote it. On this host a
-sync that follows 16, 48 or 145 MB written back with no flush takes 12, 35
-or 100 ms. It did so in sixteen rounds of sixteen half a second after the
-write, in three of four at seven and a half seconds, and in none of twenty
-at twenty seconds or more (`python3 scripts/flushprobe.py DIR 145 7.5 12`,
-and the same at 16 and 48 megabytes and at waits of 0.5, 2, 12, 20 and 40
-seconds, twice, at `616682e8`).
+Where the filesystem is mounted with barriers, a sync asks the device to flush
+its write cache, and the flush covers every byte the device took since the last
+one, whoever wrote it. On the host these figures are of, a sync that follows 16,
+48 or 145 MB written back with no flush takes 12, 35 or 100 ms. It did so in
+sixteen rounds of sixteen half a second after the write, in three of four at
+seven and a half seconds, and in none of twenty at twenty seconds or more
+(`python3 scripts/flushprobe.py DIR 145 7.5 12`, and the same at 16 and 48
+megabytes and at waits of 0.5, 2, 12, 20 and 40 seconds, twice, at `616682e8`).
 
 At ten million keys the default arm's last form builds leave 98 to 146 MB
 written so, seven seconds before B, the first mix that writes, whose divided
@@ -391,16 +385,21 @@ thirty read under 0.96 million.
 
 So a bounded cell for a mix that writes is read by its reps, each with its
 first commit, and two rows are not compared in it. The price is the engine's,
-since its builds left the bytes.
+since its builds left the bytes. A row records its store's mount and its device's
+cache (`filesystem` and `write_cache` of its machine). Where the mount is
+`nobarrier`, a sync asks for no flush and waits for its own bytes alone. It is
+in every Linux row that records one and was taken before
+`scripts/final_rows.py` refused it.
 
 ### The p99 of a read
 
 A divided read pass's p99 is its first touches, where the arm reads through a
-mapping. At three million keys under 1.25 GiB the held arm's reading thread
-takes about 5,730 minor faults whatever its count of reads, and FASTER's
-none. That is 1.9% of a divided pass's reads and 0.19% of a whole pass's. The
-held arm's p99 reads 2.6 to 3.5 µs divided and 0.83 to 0.96 whole, beside
-FASTER's 0.83 to 0.96 and 0.83 to 0.92 (`SUPDB_READ_TAIL=1 bench ab --arms
+mapping. At three million keys under 1.25 GiB the reading thread of
+`supdb-heldpart` takes about 5,730 minor faults whatever its count of reads, and
+that of `faster`, which reads a log in its own memory, none. That is 1.9% of a
+divided pass's reads and 0.19% of a whole pass's. The first arm's p99 is 2.6 to
+3.5 µs divided and 0.83 to 0.96 whole, and the second's is the same in both
+(`SUPDB_READ_TAIL=1 bench ab --arms
 supdb-heldpart,faster --size 3000000 --bound 1342177280 --passes read --reps 3
 --ops-div 10`, and `--ops-div 1`, each twice, at `ee598891`, whose `readtail`
 line is the pass's percentiles and its thread's faults).

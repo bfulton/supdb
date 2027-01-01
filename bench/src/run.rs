@@ -2075,6 +2075,9 @@ fn pass_measurements(size: u64, arm: &str, g: Guarantee, one: &OnePass) -> Vec<M
             b as f64,
         );
     }
+    if let Some(n) = one.malloc_heaps {
+        s.push(AUDIT_WORKLOAD, sz, arm, g, (MALLOC_HEAPS, "1"), n as f64);
+    }
     if let Some(a) = one.appended_per_record {
         s.push(AUDIT_WORKLOAD, sz, arm, g, ("appended_per_record", "1"), a);
     }
@@ -3289,6 +3292,11 @@ pub struct OnePass {
     /// under a bound, and for an arm with no snapshot to hold.
     #[serde(default)]
     snapshot_held: Option<SnapshotHeld>,
+    /// Under a bound, the heaps the allocator had made by the pass's end
+    /// (`malloc_heaps`): recorded in the row's audit, the count that says an
+    /// arm of RocksDB's had one (`engines::heaps`).
+    #[serde(default)]
+    malloc_heaps: Option<u64>,
     /// The ordered load's records the engine took by its append verb, per
     /// record loaded (LMDB's `MDB_APPEND`), none for an engine without
     /// one: recorded in the row's audit, the count that the verb fired.
@@ -3697,6 +3705,9 @@ impl OnePass {
         }
         if let Some(b) = self.bound_room_above {
             v.push((format!("{AUDIT_WORKLOAD} room_above_bytes"), b as f64));
+        }
+        if let Some(n) = self.malloc_heaps {
+            v.push((format!("{AUDIT_WORKLOAD} {MALLOC_HEAPS}"), n as f64));
         }
         if let Some(a) = self.appended_per_record {
             v.push((format!("{AUDIT_WORKLOAD} appended_per_record"), a));
@@ -4661,6 +4672,24 @@ fn read_latency(
 /// and its commits.
 type Load = (f64, u64, Hist);
 
+/// The audit's name for how long the wait for what a shuffled load left
+/// running took, microseconds.
+const SETTLE_US: &str = "settle_us";
+
+/// What `device_bytes` makes and reads beside it.
+struct Loading<T> {
+    got: T,
+    /// The engine's own work still running where `got`'s clock stopped
+    /// (`Engine::background`), and where the wait for it was made, how long
+    /// that took (`SETTLE_US`): what the clock left out.
+    left: Vec<(String, u64)>,
+    /// None where the store is on no device the kernel counts.
+    device: Option<LoadBytes>,
+    /// The part of the device's bytes only the sync after the arm's own
+    /// found to write.
+    after_sync: Option<u64>,
+}
+
 /// What `run` writes, its last write the arm's `sync`, and what the store's
 /// device wrote for it (`bench/DESIGN.md`): the filesystem synced before the
 /// first batch, so that the window holds nothing an earlier pass left the
@@ -4670,23 +4699,26 @@ type Load = (f64, u64, Hist);
 /// metadata. `owed` waits first for the merges a `sync` leaves in flight
 /// (`Engine::settle`): writes in no order owe them, and the pass after them
 /// begins by settling the store. All of it is outside the clock, which `run`
-/// keeps. No bytes where the store is on no device the kernel counts; the
-/// last of the three is the part only the sync after the arm's own found to
-/// write.
+/// keeps.
 fn device_bytes<T>(
     e: &mut dyn Engine,
     (dir, store_dev): (&Path, Option<&env::DeviceWrites>),
     owed: bool,
     run: impl FnOnce(&mut dyn Engine) -> Result<T, String>,
-) -> Result<(T, Option<LoadBytes>, Option<u64>), String> {
+) -> Result<Loading<T>, String> {
     let dev = || store_dev.and_then(env::DeviceWrites::written_bytes);
     env::sync_filesystem(dir)?;
     let d0 = dev();
     let h0 = env::IoCounters::read_now();
     let got = run(e)?;
+    // Before anything that waits: the settle under it ends what it asks of,
+    // and a sync of the filesystem gives a merge the time to end in.
+    let mut left = owned(e.background());
     let d1 = dev();
     if owed {
+        let t = now();
         e.settle()?;
+        left.push((SETTLE_US.into(), t.elapsed().as_micros() as u64));
     }
     env::sync_filesystem(dir)?;
     let h2 = env::IoCounters::read_now().since(&h0);
@@ -4697,11 +4729,16 @@ fn device_bytes<T>(
         .zip(d2)
         .map(|(a, c)| LoadBytes::of(c.saturating_sub(a), h2.handed_bytes, &e.features()));
     let after_sync = d2.zip(d1).map(|(c, b)| c.saturating_sub(b));
-    Ok((got, device, after_sync))
+    Ok(Loading {
+        got,
+        left,
+        device,
+        after_sync,
+    })
 }
 
-/// A load `run` makes, and what the store's device wrote for it
-/// (`device_bytes`).
+/// One load `run` makes, what it left running and what the store's device
+/// wrote for it (`device_bytes`).
 fn device_window(
     e: &mut dyn Engine,
     arm: &str,
@@ -4709,9 +4746,14 @@ fn device_window(
     counting: &Counting<'_>,
     owed: bool,
     run: impl FnOnce(&mut dyn Engine) -> Result<Load, String>,
-) -> Result<(Load, Option<LoadBytes>), String> {
+) -> Result<Loaded, String> {
     let on = (&*counting.store_dir, counting.store_dev.as_ref());
-    let (got, device, after_sync) = device_bytes(e, on, owed, run)?;
+    let Loading {
+        got: (secs, dirtied, commits),
+        left,
+        device,
+        after_sync,
+    } = device_bytes(e, on, owed, run)?;
     // Beside the load's phases: the process's count of what it dirtied
     // (`/proc/self/io`) next to the device's, and the part of the device's
     // that only the sync after the arm's own found to write.
@@ -4722,13 +4764,20 @@ fn device_window(
              device {} handed {}",
             mb(device.map(|b| b.device)),
             mb(device.and_then(|b| b.handed)),
-            mb(Some(got.1)),
+            mb(Some(dirtied)),
             mb(after_sync),
             device.map_or(-1, |b| b.device as i64),
             device.and_then(|b| b.handed).map_or(-1, |h| h as i64)
         );
     }
-    Ok((got, device))
+    Ok(Loaded {
+        loads: 1,
+        secs,
+        device,
+        commits,
+        stall_us: None,
+        left,
+    })
 }
 
 /// The pass's store loaded in key order, its seconds and the bytes its
@@ -4744,20 +4793,14 @@ fn ordered_load(
     payload: &Payload,
     counting: &Counting<'_>,
 ) -> Result<Loaded, String> {
-    let ((secs, _, commits), device) = device_window(e, arm, size, counting, false, |e| {
+    let loaded = device_window(e, arm, size, counting, false, |e| {
         e.ordered_load(true)?;
         let got = counting.spent(|| load(e, size, plan, payload, Batch::flush, |i| i))?;
         e.ordered_load(false)?;
         Ok(got)
     })?;
     zpages_refusal(arm, size, ZStage::Loaded, e.zpages_state())?;
-    Ok(Loaded {
-        loads: 1,
-        secs,
-        device,
-        commits,
-        stall_us: None,
-    })
+    Ok(loaded)
 }
 
 /// What a store's build measured (`repeat_until_min`), summed over the
@@ -4781,6 +4824,9 @@ struct Loaded {
     device: Option<LoadBytes>,
     commits: Hist,
     stall_us: Option<u64>,
+    /// What a load left running where its clock stopped (`Loading::left`),
+    /// the most of each over the loads: the seconds are every load's.
+    left: Vec<(String, u64)>,
 }
 
 impl Built for Loaded {
@@ -4791,10 +4837,18 @@ impl Built for Loaded {
     fn then(self, later: Loaded) -> Loaded {
         let mut commits = self.commits;
         commits.merge(&later.commits);
+        let mut left = self.left;
+        for (name, x) in &later.left {
+            match left.iter_mut().find(|(n, _)| n == name) {
+                Some((_, most)) => *most = (*most).max(*x),
+                None => left.push((name.clone(), *x)),
+            }
+        }
         Loaded {
             loads: self.loads + later.loads,
             secs: self.secs + later.secs,
             commits,
+            left,
             ..later
         }
     }
@@ -4892,17 +4946,11 @@ fn shuffled_load(
     counting: &Counting<'_>,
 ) -> Result<Loaded, String> {
     let perm = Permutation::new(size, 0x5EED);
-    let ((secs, _, commits), device) = device_window(e, arm, size, counting, true, |e| {
+    let loaded = device_window(e, arm, size, counting, true, |e| {
         counting.spent(|| load(e, size, plan, payload, Batch::flush, |i| perm.at(i)))
     })?;
     zpages_refusal(arm, size, ZStage::Shuffled, e.zpages_state())?;
-    Ok(Loaded {
-        loads: 1,
-        secs,
-        device,
-        commits,
-        stall_us: None,
-    })
+    Ok(loaded)
 }
 
 /// The ordered load made by the call that replaces a key's value
@@ -5026,7 +5074,9 @@ fn beside_rewrite_priced(
     let dev = env::DeviceWrites::of(&at);
     e.sync()?;
     e.settle()?;
-    let (mut got, device, _) = device_bytes(e, (&at, dev.as_ref()), true, |e| {
+    let Loading {
+        mut got, device, ..
+    } = device_bytes(e, (&at, dev.as_ref()), true, |e| {
         let got = beside_rewrite_counted(e, arm, size, plan, payload, counting)?;
         e.sync()?;
         Ok(got)
@@ -5334,6 +5384,10 @@ struct PassSpec {
 /// figures draw none of it; the run checks it (`audit_note`).
 pub const AUDIT_WORKLOAD: &str = "bound-start";
 
+/// The quantity a bounded row's audit holds the allocator's heaps under
+/// (`OnePass::malloc_heaps`).
+pub const MALLOC_HEAPS: &str = "malloc_heaps";
+
 /// The most a pass's group may hold at its start before the run says so:
 /// a pass in a group of its own starts at its own process's first pages, a
 /// few megabytes, and a group shared with the run's process (`Mode::Shared`)
@@ -5466,6 +5520,7 @@ fn pass_in_child(
     };
     cmd.arg("one-pass")
         .arg(&spec_path)
+        .envs(engines::heaps(arm, plan.bound.is_some()))
         .stdin(std::process::Stdio::null());
     #[cfg(unix)]
     if let Some(g) = &group {
@@ -5596,6 +5651,7 @@ pub fn one_pass_child(spec_path: &Path) -> Result<(), String> {
         one.bound_start_bytes = Some(group);
         one.start_process_bytes = own;
         one.bound_room_above = room;
+        one.malloc_heaps = malloc_heaps();
     }
     let text = serde_json::to_vec(&one).map_err(|e| format!("the pass's result: {e}"))?;
     std::fs::write(&spec.out, text)
@@ -5735,7 +5791,7 @@ fn one_pass(
     // which does not recover from its checkpoint here) runs no recovery
     // workload, which is a store reopened after its writer was killed.
     let can_reopen = e.features().reopen_for_write;
-    let mut load_background = owned(e.background());
+    let mut load_background = loaded.left;
     load_background.extend(stalls_of(e.as_ref()));
     let write_buffer = e.write_buffer_bytes();
     let memtable_entries = e.memtable_entries();
@@ -6196,7 +6252,7 @@ fn one_pass(
         }
         shuffled_commits = Some(tail.n);
         shuffled_stall_us = loaded.stall_us;
-        shuffled_background = owned(e.background());
+        shuffled_background = loaded.left;
         shuffled_background.extend(stalls_of(e.as_ref()));
         // What the shuffled load freed, returned before the sweep: its
         // merges at ten million keys left 742 MB of freed memory in the
@@ -6461,6 +6517,7 @@ fn one_pass(
                 device: None,
                 commits,
                 stall_us: None,
+                left: Vec::new(),
             };
             Ok((e, got))
         })?;
@@ -6579,6 +6636,7 @@ fn one_pass(
         bound_start_bytes: None,
         start_process_bytes: None,
         bound_room_above: None,
+        malloc_heaps: None,
         appended_per_record: appended.filter(|_| passes.load),
         sst_levels: sst_levels.filter(|_| passes.load),
         block_cache,
@@ -6810,6 +6868,7 @@ fn crash_load(
     let mut child = std::process::Command::new(&exe)
         .arg("crash-load")
         .arg(&spec_path)
+        .envs(engines::heaps(arm, plan.bound.is_some()))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .spawn()
@@ -7579,13 +7638,24 @@ fn recover_store(
     )
 }
 
+/// Whether the lag sweep scans `arm`'s store at the point that has written
+/// `pct` in a hundred of its keys: at every one, and for an arm of FASTER's
+/// promise at the last alone. FASTER has no ordered scan, so its bursts
+/// follow one another, and the arm read beside it meets its bursts as FASTER
+/// does: scans between them would leave it work that is a scan's and no
+/// write's.
+fn scanned_at(arm: &str, pct: u64) -> bool {
+    engines::guarantee(arm) != Some(Guarantee::Memory) || pct == LAG_PCT[LAG_PCT.len() - 1]
+}
+
 /// The lag sweep, on the store the shuffled load just left, so it
 /// costs no load of its own: the same scans as the scan workload, at
 /// each depth of unmerged writes. The first point is the drained
 /// store; each point after it writes another slice of the store, keys no
 /// point before it wrote (`LAG_PCT`), and scans with no `sync` between, so
 /// the curve is scan throughput against merge lag rather than one number at whatever lag a
-/// workload happened to leave. The bursts are never divided: a store is
+/// workload happened to leave. An arm that stands with FASTER scans behind
+/// its last burst alone (`scanned_at`). The bursts are never divided: a store is
 /// updated by its slice whole or the point is another store's. Each
 /// point's scans are counted around under `scan-lag` and its burst
 /// under `lag-burst`, both with the point's suffix.
@@ -7643,8 +7713,8 @@ fn lag_sweep_w<const N: usize>(
         // store's files went to the device, in the burst and in the pass
         // apart, where `lagdev` has the group's whole count over the pass.
         let mf0 = if counting_store { lag_majflt() } else { [0; 3] };
-        // A burst follows the scans of the point before, or for an arm
-        // with no ordered scan the burst before (`RewarmAt`).
+        // A burst follows the scans of the point before, or the burst
+        // before where no scan was made (`RewarmAt`).
         if rewarm_bursts && wrote > 0 {
             writes.hold(e, arm, size, "a burst", |k| key_of(&km, k))?;
             rewarms += rewarm(e, arm, size, &km, plan)?;
@@ -7750,9 +7820,9 @@ fn lag_sweep_w<const N: usize>(
             Ok("all") => lag_touch(arm, pct, dir),
             _ => {}
         }
-        // The burst is timed and kept for an engine with no ordered scan;
-        // the scans after it are not run, and the point has no scan cell.
-        if !e.features().ordered_scan {
+        // The burst is timed and kept where no scan follows it, and the
+        // point has no scan cell.
+        if !e.features().ordered_scan || !scanned_at(arm, pct) {
             continue;
         }
         // A probe, under `SUPDB_LAG_FORMS`: the block cache by partition
@@ -8204,6 +8274,12 @@ fn anon_maps() -> Vec<(u64, u64, u64)> {
     out
 }
 
+/// The heaps the allocator of this process has made, none where it does not
+/// say (`malloc_arenas`).
+fn malloc_heaps() -> Option<u64> {
+    Some(malloc_arenas().0.len() as u64).filter(|n| *n > 0)
+}
+
 /// One arena as `malloc_info` reports it (its number, the bytes it has
 /// taken from the system, the bytes free in it and the chunks those are
 /// in) and, after the arenas, the chunks the allocator mapped on their own
@@ -8407,7 +8483,9 @@ pub fn ab(
     // for it; lower is better, as `p99_us` is.
     let entries = ((size / plan.scan_len as u64).max(1) * plan.scan_len as u64) as f64;
     let mut total: Vec<(f64, f64)> = Vec::new();
-    let swept = format!("scan-lag entries_per_s{}", lag_suffix(LAG_PCT[1]));
+    // Every arm that scans does behind the last burst (`scanned_at`).
+    let last = LAG_PCT[LAG_PCT.len() - 1];
+    let swept = format!("scan-lag entries_per_s{}", lag_suffix(last));
     for w in LAG_PCT.windows(2) {
         let (prev, pct) = (w[0], w[1]);
         let e = pairs.get(&format!("scan-lag entries_per_s{}", lag_suffix(pct)));
@@ -10429,7 +10507,7 @@ impl Drop for FreshPages {
 /// the first touches of the mix after them wait on memory where the arm
 /// with no scans has its index in the cache. And before each of the lag
 /// sweep's bursts that writes, which follows the scans of the point before,
-/// or for FASTER the burst before. `SUPDB_REWARM` prices it, never set for a
+/// or for FASTER and the arm beside it the burst before (`scanned_at`). `SUPDB_REWARM` prices it, never set for a
 /// row: `none`, or the places to read through at, comma-separated, of
 /// `mixes`, `scrambled` and `lag`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11805,8 +11883,14 @@ mod tests {
         one.bound_start_bytes = Some(1 << 20);
         one.start_process_bytes = Some(12 << 20);
         one.bound_room_above = Some(13 << 30);
+        one.malloc_heaps = malloc_heaps();
         let ms = pass_measurements(5_000, "supdb", Guarantee::Durable, &one);
-        for q in ["group_bytes", "process_bytes", "room_above_bytes"] {
+        for q in [
+            "group_bytes",
+            "process_bytes",
+            "room_above_bytes",
+            MALLOC_HEAPS,
+        ] {
             let m = ms
                 .iter()
                 .find(|m| m.workload == AUDIT_WORKLOAD && m.quantity == q)
@@ -12327,12 +12411,14 @@ mod tests {
             "block_cache_bytes",
             "store_to_bound",
             "ops_div",
+            MALLOC_HEAPS,
             "load_stall_us",
             "shuffled_stall_us",
             "write_buffer_bytes",
             "memtable_entries",
             "load_seal_in_flight",
             "shuffled_merge_in_flight",
+            "shuffled_settle_us",
             "load_running_compactions",
             "shuffled_running_flushes",
             "load_pending_compaction_bytes",
@@ -13100,41 +13186,56 @@ mod tests {
         let size = 5_000u64;
         let mut e = Recording::loaded(size, &KeyMap::numbered(), None);
         let mut counting = Counting::new(None, Path::new("."), None).unwrap();
-        let (mut scans, mut bursts) = (Vec::new(), Vec::new());
-        lag_sweep(
-            &mut e,
-            "recording",
-            Path::new("."),
-            size,
-            10,
-            size - plan.scan_len as u64,
-            &plan,
-            &payload,
-            &mut counting,
-            &mut scans,
-            &mut bursts,
-            false,
-            &mut Wrote::new(size, &payload),
-        )
-        .unwrap();
-        // The keys written by the time of each point's scans, and how many.
-        let mut written = std::collections::BTreeSet::new();
-        let (mut updates, mut points) = (0, Vec::new());
-        for ev in &e.events {
-            match ev {
-                Ev::Batch(keys) => {
-                    updates += keys.len();
-                    written.extend(keys.iter().copied());
+        // The arm beside FASTER scans behind the last burst alone.
+        let every = vec![(0, 0), (50, 50), (500, 500), (5_000, 5_000)];
+        for (arm, at, scanned) in [
+            ("supdb", every.clone(), &LAG_PCT[..]),
+            ("supdb-nosync", every, &LAG_PCT[..]),
+            ("supdb-heldpartinplace", vec![(5_000, 5_000)], &[100][..]),
+        ] {
+            e.events.clear();
+            let (mut scans, mut bursts) = (Vec::new(), Vec::new());
+            lag_sweep(
+                &mut e,
+                arm,
+                Path::new("."),
+                size,
+                10,
+                size - plan.scan_len as u64,
+                &plan,
+                &payload,
+                &mut counting,
+                &mut scans,
+                &mut bursts,
+                false,
+                &mut Wrote::new(size, &payload),
+            )
+            .unwrap();
+            // The keys written by the time of each point's scans, and how
+            // many.
+            let mut written = std::collections::BTreeSet::new();
+            let (mut updates, mut points) = (0, Vec::new());
+            for ev in &e.events {
+                match ev {
+                    Ev::Batch(keys) => {
+                        updates += keys.len();
+                        written.extend(keys.iter().copied());
+                    }
+                    _ => points.push((written.len(), updates)),
                 }
-                _ => points.push((written.len(), updates)),
             }
+            points.dedup();
+            assert_eq!(points, at, "{arm}");
+            assert!(written.iter().all(|&k| k < size));
+            let named: Vec<u64> = scans.iter().map(|(p, _)| *p).collect();
+            assert_eq!(named, scanned, "{arm}");
+            let named: Vec<u64> = bursts.iter().map(|(p, _)| *p).collect();
+            assert_eq!(
+                named,
+                LAG_PCT[1..],
+                "{arm}: the drained point writes nothing"
+            );
         }
-        points.dedup();
-        assert_eq!(points, [(0, 0), (50, 50), (500, 500), (5_000, 5_000)]);
-        assert!(written.iter().all(|&k| k < size));
-        let named: Vec<u64> = scans.iter().map(|(p, _)| *p).collect();
-        assert_eq!(named, LAG_PCT);
-        assert_eq!(bursts.len(), 3, "the drained point writes nothing");
     }
 
     /// Every pass that writes over a loaded store, over an engine that
@@ -14628,6 +14729,7 @@ mod tests {
                         device: None,
                         commits: Hist::new(),
                         stall_us: None,
+                        left: Vec::new(),
                     };
                     Ok((Box::new(rewriting(0, false)) as Box<dyn Engine>, got))
                 });
@@ -15288,7 +15390,7 @@ mod tests {
         let payload = Payload::new(plan.value_size, plan.compress, 0xE1);
         plan.passes = Passes::parse("load,mixes,scan-mixed,mixes-scrambled,lag").unwrap();
         #[allow(unused_mut)]
-        let mut arms = vec!["supdb", "lmdb-nosync-writemap"];
+        let mut arms = vec!["supdb", "supdb-heldpartinplace", "lmdb-nosync-writemap"];
         #[cfg(faster)]
         arms.push("faster");
         for arm in arms {
@@ -15543,6 +15645,48 @@ mod tests {
                 Ok(())
             })
             .map(Some)
+        }
+    }
+
+    /// What a load leaves running is read before the suite waits for it, by
+    /// the two loads alike: of an engine whose merge ends only when it is
+    /// settled. The shuffled load, which settles the store for the pass after
+    /// it, says how long that took; the ordered load leaves the store as it
+    /// stands. Over several loads each of them is the most of any.
+    #[test]
+    fn what_a_load_leaves_running_is_read_before_it_is_waited_for() {
+        let plan = Plan::new(Scale::Quick, vec![], GROWING_KEYS, 4);
+        let payload = Payload::new(plan.value_size, plan.compress, 0xE4);
+        let counting = Counting::new(None, Path::new("."), None).unwrap();
+        let of = |left: &[(String, u64)], name: &str| {
+            let found = left.iter().find(|(n, _)| n == name);
+            found.map(|(_, x)| *x)
+        };
+        let size = GROWING_KEYS;
+        let mut e = growing(|_, _| (0, 0));
+        let got = ordered_load(&mut e, "growing", size, &plan, &payload, &counting).unwrap();
+        assert_eq!(of(&got.left, "merge_in_flight"), Some(1), "ordered");
+        assert_eq!(of(&got.left, SETTLE_US), None, "nothing waited for it");
+        assert!(e.merging, "the ordered load's store is left as it stands");
+        let mut e = growing(|_, _| (0, 0));
+        let got = shuffled_load(&mut e, "growing", size, &plan, &payload, &counting).unwrap();
+        assert_eq!(of(&got.left, "merge_in_flight"), Some(1), "shuffled");
+        assert!(of(&got.left, SETTLE_US).is_some());
+        assert!(!e.merging, "and then it was waited for");
+
+        let load = |left: &[(&str, u64)]| Loaded {
+            loads: 1,
+            secs: 1.0,
+            device: None,
+            commits: Hist::new(),
+            stall_us: None,
+            left: left.iter().map(|(n, x)| (n.to_string(), *x)).collect(),
+        };
+        let all = load(&[("a", 1), ("b", 0)]).then(load(&[("a", 0), ("b", 7), ("c", 2)]));
+        let all = all.then(load(&[("b", 3)]));
+        assert_eq!((all.loads, all.secs), (3, 3.0));
+        for (name, most) in [("a", 1), ("b", 7), ("c", 2)] {
+            assert_eq!(of(&all.left, name), Some(most), "{name}");
         }
     }
 
@@ -16034,7 +16178,7 @@ mod tests {
             }
         );
         assert!(!less.mixes_threaded && less.threads_held);
-        assert!(less.threaded_runs("supdb-heldinplace") && !less.threaded_runs("supdb"));
+        assert!(less.threaded_runs("supdb-heldpartinplace") && !less.threaded_runs("supdb"));
         let on = Passes::all().on();
         assert_eq!(
             less.on(),
@@ -16067,7 +16211,7 @@ mod tests {
         // named they run for every arm.
         assert!(Passes::all().threads_held && !Passes::paired().threads_held);
         for (arm, in_a_row) in [
-            ("supdb-heldinplace", true),
+            ("supdb-heldpartinplace", true),
             ("supdb-heldnoframes", true),
             ("supdb", false),
             ("supdb-ingest", false),

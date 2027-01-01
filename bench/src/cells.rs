@@ -22,14 +22,15 @@ use std::path::Path;
 /// A guarantee's own engine arm, the first of these a comparison has at a
 /// rung: the default where it is durable, and the default with its sync
 /// moved where commits are buffered, or `supdb-ingest` in a row without it.
-/// Beside FASTER it is the arm that writes a record at a time, as FASTER does:
-/// the arms that commit a batch whole, which stood there in rows of before,
-/// promise more than FASTER and are counted against it nowhere.
-pub const OWN: [&str; 5] = [
+/// Beside FASTER it is the arm that writes a record at a time, as FASTER does,
+/// and joins the merges its loads leave inside their clock, as the default's
+/// do: the arms that commit a batch whole, which stood there in rows of
+/// before, promise more than FASTER, and `supdb-heldinplace` stops a load's
+/// clock with a merge running, so both are counted against it nowhere.
+pub const OWN: [&str; 4] = [
     "supdb",
     "supdb-nosync",
     "supdb-ingest",
-    "supdb-heldinplace",
     "supdb-heldpartinplace",
 ];
 
@@ -232,11 +233,14 @@ pub(crate) fn base(quantity: &str) -> &str {
 /// number of updates on every arm, and of another number of reads, so of
 /// that pass the bytes the device wrote an update are a cell, and the times
 /// and the bytes read an operation are not. The rate offered is none
-/// either.
+/// either. Nor is the first read after an open: the two are one event, and
+/// an engine that reads its files at the open answers that read from memory,
+/// so a cell of each would count the event for it once and against it once.
 pub fn diagnostic(paced: bool, workload: &str, quantity: &str) -> bool {
     let of_its_reads = is_time(quantity) || base(quantity) == READ_AMPLIFICATION;
     if (paced && crate::run::is_beside_unpaced(workload) && of_its_reads)
         || (crate::run::is_beside_paced(workload) && quantity == "updates_per_s")
+        || quantity.ends_with("first_read_us")
     {
         return true;
     }
@@ -512,9 +516,21 @@ pub fn stands_for_engine(row: &Row, comparator: &str) -> bool {
         && !crate::engines::prices_rocksdb(comparator)
 }
 
+/// Whether an arm of RocksDB's in a row under a memory limit had one
+/// allocator heap in every pass (`engines::heaps`), by the count its passes
+/// left. True of a row under none.
+fn one_heap(row: &Row, arm: &str) -> bool {
+    let mut of = (row.measurements.iter())
+        .filter(|m| m.arm == arm && m.quantity == crate::run::MALLOC_HEAPS)
+        .flat_map(|m| &m.samples)
+        .peekable();
+    row.machine.mem_limit_bytes.is_none() || of.peek().is_some() && of.all(|n| *n == 1.0)
+}
+
 /// The guarantees in which a row's cells against RocksDB are in no count,
 /// each with why: it holds arms of RocksDB there and not the one that stands
-/// for it.
+/// for it, or that one ran under a memory limit with the heaps an allocator
+/// gives every thread (`one_heap`).
 pub fn rocksdb_unstood(row: &Row) -> Vec<(Guarantee, String)> {
     let guarantees = [Guarantee::Durable, Guarantee::Buffered];
     guarantees
@@ -526,11 +542,15 @@ pub fn rocksdb_unstood(row: &Row) -> Vec<(Guarantee, String)> {
                 .map(|m| m.arm.as_str())
                 .filter(|a| a.starts_with("rocksdb"))
                 .collect();
-            let other = of.first().filter(|_| !of.contains(stands))?;
-            let why = format!(
-                "{} holds {other} and not {stands}, which stands for RocksDB",
-                row.file_name()
-            );
+            let file = row.file_name();
+            let why = if !of.contains(stands) {
+                let other = of.first()?;
+                format!("{file} holds {other} and not {stands}, which stands for RocksDB")
+            } else if !one_heap(row, stands) {
+                format!("{file} ran {stands} under a memory limit without one heap (ARMS.md)")
+            } else {
+                return None;
+            };
             Some((g, why))
         })
         .collect()
@@ -1569,12 +1589,29 @@ mod tests {
             at(nosync.0, Buffered, &[9.0; 3]),
             at(nosync.1, Buffered, &[1.0; 3]),
         ];
-        let mut limited = keeping(&ms);
-        limited.machine.mem_limit_bytes = Some(1 << 30);
+        // Under a limit an arm of RocksDB's says it had one heap, in every
+        // pass of it.
+        let limited = |heaps: &'static [f64]| {
+            let of = [(flushes, Durable), (nosync.1, Buffered)];
+            let (audit, n) = (crate::run::AUDIT_WORKLOAD, crate::run::MALLOC_HEAPS);
+            let heaps = of.map(|(a, g)| (a, g, audit, n, 10_000, heaps));
+            let mut r = keeping(&[&ms[..], &heaps].concat());
+            r.machine.mem_limit_bytes = Some(1 << 30);
+            r
+        };
+        let without = [&[][..], &[1.0, 2.0, 1.0]].map(|h| rocksdb_unstood(&limited(h)));
+        for of in &without {
+            assert_eq!(
+                of.iter().map(|w| w.0).collect::<Vec<_>>(),
+                [Durable, Buffered]
+            );
+            let why = "ran rocksdb-tuned under a memory limit without one heap";
+            assert!(of[0].1.contains(why), "{of:?}");
+        }
         let of = [
             (keeping(&ms), true),
             (row("20270101T000000Z", &ms), false),
-            (limited, false),
+            (limited(&[1.0; 3]), false),
         ];
         for (r, keeps_stands) in of {
             let cells = of_row("c", &r, &[]).0;
@@ -1795,6 +1832,8 @@ mod tests {
             "read_us_per_io_3t",
             "a_quantity_nobody_named",
             "ops",
+            "first_read_us",
+            "cold_open_noverify_first_read_us",
         ] {
             assert!(diagnostic(false, "read", q), "{q}");
         }
@@ -1808,9 +1847,7 @@ mod tests {
             "p50_us",
             "p999_us",
             "commit_p99_us",
-            "first_read_us",
             "cold_open_ms",
-            "cold_open_noverify_first_read_us",
             "held_disk_bytes_per_byte",
             "kept_disk_bytes_per_byte",
         ] {
@@ -2304,7 +2341,7 @@ mod tests {
                 &[100.0; 3],
             ),
             (
-                "supdb-heldinplace",
+                "supdb-heldpartinplace",
                 Memory,
                 "read",
                 "reads_per_s",
@@ -2487,7 +2524,7 @@ mod tests {
                     &[100.0; 3],
                 ),
                 (
-                    "supdb-heldinplace",
+                    "supdb-heldpartinplace",
                     Memory,
                     "read",
                     "reads_per_s",
@@ -2568,7 +2605,7 @@ mod tests {
                 "supdb lmdb read reads_per_s 10000 won 2.00",
                 "supdb rocksdb-tuned read reads_per_s 10000 level 1.01",
                 "supdb lmdb read reads_per_s 30000 lost 0.50",
-                "supdb-heldinplace faster read reads_per_s 10000 won 3.00",
+                "supdb-heldpartinplace faster read reads_per_s 10000 won 3.00",
                 "supdb lmdb read-cold reads_per_s 10000 unpaired 4.00",
                 "supdb lmdb ycsb-A ops_per_s 10000 mixed win 3.00",
             ]
@@ -2597,6 +2634,38 @@ mod tests {
         let (cells, gave) = of_row("c", &r, &[Durable]);
         assert_eq!(gave, [Buffered, Memory]);
         assert_eq!(cells.len(), 2);
+    }
+
+    /// Two machines may start a row in one second, and neither row hides what
+    /// the other holds, whichever the directory lists first.
+    #[test]
+    fn two_rows_of_one_second_are_both_read() {
+        let dir = std::env::temp_dir().join(format!("supdb-bench-second-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Classes enough that one of them is listed either way.
+        for cpus in 1..=12 {
+            for (sha, arm, of) in [("a", "supdb", Durable), ("b", "supdb-nosync", Buffered)] {
+                let mut r = row(
+                    "20260101T000000Z",
+                    &[(arm, of, "load", "ops_per_s", 10_000, &[1.0; 3])],
+                );
+                (r.sha, r.machine.cpus) = (format!("{sha}{cpus:06}"), cpus);
+                r.write(&dir).expect("the row is written");
+            }
+        }
+        let mut read = std::collections::BTreeMap::<String, Vec<Guarantee>>::new();
+        let latest = newest_rows(&dir, Scale::Quick, |class, row, _| {
+            let of = row.measurements[0].guarantee;
+            read.entry(class.into()).or_default().push(of);
+            Ok(vec![of])
+        });
+        assert_eq!(read.len(), 12);
+        for (class, of) in &read {
+            assert_eq!(of, &[Buffered, Durable], "{class}");
+        }
+        let latest = latest.expect("the rows read");
+        assert!(latest.values().all(|r| r.sha.starts_with('b')));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Of a class's rows the newest is read, and an older one only for a

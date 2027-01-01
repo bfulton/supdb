@@ -757,6 +757,35 @@ fn a_kill_in_the_memory_pass_is_the_memory_passes_alone() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+/// Under a limit every process of an arm of RocksDB's has one allocator heap,
+/// in its own pass and in the one that loads the store a kill ends, and the
+/// arms beside it have the heaps their threads are given.
+#[test]
+fn under_a_limit_rocksdb_has_one_heap() {
+    let _alone = alone();
+    let Some(mut args) = limited() else { return };
+    *args.last_mut().unwrap() = "supdb,rocksdb-tuned-lz4";
+    let base = scratch("heaps");
+    let (out, tmp) = (base.join("out"), base.join("tmp"));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let passes = ["--reps", "1", "--passes", "load,recover,read,read-threaded"];
+    let o = bounded(&[&args[..], &passes].concat(), &out, &tmp, &[]);
+    assert_eq!(o.status.code(), Some(0), "{}", text(&o).1);
+    let row = row_in(&out.join("passes/ooc"));
+    let heaps = |arm: &str| {
+        let of = row["measurements"].as_array().unwrap().iter();
+        let mut of = of.filter(|m| m["quantity"] == "malloc_heaps" && m["arm"] == arm);
+        let m = of
+            .next()
+            .unwrap_or_else(|| panic!("{arm} says nothing of its heaps"));
+        assert_eq!(m["workload"], "bound-start");
+        m["samples"][0].as_f64().unwrap()
+    };
+    assert_eq!(heaps("rocksdb-tuned-lz4"), 1.0);
+    assert!(heaps("supdb") > 1.0, "{}", heaps("supdb"));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 /// With no limit on the row the same kill is the machine's or somebody's, and
 /// fails the row as one of the arm's own pass does.
 #[test]

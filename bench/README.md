@@ -45,13 +45,12 @@ row from that, so a run that was cut is resumed rather than repeated;
 a bounded row with a pass the bound killed lands under `runs/killed/`
 instead, with the kill named, and the command exits 137.
 
-The rows counted here were run by the commands in their table; the two under
-a limit were each taken up twice at ten million keys. The next are taken by
-name, each whole on a machine of its own:
-`python3 scripts/final_rows.py --list` prints them. The call that takes
-one checks the machine first, starts it apart from the shell, and is the call
-that says how it stands, takes it up after a restart and reads `bench gate` at
-its end.
+The rows counted here were run by the commands in their table. They are taken by
+name, each whole on a machine of its own: `python3 scripts/final_rows.py --list`
+prints them. The call that takes one checks the machine first, a filesystem
+mounted `nobarrier` being refused, where no sync flushes the device's cache. It
+starts the row apart from the shell, and is the call that says how it stands,
+takes it up after a restart and reads `bench gate` at its end.
 
 Build from `bench/`. Its `.cargo/config.toml` compiles every engine, the
 Rust and the comparators' C and C++, to one machine level and one
@@ -145,6 +144,10 @@ With Supdb's block cache held to 256 MB, as RocksDB's is, it wins 237 of 294 dur
 
 <!-- /printed -->
 
+<!-- printed: RocksDB as each row opened it -->
+
+<!-- /printed -->
+
 <!-- printed: the comparators no row holds -->
 
 RocksDB in these rows has write buffers of 0.5 to 32 MB, sized to the store, and blocks of 4 KiB. The suite also runs RocksDB's PlainTable, LMDB's writable map where commits are not synced and RocksDB with its own write buffers of 64 MiB, its guide's blocks of 16 KiB and a cache of a third of the memory, which these rows are too old to hold. Nor do they hold the HyperClockCache, the `bytes_per_sync` and the recycled log it now opens RocksDB with. Today's settings read faster on several threads and load in random order slower ([each](ARMS.md#rocksdbs-settings)). The time of a point read on one thread holds two reads of the clock in these rows, for every engine, which brings their rates closer together than they are. The suite now times each read in a pass of its own ([how](DESIGN.md#workloads)). RocksDB in the rows in memory here writes its memory tables to files at the end of a load. One that keeps them, as nothing asks it to flush, loads and reads small stores faster, and is what the suite now counts there ([each](EVIDENCE.md#rocksdbs-settings-paired)). RocksDB in the rows under a memory limit here writes each log to a new file. Over a retired one, which the suite now has it keep there too, it loads faster, most in order ([how much](EVIDENCE.md#recycled-logs-under-a-memory-limit)). RocksDB allocates 4 MiB for its manifest and gives them back when it closes, and these rows counted them in its stored bytes: without them 6 more of those cells would be lost. FASTER in these rows had its memory on pages of 4 KiB; on the pages of 2 MiB the suite now gives it, it reads faster ([how much](ARMS.md#supdb-under-fasters-guarantee)). Its bursts of updates came with no read of the store first, which the suite now makes and which speeds FASTER's and not Supdb's ([how much](EVIDENCE.md#the-store-read-through-before-the-mixes-and-the-bursts)), and its keys were hashed in twice the steps, which reads slower ([how much](ARMS.md#faster)).
@@ -168,6 +171,10 @@ Of every cell, in memory and under a limit, Supdb loses 398 of 2,614: 146 of 1,2
 - To FASTER: while one thread reads and another updates, p99 commit latency (10 of 10), p99 read latency (9 of 10), p99.9 read latency (9 of 10 and 1 mixed), read rate (8 of 10 and 1 mixed), median read latency (7 of 10 and 1 mixed), p99.9 commit latency (6 of 6) and bytes read (4 of 4); in the shuffled load, p99 commit latency (7 of 8 and 1 mixed) and bytes read (3 of 4); in mix F, rate (6 of 10 and 2 mixed); in mix F with adjacent hot keys, rate (6 of 10 and 2 mixed).
 
 The other 155 lost cells are of kinds it loses half of or fewer.
+
+<!-- /printed -->
+
+<!-- printed: where FASTER leads -->
 
 <!-- /printed -->
 
@@ -250,6 +257,10 @@ The largest store reopened after a crash holds 3M keys. With a cold cache Supdb 
 |---|---|---|---|---|---|
 | Files after the load, 1M keys and up | 2.2x | 1.1x | 1.0x | 0.6x | 2.3x |
 | Growth of the files under a held snapshot, any size | 5.2x | 1.8x | 1.0x | not run | not run |
+
+<!-- /printed -->
+
+<!-- printed: the table of memory -->
 
 <!-- /printed -->
 

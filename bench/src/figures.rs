@@ -463,17 +463,14 @@ pub(crate) fn newest_rows(
             {
                 continue;
             }
-            let c = r.class();
-            classes
-                .entry(c.clone())
-                .or_default()
-                .push((r.utc.clone(), p));
-            match latest.get(&c) {
-                Some(have) if have.utc >= r.utc => {}
-                _ => {
-                    latest.insert(c, r);
-                }
+            // The newest in the order they are walked in below: two machines
+            // may have started a row in one second.
+            let (c, at) = (r.class(), (r.utc.clone(), p));
+            let of = classes.entry(c.clone()).or_default();
+            if of.iter().all(|have| *have < at) {
+                latest.insert(c, r);
             }
+            of.push(at);
         }
     }
     for (class, rows) in &mut classes {
@@ -2218,6 +2215,7 @@ mod tests {
     fn the_curves_order_does_not_depend_on_which_arms_this_host_builds() {
         let present: Vec<String> = [
             "faster",
+            "faster-readcache",
             "supdb-heldpartinplace",
             "supdb-heldinplace",
             "supdb",
@@ -2228,9 +2226,10 @@ mod tests {
         let order = arm_order(present.iter());
         let at = |a: &str| order.iter().position(|o| o == a).unwrap();
         assert!(
-            at("supdb") < at("supdb-heldinplace")
-                && at("supdb-heldinplace") < at("faster")
-                && at("faster") < at("supdb-heldpartinplace"),
+            at("supdb") < at("supdb-heldpartinplace")
+                && at("supdb-heldpartinplace") < at("faster")
+                && at("faster") < at("faster-readcache")
+                && at("faster-readcache") < at("supdb-heldinplace"),
             "{order:?}"
         );
         let drawn = crate::engines::drawn_order();
@@ -2709,7 +2708,10 @@ mod tests {
                 measurements.extend([m("supdb", dur, 2.0e6), m("lmdb", dur, 1.0e6)]);
             }
             if groups.contains(&mem) {
-                measurements.extend([m("supdb-heldinplace", mem, 3.0e6), m("faster", mem, 2.0e6)]);
+                measurements.extend([
+                    m("supdb-heldpartinplace", mem, 3.0e6),
+                    m("faster", mem, 2.0e6),
+                ]);
             }
             Row {
                 utc: utc.to_string(),
@@ -3028,9 +3030,12 @@ mod tests {
             arms.retain(|a| is_a_curve(a, &of));
             arms
         };
-        assert_eq!(drawn(""), ["supdb", "supdb-nosync", "supdb-heldinplace"]);
+        assert_eq!(
+            drawn(""),
+            ["supdb", "supdb-nosync", "supdb-heldpartinplace"]
+        );
         let before = drawn("supdb-nosync");
-        assert_eq!(before, ["supdb", "supdb-ingest", "supdb-heldinplace"]);
+        assert_eq!(before, ["supdb", "supdb-ingest", "supdb-heldpartinplace"]);
     }
 
     /// The memory guarantee's figures are the pair's: drawn where the held
@@ -3085,11 +3090,11 @@ mod tests {
         };
         let mem = Guarantee::Memory;
         let both = row(vec![
-            m("read", "reads_per_s", "supdb-heldinplace", mem, 3.0e6),
+            m("read", "reads_per_s", "supdb-heldpartinplace", mem, 3.0e6),
             m("read", "reads_per_s", "faster", mem, 2.0e6),
-            m("mix100-F", "ops_per_s", "supdb-heldinplace", mem, 1.0e6),
+            m("mix100-F", "ops_per_s", "supdb-heldpartinplace", mem, 1.0e6),
             m("mix100-F", "ops_per_s", "faster", mem, 2.0e6),
-            m("scan", "entries_per_s", "supdb-heldinplace", mem, 5.0e7),
+            m("scan", "entries_per_s", "supdb-heldpartinplace", mem, 5.0e7),
             m("read", "reads_per_s", "supdb", Guarantee::Durable, 2.0e6),
             m("read", "reads_per_s", "lmdb", Guarantee::Durable, 1.0e6),
         ]);
