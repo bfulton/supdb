@@ -1,3 +1,6 @@
 rocksdb-tuned-lz4 glibc 1 exit 0 16:18:05
 rocksdb-tuned-lz4 oneheap 1 exit 0 16:22:54
 rocksdb-tuned-lz4 jemalloc 1 exit 0 16:28:57
+rocksdb-tuned glibc 1 exit 0 16:41:55
+rocksdb-tuned oneheap 1 exit 0 16:51:38
+rocksdb-tuned jemalloc 1 exit 0 17:02:38

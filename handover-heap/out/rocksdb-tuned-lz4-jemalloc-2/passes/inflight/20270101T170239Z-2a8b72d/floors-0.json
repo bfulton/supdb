@@ -6,7 +6,7 @@
     "quantity": "ops_per_s",
     "unit": "chases/s",
     "samples": [
-      8869080.352839816
+      7450654.308330394
     ]
   },
   {
@@ -16,7 +16,7 @@
     "quantity": "pages_per_s",
     "unit": "pages/s",
     "samples": [
-      1321286.912807967
+      991551.4778861749
     ]
   },
   {
@@ -26,7 +26,7 @@
     "quantity": "bytes_per_s",
     "unit": "B/s",
     "samples": [
-      1599598785.3231504
+      1257453369.2090127
     ]
   },
   {
@@ -36,7 +36,7 @@
     "quantity": "p50_us",
     "unit": "us",
     "samples": [
-      47.085
+      56.086
     ]
   },
   {
@@ -46,7 +46,7 @@
     "quantity": "p99_us",
     "unit": "us",
     "samples": [
-      115.53200000000001
+      234.298
     ]
   },
   {
@@ -56,7 +56,7 @@
     "quantity": "p50_us",
     "unit": "us",
     "samples": [
-      43.092
+      52.396
     ]
   },
   {
@@ -66,7 +66,7 @@
     "quantity": "p99_us",
     "unit": "us",
     "samples": [
-      91.394
+      178.047
     ]
   },
   {
@@ -76,7 +76,7 @@
     "quantity": "ops_per_s",
     "unit": "ops/s",
     "samples": [
-      1695501.2654543244
+      1583336.5356314767
     ]
   }
 ]

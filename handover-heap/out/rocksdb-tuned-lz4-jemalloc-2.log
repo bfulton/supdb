@@ -1,0 +1,8 @@
+bench: supdb 2a8b72d9a47507a7fbb486a86dfc9b4b67384e27 with features: none
+bench: bound 1073741824 bytes in group /sys/fs/cgroup/memory/process_api/01a2d1e8-e797-754c-af7e-b18db7384e04/claude-code-bash/supdb-bench-16665
+bench: each pass in a group of its own with the bound on it, this process in none
+bench run: scale ooc on Intel(R) Xeon(R) Processor @ 2.60GHz (1 reps, rungs 10000000, arms rocksdb-tuned-lz4, bound 1073741824 bytes, ops divided by 10)
+bench run: up to 10000000 keys, 1.2 GB of records; 3.6 GB of disk, of 44.7 GB free; about 8 minutes of timed passes, and more for the stores past memory; --top N stops it lower; the run takes longer than its timed passes, by what is done between them
+      1s  floors rep 0 (warmup)  wal    1674258 ops/s  mmap     1.60 GB/s  chase   8365373/s  page  0.95 us  seek p50      49 p99     167 us x1.00  again p50      50 p99     123 us x1.00
+      2s  floors rep 1  wal    1583337 ops/s  mmap     1.26 GB/s  chase   7450654/s  page  1.01 us  seek p50      56 p99     234 us x1.00  again p50      52 p99     178 us x1.00
+      2s  the scan floor's file stays for the seek floors, 1.2 GB
