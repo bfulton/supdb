@@ -1,0 +1,12 @@
+bench: supdb 2a8b72d9a47507a7fbb486a86dfc9b4b67384e27-dirty with features: none
+bench: bound 1342177280 bytes in group /sys/fs/cgroup/memory/process_api/01a2d1e8-f589-7143-add0-70fbf13c78cf/claude-code-bash/supdb-bench-30604
+bench: each pass in a group of its own with the bound on it, this process in none
+bench run: scale ooc on Intel(R) Xeon(R) Processor @ 2.10GHz (1 reps, rungs 10000000, arms faster, bound 1342177280 bytes, ops divided by 10, ids for keys)
+bench run: up to 10000000 keys, 1.2 GB of records; 3.6 GB of disk, of 52.4 GB free; about 8 minutes of timed passes; the run takes longer than its timed passes, by what is done between them
+      0s  floors rep 0 (warmup)  wal    1902348 ops/s  mmap     1.76 GB/s  chase   7572577/s  page  0.82 us  seek p50      29 p99     121 us x1.00  again p50      43 p99     183 us x1.00
+      1s  floors rep 1  wal    2438279 ops/s  mmap     1.87 GB/s  chase   7431440/s  page  1.09 us  seek p50      35 p99     123 us x1.00  again p50      37 p99     161 us x1.00
+      1s  the scan floor's file stays for the seek floors, 1.2 GB
+    257s  size  10000000  rep 1  faster          load    2328534 ops/s  read      60552/s  3t     125794/s  scan         NaN/s  3t           0/s  mix100-A    147238/s  prime  1.20 us/pg  rss 0.03 GB  counts load ok (32768B/0mf/0rf), read_1t ok (315573248B/0mf/0rf), read-latency ok (316036608B/0mf/0rf), read_2t ok (631159296B/0mf/0rf), read_3t ok (947457024B/0mf/0rf), mix100-C ok (100528128B/0mf/0rf), mix100-B ok (59642880B/0mf/0rf), mix100-A ok (22887424B/0mf/0rf), mix100-F ok (38704640B/0mf/0rf), mix100-D ok (49258496B/0mf/0rf), mix100s-C ok (53506560B/0mf/0rf), mix100s-B ok (37649408B/0mf/0rf), mix100s-A ok (17878528B/0mf/0rf), mix100s-F ok (34359296B/0mf/0rf), mix100s-D ok (4924928B/0mf/0rf), load-shuffled ok (8192B/0mf/0rf), lag-burst_upd1pct ok (0B/0mf/0rf), lag-burst_upd10pct ok (0B/0mf/0rf), lag-burst_upd100pct ok (0B/0mf/0rf), beside-rewrite ok (5868544B/0mf/0rf), beside-10k ok (8551936B/0mf/0rf), beside-30k ok (10442752B/0mf/0rf), beside-100k ok (22127104B/0mf/0rf)
+    257s  size  10000000  rep 1  floors  seek p50      26 p99      98 us x1.00  again p50      34 p99     100 us x1.00
+    257s  banked rungs through 10000000 to /tmp/trycmp/out/more0-1/passes/ooc/20270101T154601Z-2a8b72d.json
+/tmp/trycmp/out/more0-1/passes/ooc/20270101T154601Z-2a8b72d.json
