@@ -186,16 +186,22 @@ each thread a heap of its own and gives back little of what is freed in one, so
 blocks that RocksDB reads on one thread and drops on another stay the process's,
 past the budget of the block cache, and the kernel's cache of its files goes
 without the room. Over the default, at ten million keys under 1 GiB and, over
-random ids, under 1.25 GiB, one heap has `rocksdb-tuned-lz4` read points at
-1.2x, 2.7x-3.8x and 3.4x-4.5x on one, two and three threads, scan at 2.3x-4.6x,
-run the mixes at 1.2x-4.3x and load at 0.9x-1.5x, and it is ahead of jemalloc in
-most of them (`bench run --scale ooc --bound 1342177280 --keys ids --arms
-rocksdb-tuned-lz4 --top 10000000 --bottom 10000000 --reps 1 --passes
+random ids, under 1.25 GiB, two rounds on a machine each, one heap has
+`rocksdb-tuned-lz4` read points at 1.1x on one thread and 2.8x-4.0x on two and
+three, scan at 2.5x-4.0x, run the mixes at 1.3x-4.2x and load at 1.0x-1.2x; and
+`rocksdb-tuned`, uncompressed, read at 1.1x and 1.7x-2.2x, scan at 1.5x-1.9x,
+run the mixes at 1.0x-1.8x and load at 0.9x-1.1x. Over the suite built with
+jemalloc it is level in the loads with LZ4 and ahead on average in the rest
+(0.9x-2.2x). Uncompressed it reads at 1.2x-1.4x and scans at 1.1x-1.5x, and runs
+the mixes at 1.1x on average under 1.25 GiB and 0.9x under 1 GiB (`bench run
+--scale ooc --bound 1342177280 --keys ids --arms ARM --top 10000000 --bottom
+10000000 --reps 1 --passes
 load,read,read-threaded,scan,scan-threaded,mixes,mixes-scrambled`, and `--bound
-1073741824 --keys numbered`, with `MALLOC_ARENA_MAX=1` and without it in turn, at
-`2a8b72d9a`). Without it `rocksdb-tuned-lz4` is killed within 105 seconds in each
-of six runs of the long pass of uniform updates over ten million keys under 276
-MiB (the rows of `bench long --workloads updates-uniform --quarter` at
+1073741824 --keys numbered`, by the one build with `MALLOC_ARENA_MAX=1` and
+without it, and by one with `--features rocksdb-jemalloc`, in turn, at
+`2a8b72d9a`). Without it `rocksdb-tuned-lz4` is killed within 105 seconds in
+each of six runs of the long pass of uniform updates over ten million keys under
+276 MiB (the rows of `bench long --workloads updates-uniform --quarter` at
 `15b5e3a39` and at `6bee8d8a1`), and with it ends three of three there. A pass
 under a limit records the heaps it ended with (`malloc_heaps`), and a row under
 a limit that gave RocksDB more than one counts for no cell of RocksDB's.

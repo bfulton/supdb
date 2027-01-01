@@ -126,8 +126,9 @@ the open, and refuses a newer one by its version.
 - Under `SyncPolicy::Explicit`, in a store in the clear on more than one
   processor, a process that is killed can lose the last commits of an ordered
   load that no `sync` had covered, as it can those of any other load: whole
-  commits from the end, at most `Options::wal_hold_bytes` of them. 0.1.0's
-  ordered loads lost none to a kill.
+  commits from the end, at most `Options::wal_hold_bytes` of them where no
+  earlier write was still held in memory as the load began. Under 0.1.0 such a
+  load lost none.
 - Where a memory limit leaves no room for both a store's records and the copies
   of them that the block cache keeps for scans, the copies take the records'
   place sooner after point reads: once the writes outnumber the point reads the
