@@ -1,0 +1,39 @@
+
+quantity                           supdb-010-nosync supdb-020-nosync      B/A B above A   sign p
+beside-100k commit_p999_us             1551.5230      932.7435   0.601x     0/6      0.031  *
+beside-100k commit_p99_us               921.5990      868.3510   0.942x     3/6      1.000
+beside-100k commits                     100.0000      100.0000   1.000x     0/0      1.000
+beside-100k ops                     2517617.0000  2530053.5000   1.005x     3/6      1.000
+beside-100k p50_us                        0.3090        0.3070   0.994x     2/5      1.000
+beside-100k p999_us                       2.8710        2.8710   1.000x     2/6      0.688
+beside-100k p99_us                        0.7450        0.7410   0.995x     3/6      1.000
+beside-100k reads                   2417617.0000  2430053.5000   1.005x     3/6      1.000
+beside-100k reads_per_s             2417544.9097  2430046.0671   1.005x     3/6      1.000
+beside-100k secs                          1.0001        1.0001   1.000x     3/6      1.000
+beside-100k updates_per_s             99990.6003    99990.3699   1.000x     3/6      1.000
+beside-10k commit_p999_us               637.7560      679.2095   1.065x     4/6      0.688
+beside-10k commit_p99_us                637.7560      679.2095   1.065x     4/6      0.688
+beside-10k commits                        5.0000        5.0000   1.000x     0/0      1.000
+beside-10k ops                      1266626.0000  1269990.0000   1.003x     4/6      0.688
+beside-10k p50_us                         0.2950        0.2960   1.003x     3/5      1.000
+beside-10k p999_us                        3.0790        3.0550   0.992x     2/6      0.688
+beside-10k p99_us                         0.7210        0.7150   0.992x     1/5      0.375
+beside-10k reads                    1261626.0000  1264990.0000   1.003x     4/6      0.688
+beside-10k reads_per_s              2523056.5332  2529553.7744   1.003x     4/6      0.688
+beside-10k secs                           0.5001        0.5001   1.000x     4/6      0.688
+beside-10k updates_per_s               9997.5605     9997.2591   1.000x     2/6      0.688
+beside-30k commit_p999_us               512.2195      551.0595   1.076x     4/6      0.688
+beside-30k commit_p99_us                512.2195      551.0595   1.076x     4/6      0.688
+beside-30k commits                       15.0000       15.0000   1.000x     0/0      1.000
+beside-30k ops                      1255733.5000  1272603.0000   1.013x     6/6      0.031
+beside-30k p50_us                         0.3020        0.3000   0.993x     1/6      0.219
+beside-30k p999_us                        2.0430        1.8430   0.902x     1/6      0.219
+beside-30k p99_us                         0.7250        0.7170   0.989x     0/6      0.031  *
+beside-30k reads                    1240733.5000  1257603.0000   1.014x     6/6      0.031  *
+beside-30k reads_per_s              2481522.8312  2515151.6256   1.014x     6/6      0.031  *
+beside-30k secs                           0.5001        0.5001   1.000x     3/6      1.000
+beside-30k updates_per_s              29993.0577    29992.9814   1.000x     3/6      1.000
+prime us_per_page                         0.7207        0.7237   1.004x     4/6      0.688
+
+34 quantities: 10 are the pass's own records, and of the rest 4 are marked *, where a coin marks about 0.8; 0 marked **, which holds for the table as a whole (Holm)
+6 pairs can mark nothing **, every pair one way or not: 24 quantities want 10

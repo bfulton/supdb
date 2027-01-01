@@ -1,0 +1,62 @@
+
+quantity                               supdb-010     supdb-020      B/A B above A   sign p
+bound-start load_merge_in_flight          0.0000        0.0000     NaNx     0/0      1.000
+bound-start load_seal_in_flight           0.0000        0.0000     NaNx     0/0      1.000
+bound-start memtable_entries              0.0000        0.0000     NaNx     0/0      1.000
+bound-start read_merge_in_flight          0.0000        0.0000     NaNx     0/0      1.000
+bound-start read_seal_in_flight           0.0000        0.0000     NaNx     0/0      1.000
+bound-start shuffled_merge_in_flight        0.0000        0.0000     NaNx     0/0      1.000
+bound-start shuffled_seal_in_flight        0.0000        0.0000     NaNx     0/0      1.000
+lag-burst cpu_us_per_op_upd100pct         2.4553        2.6807   1.092x     8/8      0.008  *
+lag-burst cpu_us_per_op_upd10pct          2.1538        1.9681   0.914x     0/8      0.008  *
+lag-burst cpu_us_per_op_upd1pct           1.3415        1.4405   1.074x     7/8      0.070
+lag-burst ops_upd100pct             2700000.0000  2700000.0000   1.000x     0/0      1.000
+lag-burst ops_upd10pct               270000.0000   270000.0000   1.000x     0/0      1.000
+lag-burst ops_upd1pct                 30000.0000    30000.0000   1.000x     0/0      1.000
+lag-burst secs_upd100pct                  3.1827        3.1792   0.999x     5/8      0.727
+lag-burst secs_upd10pct                   0.3206        0.2994   0.934x     0/8      0.008
+lag-burst secs_upd1pct                    0.0274        0.0316   1.154x     8/8      0.008
+load bytes_on_disk_per_byte               1.3085        1.2653   0.967x     0/8      0.008  *
+load commit_p99_us                      858.1110      876.5430   1.021x     4/8      1.000
+load commits                           3000.0000     3000.0000   1.000x     0/0      1.000
+load cpu_us_per_op                        0.3941        0.3764   0.955x     0/8      0.008  *
+load device_bytes_per_byte                1.3825        1.3399   0.969x     0/8      0.008  *
+load fs_bytes_per_byte                    0.0740        0.0114   0.154x     0/8      0.008  *
+load handed_bytes_per_byte                1.3085        1.3285   1.015x     8/8      0.008  *
+load ops                            3000000.0000  3000000.0000   1.000x     0/0      1.000
+load ops_per_s                      1888825.4944  1925131.4832   1.019x     6/8      0.289
+load secs                                 1.5887        1.5584   0.981x     2/8      0.289
+load-shuffled commit_p99_us            2580.4790     2416.6390   0.937x     2/8      0.289
+load-shuffled commits                  3000.0000     3000.0000   1.000x     0/0      1.000
+load-shuffled cpu_us_per_op               1.8093        1.6634   0.919x     0/8      0.008  *
+load-shuffled device_bytes_per_byte        5.3435        5.4275   1.016x     8/8      0.008  *
+load-shuffled ops                   3000000.0000  3000000.0000   1.000x     0/0      1.000
+load-shuffled ops_per_s              769896.2498   860924.2913   1.118x     8/8      0.008  *
+load-shuffled secs                        3.8966        3.4846   0.894x     0/8      0.008
+prime us_per_page                         0.7435        0.7334   0.987x     2/8      0.289
+scan-lag cpu_us_per_op_upd0pct            2.1250        2.0291   0.955x     1/8      0.070
+scan-lag cpu_us_per_op_upd100pct          8.9156        9.7062   1.089x     6/8      0.289
+scan-lag cpu_us_per_op_upd10pct           3.5951        3.5963   1.000x     4/8      1.000
+scan-lag cpu_us_per_op_upd1pct            3.1674        2.6812   0.847x     0/8      0.008  *
+scan-lag entries_per_s_upd0pct     47380933.5730 49375007.2351   1.042x     7/8      0.070
+scan-lag entries_per_s_upd100pct   37689021.4446 35305869.4904   0.937x     3/8      0.727
+scan-lag entries_per_s_upd10pct    31808548.7767 32237747.5536   1.013x     5/8      0.727
+scan-lag entries_per_s_upd1pct     33228638.1646 39422371.1580   1.186x     8/8      0.008  *
+scan-lag ops_upd0pct                  47381.5000    49375.5000   1.042x     7/8      0.070
+scan-lag ops_upd100pct                37689.5000    35587.0000   0.944x     3/8      0.727
+scan-lag ops_upd10pct                 31809.0000    32241.5000   1.014x     5/8      0.727
+scan-lag ops_upd1pct                  33229.5000    39423.0000   1.186x     8/8      0.008
+scan-lag secs_upd0pct                     0.1000        0.1000   1.000x     3/8      0.727
+scan-lag secs_upd100pct                   0.1000        0.1000   1.000x     4/8      1.000
+scan-lag secs_upd10pct                    0.1000        0.1000   1.000x     4/8      1.000
+scan-lag secs_upd1pct                     0.1000        0.1000   1.000x     3/8      0.727
+scan-lag updates_per_s_upd100pct     848377.8784   849283.8363   1.001x     3/8      0.727
+scan-lag updates_per_s_upd10pct      842329.8975   901950.5945   1.071x     8/8      0.008  *
+scan-lag updates_per_s_upd1pct      1096694.8469   950610.8028   0.867x     0/8      0.008  *
+scan-lag weighted_ms_upd100pct         3349.6054     3359.3712   1.003x     5/8      0.727
+scan-lag weighted_ms_upd10pct           514.2999      486.3847   0.946x     2/8      0.289
+scan-lag weighted_ms_upd1pct            206.9694      183.2699   0.885x     1/8      0.070
+scan-lag weighted_ms_updall            4065.9585     4024.3165   0.990x     5/8      0.727
+
+57 quantities: 28 are the pass's own records, and of the rest 14 are marked *, where a coin marks about 0.2; 0 marked **, which holds for the table as a whole (Holm)
+8 pairs can mark nothing **, every pair one way or not: 29 quantities want 11

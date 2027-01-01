@@ -1,0 +1,30 @@
+pair.sh: sitting 1, supdb-010-nosync,supdb-020-nosync, 21:45:46
+pair.sh: sitting 2, supdb-020-nosync,supdb-010-nosync, 21:47:32
+pair.sh: done 21:49:21; tables in /tmp/pairx/paced/mixabsent-020-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-15b5e3a39-nosync, 21:49:21
+pair.sh: sitting 2, supdb-15b5e3a39-nosync,supdb-010-nosync, 21:51:13
+pair.sh: done 21:53:07; tables in /tmp/pairx/paced/mixabsent-15b5e3a39-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-60ed0fcf4-nosync, 21:53:07
+pair.sh: sitting 2, supdb-60ed0fcf4-nosync,supdb-010-nosync, 21:54:54
+pair.sh: done 21:56:42; tables in /tmp/pairx/paced/mixabsent-60ed0fcf4-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-7e479bd4b-nosync, 21:56:42
+pair.sh: sitting 2, supdb-7e479bd4b-nosync,supdb-010-nosync, 21:58:28
+pair.sh: done 22:00:11; tables in /tmp/pairx/paced/mixabsent-7e479bd4b-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-020-nosync, 22:00:11
+pair.sh: sitting 2, supdb-020-nosync,supdb-010-nosync, 22:00:42
+pair.sh: done 22:01:13; tables in /tmp/pairx/paced/paced-100000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-020-nosync, 22:01:13
+pair.sh: sitting 2, supdb-020-nosync,supdb-010-nosync, 22:02:14
+pair.sh: done 22:03:15; tables in /tmp/pairx/paced/paced-1000000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-020-nosync, 22:03:15
+pair.sh: sitting 2, supdb-020-nosync,supdb-010-nosync, 22:05:34
+pair.sh: done 22:07:55; tables in /tmp/pairx/paced/paced-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010,supdb-020, 22:07:55
+pair.sh: sitting 2, supdb-020,supdb-010, 22:09:06
+pair.sh: done 22:10:16; tables in /tmp/pairx/paced/paced-sync-1000000-{1,2}.out
+pair.sh: sitting 1, supdb-010,supdb-020, 22:10:16
+pair.sh: sitting 2, supdb-020,supdb-010, 22:14:23
+pair.sh: done 22:18:35; tables in /tmp/pairx/paced/loadafter-lag-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010,supdb-020, 22:18:36
+pair.sh: sitting 2, supdb-020,supdb-010, 22:21:52
+pair.sh: done 22:25:13; tables in /tmp/pairx/paced/loadafter-beside-3000000-{1,2}.out

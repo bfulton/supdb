@@ -1,0 +1,42 @@
+
+quantity                               supdb-020     supdb-010      B/A B above A   sign p
+beside-rewrite commit_p999_us         14319.6150     9568.2550   0.668x     2/8      0.289
+beside-rewrite commit_p99_us           4325.3750     2711.5510   0.627x     0/8      0.008  *
+beside-rewrite commits                 3000.0000     3000.0000   1.000x     0/0      1.000
+beside-rewrite device_bytes_per_byte        5.8879        5.1377   0.873x     0/8      0.008  *
+beside-rewrite ops                  7188649.0000  6739455.0000   0.938x     0/8      0.008
+beside-rewrite p50_us                     0.5020        0.5330   1.062x     6/8      0.289
+beside-rewrite p999_us                   13.7910       13.5990   0.986x     4/8      1.000
+beside-rewrite p99_us                     1.1150        1.1870   1.065x     6/8      0.289
+beside-rewrite reads                4188649.0000  3739455.0000   0.893x     0/8      0.008  *
+beside-rewrite reads_per_s          1577272.5021  1497549.8971   0.949x     3/8      0.727
+beside-rewrite secs                       2.6978        2.5350   0.940x     0/8      0.008
+beside-rewrite updates_per_s        1112051.6355  1183438.9013   1.064x     8/8      0.008  *
+bound-start load_merge_in_flight          0.0000        0.0000     NaNx     0/0      1.000
+bound-start load_seal_in_flight           0.0000        0.0000     NaNx     0/0      1.000
+bound-start memtable_entries              0.0000        0.0000     NaNx     0/0      1.000
+bound-start read_merge_in_flight          0.0000        0.0000     NaNx     0/0      1.000
+bound-start read_seal_in_flight           0.0000        0.0000     NaNx     0/0      1.000
+bound-start shuffled_merge_in_flight        0.0000        0.0000     NaNx     0/0      1.000
+bound-start shuffled_seal_in_flight        0.0000        0.0000     NaNx     0/0      1.000
+load bytes_on_disk_per_byte               1.2653        1.3085   1.034x     8/8      0.008  *
+load commit_p99_us                      911.3590      878.5910   0.964x     3/8      0.727
+load commits                           3000.0000     3000.0000   1.000x     0/0      1.000
+load cpu_us_per_op                        0.3927        0.4038   1.028x     7/8      0.070
+load device_bytes_per_byte                1.3481        1.3916   1.032x     8/8      0.008  *
+load fs_bytes_per_byte                    0.0168        0.0831   4.956x     8/8      0.008  *
+load handed_bytes_per_byte                1.3285        1.3085   0.985x     0/8      0.008  *
+load ops                            3000000.0000  3000000.0000   1.000x     0/0      1.000
+load ops_per_s                      1875165.0112  1855896.9940   0.990x     3/8      0.727
+load secs                                 1.5999        1.6167   1.010x     5/8      0.727
+load-shuffled commit_p99_us            2662.3990     2793.4710   1.049x     6/8      0.289
+load-shuffled commits                  3000.0000     3000.0000   1.000x     0/0      1.000
+load-shuffled cpu_us_per_op               1.6876        1.7959   1.064x     7/8      0.070
+load-shuffled device_bytes_per_byte        5.4249        5.3686   0.990x     2/8      0.289
+load-shuffled ops                   3000000.0000  3000000.0000   1.000x     0/0      1.000
+load-shuffled ops_per_s              870471.2610   782075.1579   0.898x     1/8      0.070
+load-shuffled secs                        3.4465        3.8360   1.113x     7/8      0.070
+prime us_per_page                         0.7328        0.7316   0.998x     4/8      1.000
+
+37 quantities: 17 are the pass's own records, and of the rest 8 are marked *, where a coin marks about 0.2; 0 marked **, which holds for the table as a whole (Holm)
+8 pairs can mark nothing **, every pair one way or not: 20 quantities want 10
