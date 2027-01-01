@@ -1,0 +1,30 @@
+
+quantity                           supdb-020-nosync supdb-010-nosync      B/A B above A   sign p
+prime us_per_page                         0.7235        0.7680   1.062x     4/6      0.688
+ycsb1-A cpu_us_per_op                     0.9576        1.0270   1.072x     3/6      1.000
+ycsb1-A ops                          281408.0000   261024.0000   0.928x     3/6      1.000
+ycsb1-A ops_per_s                   1125569.8842  1044015.7790   0.928x     3/6      1.000
+ycsb1-A secs                              0.2500        0.2500   1.000x     3/6      1.000
+ycsb1-B cpu_us_per_op                     0.6129        0.6847   1.117x     5/6      0.219
+ycsb1-B ops                          435040.0000   396352.0000   0.911x     1/6      0.219
+ycsb1-B ops_per_s                   1740104.7023  1585393.3981   0.911x     1/6      0.219
+ycsb1-B secs                              0.2500        0.2500   1.000x     1/6      0.219
+ycsb1-C cpu_us_per_op                     0.4728        0.5454   1.153x     4/6      0.688
+ycsb1-C ops                          528848.0000   462080.0000   0.874x     2/6      0.688
+ycsb1-C ops_per_s                   2115269.4969  1848292.6369   0.874x     2/6      0.688
+ycsb1-C secs                              0.2500        0.2500   1.000x     1/6      0.219
+ycsb1-D cpu_us_per_op                     0.5163        0.5855   1.134x     4/6      0.688
+ycsb1-D ops                          584096.0000   544944.0000   0.933x     2/6      0.688
+ycsb1-D ops_per_s                   2336321.5297  2179719.0560   0.933x     2/6      0.688
+ycsb1-D secs                              0.2500        0.2500   1.000x     2/6      0.688
+ycsb1-E cpu_us_per_op                     1.9745        2.1345   1.081x     5/6      0.219
+ycsb1-E ops                          138272.0000   128256.0000   0.928x     1/6      0.219
+ycsb1-E ops_per_s                    552975.0968   512918.7709   0.928x     1/6      0.219
+ycsb1-E secs                              0.2500        0.2500   1.000x     3/6      1.000
+ycsb1-F cpu_us_per_op                     1.3165        1.4382   1.092x     4/6      0.688
+ycsb1-F ops                          248304.0000   226720.0000   0.913x     2/6      0.688
+ycsb1-F ops_per_s                    993182.8734   906813.2292   0.913x     2/6      0.688
+ycsb1-F secs                              0.2500        0.2500   1.000x     3/6      1.000
+
+25 quantities: 13 are the pass's own records, and of the rest 0 are marked *, where a coin marks about 0.4; 0 marked **, which holds for the table as a whole (Holm)
+6 pairs can mark nothing **, every pair one way or not: 12 quantities want 9

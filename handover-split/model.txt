@@ -1,0 +1,2 @@
+model name	: Intel(R) Xeon(R) Processor @ 2.30GHz
+/dev/vda / ext4 rw,relatime,discard,nobarrier,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534 0 0

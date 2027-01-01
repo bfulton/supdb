@@ -1,0 +1,12 @@
+pair.sh: sitting 1, supdb-010-nosync,supdb-020-nosync, 20:59:21
+pair.sh: sitting 2, supdb-020-nosync,supdb-010-nosync, 21:01:30
+pair.sh: done 21:03:43; tables in /tmp/pairx/out/ycsb-020-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-15b5e3a39-nosync, 21:03:43
+pair.sh: sitting 2, supdb-15b5e3a39-nosync,supdb-010-nosync, 21:05:56
+pair.sh: done 21:08:09; tables in /tmp/pairx/out/ycsb-15b5e3a39-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-60ed0fcf4-nosync, 21:08:09
+pair.sh: sitting 2, supdb-60ed0fcf4-nosync,supdb-010-nosync, 21:10:12
+pair.sh: done 21:12:14; tables in /tmp/pairx/out/ycsb-60ed0fcf4-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-7e479bd4b-nosync, 21:12:14
+pair.sh: sitting 2, supdb-7e479bd4b-nosync,supdb-010-nosync, 21:14:21
+pair.sh: done 21:16:27; tables in /tmp/pairx/out/ycsb-7e479bd4b-3000000-{1,2}.out
