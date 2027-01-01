@@ -1,0 +1,50 @@
+
+quantity                           supdb-010-nosync supdb-15b5e3a39-nosync      B/A B above A   sign p
+beside-rewrite commit_p999_us         48758.7830     8257.5350   0.169x     0/4      0.125
+beside-rewrite commit_p99_us          13139.9670     3342.3350   0.254x     0/4      0.125
+beside-rewrite commits                 3000.0000     3000.0000   1.000x     0/0      1.000
+beside-rewrite device_bytes_per_byte        3.8251        3.9424   1.031x     3/4      0.625
+beside-rewrite ops                 21834241.5000  5106779.0000   0.234x     0/4      0.125
+beside-rewrite p50_us                     0.5770        0.5950   1.031x     3/4      0.625
+beside-rewrite p999_us                    6.3510       13.8230   2.177x     4/4      0.125
+beside-rewrite p99_us                     1.1630        1.3030   1.120x     4/4      0.125
+beside-rewrite reads               18834241.5000  2106779.0000   0.112x     0/4      0.125
+beside-rewrite reads_per_s          1444890.1412  1260121.4646   0.872x     0/4      0.125
+beside-rewrite secs                      13.0736        1.6550   0.127x     0/4      0.125
+beside-rewrite updates_per_s         229576.3682  1818846.7131   7.923x     4/4      0.125
+lag-burst cpu_us_per_op_upd100pct         2.5203        1.2592   0.500x     0/4      0.125
+lag-burst cpu_us_per_op_upd10pct          2.4649        2.3756   0.964x     1/4      0.625
+lag-burst cpu_us_per_op_upd1pct           2.1977        2.1356   0.972x     1/4      0.625
+lag-burst ops_upd100pct             2700000.0000  2700000.0000   1.000x     0/0      1.000
+lag-burst ops_upd10pct               270000.0000   270000.0000   1.000x     0/0      1.000
+lag-burst ops_upd1pct                 30000.0000    30000.0000   1.000x     0/0      1.000
+lag-burst secs_upd100pct                  4.5974        1.1565   0.252x     0/4      0.125
+lag-burst secs_upd10pct                   0.5566        0.5337   0.959x     1/4      0.625
+lag-burst secs_upd1pct                    0.0652        0.0638   0.978x     1/4      0.625
+prime us_per_page                         0.8304        0.8265   0.995x     2/4      1.000
+scan-lag cpu_us_per_op_upd0pct            1.9070        1.8062   0.947x     0/4      0.125
+scan-lag cpu_us_per_op_upd100pct          7.8012       61.4681   7.879x     4/4      0.125
+scan-lag cpu_us_per_op_upd10pct           3.1466        3.1388   0.998x     2/4      1.000
+scan-lag cpu_us_per_op_upd1pct            2.3311        2.2689   0.973x     1/4      0.625
+scan-lag entries_per_s_upd0pct     52863966.5988 55475909.3842   1.049x     4/4      0.125
+scan-lag entries_per_s_upd100pct   39180381.9624  5422606.7294   0.138x     0/4      0.125
+scan-lag entries_per_s_upd10pct    34482179.2328 34412140.5169   0.998x     2/4      1.000
+scan-lag entries_per_s_upd1pct     43207807.9705 44112966.2804   1.021x     3/4      0.625
+scan-lag ops_upd0pct                  52865.0000    55476.5000   1.049x     4/4      0.125
+scan-lag ops_upd100pct                39528.5000    30000.0000   0.759x     0/4      0.125
+scan-lag ops_upd10pct                 34483.0000    34413.0000   0.998x     2/4      1.000
+scan-lag ops_upd1pct                  43208.5000    44113.5000   1.021x     3/4      0.625
+scan-lag secs_upd0pct                     0.1000        0.1000   1.000x     0/4      0.125
+scan-lag secs_upd100pct                   0.1000        0.5535   5.535x     4/4      0.125
+scan-lag secs_upd10pct                    0.1000        0.1000   1.000x     2/4      1.000
+scan-lag secs_upd1pct                     0.1000        0.1000   1.000x     2/4      1.000
+scan-lag updates_per_s_upd100pct     587557.1894  2334629.6707   3.973x     4/4      0.125
+scan-lag updates_per_s_upd10pct      485161.1810   505871.6052   1.043x     3/4      0.625
+scan-lag updates_per_s_upd1pct       459872.6412   470080.3697   1.022x     3/4      0.625
+scan-lag weighted_ms_upd100pct         4751.1856     2235.1850   0.470x     0/4      0.125
+scan-lag weighted_ms_upd10pct           733.1668      706.5300   0.964x     1/4      0.625
+scan-lag weighted_ms_upd1pct            205.6202      199.3442   0.969x     1/4      0.625
+scan-lag weighted_ms_updall            5694.1811     3141.0809   0.552x     0/4      0.125
+
+45 quantities: 18 are the pass's own records, and of the rest 0 are marked *; 0 marked **, which holds for the table as a whole (Holm)
+4 pairs can mark nothing **, every pair one way or not: 27 quantities want 11

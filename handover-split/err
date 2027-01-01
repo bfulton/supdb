@@ -1,0 +1,36 @@
+pair.sh: sitting 1, supdb-010-nosync,supdb-020-nosync, 21:02:51
+pair.sh: sitting 2, supdb-020-nosync,supdb-010-nosync, 21:03:07
+pair.sh: done 21:03:23; tables in /tmp/pairx/out/lagn-020-10000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-15b5e3a39-nosync, 21:03:23
+pair.sh: sitting 2, supdb-15b5e3a39-nosync,supdb-010-nosync, 21:03:39
+pair.sh: done 21:03:55; tables in /tmp/pairx/out/lagn-15b5e3a39-10000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-60ed0fcf4-nosync, 21:03:55
+pair.sh: sitting 2, supdb-60ed0fcf4-nosync,supdb-010-nosync, 21:04:11
+pair.sh: done 21:04:27; tables in /tmp/pairx/out/lagn-60ed0fcf4-10000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-7e479bd4b-nosync, 21:04:27
+pair.sh: sitting 2, supdb-7e479bd4b-nosync,supdb-010-nosync, 21:04:42
+pair.sh: done 21:04:58; tables in /tmp/pairx/out/lagn-7e479bd4b-10000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-020-nosync, 21:04:58
+pair.sh: sitting 2, supdb-020-nosync,supdb-010-nosync, 21:05:24
+pair.sh: done 21:05:51; tables in /tmp/pairx/out/lagn-020-100000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-15b5e3a39-nosync, 21:05:51
+pair.sh: sitting 2, supdb-15b5e3a39-nosync,supdb-010-nosync, 21:06:17
+pair.sh: done 21:06:44; tables in /tmp/pairx/out/lagn-15b5e3a39-100000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-60ed0fcf4-nosync, 21:06:44
+pair.sh: sitting 2, supdb-60ed0fcf4-nosync,supdb-010-nosync, 21:07:12
+pair.sh: done 21:07:40; tables in /tmp/pairx/out/lagn-60ed0fcf4-100000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-7e479bd4b-nosync, 21:07:40
+pair.sh: sitting 2, supdb-7e479bd4b-nosync,supdb-010-nosync, 21:08:08
+pair.sh: done 21:08:35; tables in /tmp/pairx/out/lagn-7e479bd4b-100000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-020-nosync, 21:08:35
+pair.sh: sitting 2, supdb-020-nosync,supdb-010-nosync, 21:12:44
+pair.sh: done 21:16:48; tables in /tmp/pairx/out/lagn-020-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-15b5e3a39-nosync, 21:16:48
+pair.sh: sitting 2, supdb-15b5e3a39-nosync,supdb-010-nosync, 21:20:56
+pair.sh: done 21:25:18; tables in /tmp/pairx/out/lagn-15b5e3a39-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-60ed0fcf4-nosync, 21:25:18
+pair.sh: sitting 2, supdb-60ed0fcf4-nosync,supdb-010-nosync, 21:31:01
+pair.sh: done 21:36:53; tables in /tmp/pairx/out/lagn-60ed0fcf4-3000000-{1,2}.out
+pair.sh: sitting 1, supdb-010-nosync,supdb-7e479bd4b-nosync, 21:36:53
+pair.sh: sitting 2, supdb-7e479bd4b-nosync,supdb-010-nosync, 21:42:28
+pair.sh: done 21:48:34; tables in /tmp/pairx/out/lagn-7e479bd4b-3000000-{1,2}.out
