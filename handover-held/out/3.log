@@ -1,0 +1,1004 @@
+bench: supdb 2a8b72d9a47507a7fbb486a86dfc9b4b67384e27 with features: none
+bench run: scale full on Intel(R) Xeon(R) Processor @ 2.10GHz (1 reps, rungs 10000,30000,100000,300000,1000000, arms supdb-heldinplace,supdb-heldpartinplace,faster, ids for keys; faster left out: the multi workload: its binding takes 16-byte keys and 100-byte values, and these are 20 and 100)
+bench run: up to 1000000 keys, 0.1 GB of records; 0.9 GB of disk, of 54.4 GB free; about 7 minutes of timed passes; the run takes longer than its timed passes, by what is done between them
+      0s  floors rep 0 (warmup)  wal    1479792 ops/s  mmap    13.86 GB/s  chase   6204842/s  page  0.86 us
+      0s  floors rep 1  wal    1387542 ops/s  mmap    14.61 GB/s  chase   6250611/s  page  0.88 us
+      0s  reclaimed the scan floor's file, 0.1 GB
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.99 first 0.32 max 0.32 sync 2.79 total 5.08 | commits cpu 2.3 flt 95 | sync cpu 0.9 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0492 device 1507328 handed 1513094
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.92 first 0.30 max 0.30 sync 2.18 total 4.38 | commits cpu 2.2 flt 149 | sync cpu 0.9 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0410 device 1507328 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.92 first 0.28 max 0.28 sync 1.95 total 4.17 | commits cpu 2.2 flt 154 | sync cpu 0.7 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4950 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0328 device 1495040 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.83 first 0.25 max 0.25 sync 1.72 total 3.85 | commits cpu 2.1 flt 149 | sync cpu 0.7 flt 16 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5032 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0410 device 1503232 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.81 first 0.28 max 0.28 sync 1.71 total 3.78 | commits cpu 2.0 flt 156 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4950 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0328 device 1495040 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.91 first 0.31 max 0.31 sync 1.81 total 3.89 | commits cpu 2.0 flt 154 | sync cpu 0.7 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4950 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0328 device 1495040 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.92 first 0.28 max 0.28 sync 1.92 total 3.99 | commits cpu 2.0 flt 151 | sync cpu 0.7 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4991 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0369 device 1499136 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.79 first 0.24 max 0.24 sync 1.98 total 3.80 | commits cpu 1.8 flt 149 | sync cpu 0.6 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4991 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0410 device 1499136 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.96 first 0.34 max 0.34 sync 2.39 total 4.45 | commits cpu 2.0 flt 148 | sync cpu 0.8 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4909 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0328 device 1490944 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.88 first 0.29 max 0.29 sync 1.88 total 3.88 | commits cpu 2.0 flt 149 | sync cpu 0.7 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4950 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0328 device 1495040 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.90 first 0.29 max 0.29 sync 1.83 total 3.91 | commits cpu 2.1 flt 156 | sync cpu 0.7 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4991 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0410 device 1499136 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.99 first 0.29 max 0.29 sync 1.89 total 4.08 | commits cpu 2.2 flt 149 | sync cpu 0.7 flt 16 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4950 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0328 device 1495040 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.97 first 0.35 max 0.35 sync 1.69 total 3.74 | commits cpu 2.0 flt 150 | sync cpu 0.7 flt 16 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4909 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0328 device 1490944 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.82 first 0.34 max 0.34 sync 2.12 total 3.98 | commits cpu 1.8 flt 148 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4950 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0328 device 1495040 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.98 first 0.36 max 0.36 sync 1.93 total 4.06 | commits cpu 2.1 flt 150 | sync cpu 0.8 flt 13 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4991 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0410 device 1499136 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.84 first 0.30 max 0.30 sync 2.40 total 4.30 | commits cpu 1.9 flt 151 | sync cpu 0.7 flt 13 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4909 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0328 device 1490944 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.00 first 0.38 max 0.38 sync 1.84 total 4.03 | commits cpu 2.1 flt 146 | sync cpu 0.7 flt 15 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0369 device 1507328 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.96 first 0.32 max 0.32 sync 2.39 total 4.47 | commits cpu 2.0 flt 149 | sync cpu 0.8 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5114 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0451 device 1511424 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.97 first 0.31 max 0.31 sync 1.76 total 3.86 | commits cpu 2.1 flt 149 | sync cpu 0.7 flt 13 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4991 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0410 device 1499136 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.94 first 0.29 max 0.29 sync 2.03 total 4.12 | commits cpu 2.1 flt 150 | sync cpu 0.7 flt 16 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5155 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0369 device 1515520 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.82 first 0.24 max 0.24 sync 2.29 total 4.11 | commits cpu 1.8 flt 149 | sync cpu 0.7 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5155 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0369 device 1515520 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.88 first 0.26 max 0.26 sync 2.73 total 4.71 | commits cpu 2.0 flt 149 | sync cpu 0.7 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0410 device 1507328 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.95 first 0.30 max 0.30 sync 1.87 total 3.87 | commits cpu 2.0 flt 155 | sync cpu 0.8 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5237 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0451 device 1523712 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.86 first 0.31 max 0.31 sync 2.06 total 4.02 | commits cpu 1.9 flt 150 | sync cpu 0.7 flt 13 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5114 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0410 device 1511424 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.85 first 0.29 max 0.29 sync 2.15 total 4.06 | commits cpu 1.9 flt 149 | sync cpu 0.7 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5114 handed_mb 1.5131 process_mb 1.4828 after_sync_mb 0.0451 device 1511424 handed 1513096
+coldread supdb-heldinplace 10000: 541 ns a get cold, 203 unchurned, cold slower in 32 of 32 rounds of 156 gets; unchurned: wall 2957 us, own cpu 2240, others' cpu 90, preempted 0; cold: wall 6318 us, own cpu 5548, others' cpu 0, preempted 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.61 first 0.57 max 0.57 sync 5.21 total 8.66 | commits cpu 3.4 flt 260 | sync cpu 0.3 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4828 after_sync_mb 0.1393 device 1597440 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.61 first 0.46 max 0.46 sync 4.93 total 8.39 | commits cpu 3.4 flt 260 | sync cpu 0.5 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4828 after_sync_mb 0.1393 device 1597440 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.29 first 0.41 max 0.41 sync 5.29 total 8.21 | commits cpu 2.9 flt 259 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4828 after_sync_mb 0.1393 device 1597440 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.28 first 0.40 max 0.40 sync 4.57 total 7.39 | commits cpu 2.8 flt 259 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4828 after_sync_mb 0.1393 device 1597440 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.45 first 0.45 max 0.45 sync 4.59 total 7.69 | commits cpu 3.1 flt 260 | sync cpu 0.4 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4828 after_sync_mb 0.1393 device 1597440 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.55 first 0.46 max 0.46 sync 4.85 total 8.07 | commits cpu 3.1 flt 259 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4828 after_sync_mb 0.1393 device 1597440 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.68 first 0.45 max 0.45 sync 4.20 total 7.91 | commits cpu 3.7 flt 260 | sync cpu 0.4 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4828 after_sync_mb 0.1393 device 1597440 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.44 first 0.41 max 0.41 sync 4.43 total 7.46 | commits cpu 3.0 flt 259 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4828 after_sync_mb 0.1393 device 1597440 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.53 first 0.55 max 0.55 sync 4.19 total 7.37 | commits cpu 3.1 flt 259 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4828 after_sync_mb 0.1393 device 1597440 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.17 first 0.38 max 0.38 sync 4.82 total 7.45 | commits cpu 2.6 flt 259 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4828 after_sync_mb 0.1393 device 1597440 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.11 first 0.36 max 0.36 sync 4.02 total 6.54 | commits cpu 2.5 flt 259 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4828 after_sync_mb 0.1393 device 1597440 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.37 first 0.39 max 0.39 sync 4.11 total 7.18 | commits cpu 3.0 flt 259 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4828 after_sync_mb 0.1393 device 1597440 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.34 first 0.40 max 0.40 sync 4.54 total 7.53 | commits cpu 3.0 flt 259 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4828 after_sync_mb 0.1393 device 1597440 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.16 first 0.38 max 0.38 sync 5.02 total 7.70 | commits cpu 2.7 flt 260 | sync cpu 0.4 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4828 after_sync_mb 0.1393 device 1597440 handed 1592939
+snapshothold supdb-heldinplace 10000: disk 1523712 -> 1523712 -> 1523712 -> 3035136 (1.303 bytes a byte stored); anon 28237824 -> 28241920 -> 28237824 -> 32382976 (3.577 bytes a byte stored)
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.18 first 0.37 max 0.37 sync 2.43 total 5.12 | commits cpu 2.6 flt 142 | sync cpu 0.9 flt 13 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.24 first 0.51 max 0.51 sync 2.40 total 4.92 | commits cpu 2.5 flt 152 | sync cpu 0.9 flt 13 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.23 first 0.38 max 0.38 sync 2.66 total 5.24 | commits cpu 2.5 flt 152 | sync cpu 1.0 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.06 first 0.36 max 0.36 sync 2.07 total 4.36 | commits cpu 2.2 flt 152 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.11 first 0.39 max 0.39 sync 2.02 total 4.31 | commits cpu 2.3 flt 152 | sync cpu 0.7 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.13 first 0.41 max 0.41 sync 1.80 total 4.05 | commits cpu 2.2 flt 152 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.93 first 0.30 max 0.30 sync 1.84 total 3.81 | commits cpu 1.9 flt 152 | sync cpu 0.7 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.94 first 0.33 max 0.33 sync 2.19 total 4.25 | commits cpu 2.0 flt 152 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.13 first 0.42 max 0.42 sync 1.74 total 3.93 | commits cpu 2.2 flt 152 | sync cpu 0.7 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.93 first 0.33 max 0.33 sync 1.97 total 4.01 | commits cpu 2.0 flt 152 | sync cpu 0.7 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.08 first 0.33 max 0.33 sync 2.03 total 4.23 | commits cpu 2.2 flt 152 | sync cpu 0.8 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.02 first 0.36 max 0.36 sync 1.87 total 3.93 | commits cpu 2.0 flt 152 | sync cpu 0.7 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.02 first 0.30 max 0.30 sync 2.36 total 4.38 | commits cpu 2.0 flt 152 | sync cpu 0.6 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.04 first 0.34 max 0.34 sync 2.01 total 4.18 | commits cpu 2.1 flt 152 | sync cpu 0.6 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.11 first 0.37 max 0.37 sync 2.14 total 4.30 | commits cpu 2.1 flt 152 | sync cpu 0.8 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.04 first 0.37 max 0.37 sync 1.95 total 3.93 | commits cpu 1.9 flt 152 | sync cpu 0.6 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.02 first 0.31 max 0.31 sync 1.79 total 3.87 | commits cpu 2.0 flt 152 | sync cpu 0.7 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.03 first 0.38 max 0.38 sync 2.02 total 4.01 | commits cpu 2.0 flt 152 | sync cpu 0.7 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.87 first 0.29 max 0.29 sync 2.34 total 4.11 | commits cpu 1.7 flt 152 | sync cpu 0.7 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.08 first 0.39 max 0.39 sync 1.75 total 3.97 | commits cpu 2.2 flt 152 | sync cpu 0.6 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.00 first 0.33 max 0.33 sync 1.67 total 3.69 | commits cpu 2.0 flt 152 | sync cpu 0.7 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.90 first 0.28 max 0.28 sync 1.69 total 3.52 | commits cpu 1.8 flt 152 | sync cpu 0.6 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.01 first 0.34 max 0.34 sync 1.99 total 3.99 | commits cpu 2.0 flt 152 | sync cpu 0.7 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.88 first 0.30 max 0.30 sync 2.40 total 4.20 | commits cpu 1.8 flt 152 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.14 first 0.36 max 0.36 sync 1.89 total 4.16 | commits cpu 2.2 flt 152 | sync cpu 0.7 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.10 first 0.38 max 0.38 sync 1.87 total 4.04 | commits cpu 2.1 flt 152 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+     10s  size     10000  rep 0 (warmup)  supdb-heldinplace load    2436767 ops/s  read   17474311/s  3t   35376282/s  scan   170446722/s  3t   493151882/s  mix100-A   6233274/s  prime  1.26 us/pg  rss 0.04 GB
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.12 first 0.45 max 0.45 sync 2.01 total 4.60 | commits cpu 2.6 flt 146 | sync cpu 0.9 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0492 device 1507328 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.05 first 0.36 max 0.36 sync 2.22 total 4.63 | commits cpu 2.4 flt 156 | sync cpu 0.8 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0451 device 1507328 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.95 first 0.33 max 0.33 sync 2.16 total 4.42 | commits cpu 2.2 flt 156 | sync cpu 0.8 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.4950 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0369 device 1495040 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.90 first 0.28 max 0.28 sync 1.62 total 3.80 | commits cpu 2.2 flt 156 | sync cpu 0.6 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5278 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0696 device 1527808 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.87 first 0.32 max 0.32 sync 2.02 total 4.11 | commits cpu 2.1 flt 156 | sync cpu 0.7 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5032 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0451 device 1503232 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.90 first 0.31 max 0.31 sync 1.86 total 4.06 | commits cpu 2.2 flt 156 | sync cpu 0.7 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5032 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0410 device 1503232 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.96 first 0.34 max 0.34 sync 2.05 total 4.26 | commits cpu 2.2 flt 156 | sync cpu 0.7 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5032 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0410 device 1503232 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.85 first 0.32 max 0.32 sync 1.80 total 3.89 | commits cpu 2.1 flt 156 | sync cpu 0.6 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5032 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0410 device 1503232 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.96 first 0.31 max 0.31 sync 1.90 total 4.14 | commits cpu 2.2 flt 156 | sync cpu 0.7 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5032 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0451 device 1503232 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.86 first 0.31 max 0.31 sync 1.80 total 3.83 | commits cpu 2.0 flt 156 | sync cpu 0.7 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.4909 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0328 device 1490944 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.95 first 0.36 max 0.36 sync 1.88 total 4.08 | commits cpu 2.2 flt 156 | sync cpu 0.8 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5032 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0451 device 1503232 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.00 first 0.36 max 0.36 sync 2.33 total 4.57 | commits cpu 2.2 flt 156 | sync cpu 0.7 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5114 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0410 device 1511424 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.96 first 0.32 max 0.32 sync 2.06 total 4.26 | commits cpu 2.2 flt 156 | sync cpu 0.7 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.4950 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0328 device 1495040 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.98 first 0.32 max 0.32 sync 4.00 total 6.19 | commits cpu 2.2 flt 156 | sync cpu 0.7 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0410 device 1507328 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.00 first 0.35 max 0.35 sync 1.72 total 3.96 | commits cpu 2.2 flt 156 | sync cpu 0.7 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.4909 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0328 device 1490944 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.82 first 0.29 max 0.29 sync 2.24 total 4.23 | commits cpu 2.0 flt 156 | sync cpu 0.7 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5278 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0655 device 1527808 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.81 first 0.26 max 0.26 sync 1.84 total 3.75 | commits cpu 1.9 flt 156 | sync cpu 0.7 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5114 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0451 device 1511424 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.93 first 0.33 max 0.33 sync 1.88 total 4.03 | commits cpu 2.1 flt 156 | sync cpu 0.8 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.4909 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0328 device 1490944 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.86 first 0.28 max 0.28 sync 1.77 total 3.51 | commits cpu 1.7 flt 156 | sync cpu 0.6 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.4909 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0328 device 1490944 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.81 first 0.27 max 0.27 sync 2.09 total 4.01 | commits cpu 1.9 flt 156 | sync cpu 0.7 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.4950 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0328 device 1495040 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.91 first 0.32 max 0.32 sync 2.07 total 4.22 | commits cpu 2.1 flt 156 | sync cpu 0.8 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.4909 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0328 device 1490944 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.01 first 0.33 max 0.33 sync 2.33 total 4.46 | commits cpu 2.1 flt 156 | sync cpu 0.8 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.4909 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0369 device 1490944 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.84 first 0.29 max 0.29 sync 2.08 total 4.18 | commits cpu 2.1 flt 156 | sync cpu 0.7 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5032 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0451 device 1503232 handed 1513099
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.96 first 0.34 max 0.34 sync 1.80 total 4.05 | commits cpu 2.2 flt 156 | sync cpu 0.8 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.4950 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0328 device 1495040 handed 1513099
+coldread supdb-heldpartinplace 10000: 501 ns a get cold, 233 unchurned, cold slower in 32 of 32 rounds of 156 gets; unchurned: wall 3211 us, own cpu 2525, others' cpu 18, preempted 0; cold: wall 6144 us, own cpu 5329, others' cpu 257, preempted 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.58 first 0.46 max 0.46 sync 4.46 total 7.98 | commits cpu 3.5 flt 257 | sync cpu 0.4 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1393 device 1597440 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.54 first 0.49 max 0.49 sync 4.51 total 7.78 | commits cpu 3.2 flt 257 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1393 device 1597440 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.40 first 0.44 max 0.44 sync 3.90 total 7.01 | commits cpu 3.1 flt 258 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1393 device 1597440 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.28 first 0.40 max 0.40 sync 4.57 total 7.38 | commits cpu 2.8 flt 257 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1393 device 1597440 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.36 first 0.42 max 0.42 sync 4.94 total 7.92 | commits cpu 2.9 flt 258 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1393 device 1597440 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.29 first 0.38 max 0.38 sync 5.14 total 7.83 | commits cpu 2.7 flt 257 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1393 device 1597440 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.22 first 0.38 max 0.38 sync 4.39 total 7.07 | commits cpu 2.7 flt 258 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1393 device 1597440 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.33 first 0.45 max 0.45 sync 4.35 total 7.27 | commits cpu 2.9 flt 257 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1393 device 1597440 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.35 first 0.38 max 0.38 sync 5.93 total 8.78 | commits cpu 2.8 flt 258 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1393 device 1597440 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.24 first 0.36 max 0.36 sync 3.71 total 6.38 | commits cpu 2.6 flt 257 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.6015 handed_mb 1.5929 process_mb 1.4950 after_sync_mb 0.1434 device 1601536 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.28 first 0.37 max 0.37 sync 4.13 total 6.92 | commits cpu 2.8 flt 258 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1393 device 1597440 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.31 first 0.41 max 0.41 sync 4.51 total 7.30 | commits cpu 2.8 flt 257 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1393 device 1597440 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.28 first 0.37 max 0.37 sync 4.61 total 7.58 | commits cpu 2.9 flt 258 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1393 device 1597440 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.16 first 0.36 max 0.36 sync 4.40 total 6.88 | commits cpu 2.4 flt 257 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5974 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1393 device 1597440 handed 1592943
+snapshothold supdb-heldpartinplace 10000: disk 1523712 -> 1523712 -> 1523712 -> 3035136 (1.303 bytes a byte stored); anon 28614656 -> 28614656 -> 28610560 -> 32378880 (3.252 bytes a byte stored)
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.06 first 0.38 max 0.38 sync 2.09 total 4.46 | commits cpu 2.3 flt 151 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.05 first 0.35 max 0.35 sync 1.91 total 4.27 | commits cpu 2.3 flt 151 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.13 first 0.36 max 0.36 sync 2.11 total 4.53 | commits cpu 2.4 flt 152 | sync cpu 0.8 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.08 first 0.36 max 0.36 sync 1.91 total 4.24 | commits cpu 2.3 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.08 first 0.34 max 0.34 sync 1.88 total 4.17 | commits cpu 2.3 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.96 first 0.30 max 0.30 sync 1.58 total 3.69 | commits cpu 2.1 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.93 first 0.30 max 0.30 sync 1.84 total 3.91 | commits cpu 2.0 flt 152 | sync cpu 0.6 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.95 first 0.30 max 0.30 sync 1.89 total 3.91 | commits cpu 2.0 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.90 first 0.30 max 0.30 sync 1.98 total 3.92 | commits cpu 1.9 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.98 first 0.31 max 0.31 sync 1.62 total 3.75 | commits cpu 2.1 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.03 first 0.35 max 0.35 sync 2.07 total 4.16 | commits cpu 2.1 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.04 first 0.38 max 0.38 sync 1.88 total 4.04 | commits cpu 2.1 flt 152 | sync cpu 0.8 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.00 first 0.34 max 0.34 sync 2.00 total 4.13 | commits cpu 2.1 flt 152 | sync cpu 0.8 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.04 first 0.35 max 0.35 sync 1.96 total 4.06 | commits cpu 2.1 flt 152 | sync cpu 0.9 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.05 first 0.38 max 0.38 sync 2.10 total 4.29 | commits cpu 2.2 flt 152 | sync cpu 0.9 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.06 first 0.34 max 0.34 sync 1.87 total 3.99 | commits cpu 2.1 flt 152 | sync cpu 0.8 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.02 first 0.31 max 0.31 sync 1.82 total 3.99 | commits cpu 2.1 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.06 first 0.37 max 0.37 sync 4.20 total 6.37 | commits cpu 2.1 flt 152 | sync cpu 0.8 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.11 first 0.36 max 0.36 sync 1.90 total 4.22 | commits cpu 2.3 flt 152 | sync cpu 0.8 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.01 first 0.31 max 0.31 sync 2.04 total 4.19 | commits cpu 2.1 flt 152 | sync cpu 0.9 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.97 first 0.29 max 0.29 sync 1.88 total 3.84 | commits cpu 1.9 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.88 first 0.28 max 0.28 sync 1.75 total 3.54 | commits cpu 1.8 flt 152 | sync cpu 0.6 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.92 first 0.27 max 0.27 sync 1.62 total 3.48 | commits cpu 1.8 flt 152 | sync cpu 0.6 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.08 first 0.34 max 0.34 sync 1.95 total 4.00 | commits cpu 2.0 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.06 first 0.36 max 0.36 sync 1.68 total 3.80 | commits cpu 2.1 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.04 first 0.34 max 0.34 sync 2.24 total 4.25 | commits cpu 2.0 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+     19s  size     10000  rep 0 (warmup)  supdb-heldpartinplace load    2370320 ops/s  read   15125288/s  3t   45590298/s  scan   179129752/s  3t   556932844/s  mix100-A   6194055/s  prime  0.92 us/pg  rss 0.04 GB
+loadphases faster size 10000 commits 10 ms 1.47 first 0.31 max 0.31 sync 15.24 total 18.20 | commits cpu 2.9 flt 16 | sync cpu 0.6 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 10000 commits 10 ms 1.41 first 0.21 max 0.21 sync 15.69 total 18.54 | commits cpu 2.8 flt 13 | sync cpu 0.5 flt 8 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 10000 commits 10 ms 1.24 first 0.20 max 0.20 sync 13.96 total 16.50 | commits cpu 2.5 flt 14 | sync cpu 0.5 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 10000 commits 10 ms 1.44 first 0.31 max 0.31 sync 15.92 total 20.23 | commits cpu 4.2 flt 14 | sync cpu 0.6 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6445 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0901 device 33644544 handed -1
+loadphases faster size 10000 commits 10 ms 1.58 first 0.26 max 0.26 sync 15.49 total 18.53 | commits cpu 3.0 flt 16 | sync cpu 0.6 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 10000 commits 10 ms 1.51 first 0.21 max 0.21 sync 14.93 total 17.97 | commits cpu 3.0 flt 16 | sync cpu 0.5 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6445 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0901 device 33644544 handed -1
+coldread faster 10000: 478 ns a get cold, 240 unchurned, cold slower in 32 of 32 rounds of 156 gets; unchurned: wall 2609 us, own cpu 2214, others' cpu 0, preempted 0; cold: wall 5172 us, own cpu 4645, others' cpu 0, preempted 0
+loadphases faster size 10000 commits 10 ms 1.11 first 0.16 max 0.17 sync 13.94 total 16.46 | commits cpu 2.5 flt 13 | sync cpu 0.5 flt 8 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6364 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0819 device 33636352 handed -1
+loadphases faster size 10000 commits 10 ms 1.33 first 0.21 max 0.21 sync 14.04 total 17.16 | commits cpu 3.1 flt 13 | sync cpu 0.5 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6445 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0901 device 33644544 handed -1
+loadphases faster size 10000 commits 10 ms 1.26 first 0.19 max 0.19 sync 18.28 total 21.22 | commits cpu 2.9 flt 16 | sync cpu 0.6 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6445 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0901 device 33644544 handed -1
+loadphases faster size 10000 commits 10 ms 1.20 first 0.23 max 0.23 sync 15.43 total 18.29 | commits cpu 2.8 flt 16 | sync cpu 0.6 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6282 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0737 device 33628160 handed -1
+loadphases faster size 10000 commits 10 ms 1.53 first 0.32 max 0.32 sync 15.52 total 18.82 | commits cpu 3.3 flt 16 | sync cpu 0.5 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6445 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0901 device 33644544 handed -1
+loadphases faster size 10000 commits 10 ms 1.50 first 0.23 max 0.23 sync 14.09 total 17.88 | commits cpu 3.7 flt 16 | sync cpu 0.6 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6364 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0819 device 33636352 handed -1
+loadphases faster size 10000 commits 10 ms 1.24 first 0.16 max 0.18 sync 14.65 total 17.24 | commits cpu 2.5 flt 15 | sync cpu 0.5 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 10000 commits 10 ms 1.77 first 0.25 max 0.25 sync 15.30 total 19.69 | commits cpu 4.3 flt 16 | sync cpu 0.5 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 10000 commits 10 ms 1.32 first 0.19 max 0.19 sync 14.20 total 16.74 | commits cpu 2.5 flt 14 | sync cpu 0.6 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 10000 commits 10 ms 1.47 first 0.26 max 0.26 sync 15.39 total 18.25 | commits cpu 2.8 flt 14 | sync cpu 0.6 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 10000 commits 10 ms 1.28 first 0.19 max 0.19 sync 13.91 total 16.57 | commits cpu 2.6 flt 16 | sync cpu 0.5 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 10000 commits 10 ms 1.22 first 0.22 max 0.22 sync 13.67 total 16.05 | commits cpu 2.3 flt 14 | sync cpu 0.5 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 10000 commits 10 ms 1.29 first 0.26 max 0.26 sync 13.64 total 16.31 | commits cpu 2.6 flt 14 | sync cpu 0.5 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+     30s  size     10000  rep 0 (warmup)  faster          load     545567 ops/s  read   13623738/s  3t   36806638/s  scan         NaN/s  3t           0/s  mix100-A   6149161/s  prime  1.22 us/pg  rss 0.04 GB
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.00 first 0.34 max 0.34 sync 2.19 total 4.43 | commits cpu 2.2 flt 136 | sync cpu 1.0 flt 4 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0451 device 1507328 handed 1513095
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.98 first 0.33 max 0.33 sync 1.94 total 4.14 | commits cpu 2.2 flt 154 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4950 after_sync_mb 0.0369 device 1507328 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.94 first 0.32 max 0.32 sync 1.67 total 3.77 | commits cpu 2.1 flt 154 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4868 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0287 device 1486848 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.91 first 0.32 max 0.32 sync 2.11 total 4.11 | commits cpu 2.0 flt 154 | sync cpu 0.8 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4909 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0369 device 1490944 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.01 first 0.35 max 0.35 sync 2.16 total 4.23 | commits cpu 2.0 flt 154 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5032 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0451 device 1503232 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.96 first 0.31 max 0.31 sync 2.08 total 4.09 | commits cpu 2.0 flt 154 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0492 device 1507328 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.90 first 0.33 max 0.33 sync 2.15 total 4.18 | commits cpu 2.0 flt 154 | sync cpu 0.8 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5032 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0451 device 1503232 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.92 first 0.30 max 0.30 sync 2.32 total 4.37 | commits cpu 2.0 flt 155 | sync cpu 0.8 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4909 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0328 device 1490944 handed 1513095
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.19 first 0.39 max 0.39 sync 2.14 total 4.66 | commits cpu 2.5 flt 155 | sync cpu 0.8 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4950 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0410 device 1495040 handed 1513095
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.01 first 0.32 max 0.32 sync 2.73 total 4.94 | commits cpu 2.2 flt 155 | sync cpu 1.0 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0492 device 1507328 handed 1513095
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.03 first 0.34 max 0.34 sync 2.05 total 4.31 | commits cpu 2.2 flt 154 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0492 device 1507328 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.86 first 0.29 max 0.29 sync 1.84 total 3.82 | commits cpu 1.9 flt 154 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5032 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0451 device 1503232 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.92 first 0.32 max 0.32 sync 1.99 total 3.92 | commits cpu 1.9 flt 154 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4950 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0369 device 1495040 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.95 first 0.32 max 0.32 sync 1.98 total 4.06 | commits cpu 2.1 flt 155 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5114 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0492 device 1511424 handed 1513095
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.81 first 0.31 max 0.31 sync 2.26 total 4.12 | commits cpu 1.8 flt 155 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5032 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0410 device 1503232 handed 1513095
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.99 first 0.35 max 0.35 sync 2.05 total 4.21 | commits cpu 2.1 flt 154 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4909 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0328 device 1490944 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.94 first 0.32 max 0.32 sync 2.12 total 4.19 | commits cpu 2.1 flt 154 | sync cpu 0.8 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5032 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0451 device 1503232 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.96 first 0.34 max 0.34 sync 2.13 total 4.15 | commits cpu 2.0 flt 155 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5155 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0573 device 1515520 handed 1513095
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.89 first 0.32 max 0.32 sync 2.54 total 4.51 | commits cpu 1.9 flt 155 | sync cpu 0.9 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4950 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0369 device 1495040 handed 1513095
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.98 first 0.32 max 0.32 sync 2.08 total 4.27 | commits cpu 2.2 flt 155 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4909 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0328 device 1490944 handed 1513095
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.31 first 0.43 max 0.43 sync 2.58 total 5.46 | commits cpu 2.8 flt 154 | sync cpu 1.0 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0410 device 1507328 handed 1513096
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.99 first 0.35 max 0.35 sync 1.98 total 4.14 | commits cpu 2.1 flt 155 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5032 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0451 device 1503232 handed 1513095
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.95 first 0.30 max 0.30 sync 2.18 total 4.31 | commits cpu 2.1 flt 155 | sync cpu 0.7 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.5032 handed_mb 1.5131 process_mb 1.4868 after_sync_mb 0.0410 device 1503232 handed 1513095
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.87 first 0.31 max 0.31 sync 2.02 total 3.94 | commits cpu 1.9 flt 154 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.4950 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0369 device 1495040 handed 1513096
+coldread supdb-heldinplace 10000: 478 ns a get cold, 238 unchurned, cold slower in 31 of 32 rounds of 156 gets; unchurned: wall 3303 us, own cpu 2685, others' cpu 0, preempted 0; cold: wall 6076 us, own cpu 5269, others' cpu 0, preempted 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.65 first 0.48 max 0.48 sync 4.88 total 8.29 | commits cpu 3.4 flt 260 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.6015 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1434 device 1601536 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.60 first 0.49 max 0.49 sync 5.00 total 8.29 | commits cpu 3.2 flt 258 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.6056 handed_mb 1.5929 process_mb 1.4950 after_sync_mb 0.1475 device 1605632 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.33 first 0.40 max 0.40 sync 3.98 total 6.90 | commits cpu 2.9 flt 261 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.6015 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1434 device 1601536 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.45 first 0.44 max 0.44 sync 4.62 total 7.77 | commits cpu 3.1 flt 258 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.6056 handed_mb 1.5929 process_mb 1.4950 after_sync_mb 0.1475 device 1605632 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.40 first 0.45 max 0.45 sync 4.87 total 7.81 | commits cpu 2.9 flt 261 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.6056 handed_mb 1.5929 process_mb 1.4950 after_sync_mb 0.1475 device 1605632 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.48 first 0.45 max 0.45 sync 4.28 total 7.41 | commits cpu 3.1 flt 258 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.6056 handed_mb 1.5929 process_mb 1.4950 after_sync_mb 0.1475 device 1605632 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.33 first 0.39 max 0.39 sync 4.21 total 7.20 | commits cpu 3.0 flt 261 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.6056 handed_mb 1.5929 process_mb 1.4950 after_sync_mb 0.1475 device 1605632 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.31 first 0.42 max 0.42 sync 4.55 total 7.42 | commits cpu 2.8 flt 258 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.6056 handed_mb 1.5929 process_mb 1.4950 after_sync_mb 0.1475 device 1605632 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.29 first 0.43 max 0.43 sync 4.35 total 7.19 | commits cpu 2.8 flt 261 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.6056 handed_mb 1.5929 process_mb 1.4950 after_sync_mb 0.1475 device 1605632 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.22 first 0.35 max 0.35 sync 4.15 total 6.91 | commits cpu 2.7 flt 261 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.6056 handed_mb 1.5929 process_mb 1.4950 after_sync_mb 0.1475 device 1605632 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.38 first 0.40 max 0.40 sync 4.31 total 7.34 | commits cpu 3.0 flt 258 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.6056 handed_mb 1.5929 process_mb 1.4950 after_sync_mb 0.1475 device 1605632 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.35 first 0.41 max 0.41 sync 4.45 total 7.40 | commits cpu 2.9 flt 261 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.6056 handed_mb 1.5929 process_mb 1.4950 after_sync_mb 0.1475 device 1605632 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.24 first 0.37 max 0.37 sync 4.78 total 7.39 | commits cpu 2.6 flt 258 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.6056 handed_mb 1.5929 process_mb 1.4950 after_sync_mb 0.1475 device 1605632 handed 1592939
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.28 first 0.38 max 0.38 sync 4.67 total 7.36 | commits cpu 2.7 flt 261 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 10000 device_mb 1.6015 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1434 device 1601536 handed 1592939
+snapshothold supdb-heldinplace 10000: disk 1523712 -> 1523712 -> 1523712 -> 3035136 (1.303 bytes a byte stored); anon 34619392 -> 34615296 -> 34623488 -> 38662144 (3.475 bytes a byte stored)
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.00 first 0.37 max 0.37 sync 2.36 total 4.69 | commits cpu 2.3 flt 154 | sync cpu 0.9 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.02 first 0.36 max 0.36 sync 2.24 total 5.14 | commits cpu 2.9 flt 154 | sync cpu 0.8 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.06 first 0.35 max 0.35 sync 2.63 total 4.86 | commits cpu 2.2 flt 156 | sync cpu 1.0 flt 13 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.10 first 0.36 max 0.36 sync 1.78 total 4.08 | commits cpu 2.3 flt 155 | sync cpu 0.8 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.06 first 0.35 max 0.35 sync 2.14 total 4.46 | commits cpu 2.3 flt 155 | sync cpu 0.8 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.00 first 0.31 max 0.31 sync 2.06 total 4.23 | commits cpu 2.1 flt 155 | sync cpu 0.8 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.05 first 0.32 max 0.32 sync 1.94 total 4.27 | commits cpu 2.3 flt 152 | sync cpu 0.8 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.98 first 0.30 max 0.30 sync 1.68 total 3.71 | commits cpu 2.0 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.86 first 0.26 max 0.26 sync 2.01 total 3.91 | commits cpu 1.9 flt 156 | sync cpu 0.8 flt 13 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.02 first 0.33 max 0.33 sync 1.64 total 3.74 | commits cpu 2.1 flt 156 | sync cpu 0.7 flt 13 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.91 first 0.29 max 0.29 sync 1.75 total 3.68 | commits cpu 1.9 flt 156 | sync cpu 0.6 flt 13 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.88 first 0.28 max 0.28 sync 1.87 total 3.71 | commits cpu 1.8 flt 156 | sync cpu 0.7 flt 13 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.00 first 0.31 max 0.31 sync 2.12 total 4.25 | commits cpu 2.1 flt 152 | sync cpu 0.8 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.98 first 0.32 max 0.32 sync 2.20 total 4.20 | commits cpu 2.0 flt 152 | sync cpu 0.8 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.02 first 0.35 max 0.35 sync 2.09 total 4.10 | commits cpu 2.0 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.98 first 0.31 max 0.31 sync 2.12 total 4.07 | commits cpu 1.9 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.08 first 0.39 max 0.39 sync 2.00 total 4.08 | commits cpu 2.0 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.05 first 0.37 max 0.37 sync 2.19 total 4.23 | commits cpu 2.0 flt 156 | sync cpu 0.8 flt 13 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.97 first 0.29 max 0.29 sync 2.01 total 4.00 | commits cpu 1.9 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.93 first 0.29 max 0.29 sync 1.86 total 3.64 | commits cpu 1.8 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.03 first 0.31 max 0.31 sync 1.92 total 3.90 | commits cpu 1.9 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 0.93 first 0.34 max 0.34 sync 1.84 total 3.70 | commits cpu 1.8 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.02 first 0.36 max 0.36 sync 2.02 total 4.05 | commits cpu 2.0 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.02 first 0.30 max 0.30 sync 1.97 total 3.96 | commits cpu 2.0 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.02 first 0.34 max 0.34 sync 1.87 total 3.83 | commits cpu 1.9 flt 156 | sync cpu 0.8 flt 13 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.04 first 0.31 max 0.31 sync 1.89 total 3.98 | commits cpu 2.0 flt 152 | sync cpu 0.7 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 10000 commits 10 ms 1.14 first 0.45 max 0.45 sync 2.32 total 4.92 | commits cpu 2.6 flt 159 | sync cpu 1.0 flt 29 | drains_owed 0 | in_flight_at_sync 0 mb 0
+     40s  size     10000  rep 1  supdb-heldinplace load    2344722 ops/s  read   20787696/s  3t   47869113/s  scan   170359054/s  3t   502736107/s  mix100-A   6226584/s  prime  1.10 us/pg  rss 0.05 GB
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.11 first 0.46 max 0.46 sync 2.26 total 4.69 | commits cpu 2.4 flt 144 | sync cpu 0.8 flt 15 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5155 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0492 device 1515520 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.44 first 0.40 max 0.40 sync 3.08 total 7.02 | commits cpu 3.9 flt 155 | sync cpu 1.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5155 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0451 device 1515520 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.07 first 0.40 max 0.40 sync 2.27 total 4.99 | commits cpu 2.7 flt 155 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5114 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0451 device 1511424 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.95 first 0.30 max 0.30 sync 1.69 total 3.89 | commits cpu 2.2 flt 155 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0451 device 1507328 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.92 first 0.31 max 0.31 sync 2.28 total 4.30 | commits cpu 2.0 flt 155 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5114 handed_mb 1.5131 process_mb 1.4950 after_sync_mb 0.0532 device 1511424 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.93 first 0.34 max 0.34 sync 1.71 total 3.74 | commits cpu 2.0 flt 155 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5155 handed_mb 1.5131 process_mb 1.4950 after_sync_mb 0.0492 device 1515520 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.92 first 0.29 max 0.29 sync 1.62 total 3.64 | commits cpu 2.0 flt 155 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5114 handed_mb 1.5131 process_mb 1.4950 after_sync_mb 0.0492 device 1511424 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.97 first 0.30 max 0.30 sync 2.45 total 4.49 | commits cpu 2.0 flt 155 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5237 handed_mb 1.5131 process_mb 1.4950 after_sync_mb 0.0532 device 1523712 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.72 first 0.25 max 0.25 sync 1.79 total 3.53 | commits cpu 1.7 flt 155 | sync cpu 0.6 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5196 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0492 device 1519616 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.93 first 0.40 max 0.40 sync 1.84 total 3.85 | commits cpu 2.0 flt 155 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5155 handed_mb 1.5131 process_mb 1.4950 after_sync_mb 0.0492 device 1515520 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.77 first 0.25 max 0.25 sync 1.80 total 3.57 | commits cpu 1.7 flt 155 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5114 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0492 device 1511424 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.94 first 0.33 max 0.33 sync 1.73 total 3.75 | commits cpu 2.0 flt 155 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0451 device 1507328 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.94 first 0.36 max 0.36 sync 2.46 total 4.55 | commits cpu 2.0 flt 155 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0410 device 1507328 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.93 first 0.33 max 0.33 sync 1.85 total 3.91 | commits cpu 2.0 flt 155 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.4950 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0369 device 1495040 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.85 first 0.29 max 0.29 sync 1.92 total 3.87 | commits cpu 1.9 flt 155 | sync cpu 0.6 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0451 device 1507328 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.85 first 0.27 max 0.27 sync 1.81 total 3.75 | commits cpu 1.9 flt 155 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5155 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0492 device 1515520 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.83 first 0.26 max 0.26 sync 1.90 total 3.73 | commits cpu 1.8 flt 155 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5032 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0369 device 1503232 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.90 first 0.29 max 0.29 sync 1.95 total 3.89 | commits cpu 1.9 flt 155 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.4950 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0369 device 1495040 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.94 first 0.32 max 0.32 sync 1.76 total 3.81 | commits cpu 2.0 flt 155 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0492 device 1507328 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.98 first 0.32 max 0.32 sync 1.95 total 4.04 | commits cpu 2.1 flt 155 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0451 device 1507328 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.84 first 0.28 max 0.28 sync 2.58 total 4.43 | commits cpu 1.8 flt 155 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5155 handed_mb 1.5131 process_mb 1.4950 after_sync_mb 0.0532 device 1515520 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.94 first 0.33 max 0.33 sync 1.84 total 3.84 | commits cpu 2.0 flt 155 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0492 device 1507328 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.91 first 0.30 max 0.30 sync 2.12 total 4.06 | commits cpu 1.9 flt 155 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5114 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0451 device 1511424 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.95 first 0.29 max 0.29 sync 2.18 total 4.11 | commits cpu 1.9 flt 155 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0410 device 1507328 handed 1513100
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.93 first 0.30 max 0.30 sync 1.75 total 3.74 | commits cpu 1.9 flt 155 | sync cpu 0.6 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.5073 handed_mb 1.5131 process_mb 1.4909 after_sync_mb 0.0451 device 1507328 handed 1513100
+coldread supdb-heldpartinplace 10000: 528 ns a get cold, 250 unchurned, cold slower in 32 of 32 rounds of 156 gets; unchurned: wall 3385 us, own cpu 2681, others' cpu 0, preempted 0; cold: wall 6430 us, own cpu 5632, others' cpu 16, preempted 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.54 first 0.46 max 0.46 sync 4.52 total 7.77 | commits cpu 3.2 flt 259 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.6056 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1475 device 1605632 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.57 first 0.54 max 0.54 sync 4.71 total 7.86 | commits cpu 3.1 flt 259 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.6015 handed_mb 1.5929 process_mb 1.4868 after_sync_mb 0.1434 device 1601536 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.45 first 0.42 max 0.42 sync 5.42 total 8.49 | commits cpu 3.0 flt 259 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.6015 handed_mb 1.5929 process_mb 1.4868 after_sync_mb 0.1434 device 1601536 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.45 first 0.42 max 0.42 sync 5.39 total 8.96 | commits cpu 3.5 flt 259 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.6015 handed_mb 1.5929 process_mb 1.4868 after_sync_mb 0.1434 device 1601536 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.31 first 0.43 max 0.43 sync 4.29 total 7.37 | commits cpu 3.0 flt 259 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.6015 handed_mb 1.5929 process_mb 1.4868 after_sync_mb 0.1434 device 1601536 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.42 first 0.43 max 0.43 sync 4.25 total 7.17 | commits cpu 2.9 flt 259 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.6015 handed_mb 1.5929 process_mb 1.4868 after_sync_mb 0.1434 device 1601536 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.37 first 0.42 max 0.42 sync 5.20 total 8.12 | commits cpu 2.9 flt 259 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.6015 handed_mb 1.5929 process_mb 1.4868 after_sync_mb 0.1434 device 1601536 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.41 first 0.42 max 0.42 sync 4.07 total 7.08 | commits cpu 3.0 flt 259 | sync cpu 0.5 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.6015 handed_mb 1.5929 process_mb 1.4868 after_sync_mb 0.1434 device 1601536 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.39 first 0.41 max 0.41 sync 4.20 total 7.10 | commits cpu 2.8 flt 259 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.6015 handed_mb 1.5929 process_mb 1.4868 after_sync_mb 0.1434 device 1601536 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.16 first 0.34 max 0.34 sync 4.45 total 7.13 | commits cpu 2.6 flt 259 | sync cpu 0.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.6179 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1597 device 1617920 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.07 first 0.33 max 0.33 sync 5.06 total 7.59 | commits cpu 2.5 flt 259 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.6015 handed_mb 1.5929 process_mb 1.4868 after_sync_mb 0.1434 device 1601536 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.37 first 0.41 max 0.41 sync 4.18 total 7.12 | commits cpu 2.9 flt 259 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.6056 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1475 device 1605632 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.13 first 0.37 max 0.37 sync 5.13 total 7.74 | commits cpu 2.6 flt 259 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.6056 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1475 device 1605632 handed 1592943
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.42 first 0.46 max 0.46 sync 4.36 total 7.38 | commits cpu 3.0 flt 259 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 10000 device_mb 1.6056 handed_mb 1.5929 process_mb 1.4909 after_sync_mb 0.1475 device 1605632 handed 1592943
+snapshothold supdb-heldpartinplace 10000: disk 1523712 -> 1523712 -> 1523712 -> 3035136 (1.303 bytes a byte stored); anon 36425728 -> 36413440 -> 36417536 -> 40325120 (3.365 bytes a byte stored)
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.12 first 0.40 max 0.40 sync 2.39 total 4.82 | commits cpu 2.4 flt 151 | sync cpu 0.8 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.14 first 0.43 max 0.43 sync 2.06 total 4.47 | commits cpu 2.4 flt 151 | sync cpu 0.8 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.54 first 0.47 max 0.47 sync 2.44 total 5.69 | commits cpu 3.2 flt 151 | sync cpu 1.0 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.98 first 0.34 max 0.34 sync 1.80 total 4.11 | commits cpu 2.3 flt 151 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.09 first 0.35 max 0.35 sync 1.87 total 4.29 | commits cpu 2.4 flt 151 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.19 first 0.38 max 0.38 sync 1.84 total 4.28 | commits cpu 2.4 flt 151 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.07 first 0.35 max 0.35 sync 1.93 total 4.24 | commits cpu 2.3 flt 151 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.04 first 0.34 max 0.34 sync 1.97 total 4.21 | commits cpu 2.2 flt 151 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.00 first 0.34 max 0.34 sync 2.00 total 4.28 | commits cpu 2.2 flt 151 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.01 first 0.33 max 0.33 sync 2.06 total 4.33 | commits cpu 2.2 flt 151 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.05 first 0.36 max 0.36 sync 2.17 total 4.45 | commits cpu 2.3 flt 151 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.14 first 0.37 max 0.37 sync 2.16 total 4.46 | commits cpu 2.3 flt 151 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.85 first 0.27 max 0.27 sync 1.95 total 3.87 | commits cpu 1.9 flt 151 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.89 first 0.31 max 0.31 sync 2.18 total 4.10 | commits cpu 1.9 flt 151 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.98 first 0.29 max 0.29 sync 1.80 total 3.95 | commits cpu 2.1 flt 151 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.02 first 0.37 max 0.37 sync 1.98 total 4.08 | commits cpu 2.1 flt 151 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.98 first 0.34 max 0.34 sync 1.92 total 3.97 | commits cpu 2.0 flt 151 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.00 first 0.33 max 0.33 sync 2.16 total 4.20 | commits cpu 2.0 flt 151 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.00 first 0.29 max 0.29 sync 2.16 total 4.24 | commits cpu 2.0 flt 151 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.02 first 0.30 max 0.30 sync 1.84 total 3.92 | commits cpu 2.0 flt 151 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.99 first 0.29 max 0.29 sync 2.36 total 4.42 | commits cpu 2.0 flt 151 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.00 first 0.29 max 0.29 sync 1.95 total 3.92 | commits cpu 1.9 flt 151 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.08 first 0.33 max 0.33 sync 2.28 total 4.49 | commits cpu 2.2 flt 151 | sync cpu 0.8 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.99 first 0.32 max 0.32 sync 1.78 total 3.71 | commits cpu 1.9 flt 151 | sync cpu 0.6 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 0.96 first 0.30 max 0.30 sync 2.18 total 4.04 | commits cpu 1.8 flt 151 | sync cpu 0.7 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 10000 commits 10 ms 1.02 first 0.43 max 0.43 sync 2.20 total 4.58 | commits cpu 2.3 flt 161 | sync cpu 1.0 flt 25 | drains_owed 0 | in_flight_at_sync 0 mb 0
+     50s  size     10000  rep 1  supdb-heldpartinplace load    2422772 ops/s  read   15975563/s  3t   49004517/s  scan   174738627/s  3t   549106587/s  mix100-A   7197156/s  prime  1.07 us/pg  rss 0.05 GB
+loadphases faster size 10000 commits 10 ms 1.25 first 0.25 max 0.25 sync 15.84 total 18.35 | commits cpu 2.5 flt 12 | sync cpu 0.5 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6364 handed_mb n/a process_mb 33.6241 after_sync_mb 0.0819 device 33636352 handed -1
+loadphases faster size 10000 commits 10 ms 1.21 first 0.23 max 0.23 sync 14.07 total 16.52 | commits cpu 2.4 flt 15 | sync cpu 0.4 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6404 handed_mb n/a process_mb 33.6241 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 10000 commits 10 ms 1.56 first 0.27 max 0.27 sync 14.44 total 18.79 | commits cpu 4.3 flt 13 | sync cpu 0.5 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6364 handed_mb n/a process_mb 33.6200 after_sync_mb 0.0819 device 33636352 handed -1
+loadphases faster size 10000 commits 10 ms 1.47 first 0.25 max 0.25 sync 15.85 total 18.79 | commits cpu 2.9 flt 14 | sync cpu 0.5 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6282 handed_mb n/a process_mb 33.6159 after_sync_mb 0.0737 device 33628160 handed -1
+loadphases faster size 10000 commits 10 ms 1.84 first 0.24 max 0.31 sync 14.76 total 18.03 | commits cpu 3.2 flt 13 | sync cpu 0.6 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6282 handed_mb n/a process_mb 33.6159 after_sync_mb 0.0737 device 33628160 handed -1
+loadphases faster size 10000 commits 10 ms 1.66 first 0.21 max 0.21 sync 14.41 total 17.46 | commits cpu 3.0 flt 16 | sync cpu 0.5 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6282 handed_mb n/a process_mb 33.6159 after_sync_mb 0.0737 device 33628160 handed -1
+coldread faster 10000: 481 ns a get cold, 239 unchurned, cold slower in 32 of 32 rounds of 156 gets; unchurned: wall 2747 us, own cpu 2356, others' cpu 0, preempted 0; cold: wall 5175 us, own cpu 4678, others' cpu 0, preempted 0
+loadphases faster size 10000 commits 10 ms 1.24 first 0.19 max 0.19 sync 14.29 total 17.13 | commits cpu 2.8 flt 15 | sync cpu 0.4 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6241 handed_mb n/a process_mb 33.6159 after_sync_mb 0.0696 device 33624064 handed -1
+loadphases faster size 10000 commits 10 ms 1.37 first 0.21 max 0.21 sync 18.53 total 21.55 | commits cpu 3.0 flt 13 | sync cpu 0.5 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6323 handed_mb n/a process_mb 33.6159 after_sync_mb 0.0778 device 33632256 handed -1
+loadphases faster size 10000 commits 10 ms 1.21 first 0.19 max 0.19 sync 16.90 total 19.77 | commits cpu 2.8 flt 13 | sync cpu 0.5 flt 8 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6323 handed_mb n/a process_mb 33.6159 after_sync_mb 0.0778 device 33632256 handed -1
+loadphases faster size 10000 commits 10 ms 1.28 first 0.20 max 0.20 sync 15.60 total 18.41 | commits cpu 2.8 flt 13 | sync cpu 0.4 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6323 handed_mb n/a process_mb 33.6159 after_sync_mb 0.0778 device 33632256 handed -1
+loadphases faster size 10000 commits 10 ms 1.26 first 0.20 max 0.20 sync 16.04 total 18.95 | commits cpu 2.9 flt 13 | sync cpu 0.5 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6323 handed_mb n/a process_mb 33.6159 after_sync_mb 0.0778 device 33632256 handed -1
+loadphases faster size 10000 commits 10 ms 1.31 first 0.18 max 0.18 sync 14.75 total 17.76 | commits cpu 3.0 flt 13 | sync cpu 0.5 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 10000 device_mb 33.6323 handed_mb n/a process_mb 33.6159 after_sync_mb 0.0778 device 33632256 handed -1
+loadphases faster size 10000 commits 10 ms 1.29 first 0.19 max 0.19 sync 13.94 total 16.56 | commits cpu 2.6 flt 8 | sync cpu 0.5 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 10000 commits 10 ms 1.39 first 0.31 max 0.31 sync 15.35 total 19.62 | commits cpu 4.2 flt 11 | sync cpu 0.6 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 10000 commits 10 ms 1.22 first 0.21 max 0.21 sync 15.58 total 17.98 | commits cpu 2.3 flt 10 | sync cpu 0.5 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 10000 commits 10 ms 1.36 first 0.27 max 0.27 sync 15.85 total 18.45 | commits cpu 2.5 flt 12 | sync cpu 0.5 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 10000 commits 10 ms 1.36 first 0.31 max 0.31 sync 14.24 total 16.84 | commits cpu 2.6 flt 13 | sync cpu 0.6 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 10000 commits 10 ms 1.24 first 0.22 max 0.22 sync 15.41 total 17.87 | commits cpu 2.4 flt 16 | sync cpu 0.4 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 10000 commits 10 ms 1.15 first 0.22 max 0.22 sync 14.43 total 16.66 | commits cpu 2.2 flt 15 | sync cpu 0.4 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 10000 commits 10 ms 1.49 first 0.24 max 0.24 sync 14.89 total 17.90 | commits cpu 2.9 flt 17 | sync cpu 0.5 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+     62s  size     10000  rep 1  faster          load     555889 ops/s  read   11729987/s  3t   37839267/s  scan         NaN/s  3t           0/s  mix100-A   6978621/s  prime  1.08 us/pg  rss 0.05 GB
+     62s  banked rungs through 10000 to /tmp/heldcmp/out/3/full/20270101T160249Z-2a8b72d.json
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.76 first 0.36 max 0.36 sync 3.31 total 9.08 | commits cpu 5.7 flt 287 | sync cpu 0.9 flt 9 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4769 after_sync_mb 0.0492 device 4493312 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.65 first 0.38 max 0.38 sync 3.10 total 8.50 | commits cpu 5.3 flt 318 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0492 device 4493312 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.49 first 0.32 max 0.32 sync 3.40 total 8.49 | commits cpu 5.0 flt 318 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4892 handed_mb 4.6525 process_mb 4.4687 after_sync_mb 0.0410 device 4489216 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.71 first 0.29 max 0.29 sync 2.92 total 8.29 | commits cpu 5.3 flt 318 | sync cpu 0.7 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4769 handed_mb 4.6525 process_mb 4.4687 after_sync_mb 0.0328 device 4476928 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.70 first 0.36 max 0.36 sync 3.35 total 9.26 | commits cpu 5.8 flt 318 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4687 after_sync_mb 0.0451 device 4493312 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.26 first 0.31 max 0.31 sync 2.91 total 7.65 | commits cpu 4.7 flt 318 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4687 after_sync_mb 0.0410 device 4493312 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.09 first 0.29 max 0.29 sync 2.87 total 7.64 | commits cpu 4.7 flt 318 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4687 after_sync_mb 0.0410 device 4493312 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.08 first 0.30 max 0.30 sync 3.55 total 8.17 | commits cpu 4.6 flt 318 | sync cpu 0.7 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4687 after_sync_mb 0.0410 device 4493312 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.24 first 0.31 max 0.31 sync 2.63 total 7.62 | commits cpu 4.9 flt 318 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4974 handed_mb 4.6525 process_mb 4.4687 after_sync_mb 0.0451 device 4497408 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.84 first 0.36 max 0.36 sync 3.24 total 9.30 | commits cpu 6.0 flt 318 | sync cpu 0.9 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4687 after_sync_mb 0.0410 device 4493312 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.49 first 0.34 max 0.34 sync 3.52 total 9.20 | commits cpu 5.6 flt 318 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4687 after_sync_mb 0.0451 device 4493312 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.42 first 0.27 max 0.27 sync 3.48 total 9.13 | commits cpu 5.6 flt 318 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.5097 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0655 device 4509696 handed 4652519
+coldread supdb-heldinplace 30000: 540 ns a get cold, 300 unchurned, cold slower in 32 of 32 rounds of 256 gets; unchurned: wall 4807 us, own cpu 4004, others' cpu 409, preempted 0; cold: wall 8132 us, own cpu 7343, others' cpu 0, preempted 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 3.69 first 0.45 max 0.45 sync 11.53 total 19.78 | commits cpu 8.2 flt 494 | sync cpu 0.5 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.7350 handed_mb 4.8919 process_mb 4.4646 after_sync_mb 0.2990 device 4734976 handed 4891885
+loadphases supdb-heldinplace size 30000 commits 30 ms 4.14 first 0.55 max 0.55 sync 11.83 total 21.30 | commits cpu 9.4 flt 489 | sync cpu 0.5 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.7350 handed_mb 4.8919 process_mb 4.4646 after_sync_mb 0.2990 device 4734976 handed 4891885
+loadphases supdb-heldinplace size 30000 commits 30 ms 3.72 first 0.47 max 0.47 sync 11.00 total 20.09 | commits cpu 9.0 flt 490 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.7350 handed_mb 4.8919 process_mb 4.4646 after_sync_mb 0.2990 device 4734976 handed 4891885
+loadphases supdb-heldinplace size 30000 commits 30 ms 3.81 first 0.48 max 0.48 sync 10.27 total 18.90 | commits cpu 8.6 flt 490 | sync cpu 0.5 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.7350 handed_mb 4.8919 process_mb 4.4646 after_sync_mb 0.2990 device 4734976 handed 4891885
+loadphases supdb-heldinplace size 30000 commits 30 ms 3.53 first 0.45 max 0.45 sync 11.47 total 19.60 | commits cpu 8.1 flt 490 | sync cpu 0.5 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.7391 handed_mb 4.8919 process_mb 4.4687 after_sync_mb 0.3031 device 4739072 handed 4891885
+loadphases supdb-heldinplace size 30000 commits 30 ms 3.05 first 0.39 max 0.39 sync 11.08 total 18.11 | commits cpu 7.0 flt 489 | sync cpu 0.5 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.7350 handed_mb 4.8919 process_mb 4.4646 after_sync_mb 0.2990 device 4734976 handed 4891885
+snapshothold supdb-heldinplace 30000: disk 4661248 -> 4661248 -> 4661248 -> 9310208 (1.336 bytes a byte stored); anon 47710208 -> 47702016 -> 48787456 -> 59789312 (2.850 bytes a byte stored)
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.84 first 0.44 max 0.44 sync 5.31 total 11.75 | commits cpu 6.4 flt 316 | sync cpu 1.0 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 3.02 first 0.43 max 0.43 sync 4.39 total 11.07 | commits cpu 6.6 flt 329 | sync cpu 0.9 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.96 first 0.44 max 0.44 sync 3.77 total 9.77 | commits cpu 6.0 flt 326 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.63 first 0.33 max 0.33 sync 3.99 total 9.70 | commits cpu 5.7 flt 326 | sync cpu 0.8 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.61 first 0.34 max 0.34 sync 3.54 total 8.78 | commits cpu 5.2 flt 326 | sync cpu 0.7 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.62 first 0.34 max 0.34 sync 4.83 total 10.37 | commits cpu 5.5 flt 322 | sync cpu 0.8 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 3.37 first 0.47 max 0.47 sync 4.07 total 11.22 | commits cpu 7.1 flt 322 | sync cpu 0.9 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.38 first 0.34 max 0.34 sync 4.12 total 9.51 | commits cpu 5.4 flt 322 | sync cpu 0.8 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 3.07 first 0.42 max 0.42 sync 3.53 total 9.83 | commits cpu 6.3 flt 322 | sync cpu 0.7 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.65 first 0.33 max 0.33 sync 3.06 total 8.34 | commits cpu 5.2 flt 322 | sync cpu 0.8 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 3.31 first 0.38 max 0.38 sync 3.09 total 9.96 | commits cpu 6.8 flt 322 | sync cpu 0.8 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.69 first 0.35 max 0.35 sync 3.31 total 8.79 | commits cpu 5.4 flt 322 | sync cpu 0.8 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+     71s  size     30000  rep 0 (warmup)  supdb-heldinplace load    3518406 ops/s  read    9800290/s  3t   28351155/s  scan   109666215/s  3t   356098837/s  mix100-A   5025870/s  prime  1.03 us/pg  rss 0.05 GB
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.95 first 0.52 max 0.52 sync 3.74 total 11.07 | commits cpu 7.3 flt 317 | sync cpu 0.9 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4810 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0369 device 4481024 handed 4652524
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.72 first 0.41 max 0.41 sync 3.97 total 10.18 | commits cpu 6.1 flt 323 | sync cpu 0.9 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4769 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0328 device 4476928 handed 4652524
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.34 first 0.35 max 0.35 sync 3.54 total 9.27 | commits cpu 5.7 flt 323 | sync cpu 0.9 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4769 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0328 device 4476928 handed 4652523
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.70 first 0.36 max 0.36 sync 4.46 total 10.79 | commits cpu 6.3 flt 323 | sync cpu 0.9 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4769 after_sync_mb 0.0451 device 4493312 handed 4652524
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.38 first 0.32 max 0.32 sync 2.88 total 8.50 | commits cpu 5.6 flt 323 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.5015 handed_mb 4.6525 process_mb 4.4769 after_sync_mb 0.0492 device 4501504 handed 4652523
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.13 first 0.32 max 0.32 sync 3.17 total 8.28 | commits cpu 5.1 flt 323 | sync cpu 0.7 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4769 after_sync_mb 0.0451 device 4493312 handed 4652523
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.37 first 0.31 max 0.31 sync 3.72 total 9.02 | commits cpu 5.3 flt 323 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4769 after_sync_mb 0.0492 device 4493312 handed 4652523
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.41 first 0.34 max 0.34 sync 3.47 total 8.74 | commits cpu 5.2 flt 323 | sync cpu 0.7 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4892 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0451 device 4489216 handed 4652523
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.48 first 0.35 max 0.35 sync 3.29 total 9.09 | commits cpu 5.7 flt 323 | sync cpu 0.9 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4892 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0451 device 4489216 handed 4652523
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.43 first 0.32 max 0.32 sync 3.59 total 9.06 | commits cpu 5.4 flt 323 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4769 after_sync_mb 0.0532 device 4493312 handed 4652523
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.54 first 0.38 max 0.38 sync 2.92 total 8.84 | commits cpu 5.9 flt 323 | sync cpu 0.8 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.5015 handed_mb 4.6525 process_mb 4.4769 after_sync_mb 0.0451 device 4501504 handed 4652523
+coldread supdb-heldpartinplace 30000: 573 ns a get cold, 281 unchurned, cold slower in 32 of 32 rounds of 256 gets; unchurned: wall 4416 us, own cpu 3730, others' cpu 17, preempted 0; cold: wall 8427 us, own cpu 7580, others' cpu 0, preempted 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 3.89 first 0.46 max 0.46 sync 11.86 total 20.79 | commits cpu 8.9 flt 493 | sync cpu 0.6 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.7309 handed_mb 4.8919 process_mb 4.4687 after_sync_mb 0.2949 device 4730880 handed 4891889
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 3.29 first 0.43 max 0.43 sync 11.56 total 19.44 | commits cpu 7.9 flt 493 | sync cpu 0.5 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.7309 handed_mb 4.8919 process_mb 4.4687 after_sync_mb 0.2949 device 4730880 handed 4891889
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 3.34 first 0.42 max 0.42 sync 10.99 total 18.83 | commits cpu 7.8 flt 493 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.7309 handed_mb 4.8919 process_mb 4.4687 after_sync_mb 0.2949 device 4730880 handed 4891889
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 3.13 first 0.44 max 0.44 sync 8.75 total 16.23 | commits cpu 7.4 flt 493 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.7309 handed_mb 4.8919 process_mb 4.4687 after_sync_mb 0.2949 device 4730880 handed 4891888
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 3.60 first 0.43 max 0.43 sync 9.56 total 17.86 | commits cpu 8.2 flt 493 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.7309 handed_mb 4.8919 process_mb 4.4687 after_sync_mb 0.2949 device 4730880 handed 4891888
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 3.60 first 0.47 max 0.47 sync 11.34 total 19.27 | commits cpu 7.9 flt 493 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.7309 handed_mb 4.8919 process_mb 4.4687 after_sync_mb 0.2949 device 4730880 handed 4891889
+snapshothold supdb-heldpartinplace 30000: disk 4661248 -> 4661248 -> 4661248 -> 9310208 (1.336 bytes a byte stored); anon 48295936 -> 48279552 -> 49364992 -> 60297216 (2.830 bytes a byte stored)
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.81 first 0.46 max 0.46 sync 4.09 total 10.20 | commits cpu 6.1 flt 316 | sync cpu 0.9 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.98 first 0.39 max 0.39 sync 3.67 total 10.29 | commits cpu 6.6 flt 326 | sync cpu 0.9 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.66 first 0.32 max 0.32 sync 3.97 total 9.64 | commits cpu 5.6 flt 322 | sync cpu 0.8 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.54 first 0.35 max 0.35 sync 3.38 total 8.75 | commits cpu 5.3 flt 322 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.76 first 0.36 max 0.36 sync 3.32 total 9.03 | commits cpu 5.7 flt 322 | sync cpu 0.9 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.49 first 0.31 max 0.31 sync 3.09 total 8.24 | commits cpu 5.1 flt 322 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.69 first 0.37 max 0.37 sync 3.37 total 8.77 | commits cpu 5.3 flt 322 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.57 first 0.30 max 0.30 sync 3.15 total 8.32 | commits cpu 5.1 flt 322 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.74 first 0.40 max 0.40 sync 3.92 total 9.26 | commits cpu 5.3 flt 322 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.29 first 0.28 max 0.28 sync 2.84 total 7.44 | commits cpu 4.6 flt 322 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.54 first 0.30 max 0.30 sync 2.79 total 7.59 | commits cpu 4.8 flt 322 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.63 first 0.32 max 0.32 sync 2.86 total 7.88 | commits cpu 5.0 flt 322 | sync cpu 0.8 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.46 first 0.29 max 0.29 sync 2.84 total 7.48 | commits cpu 4.6 flt 322 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+     81s  size     30000  rep 0 (warmup)  supdb-heldpartinplace load    3209354 ops/s  read    8750634/s  3t   28515590/s  scan   103413455/s  3t   351414115/s  mix100-A   5260861/s  prime  1.82 us/pg  rss 0.05 GB
+loadphases faster size 30000 commits 30 ms 4.36 first 0.23 max 0.23 sync 15.31 total 23.60 | commits cpu 8.3 flt 15 | sync cpu 0.5 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 30000 commits 30 ms 4.30 first 0.21 max 0.22 sync 15.87 total 23.92 | commits cpu 8.0 flt 16 | sync cpu 0.6 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6445 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0901 device 33644544 handed -1
+loadphases faster size 30000 commits 30 ms 3.96 first 0.28 max 0.28 sync 18.78 total 26.18 | commits cpu 7.4 flt 16 | sync cpu 0.5 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6445 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0901 device 33644544 handed -1
+loadphases faster size 30000 commits 30 ms 4.20 first 0.28 max 0.28 sync 14.20 total 22.17 | commits cpu 7.9 flt 16 | sync cpu 0.5 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6445 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0901 device 33644544 handed -1
+loadphases faster size 30000 commits 30 ms 3.84 first 0.19 max 0.19 sync 15.77 total 23.15 | commits cpu 7.3 flt 16 | sync cpu 0.5 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6323 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0778 device 33632256 handed -1
+coldread faster 30000: 457 ns a get cold, 293 unchurned, cold slower in 32 of 32 rounds of 256 gets; unchurned: wall 3868 us, own cpu 3432, others' cpu 0, preempted 0; cold: wall 6495 us, own cpu 5967, others' cpu 0, preempted 0
+loadphases faster size 30000 commits 30 ms 4.32 first 0.24 max 0.24 sync 15.72 total 25.15 | commits cpu 9.4 flt 16 | sync cpu 0.6 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 30000 commits 30 ms 3.62 first 0.21 max 0.21 sync 16.08 total 24.53 | commits cpu 8.4 flt 16 | sync cpu 0.5 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6568 handed_mb n/a process_mb 33.6323 after_sync_mb 0.1024 device 33656832 handed -1
+loadphases faster size 30000 commits 30 ms 4.22 first 0.33 max 0.33 sync 17.28 total 26.49 | commits cpu 9.2 flt 16 | sync cpu 0.6 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 30000 commits 30 ms 4.04 first 0.22 max 0.22 sync 15.38 total 24.33 | commits cpu 8.9 flt 16 | sync cpu 0.5 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 30000 commits 30 ms 4.24 first 0.21 max 0.24 sync 17.77 total 25.42 | commits cpu 7.6 flt 16 | sync cpu 0.6 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 30000 commits 30 ms 3.74 first 0.20 max 0.20 sync 14.32 total 21.82 | commits cpu 7.4 flt 16 | sync cpu 0.6 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 30000 commits 30 ms 3.93 first 0.21 max 0.21 sync 15.45 total 22.52 | commits cpu 7.0 flt 16 | sync cpu 0.5 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 30000 commits 30 ms 3.74 first 0.19 max 0.19 sync 15.15 total 22.09 | commits cpu 6.9 flt 16 | sync cpu 0.5 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 30000 commits 30 ms 4.38 first 0.23 max 0.23 sync 14.73 total 22.63 | commits cpu 7.8 flt 16 | sync cpu 0.6 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 30000 commits 30 ms 3.93 first 0.23 max 0.23 sync 14.34 total 21.63 | commits cpu 7.2 flt 16 | sync cpu 0.6 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+     91s  size     30000  rep 0 (warmup)  faster          load    1260289 ops/s  read    6739107/s  3t   22366778/s  scan         NaN/s  3t           0/s  mix100-A   5599529/s  prime  0.97 us/pg  rss 0.05 GB
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.68 first 0.40 max 0.40 sync 2.92 total 8.62 | commits cpu 5.6 flt 315 | sync cpu 1.0 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4974 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0410 device 4497408 handed 4652520
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.63 first 0.36 max 0.36 sync 3.28 total 8.74 | commits cpu 5.4 flt 319 | sync cpu 0.8 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4769 after_sync_mb 0.0451 device 4493312 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.32 first 0.33 max 0.33 sync 2.77 total 7.84 | commits cpu 5.0 flt 320 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4769 after_sync_mb 0.0451 device 4493312 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.22 first 0.31 max 0.31 sync 3.15 total 8.08 | commits cpu 4.9 flt 319 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4769 after_sync_mb 0.0451 device 4493312 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.18 first 0.29 max 0.29 sync 2.98 total 7.91 | commits cpu 4.9 flt 320 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4769 after_sync_mb 0.0492 device 4493312 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.82 first 0.44 max 0.44 sync 3.52 total 9.79 | commits cpu 6.2 flt 319 | sync cpu 0.8 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4810 handed_mb 4.6525 process_mb 4.4769 after_sync_mb 0.0369 device 4481024 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.40 first 0.34 max 0.34 sync 2.92 total 8.09 | commits cpu 5.1 flt 320 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4769 after_sync_mb 0.0451 device 4493312 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.57 first 0.40 max 0.40 sync 3.33 total 9.18 | commits cpu 5.7 flt 319 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4974 handed_mb 4.6525 process_mb 4.4769 after_sync_mb 0.0451 device 4497408 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.54 first 0.31 max 0.31 sync 3.13 total 8.87 | commits cpu 5.7 flt 320 | sync cpu 0.8 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4769 after_sync_mb 0.0451 device 4493312 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.41 first 0.31 max 0.31 sync 2.89 total 8.14 | commits cpu 5.2 flt 319 | sync cpu 0.8 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.5015 handed_mb 4.6525 process_mb 4.4769 after_sync_mb 0.0492 device 4501504 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.47 first 0.38 max 0.38 sync 3.22 total 8.41 | commits cpu 5.2 flt 320 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4974 handed_mb 4.6525 process_mb 4.4769 after_sync_mb 0.0451 device 4497408 handed 4652519
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.62 first 0.37 max 0.37 sync 2.95 total 8.70 | commits cpu 5.7 flt 319 | sync cpu 0.8 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.4810 handed_mb 4.6525 process_mb 4.4769 after_sync_mb 0.0369 device 4481024 handed 4652519
+coldread supdb-heldinplace 30000: 561 ns a get cold, 281 unchurned, cold slower in 32 of 32 rounds of 256 gets; unchurned: wall 4238 us, own cpu 3625, others' cpu 79, preempted 0; cold: wall 8353 us, own cpu 7517, others' cpu 0, preempted 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 3.99 first 0.48 max 0.48 sync 11.88 total 20.77 | commits cpu 8.9 flt 494 | sync cpu 0.5 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.7391 handed_mb 4.8919 process_mb 4.4687 after_sync_mb 0.3031 device 4739072 handed 4891885
+loadphases supdb-heldinplace size 30000 commits 30 ms 3.89 first 0.52 max 0.52 sync 10.98 total 19.69 | commits cpu 8.6 flt 487 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.7391 handed_mb 4.8919 process_mb 4.4687 after_sync_mb 0.3031 device 4739072 handed 4891885
+loadphases supdb-heldinplace size 30000 commits 30 ms 3.70 first 0.43 max 0.43 sync 10.22 total 18.77 | commits cpu 8.5 flt 487 | sync cpu 0.5 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.7391 handed_mb 4.8919 process_mb 4.4687 after_sync_mb 0.3031 device 4739072 handed 4891885
+loadphases supdb-heldinplace size 30000 commits 30 ms 3.74 first 0.43 max 0.43 sync 12.31 total 20.43 | commits cpu 8.1 flt 487 | sync cpu 0.5 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.7391 handed_mb 4.8919 process_mb 4.4687 after_sync_mb 0.3031 device 4739072 handed 4891885
+loadphases supdb-heldinplace size 30000 commits 30 ms 3.73 first 0.42 max 0.42 sync 13.65 total 22.41 | commits cpu 8.7 flt 487 | sync cpu 0.5 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 30000 device_mb 4.7391 handed_mb 4.8919 process_mb 4.4687 after_sync_mb 0.3031 device 4739072 handed 4891885
+snapshothold supdb-heldinplace 30000: disk 4661248 -> 4661248 -> 4661248 -> 9310208 (1.336 bytes a byte stored); anon 51470336 -> 51470336 -> 52551680 -> 63483904 (2.831 bytes a byte stored)
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.82 first 0.43 max 0.43 sync 3.80 total 10.80 | commits cpu 7.0 flt 314 | sync cpu 0.9 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.80 first 0.46 max 0.46 sync 3.34 total 10.13 | commits cpu 6.7 flt 322 | sync cpu 0.8 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.92 first 0.41 max 0.41 sync 3.68 total 9.72 | commits cpu 6.0 flt 322 | sync cpu 0.8 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.72 first 0.34 max 0.34 sync 3.06 total 8.62 | commits cpu 5.5 flt 322 | sync cpu 0.8 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.77 first 0.32 max 0.32 sync 3.25 total 8.64 | commits cpu 5.3 flt 322 | sync cpu 0.9 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.38 first 0.29 max 0.29 sync 3.32 total 8.33 | commits cpu 5.0 flt 322 | sync cpu 0.7 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.67 first 0.35 max 0.35 sync 3.07 total 8.41 | commits cpu 5.3 flt 322 | sync cpu 0.8 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.31 first 0.31 max 0.31 sync 2.90 total 7.49 | commits cpu 4.6 flt 322 | sync cpu 0.7 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.51 first 0.34 max 0.34 sync 3.13 total 8.05 | commits cpu 4.9 flt 322 | sync cpu 0.7 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.35 first 0.27 max 0.27 sync 3.25 total 7.69 | commits cpu 4.4 flt 322 | sync cpu 0.8 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.61 first 0.31 max 0.31 sync 3.14 total 8.23 | commits cpu 5.1 flt 322 | sync cpu 0.7 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.34 first 0.28 max 0.28 sync 3.40 total 7.89 | commits cpu 4.5 flt 322 | sync cpu 0.7 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.29 first 0.29 max 0.29 sync 3.03 total 7.63 | commits cpu 4.6 flt 322 | sync cpu 0.7 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 30000 commits 30 ms 2.86 first 0.48 max 0.48 sync 3.93 total 10.76 | commits cpu 6.8 flt 339 | sync cpu 1.0 flt 31 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    101s  size     30000  rep 1  supdb-heldinplace load    3517051 ops/s  read   10058031/s  3t   29679283/s  scan   114000145/s  3t   348418690/s  mix100-A   5614537/s  prime  1.06 us/pg  rss 0.06 GB
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.65 first 0.43 max 0.43 sync 3.64 total 10.07 | commits cpu 6.4 flt 339 | sync cpu 0.9 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0492 device 4493312 handed 4652524
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.79 first 0.34 max 0.34 sync 3.27 total 9.44 | commits cpu 6.1 flt 326 | sync cpu 0.8 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0492 device 4493312 handed 4652523
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.59 first 0.41 max 0.41 sync 4.02 total 9.86 | commits cpu 5.8 flt 326 | sync cpu 0.8 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.5015 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0492 device 4501504 handed 4652523
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.53 first 0.36 max 0.36 sync 3.31 total 8.96 | commits cpu 5.6 flt 326 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0492 device 4493312 handed 4652523
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.64 first 0.38 max 0.38 sync 3.33 total 8.99 | commits cpu 5.6 flt 326 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4810 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0369 device 4481024 handed 4652523
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.55 first 0.38 max 0.38 sync 3.54 total 9.00 | commits cpu 5.4 flt 326 | sync cpu 0.8 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0532 device 4493312 handed 4652523
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.14 first 0.29 max 0.29 sync 2.83 total 7.79 | commits cpu 4.9 flt 326 | sync cpu 0.6 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4974 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0492 device 4497408 handed 4652523
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.05 first 0.28 max 0.28 sync 3.39 total 8.12 | commits cpu 4.7 flt 326 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4810 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0369 device 4481024 handed 4652523
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.53 first 0.36 max 0.36 sync 2.99 total 8.50 | commits cpu 5.5 flt 326 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0492 device 4493312 handed 4652523
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.49 first 0.34 max 0.34 sync 3.33 total 8.67 | commits cpu 5.3 flt 326 | sync cpu 0.8 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.5015 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0451 device 4501504 handed 4652523
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.20 first 0.29 max 0.29 sync 3.22 total 8.08 | commits cpu 4.8 flt 326 | sync cpu 0.7 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4933 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0492 device 4493312 handed 4652523
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.54 first 0.33 max 0.33 sync 3.54 total 9.06 | commits cpu 5.5 flt 326 | sync cpu 0.8 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.4810 handed_mb 4.6525 process_mb 4.4728 after_sync_mb 0.0369 device 4481024 handed 4652523
+coldread supdb-heldpartinplace 30000: 576 ns a get cold, 327 unchurned, cold slower in 32 of 32 rounds of 256 gets; unchurned: wall 4800 us, own cpu 4071, others' cpu 197, preempted 0; cold: wall 8299 us, own cpu 7451, others' cpu 16, preempted 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 3.97 first 0.51 max 0.51 sync 12.72 total 21.73 | commits cpu 9.0 flt 499 | sync cpu 0.6 flt 4 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.7309 handed_mb 4.8919 process_mb 4.4646 after_sync_mb 0.2949 device 4730880 handed 4891889
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 3.95 first 0.51 max 0.51 sync 9.61 total 18.55 | commits cpu 8.9 flt 494 | sync cpu 0.6 flt 4 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.7309 handed_mb 4.8919 process_mb 4.4646 after_sync_mb 0.2949 device 4730880 handed 4891888
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 3.64 first 0.41 max 0.41 sync 9.77 total 18.26 | commits cpu 8.5 flt 494 | sync cpu 0.4 flt 4 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.7309 handed_mb 4.8919 process_mb 4.4646 after_sync_mb 0.2949 device 4730880 handed 4891888
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 3.49 first 0.48 max 0.48 sync 9.53 total 17.73 | commits cpu 8.2 flt 494 | sync cpu 0.4 flt 4 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.7309 handed_mb 4.8919 process_mb 4.4646 after_sync_mb 0.2949 device 4730880 handed 4891888
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 3.71 first 0.45 max 0.45 sync 13.07 total 21.67 | commits cpu 8.6 flt 494 | sync cpu 0.5 flt 4 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.7309 handed_mb 4.8919 process_mb 4.4646 after_sync_mb 0.2949 device 4730880 handed 4891889
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 3.90 first 0.48 max 0.48 sync 10.83 total 19.83 | commits cpu 9.0 flt 494 | sync cpu 0.5 flt 4 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 30000 device_mb 4.7309 handed_mb 4.8919 process_mb 4.4646 after_sync_mb 0.2949 device 4730880 handed 4891889
+snapshothold supdb-heldpartinplace 30000: disk 4661248 -> 4661248 -> 4661248 -> 9310208 (1.336 bytes a byte stored); anon 52871168 -> 52842496 -> 53948416 -> 64868352 (2.820 bytes a byte stored)
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.50 first 0.33 max 0.33 sync 3.12 total 8.86 | commits cpu 5.7 flt 322 | sync cpu 0.9 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 3.18 first 0.46 max 0.46 sync 4.16 total 11.15 | commits cpu 6.9 flt 325 | sync cpu 1.0 flt 7 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 3.25 first 0.44 max 0.44 sync 3.09 total 9.47 | commits cpu 6.1 flt 325 | sync cpu 0.8 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.88 first 0.36 max 0.36 sync 4.08 total 9.92 | commits cpu 5.8 flt 325 | sync cpu 0.9 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.72 first 0.39 max 0.39 sync 3.37 total 8.88 | commits cpu 5.5 flt 325 | sync cpu 0.7 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.62 first 0.38 max 0.38 sync 3.19 total 8.57 | commits cpu 5.4 flt 325 | sync cpu 0.8 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.73 first 0.33 max 0.33 sync 3.37 total 8.90 | commits cpu 5.5 flt 325 | sync cpu 0.8 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.59 first 0.35 max 0.35 sync 3.66 total 8.82 | commits cpu 5.1 flt 325 | sync cpu 0.8 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.92 first 0.33 max 0.33 sync 4.73 total 10.57 | commits cpu 5.8 flt 325 | sync cpu 0.8 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.76 first 0.34 max 0.34 sync 4.29 total 10.03 | commits cpu 5.7 flt 325 | sync cpu 1.8 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.91 first 0.37 max 0.37 sync 3.79 total 10.54 | commits cpu 6.7 flt 325 | sync cpu 0.8 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 3.17 first 0.43 max 0.43 sync 4.06 total 10.60 | commits cpu 6.5 flt 325 | sync cpu 0.9 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 30000 commits 30 ms 2.98 first 0.55 max 0.55 sync 3.49 total 10.45 | commits cpu 6.9 flt 336 | sync cpu 1.0 flt 26 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    110s  size     30000  rep 1  supdb-heldpartinplace load    3378949 ops/s  read    8976363/s  3t   25845438/s  scan   134508317/s  3t   334560072/s  mix100-A   4973707/s  prime  0.83 us/pg  rss 0.06 GB
+loadphases faster size 30000 commits 30 ms 4.48 first 0.22 max 0.25 sync 15.27 total 23.61 | commits cpu 8.3 flt 10 | sync cpu 0.6 flt 4 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6609 handed_mb n/a process_mb 33.6323 after_sync_mb 0.1065 device 33660928 handed -1
+loadphases faster size 30000 commits 30 ms 4.13 first 0.22 max 0.22 sync 15.60 total 23.49 | commits cpu 7.8 flt 12 | sync cpu 0.6 flt 15 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 30000 commits 30 ms 4.40 first 0.24 max 0.24 sync 15.67 total 24.53 | commits cpu 8.6 flt 12 | sync cpu 0.8 flt 14 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 30000 commits 30 ms 4.18 first 0.23 max 0.23 sync 13.96 total 21.85 | commits cpu 7.8 flt 12 | sync cpu 0.5 flt 15 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 30000 commits 30 ms 4.65 first 0.22 max 0.34 sync 15.25 total 24.33 | commits cpu 9.0 flt 12 | sync cpu 0.9 flt 15 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6323 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0778 device 33632256 handed -1
+coldread faster 30000: 470 ns a get cold, 258 unchurned, cold slower in 32 of 32 rounds of 256 gets; unchurned: wall 3604 us, own cpu 3194, others' cpu 0, preempted 0; cold: wall 6703 us, own cpu 6156, others' cpu 0, preempted 0
+loadphases faster size 30000 commits 30 ms 4.05 first 0.19 max 0.19 sync 15.67 total 25.00 | commits cpu 9.1 flt 12 | sync cpu 0.6 flt 14 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 30000 commits 30 ms 3.95 first 0.23 max 0.23 sync 14.43 total 23.50 | commits cpu 9.0 flt 12 | sync cpu 0.6 flt 14 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 30000 commits 30 ms 4.27 first 0.20 max 0.23 sync 16.14 total 25.30 | commits cpu 9.1 flt 15 | sync cpu 0.5 flt 14 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 30000 commits 30 ms 3.93 first 0.23 max 0.23 sync 14.19 total 22.90 | commits cpu 8.7 flt 13 | sync cpu 0.6 flt 14 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 30000 commits 30 ms 4.31 first 0.21 max 0.21 sync 14.99 total 24.58 | commits cpu 9.6 flt 12 | sync cpu 0.6 flt 14 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 30000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 30000 commits 30 ms 4.07 first 0.21 max 0.21 sync 14.83 total 22.51 | commits cpu 7.6 flt 17 | sync cpu 0.6 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 30000 commits 30 ms 4.30 first 0.40 max 0.40 sync 14.85 total 24.14 | commits cpu 9.2 flt 15 | sync cpu 0.7 flt 15 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 30000 commits 30 ms 4.39 first 0.29 max 0.29 sync 15.19 total 23.04 | commits cpu 7.8 flt 15 | sync cpu 0.5 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 30000 commits 30 ms 4.24 first 0.18 max 0.19 sync 15.59 total 23.29 | commits cpu 7.6 flt 12 | sync cpu 0.7 flt 14 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 30000 commits 30 ms 4.36 first 0.26 max 0.26 sync 14.91 total 22.61 | commits cpu 7.7 flt 15 | sync cpu 0.6 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 30000 commits 30 ms 4.46 first 0.22 max 0.22 sync 14.88 total 23.01 | commits cpu 8.1 flt 12 | sync cpu 0.6 flt 14 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 30000 commits 30 ms 3.79 first 0.18 max 0.18 sync 14.40 total 21.69 | commits cpu 7.2 flt 14 | sync cpu 0.5 flt 9 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    121s  size     30000  rep 1  faster          load    1273276 ops/s  read    7294316/s  3t   22271979/s  scan         NaN/s  3t           0/s  mix100-A   5739533/s  prime  1.11 us/pg  rss 0.06 GB
+    121s  banked rungs through 30000 to /tmp/heldcmp/out/3/full/20270101T160249Z-2a8b72d.json
+loadphases supdb-heldinplace size 100000 commits 100 ms 9.09 first 0.35 max 0.43 sync 10.86 total 32.49 | commits cpu 21.6 flt 481 | sync cpu 1.2 flt 4 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 100000 device_mb 15.1224 handed_mb 15.8372 process_mb 15.0979 after_sync_mb 0.0410 device 15122432 handed 15837164
+loadphases supdb-heldinplace size 100000 commits 100 ms 7.94 first 0.40 max 0.40 sync 10.22 total 28.80 | commits cpu 18.5 flt 522 | sync cpu 1.1 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 100000 device_mb 15.1224 handed_mb 15.8372 process_mb 15.0979 after_sync_mb 0.0410 device 15122432 handed 15837165
+loadphases supdb-heldinplace size 100000 commits 100 ms 7.76 first 0.39 max 0.39 sync 10.78 total 29.12 | commits cpu 18.3 flt 522 | sync cpu 1.1 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 100000 device_mb 15.1224 handed_mb 15.8372 process_mb 15.0979 after_sync_mb 0.0410 device 15122432 handed 15837165
+loadphases supdb-heldinplace size 100000 commits 100 ms 9.46 first 0.52 max 0.52 sync 9.71 total 32.00 | commits cpu 22.3 flt 522 | sync cpu 1.2 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 100000 device_mb 15.1224 handed_mb 15.8372 process_mb 15.0979 after_sync_mb 0.0492 device 15122432 handed 15837164
+coldread supdb-heldinplace 100000: 596 ns a get cold, 443 unchurned, cold slower in 28 of 32 rounds of 256 gets; unchurned: wall 5918 us, own cpu 5086, others' cpu 271, preempted 0; cold: wall 8626 us, own cpu 7819, others' cpu 0, preempted 0
+loadphases supdb-heldinplace size 100000 commits 100 ms 12.22 first 0.47 max 0.91 sync 39.00 total 66.03 | commits cpu 27.0 flt 1364 | sync cpu 1.4 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 100000 device_mb 15.9375 handed_mb 16.6349 process_mb 15.0938 after_sync_mb 0.8643 device 15937536 handed 16634850
+loadphases supdb-heldinplace size 100000 commits 100 ms 13.89 first 0.49 max 0.91 sync 43.22 total 73.85 | commits cpu 30.5 flt 1365 | sync cpu 1.0 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 100000 device_mb 15.9416 handed_mb 16.6349 process_mb 15.0979 after_sync_mb 0.8643 device 15941632 handed 16634850
+snapshothold supdb-heldinplace 100000: disk 15847424 -> 15847424 -> 15847424 -> 31682560 (1.365 bytes a byte stored); anon 88969216 -> 93294592 -> 93298688 -> 132657152 (3.393 bytes a byte stored)
+loadphases supdb-heldinplace size 100000 commits 100 ms 7.52 first 0.36 max 0.36 sync 9.74 total 25.97 | commits cpu 16.2 flt 512 | sync cpu 1.1 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 100000 commits 100 ms 8.60 first 0.36 max 0.36 sync 10.13 total 28.43 | commits cpu 18.1 flt 522 | sync cpu 1.1 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 100000 commits 100 ms 8.08 first 0.39 max 0.39 sync 9.33 total 25.52 | commits cpu 16.2 flt 521 | sync cpu 1.0 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 100000 commits 100 ms 8.50 first 0.37 max 0.37 sync 9.82 total 27.15 | commits cpu 17.3 flt 521 | sync cpu 1.1 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 100000 commits 100 ms 9.10 first 0.42 max 0.42 sync 10.31 total 28.87 | commits cpu 18.5 flt 521 | sync cpu 1.1 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    132s  size    100000  rep 0 (warmup)  supdb-heldinplace load    3267844 ops/s  read    5593382/s  3t   20620930/s  scan    92650209/s  3t   285146212/s  mix100-A   4278693/s  prime  1.31 us/pg  rss 0.08 GB
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 8.24 first 0.37 max 0.37 sync 10.54 total 29.39 | commits cpu 18.8 flt 501 | sync cpu 1.2 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 100000 device_mb 15.1224 handed_mb 15.8372 process_mb 15.1020 after_sync_mb 0.0451 device 15122432 handed 15837168
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 8.28 first 0.44 max 0.44 sync 12.80 total 31.66 | commits cpu 18.8 flt 522 | sync cpu 1.2 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 100000 device_mb 15.1265 handed_mb 15.8372 process_mb 15.1020 after_sync_mb 0.0492 device 15126528 handed 15837168
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 8.30 first 0.46 max 0.46 sync 11.19 total 30.69 | commits cpu 19.5 flt 522 | sync cpu 1.2 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 100000 device_mb 15.1224 handed_mb 15.8372 process_mb 15.1020 after_sync_mb 0.0451 device 15122432 handed 15837168
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 9.38 first 0.37 max 0.37 sync 9.18 total 33.03 | commits cpu 23.5 flt 522 | sync cpu 1.1 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 100000 device_mb 15.1224 handed_mb 15.8372 process_mb 15.1020 after_sync_mb 0.0451 device 15122432 handed 15837167
+coldread supdb-heldpartinplace 100000: 634 ns a get cold, 391 unchurned, cold slower in 31 of 32 rounds of 256 gets; unchurned: wall 5503 us, own cpu 4827, others' cpu 0, preempted 0; cold: wall 9130 us, own cpu 8256, others' cpu 35, preempted 0
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 13.22 first 0.55 max 1.00 sync 49.59 total 79.02 | commits cpu 29.4 flt 1372 | sync cpu 1.0 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 100000 device_mb 15.9539 handed_mb 16.6349 process_mb 15.1020 after_sync_mb 0.8684 device 15953920 handed 16634854
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 13.67 first 0.57 max 1.04 sync 48.14 total 78.91 | commits cpu 30.7 flt 1369 | sync cpu 1.2 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 100000 device_mb 15.9457 handed_mb 16.6349 process_mb 15.1020 after_sync_mb 0.8684 device 15945728 handed 16634854
+snapshothold supdb-heldpartinplace 100000: disk 15847424 -> 15847424 -> 15847424 -> 31682560 (1.365 bytes a byte stored); anon 134942720 -> 139247616 -> 139231232 -> 177577984 (3.307 bytes a byte stored)
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 7.83 first 0.35 max 0.35 sync 11.00 total 27.79 | commits cpu 16.7 flt 527 | sync cpu 1.2 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 9.04 first 0.39 max 0.39 sync 12.37 total 32.27 | commits cpu 19.8 flt 525 | sync cpu 1.3 flt 11 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 9.76 first 0.43 max 0.43 sync 10.20 total 31.54 | commits cpu 21.3 flt 522 | sync cpu 1.1 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 9.23 first 0.47 max 0.47 sync 13.13 total 32.72 | commits cpu 19.4 flt 522 | sync cpu 1.2 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 8.31 first 0.40 max 0.40 sync 9.90 total 27.32 | commits cpu 17.4 flt 522 | sync cpu 1.1 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    143s  size    100000  rep 0 (warmup)  supdb-heldpartinplace load    3206086 ops/s  read    5558307/s  3t   19224510/s  scan    80788883/s  3t   257459516/s  mix100-A   4420024/s  prime  0.84 us/pg  rss 0.13 GB
+loadphases faster size 100000 commits 100 ms 15.87 first 0.27 max 0.28 sync 14.81 total 42.16 | commits cpu 27.3 flt 7 | sync cpu 0.7 flt 36 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 100000 device_mb 33.6609 handed_mb n/a process_mb 33.6323 after_sync_mb 0.1065 device 33660928 handed -1
+loadphases faster size 100000 commits 100 ms 13.80 first 0.23 max 0.23 sync 15.51 total 37.76 | commits cpu 22.2 flt 19 | sync cpu 0.7 flt 35 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 100000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 100000 commits 100 ms 16.28 first 0.26 max 0.29 sync 15.53 total 42.94 | commits cpu 27.4 flt 16 | sync cpu 0.7 flt 35 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 100000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+coldread faster 100000: 486 ns a get cold, 330 unchurned, cold slower in 30 of 32 rounds of 256 gets; unchurned: wall 4181 us, own cpu 3759, others' cpu 0, preempted 0; cold: wall 7022 us, own cpu 6458, others' cpu 0, preempted 0
+loadphases faster size 100000 commits 100 ms 17.41 first 0.30 max 0.30 sync 15.29 total 51.25 | commits cpu 35.6 flt 16 | sync cpu 0.7 flt 35 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 100000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 100000 commits 100 ms 15.29 first 0.18 max 0.43 sync 15.23 total 46.28 | commits cpu 30.9 flt 16 | sync cpu 0.7 flt 35 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 100000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 100000 commits 100 ms 14.71 first 0.21 max 0.21 sync 14.93 total 45.32 | commits cpu 30.3 flt 16 | sync cpu 0.7 flt 35 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 100000 device_mb 33.6282 handed_mb n/a process_mb 33.6241 after_sync_mb 0.0737 device 33628160 handed -1
+loadphases faster size 100000 commits 100 ms 17.66 first 0.28 max 0.34 sync 16.30 total 46.26 | commits cpu 29.7 flt 16 | sync cpu 0.8 flt 36 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 100000 commits 100 ms 16.54 first 0.29 max 0.29 sync 16.13 total 43.33 | commits cpu 27.1 flt 14 | sync cpu 0.8 flt 36 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 100000 commits 100 ms 15.81 first 0.25 max 0.25 sync 15.19 total 40.77 | commits cpu 25.5 flt 15 | sync cpu 0.7 flt 35 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 100000 commits 100 ms 16.49 first 0.21 max 0.28 sync 14.49 total 40.92 | commits cpu 26.4 flt 15 | sync cpu 0.8 flt 35 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    153s  size    100000  rep 0 (warmup)  faster          load    2441705 ops/s  read    3817684/s  3t   16528989/s  scan         NaN/s  3t           0/s  mix100-A   4331447/s  prime  0.87 us/pg  rss 0.13 GB
+loadphases supdb-heldinplace size 100000 commits 100 ms 7.92 first 0.52 max 0.52 sync 13.39 total 31.09 | commits cpu 17.6 flt 510 | sync cpu 1.2 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 100000 device_mb 15.1183 handed_mb 15.8372 process_mb 15.0979 after_sync_mb 0.0410 device 15118336 handed 15837165
+loadphases supdb-heldinplace size 100000 commits 100 ms 7.49 first 0.36 max 0.36 sync 11.56 total 28.64 | commits cpu 17.0 flt 525 | sync cpu 1.1 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 100000 device_mb 15.1224 handed_mb 15.8372 process_mb 15.0979 after_sync_mb 0.0492 device 15122432 handed 15837165
+loadphases supdb-heldinplace size 100000 commits 100 ms 8.71 first 0.50 max 0.50 sync 11.05 total 31.42 | commits cpu 20.2 flt 525 | sync cpu 1.1 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 100000 device_mb 15.1224 handed_mb 15.8372 process_mb 15.0979 after_sync_mb 0.0492 device 15122432 handed 15837165
+loadphases supdb-heldinplace size 100000 commits 100 ms 7.85 first 0.39 max 0.39 sync 10.85 total 29.57 | commits cpu 18.7 flt 525 | sync cpu 1.2 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 100000 device_mb 15.1511 handed_mb 15.8372 process_mb 15.1020 after_sync_mb 0.0655 device 15151104 handed 15837165
+coldread supdb-heldinplace 100000: 601 ns a get cold, 522 unchurned, cold slower in 26 of 32 rounds of 256 gets; unchurned: wall 6964 us, own cpu 5998, others' cpu 2680, preempted 0; cold: wall 9021 us, own cpu 8134, others' cpu 0, preempted 0
+loadphases supdb-heldinplace size 100000 commits 100 ms 13.75 first 0.54 max 1.12 sync 41.15 total 71.25 | commits cpu 29.4 flt 1368 | sync cpu 0.9 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 100000 device_mb 15.9621 handed_mb 16.6349 process_mb 15.1020 after_sync_mb 0.8684 device 15962112 handed 16634850
+loadphases supdb-heldinplace size 100000 commits 100 ms 13.61 first 0.49 max 0.95 sync 42.24 total 72.93 | commits cpu 30.7 flt 1368 | sync cpu 0.9 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 100000 device_mb 15.9334 handed_mb 16.6349 process_mb 15.0938 after_sync_mb 0.8643 device 15933440 handed 16634850
+snapshothold supdb-heldinplace 100000: disk 15847424 -> 15847424 -> 15847424 -> 31682560 (1.365 bytes a byte stored); anon 159444992 -> 163762176 -> 163778560 -> 202174464 (3.309 bytes a byte stored)
+loadphases supdb-heldinplace size 100000 commits 100 ms 8.51 first 0.39 max 0.39 sync 10.27 total 29.04 | commits cpu 18.7 flt 516 | sync cpu 1.3 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 100000 commits 100 ms 9.14 first 0.39 max 0.39 sync 9.93 total 29.41 | commits cpu 19.4 flt 526 | sync cpu 1.0 flt 9 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 100000 commits 100 ms 9.16 first 0.49 max 0.49 sync 10.25 total 29.58 | commits cpu 19.3 flt 520 | sync cpu 1.1 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 100000 commits 100 ms 8.80 first 0.40 max 0.40 sync 9.55 total 27.48 | commits cpu 17.9 flt 520 | sync cpu 1.2 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 100000 commits 100 ms 7.47 first 0.33 max 0.33 sync 9.57 total 24.28 | commits cpu 14.6 flt 520 | sync cpu 0.9 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 100000 commits 100 ms 9.14 first 0.47 max 0.47 sync 13.49 total 33.64 | commits cpu 20.0 flt 527 | sync cpu 1.3 flt 30 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    163s  size    100000  rep 1  supdb-heldinplace load    3313493 ops/s  read    4904636/s  3t   17475943/s  scan    84765495/s  3t   257483178/s  mix100-A   4456606/s  prime  0.98 us/pg  rss 0.15 GB
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 8.16 first 0.39 max 0.39 sync 10.68 total 30.56 | commits cpu 19.7 flt 545 | sync cpu 1.2 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 100000 device_mb 15.1265 handed_mb 15.8372 process_mb 15.0979 after_sync_mb 0.0451 device 15126528 handed 15837168
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 8.28 first 0.39 max 0.39 sync 9.72 total 28.54 | commits cpu 18.8 flt 520 | sync cpu 1.2 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 100000 device_mb 15.1183 handed_mb 15.8372 process_mb 15.0938 after_sync_mb 0.0410 device 15118336 handed 15837167
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 7.93 first 0.37 max 0.37 sync 9.88 total 28.33 | commits cpu 18.4 flt 520 | sync cpu 1.1 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 100000 device_mb 15.1183 handed_mb 15.8372 process_mb 15.0979 after_sync_mb 0.0410 device 15118336 handed 15837167
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 7.90 first 0.37 max 0.37 sync 12.67 total 30.58 | commits cpu 17.9 flt 520 | sync cpu 1.1 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 100000 device_mb 15.1224 handed_mb 15.8372 process_mb 15.0979 after_sync_mb 0.0451 device 15122432 handed 15837168
+coldread supdb-heldpartinplace 100000: 597 ns a get cold, 460 unchurned, cold slower in 30 of 32 rounds of 256 gets; unchurned: wall 6218 us, own cpu 5295, others' cpu 549, preempted 0; cold: wall 8802 us, own cpu 7885, others' cpu 0, preempted 0
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 14.43 first 0.50 max 1.05 sync 40.14 total 72.09 | commits cpu 31.9 flt 1370 | sync cpu 0.9 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 100000 device_mb 15.9416 handed_mb 16.6349 process_mb 15.1020 after_sync_mb 0.8643 device 15941632 handed 16634854
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 13.52 first 0.49 max 0.97 sync 39.29 total 69.64 | commits cpu 30.3 flt 1367 | sync cpu 0.8 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 100000 device_mb 15.9457 handed_mb 16.6349 process_mb 15.0938 after_sync_mb 0.8643 device 15945728 handed 16634854
+snapshothold supdb-heldpartinplace 100000: disk 15847424 -> 15847424 -> 15847424 -> 31682560 (1.365 bytes a byte stored); anon 172220416 -> 176492544 -> 176529408 -> 214925312 (3.307 bytes a byte stored)
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 8.14 first 0.40 max 0.40 sync 9.78 total 27.50 | commits cpu 17.7 flt 513 | sync cpu 1.1 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 7.94 first 0.35 max 0.35 sync 9.32 total 26.31 | commits cpu 16.9 flt 517 | sync cpu 1.1 flt 8 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 8.40 first 0.37 max 0.37 sync 8.87 total 26.46 | commits cpu 17.5 flt 520 | sync cpu 1.0 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 8.64 first 0.39 max 0.39 sync 9.90 total 27.98 | commits cpu 17.9 flt 520 | sync cpu 1.1 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 8.85 first 0.44 max 0.44 sync 9.44 total 27.76 | commits cpu 18.3 flt 520 | sync cpu 1.1 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 100000 commits 100 ms 8.40 first 0.60 max 0.60 sync 12.39 total 30.33 | commits cpu 17.9 flt 534 | sync cpu 1.1 flt 33 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    174s  size    100000  rep 1  supdb-heldpartinplace load    3389547 ops/s  read    5432742/s  3t   21097469/s  scan    98090003/s  3t   263497823/s  mix100-A   4582519/s  prime  0.94 us/pg  rss 0.16 GB
+loadphases faster size 100000 commits 100 ms 15.68 first 0.25 max 0.25 sync 14.20 total 41.11 | commits cpu 26.9 flt 15 | sync cpu 0.7 flt 38 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 100000 device_mb 33.6323 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0778 device 33632256 handed -1
+loadphases faster size 100000 commits 100 ms 16.30 first 0.23 max 0.25 sync 15.12 total 42.72 | commits cpu 27.5 flt 9 | sync cpu 0.8 flt 39 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 100000 device_mb 33.6323 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0778 device 33632256 handed -1
+loadphases faster size 100000 commits 100 ms 14.66 first 0.19 max 0.27 sync 16.55 total 41.86 | commits cpu 25.2 flt 12 | sync cpu 0.7 flt 38 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 100000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+coldread faster 100000: 456 ns a get cold, 282 unchurned, cold slower in 32 of 32 rounds of 256 gets; unchurned: wall 3550 us, own cpu 3115, others' cpu 0, preempted 0; cold: wall 6522 us, own cpu 5999, others' cpu 0, preempted 0
+loadphases faster size 100000 commits 100 ms 16.96 first 0.23 max 0.31 sync 16.24 total 49.96 | commits cpu 33.7 flt 12 | sync cpu 0.9 flt 38 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 100000 device_mb 33.6404 handed_mb n/a process_mb 33.6282 after_sync_mb 0.0860 device 33640448 handed -1
+loadphases faster size 100000 commits 100 ms 16.39 first 0.24 max 0.24 sync 16.20 total 49.53 | commits cpu 33.3 flt 14 | sync cpu 0.8 flt 38 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 100000 device_mb 33.6486 handed_mb n/a process_mb 33.6241 after_sync_mb 0.0942 device 33648640 handed -1
+loadphases faster size 100000 commits 100 ms 16.10 first 0.24 max 0.28 sync 16.09 total 48.74 | commits cpu 32.6 flt 12 | sync cpu 0.8 flt 38 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 100000 device_mb 33.6241 handed_mb n/a process_mb 33.6159 after_sync_mb 0.0696 device 33624064 handed -1
+loadphases faster size 100000 commits 100 ms 16.27 first 0.28 max 0.28 sync 15.56 total 42.02 | commits cpu 26.4 flt 12 | sync cpu 0.7 flt 38 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 100000 commits 100 ms 15.12 first 0.33 max 0.33 sync 15.92 total 41.34 | commits cpu 25.4 flt 12 | sync cpu 0.8 flt 38 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 100000 commits 100 ms 15.53 first 0.20 max 0.26 sync 15.02 total 40.18 | commits cpu 25.1 flt 13 | sync cpu 0.8 flt 39 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 100000 commits 100 ms 17.91 first 0.30 max 0.36 sync 15.67 total 44.48 | commits cpu 28.8 flt 15 | sync cpu 0.9 flt 39 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 100000 commits 100 ms 15.55 first 0.27 max 0.27 sync 15.71 total 43.65 | commits cpu 27.8 flt 12 | sync cpu 0.8 flt 39 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    184s  size    100000  rep 1  faster          load    2387037 ops/s  read    4228516/s  3t   18507223/s  scan         NaN/s  3t           0/s  mix100-A   4613454/s  prime  0.85 us/pg  rss 0.16 GB
+    184s  banked rungs through 100000 to /tmp/heldcmp/out/3/full/20270101T160249Z-2a8b72d.json
+loadphases supdb-heldinplace size 300000 commits 300 ms 24.01 first 0.46 max 0.77 sync 28.91 total 79.92 | commits cpu 50.6 flt 687 | sync cpu 1.2 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 300000 device_mb 43.0899 handed_mb 45.3547 process_mb 43.0326 after_sync_mb 0.0532 device 43089920 handed 45354708
+loadphases supdb-heldinplace size 300000 commits 300 ms 22.28 first 0.47 max 0.52 sync 25.87 total 73.98 | commits cpu 47.9 flt 694 | sync cpu 1.2 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 300000 device_mb 43.0817 handed_mb 45.3547 process_mb 43.0203 after_sync_mb 0.0492 device 43081728 handed 45354708
+coldread supdb-heldinplace 300000: 692 ns a get cold, 462 unchurned, cold slower in 31 of 32 rounds of 256 gets; unchurned: wall 5735 us, own cpu 5075, others' cpu 35, preempted 0; cold: wall 9532 us, own cpu 8731, others' cpu 39, preempted 0
+loadphases supdb-heldinplace size 300000 commits 300 ms 55.46 first 0.76 max 3.19 sync 109.04 total 226.72 | commits cpu 117.6 flt 4419 | sync cpu 1.2 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 300000 device_mb 88.3630 handed_mb 90.5484 process_mb 43.0285 after_sync_mb 45.3345 device 88363008 handed 90548381
+snapshothold supdb-heldinplace 300000: disk 45211648 -> 45211648 -> 45211648 -> 90411008 (1.299 bytes a byte stored); anon 231251968 -> 237748224 -> 240807936 -> 350216192 (3.056 bytes a byte stored)
+loadphases supdb-heldinplace size 300000 commits 300 ms 21.94 first 0.37 max 0.49 sync 25.70 total 68.83 | commits cpu 42.9 flt 703 | sync cpu 1.1 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 300000 commits 300 ms 23.89 first 0.47 max 0.48 sync 26.83 total 73.64 | commits cpu 46.6 flt 708 | sync cpu 1.2 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 300000 commits 300 ms 24.59 first 0.44 max 0.47 sync 27.48 total 75.76 | commits cpu 48.1 flt 708 | sync cpu 1.3 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    200s  size    300000  rep 0 (warmup)  supdb-heldinplace load    3898623 ops/s  read    3128987/s  3t   11442289/s  scan    78861065/s  3t   250761394/s  mix100-A   3524233/s  prime  0.83 us/pg  rss 0.15 GB
+loadphases supdb-heldpartinplace size 300000 commits 300 ms 20.31 first 0.35 max 0.51 sync 25.66 total 68.91 | commits cpu 43.1 flt 688 | sync cpu 1.1 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 300000 device_mb 43.0776 handed_mb 45.3547 process_mb 43.0244 after_sync_mb 0.0532 device 43077632 handed 45354712
+loadphases supdb-heldpartinplace size 300000 commits 300 ms 22.87 first 0.40 max 0.62 sync 28.25 total 76.71 | commits cpu 48.1 flt 693 | sync cpu 1.2 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 300000 device_mb 43.0981 handed_mb 45.3547 process_mb 43.0367 after_sync_mb 0.0614 device 43098112 handed 45354712
+coldread supdb-heldpartinplace 300000: 716 ns a get cold, 459 unchurned, cold slower in 31 of 32 rounds of 256 gets; unchurned: wall 5825 us, own cpu 5164, others' cpu 147, preempted 0; cold: wall 10071 us, own cpu 9053, others' cpu 0, preempted 0
+loadphases supdb-heldpartinplace size 300000 commits 300 ms 46.25 first 0.57 max 3.22 sync 197.20 total 295.01 | commits cpu 97.8 flt 4411 | sync cpu 1.1 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 300000 device_mb 88.3630 handed_mb 92.9485 process_mb 85.8563 after_sync_mb 2.4822 device 88363008 handed 92948452
+snapshothold supdb-heldpartinplace 300000: disk 45211648 -> 45211648 -> 45211648 -> 90411008 (1.299 bytes a byte stored); anon 239747072 -> 245751808 -> 247443456 -> 357474304 (3.113 bytes a byte stored)
+loadphases supdb-heldpartinplace size 300000 commits 300 ms 24.40 first 0.42 max 1.10 sync 34.02 total 83.53 | commits cpu 48.8 flt 713 | sync cpu 1.2 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 300000 commits 300 ms 23.46 first 0.37 max 0.55 sync 27.66 total 74.22 | commits cpu 46.3 flt 709 | sync cpu 1.2 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 300000 commits 300 ms 25.78 first 0.45 max 0.66 sync 26.89 total 79.24 | commits cpu 52.0 flt 707 | sync cpu 1.3 flt 4 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    216s  size    300000  rep 0 (warmup)  supdb-heldpartinplace load    4120383 ops/s  read    3140083/s  3t   12381371/s  scan    73427156/s  3t   228454095/s  mix100-A   3875785/s  prime  0.78 us/pg  rss 0.18 GB
+loadphases faster size 300000 commits 300 ms 75.67 first 0.20 max 11.52 sync 27.95 total 136.70 | commits cpu 108.7 flt 30 | sync cpu 1.8 flt 138 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 300000 device_mb 67.2072 handed_mb n/a process_mb 67.1908 after_sync_mb 0.0901 device 67207168 handed -1
+coldread faster 300000: 502 ns a get cold, 437 unchurned, cold slower in 29 of 32 rounds of 256 gets; unchurned: wall 5180 us, own cpu 4737, others' cpu 0, preempted 0; cold: wall 7175 us, own cpu 6526, others' cpu 0, preempted 0
+loadphases faster size 300000 commits 300 ms 61.68 first 0.23 max 5.82 sync 31.08 total 144.24 | commits cpu 113.1 flt 33 | sync cpu 1.5 flt 4 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 300000 device_mb 67.2031 handed_mb n/a process_mb 67.1867 after_sync_mb 0.0860 device 67203072 handed -1
+loadphases faster size 300000 commits 300 ms 58.72 first 0.22 max 0.30 sync 32.49 total 120.73 | commits cpu 88.2 flt 12 | sync cpu 2.2 flt 4 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 300000 commits 300 ms 61.34 first 0.21 max 6.10 sync 29.18 total 117.36 | commits cpu 88.1 flt 29 | sync cpu 1.4 flt 4 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    227s  size    300000  rep 0 (warmup)  faster          load    2194542 ops/s  read    2668822/s  3t   10288922/s  scan         NaN/s  3t           0/s  mix100-A   3796799/s  prime  0.79 us/pg  rss 0.18 GB
+loadphases supdb-heldinplace size 300000 commits 300 ms 23.29 first 0.42 max 0.76 sync 25.99 total 77.53 | commits cpu 50.9 flt 696 | sync cpu 1.3 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 300000 device_mb 43.0981 handed_mb 45.3547 process_mb 43.0326 after_sync_mb 0.0573 device 43098112 handed 45354708
+loadphases supdb-heldinplace size 300000 commits 300 ms 21.49 first 0.36 max 0.84 sync 29.17 total 78.64 | commits cpu 48.9 flt 693 | sync cpu 1.5 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 300000 device_mb 43.0940 handed_mb 45.3547 process_mb 43.0326 after_sync_mb 0.0573 device 43094016 handed 45354708
+coldread supdb-heldinplace 300000: 813 ns a get cold, 556 unchurned, cold slower in 31 of 32 rounds of 256 gets; unchurned: wall 6654 us, own cpu 5930, others' cpu 41, preempted 0; cold: wall 11001 us, own cpu 10003, others' cpu 17, preempted 0
+loadphases supdb-heldinplace size 300000 commits 300 ms 45.45 first 0.53 max 3.08 sync 109.94 total 206.65 | commits cpu 96.7 flt 4413 | sync cpu 0.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 300000 device_mb 88.3466 handed_mb 90.5484 process_mb 43.0326 after_sync_mb 45.3222 device 88346624 handed 90548380
+snapshothold supdb-heldinplace 300000: disk 45211648 -> 45211648 -> 45211648 -> 90411008 (1.299 bytes a byte stored); anon 237408256 -> 244228096 -> 246042624 -> 356192256 (3.113 bytes a byte stored)
+loadphases supdb-heldinplace size 300000 commits 300 ms 24.00 first 0.40 max 0.54 sync 32.73 total 82.52 | commits cpu 49.6 flt 708 | sync cpu 1.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 300000 commits 300 ms 25.14 first 0.41 max 0.64 sync 30.28 total 80.21 | commits cpu 49.4 flt 711 | sync cpu 1.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 300000 commits 300 ms 26.20 first 0.42 max 0.60 sync 27.64 total 80.95 | commits cpu 53.0 flt 712 | sync cpu 1.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 300000 commits 300 ms 23.97 first 0.59 max 1.13 sync 26.08 total 77.76 | commits cpu 51.1 flt 710 | sync cpu 1.5 flt 23 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    245s  size    300000  rep 1  supdb-heldinplace load    3841810 ops/s  read    2933980/s  3t    9885489/s  scan    42853518/s  3t   178670481/s  mix100-A   3371091/s  prime  0.84 us/pg  rss 0.16 GB
+loadphases supdb-heldpartinplace size 300000 commits 300 ms 23.73 first 0.45 max 0.70 sync 26.75 total 78.05 | commits cpu 50.8 flt 726 | sync cpu 1.3 flt 13 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 300000 device_mb 43.0899 handed_mb 45.3547 process_mb 43.0326 after_sync_mb 0.0573 device 43089920 handed 45354713
+loadphases supdb-heldpartinplace size 300000 commits 300 ms 23.47 first 0.40 max 0.68 sync 25.42 total 76.41 | commits cpu 50.7 flt 712 | sync cpu 1.4 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 300000 device_mb 43.0899 handed_mb 45.3547 process_mb 43.0244 after_sync_mb 0.0532 device 43089920 handed 45354712
+coldread supdb-heldpartinplace 300000: 766 ns a get cold, 541 unchurned, cold slower in 28 of 32 rounds of 256 gets; unchurned: wall 6775 us, own cpu 6052, others' cpu 0, preempted 0; cold: wall 10559 us, own cpu 9498, others' cpu 44, preempted 0
+loadphases supdb-heldpartinplace size 300000 commits 300 ms 43.17 first 0.49 max 2.99 sync 198.13 total 287.88 | commits cpu 89.7 flt 4413 | sync cpu 0.8 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 300000 device_mb 88.3507 handed_mb 92.9485 process_mb 85.8440 after_sync_mb 2.4699 device 88350720 handed 92948452
+snapshothold supdb-heldpartinplace 300000: disk 45211648 -> 45211648 -> 45211648 -> 90411008 (1.299 bytes a byte stored); anon 245993472 -> 252080128 -> 252137472 -> 361861120 (3.151 bytes a byte stored)
+loadphases supdb-heldpartinplace size 300000 commits 300 ms 24.23 first 0.44 max 1.06 sync 26.57 total 78.52 | commits cpu 51.2 flt 713 | sync cpu 1.2 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 300000 commits 300 ms 24.63 first 0.39 max 0.65 sync 26.29 total 74.88 | commits cpu 48.2 flt 710 | sync cpu 1.2 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 300000 commits 300 ms 24.50 first 0.42 max 0.60 sync 39.61 total 89.70 | commits cpu 49.8 flt 713 | sync cpu 1.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 300000 commits 300 ms 23.23 first 0.44 max 0.70 sync 27.09 total 78.09 | commits cpu 50.7 flt 715 | sync cpu 1.3 flt 17 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    261s  size    300000  rep 1  supdb-heldpartinplace load    3884593 ops/s  read    2992813/s  3t    9279581/s  scan    74075912/s  3t   270577355/s  mix100-A   3769140/s  prime  0.80 us/pg  rss 0.20 GB
+loadphases faster size 300000 commits 300 ms 65.49 first 0.22 max 6.65 sync 31.29 total 128.95 | commits cpu 97.4 flt 30 | sync cpu 1.6 flt 142 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 300000 device_mb 67.1990 handed_mb n/a process_mb 67.1867 after_sync_mb 0.0819 device 67198976 handed -1
+coldread faster 300000: 501 ns a get cold, 394 unchurned, cold slower in 29 of 32 rounds of 256 gets; unchurned: wall 4521 us, own cpu 4092, others' cpu 0, preempted 0; cold: wall 7185 us, own cpu 6569, others' cpu 0, preempted 0
+loadphases faster size 300000 commits 300 ms 68.08 first 0.24 max 6.07 sync 31.59 total 157.24 | commits cpu 125.6 flt 30 | sync cpu 1.4 flt 4 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 300000 device_mb 67.2031 handed_mb n/a process_mb 67.1867 after_sync_mb 0.0860 device 67203072 handed -1
+loadphases faster size 300000 commits 300 ms 58.47 first 0.26 max 0.46 sync 30.98 total 118.65 | commits cpu 87.6 flt 15 | sync cpu 1.6 flt 4 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 300000 commits 300 ms 66.61 first 0.23 max 6.10 sync 32.89 total 130.00 | commits cpu 97.1 flt 30 | sync cpu 1.5 flt 4 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 300000 commits 300 ms 66.21 first 0.28 max 6.24 sync 29.38 total 127.99 | commits cpu 98.5 flt 38 | sync cpu 1.4 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    272s  size    300000  rep 1  faster          load    2326550 ops/s  read    2581458/s  3t    9568854/s  scan         NaN/s  3t           0/s  mix100-A   3837871/s  prime  0.81 us/pg  rss 0.20 GB
+    272s  banked rungs through 300000 to /tmp/heldcmp/out/3/full/20270101T160249Z-2a8b72d.json
+loadphases supdb-heldinplace size 1000000 commits 1000 ms 79.23 first 0.50 max 1.70 sync 17.98 total 180.47 | commits cpu 161.0 flt 1040 | sync cpu 1.5 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 1000000 device_mb 143.7409 handed_mb 151.4810 process_mb 143.5935 after_sync_mb 0.0696 device 143740928 handed 151481049
+coldread supdb-heldinplace 1000000: 865 ns a get cold, 658 unchurned, cold slower in 30 of 32 rounds of 256 gets; unchurned: wall 8104 us, own cpu 7251, others' cpu 0, preempted 0; cold: wall 12103 us, own cpu 10952, others' cpu 0, preempted 0
+loadphases supdb-heldinplace size 1000000 commits 1000 ms 145.64 first 0.63 max 3.27 sync 94.39 total 342.04 | commits cpu 244.1 flt 12481 | sync cpu 7.6 flt 5 | drains_owed 1 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 1000000 device_mb 293.2613 handed_mb 300.7254 process_mb 143.5689 after_sync_mb 149.5327 device 293261312 handed 300725416
+snapshothold supdb-heldinplace 1000000: disk 149286912 -> 149286912 -> 149286912 -> 298561536 (1.287 bytes a byte stored); anon 304078848 -> 330772480 -> 329936896 -> 706908160 (3.257 bytes a byte stored)
+loadphases supdb-heldinplace size 1000000 commits 1000 ms 93.19 first 0.49 max 1.95 sync 20.30 total 192.95 | commits cpu 166.7 flt 1156 | sync cpu 1.3 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 1000000 commits 1000 ms 82.63 first 0.36 max 2.17 sync 16.32 total 162.15 | commits cpu 143.6 flt 1021 | sync cpu 1.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    316s  size   1000000  rep 0 (warmup)  supdb-heldinplace load    5541021 ops/s  read    2335444/s  3t    7545359/s  scan    39544045/s  3t   156619179/s  mix100-A   2963716/s  prime  0.83 us/pg  rss 0.18 GB
+loadphases supdb-heldpartinplace size 1000000 commits 1000 ms 87.88 first 0.58 max 1.03 sync 18.33 total 202.95 | commits cpu 183.3 flt 1028 | sync cpu 1.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 1000000 device_mb 143.7778 handed_mb 151.4811 process_mb 143.5894 after_sync_mb 0.0737 device 143777792 handed 151481053
+coldread supdb-heldpartinplace 1000000: 890 ns a get cold, 639 unchurned, cold slower in 30 of 32 rounds of 256 gets; unchurned: wall 7684 us, own cpu 6851, others' cpu 20, preempted 0; cold: wall 12562 us, own cpu 11180, others' cpu 20, preempted 0
+loadphases supdb-heldpartinplace size 1000000 commits 1000 ms 157.56 first 0.57 max 3.66 sync 449.66 total 732.51 | commits cpu 282.4 flt 10129 | sync cpu 4.4 flt 40 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 1000000 device_mb 293.2326 handed_mb 300.7254 process_mb 292.9009 after_sync_mb 0.0942 device 293232640 handed 300725422
+snapshothold supdb-heldpartinplace 1000000: disk 149286912 -> 149286912 -> 149286912 -> 298561536 (1.287 bytes a byte stored); anon 327372800 -> 354062336 -> 366108672 -> 743469056 (3.149 bytes a byte stored)
+loadphases supdb-heldpartinplace size 1000000 commits 1000 ms 77.70 first 0.39 max 0.98 sync 15.30 total 165.40 | commits cpu 148.4 flt 1037 | sync cpu 1.1 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 1000000 commits 1000 ms 84.77 first 0.41 max 0.97 sync 18.21 total 178.34 | commits cpu 157.9 flt 1037 | sync cpu 1.4 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    362s  size   1000000  rep 0 (warmup)  supdb-heldpartinplace load    4927295 ops/s  read    2100066/s  3t    5714026/s  scan    34097074/s  3t   109936329/s  mix100-A   3034623/s  prime  0.97 us/pg  rss 0.20 GB
+loadphases faster size 1000000 commits 1000 ms 241.83 first 0.21 max 8.76 sync 80.00 total 425.93 | commits cpu 345.8 flt 87 | sync cpu 3.3 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 1000000 device_mb 167.8868 handed_mb n/a process_mb 167.8459 after_sync_mb 0.0819 device 167886848 handed -1
+coldread faster 1000000: 521 ns a get cold, 422 unchurned, cold slower in 30 of 32 rounds of 256 gets; unchurned: wall 4682 us, own cpu 4290, others' cpu 0, preempted 0; cold: wall 7127 us, own cpu 6557, others' cpu 0, preempted 0
+loadphases faster size 1000000 commits 1000 ms 239.28 first 0.22 max 6.05 sync 87.10 total 449.16 | commits cpu 362.0 flt 87 | sync cpu 3.2 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 1000000 device_mb 167.8868 handed_mb n/a process_mb 167.8459 after_sync_mb 0.0819 device 167886848 handed -1
+loadphases faster size 1000000 commits 1000 ms 225.57 first 0.21 max 0.64 sync 78.22 total 399.72 | commits cpu 320.0 flt 12 | sync cpu 3.4 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 1000000 commits 1000 ms 245.40 first 0.34 max 6.30 sync 85.94 total 426.56 | commits cpu 340.5 flt 84 | sync cpu 3.3 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    386s  size   1000000  rep 0 (warmup)  faster          load    2347789 ops/s  read    2323110/s  3t    6807726/s  scan         NaN/s  3t           0/s  mix100-A   3086358/s  prime  0.75 us/pg  rss 0.20 GB
+loadphases supdb-heldinplace size 1000000 commits 1000 ms 77.52 first 0.49 max 1.15 sync 20.02 total 171.97 | commits cpu 150.9 flt 1056 | sync cpu 1.3 flt 1 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 1000000 device_mb 143.7655 handed_mb 151.4810 process_mb 143.6058 after_sync_mb 0.0737 device 143765504 handed 151481049
+coldread supdb-heldinplace 1000000: 849 ns a get cold, 630 unchurned, cold slower in 31 of 32 rounds of 256 gets; unchurned: wall 7576 us, own cpu 6761, others' cpu 41, preempted 0; cold: wall 11721 us, own cpu 10236, others' cpu 16, preempted 0
+loadphases supdb-heldinplace size 1000000 commits 1000 ms 156.09 first 0.57 max 3.66 sync 124.58 total 399.96 | commits cpu 274.5 flt 9694 | sync cpu 5.5 flt 0 | drains_owed 1 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldinplace size 1000000 device_mb 293.2285 handed_mb 300.7254 process_mb 143.5812 after_sync_mb 149.5491 device 293228544 handed 300725416
+snapshothold supdb-heldinplace 1000000: disk 149286912 -> 149286912 -> 149286912 -> 298561536 (1.287 bytes a byte stored); anon 340557824 -> 367239168 -> 378404864 -> 756981760 (3.167 bytes a byte stored)
+loadphases supdb-heldinplace size 1000000 commits 1000 ms 76.21 first 0.41 max 1.59 sync 20.09 total 167.85 | commits cpu 146.0 flt 1037 | sync cpu 1.3 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 1000000 commits 1000 ms 82.70 first 0.40 max 0.81 sync 17.08 total 176.84 | commits cpu 158.9 flt 1045 | sync cpu 1.2 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldinplace size 1000000 commits 1000 ms 85.83 first 0.71 max 1.04 sync 19.86 total 194.41 | commits cpu 172.3 flt 1073 | sync cpu 1.3 flt 12 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    432s  size   1000000  rep 1  supdb-heldinplace load    5815000 ops/s  read    2337119/s  3t    7894044/s  scan    43177177/s  3t   150740284/s  mix100-A   3112761/s  prime  0.97 us/pg  rss 0.21 GB
+loadphases supdb-heldpartinplace size 1000000 commits 1000 ms 79.01 first 0.52 max 1.18 sync 17.43 total 178.95 | commits cpu 160.4 flt 1029 | sync cpu 1.5 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 1000000 device_mb 143.7368 handed_mb 151.4811 process_mb 143.5812 after_sync_mb 0.0614 device 143736832 handed 151481053
+coldread supdb-heldpartinplace 1000000: 925 ns a get cold, 590 unchurned, cold slower in 31 of 32 rounds of 256 gets; unchurned: wall 7174 us, own cpu 6381, others' cpu 0, preempted 0; cold: wall 13008 us, own cpu 11247, others' cpu 23, preempted 0
+loadphases supdb-heldpartinplace size 1000000 commits 1000 ms 158.36 first 0.67 max 3.37 sync 491.11 total 777.88 | commits cpu 284.1 flt 10240 | sync cpu 8.3 flt 25 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 1000000 device_mb 293.2204 handed_mb 300.7254 process_mb 292.9172 after_sync_mb 0.0942 device 293220352 handed 300725422
+snapshothold supdb-heldpartinplace 1000000: disk 149286912 -> 149286912 -> 149286912 -> 298561536 (1.287 bytes a byte stored); anon 288423936 -> 313839616 -> 324890624 -> 714391552 (3.262 bytes a byte stored)
+loadphases supdb-heldpartinplace size 1000000 commits 1000 ms 86.03 first 0.44 max 1.28 sync 19.35 total 198.76 | commits cpu 175.8 flt 1033 | sync cpu 1.2 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 1000000 commits 1000 ms 91.77 first 0.42 max 1.06 sync 18.68 total 199.15 | commits cpu 179.1 flt 1033 | sync cpu 1.4 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases supdb-heldpartinplace size 1000000 commits 1000 ms 86.57 first 0.58 max 1.02 sync 20.35 total 203.13 | commits cpu 181.0 flt 1074 | sync cpu 1.5 flt 0 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    479s  size   1000000  rep 1  supdb-heldpartinplace load    5588253 ops/s  read    2362343/s  3t    7915292/s  scan    31001227/s  3t   145236950/s  mix100-A   2295188/s  prime  0.86 us/pg  rss 0.20 GB
+loadphases faster size 1000000 commits 1000 ms 255.71 first 0.26 max 9.28 sync 83.07 total 444.28 | commits cpu 360.1 flt 85 | sync cpu 3.3 flt 6 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 1000000 device_mb 167.8909 handed_mb n/a process_mb 167.8500 after_sync_mb 0.0860 device 167890944 handed -1
+coldread faster 1000000: 530 ns a get cold, 466 unchurned, cold slower in 28 of 32 rounds of 256 gets; unchurned: wall 5593 us, own cpu 5105, others' cpu 0, preempted 0; cold: wall 7799 us, own cpu 7116, others' cpu 0, preempted 0
+loadphases faster size 1000000 commits 1000 ms 327.27 first 0.33 max 9.03 sync 92.36 total 671.25 | commits cpu 578.8 flt 81 | sync cpu 3.3 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 1000000 device_mb 167.8868 handed_mb n/a process_mb 167.8459 after_sync_mb 0.0819 device 167886848 handed -1
+loadphases faster size 1000000 commits 1000 ms 218.82 first 0.27 max 0.42 sync 89.86 total 400.79 | commits cpu 310.7 flt 13 | sync cpu 3.3 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 1000000 commits 1000 ms 231.70 first 0.19 max 6.08 sync 81.83 total 401.68 | commits cpu 319.6 flt 85 | sync cpu 3.0 flt 5 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 1000000 commits 1000 ms 287.02 first 0.27 max 7.91 sync 88.46 total 494.85 | commits cpu 406.1 flt 83 | sync cpu 3.7 flt 3 | drains_owed 0 | in_flight_at_sync 0 mb 0
+    506s  size   1000000  rep 1  faster          load    2250832 ops/s  read    2296407/s  3t    7133147/s  scan         NaN/s  3t           0/s  mix100-A   3303835/s  prime  0.92 us/pg  rss 0.20 GB
+    506s  banked rungs through 1000000 to /tmp/heldcmp/out/3/full/20270101T160249Z-2a8b72d.json
+/tmp/heldcmp/out/3/full/20270101T160249Z-2a8b72d.json
