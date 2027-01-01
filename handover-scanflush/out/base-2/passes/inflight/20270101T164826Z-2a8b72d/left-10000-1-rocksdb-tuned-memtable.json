@@ -1,0 +1,6 @@
+[
+  [
+    "rocksdb-tuned-memtable",
+    "snapshot-hold kept_memory_bytes_per_byte at 10000, rep 1: the last two rewrites with nothing held grew it apart"
+  ]
+]
