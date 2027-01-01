@@ -1,0 +1,5 @@
+c3a1673fe311e25e441a7fb32b0b456c97d7ea63 rustc 1.100.0 (0ef1bc386 2026-11-09); supdb features: none; rustflags: -Ctarget-cpu=x86-64-v3 -Ctarget-feature=+pclmulqdq; CFLAGS_x86_64_unknown_linux_gnu: -march=x86-64-v3 -mpclmul -fomit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-semantic-interposition; CXXFLAGS_x86_64_unknown_linux_gnu: -march=x86-64-v3 -mpclmul -flto=auto -ffat-lto-objects -fomit-frame-pointer -momit-leaf-frame-pointer -fno-stack-protector -fcf-protection=none -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -fno-semantic-interposition -DROCKSDB_AUXV_GETAUXVAL_PRESENT -DROCKSDB_FALLOCATE_PRESENT -DROCKSDB_RANGESYNC_PRESENT -DROCKSDB_PTHREAD_ADAPTIVE_MUTEX -DROCKSDB_MALLOC_USABLE_SIZE -DHAVE_UINT128_EXTENSION -faligned-new -DHAVE_ALIGNED_NEW; cc: cc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0; c++: c++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0; profile: opt-level 3
+c3a1673f
+arms: supdb-nosync supdb-nosync
+set: SUPDB_LAG_COUNTERS=1
+options: --passes lag --reps 5
