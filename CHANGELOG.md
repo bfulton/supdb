@@ -95,6 +95,11 @@ the open, and refuses a newer one by its version.
   loses the last of them, whole commits from the end and at most
   `Options::wal_hold_bytes`; 0.1.0's lost none that had been written in order.
   Such loads are faster, and so are point reads of the file they go to.
+- A store that many point reads were made in gives the block cache of its scans
+  its room back once the writes after those reads outnumber them. 0.1.0 waited for
+  two stores' worth of writes. Without a sync at each commit, writing a store of
+  millions of keys over after as many point reads is faster by it, and the first
+  scans after that are slower. The two together take less time than they did.
 - `settle` also merges what a delete made due and makes again work that was put
   off, so it may take longer, and it answers `Err` where one of them cannot be
   done. `commit` no longer answers a merge or a promotion that only wanted room:
