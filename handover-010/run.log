@@ -1,0 +1,85 @@
+BEGIN a-sync 10000 17:47:42
+pair.sh: sitting 1, supdb-010,supdb-020, 17:47:42
+pair.sh: sitting 2, supdb-020,supdb-010, 17:48:40
+pair.sh: done 17:49:38; tables in /tmp/pair010/out/a-sync-10000-{1,2}.out
+END a-sync 10000 rc=0 17:49:38
+BEGIN a-sync 100000 17:49:38
+pair.sh: sitting 1, supdb-010,supdb-020, 17:49:38
+pair.sh: sitting 2, supdb-020,supdb-010, 17:50:52
+pair.sh: done 17:52:05; tables in /tmp/pair010/out/a-sync-100000-{1,2}.out
+END a-sync 100000 rc=0 17:52:05
+BEGIN a-sync 1000000 17:52:05
+pair.sh: sitting 1, supdb-010,supdb-020, 17:52:05
+pair.sh: sitting 2, supdb-020,supdb-010, 17:56:58
+pair.sh: done 18:01:58; tables in /tmp/pair010/out/a-sync-1000000-{1,2}.out
+END a-sync 1000000 rc=0 18:01:58
+BEGIN a-sync 3000000 18:01:58
+pair.sh: sitting 1, supdb-010,supdb-020, 18:01:58
+pair.sh: sitting 2, supdb-020,supdb-010, 18:16:39
+pair.sh: done 18:32:12; tables in /tmp/pair010/out/a-sync-3000000-{1,2}.out
+END a-sync 3000000 rc=0 18:32:12
+BEGIN c-nosync 10000 18:32:12
+pair.sh: sitting 1, supdb-010-nosync,supdb-020-nosync, 18:32:12
+pair.sh: sitting 2, supdb-020-nosync,supdb-010-nosync, 18:33:08
+pair.sh: done 18:34:04; tables in /tmp/pair010/out/c-nosync-10000-{1,2}.out
+END c-nosync 10000 rc=0 18:34:04
+BEGIN c-nosync 100000 18:34:04
+pair.sh: sitting 1, supdb-010-nosync,supdb-020-nosync, 18:34:04
+pair.sh: sitting 2, supdb-020-nosync,supdb-010-nosync, 18:35:07
+pair.sh: done 18:36:10; tables in /tmp/pair010/out/c-nosync-100000-{1,2}.out
+END c-nosync 100000 rc=0 18:36:10
+BEGIN c-nosync 1000000 18:36:10
+pair.sh: sitting 1, supdb-010-nosync,supdb-020-nosync, 18:36:10
+pair.sh: sitting 2, supdb-020-nosync,supdb-010-nosync, 18:40:13
+pair.sh: done 18:44:14; tables in /tmp/pair010/out/c-nosync-1000000-{1,2}.out
+END c-nosync 1000000 rc=0 18:44:14
+BEGIN c-nosync 3000000 18:44:14
+pair.sh: sitting 1, supdb-010-nosync,supdb-020-nosync, 18:44:14
+pair.sh: sitting 2, supdb-020-nosync,supdb-010-nosync, 18:56:44
+pair.sh: done 19:09:34; tables in /tmp/pair010/out/c-nosync-3000000-{1,2}.out
+END c-nosync 3000000 rc=0 19:09:34
+BEGIN b-sync-ids 100000 19:09:34
+pair.sh: sitting 1, supdb-010,supdb-020, 19:09:34
+pair.sh: sitting 2, supdb-020,supdb-010, 19:10:50
+pair.sh: done 19:12:03; tables in /tmp/pair010/out/b-sync-ids-100000-{1,2}.out
+END b-sync-ids 100000 rc=0 19:12:03
+BEGIN b-sync-ids 3000000 19:12:03
+pair.sh: sitting 1, supdb-010,supdb-020, 19:12:03
+pair.sh: sitting 2, supdb-020,supdb-010, 19:27:12
+pair.sh: done 19:42:41; tables in /tmp/pair010/out/b-sync-ids-3000000-{1,2}.out
+END b-sync-ids 3000000 rc=0 19:42:41
+BEGIN c-nosync-ids 100000 19:42:41
+pair.sh: sitting 1, supdb-010-nosync,supdb-020-nosync, 19:42:41
+pair.sh: sitting 2, supdb-020-nosync,supdb-010-nosync, 19:43:44
+pair.sh: done 19:44:47; tables in /tmp/pair010/out/c-nosync-ids-100000-{1,2}.out
+END c-nosync-ids 100000 rc=0 19:44:47
+BEGIN c-nosync-ids 3000000 19:44:47
+pair.sh: sitting 1, supdb-010-nosync,supdb-020-nosync, 19:44:47
+pair.sh: sitting 2, supdb-020-nosync,supdb-010-nosync, 19:57:29
+pair.sh: done 20:10:21; tables in /tmp/pair010/out/c-nosync-ids-3000000-{1,2}.out
+END c-nosync-ids 3000000 rc=0 20:10:21
+BEGIN d-bound 3000000 20:10:21
+pair.sh: sitting 1, supdb-010,supdb-020, 20:10:22
+room.sh: page cache dropped; the group this shell is in holds 330 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d235-83a4-7547-b065-f3e590895f40/claude-code-bash)
+pair.sh: sitting 2, supdb-020,supdb-010, 20:14:08
+room.sh: page cache dropped; the group this shell is in holds 330 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d235-83a4-7547-b065-f3e590895f40/claude-code-bash)
+pair.sh: done 20:17:51; tables in /tmp/pair010/out/d-bound-3000000-{1,2}.out
+END d-bound 3000000 rc=0 20:17:51
+BEGIN d-bound-ids 3000000 20:17:51
+pair.sh: sitting 1, supdb-010,supdb-020, 20:17:51
+room.sh: page cache dropped; the group this shell is in holds 330 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d235-83a4-7547-b065-f3e590895f40/claude-code-bash)
+pair.sh: sitting 2, supdb-020,supdb-010, 20:23:06
+room.sh: page cache dropped; the group this shell is in holds 330 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d235-83a4-7547-b065-f3e590895f40/claude-code-bash)
+pair.sh: sitting 2 did not finish (exit 137); see /tmp/pair010/out/d-bound-ids-3000000-2.err
+  | bench: supdb 7762c564f0377701b27fca9e3907e76f006fb5b2-dirty with features: none
+  | bench: bound 1073741824 bytes in group /sys/fs/cgroup/memory/process_api/01a2d235-83a4-7547-b065-f3e590895f40/claude-code-bash/supdb-bench-27505
+  | bench: each pass in a group of its own with the bound on it, this process in none
+  | bench ab: supdb-020 against supdb-010 at 3000000 keys (ids for keys), scans of 100, 4 pairs, each pass in a process of its own, under a bound of 1073741824 bytes, passes load,read,lag,beside
+  |     83s  rep 1/4
+  |    175s  rep 2/4
+  |    218s  rep 3/4  supdb-010 KILLED under the bound after scan-lag_upd100pct; the rep's pair is lost
+  |    218s  rep 3/4
+  |    298s  rep 4/4
+  | bench ab: 1 of 4 reps killed under the bound: rep 3 supdb-010 after scan-lag_upd100pct; the table is the pairs that ran
+END d-bound-ids 3000000 rc=1 20:28:05
+ALL DONE 20:28:05

@@ -1,0 +1,178 @@
+
+quantity                               supdb-010     supdb-020      B/A B above A   sign p
+beside-rewrite commit_p999_us          7899.9395     5106.9795   0.646x     0/6      0.031  *
+beside-rewrite commit_p99_us           5144.5750     4603.9030   0.895x     0/6      0.031  *
+beside-rewrite commits                  100.0000      100.0000   1.000x     0/0      1.000
+beside-rewrite device_bytes_per_byte        6.7487        6.8917   1.021x     6/6      0.031  *
+beside-rewrite ops                   619524.0000   456264.0000   0.736x     1/6      0.219
+beside-rewrite p50_us                     0.2840        0.2830   0.996x     4/6      0.688
+beside-rewrite p999_us                    4.8310        9.2630   1.917x     4/6      0.688
+beside-rewrite p99_us                     0.6710        0.6590   0.982x     2/6      0.688
+beside-rewrite reads                 519524.0000   356264.0000   0.686x     1/6      0.219
+beside-rewrite reads_per_s          2597275.9448  2542705.8917   0.979x     3/6      1.000
+beside-rewrite secs                       0.2026        0.1501   0.741x     0/6      0.031
+beside-rewrite updates_per_s         493620.7433   668525.4965   1.354x     6/6      0.031  *
+bound-start load_merge_in_flight          0.0000        0.0000     NaNx     0/0      1.000
+bound-start load_seal_in_flight           1.0000        1.0000   1.000x     1/1      1.000
+bound-start memtable_entries              0.0000        0.0000     NaNx     0/0      1.000
+bound-start read_merge_in_flight          0.0000        0.0000     NaNx     0/0      1.000
+bound-start read_seal_in_flight           0.0000        0.0000     NaNx     0/0      1.000
+bound-start shuffled_merge_in_flight        0.0000        0.0000     NaNx     0/0      1.000
+bound-start shuffled_seal_in_flight        0.0000        0.0000     NaNx     0/0      1.000
+lag-burst cpu_us_per_op_upd100pct         2.4838        2.4442   0.984x     3/6      1.000
+lag-burst cpu_us_per_op_upd10pct          1.4497        1.5274   1.054x     5/6      0.219
+lag-burst cpu_us_per_op_upd1pct           0.8450        0.9860   1.167x     4/6      0.688
+lag-burst ops_upd100pct               90000.0000    90000.0000   1.000x     0/0      1.000
+lag-burst ops_upd10pct                 9000.0000     9000.0000   1.000x     0/0      1.000
+lag-burst ops_upd1pct                  1000.0000     1000.0000   1.000x     0/0      1.000
+lag-burst secs_upd100pct                  0.1225        0.1175   0.958x     3/6      1.000
+lag-burst secs_upd10pct                   0.0108        0.0116   1.079x     5/6      0.219
+lag-burst secs_upd1pct                    0.0013        0.0015   1.139x     4/6      0.688
+load bytes_on_disk_per_byte               1.3665        1.3665   1.000x     0/0      1.000
+load commit_p99_us                     1302.5270     1171.4550   0.899x     2/6      0.688
+load commits                            200.0000      200.0000   1.000x     1/1      1.000
+load cpu_us_per_op                        0.5223        0.4808   0.921x     3/6      1.000
+load device_bytes_per_byte                1.4423        1.3706   0.950x     0/6      0.031  *
+load fs_bytes_per_byte                    0.0770        0.0053   0.069x     0/6      0.031  *
+load handed_bytes_per_byte                1.3653        1.3653   1.000x     1/6      0.219
+load ops                             200000.0000   200000.0000   1.000x     1/1      1.000
+load ops_per_s                      1126799.3561  1196440.6155   1.062x     4/6      0.688
+load secs                                 0.1520        0.1624   1.069x     3/6      1.000
+load-shuffled commit_p99_us            1703.9350     1343.4870   0.788x     1/6      0.219
+load-shuffled commits                   100.0000      100.0000   1.000x     0/0      1.000
+load-shuffled cpu_us_per_op               1.1151        0.9628   0.863x     2/6      0.688
+load-shuffled device_bytes_per_byte        2.6033        2.6036   1.000x     3/4      0.625
+load-shuffled ops                    100000.0000   100000.0000   1.000x     0/0      1.000
+load-shuffled ops_per_s              700780.8276   789403.9081   1.126x     3/6      1.000
+load-shuffled secs                        0.1428        0.1269   0.889x     3/6      1.000
+mix100-A cpu_us_per_op                    1.5442        1.5618   1.011x     4/6      0.688
+mix100-A ops                          78116.5000    78835.5000   1.009x     4/6      0.688
+mix100-A ops_per_s                   770860.3133   783279.4433   1.016x     4/6      0.688
+mix100-A secs                             0.1003        0.1005   1.002x     3/6      1.000
+mix100-B cpu_us_per_op                    0.3985        0.3514   0.882x     2/6      0.688
+mix100-B ops                         238069.5000   274314.5000   1.152x     4/6      0.688
+mix100-B ops_per_s                  2361874.0422  2739113.5783   1.160x     4/6      0.688
+mix100-B secs                             0.1002        0.1002   1.000x     2/6      0.688
+mix100-C cpu_us_per_op                    0.1325        0.1243   0.938x     1/6      0.219
+mix100-C ops                         768547.5000   817066.0000   1.063x     4/6      0.688
+mix100-C ops_per_s                  7685371.2391  8170562.5911   1.063x     4/6      0.688
+mix100-C secs                             0.1000        0.1000   1.000x     1/6      0.219
+mix100-D cpu_us_per_op                    0.4898        0.5471   1.117x     4/6      0.688
+mix100-D ops                         205642.0000   217447.5000   1.057x     4/6      0.688
+mix100-D ops_per_s                  2052600.4923  2167967.7091   1.056x     4/6      0.688
+mix100-D secs                             0.1003        0.1003   1.000x     4/6      0.688
+mix100-E cpu_us_per_op                    0.7725        0.6563   0.850x     0/6      0.031  *
+mix100-E ops                         136978.5000   146624.5000   1.070x     3/6      1.000
+mix100-E ops_per_s                  1364915.1024  1461609.9009   1.071x     3/6      1.000
+mix100-E secs                             0.1003        0.1003   1.000x     1/6      0.219
+mix100-F cpu_us_per_op                    1.9710        1.8266   0.927x     1/6      0.219
+mix100-F ops                          65495.0000    67026.5000   1.023x     4/6      0.688
+mix100-F ops_per_s                   649339.3164   667843.2673   1.028x     4/6      0.688
+mix100-F secs                             0.1003        0.1005   1.002x     4/6      0.688
+mix100s-A cpu_us_per_op                   1.7767        2.1154   1.191x     5/6      0.219
+mix100s-A ops                         64710.5000    63622.0000   0.983x     1/6      0.219
+mix100s-A ops_per_s                  645541.2819   635188.9004   0.984x     1/6      0.219
+mix100s-A secs                            0.1002        0.1002   0.999x     3/6      1.000
+mix100s-B cpu_us_per_op                   0.4517        0.3989   0.883x     1/6      0.219
+mix100s-B ops                        243949.5000   253577.0000   1.039x     2/6      0.688
+mix100s-B ops_per_s                 2434904.1665  2530711.5893   1.039x     2/6      0.688
+mix100s-B secs                            0.1002        0.1002   1.000x     4/6      0.688
+mix100s-C cpu_us_per_op                   0.2208        0.1990   0.901x     2/6      0.688
+mix100s-C ops                        461373.0000   509786.5000   1.105x     4/6      0.688
+mix100s-C ops_per_s                 4613660.1706  5097798.7225   1.105x     4/6      0.688
+mix100s-C secs                            0.1000        0.1000   1.000x     0/6      0.031
+mix100s-D cpu_us_per_op                   0.3638        0.4337   1.192x     3/6      1.000
+mix100s-D ops                        273969.0000   256033.0000   0.935x     2/6      0.688
+mix100s-D ops_per_s                 2730128.5352  2540241.3912   0.930x     2/6      0.688
+mix100s-D secs                            0.1002        0.1005   1.003x     5/6      0.219
+mix100s-E cpu_us_per_op                   1.3634        0.9335   0.685x     1/6      0.219
+mix100s-E ops                         91699.0000   103097.5000   1.124x     5/6      0.219
+mix100s-E ops_per_s                  912695.5077  1024653.4251   1.123x     5/6      0.219
+mix100s-E secs                            0.1004        0.1003   0.999x     3/6      1.000
+mix100s-F cpu_us_per_op                   2.3690        1.8352   0.775x     2/6      0.688
+mix100s-F ops                         52287.0000    64438.5000   1.232x     4/6      0.688
+mix100s-F ops_per_s                  522085.3303   643417.9409   1.232x     4/6      0.688
+mix100s-F secs                            0.1002        0.1002   1.000x     2/6      0.688
+prime us_per_page                         1.0182        1.0182   1.000x     3/6      1.000
+read cpu_us_per_op_1t                     0.2291        0.1875   0.818x     0/6      0.031  *
+read cpu_us_per_op_2t                     0.2132        0.1900   0.891x     2/6      0.688
+read cpu_us_per_op_3t                     0.1863        0.1655   0.888x     0/6      0.031  *
+read ops_1t                          439382.5000   541291.5000   1.232x     6/6      0.031
+read ops_2t                          942975.0000  1061067.0000   1.125x     4/6      0.688
+read ops_3t                         1619400.5000  1818764.5000   1.123x     6/6      0.031
+read reads_per_s_1t                 4393770.2546  5412856.8460   1.232x     6/6      0.031  *
+read reads_per_s_2t                 9423469.7814 10608519.1354   1.126x     4/6      0.688
+read reads_per_s_3t                16190574.6876 18176106.7021   1.123x     6/6      0.031  *
+read secs_1t                              0.1000        0.1000   1.000x     2/6      0.688
+read secs_2t                              0.1000        0.1000   1.000x     1/6      0.219
+read secs_3t                              0.1001        0.1001   1.000x     3/6      1.000
+read-absent cpu_us_per_op_1t              0.1065        0.0712   0.669x     1/6      0.219
+read-absent cpu_us_per_op_2t              0.0793        0.0752   0.948x     1/6      0.219
+read-absent cpu_us_per_op_3t              0.0813        0.0687   0.845x     0/6      0.031  *
+read-absent ops_1t                   959581.5000  1413612.0000   1.473x     5/6      0.219
+read-absent ops_2t                  2540867.0000  2677407.0000   1.054x     5/6      0.219
+read-absent ops_3t                  3713766.5000  4389364.5000   1.182x     6/6      0.031
+read-absent reads_per_s_1t          9595690.4173 14136023.8710   1.473x     5/6      0.219
+read-absent reads_per_s_2t         25402046.6184 26763581.8155   1.054x     5/6      0.219
+read-absent reads_per_s_3t         37113096.8500 43846763.1434   1.181x     6/6      0.031  *
+read-absent secs_1t                       0.1000        0.1000   1.000x     0/6      0.031
+read-absent secs_2t                       0.1000        0.1000   1.000x     4/6      0.688
+read-absent secs_3t                       0.1001        0.1001   1.000x     4/6      0.688
+read-latency cpu_us_per_op                0.3116        0.2735   0.878x     1/6      0.219
+read-latency ops                     322570.5000   365083.0000   1.132x     5/6      0.219
+read-latency p99_us                       0.5290        0.4670   0.883x     2/6      0.688
+read-latency secs                         0.1000        0.1000   1.000x     1/6      0.219
+scan cpu_us_per_op                        1.1333        1.1138   0.983x     2/6      0.688
+scan entries_per_s                 88640635.5892 89965928.5411   1.015x     3/6      1.000
+scan ops                              88642.0000    89967.5000   1.015x     3/6      1.000
+scan secs                                 0.1000        0.1000   1.000x     4/6      0.688
+scan-lag cpu_us_per_op_upd0pct            1.1625        1.1685   1.005x     4/6      0.688
+scan-lag cpu_us_per_op_upd100pct          1.6969        1.5985   0.942x     1/6      0.219
+scan-lag cpu_us_per_op_upd10pct           1.7146        1.7826   1.040x     3/6      1.000
+scan-lag cpu_us_per_op_upd1pct            1.3055        1.3201   1.011x     2/6      0.688
+scan-lag entries_per_s_upd0pct     85656060.8149 85838515.7619   1.002x     2/6      0.688
+scan-lag entries_per_s_upd100pct   82080876.7773 86964202.0793   1.059x     4/6      0.688
+scan-lag entries_per_s_upd10pct    61366688.4694 58637248.8703   0.956x     3/6      1.000
+scan-lag entries_per_s_upd1pct     80971772.1947 79434723.2597   0.981x     4/6      0.688
+scan-lag ops_upd0pct                  85657.0000    85850.0000   1.002x     2/6      0.688
+scan-lag ops_upd100pct                82082.0000    86965.5000   1.059x     4/6      0.688
+scan-lag ops_upd10pct                 61367.5000    58638.5000   0.956x     3/6      1.000
+scan-lag ops_upd1pct                  80973.0000    79436.0000   0.981x     4/6      0.688
+scan-lag secs_upd0pct                     0.1000        0.1000   1.000x     5/6      0.219
+scan-lag secs_upd100pct                   0.1000        0.1000   1.000x     4/6      0.688
+scan-lag secs_upd10pct                    0.1000        0.1000   1.000x     3/6      1.000
+scan-lag secs_upd1pct                     0.1000        0.1000   1.000x     3/6      1.000
+scan-lag updates_per_s_upd100pct     734722.7677   766298.2805   1.043x     3/6      1.000
+scan-lag updates_per_s_upd10pct      835225.1422   775894.9588   0.929x     1/6      0.219
+scan-lag updates_per_s_upd1pct       742317.1660   651462.8906   0.878x     2/6      0.688
+scan-lag weighted_ms_upd100pct          124.8840      119.6753   0.958x     3/6      1.000
+scan-lag weighted_ms_upd10pct            14.2899       15.5422   1.088x     5/6      0.219
+scan-lag weighted_ms_upd1pct              4.0924        4.0621   0.993x     3/6      1.000
+scan-lag weighted_ms_updall             143.6144      144.9582   1.009x     5/6      0.219
+ycsb1-A cpu_us_per_op                    24.4526       26.4539   1.082x     3/6      1.000
+ycsb1-A ops                            4032.0000     3984.0000   0.988x     4/6      0.688
+ycsb1-A ops_per_s                     16042.6103    15850.7559   0.988x     4/6      0.688
+ycsb1-A secs                              0.2512        0.2508   0.999x     2/6      0.688
+ycsb1-B cpu_us_per_op                     3.3412        3.2465   0.972x     3/6      1.000
+ycsb1-B ops                           31904.0000    34160.0000   1.071x     4/6      0.688
+ycsb1-B ops_per_s                    127556.0708   136516.5831   1.070x     4/6      0.688
+ycsb1-B secs                              0.2501        0.2502   1.000x     4/6      0.688
+ycsb1-C cpu_us_per_op                     0.2458        0.2199   0.895x     1/6      0.219
+ycsb1-C ops                          409328.0000   456640.0000   1.116x     5/6      0.219
+ycsb1-C ops_per_s                   4093206.5980  4566271.6234   1.116x     5/6      0.219
+ycsb1-C secs                              0.1000        0.1000   1.000x     2/6      0.688
+ycsb1-D cpu_us_per_op                     1.8947        2.0421   1.078x     3/6      1.000
+ycsb1-D ops                           66464.0000    63504.0000   0.955x     4/6      0.688
+ycsb1-D ops_per_s                    265732.5893   253926.3234   0.956x     4/6      0.688
+ycsb1-D secs                              0.2501        0.2500   1.000x     1/6      0.219
+ycsb1-E cpu_us_per_op                     4.7832        4.8302   1.010x     2/6      0.688
+ycsb1-E ops                           27728.0000    28944.0000   1.044x     5/6      0.219
+ycsb1-E ops_per_s                    110803.9734   115581.7323   1.043x     5/6      0.219
+ycsb1-E secs                              0.2502        0.2502   1.000x     4/6      0.688
+ycsb1-F cpu_us_per_op                    24.4343       26.5023   1.085x     3/6      1.000
+ycsb1-F ops                            4320.0000     3440.0000   0.796x     3/6      1.000
+ycsb1-F ops_per_s                     17251.4465    13621.0167   0.790x     3/6      1.000
+ycsb1-F secs                              0.2515        0.2512   0.999x     3/6      1.000
+
+173 quantities: 83 are the pass's own records, and of the rest 13 are marked *, where a coin marks about 2.8; 0 marked **, which holds for the table as a whole (Holm)
+6 pairs can mark nothing **, every pair one way or not: 90 quantities want 12

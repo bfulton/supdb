@@ -1,0 +1,426 @@
+## a-sync-10000
+93 judged cells; 27 agree past 5%
+ 0.244  beside-rewrite     p999_us                      sit1 0.189 sit2 0.315
+ 0.856  beside-rewrite     p50_us                       sit1 0.933 sit2 0.785
+ 0.861  load-shuffled      commit_p99_us                sit1 0.844 sit2 0.879
+ 0.899  load               ops_per_s                    sit1 0.894 sit2 0.903
+ 0.914  mix100-A           ops_per_s                    sit1 0.916 sit2 0.912
+ 1.058  load               device_bytes_per_byte        sit1 1.054 sit2 1.063
+ 1.065  mix100-E           cpu_us_per_op                sit1 1.071 sit2 1.059
+ 1.098  mix100-E           ops_per_s                    sit1 1.108 sit2 1.088
+ 1.098  mix100s-E          ops_per_s                    sit1 1.091 sit2 1.105
+ 1.107  lag-burst          secs_upd10pct                sit1 1.143 sit2 1.071
+ 1.109  mix100s-C          ops_per_s                    sit1 1.107 sit2 1.111
+ 1.113  mix100s-C          cpu_us_per_op                sit1 1.112 sit2 1.114
+ 1.118  ycsb1-A            ops_per_s                    sit1 1.092 sit2 1.145
+ 1.146  read-absent        cpu_us_per_op_3t             sit1 1.179 sit2 1.114
+ 1.149  scan-lag           entries_per_s_upd0pct        sit1 1.165 sit2 1.134
+ 1.153  scan-lag           cpu_us_per_op_upd0pct        sit1 1.166 sit2 1.140
+ 1.153  mix100s-E          cpu_us_per_op                sit1 1.125 sit2 1.182
+ 1.159  read-absent        reads_per_s_3t               sit1 1.207 sit2 1.113
+ 1.161  read               cpu_us_per_op_1t             sit1 1.135 sit2 1.188
+ 1.165  read               reads_per_s_1t               sit1 1.136 sit2 1.195
+ 1.168  read               cpu_us_per_op_2t             sit1 1.188 sit2 1.148
+ 1.176  scan-lag           entries_per_s_upd1pct        sit1 1.175 sit2 1.176
+ 1.182  read               reads_per_s_2t               sit1 1.188 sit2 1.176
+ 1.183  scan-lag           cpu_us_per_op_upd1pct        sit1 1.182 sit2 1.184
+ 1.255  scan-lag           entries_per_s_upd10pct       sit1 1.233 sit2 1.277
+ 1.256  scan-lag           cpu_us_per_op_upd10pct       sit1 1.208 sit2 1.306
+ 2.997  load               fs_bytes_per_byte            sit1 2.762 sit2 3.253
+## a-sync-100000
+93 judged cells; 32 agree past 5%
+ 0.885  mix100s-A          cpu_us_per_op                sit1 0.840 sit2 0.933
+ 1.052  load               device_bytes_per_byte        sit1 1.052 sit2 1.052
+ 1.062  ycsb1-B            ops_per_s                    sit1 1.070 sit2 1.055
+ 1.071  mix100-C           cpu_us_per_op                sit1 1.066 sit2 1.077
+ 1.077  mix100-E           ops_per_s                    sit1 1.071 sit2 1.084
+ 1.079  mix100-C           ops_per_s                    sit1 1.063 sit2 1.095
+ 1.080  mix100-F           cpu_us_per_op                sit1 1.079 sit2 1.080
+ 1.082  scan-lag           entries_per_s_upd100pct      sit1 1.059 sit2 1.106
+ 1.090  scan-lag           cpu_us_per_op_upd100pct      sit1 1.062 sit2 1.119
+ 1.095  read-latency       p99_us                       sit1 1.133 sit2 1.059
+ 1.096  read               cpu_us_per_op_3t             sit1 1.126 sit2 1.066
+ 1.097  ycsb1-C            ops_per_s                    sit1 1.116 sit2 1.078
+ 1.098  mix100s-B          cpu_us_per_op                sit1 1.132 sit2 1.066
+ 1.099  ycsb1-C            cpu_us_per_op                sit1 1.118 sit2 1.080
+ 1.113  mix100-B           cpu_us_per_op                sit1 1.134 sit2 1.092
+ 1.113  mix100s-C          ops_per_s                    sit1 1.105 sit2 1.121
+ 1.116  read-absent        cpu_us_per_op_2t             sit1 1.055 sit2 1.181
+ 1.116  read-absent        reads_per_s_2t               sit1 1.054 sit2 1.182
+ 1.118  mix100s-C          cpu_us_per_op                sit1 1.110 sit2 1.126
+ 1.123  mix100-D           ops_per_s                    sit1 1.056 sit2 1.193
+ 1.125  read               cpu_us_per_op_2t             sit1 1.122 sit2 1.128
+ 1.126  beside-rewrite     commit_p99_us                sit1 1.117 sit2 1.136
+ 1.127  mix100-E           cpu_us_per_op                sit1 1.177 sit2 1.078
+ 1.145  read               reads_per_s_2t               sit1 1.126 sit2 1.164
+ 1.168  read-absent        reads_per_s_3t               sit1 1.181 sit2 1.154
+ 1.171  read-absent        cpu_us_per_op_3t             sit1 1.183 sit2 1.159
+ 1.210  mix100s-F          ops_per_s                    sit1 1.232 sit2 1.188
+ 1.222  mix100s-F          cpu_us_per_op                sit1 1.291 sit2 1.156
+ 1.305  read-absent        reads_per_s_1t               sit1 1.473 sit2 1.156
+ 1.315  read-absent        cpu_us_per_op_1t             sit1 1.496 sit2 1.156
+ 1.419  beside-rewrite     updates_per_s                sit1 1.354 sit2 1.488
+15.503  load               fs_bytes_per_byte            sit1 14.528 sit2 16.543
+## a-sync-1000000
+93 judged cells; 20 agree past 5%
+ 0.556  beside-rewrite     p999_us                      sit1 0.449 sit2 0.689
+ 0.887  beside-rewrite     reads_per_s                  sit1 0.868 sit2 0.907
+ 0.891  beside-rewrite     p99_us                       sit1 0.865 sit2 0.919
+ 0.901  scan-lag           entries_per_s_upd0pct        sit1 0.879 sit2 0.923
+ 0.905  scan-lag           cpu_us_per_op_upd0pct        sit1 0.881 sit2 0.930
+ 1.053  load               device_bytes_per_byte        sit1 1.053 sit2 1.053
+ 1.070  scan-lag           cpu_us_per_op_upd1pct        sit1 1.053 sit2 1.086
+ 1.080  scan-lag           entries_per_s_upd1pct        sit1 1.067 sit2 1.094
+ 1.086  prime              us_per_page                  sit1 1.089 sit2 1.084
+ 1.087  mix100s-F          cpu_us_per_op                sit1 1.071 sit2 1.105
+ 1.095  load               commit_p99_us                sit1 1.109 sit2 1.081
+ 1.100  scan               entries_per_s                sit1 1.118 sit2 1.082
+ 1.107  scan               cpu_us_per_op                sit1 1.126 sit2 1.087
+ 1.237  load-shuffled      commit_p99_us                sit1 1.249 sit2 1.226
+ 1.887  ycsb1-E            cpu_us_per_op                sit1 1.955 sit2 1.822
+ 2.015  ycsb1-E            ops_per_s                    sit1 2.167 sit2 1.874
+ 2.529  beside-rewrite     commit_p99_us                sit1 2.482 sit2 2.576
+ 3.046  beside-rewrite     updates_per_s                sit1 3.002 sit2 3.092
+ 3.171  beside-rewrite     commit_p999_us               sit1 3.219 sit2 3.125
+20.002  load               fs_bytes_per_byte            sit1 19.730 sit2 20.278
+## a-sync-3000000
+93 judged cells; 26 agree past 5%
+ 0.774  scan-lag           updates_per_s_upd1pct        sit1 0.658 sit2 0.910
+ 0.775  lag-burst          secs_upd1pct                 sit1 0.660 sit2 0.911
+ 0.822  read-absent        reads_per_s_2t               sit1 0.774 sit2 0.872
+ 0.835  load               commit_p99_us                sit1 0.807 sit2 0.865
+ 0.838  lag-burst          cpu_us_per_op_upd1pct        sit1 0.760 sit2 0.923
+ 0.847  read-absent        reads_per_s_1t               sit1 0.906 sit2 0.792
+ 0.856  read-absent        cpu_us_per_op_1t             sit1 0.901 sit2 0.813
+ 0.869  beside-rewrite     device_bytes_per_byte        sit1 0.865 sit2 0.872
+ 0.873  load               ops_per_s                    sit1 0.875 sit2 0.871
+ 0.875  ycsb1-C            ops_per_s                    sit1 0.834 sit2 0.919
+ 0.877  read-absent        cpu_us_per_op_2t             sit1 0.830 sit2 0.927
+ 0.879  ycsb1-C            cpu_us_per_op                sit1 0.833 sit2 0.927
+ 0.886  lag-burst          cpu_us_per_op_upd100pct      sit1 0.936 sit2 0.839
+ 0.897  load               cpu_us_per_op                sit1 0.917 sit2 0.879
+ 0.918  read-absent        reads_per_s_3t               sit1 0.944 sit2 0.894
+ 0.919  mix100-C           ops_per_s                    sit1 0.888 sit2 0.951
+ 0.926  prime              us_per_page                  sit1 0.943 sit2 0.909
+ 0.935  mix100-B           ops_per_s                    sit1 0.949 sit2 0.922
+ 1.080  scan-lag           cpu_us_per_op_upd1pct        sit1 1.095 sit2 1.066
+ 1.138  load-shuffled      commit_p99_us                sit1 1.163 sit2 1.114
+ 3.522  ycsb1-E            ops_per_s                    sit1 3.891 sit2 3.188
+ 3.524  ycsb1-E            cpu_us_per_op                sit1 3.918 sit2 3.170
+ 3.962  beside-rewrite     updates_per_s                sit1 3.928 sit2 3.996
+ 5.754  beside-rewrite     commit_p999_us               sit1 5.350 sit2 6.188
+ 7.269  load               fs_bytes_per_byte            sit1 7.844 sit2 6.736
+ 7.815  beside-rewrite     commit_p99_us                sit1 7.620 sit2 8.016
+## c-nosync-10000
+92 judged cells; 31 agree past 5%
+ 0.549  beside-rewrite     p999_us                      sit1 0.512 sit2 0.590
+ 0.787  beside-rewrite     p50_us                       sit1 0.809 sit2 0.766
+ 0.819  beside-rewrite     reads_per_s                  sit1 0.831 sit2 0.806
+ 0.892  load               commit_p99_us                sit1 0.919 sit2 0.866
+ 0.895  beside-rewrite     p99_us                       sit1 0.933 sit2 0.858
+ 1.074  load               device_bytes_per_byte        sit1 1.074 sit2 1.073
+ 1.083  mix100s-E          ops_per_s                    sit1 1.080 sit2 1.085
+ 1.085  read-latency       cpu_us_per_op                sit1 1.110 sit2 1.061
+ 1.111  scan-lag           entries_per_s_upd10pct       sit1 1.077 sit2 1.146
+ 1.119  scan-lag           cpu_us_per_op_upd10pct       sit1 1.090 sit2 1.149
+ 1.120  read-absent        reads_per_s_1t               sit1 1.099 sit2 1.143
+ 1.122  read-absent        cpu_us_per_op_1t             sit1 1.101 sit2 1.142
+ 1.126  load               ops_per_s                    sit1 1.129 sit2 1.123
+ 1.137  load               cpu_us_per_op                sit1 1.114 sit2 1.160
+ 1.148  scan-lag           entries_per_s_upd1pct        sit1 1.131 sit2 1.165
+ 1.155  scan-lag           cpu_us_per_op_upd1pct        sit1 1.141 sit2 1.168
+ 1.160  scan-lag           cpu_us_per_op_upd0pct        sit1 1.176 sit2 1.144
+ 1.163  scan-lag           entries_per_s_upd0pct        sit1 1.181 sit2 1.145
+ 1.166  read-absent        reads_per_s_2t               sit1 1.200 sit2 1.133
+ 1.173  read-absent        cpu_us_per_op_2t             sit1 1.213 sit2 1.134
+ 1.179  read               cpu_us_per_op_1t             sit1 1.237 sit2 1.124
+ 1.185  read               reads_per_s_1t               sit1 1.243 sit2 1.130
+ 1.190  read-absent        reads_per_s_3t               sit1 1.122 sit2 1.262
+ 1.198  read               reads_per_s_3t               sit1 1.353 sit2 1.060
+ 1.198  read-absent        cpu_us_per_op_3t             sit1 1.132 sit2 1.268
+ 1.199  read               cpu_us_per_op_3t             sit1 1.355 sit2 1.060
+ 1.211  read               reads_per_s_2t               sit1 1.179 sit2 1.244
+ 1.217  read               cpu_us_per_op_2t             sit1 1.178 sit2 1.256
+ 1.343  beside-rewrite     updates_per_s                sit1 1.408 sit2 1.281
+ 1.643  beside-rewrite     commit_p99_us                sit1 1.511 sit2 1.787
+ 1.888  beside-rewrite     commit_p999_us               sit1 2.804 sit2 1.270
+## c-nosync-100000
+92 judged cells; 33 agree past 5%
+ 0.474  beside-rewrite     p999_us                      sit1 0.610 sit2 0.368
+ 0.793  beside-rewrite     p99_us                       sit1 0.847 sit2 0.742
+ 0.793  beside-rewrite     p50_us                       sit1 0.897 sit2 0.701
+ 0.814  beside-rewrite     reads_per_s                  sit1 0.905 sit2 0.732
+ 1.056  load               device_bytes_per_byte        sit1 1.056 sit2 1.056
+ 1.060  mix100s-F          cpu_us_per_op                sit1 1.050 sit2 1.071
+ 1.066  load               commit_p99_us                sit1 1.076 sit2 1.055
+ 1.079  scan-lag           cpu_us_per_op_upd100pct      sit1 1.070 sit2 1.088
+ 1.084  read               cpu_us_per_op_2t             sit1 1.074 sit2 1.095
+ 1.084  read               reads_per_s_2t               sit1 1.078 sit2 1.090
+ 1.097  mix100s-D          cpu_us_per_op                sit1 1.128 sit2 1.067
+ 1.099  scan-lag           cpu_us_per_op_upd0pct        sit1 1.051 sit2 1.149
+ 1.101  scan-lag           entries_per_s_upd0pct        sit1 1.054 sit2 1.150
+ 1.112  mix100s-D          ops_per_s                    sit1 1.104 sit2 1.121
+ 1.114  load-shuffled      commit_p99_us                sit1 1.106 sit2 1.123
+ 1.123  ycsb1-B            cpu_us_per_op                sit1 1.134 sit2 1.113
+ 1.131  read               reads_per_s_3t               sit1 1.149 sit2 1.114
+ 1.132  load-shuffled      cpu_us_per_op                sit1 1.082 sit2 1.183
+ 1.137  read               cpu_us_per_op_3t             sit1 1.151 sit2 1.124
+ 1.138  scan-lag           entries_per_s_upd1pct        sit1 1.080 sit2 1.200
+ 1.151  scan-lag           cpu_us_per_op_upd1pct        sit1 1.081 sit2 1.226
+ 1.179  mix100-B           cpu_us_per_op                sit1 1.053 sit2 1.321
+ 1.180  mix100-C           ops_per_s                    sit1 1.074 sit2 1.297
+ 1.184  mix100-B           ops_per_s                    sit1 1.055 sit2 1.328
+ 1.190  mix100-C           cpu_us_per_op                sit1 1.076 sit2 1.317
+ 1.201  read-absent        reads_per_s_3t               sit1 1.095 sit2 1.318
+ 1.202  read-absent        cpu_us_per_op_3t             sit1 1.096 sit2 1.318
+ 1.267  read-absent        cpu_us_per_op_2t             sit1 1.273 sit2 1.261
+ 1.270  read-absent        reads_per_s_2t               sit1 1.275 sit2 1.265
+ 1.271  beside-rewrite     device_bytes_per_byte        sit1 1.251 sit2 1.292
+ 1.767  beside-rewrite     commit_p999_us               sit1 2.222 sit2 1.406
+ 1.823  beside-rewrite     commit_p99_us                sit1 2.148 sit2 1.547
+ 3.957  beside-rewrite     updates_per_s                sit1 3.835 sit2 4.084
+## c-nosync-1000000
+92 judged cells; 19 agree past 5%
+ 0.563  beside-rewrite     p999_us                      sit1 0.506 sit2 0.627
+ 0.773  beside-rewrite     p99_us                       sit1 0.771 sit2 0.775
+ 0.799  beside-rewrite     reads_per_s                  sit1 0.802 sit2 0.796
+ 0.841  beside-rewrite     p50_us                       sit1 0.822 sit2 0.860
+ 0.873  read-absent        reads_per_s_1t               sit1 0.875 sit2 0.871
+ 0.873  read-absent        cpu_us_per_op_1t             sit1 0.877 sit2 0.870
+ 0.923  read-absent        reads_per_s_2t               sit1 0.914 sit2 0.932
+ 0.930  ycsb1-D            cpu_us_per_op                sit1 0.936 sit2 0.925
+ 1.056  load               device_bytes_per_byte        sit1 1.056 sit2 1.056
+ 1.062  load               ops_per_s                    sit1 1.053 sit2 1.072
+ 1.065  beside-rewrite     device_bytes_per_byte        sit1 1.065 sit2 1.065
+ 1.071  ycsb1-E            cpu_us_per_op                sit1 1.053 sit2 1.089
+ 1.107  load               commit_p99_us                sit1 1.152 sit2 1.064
+ 1.195  scan-lag           entries_per_s_upd0pct        sit1 1.069 sit2 1.337
+ 1.199  scan-lag           cpu_us_per_op_upd0pct        sit1 1.071 sit2 1.344
+ 1.658  load-shuffled      commit_p99_us                sit1 1.501 sit2 1.831
+ 7.564  beside-rewrite     commit_p999_us               sit1 7.685 sit2 7.444
+ 8.118  beside-rewrite     updates_per_s                sit1 8.205 sit2 8.032
+15.984  beside-rewrite     commit_p99_us                sit1 16.290 sit2 15.683
+## c-nosync-3000000
+92 judged cells; 22 agree past 5%
+ 0.161  scan-lag           entries_per_s_upd100pct      sit1 0.156 sit2 0.166
+ 0.164  scan-lag           cpu_us_per_op_upd100pct      sit1 0.157 sit2 0.171
+ 0.768  beside-rewrite     p999_us                      sit1 0.763 sit2 0.772
+ 0.867  beside-rewrite     p99_us                       sit1 0.867 sit2 0.867
+ 0.876  beside-rewrite     reads_per_s                  sit1 0.870 sit2 0.883
+ 0.880  read-absent        reads_per_s_1t               sit1 0.906 sit2 0.854
+ 0.881  ycsb1-C            ops_per_s                    sit1 0.930 sit2 0.834
+ 0.881  ycsb1-C            cpu_us_per_op                sit1 0.932 sit2 0.833
+ 0.900  read-absent        cpu_us_per_op_1t             sit1 0.928 sit2 0.874
+ 0.936  mix100s-A          ops_per_s                    sit1 0.939 sit2 0.933
+ 1.092  load-shuffled      ops_per_s                    sit1 1.061 sit2 1.125
+ 1.142  load               ops_per_s                    sit1 1.074 sit2 1.214
+ 1.151  prime              us_per_page                  sit1 1.073 sit2 1.235
+ 1.517  load-shuffled      commit_p99_us                sit1 1.534 sit2 1.499
+ 2.046  scan-lag           weighted_ms_updall           sit1 1.922 sit2 2.177
+ 2.395  lag-burst          cpu_us_per_op_upd100pct      sit1 2.318 sit2 2.475
+ 2.549  scan-lag           weighted_ms_upd100pct        sit1 2.380 sit2 2.731
+ 4.386  beside-rewrite     commit_p99_us                sit1 4.479 sit2 4.295
+ 4.934  lag-burst          secs_upd100pct               sit1 4.793 sit2 5.078
+ 4.941  scan-lag           updates_per_s_upd100pct      sit1 4.793 sit2 5.094
+ 7.456  beside-rewrite     commit_p999_us               sit1 7.015 sit2 7.924
+ 8.504  beside-rewrite     updates_per_s                sit1 8.694 sit2 8.319
+## b-sync-ids-100000
+93 judged cells; 35 agree past 5%
+ 0.804  mix100s-D          cpu_us_per_op                sit1 0.738 sit2 0.876
+ 0.912  mix100-D           ops_per_s                    sit1 0.884 sit2 0.941
+ 0.934  ycsb1-D            cpu_us_per_op                sit1 0.916 sit2 0.952
+ 1.052  load               device_bytes_per_byte        sit1 1.052 sit2 1.053
+ 1.061  ycsb1-A            cpu_us_per_op                sit1 1.070 sit2 1.053
+ 1.070  ycsb1-E            ops_per_s                    sit1 1.069 sit2 1.072
+ 1.076  read               reads_per_s_3t               sit1 1.051 sit2 1.101
+ 1.076  read               cpu_us_per_op_3t             sit1 1.053 sit2 1.099
+ 1.076  read-absent        reads_per_s_2t               sit1 1.087 sit2 1.065
+ 1.077  scan-lag           entries_per_s_upd1pct        sit1 1.086 sit2 1.069
+ 1.079  scan-lag           cpu_us_per_op_upd1pct        sit1 1.083 sit2 1.074
+ 1.081  read-absent        cpu_us_per_op_2t             sit1 1.089 sit2 1.073
+ 1.096  read-latency       cpu_us_per_op                sit1 1.118 sit2 1.075
+ 1.104  read-absent        cpu_us_per_op_1t             sit1 1.107 sit2 1.101
+ 1.109  mix100s-C          cpu_us_per_op                sit1 1.167 sit2 1.055
+ 1.111  read-absent        reads_per_s_1t               sit1 1.119 sit2 1.102
+ 1.117  mix100s-C          ops_per_s                    sit1 1.158 sit2 1.076
+ 1.118  mix100-C           ops_per_s                    sit1 1.127 sit2 1.109
+ 1.128  mix100-C           cpu_us_per_op                sit1 1.140 sit2 1.115
+ 1.131  mix100s-B          ops_per_s                    sit1 1.157 sit2 1.106
+ 1.133  read-absent        reads_per_s_3t               sit1 1.074 sit2 1.194
+ 1.136  read-absent        cpu_us_per_op_3t             sit1 1.080 sit2 1.195
+ 1.140  mix100s-B          cpu_us_per_op                sit1 1.160 sit2 1.121
+ 1.144  beside-rewrite     commit_p99_us                sit1 1.056 sit2 1.240
+ 1.152  mix100-E           cpu_us_per_op                sit1 1.240 sit2 1.070
+ 1.165  mix100-B           ops_per_s                    sit1 1.176 sit2 1.154
+ 1.166  scan               entries_per_s                sit1 1.131 sit2 1.202
+ 1.169  scan               cpu_us_per_op                sit1 1.136 sit2 1.203
+ 1.230  mix100s-F          ops_per_s                    sit1 1.199 sit2 1.261
+ 1.262  mix100s-E          ops_per_s                    sit1 1.314 sit2 1.211
+ 1.273  mix100s-E          cpu_us_per_op                sit1 1.298 sit2 1.249
+ 1.340  beside-rewrite     commit_p999_us               sit1 1.067 sit2 1.684
+ 1.428  beside-rewrite     updates_per_s                sit1 1.434 sit2 1.421
+ 1.481  mix100s-F          cpu_us_per_op                sit1 1.459 sit2 1.504
+15.355  load               fs_bytes_per_byte            sit1 13.474 sit2 17.500
+## b-sync-ids-3000000
+93 judged cells; 33 agree past 5%
+ 0.213  scan-lag           entries_per_s_upd100pct      sit1 0.221 sit2 0.205
+ 0.231  scan-lag           cpu_us_per_op_upd100pct      sit1 0.236 sit2 0.226
+ 0.784  beside-rewrite     p999_us                      sit1 0.774 sit2 0.795
+ 0.869  beside-rewrite     device_bytes_per_byte        sit1 0.873 sit2 0.865
+ 0.869  mix100-F           ops_per_s                    sit1 0.884 sit2 0.855
+ 0.879  load               commit_p99_us                sit1 0.891 sit2 0.867
+ 0.886  mix100-F           cpu_us_per_op                sit1 0.898 sit2 0.873
+ 0.906  load               ops_per_s                    sit1 0.916 sit2 0.896
+ 0.906  lag-burst          secs_upd10pct                sit1 0.914 sit2 0.899
+ 0.907  scan-lag           updates_per_s_upd10pct       sit1 0.914 sit2 0.899
+ 0.922  mix100-A           ops_per_s                    sit1 0.928 sit2 0.915
+ 0.931  mix100-A           cpu_us_per_op                sit1 0.947 sit2 0.916
+ 0.944  lag-burst          cpu_us_per_op_upd10pct       sit1 0.939 sit2 0.949
+ 1.057  scan-lag           cpu_us_per_op_upd0pct        sit1 1.055 sit2 1.058
+ 1.076  ycsb1-F            ops_per_s                    sit1 1.095 sit2 1.057
+ 1.105  ycsb1-F            cpu_us_per_op                sit1 1.055 sit2 1.157
+ 1.112  ycsb1-D            ops_per_s                    sit1 1.143 sit2 1.082
+ 1.119  ycsb1-B            ops_per_s                    sit1 1.097 sit2 1.141
+ 1.123  scan-lag           cpu_us_per_op_upd10pct       sit1 1.069 sit2 1.179
+ 1.128  ycsb1-D            cpu_us_per_op                sit1 1.072 sit2 1.187
+ 1.183  mix100s-E          ops_per_s                    sit1 1.162 sit2 1.204
+ 1.246  load-shuffled      commit_p99_us                sit1 1.289 sit2 1.205
+ 1.352  lag-burst          secs_upd100pct               sit1 1.283 sit2 1.426
+ 1.354  scan-lag           updates_per_s_upd100pct      sit1 1.286 sit2 1.426
+ 1.395  mix100-E           cpu_us_per_op                sit1 1.347 sit2 1.444
+ 1.493  mix100-E           ops_per_s                    sit1 1.441 sit2 1.548
+ 1.551  lag-burst          cpu_us_per_op_upd100pct      sit1 1.529 sit2 1.574
+ 3.340  ycsb1-E            cpu_us_per_op                sit1 3.213 sit2 3.471
+ 3.397  ycsb1-E            ops_per_s                    sit1 3.374 sit2 3.421
+ 4.303  beside-rewrite     updates_per_s                sit1 4.320 sit2 4.286
+ 4.549  beside-rewrite     commit_p999_us               sit1 4.424 sit2 4.677
+ 5.700  beside-rewrite     commit_p99_us                sit1 5.675 sit2 5.725
+10.036  load               fs_bytes_per_byte            sit1 10.783 sit2 9.342
+## c-nosync-ids-100000
+92 judged cells; 33 agree past 5%
+ 0.327  beside-rewrite     p999_us                      sit1 0.395 sit2 0.270
+ 0.698  beside-rewrite     p99_us                       sit1 0.711 sit2 0.685
+ 0.731  beside-rewrite     p50_us                       sit1 0.760 sit2 0.703
+ 0.740  beside-rewrite     reads_per_s                  sit1 0.767 sit2 0.714
+ 1.056  load               device_bytes_per_byte        sit1 1.056 sit2 1.055
+ 1.067  ycsb1-B            ops_per_s                    sit1 1.065 sit2 1.069
+ 1.067  mix100-C           ops_per_s                    sit1 1.078 sit2 1.056
+ 1.069  mix100-C           cpu_us_per_op                sit1 1.081 sit2 1.058
+ 1.074  read               reads_per_s_3t               sit1 1.068 sit2 1.081
+ 1.075  read               cpu_us_per_op_3t             sit1 1.068 sit2 1.081
+ 1.082  mix100s-E          ops_per_s                    sit1 1.101 sit2 1.064
+ 1.089  mix100s-E          cpu_us_per_op                sit1 1.084 sit2 1.094
+ 1.090  read-absent        cpu_us_per_op_1t             sit1 1.083 sit2 1.097
+ 1.091  read-absent        reads_per_s_1t               sit1 1.082 sit2 1.099
+ 1.093  ycsb1-F            cpu_us_per_op                sit1 1.119 sit2 1.068
+ 1.095  mix100s-C          ops_per_s                    sit1 1.076 sit2 1.114
+ 1.097  read-absent        cpu_us_per_op_3t             sit1 1.100 sit2 1.093
+ 1.097  mix100s-C          cpu_us_per_op                sit1 1.077 sit2 1.117
+ 1.098  scan-lag           cpu_us_per_op_upd100pct      sit1 1.099 sit2 1.097
+ 1.099  read-absent        reads_per_s_3t               sit1 1.106 sit2 1.093
+ 1.102  ycsb1-E            ops_per_s                    sit1 1.082 sit2 1.122
+ 1.103  read-absent        reads_per_s_2t               sit1 1.101 sit2 1.105
+ 1.103  read-absent        cpu_us_per_op_2t             sit1 1.101 sit2 1.105
+ 1.103  ycsb1-E            cpu_us_per_op                sit1 1.086 sit2 1.121
+ 1.106  mix100-D           cpu_us_per_op                sit1 1.056 sit2 1.158
+ 1.107  ycsb1-D            cpu_us_per_op                sit1 1.062 sit2 1.153
+ 1.120  mix100-E           cpu_us_per_op                sit1 1.060 sit2 1.184
+ 1.130  mix100-E           ops_per_s                    sit1 1.067 sit2 1.196
+ 1.166  load-shuffled      commit_p99_us                sit1 1.225 sit2 1.110
+ 1.320  beside-rewrite     device_bytes_per_byte        sit1 1.326 sit2 1.313
+ 1.775  beside-rewrite     commit_p99_us                sit1 1.700 sit2 1.853
+ 2.063  beside-rewrite     commit_p999_us               sit1 2.922 sit2 1.456
+ 4.395  beside-rewrite     updates_per_s                sit1 4.477 sit2 4.315
+## c-nosync-ids-3000000
+92 judged cells; 25 agree past 5%
+ 0.161  scan-lag           entries_per_s_upd100pct      sit1 0.153 sit2 0.170
+ 0.162  scan-lag           cpu_us_per_op_upd100pct      sit1 0.154 sit2 0.171
+ 0.762  beside-rewrite     p999_us                      sit1 0.742 sit2 0.783
+ 0.859  beside-rewrite     p99_us                       sit1 0.838 sit2 0.880
+ 0.864  beside-rewrite     reads_per_s                  sit1 0.863 sit2 0.865
+ 0.932  load               commit_p99_us                sit1 0.947 sit2 0.917
+ 0.939  beside-rewrite     p50_us                       sit1 0.926 sit2 0.952
+ 1.065  scan-lag           weighted_ms_upd10pct         sit1 1.071 sit2 1.058
+ 1.070  scan-lag           cpu_us_per_op_upd10pct       sit1 1.057 sit2 1.083
+ 1.071  scan-lag           entries_per_s_upd10pct       sit1 1.068 sit2 1.075
+ 1.081  ycsb1-E            ops_per_s                    sit1 1.097 sit2 1.065
+ 1.086  ycsb1-E            cpu_us_per_op                sit1 1.105 sit2 1.068
+ 1.125  mix100s-E          ops_per_s                    sit1 1.099 sit2 1.152
+ 1.128  scan-lag           weighted_ms_upd1pct          sit1 1.174 sit2 1.083
+ 1.151  scan-lag           cpu_us_per_op_upd1pct        sit1 1.207 sit2 1.097
+ 1.162  scan-lag           entries_per_s_upd1pct        sit1 1.220 sit2 1.106
+ 1.917  load-shuffled      commit_p99_us                sit1 1.770 sit2 2.077
+ 2.283  scan-lag           weighted_ms_updall           sit1 2.332 sit2 2.235
+ 2.713  lag-burst          cpu_us_per_op_upd100pct      sit1 2.847 sit2 2.586
+ 2.890  scan-lag           weighted_ms_upd100pct        sit1 2.949 sit2 2.831
+ 4.374  beside-rewrite     commit_p99_us                sit1 4.355 sit2 4.393
+ 6.015  lag-burst          secs_upd100pct               sit1 6.249 sit2 5.790
+ 6.016  scan-lag           updates_per_s_upd100pct      sit1 6.250 sit2 5.790
+ 8.358  beside-rewrite     commit_p999_us               sit1 8.521 sit2 8.199
+ 9.190  beside-rewrite     updates_per_s                sit1 8.937 sit2 9.450
+## d-bound-3000000
+61 judged cells; 31 agree past 5%
+ 0.023  scan-lag           read_bytes_per_op_upd100pct  sit1 0.145 sit2 0.004
+ 0.044  load-shuffled      bg_read_bytes_per_op         sit1 0.847 sit2 0.002
+ 0.137  scan-lag           bg_read_bytes_per_op_upd100pct sit1 0.130 sit2 0.144
+ 0.161  scan-lag           entries_per_s_upd100pct      sit1 0.188 sit2 0.138
+ 0.252  scan-lag           cpu_us_per_op_upd100pct      sit1 0.271 sit2 0.234
+ 0.545  scan-lag           refaults_per_op_upd100pct    sit1 0.526 sit2 0.564
+ 0.819  lag-burst          secs_upd1pct                 sit1 0.782 sit2 0.858
+ 0.821  scan-lag           updates_per_s_upd1pct        sit1 0.783 sit2 0.862
+ 0.867  lag-burst          cpu_us_per_op_upd1pct        sit1 0.836 sit2 0.899
+ 0.887  load               commit_p99_us                sit1 0.905 sit2 0.870
+ 0.897  scan-lag           weighted_ms_upd100pct        sit1 0.920 sit2 0.873
+ 0.909  scan-lag           weighted_ms_updall           sit1 0.940 sit2 0.879
+ 1.062  beside-rewrite     device_bytes_per_byte        sit1 1.057 sit2 1.067
+ 1.088  scan-lag           updates_per_s_upd100pct      sit1 1.069 sit2 1.106
+ 1.088  lag-burst          secs_upd100pct               sit1 1.069 sit2 1.106
+ 1.104  lag-burst          cpu_us_per_op_upd100pct      sit1 1.076 sit2 1.133
+ 1.158  beside-rewrite     updates_per_s                sit1 1.170 sit2 1.146
+ 1.219  lag-burst          read_bytes_per_op_upd100pct  sit1 1.345 sit2 1.105
+ 1.230  lag-burst          bg_read_bytes_per_op_upd100pct sit1 1.097 sit2 1.378
+ 1.237  load-shuffled      commit_p99_us                sit1 1.306 sit2 1.173
+ 1.968  beside-rewrite     commit_p999_us               sit1 1.930 sit2 2.008
+ 2.367  lag-burst          refaults_per_op_upd100pct    sit1 2.110 sit2 2.654
+ 4.095  beside-rewrite     bg_read_bytes_per_op         sit1 3.809 sit2 4.402
+ 4.218  beside-rewrite     p50_us                       sit1 4.253 sit2 4.183
+10.779  load               fs_bytes_per_byte            sit1 9.734 sit2 11.935
+16.438  beside-rewrite     read_bytes_per_op            sit1 12.986 sit2 20.807
+26.370  beside-rewrite     majfaults_per_op             sit1 12.200 sit2 57.000
+28.007  beside-rewrite     reads_per_s                  sit1 29.332 sit2 26.741
+40.028  beside-rewrite     refaults_per_op              sit1 23.333 sit2 68.667
+85.408  beside-rewrite     p999_us                      sit1 73.785 sit2 98.862
+293.888  beside-rewrite     p99_us                       sit1 326.367 sit2 264.641
+## d-bound-ids-3000000
+54 judged cells; 31 agree past 5%
+ 0.055  load-shuffled      bg_read_bytes_per_op         sit1 0.783 sit2 0.004
+ 0.451  scan-lag           cpu_us_per_op_upd100pct      sit1 0.442 sit2 0.460
+ 0.756  lag-burst          secs_upd1pct                 sit1 0.703 sit2 0.813
+ 0.759  scan-lag           updates_per_s_upd1pct        sit1 0.708 sit2 0.813
+ 0.824  lag-burst          cpu_us_per_op_upd1pct        sit1 0.765 sit2 0.887
+ 0.928  lag-burst          secs_upd10pct                sit1 0.911 sit2 0.945
+ 0.928  scan-lag           updates_per_s_upd10pct       sit1 0.912 sit2 0.945
+ 1.114  load-shuffled      commit_p99_us                sit1 1.084 sit2 1.146
+ 1.122  scan-lag           cpu_us_per_op_upd1pct        sit1 1.171 sit2 1.074
+ 1.132  scan-lag           entries_per_s_upd1pct        sit1 1.180 sit2 1.085
+ 1.161  scan-lag           cpu_us_per_op_upd10pct       sit1 1.122 sit2 1.203
+ 1.414  beside-rewrite     updates_per_s                sit1 1.376 sit2 1.453
+ 1.439  beside-rewrite     commit_p99_us                sit1 1.488 sit2 1.391
+ 1.445  lag-burst          read_bytes_per_op_upd100pct  sit1 1.429 sit2 1.462
+ 1.694  scan-lag           entries_per_s_upd100pct      sit1 1.844 sit2 1.556
+ 1.721  beside-rewrite     device_bytes_per_byte        sit1 1.710 sit2 1.733
+ 2.396  lag-burst          cpu_us_per_op_upd100pct      sit1 1.640 sit2 3.501
+ 2.982  beside-rewrite     p50_us                       sit1 3.276 sit2 2.714
+ 3.174  scan-lag           weighted_ms_updall           sit1 2.647 sit2 3.806
+ 3.605  scan-lag           weighted_ms_upd100pct        sit1 2.879 sit2 4.515
+ 4.033  lag-burst          secs_upd100pct               sit1 2.976 sit2 5.467
+ 4.042  scan-lag           updates_per_s_upd100pct      sit1 2.988 sit2 5.467
+ 5.918  beside-rewrite     reads_per_s                  sit1 8.186 sit2 4.279
+ 5.954  beside-rewrite     commit_p999_us               sit1 6.834 sit2 5.188
+ 8.366  load               fs_bytes_per_byte            sit1 11.028 sit2 6.347
+13.601  lag-burst          bg_read_bytes_per_op_upd100pct sit1 2.070 sit2 89.351
+17.876  beside-rewrite     p999_us                      sit1 22.975 sit2 13.909
+46.162  beside-rewrite     p99_us                       sit1 60.706 sit2 35.103
+74.969  beside-rewrite     bg_read_bytes_per_op         sit1 74.381 sit2 75.561
+107.217  beside-rewrite     read_bytes_per_op            sit1 5.522 sit2 2081.675
+1128.860  scan-lag           bg_read_bytes_per_op_upd100pct sit1 54.117 sit2 23547.437
