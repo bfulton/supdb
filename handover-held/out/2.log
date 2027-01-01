@@ -1,0 +1,16 @@
+bench: supdb 2a8b72d9a47507a7fbb486a86dfc9b4b67384e27 with features: none
+bench run: scale full on Intel(R) Xeon(R) Processor @ 2.10GHz (1 reps, rungs 3000000, arms faster,supdb-heldpartinplace,supdb-heldinplace; faster left out: the multi workload: its binding takes 16-byte keys and 100-byte values, and these are 20 and 100)
+bench run: up to 3000000 keys, 0.3 GB of records; 2.6 GB of disk, of 54.6 GB free; about 14 minutes of timed passes; the run takes longer than its timed passes, by what is done between them
+      0s  floors rep 0 (warmup)  wal    2064658 ops/s  mmap    12.92 GB/s  chase   7483486/s  page  0.88 us
+      0s  floors rep 1  wal    2499031 ops/s  mmap    12.84 GB/s  chase   7415004/s  page  0.83 us
+      0s  reclaimed the scan floor's file, 0.3 GB
+loadphases faster size 3000000 commits 3000 ms 765.29 first 0.33 max 8.92 sync 196.07 total 1268.34 | commits cpu 1070.4 flt 217 | sync cpu 9.2 flt 9 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 3000000 device_mb 436.3960 handed_mb n/a process_mb 436.2936 after_sync_mb 0.1024 device 436396032 handed -1
+coldread faster 3000000: 452 ns a get cold, 385 unchurned, cold slower in 29 of 32 rounds of 256 gets; unchurned: wall 4372 us, own cpu 3970, others' cpu 0, preempted 0; cold: wall 6294 us, own cpu 5695, others' cpu 0, preempted 0
+loadphases faster size 3000000 commits 3000 ms 740.92 first 0.27 max 7.38 sync 188.89 total 1289.78 | commits cpu 1098.1 flt 229 | sync cpu 7.0 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes faster size 3000000 device_mb 436.3960 handed_mb n/a process_mb 436.2936 after_sync_mb 0.1024 device 436396032 handed -1
+loadphases faster size 3000000 commits 3000 ms 661.25 first 0.32 max 0.35 sync 185.35 total 1110.38 | commits cpu 924.8 flt 16 | sync cpu 8.5 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadphases faster size 3000000 commits 3000 ms 739.90 first 0.28 max 9.90 sync 183.38 total 1198.15 | commits cpu 1014.7 flt 231 | sync cpu 8.9 flt 10 | drains_owed 0 | in_flight_at_sync 0 mb 0
+     53s  size   3000000  rep 0 (warmup)  faster          load    2365304 ops/s  read    2806690/s  3t    8453661/s  scan         NaN/s  3t           0/s  mix100-A   3446455/s  prime  1.03 us/pg  rss 0.03 GB
+loadphases supdb-heldpartinplace size 3000000 commits 3000 ms 605.63 first 0.41 max 208.91 sync 66.42 total 886.23 | commits cpu 457.6 flt 2021 | sync cpu 1.2 flt 2 | drains_owed 0 | in_flight_at_sync 0 mb 0
+loadbytes supdb-heldpartinplace size 3000000 device_mb 591.5443 handed_mb 460.3921 process_mb 440.3896 after_sync_mb 150.6386 device 591544320 handed 460392058
