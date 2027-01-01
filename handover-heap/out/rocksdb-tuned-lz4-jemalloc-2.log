@@ -1,0 +1,12 @@
+bench: supdb 2a8b72d9a47507a7fbb486a86dfc9b4b67384e27 with features: none
+bench: bound 1342177280 bytes in group /sys/fs/cgroup/memory/process_api/01a2d1e8-dfce-77d5-9c82-6a3f34dae851/claude-code-bash/supdb-bench-27255
+bench: each pass in a group of its own with the bound on it, this process in none
+bench run: scale ooc on Intel(R) Xeon(R) Processor @ 2.10GHz (1 reps, rungs 10000000, arms rocksdb-tuned-lz4, bound 1342177280 bytes, ops divided by 10, ids for keys)
+bench run: up to 10000000 keys, 1.2 GB of records; 3.6 GB of disk, of 44.7 GB free; about 8 minutes of timed passes; the run takes longer than its timed passes, by what is done between them
+      1s  floors rep 0 (warmup)  wal    2031027 ops/s  mmap     1.54 GB/s  chase   7511583/s  page  0.82 us  seek p50      45 p99     178 us x1.00  again p50      41 p99     157 us x1.00
+      2s  floors rep 1  wal    1919507 ops/s  mmap     1.42 GB/s  chase   7664704/s  page  0.86 us  seek p50      42 p99     160 us x1.00  again p50      39 p99     156 us x1.00
+      2s  the scan floor's file stays for the seek floors, 1.2 GB
+    292s  size  10000000  rep 1  rocksdb-tuned-lz4 load    1328158 ops/s  read      49176/s  3t     164214/s  scan     2320897/s  3t     6273734/s  mix100-A    206532/s  prime  2.44 us/pg  rss 0.04 GB  counts load ok (0B/0mf/0rf), read_1t odd (1232285696B/0mf/300851rf), read-latency odd (875343872B/0mf/213707rf), read_2t odd (1785802752B/0mf/435987rf), read_3t odd (2742317056B/0mf/669511rf), scan odd (14630912B/0mf/3572rf), scan_2t odd (3135889408B/0mf/765598rf), scan_3t odd (4843114496B/0mf/1182401rf), mix100-C odd (29016064B/0mf/7084rf), mix100-B odd (21577728B/0mf/5184rf), mix100-A odd (15560704B/0mf/2966rf), mix100-F odd (31645696B/0mf/6893rf), mix100-D odd (197890048B/0mf/48229rf), mix100-E odd (57348096B/0mf/13918rf), mix100s-C odd (142409728B/0mf/34768rf), mix100s-B odd (128102400B/0mf/31191rf), mix100s-A odd (79458304B/0mf/18566rf), mix100s-F odd (162856960B/0mf/38927rf), mix100s-D odd (48513024B/0mf/11760rf), mix100s-E odd (237916160B/0mf/58001rf), load-shuffled odd (0B/0mf/7168rf)
+    292s  size  10000000  rep 1  floors  seek p50      41 p99     201 us x1.00  again p50      38 p99     119 us x1.00
+    292s  banked rungs through 10000000 to /tmp/heapcmp/out/rocksdb-tuned-lz4-jemalloc-2/passes/ooc/20270101T163813Z-2a8b72d.json
+/tmp/heapcmp/out/rocksdb-tuned-lz4-jemalloc-2/passes/ooc/20270101T163813Z-2a8b72d.json

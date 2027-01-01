@@ -1,0 +1,12 @@
+bench: supdb 2a8b72d9a47507a7fbb486a86dfc9b4b67384e27 with features: none
+bench: bound 1342177280 bytes in group /sys/fs/cgroup/memory/process_api/01a2d1e8-dfce-77d5-9c82-6a3f34dae851/claude-code-bash/supdb-bench-27362
+bench: each pass in a group of its own with the bound on it, this process in none
+bench run: scale ooc on Intel(R) Xeon(R) Processor @ 2.10GHz (1 reps, rungs 10000000, arms rocksdb-tuned-lz4, bound 1342177280 bytes, ops divided by 10, ids for keys)
+bench run: up to 10000000 keys, 1.2 GB of records; 3.6 GB of disk, of 44.7 GB free; about 8 minutes of timed passes; the run takes longer than its timed passes, by what is done between them
+      1s  floors rep 0 (warmup)  wal    2014556 ops/s  mmap     1.49 GB/s  chase   7641289/s  page  0.81 us  seek p50      49 p99     322 us x1.00  again p50      38 p99     279 us x1.00
+      2s  floors rep 1  wal    1415962 ops/s  mmap     1.31 GB/s  chase   5940681/s  page  0.92 us  seek p50      40 p99     198 us x1.00  again p50      43 p99     233 us x1.00
+      2s  the scan floor's file stays for the seek floors, 1.2 GB
+    246s  size  10000000  rep 1  rocksdb-tuned-lz4 load    1314355 ops/s  read     101483/s  3t     171742/s  scan     2712569/s  3t     5674688/s  mix100-A    249983/s  prime  2.49 us/pg  rss 0.03 GB  counts load odd (0B/0mf/1rf), read_1t odd (20480B/2mf/17rf), read-latency ok (0B/0mf/0rf), read_2t odd (0B/0mf/16rf), read_3t odd (0B/0mf/32rf), scan ok (0B/0mf/0rf), scan_2t ok (0B/0mf/0rf), scan_3t ok (0B/0mf/0rf), mix100-C ok (0B/0mf/0rf), mix100-B ok (323584B/0mf/0rf), mix100-A ok (3411968B/0mf/0rf), mix100-F ok (3411968B/0mf/0rf), mix100-D odd (4595712B/0mf/1038rf), mix100-E odd (2768896B/0mf/593rf), mix100s-C ok (0B/0mf/0rf), mix100s-B ok (339968B/0mf/0rf), mix100s-A odd (4554752B/0mf/279rf), mix100s-F odd (13221888B/0mf/2395rf), mix100s-D odd (4296704B/0mf/965rf), mix100s-E odd (21241856B/0mf/5102rf), load-shuffled odd (0B/0mf/13568rf)
+    246s  size  10000000  rep 1  floors  seek p50      53 p99     340 us x1.00  again p50      43 p99     484 us x1.00
+    246s  banked rungs through 10000000 to /tmp/heapcmp/out/rocksdb-tuned-lz4-oneheap-2/passes/ooc/20270101T164307Z-2a8b72d.json
+/tmp/heapcmp/out/rocksdb-tuned-lz4-oneheap-2/passes/ooc/20270101T164307Z-2a8b72d.json
