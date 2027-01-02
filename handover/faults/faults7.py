@@ -8,26 +8,23 @@ F = [
   "        let at = self.all.iter().position(kept).filter(|_| !ZZ(1146));\n        let at = at.or(self.ended.filter(|_| !crate::zz(1147)));\n        let at = at.unwrap_or(0);\n"),
  (1119, D, "        let others = self.all.iter().map(crate::Error::as_io);\n", "        let others = self\n            .all\n            .iter()\n            .filter(|_| !ZZ(1119))\n            .map(crate::Error::as_io);\n"),
  (1152, DS, "            met.ended = Some(met.add(e));\n", "            let at = met.add(e);\n            met.ended = Some(at).filter(|_| !ZZ(1152));\n"),
- (1149, DS, "        let waits = self.pending_err.take().into_iter();\n        for e in waits.chain(shared.take_maint_err()) {\n            met.add(e.into());\n        }\n",
-  "        let waits = self.pending_err.take().filter(|_| !ZZ(1149)).into_iter();\n        if !crate::zz(1150) {\n            for e in shared.take_maint_err() {\n                met.add(e.into());\n            }\n        }\n        for e in waits {\n            met.add(e.into());\n        }\n"),
- (1151, DS, "        drop(self);\n        if let Some(e) = shared.take_maint_err() {\n            met.add(e.into());\n        }\n        met.answer()\n",
-  "        drop(self);\n        if let Some(e) = shared.take_maint_err().filter(|_| !ZZ(1151)) {\n            met.add(e.into());\n        }\n        met.answer()\n"),
- (1142, DS, "        let own = !waited || self.failure_waits();\n", "        let own = (!waited || self.failure_waits() || ZZ(1142)) && !crate::zz(1143);\n"),
- (1145, DS, "        let of = |e: &crate::Error| (e.kind(), e.raw_os_error());\n        let again = step(self);\n        let met_again = |e: &crate::Error| own && of(e) == of(&first) && of(e).1.is_some();\n        if !again.as_ref().is_err_and(met_again) {\n            met.add(first);\n        }\n        again\n",
-  "        let of = |e: &crate::Error| {\n            let kind = if ZZ(1145) {\n                crate::ErrorKind::Io\n            } else {\n                e.kind()\n            };\n            (kind, e.raw_os_error())\n        };\n        let again = step(self);\n        let met_again = |e: &crate::Error| {\n            own && (of(e) == of(&first) || (crate::zz(1148) && of(e).0 == of(&first).0))\n                && (of(e).1.is_some() || crate::zz(1144))\n        };\n        if !again.as_ref().is_err_and(met_again) {\n            met.add(first);\n        }\n        if crate::zz(897) {\n            return Ok(());\n        }\n        again\n"),
+ (1149, 'src/db/db_seams.rs', '        shared.begin_close();\n        if let Some(e) = self.pending_err.take() {\n            met.add(e.into());\n        }\n', '        if !crate::zz(1150) {\n            shared.begin_close();\n        }\n        if let Some(e) = self.pending_err.take().filter(|_| !ZZ(1149)) {\n            met.add(e.into());\n        }\n'),
+ (1151, 'src/db/db_seams.rs', '        drop(self);\n        for e in shared.left_closing() {\n            met.add_left(e);\n        }\n        met.answer()\n', '        drop(self);\n        for e in shared.left_closing() {\n            if !ZZ(1151) {\n                met.add_left(e);\n            }\n        }\n        met.answer()\n'),
+ (1142, 'src/db/db_seams.rs', '        let waited = self.pending_err.is_some();\n', '        let waited = (self.pending_err.is_some() && !ZZ(1142)) || crate::zz(1143);\n'),
+ (1145, 'src/db/db_seams.rs', '        let of = |e: &crate::Error| (e.kind(), e.raw_os_error());\n        let again = step(self);\n        let met_again = |e: &crate::Error| !waited && of(e) == of(&first) && of(e).1.is_some();\n        if !again.as_ref().is_err_and(met_again) {\n            met.add(first);\n        }\n        again\n', '        let of = |e: &crate::Error| {\n            let kind = if ZZ(1145) {\n                crate::ErrorKind::Io\n            } else {\n                e.kind()\n            };\n            (kind, e.raw_os_error())\n        };\n        let again = step(self);\n        let met_again = |e: &crate::Error| {\n            !waited\n                && (of(e) == of(&first) || (crate::zz(1148) && of(e).0 == of(&first).0))\n                && (of(e).1.is_some() || crate::zz(1144))\n        };\n        if !again.as_ref().is_err_and(met_again) {\n            met.add(first);\n        }\n        if crate::zz(897) {\n            return Ok(());\n        }\n        again\n'),
  # A conditional write's turn.
  (1125, T, "        if compared > LEAN_COPY && !(done && shared_chunk_len(w) > LEAN_COPY) {\n            self.give_way_asked(c.lock);\n        }\n",
   "        let itself = (done || crate::zz(1153))\n            && (shared_chunk_len(w) > LEAN_COPY || crate::zz(1127))\n            && !crate::zz(1154);\n        if (compared > LEAN_COPY || crate::zz(1126)) && !itself && !ZZ(1125) {\n            self.give_way_asked(c.lock);\n        }\n"),
  # A long scan's end over a store that has closed.
  (1157, E, "            self.leave_by(by, census, true);\n            return self.long_read_gone();\n        };\n", "            self.leave_by(by, census, true);\n            if ZZ(1157) {\n                return;\n            }\n            return self.long_read_gone();\n        };\n"),
  (1158, E, "        // there on.\n        self.long_read_gone();\n    }\n", "        // there on.\n        if !ZZ(1158) {\n            self.long_read_gone();\n        }\n    }\n"),
- (1155, E, "        if self.slot.is_some()\n            && self.depth.get() == 1\n", "        if (self.slot.is_some() || ZZ(1155))\n            && self.depth.get() == 1\n"),
+ (1155, 'src/db/reader_enter.rs', '        if self.slot.is_some() && self.upto.get() == u64::MAX {\n            if self.isolation_now() != Isolation::Dirty {\n', '        if (self.slot.is_some() || ZZ(1155)) && self.upto.get() == u64::MAX {\n            if self.isolation_now() != Isolation::Dirty {\n'),
  (714, E, "            if self.isolation_now() != Isolation::Dirty {\n                let rd = &self.shared.readers;\n                self.upto.set(rd.close_holding(self.own(), IN_PLACE));\n            }\n            self.depth.set(self.depth.get() | ENDED);\n",
   "            let asked = if ZZ(714) {\n                self.isolation.get()\n            } else {\n                self.isolation_now()\n            };\n            if asked != Isolation::Dirty {\n                let rd = &self.shared.readers;\n                self.upto.set(rd.close_holding(self.own(), IN_PLACE));\n            } else if crate::zz(1156) {\n                return;\n            }\n            self.depth.set(self.depth.get() | ENDED);\n"),
  (1159, SG, "    rd.fence_unpin();\n    sweep_waiting(rd, lists);\n}\n", "    if !ZZ(1159) {\n        rd.fence_unpin();\n    }\n    sweep_waiting(rd, lists);\n}\n"),
  (708, E, "        fence_and_sweep(&self.shared.readers, &self.shared.quiet_lists());\n        self.shared.trim_swept();\n", "        fence_and_sweep(&self.shared.readers, &self.shared.quiet_lists());\n        if !ZZ(708) {\n            self.shared.trim_swept();\n        }\n"),
  # The scans' forms and the landings' waits.
- (1165, B, "        if self.from.get().is_none() {\n            self.begin();\n        }\n", "        if (self.from.get().is_none() || ZZ(1165)) && !crate::zz(1173) {\n            self.begin();\n        }\n"),
+ (1165, 'src/db/build.rs', '        if n.is_multiple_of(RECORDS_TOLD) {\n            self.begin();\n        }\n', '        if (n.is_multiple_of(RECORDS_TOLD) && !(crate::zz(1230) && n > 0) || ZZ(1165))\n            && !crate::zz(1173)\n        {\n            self.begin();\n        }\n'),
  (1160, B, "        if before < after {\n            let wall = wall.as_nanos().min(u64::MAX as u128) as u64;\n", "        if (before < after || crate::zz(1161)) && !ZZ(1160) {\n            let wall = wall.as_nanos().min(u64::MAX as u128) as u64;\n            let cpu = if crate::zz(1164) { 0 } else { cpu };\n"),
  (1163, B, "            waits.over();\n            match at {\n", "            if !ZZ(1163) {\n                waits.over();\n            }\n            match at {\n"),
  (1167, U, "    faulted >= building\n        || read\n            && held.saturating_add(faulted) >= building\n            && lately.0 >= lately.1 / UNSCANNED_SHARE\n",
@@ -60,4 +57,21 @@ FAILS = {
  (1125, 1127): [TURN, TURN2], (1153, 1154): [TURN2, TURN], 1157: [DROPPED, MOVED], 1158: [MOVED], 1155: [LONG, MOVED], 714: [LONG], 1156: [MOVED],
  1159: [LITMUS], 708: [DROPPED, MOVED], 1165: [LAND], 1173: [LAND], 1160: [LAND], 1161: [LAND], 1164: [LAND], 1163: [LAND], 1167: [WAIT], 1172: [WAIT, LAND],
  1168: [WAIT, STAND], 1169: [WAIT, STAND], 1177: [WAIT], 1170: [STAND, LAND], 1171: [STAND], 1175: [BIRTH, LONG], 1176: [BIRTH, LONG],
+}
+# What the survivors' groups found.
+FAILS.update({
+ 1142: ['both_tries_of_a_closes_step_are_told_where_they_differ'],
+ 1143: ['both_tries_of_a_closes_step_are_told_where_they_differ'],
+ 1144: ['both_tries_of_a_closes_step_are_told_where_they_differ'],
+ 1145: ['both_tries_of_a_closes_step_are_told_where_they_differ'],
+ 1148: ['both_tries_of_a_closes_step_are_told_where_they_differ'],
+ 897: ['both_tries_of_a_closes_step_are_told_where_they_differ'],
+ 1149: ['a_closes_end_tells_of_what_waits_and_of_what_the_drop_meets'],
+ 1150: ['a_closes_end_tells_of_what_waits_and_of_what_the_drop_meets'],
+ 1155: ['a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right'],
+ 1175: ['a_pin_holds_what_it_stood_between_the_ends_of'],
+ 1176: ['a_pin_holds_what_it_stood_between_the_ends_of'],
+})
+SAME = {
+ 1157: 'the mark of a moved pin stands only while the moved pin is kept',
 }

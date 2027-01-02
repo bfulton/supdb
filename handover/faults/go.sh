@@ -4,7 +4,7 @@
 set -u
 H=$(cd "$(dirname "$0")" && pwd); R=${R:-/home/user/supdb}; W=${W:-/tmp/faults}; mkdir -p "$W/out"; W=$(cd "$W" && pwd -P); export W
 say() { echo "$(date -u +%T) $*" | tee -a "$W/progress"; }
-lists="faults7 faults-cut4 faults-pins3 faults-table faults5 faults-old faults9"
+lists="faults7 faults-cut4 faults-pins3 faults-table faults5 faults-old faults9 faults10"
 [ -d "$W/tree" ] || git -C "$R" worktree add --detach "$W/tree" "$1" > "$W/out/tree.log" 2>&1 || { say "no worktree"; exit 2; }
 git -C "$W/tree" checkout -q --force "$1" || { say "no commit"; exit 2; }
 for l in $lists; do python3 -I "$H/plant.py" "$W/tree" "$H/$l.py" > "$W/out/plant-$l.txt" 2>&1 || { say "$l does not apply: $(tail -3 "$W/out/plant-$l.txt" | tr '\n' ' ')"; exit 2; }; done

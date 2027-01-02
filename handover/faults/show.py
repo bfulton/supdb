@@ -3,7 +3,7 @@
 switches of several faults: `crate::zz(N)` is the one of fault N, and every other is off), and the tests named for it, in the order run.py tries them."""
 import sys, re, difflib, pathlib
 H = pathlib.Path(__file__).resolve().parent
-LISTS = ['faults7', 'faults-cut4', 'faults-pins3', 'faults-table', 'faults5', 'faults-old', 'faults9']
+LISTS = ['faults7', 'faults-cut4', 'faults-pins3', 'faults-table', 'faults5', 'faults-old', 'faults9', 'faults10']
 edits, tests = [], {}
 for l in LISTS:
     g = {}; exec((H / (l + '.py')).read_text(), g)

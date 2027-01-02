@@ -4,7 +4,7 @@ import sys
 nn, part, SHA, SHA2 = sys.argv[1:5]
 assert len(SHA) == 40 and len(SHA2) == 40 and '/' in part
 PARENT = 'session_01YFNoe1uFkw725kjpcxuR2F'
-print(f"""You are machine {nn} again, for a short job of another kind: some 270 small faults are planted in the engine of bfulton/supdb at one commit, each behind a switch, and for each the tests that are meant to fail are run. Your part is {part}. You only run it and hand its output in: no change to the code, no pull request, no analysis. Nothing else may run on this machine while it runs. About 40 minutes with the build. Start at once; ask nothing back unless something fails.
+print(f"""You are machine {nn} again, for a short job of another kind: some 310 small faults are planted in the engine of bfulton/supdb at one commit, each behind a switch, and for each the tests that are meant to fail are run. Your part is {part}. You only run it and hand its output in: no change to the code, no pull request, no analysis. Nothing else may run on this machine while it runs. About 40 minutes with the build. Start at once; ask nothing back unless something fails.
 
 1. In /home/user/supdb (the tree clean): `git fetch origin claude/clever-euler-xj90tz` and `git switch --detach {SHA2}`.
 2. If this container is a new one since your last job (no /tmp/look3 folder): `sh scripts/deps.sh` until it prints "all deps ready". `df -h /` must show 15 GB free or more; if not, remove target folders and old results of your own earlier jobs under /tmp, and nothing else.

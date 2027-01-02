@@ -2,7 +2,7 @@
 """run.py TREE [-j N] [-t SECONDS] [-p K/N] FAULTS.py... [-- NUMBER...]
 Each planted fault of TREE's built test programs turned on (ZZ_MUT=N) and the tests that are to fail run, one program a test.
 A FAULTS.py holds F (the faults) and FAILS {number or (first, last): ["PROGRAM:TEST" or "UNIT TEST", ...]} and may hold ALSO, a list
-of the same, tried in order until one fails; a test is named by its last part. -p K/N takes the Kth of N parts of the faults, from 1. First the control: every test named, with no fault on, has to pass.
+of the same, tried in order until one fails, and SAME {number: why}, those that change nothing a program sees, which are not run; a test is named by its last part. -p K/N takes the Kth of N parts of the faults, from 1. First the control: every test named, with no fault on, has to pass.
 Killed: a test ended in its own time with a failure, whose first panic is printed. HANG: none failed and one ran out of time.
 """
 import sys, os, re, subprocess, glob, tempfile, shutil, time, threading, queue
@@ -53,9 +53,9 @@ def run(prog, test, n):
     said = ' '.join(lines[at:at + 2]) if at is not None else (lines[-1] if lines else f'exit {r}')
     said = said.replace(S + '/', '')
     return 'FAIL', f'[{r}] ' + said[:260], took
-plan = {}
+plan, same = {}, {}
 for f in files:
-    g = {}; exec(open(f).read(), g)
+    g = {}; exec(open(f).read(), g); same.update(g.get('SAME', {}))
     nums = [e[0] for e in g['F'] if isinstance(e[0], int)]
     nums += [int(n) for e in g['F'] for n in re.findall(r'(?:ZZ|zz)\((\d+)\)', e[-1])]
     fails = {}
@@ -64,7 +64,10 @@ for f in files:
     for n in sorted(set(nums) | set(fails)):
         plan[n] = list(dict.fromkeys(map(named, fails.get(n, []) + g.get('ALSO', []))))
 if only: plan = {n: plan.get(n, []) for n in only}
+plan = {n: plan[n] for n in sorted(plan) if n not in same}
 plan = {n: plan[n] for n in sorted(plan)[part[0] - 1::part[1]]}
+if part[0] == 1:
+    for n in sorted(same): print(f'{n} same: {same[n]}', flush=True)
 tests = sorted({t for v in plan.values() for t in v})
 def many(work):
     q = queue.Queue(); [q.put(w) for w in work]; res = {}; lock = threading.Lock()

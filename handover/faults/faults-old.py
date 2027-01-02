@@ -46,3 +46,10 @@ FAILS = {
  1007: ['a_table_at_the_top_of_its_room_is_full_from_the_least_it_is_sealed_with', 'a_full_table_has_about_half_its_bytes_laid_however_many_write_it', 'a_full_shared_table_refuses_a_put_and_writes_nothing_of_it'],
  1008: [AGAIN], 1009: [SHORT], 1010: [PART], 1011: ['power:a_checkpoint_goes_without_an_index_that_was_let_go'],
 }
+# What the survivors' groups found.
+FAILS.update({
+ 1007: ['a_shared_table_is_full_at_the_end_of_what_it_addresses'],
+})
+SAME = {
+ 1003: 'behind a kept failure every reader of what the write left answers alike',
+}
