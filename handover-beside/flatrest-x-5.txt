@@ -1,0 +1,23 @@
+load 2.70 s
+sec before 1 scans 888 writes 0 slowest_us 169
+sec before 2 scans 885 writes 0 slowest_us 184
+sec before 3 scans 890 writes 0 slowest_us 91
+part before 3.00 s, 887 scans a second, 0 writes a second
+count before snapshot_builds=1 rd_scans=2664 rd_blockpath=2664 canon_tried=2664 merge_plans=1 table_drops=1 maint_cpu_us=10248 zpage_sel_steps=29 zpage_sel_s1=3
+sec rewrite 1 scans 666 writes 188000 slowest_us 11754
+sec rewrite 2 scans 673 writes 120000 slowest_us 35806
+sec rewrite 3 scans 193 writes 673000 slowest_us 36642
+sec rewrite 4 scans 88 writes 433000 slowest_us 71566
+sec rewrite 5 scans 57 writes 570000 slowest_us 72613
+sec rewrite 6 scans 32 writes 444000 slowest_us 338030
+sec rewrite 7 scans 403 writes 261000 slowest_us 513340
+sec rewrite 8 scans 431 writes 210000 slowest_us 38372
+sec rewrite 9 scans 251 writes 101000 slowest_us 34059
+part rewrite 8.51 s, 328 scans a second, 352413 writes a second
+count rewrite wal_pages=123542 snapshots_stood=30 snapshot_extends=92 form_takes=1215 blk_by_reader=6602 blk_by_engine=195255 rd_scans=2794 rd_blockpath=2794 canon_tried=2794 canon_hit=564 forms_held_at_end=26048 form_bytes_at_end=154195832 cache_bytes_at_end=154195832 seals=13 publishes=36 merges_in_flight=1 merge_in_flight_mb=75 wal_rotations=15 freeze_ms=15 frozen_ahead0=13 publish_ms=9 seal_sorts=13 seal_sort_ms=419 seal_snap_ms=636 frozen_sorts=20 seal_table_copies=13 upkeep_ms=8389 upkeep_holds=2974 upkeep_hold_us=2926963 upkeep_passes=758 upkeep_abandons=2 upkeep_abandons_pinned=1 cache_growths=1 merge_syncs=109 segments=28 pieces=28 merge_record_inputs=189 unsealed_keys=49000 pool_bytes=-4849664 pool_takes=75 pool_gives=78 merges_landed=23 merge_plans=54 merges_beside=18 keyseqs_kept=34 blk_by_upkeep=195255 table_drops=15 ahead_starts=3 ahead_installed=3874 settle_notable=2643671 fill_fresh=37164 ahead_skip_overlay=45886 ahead_built=47874 install_gen_drop=693 fill_from_form=9831 patch_at_rank=118039 copies_packed=40934 sweep_shortcuts=3032 builds_copy=40934 builds_sparse=94792 builds_wide=59529 seeks_planned=2531000 patch_asks=223624 form_heads_ahead=696194 table_lines_ahead=812440 settle_runs=746 settle_far=17 settle_keys=2531000 settle_blocks=1817240 settle_built=148615 settle_sheds_declined=1 upkeep_wait_us=9 upkeep_cpu_us=6450771 maint_cpu_us=436328 convert_build_us=107313 convert_total_us=27 pass_settle_us=5097119 pass_snap_us=1889613 pass_fillwalk_us=304213 pass_fillbuild_us=364031 fill_walked=5964160 fill_passes=741 fill_deferred=591 forms_cloned=443795 settle_placed=108092 settle_converted=9828 forms_trims=10 forms_trim_looks=18 forms_trim_us=611650 forms_rebased=33 forms_recut=1302 deltas_recut=18149 zpage_stride_no_not_shaped=33 cut_asks=1311028 cut_record_reads=1311028 zpage_builds=33 zpage_build_pages=159406 zpage_build_bytes=667115520 zpage_build_stored=281 zpage_prebuilt=33 zpage_finish_builds=33 zpage_finish_waits=80 zpage_build_ahead_bytes=948476000 bounds_by_head=3444765 bounds_records=142519 land_bound_walks=208 bounds_walks=1025 zpage_sel_steps=81 zpage_sel_s1=8 zpage_build_wall_ms=5778 zpage_build_cpu_ms=3680 quiets=122 zpage_raw_rewarms=1 zpage_refills=2 zpage_raw_rewarm_files=7 zpage_raw_rewarm_bytes=12559873
+sec after 1 scans 861 writes 0 slowest_us 2383
+sec after 2 scans 862 writes 0 slowest_us 290
+sec after 3 scans 871 writes 0 slowest_us 178
+part after 3.00 s, 864 scans a second, 0 writes a second
+count after snapshots_stood=2 form_takes=13 blk_by_reader=6107 rd_scans=2594 rd_blockpath=2594 canon_tried=2594 canon_hit=5 form_bytes_at_end=-68448 publishes=2 merges_in_flight=-1 merge_in_flight_mb=-75 merge_syncs=6 segments=-12 pieces=-12 merges_landed=2 merge_plans=4 keyseqs_kept=2 sweep_shortcuts=2 maint_cpu_us=38706 pass_fillwalk_us=1 fill_cuts=1 forms_rebased=3 zpage_stride_no_not_shaped=3 cut_asks=36354 cut_record_reads=36354 zpage_builds=3 zpage_build_pages=13983 zpage_build_bytes=58519552 zpage_build_stored=30 zpage_prebuilt=3 zpage_finish_builds=3 zpage_finish_waits=2 zpage_build_ahead_bytes=83204000 bounds_by_head=17379 bounds_records=180 land_bound_walks=2 bounds_walks=7 zpage_sel_steps=30 zpage_sel_s1=3 zpage_build_wall_ms=391 zpage_build_cpu_ms=348
+exit 0
