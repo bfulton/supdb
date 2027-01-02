@@ -1,0 +1,212 @@
+diff --git a/src/db/tests/failed_merges.rs b/src/db/tests/failed_merges.rs
+index fba9fd49..a035b840 100644
+--- a/src/db/tests/failed_merges.rs
++++ b/src/db/tests/failed_merges.rs
+@@ -464,6 +464,42 @@ fn a_close_tells_of_every_failure_that_waited() {
+     }
+ }
+ 
++/// What waits for a call once the close is past its steps is told, the writer's
++/// own and the segment work's, and so is what the store's drop then meets: a
++/// merge still in flight that fails as it is joined.
++#[test]
++fn a_closes_end_tells_of_what_waits_and_of_what_the_drop_meets() {
++    let d = scratch("close-end");
++    let mut model = Model::new();
++    let o = || Options {
++        partition_on_flush: false,
++        flush_schedules: true,
++        ..opts()
++    };
++    let mut db = Db::create(&d, opts()).unwrap();
++    write(&mut db, &mut model, 0..2000, 0);
++    db.flush().unwrap();
++    let last = live(&db).pop().unwrap();
++    drop(db);
++    damage(&d, &last);
++    let mut db = Db::open(&d, o()).unwrap();
++    // One piece over the last range alone: the merge it makes due meets the
++    // damage, and nothing joins it before the drop.
++    write(&mut db, &mut model, 1990..2000, 1);
++    db.flush().expect("the merge scheduled");
++    assert!(db.in_flight().1, "premise: a merge in flight");
++    let (own, works) = ("the writer's own failure", "a merge that failed before it");
++    db.pending_err = Some(err(own));
++    db.put_segment_work_err(works);
++    let e = db.close_ended(Met::default()).expect_err("three failures");
++    let words = e.to_string();
++    for told in [own, works, last.as_str()] {
++        assert!(words.contains(told), "{told}: {words}");
++    }
++    assert_eq!(words.matches("a failure that waited").count(), 2, "{words}");
++    let _ = std::fs::remove_dir_all(&d);
++}
++
+ /// What a close has met is answered whole, each failure once: the one the store
+ /// keeps first, or else the one that ended the close, or else the first met, and
+ /// every other beside it in the order they were met.
+diff --git a/tests/power.rs b/tests/power.rs
+index c7e8471a..2b339576 100644
+--- a/tests/power.rs
++++ b/tests/power.rs
+@@ -3443,6 +3443,160 @@ fn a_close_that_fails_tells_of_a_write_that_was_not_taken() {
+     }
+ }
+ 
++/// A step of the close that fails, made again and failing otherwise, is told
++/// both times: for a full disk and then a spent quota, and for a full disk and
++/// then a sync of a seal's that finds it full, whose failure the store keeps and
++/// which is the answer.
++#[test]
++fn a_close_tells_of_both_failures_of_a_step_that_are_not_one() {
++    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
++    let os = |code: i32| format!("(os error {code})");
++    for kept in [false, true] {
++        let tag = format!("a close whose flush fails twice, the second kept: {kept}");
++        let d = scratch("full-close-twice");
++        let s = cutfs::watch(&[&d]);
++        let (db, _, _) = run_to_close(&d, &s, &tag);
++        let asked = std::sync::Arc::new(AtomicU64::new(0));
++        let n = asked.clone();
++        s.fault(Box::new(move |w, p| {
++            if kept && w.contains("sync") && n.load(SeqCst) > 0 {
++                return Some(libc::ENOSPC);
++            }
++            if !asks_room(w) || (cutfs::grows() == 0 && named(p, "wal-")) {
++                return None;
++            }
++            match n.fetch_add(1, SeqCst) {
++                0 => Some(libc::ENOSPC),
++                _ => (!kept).then_some(libc::EDQUOT),
++            }
++        }));
++        let e = db.close().expect_err("no room");
++        assert!(asked.load(SeqCst) > 1, "{tag}: premise: asked again");
++        let words = e.to_string();
++        assert_eq!(e.kind() == supdb::ErrorKind::Kept, kept, "{tag}: {words}");
++        let beside = words.matches("a failure that waited").count();
++        assert_eq!(beside, 1, "{tag}: {words}");
++        let second = if kept { libc::ENOSPC } else { libc::EDQUOT };
++        for code in [libc::ENOSPC, second] {
++            assert!(words.contains(&os(code)), "{tag}: {words}");
++        }
++        drop(s);
++        let _ = std::fs::remove_dir_all(&d);
++    }
++}
++
++/// A write that was refused waits as the close begins, and the commit of the
++/// writes staged ahead of it then fails for the same want of room: the close
++/// tells of both, though the two are of one kind and one code of the system's.
++#[test]
++fn a_close_tells_of_a_refused_write_and_of_the_commit_that_fails_behind_it() {
++    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
++    let d = scratch("full-close-staged");
++    let s = cutfs::watch(&[&d]);
++    let mut opts = Options {
++        sync: SyncPolicy::Unlogged,
++        atomicity: supdb::Atomicity::Write,
++        direct_puts: true,
++        ..common::options()
++    };
++    opts.segment.write_piece = 4 << 10;
++    let mut db = Db::create(&d, opts).unwrap();
++    let full = std::sync::Arc::new(AtomicBool::new(false));
++    full_while(&s, &full, false);
++    let key = |i: u32| format!("k{i:08}").into_bytes();
++    let puts = |db: &mut Db, keys: std::ops::Range<u32>| {
++        for i in keys {
++            db.put(&key(i), &[7; 100]);
++        }
++    };
++    puts(&mut db, 0..2000);
++    db.commit().unwrap();
++    puts(&mut db, 2000..2100);
++    full.store(true, SeqCst);
++    let failed = s.faults();
++    // Below every key of the run, which has to be closed for it.
++    db.put(b"a", b"v");
++    assert!(s.faults() > failed, "premise: the close of the run refused");
++    assert_eq!(read_vec(&db, &key(2099)).len(), 1, "premise: taken");
++    assert!(read_vec(&db, b"a").is_empty(), "premise: not taken");
++    let e = db.close().expect_err("no room");
++    assert_eq!(e.raw_os_error(), Some(libc::ENOSPC), "{e}");
++    let words = e.to_string();
++    assert_eq!(words.matches(NOT_TAKEN).count(), 1, "{words}");
++    let beside = words.matches("a failure that waited").count();
++    assert_eq!(beside, 1, "{words}");
++    drop(s);
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// A failure of the segment work's that comes while a flush of the close waits
++/// is that try's answer. One more that comes while the flush made again waits is
++/// told beside it: neither has a code of the system's to be known by, and their
++/// words are two.
++#[test]
++fn a_close_tells_of_each_try_of_a_flush_that_failed_with_no_code() {
++    let d = scratch("close-no-code");
++    let o = Options {
++        publish_in_background: true,
++        ..common::options()
++    };
++    let mut db = Db::create(&d, o).unwrap();
++    db.append(b"k", b"v");
++    db.commit().unwrap();
++    let h = db.reader().unwrap();
++    h.hold_drain_ask(true);
++    let whys = ["the first try's failure", "the second try's failure"];
++    let poster = std::thread::spawn(move || {
++        for (i, why) in whys.into_iter().enumerate() {
++            common::wait_for("a flush's ask", || h.drain_ask_held());
++            h.put_segment_work_err(why);
++            if i == 1 {
++                h.hold_drain_ask(false);
++            }
++            h.release_drain_ask();
++        }
++    });
++    let e = db.close().expect_err("both tries fail");
++    poster.join().unwrap();
++    let words = e.to_string();
++    for why in whys {
++        assert_eq!(words.matches(why).count(), 1, "{words}");
++    }
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// A settle of the close that fails once is made again, and does not end the
++/// close: the write refused before it, which the close met first, stays the
++/// answer, and what the settle met is told beside it.
++#[test]
++fn a_close_whose_settle_fails_once_goes_on_past_it() {
++    let d = scratch("close-settle-once");
++    let o = Options {
++        publish_in_background: true,
++        ..common::options()
++    };
++    let mut db = Db::create(&d, o).unwrap();
++    db.append(b"k", b"v");
++    db.commit().unwrap();
++    db.append(&vec![b'k'; supdb::MAX_KEY_LEN + 1], b"v");
++    let h = db.reader().unwrap();
++    // The flush is answered with its segment not yet durable, and the settle
++    // is the first to wait for the seal's thread.
++    let joins = db.seal_joins_begun();
++    h.hold_seal_durable_from_handle(true);
++    let why = "a failure while it settled";
++    let poster = std::thread::spawn(move || {
++        common::wait_for("the seal's join", || h.seal_joins_begun() > joins);
++        h.put_segment_work_err(why);
++        h.hold_seal_durable_from_handle(false);
++    });
++    let e = db.close().expect_err("two failures");
++    poster.join().unwrap();
++    assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
++    assert_eq!(e.to_string().matches(why).count(), 1, "{e}");
++    let _ = std::fs::remove_dir_all(&d);
++}
++
+ /// A conditional write over a run that waits to be closed
+ /// (`Db::hold_run_writes`) closes it first, and the table that leaves is the
+ /// handles' where one has asked: the key is checked there, in the write's own hold

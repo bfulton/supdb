@@ -1,0 +1,51 @@
+diff --git a/tests/power.rs b/tests/power.rs
+index c7e8471a..a64aee7b 100644
+--- a/tests/power.rs
++++ b/tests/power.rs
+@@ -16431,3 +16431,46 @@ fn a_held_run_its_device_refuses_beside_handles_reopens_to_one_moment_of_them_al
+     let all = [met.pieces, met.beside, met.failures, met.kept, met.short];
+     assert!(!all.contains(&0), "premise: {met:?}");
+ }
++
++/// A close whose settle ends in a failure the store keeps tells, in its answer,
++/// of what the segment work left while the settle waited for it: no call is left
++/// that would.
++#[test]
++fn a_close_ended_by_a_kept_settle_tells_of_what_came_while_it_waited() {
++    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
++    let d = scratch("close-kept-settle");
++    let s = cutfs::watch(&[&d]);
++    let o = Options {
++        publish_in_background: true,
++        ..common::options()
++    };
++    let mut db = Db::create(&d, o).unwrap();
++    db.append(b"k", b"v");
++    db.commit().unwrap();
++    let h = db.reader().unwrap();
++    // The slot of the seal's segment fails to sync, once what the segment work
++    // leaves below has been left.
++    let posted = std::sync::Arc::new(AtomicBool::new(false));
++    let now = posted.clone();
++    s.fault(Box::new(move |w, p| {
++        let slot = now.load(SeqCst) && w.contains("sync") && named(p, "manifest");
++        slot.then_some(libc::EIO)
++    }));
++    // The flush is answered with its segment not yet durable, and the settle
++    // is the first to wait for the seal's thread.
++    let joins = db.seal_joins_begun();
++    h.hold_seal_durable_from_handle(true);
++    let why = "a failure while it settled";
++    let poster = std::thread::spawn(move || {
++        common::wait_for("the seal's join", || h.seal_joins_begun() > joins);
++        h.put_segment_work_err(why);
++        posted.store(true, SeqCst);
++        h.hold_seal_durable_from_handle(false);
++    });
++    let e = db.close().expect_err("the slot's sync failed");
++    poster.join().unwrap();
++    assert_eq!(e.kind(), supdb::ErrorKind::Kept, "premise: {e}");
++    assert!(e.to_string().contains(why), "{e}");
++    drop(s);
++    let _ = std::fs::remove_dir_all(&d);
++}
