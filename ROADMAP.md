@@ -1421,6 +1421,11 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   when one rule serves a store in the clear and one under a cipher, and is no
   slower at a scan of one key, of 100 and of 200,000, over pieces that share no
   key and pieces that share all, with `cost` where it was for few pieces.
+- **A landing puts its segments in order twice.** `Maint::rank_before_publish` sorts
+  them before it makes its pieces' bounds, and `Maint::publish_segs_with` sorts them
+  again and asks each piece once more which partition it stands over: 1.1% of the
+  instructions of a landing over many partitions, by `cost`. Done when the order is
+  made once and handed on.
 - **The pieces over a partition, searched for twice.** A publish works out which
   level-0 pieces lie over each partition (`State::piece_runs`), and a scan and
   the general read search for them again. Taken from there a long scan runs a

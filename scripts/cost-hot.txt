@@ -1706,3 +1706,17 @@ scan_at_probe::scans
 +land_many: supdb::db::Reader::make_table_kept_up 0.345
 +land_many: alloc::vec::Vec::from_iter (over the engine) 1.49
 +land_many: core::iter::adapters::filter::Filter::next (over the engine) 0.079
+# A landing puts its segments in the order the publish gives them before it makes
+# its pieces' bounds, since the walk looks a piece's partitions up by their order,
+# and asks of each piece whether it stands over one of them. The publish does both
+# again. In all a landing over many partitions counts 1.1% more, and one over a
+# few no more.
++land: supdb::db::sort_segs 0.0206
++land: supdb::db::part_at 0.0078 adds
++land: core::slice::sort::shared::smallsort::insertion_sort_shift_left (over the engine) 0.0077 adds
++land_many: supdb::db::sort_segs 4.25
++land_many: supdb::db::part_at 50.2 adds
++land_many: core::slice::sort::stable::drift::sort (over the engine) 9.22
++land_many: core::slice::sort::stable::driftsort_main (over the engine) 0.0077
++land_many: core::ptr::drop_glue (over the engine) 0.0036 adds
++land_many: __memcmp_avx2_movbe 47.4
