@@ -1,5 +1,6 @@
-import re,statistics as st,collections,sys
-D='/tmp/claude-0/s/421441576544/scratchpad/hand/04/handover-lab/run.out'
+"""labsum.py [raw REGEX]: what lab/main.rs printed on machine 04, once hand/folder.sh 04 handover-lab has brought it in."""
+import os,re,statistics as st,collections,sys
+D=os.environ.get('HAND', '/tmp/supdb-hand')+'/04/handover-lab/run.out'
 sec='?'; runs=collections.defaultdict(lambda: collections.defaultdict(list)); cur=None
 for l in open(D):
     l=l.rstrip('\n')

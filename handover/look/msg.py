@@ -1,14 +1,14 @@
 """msg.py NN MINUTES "CASES" "VARIANTS" [ENV]: the message that gives machine NN its part of look.sh. FIRST=1: the one that is given the
 files and puts them on its branch for the others, who fetch them there (FROM=13)."""
-import sys,hashlib
-S='/tmp/claude-0/s/421441576544/scratchpad/look/'
+import os,sys,hashlib
+S=os.path.dirname(os.path.abspath(__file__))+'/'
 nn,mins,cases,variants=sys.argv[1:5]; env=sys.argv[5] if len(sys.argv)>5 else ''
+assert len(sys.argv)<7 and (not env or '=' in env), 'the cases are one argument and the variants one: quote each'
 SHA='5356d7e75b497ca945c64d12b1d0907e62cf3bac'
 sh=open(S+'look.sh').read(); pa=open(S+'look.patch').read()
 h=lambda t: hashlib.sha256(t.encode()).hexdigest()
 assert sh.endswith('\n') and pa.endswith('\n') and '=====' not in sh and '===== ' not in pa
 n=sum(int(c.split('=')[1]) for c in cases.split())*len(variants.split())
-import os
 first=os.environ.get('FIRST'); frm=os.environ.get('FROM','13')
 if first:
     files=f"""2. mkdir -p /tmp/look, and write these two files byte for byte (each ends with a newline after its last line); check their sha256 before going on, since the patch's lines begin with spaces that matter:

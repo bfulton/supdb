@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """msg010.py NN SHA PART: the message that has machine NN compare 0.1.0 with the commit SHA, one part of three, each pass alone in
 its process: `synced`, `unsynced`, or `bounded` (3M keys under 1 and 1.25 GiB in a limited row's shape)."""
-import hashlib, sys
+import hashlib, os, sys
 nn, sha, part = sys.argv[1:4]
-S = '/tmp/claude-0/s/421441576544/scratchpad/'
+S = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/'
 multi = open(S + 'bis/multi.py').read()
 P = "load read read-absent read-threaded scan mixes mixes-scrambled ycsb lag beside"
 go = {

@@ -1,3 +1,4 @@
+"""redapply.py: whether each planted fault of scripts/loom.sh still applies to src, without building one. Run in the repository's root."""
 import re,sys
 sys.path.insert(0,'scripts')
 import edit,shutil,os,tempfile

@@ -1,0 +1,528 @@
+THE SHARED TABLE (Atomicity::Write): two readers, January 1
+Line numbers and "HEAD" are of the tree before the repairs (src/ of 7762c564f). Paths under the first session's scratch
+folder are gone; of the programs there, handover/tests/ has the ones of general use.
+
+FOUND
+
+[C1] A snapshot taken inside an operation of its handle, in an Atomicity::Write store, can hold a state published past
+  the end of its pin: the state, its tables and its segments are freed under it (segmentation fault or wrong values
+  from safe calls)
+  Where: src/db/reader_enter.rs:1302-1304 and 1313 (`move_to`: loads the state, reads the pin's end, then calls
+    `snapshot_at`), 1714 (`snapshot_at`), 1346 (`dirty_at` loads the state again), 1475 (`leave_marked`), 1813
+    (`snapshot_ends`), 1889 (`snapshot_settle`); src/db/memtable.rs:5463 (`pin_past`), 4691 (`Pins::holds`);
+    src/db/segment_work.rs:2452 (`move_and_sweep`); src/db/flush.rs:2461-2463 (`swap_state` takes `born` by a bump
+    just before the publish); src/db/write.rs:4090-4093 (`close_direct_under`: `Leaving::cut`, then `freeze_under`)
+  Why: `move_to` loads the state (1302) and then reads the end E of the pin the snapshot will keep (`pin_past`, 1304).
+    Under `Atomicity::Write` the state it finally holds is not that one: `snapshot_at` calls `dirty_at`, which loads
+    the state AGAIN (1346) and, while the writer leaves a run of ordered ingest, spins until the next state is
+    published and takes that one. `swap_state` stamps that state `born` with a fresh epoch, past E. When the operation
+    ends, `leave_marked` -> `snapshot_settle` -> `snapshot_ends` -> `move_and_sweep` closes the slot at E. From then
+    on `Pins::holds` is false for what the snapshot holds (`born > upto`), so the next publish retires the state and a
+    sweep frees it while the handle still reads it. Outside an operation (`close_at` after the load) the order is
+    right, and under `Atomicity::Batch`, as on main, the one state loaded before `pin_past` is the state used. Cure,
+    tested: read the end after the match that takes the state.
+  Scenario: Options: `SyncPolicy::Unlogged`, `Atomicity::Write`; a `Reader` on one thread, the `Db` on another. (a)
+    Narrow window: 1. the handle is in a read's callback, or has a cursor standing, and calls `snapshot()` or
+    `set_isolation(Isolation::Snapshot)`. 2. `move_to` runs to line 1304. 3. Any publish comes now: a seal, a freeze,
+    a share, or a background landing. 4. `dirty_at` loads the new state. 5. The callback returns or the cursor is
+    dropped, and the slot is closed at the old end. 6. At the next publish and sweep the state, its live table and its
+    segments are freed. 7. The handle's next read under the snapshot follows freed memory. (b) Wide window: the writer
+    appends keys in order (a run), then puts, appends or deletes a key at or below the greatest, or seals.
+    `close_direct_under` raises `leaving`, and a snapshot asked for inside an operation until the publish WAITS for
+    the new state and takes it, with an end read before it.
+  Evidence: Deterministic unit tests (D/proof2.patch, two cfg(test) seams). rv_c1_a: 'the snapshot's state is of 21,
+    its pin ends at 10; with the snapshot held, its table stands: false, its segments stand: [false]', with the batch
+    store as a control that is right; in an earlier build of the same test the snapshot's reads changed from 1s to 2s.
+    rv_c1_b: state of 15, pin ends at 14, table freed, the assertion 'the state a snapshot holds was freed under it'
+    fails. Through the public API alone (D/stress.patch): `rv_stress` with RV_INSIDE=1 ended in SIGSEGV in three of
+    four runs of at most 60 s (after 3, 15 and 17 s). The same runs with snapshots taken only outside operations are
+    clean (see covered). With the cure (D/fix.patch) 60 s of the same test and 40 s of `rv_c1_public` were clean.
+  To prove it: With D=/tmp/claude-0/s/421441576544/scratchpad/rvp/shared-table/find:
+    `/tmp/claude-0/s/421441576544/scratchpad/rvrun.sh $D/proof2.patch 590 cargo test --profile checked --features
+    cipher --lib -- --exact db::snapshot_ends::rv_c1_a_state_published_as_a_snapshot_is_taken_inside_a_read_is_held
+    --nocapture`, and the same with `db::snapshot_ends::rv_c1_b_a_snapshot_taken_as_the_writer_leaves_a_run`. Public
+    API: `rvrun.sh $D/stress.patch 590 env RV_INSIDE=1 RV_OWN_IF=0 RV_SECS=60 cargo test --profile checked --features
+    cipher --test rv_stress -- --exact rv_stress --nocapture`. A tested cure for C1, C2, C4 and M1 is $D/fix.patch.
+  In main too: no
+  Second reader: confirmed. Patch tests c1_a_write, c1_a_batch and
+    c1_b_a_snapshot_beside_a_cursor_as_the_writer_leaves_a_run (tests/rvv.rs). They are held by one-shot seams, never
+    by luck. MECHANISM: `move_to` loads the state (src/db/reader_enter.rs:1302) and reads the pin's end (1303-1304).
+    It then calls `snapshot_at` (1313), which under Atomicity::Write calls `dirty_at` and loads the state a second
+    time (1346). (a) A handle calls `snapshot()` inside its own scan's callback. Between the two loads the writer
+    commits, flushes and settles. At HEAD: `the state is of 21, the pin ends at 10, the table stands false`, and the
+    test fails with `the state a snapshot holds was freed under it`. (b) A snapshot beside the handle's cursor, as the
+    writer leaves a run of ordered keys: `the state is of 15, the pin ends at 14, the table stands false`, same
+    failure. CONTROL: the same test under Atomicity::Batch, which loads once, passes (state of 9, end at 10, table
+    stands). WITH THE END READ AFTER THE STATE: both pass (21 and 22, 15 and 16, table stands). BY THREADS AND PUBLIC
+    CALLS ONLY (rv_stress, snapshots inside callbacks and beside cursors): at HEAD seed 1 died of SIGSEGV after 10 s,
+    and seed 2 failed after 8 s with `a snapshot moved past its scan`. With the cure, 200 s over the two seeds ran
+    clean (15.35 million writes, about 144,000 snapshots), as did 106 s in a one-file store and 106 s under a cipher.
+  Cure named: In `move_to`, set `moved_pin` from `rd.pin_past(pin)` after the state the snapshot keeps has been
+    loaded, that is past the `snapshot_at(p)` / `dirty_at()` match, and not before it. `pin` is already read ahead of
+    every load, and a state's `born` comes from a bump before its publish, so born <= end then always holds. The loom
+    model of this path has one load: give it the second, and keep both held tests.
+
+[C2] `Db::put_if` is not atomic in an Atomicity::Write store while the live table is the writer's own and empty: a
+  handle's put that lands between the check and the write is overwritten, and two conditional puts on one value both
+  answer that they were made
+  Where: src/db/write.rs:2265-2307 (`write_if`: `holds_newest` at 2293, then `put_pinned`), 2123-2145 (`put_asked`:
+    `share_look` at 2134, the unconditional `write_shared_own` at 2143), 2312-2320 (`write_shared_own_if` falls back
+    into `write_if` when the next table is not shared); src/db/flush.rs:335 (`share_look`) and `share` (its `set_mem`
+    publishes the table the handles may write). Promises: docs/rust.md:487-490, `Db::put_if`'s doc
+    (write.rs:2240-2248), `Reader::put_if`'s doc (handle.rs:2687-2693)
+  Why: With no shared live table `write_if` takes the one-writer road on the premise 'nothing else writes the store
+    between this read and the stage below' (2291). In a store whose puts ask for the shared table that premise ends
+    inside the call: `put_pinned` -> `put_asked` -> `share_look` -> `share` publishes an open shared table, and then
+    `write_shared_own` writes WITHOUT the condition. A handle's `put`, `put_if` or `rmw` of the key that lands in the
+    new table between the two is overwritten. `delete_if` is not affected, since a delete does not ask for the shared
+    table.
+  Scenario: Options: `SyncPolicy::Unlogged`, `Atomicity::Write`. The live table is the writer's own and empty: just
+    after an open, after a `flush` or seal that found no handle writing, after the store left sharing, or after an
+    ordered load for a key at or below the greatest. 1. The key's value is 3. Thread A (the `Db`) calls `put_if(k,
+    Some(3), 5)`; thread B's handle retries `put_if(k, Some(3), 4)`, which answers `Full` so far. 2. A reads 3: the
+    condition holds. 3. A's `share_look` installs the shared table. 4. B's retry finds the open table, reads 3 and
+    puts 4: `Applied`. 5. A puts 5 unconditionally and answers `Ok(true)`. The key is 5 and B's update is lost, though
+    both said they were made. An insert-if-absent (`None`) fails the same way.
+  Evidence: Unit test (D/proof2.patch): both conditional writes on `Some(b"old")` are made, in both scenarios (a
+    drained store, and a run being left). Public API (`rv_c2_rounds`, D/stress.patch), where both sides use the one
+    value the writer read: both were made in 49 of 1,711 rounds, never neither; the first case: both expected 3, the
+    key ended at 5 (the writer's) and the handle's 4 was lost. With the cure in D/fix.patch (share before the check
+    and go by `write_shared_own_if`): 0 of 1,353 rounds.
+  To prove it: D=/tmp/claude-0/s/421441576544/scratchpad/rvp/shared-table/find: `rvrun.sh $D/proof2.patch 590 cargo
+    test --profile checked --features cipher --lib -- --exact
+    db::snapshot_ends::rv_c2_two_conditional_puts_on_one_value_are_not_both_made --nocapture`; public API: `rvrun.sh
+    $D/stress.patch 590 cargo test --profile checked --features cipher --test rv_stress -- --exact rv_c2_rounds
+    --nocapture`.
+  In main too: no
+  Second reader: confirmed. Patch tests c2_drained and c2_run. The handle's `put_if` is made at a seam just after a
+    state is published, inside the writer's own `put_if`. Over a store just flushed, with `k` = `old`, the writer
+    calls `db.put_if(k, Some(old), writer)`. `write_if` checks `holds_newest` (src/db/write.rs:2293), then
+    `put_pinned` -> `put_asked` installs the shared table (2134). The handle's `put_if(k, Some(old), handle)` is
+    applied there. Then `write_shared_own` writes without any condition (2143). AT HEAD: the writer's put_if answers
+    true, the handle's [Applied], and the key reads [`writer`]. From a run of ordered keys: true, [Full, Applied],
+    [`writer`]. Both fail with `two puts of k, each on its being old, were both made`. WITH THE TRIAL CURE: put_if
+    false, [Applied], the key [`handle`]; both pass. This is the only documented route: `delete_if` never asks for a
+    table. `write_shared_own_if` reaches the same place by its fallback into `write_if` (2319-2320).
+  Cure named: In `write_if`, for a put that would have the shared table made, make it before the check: leave a run,
+    mark `share_puts[0]`, `share_look()?`. If the live table is then shared, go by `write_shared_own_if`, whose check
+    and write are one hold of the key. The fallback at 2319-2320 is covered too, since it calls `write_if`.
+
+[H1] Under Atomicity::Write a read of a key other threads keep writing has no bound: the sequence lock's readers retry
+  for as long as writes of the key come closer together than one copy of its value, or of its list, takes
+  Where: src/db/memtable.rs:9402-9428 (`lean_read`'s loop, values of up to 256 bytes) and 9508-9528 (`copy_chain`'s
+    loop, every other), kept only by `seq_kept` (10104) after `seq_begin` (10055). Every write of the key moves the
+    lock word: `lean_overwrite` (9489) and `chain_write_locked` (8981, in place at 8992; appends, deletes and puts of
+    another length by the `shared_release` at its end). Readers that stand on it: src/db/reader_get.rs:2471, 2513,
+    2609 and the `look` calls at 2047, 2155, 3171; scans and cursors at src/db/reader_scan.rs:2014, 2317, 2508; `rmw`
+    of a list at src/db/handle.rs:2882-2887. Promise: docs/rust.md:442-444, 'a read waits for a write being made to
+    its key'
+  Why: A read keeps its copy only if the record's lock word reads even and unchanged before and after the copy, and
+    otherwise starts again, with no limit on tries and no fall back to taking the lock. The copy takes as long as the
+    value, or the chain of values, is long. When the pause between two writes of the key is shorter than that, no copy
+    is kept. A same-length put goes in place and never fills the table, so nothing else ends the contest: only a
+    freeze or a close of the table does (a flush, a sync, another handle's snapshot). Appends do fill the table, so
+    there a read waits at most for a table's fill. The comment at `shared_lock` (memtable.rs:10005-10011) argues that
+    each single wait ends; nothing argues it for the retry, and I found no test that holds it. The reader's pin stands
+    all the while. Cure, NOT tested: after a few failed tries take the record's lock as a writer does, copy, and give
+    it back unchanged.
+  Scenario: Options: `SyncPolicy::Unlogged`, `Atomicity::Write`. Thread A's handle does `put(b"hot", &v)` in a loop,
+    `v` of one length of some tens of KiB or more; thread B calls `read_all(b"hot", ..)`, or scans over the key. B
+    copies, finds the word moved, and copies again, until A pauses, A's core is taken from it at the right moment, or
+    the table is frozen. The same with A appending to a list and B reading the list: until the table is full.
+  Evidence: `rv_starved` (D/stress.patch, public API only): one writer, one reader, one key, on 4 cores that carried
+    other work (load 8 to 12), so the reads that got through probably owe it to the scheduler; on a quiet machine I
+    would expect it to be worse, which I did not measure. Puts of one length for 3 s: 1 MiB, 30 reads, the longest
+    1.54 s; 256 KiB, 211 reads, the longest 0.76 s; 64 KiB, 11,686 reads, the longest 0.21 s. Longer runs: 1 MiB for
+    30 s, the longest read 8.17 s; 256 KiB for 20 s, 4.06 s; 64 KiB for 20 s, 0.93 s. Scans beside the puts: up to
+    0.78 s. Control, the same under `Atomicity::Batch`: 7 to 10 million reads in 3 s at every size, the longest 24 ms.
+    Appends to a list for 4 s: 18 to 166 reads, the longest 0.43 to 0.63 s, against 88 to 120 reads and 0.13 to 0.25 s
+    in the batch store, where the list grows too. A writer that fills its value anew before each put starves far less
+    (1 MiB: the longest 0.15 s).
+  To prove it: D=/tmp/claude-0/s/421441576544/scratchpad/rvp/shared-table/find: `rvrun.sh $D/stress.patch 590 env
+    RV_HOW=0 RV_LEN=1048576 RV_SECS=30 cargo test --profile checked --features cipher --test rv_stress -- --exact
+    rv_starved --nocapture` (RV_HOW=1 appends, 2 scans; RV_BATCH=1 is the control; no RV_LEN runs every size).
+    Deterministic, not written: a unit test whose `shared_table::lean_copied` seam (memtable.rs:9419, between the copy
+    and the check) makes one put of the key each time; the read then makes as many tries as the seam makes puts,
+    whatever the number.
+  In main too: yes
+  Second reader: confirmed. HELD (patch test h1_a_read_ends_beside_a_thread_that_puts_its_key): one `read_all` and one
+    `scan` of a single 8-byte value each copied it 20,000 times, which is the test's own limit, because a handle put
+    the key after each copy. The loops are src/db/memtable.rs:9402-9428 (`lean_read`) and 9508-9528 (`copy_chain`),
+    and neither has a bound. The guide says only that a read waits for a write being made to its key
+    (docs/rust.md:442-444). BY THREADS, PUBLIC CALLS ONLY, on a loaded 4-core machine: - One handle putting a 1 MiB
+    value without pause, 20 s: 339 reads, the longest 6.34 s. - A 256 KiB value: the longest 6.66 s. - The most
+    ordinary shape: one handle appends 100 bytes to one key 100,000 times a second and another handle reads the key
+    each millisecond. In 10 s 44 reads began and 43 ended, the longest 2.95 s. Once a list takes longer to copy than
+    the gap between two appends, a read waits until the table is replaced. WITH THE CURE: 20 s runs, 8,180 reads with
+    the longest 0.133 s (1 MiB), longest 0.258 s (256 KiB). The list: 825 reads, the longest 0.076 s, itself a copy of
+    a million values. Held test: 8 copies, passes. Three writers on one 256 KiB key: longest read 435 ms uncured, 231
+    ms cured.
+  Cure named: In both loops, after a few failed copies (8 in the trial), take the record's lock as a writer does
+    (`shared_lock`), copy once, and give it back with the word unchanged (`shared_unlock`). The callback still runs on
+    the copy, past the lock. In 8 s runs with one writer the longest reads did not shorten for 4 KiB (55 ms to 66 ms)
+    and 256 KiB values (100 ms to 124 ms), which I read as scheduling on a loaded box. Reads per second rose in the
+    sizes I counted.
+
+[M1] In an Atomicity::Write store a scan or cursor can hand over a value that the same handle's next read of the key
+  does not find: the key goes back to its older value, or to none
+  Where: src/db/memtable.rs:9849 then 9851 (`insert_record` stores the entry's head, then marks and names the slot),
+    2898-2906 (`name_record`), 6547 (`len_claimed`, by which scans and cursors count entries), 2888 (`may_hold`),
+    8666-8670 (`probe_entry` reads past a tentative word), 9211 (`lean_find` likewise); the same order without records
+    at 9768/9770 (`insert_shared`, not the documented mode's shape)
+  Why: Scans and cursors walk the table's entries and hand over an entry as soon as its head is stored (9849). Point
+    reads, `read_all` and `count`, go by the index: the mark and the slot, stored just after (9851). Between the two a
+    scan gives the new value, while a point read finds no mark or a tentative word and answers from below the table.
+    The window is two stores, but lasts a scheduling quantum when the writing thread is preempted there or faults on
+    the marks' page. Writers wait the tentative word out, so a scan followed by `rmw` or `put_if` is right, and
+    snapshots are right. It breaks docs/design.md:98, 'one key's reads and writes are linearizable beside any number
+    of writers'. Cure, tested: in the record shape name the slot before the entry's head is stored, since the slot
+    names the record and not the entry.
+  Scenario: Options: `SyncPolicy::Unlogged`, `Atomicity::Write`; key k is below the live table (in a segment) with
+    'old'. 1. Thread A's `put(k, "new")` inserts a record and is preempted after line 9849. 2. Thread B scans over k:
+    its callback is given 'new'. 3. B calls `read_all(k)`, even inside that callback: it is given 'old'. 4. A goes on,
+    and later reads give 'new' again.
+  Evidence: Unit test with a seam in the window (D/proof2.patch): 'a scan gives ["new"], a read in its callback
+    ["old"], the read after it ["old"], a cursor after that Some("new")'. Public API (`rv_scan_then_read`): 6 writers
+    and 3 readers, 40 reads older than the scan before them in 1,284,013 scans (8.5 s); 2 writers and 1 reader, 40 in
+    178,192 scans (3.7 s); with the default table size, 1 in about 10 million scans (25 s), at 1 writer and at 3. With
+    the cure (D/fix.patch): 0 in 2,512,905 scans of the 2-writer shape. main has the same order in `insert_record`,
+    reachable there only through hidden options.
+  To prove it: D=/tmp/claude-0/s/421441576544/scratchpad/rvp/shared-table/find: `rvrun.sh $D/proof2.patch 590 cargo
+    test --profile checked --features cipher --lib -- --exact
+    db::shared_table::rv_m_a_read_is_not_older_than_the_scan_before_it --nocapture`; public API: `rvrun.sh
+    $D/stress.patch 590 env RV_WRITERS=2 RV_READERS=1 RV_SECS=20 cargo test --profile checked --features cipher --test
+    rv_stress -- --exact rv_scan_then_read --nocapture`.
+  In main too: yes
+  Second reader: confirmed. Patch test m1_a_read_is_not_older_than_the_scan_before_it. `k` = old is flushed to a
+    segment, then another key opens a fresh shared table. A handle puts `k` = new and is held after the entry's head
+    is stored and before the slot is named (src/db/memtable.rs:9849 then 9851). There one reader scans `k` and then
+    reads it. AT HEAD: the scan gives [`new`] and the read after it gives [`old`]; the test fails with `a read after a
+    scan is older than it`. With the slot named first, both give [`new`] and it passes. I checked that the cure opens
+    no window the other way. In a table of records, by-key reads go from the slot to the record and never through the
+    entry (`probe_entry`, `lean_find`, `get_with`). An entry number is claimed before its slot is named, and a scan
+    waits for the head of a claimed entry, so a scan after such a read finds the value too. Main has the same order,
+    but there only hidden options reach it.
+  Cure named: In `insert_record`, call `idx.name_record` (mark first, then slot) before storing the entry's head. Do
+    not copy that into the arm without records (`insert_shared`, 9768/9770, hidden options only): there the slot names
+    the entry by its number, so the head has to stay first.
+
+[C4] In an Atomicity::Write store `Db::put_if` answers `Ok(true)` for a put the store did not make, when installing
+  the shared table for it fails
+  Where: src/db/write.rs:2134-2138 (`put_asked` keeps the error in `pending_err` and skips the put), 2301-2307
+    (`write_if` looks only at `self.lost` and answers `Ok(true)`); src/db/flush.rs:335 (`share_look`), 517
+    (`fresh_table`), 141-143 (`seal_live` takes a waiting segment-work error). `write_shared_own_if` (write.rs:2312)
+    does look at `pending_err`
+  Why: Over the writer's own empty table the put of a `put_if` asks for the shared table. Where that fails,
+    `put_asked` sets `pending_err`, answers that it dealt with the put, and writes nothing. `write_if` then checks
+    only the kept failure (`lost`) and answers that the condition held and the value was put. The next commit answers
+    the error, but nothing says that the conditional put was not made, and it never is. `share_look` can fail where
+    the new table's blocks or index are refused, or where an unrelated segment-work error is waiting, such as a merge
+    that met a damaged segment. Mended by the same cure as C2. The one-writer table has the same gap where its `room`
+    is refused; main has that part, and there the commit drops the whole batch.
+  Scenario: Options: `SyncPolicy::Unlogged`, `Atomicity::Write`; the store has just been flushed, so the live table is
+    the writer's own and empty; a background merge has failed and no call has answered it yet. 1. `db.put_if(k,
+    Some(b"old"), b"new")` answers `Ok(true)`. 2. A read of k gives 'old'. 3. `db.commit()` answers the merge's error.
+    4. k is still 'old' and stays so.
+  Evidence: Unit test `rv_c4` (D/proof1.patch), the merge's error put in by the store's own `put_maint_err`:
+    '`put_if`: Ok(true)', the key after it still 'old', the next commit `Err(Damaged ..)`, the key after that still
+    'old'. I did not produce it by a real merge failure, nor by a refused block.
+  To prove it: D=/tmp/claude-0/s/421441576544/scratchpad/rvp/shared-table/find: `rvrun.sh $D/proof1.patch 590 cargo
+    test --profile checked --features cipher --lib -- --exact
+    db::snapshot_ends::rv_c4_a_conditional_put_answered_as_made_is_made --nocapture` (it prints what it found and
+    asserts nothing).
+  In main too: no
+  Second reader: confirmed. Patch tests c4_a_conditional_put_answered_as_made_is_made and c4_refused_write. (1)
+    Atomicity::Write store, a waiting segment-work error: `db.put_if(k, Some(old), new)` answers Ok(true), `k` still
+    reads [`old`], and the next commit answers Err(Damaged). (2) The same store with the table's block refused by the
+    store's own seam: Ok(true), the key still holds its 3-byte value and not the 3,000-byte one, and the commit
+    answers Err(Io). Cause: `put_asked` keeps the error in `pending_err` (src/db/write.rs:2134-2138), and `write_if`
+    asks only `self.lost` before it answers Ok(true) (2301-2307). Under Atomicity::Write a commit's Err is documented
+    to drop no write the store took, so the caller cannot learn that this one was dropped. THE FINDING IS WIDER THAN
+    REPORTED: the same false Ok(true) comes in the default mode. That part is given apart as C5, because the first
+    reader's cure does not reach it. On main only the C5 part exists, since main installs no table from a put.
+  Cure named: `write_if` must answer for its own write. Where `pending_err` already stands, answer a copy of it before
+    anything is checked, as `write_shared_own_if` does at 2340. After the write, if this call left a `pending_err`,
+    take it back together with `pending_refusal` and return it. With this and C2's cure (RVV_CURES=47) all four C4 and
+    C5 tests pass: put_if answers the error and the commit after it is Ok.
+
+[D2] What the guide and the docs say a scan and a cursor see is not kept under Atomicity::Write
+  Where: docs/rust.md:194 ('a scan reads each key as it comes to it'); src/db/reader_get.rs:3388 (`scan_range`: 'The
+    whole call reads one state of the store, however long it is'), 3581-3586 (`cursor`: 'every value it hands over is
+    of that one state, whatever is written or published meanwhile'); src/db/handle.rs:1935-1938 (`Cursor`: 'the one
+    state it took at its making')
+  Why: The shared live table bounds nothing, and a scan or cursor reads a key that table holds as it stands when the
+    walk gets there, so neither is of one state. But the set of keys the table holds is taken earlier, so a key it did
+    not hold then is given from below the table: its put, which returned before the scan came to the key, is missed
+    while a later put of another key is given. So the cursor's and `scan_range`'s docs claim too much, and the guide's
+    cell claims something else that is not kept either. src/db/modes.rs ('a scan sees each key so, at moments of its
+    own') and docs/design.md:98-99 are right.
+  Scenario: Options: `SyncPolicy::Unlogged`, `Atomicity::Write`. Keys 0 to 9 are 'old' in a segment, and 8 is written
+    again so that the live table holds it. 1. A scan from the first key runs; in its callback at key 2 a second handle
+    puts 7, and then 8, as 'new'. 2. The scan gives 7 as 'old' and 8 as 'new'. 3. A cursor is made; a put of 8 as
+    'NEW' returns; the cursor then gives 8 as 'NEW'.
+  Evidence: `rv_scan_as_it_comes` (D/stress.patch, public API only) gives exactly this.
+  To prove it: D=/tmp/claude-0/s/421441576544/scratchpad/rvp/shared-table/find: `rvrun.sh $D/stress.patch 590 cargo
+    test --profile checked --features cipher --test rv_stress -- --exact rv_scan_as_it_comes --nocapture` (it prints
+    both walks and fails on its last assertion).
+  In main too: no
+  Second reader: confirmed. Patch test d2_a_scan_reads_each_key_as_it_comes_to_it. `a`, `b` and `c` are in a segment
+    and `c` is also in the live table. In the scan's callback at `a`, a handle puts `b` = new and then `c` = new, and
+    both calls return. The scan then hands over b = old and c = new. So `a scan reads each key as it comes to it`
+    (docs/rust.md:194) is not kept for `b`. `The whole call reads one state of the store` (src/db/reader_get.rs:3388,
+    `scan_range`) is not kept either, nor is the same promise for cursors (reader_get.rs:3581-3586 and
+    src/db/handle.rs:1935-1938). docs/rust.md's `A read or a scan is of one state` has no exception for the mode.
+    src/db/modes.rs:265-266 (`a scan sees each key so, at moments of its own`) is the sentence that is true. The
+    behaviour itself is what the mode's own documentation allows; the other sentences are what is wrong.
+  Cure named: Make the other places say what modes.rs says: under Atomicity::Write each key is read as it was at some
+    moment of the scan's or the cursor's page, and two keys may be of different moments in either order. Name
+    Isolation::Snapshot as the way to one moment.
+
+[D1] The public doc of `Db::writer` says it is refused in every store the documented options open, though
+  `Atomicity::Write` is a documented option; two more docs name a hidden option where the mode is meant
+  Where: src/db/flush.rs:2890-2893 (`Db::writer`: 'Refused where no handle may write, which is every store the
+    documented options open'); src/db/handle.rs:3202 (`Reader::rmw`: 'Under `Options::shared_writers`');
+    src/db/write.rs:2245-2248 (`Db::put_if`: 'a store whose handles write a shared live table
+    (`Options::shared_writers`)')
+  Why: These sentences were written while sharing was behind hidden options. `Options::atomicity` is documented now,
+    docs/rust.md's own example and CHANGELOG.md call `Db::writer()` in such a store, and `shared_writers` is
+    `doc(hidden)`.
+  Scenario: A reader of the crate docs opens a store with `Atomicity::Write`, looks up `Db::writer`, and is told it is
+    refused there. It is not: it answers the handle, as docs/rust.md:511 uses it.
+  Evidence: Read at HEAD; every test of mine opens a store with documented options alone and is given a handle by
+    `Db::writer()`.
+  To prove it: Read the three doc comments beside docs/rust.md:484-524; docs/rust.md's example compiles and runs.
+  In main too: no
+  Second reader: confirmed. By reading, and by every test here. `Db::writer`'s doc says it is `Refused where no handle
+    may write, which is every store the documented options open` (src/db/flush.rs:2890-2893). Yet `Db::writer()`
+    answers Ok in a store opened with the two documented options SyncPolicy::Unlogged and Atomicity::Write, and all
+    the tests in the patch use it so. `Reader::rmw` (src/db/handle.rs:3202) and `Db::put_if`
+    (src/db/write.rs:2245-2248) name the hidden `Options::shared_writers` where the mode is meant. On main the first
+    sentence was true.
+  Cure named: `Db::writer`: refused unless the store was opened with Atomicity::Write. In the other two, name
+    Atomicity::Write in place of the hidden option.
+
+[C3] Hidden arm only, low severity: where a store shares its live table under Atomicity::Batch, a scan made while a
+  cursor of the handle stands misses the handle's own put into an empty table, which a point read finds
+  Where: src/db/reader_enter.rs:1380-1392 (`enter_shared` takes `log_bound` from `committed_at`);
+    src/db/memtable.rs:6412 (`log_end`: a bound of 0 stays 0). Reached only with the hidden `held_frames: false` and
+    `share_on_write` under `Atomicity::Batch`
+  Why: For a shared table that holds nothing the bound an operation begins with is its length, 0, and `log_end(0)`
+    answers 0 for the whole operation, where main took `usize::MAX`. A put the handle makes while its cursor stands
+    goes into that table; a point read finds it by the index, and a scan, which walks by the bound, does not. That is
+    against `Reader::put`'s doc: 'every read begun after it is of that store too'.
+  Scenario: The hidden arm, 10 keys in segments, an empty shared live table: 1. a handle makes a cursor; 2. it puts an
+    11th key; 3. `read_all` of that key finds it; 4. a scan through the same handle gives 10 keys.
+  Evidence: Unit test `rv_c3` (D/proof2.patch): 10 keys by the scan where the point read finds the 11th in the hidden
+    arm; 11 in the `Atomicity::Write` store, which is right. Not reachable by documented options.
+  To prove it: D=/tmp/claude-0/s/421441576544/scratchpad/rvp/shared-table/find: `rvrun.sh $D/proof2.patch 590 cargo
+    test --profile checked --features cipher --lib -- --exact
+    db::snapshot_ends::rv_c3_a_scan_beside_a_cursor_sees_the_handles_own_write --nocapture`.
+  In main too: no
+  Second reader: confirmed. For the hidden arm only. Patch test c3_arm (`held_frames: false` with `share_on_write`
+    under Atomicity::Batch): while a cursor of the handle stands, its scan gives 10 keys, its put answers true, its
+    scan after that still gives 10, and a point read finds the new key. The control c3_write, the documented mode,
+    passes (10, then 11). No documented option opens the failing shape, so it is no bar to a release. That main does
+    not have it is the first reader's word; I did not run main.
+  Cure named: None needed for the release. If the arm is kept: `enter_shared` (src/db/reader_enter.rs:1380-1392) must
+    not bind a shared live table to a committed end of 0, which `log_end` (src/db/memtable.rs:6412) leaves at 0.
+
+FOUND BY THE SECOND READER
+
+[H2] Reader::rmw has no bound beside another handle that writes the key: calls spin for seconds and mostly answer
+  Ok(false), and H1's cure does not help
+  Where: src/db/handle.rs:2882-2912 (`rmw_spread`'s loop: copy at 2886-2887, read below at 2893, conditional put at
+    2899-2900, round again at 2908), reached from `Reader::rmw` at 3264-3290; src/db/memtable.rs:8917-8958
+    (`chain_shared_if` compares the whole chain in a second hold) and 8962 (`chain_is`); `rmw_shared` (9064 on) does
+    read and put in one hold but answers `Spread` for any chain without a tombstone
+  Why: An rmw reads and puts in one hold of the key only where the live table's chain of the key ends in a tombstone.
+    Otherwise `rmw_spread` copies the chain in one step and puts in a second, on condition that the chain is still
+    exactly the copy. Any write of the key between the two sends it round again. Each round copies and compares the
+    whole chain, which grows with every append, so once copying takes longer than the gap between two appends no round
+    can succeed until the table is full or frozen. Beside puts that overwrite in place the table never fills, so only
+    the other handle's pause or the writer's flush ends it. It never returns to `rmw_shared`, even when the other
+    handle's put has since given the chain its tombstone. The call is a write in flight for all that time.
+  Scenario: Options: SyncPolicy::Unlogged, Atomicity::Write, all else default. (1) Any table swap (a flush, or a full
+    table) leaves a live table without key `k`. (2) Handle B appends to `k`, or puts it, without waiting for anything.
+    (3) Handle A calls `rmw(k, v, f)` to take what has gathered. The live chain holds B's appends and no tombstone, so
+    the call goes to `rmw_spread`. (4) A copies the chain, B appends, A's comparison fails, and A goes round with a
+    longer chain. The everyday shape is a list that one handle appends to and another drains by rmw.
+  Evidence: HELD TEST h2_a_read_modify_write_ends_beside_a_thread_that_puts_its_key (patch), where another handle puts
+    the key after each of the rmw's reads. At HEAD one rmw went round 20,000 times, the test's limit. With H1's cure
+    alone, still 20,000. With the one-hold cure, 2, and it passes. BY THREADS AND PUBLIC CALLS ONLY (rv_drain, 10 s,
+    loaded 4-core machine): - 100,000 appends a second, a drain every 10 ms, no flush: at HEAD 4 drains made, 2
+    refused, the longest call 2.98 s, 7.07 s without one. Cured: 970 made, the longest call 2.9 ms. - The same with a
+    flush every second: HEAD 280 made, 32 refused, longest call 985 ms. Cured: 964 made, longest 1.9 ms. - Appends
+    without pause: HEAD 7 made, 473 refused. Cured: 10,081,632 made. - At 20,000 appends a second with a drain every
+    100 ms the two are alike (99 and 100 made). Every value was handed over exactly once in every run, cured or not.
+    The cured runs had all the trial cures on, H1's among them. Main has the same loop (its handle.rs:2877-2922),
+    reachable there only by hidden options; I did not run main. FIX: read the sources below the table once, since they
+    change in no pin. Then, in one hold of the record's lock, note the live chain, put the new value over it, and drop
+    the part read below if a tombstone ended the chain. `rmw_shared` could do this itself if told that the older
+    sources are already read, keeping its rule that nothing of a caller's length is copied under the lock. Only a lost
+    insert slot then goes round.
+  To prove it: /tmp/claude-0/s/421441576544/scratchpad/rvrun.sh
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/shared-table/verify/v6.patch 595 cargo test --profile checked
+    --features cipher --test rvv -- --exact h2_a_read_modify_write_ends_beside_a_thread_that_puts_its_key --nocapture
+    (fails at HEAD's behaviour; RVV_CURES=16 passes). For the thread figures: --test rv_stress -- --exact rv_drain
+    --nocapture with RV_PACE_NS=10000 RV_RMW_EVERY_US=10000 RV_FLUSH_MS=100000, and RVV_CURES=0 or 31.
+  In main too: yes
+
+[C5] Db::put_if and Db::delete_if answer Ok(true) for a write whose memory was refused, in the default mode too
+  Where: src/db/write.rs:2296-2306 (`write_if` makes the staged write, looks only at `self.lost`, answers Ok(true));
+    2163-2171 (`put_pinned`: `room` refused -> `refuse_write`, nothing staged); 2222-2229 (`delete`, the same);
+    104-110 (`refuse_write` leaves the error for the commit)
+  Why: The pinned writes return nothing. A refused block goes to `pending_err` for the next commit, and `write_if`
+    never asks whether its own write was the one refused.
+  Scenario: Default options (Atomicity::Batch) with `Upkeep::Inline` in the test. Append `k` = old, commit, flush. The
+    allocator refuses the block the new value needs. `db.put_if(k, Some(old), 3,000 bytes)` answers Ok(true); a read
+    of `k` still gives `old`. The next commit answers Err(Io) and commits none of the batch. The doc of `put_if` says
+    the answer is whether the value was put. Under Batch the commit does report a failure, so the harm is a program
+    that acts on the answer, or reads its own write, before the commit.
+  Evidence: Patch tests c4_refused_batch and c4_refused_batch_large (a 40 MiB value), with the store's own refusal
+    seam. At HEAD both print `1 blocks refused, put_if Ok(true), the key's lengths [3]` and the commit's Err, and fail
+    with `answered as made`. They still fail with the cure that answers only the shared table's failure, so a repair
+    of C4 in that form leaves them. With the second half of C4's fix (answer, and take back, the refusal this call
+    left) both pass: put_if answers the error and the commit after it is Ok. `delete_if` is by reading only, not run.
+    Main has the same two places by reading (its write.rs `put_pinned` and `write_if`), not run there.
+  To prove it: /tmp/claude-0/s/421441576544/scratchpad/rvrun.sh
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/shared-table/verify/v6.patch 595 cargo test --profile checked
+    --features cipher --test rvv -- --exact c4_refused_batch --nocapture (fails; RVV_CURES=15 still fails;
+    RVV_CURES=47 passes)
+  In main too: yes
+
+COVERED BY THE FIRST READER
+
+- Everything below was read and run at src of bd3c1ed8a; HEAD moved to fbab12db8 meanwhile with src/ identical (`git
+  diff --stat` empty). D is /tmp/claude-0/s/421441576544/scratchpad/rvp/shared-table/find.
+- Hand-offs of a handle's write (`write_begins`, `own_write_begins`, `write_nests`) against a freeze, a snapshot's
+  close, a scan's close and an unshare: each side publishes and then reads the other's word behind a sequentially
+  consistent fence; a first write lists its slot under `writer_slots`' lock before it reads `closed`; no lost write in
+  the runs below.
+- A snapshot taken outside an operation is of one moment for every key: `still` closes the table and waits writes out
+  by their words, and `unwritten` leaves the table out whole; held by 35,662 and 52,211 snapshots checked against a
+  global clock and about 150,000 checked by pairs of keys.
+- A write nested in a read's callback, under a cursor or beside a scan: `write_inside` -> `move_to` takes the pin's
+  end away before it loads the state, and the end comes back only with the outermost operation, so C1 is the one fault
+  of that path. A handle that holds a snapshot refuses writes, nested ones too.
+- An `rmw`'s closure runs after the write's word is lowered and the put is made, so a commit, flush, snapshot or close
+  asked from inside it waits for nothing of its own.
+- Absent marks (`may_hold`): the mark is set before the slot's Release store, no mark is taken back, and a shared
+  table's index never grows or is swapped. The one false absence is M1's window.
+- Two inserts of one new key never make two entries: the slot is claimed by compare-and-swap before an entry number
+  is, and writers wait a tentative word out.
+- Sequence lock safety (`lean_read`, `copy_chain`, `lean_overwrite`, `rewrite_at`): no torn value in two runs of 30 s
+  over values of 0 to 1 MiB + 3 written in place under point reads, scans, cursors, snapshots and `rmw`; bytes lent to
+  a callback are the read's own copy. Its liveness is H1.
+- `HeadWord` packing, 0-byte values, 0-byte and 0xff keys, a tombstone at the head, `lone_write` and the reuse of a
+  replaced range (`TableLocal::retire`): right by reading and under `rv_large` and `rv_model`.
+- A refused insert sets `full` first and leaves its tentative word; readers pass over it, writers answer full, and no
+  entry number is claimed, so no walk waits for one. Refused slots are bounded by the threads writing at once, since
+  `full` is read before a slot is claimed.
+- An index with no vacant slot, where a probe would never end: the smallest shared index is 1,024 slots and the load
+  check stops at half, so it needs over 512 threads inside one insert at the same moment. No practical path; main has
+  the same check.
+- Every wait loop of the area read for an end: `write_out`, `len_claimed`, `dirty_at` beside a run being left (the
+  mark is lowered on unwind too, and the writer waits for nobody between the cut and the publish), `take_back_upkeep`,
+  `let_go`. H1's two loops are the ones with no bound.
+- Every write answered `Ok(false)` or `Full` asks the writer for a table (`asks_table`), conditional writes and `rmw`
+  included, so commit-and-write-again ends. A write counted before a snapshot's close and refused after it gets its
+  table at the second try.
+- A value larger than the table: an empty table takes a value of any allowed length. Above 4 GiB - 4 MiB of
+  `shared_table_bytes` the first large new key after sharing begins is refused once, and the next table, which is made
+  without blocks ahead, takes it (reading and arithmetic only).
+- `flush`, `sync` and `settle` seal the live table once and do not loop on it, so handles that go on writing cannot
+  hold them; a flush covers every write that returned before it.
+- `write_shared_own` neither loses nor doubles a write over full, closed or replaced tables; `share` replaces only an
+  empty table, `unfreeze` takes back only one with no claim, and a shared table takes a sequence number of its own at
+  its freeze.
+- Counts and keys: `is_empty` of a shared table asks the claimed count; `max_key_stale` is refreshed before the writer
+  trusts its greatest key; `count_in` walks the chain once from one head.
+- `end_writes`, `no_table` and `fresh_table` while the store closes: closes and drops under writing handles ran in
+  `rv_fresh` without a lost or accepted-and-gone write.
+- The crash promise of Atomicity::Write (every write up to some moment, none after it): 2,664 stores whose process was
+  killed, 585 of them under a cipher and 671 with documented options drawn at random; process death only.
+- Reopen and run mixes with a model or a clock beside them, clean: `rv_fresh` 599 stores (206, 155 under a cipher, 238
+  with mixed options), `rv_model` 59 seeds and 32 under a cipher, `rv_stress` over five table sizes (25 million
+  writes) and with mixed options.
+- Use after free beyond C1: a test-side allocator that poisons, quarantines and puts guard bytes round every block and
+  keeps unmapped ranges untouchable fires on four planted faults; under it, or a simpler earlier form of it,
+  `rv_model` ran 75 seeds clean and `rv_stress` 40 s clean with snapshots outside operations. Valgrind's memcheck
+  found no invalid access in `rv_model`'s seeds 1 and 2.
+- The upkeep against sharing: every publish of the writer's takes the upkeep back first, `share_begins` does so before
+  it drops the writer's tables, and `kept_from` asserts it in the checked profile, which no run tripped.
+- `release`, `set_isolation` and `leave_marked` keep the asked and the held isolation consistent; `cursor_ends` gives
+  an end only to a cursor that is the handle's only operation.
+- Failure paths under the mode (`drop_staged`, `leave_direct`, `share_look` failing, a commit's `Err`): none drops a
+  write the store took; C4 is the one wrong answer found.
+- Under a cipher: closes wait by words and not by pins, and a write's read below the table waits a breath at the most,
+  so the evictor and a close cannot wait for each other.
+- An idle `Db::writer()` handle keeps the empty shared table, and so scans off the block cache, for as long as it
+  lives (rv_c5): meant by commit 1fa1bbbf1 and small when timed (a 20-key scan 398/377 ns with no such handle, 402/450
+  ns with one). Not a finding.
+- `Txn::put_if`, `Db::delete_if`, `begin` and `rollback` under the mode do what their docs say, as do the docs of
+  `shared_table_bytes` and `shared_index_slots`.
+
+NOT COVERED BY THE FIRST READER
+
+- One segmentation fault I could not explain: `rv_model` with documented options drawn by seed (RV_MIX=1, RV_INSIDE=0)
+  died with signal 11 within 3 s of its start, in seed 1 or 2, once, at 16:55 UTC. It did not come back in about 510
+  further runs of those seeds, nor under memcheck or the poisoning allocator. That version of the test still took
+  snapshots beside a cursor, which is C1's path with a background landing as the publisher, and a rough estimate of
+  that window fits about one crash in a thousand runs; later versions no longer do so and are clean. C1 is the likely
+  cause, not a shown one. Worth a rerun of `rv_model` once C1 is cured.
+- H1's cure (take the record's lock after a few tries) was not built or measured, and neither were several writers on
+  one key or a quiet machine. The cures of C1, C2, C4 and M1 are in D/fix.patch; C4's was not run against its own
+  test.
+- Weakly ordered hardware: the orderings were settled by reading and the repository's loom models only; every run was
+  on x86-64. No ThreadSanitizer or AddressSanitizer run.
+- Power loss under the mode: only process death was run.
+- Blocks refused by the allocator: by reading and the store's own seams, never by real memory exhaustion.
+- A store kept in one file with a shared live table, and the path that holds whole runs in memory: by reading only.
+- `Db::writes_go` (src/db/write.rs) tries again without a pause while the replacement of a table that a `sync` handed
+  over fails for anything but a stopped queue, so refused memory would spin there. It needs a store with a log and is
+  unchanged from main; I read it and did not test it.
+
+THE SECOND READER'S OWN LOOK
+
+- How to read the patch: v6.patch adds seams and trial cures to src behind the `testing` feature, plus tests/rvv.rs
+  and tests/rv_stress.rs. RVV_CURES picks the cures (1 = C1, 2 = M1, 4 = C2 and the table half of C4, 8 = H1, 16 = H2,
+  32 = the other half of C4 and C5); unset is HEAD's behaviour. The figures come from four successive builds of it;
+  its src and rvv.rs are the same as in the build that ran H2 and C5, and only rv_stress.rs changed after that.
+- The first reader's unexplained SIGSEGV: most likely C1, and I found no second cause. That version of the test took
+  snapshots beside a cursor, which is C1's path, and uncured HEAD died of a SIGSEGV in rv_stress within 10 s. With C1,
+  C2, M1 and H1 cured, rv_model ran 129 seeds and another 177 in a one-file store, 1,500 operations each with drawn
+  options, without a crash or a wrong answer. I did not reproduce the original crash itself.
+- rv_model's own cursor check was wrong, not the store: it failed at seeds 5052 and 6016 because it accepted only the
+  first and last moments of a cursor's life. Held to every moment in between it passes, and at seed 5052 the value was
+  shown to be of the middle one.
+- H1's cure, which the first reader had not built: built and measured, with one and three writers on a key; figures
+  are under H1.
+- M1's cure: read for a window the other way, and sound in a table of records; not to be copied into the hidden arm
+  without records.
+- `Reader::rmw` hands each value over exactly once: right. Drains with one or two appenders and drainers on one or
+  three keys, over flushes and 128 KiB tables, found no value lost or given twice. Its liveness is H2.
+- A one-file store with a shared live table, which the first reader had only read: right with the cures in, by 106 s
+  of rv_stress, 60 s of rv_large and the 177 model seeds.
+- A store under a cipher with a shared live table: right with the cures in, by 106 s of rv_stress (3.84 million
+  writes, 62,875 snapshots).
+- Every other place that gives a pin an end (`snapshot()` outside an operation, `cursor_ends`, `leave_marked`'s move
+  from one snapshot to another) reads it after the state or consumes it: right by reading. C1 is the only one that
+  does not.
+- Each store and load pair of a write beside a freeze, a snapshot's close and the writer's own write (`write_begins`,
+  `own_write_begins`, `write_nests`, `write_is_out`, `close_to_writes`), with and without membarrier: right by
+  reading.
+- Reuse of a replaced value's range by the handle that replaced it, also when an rmw's callback writes through the
+  same handle: right by reading. The outer pin keeps its older epoch until the operation ends, so the range is not
+  ready for reuse before then.
+- Counts over a live shared table (one copy of the chain per key), the store's greatest key beside handles' keys, a
+  table closed while empty, and `unfreeze`: right by reading. 700 handles at once: right, run.
+- An in-progress rmw holds off the writer's freeze but cannot block it for good: the freeze closes the table first, so
+  the other handles' writes are refused and the rmw ends. Right by reading.
+- `write_shared_own` asks again as often as handles fill the fresh table first: unbounded in principle, but it needs
+  at least as many writing handles as the table has 64 KiB strides, so only a very small table. Not a finding.
+- A read under Atomicity::Write copies a list held in the live table to the heap, and a list of two or more values a
+  second time to put it oldest first (`ChainCopy::oldest_first`). That is up to twice the key's part of the live
+  table, which `memory_budget` does not count. Noted by reading, not measured, not reported as a finding.
+- `Db::writes_go`'s spin (W1): left to the repair already under way; not examined further.
+- Not covered by me either: weakly ordered hardware beyond reading, ThreadSanitizer and AddressSanitizer, power loss,
+  and real memory exhaustion. Main was read and not run.

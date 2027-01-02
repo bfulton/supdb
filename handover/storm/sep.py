@@ -1,6 +1,7 @@
-"""sep.py: which counters separate the stores whose scans read pages back from those that do not, among slow rewrites; by the area under the curve."""
+"""sep.py: which counters separate the stores whose scans read pages back from those that do not, among slow rewrites; by the area under the curve.
+It reads $HAND/storm/NN/out, as look/byshape.py does."""
 import re, glob, os, sys, statistics as st
-base='/tmp/claude-0/s/421441576544/scratchpad/storm/res/'
+base=os.environ.get('HAND', '/tmp/supdb-hand')+'/storm/'
 def q(f):
     r={}
     for l in open(f):

@@ -1,0 +1,494 @@
+THE SIZES AND THE BOUNDS OF TABLES: two readers, January 1
+Line numbers and "HEAD" are of the tree before the repairs (src/ of 7762c564f). Paths under the first session's scratch
+folder are gone; of the programs there, handover/tests/ has the ones of general use.
+
+FOUND
+
+[F5] With `held_frames` off and batches kept whole, a handle's scan can miss the handle's own put that has already
+  returned
+  Where: src/db/memtable.rs:6434-6439 (`len_claimed_to`: a bound of 0 answers 0), 6412-6427 (`log_end`), 6510-6523
+    (`len`), 6819-6833 (`committed_at` gives `len()` as the log's bound); src/db/reader_enter.rs:222-224 and 1377-1386
+    (`enter_shared` sets `log_bound` to it), 1357-1359 (`dirty_at` takes the same bound), 1730 (so does a snapshot in
+    this shape); src/db/reader_get.rs:4614-4625 (`sync_log` finds that nothing moved); src/db/reader_forms.rs:3050
+    (`refresh_snapshot_try` keeps the old key list); src/db/options.rs:3814-3817 (`shares`) and 3830-3843 (`respell`),
+    the options that reach it
+  Why: `len()` of a shared table stops below the first entry that is claimed and not yet written, so it is 0 while
+    another handle has claimed entry 0 and not stored it. `enter_shared` takes that 0 as the operation's `log_bound`.
+    Since `1fa1bbbf1` (kept by `957ef50be`) a bound of 0 means a snapshot that leaves the live table out, and
+    `len_claimed_to` answers 0 for it. `sync_log` then sees `seen == n == 0` and says nothing moved, and the scan
+    walks the key list it sorted before the put. Main's `log_end` of a shared table was `len_claimed(st)` whatever the
+    bound. Cure: have `enter_shared` (and `committed_at` for a shared table) give `usize::MAX` as the log's bound, or
+    have `log_end` tell a snapshot that leaves the table out by `len_bound == 0` (`live_left_out`) and not by the
+    log's bound.
+  Scenario: Options: `SyncPolicy::Explicit`, `held_frames: false`, `put_in_place` and `shared_writers` off,
+    `share_on_write` at its default (on). `Options::respell` makes this Unlogged with `Atomicity::Batch`, and
+    `shares()` is true. The test also set `scan_block_cache: false`, `Upkeep::Inline` and `direct_ingest: false`. (1)
+    Handle A's put answers Ok(false), which asks for a table. (2) `db.commit()` installs an empty shared table. (3)
+    Handle B scans: 0 keys, and its sorted key list is kept. (4) A puts "held": it claims entry 0 and is preempted
+    before it stores the entry. (5) B puts "own": Ok(true). (6) B's `read_all("own")` gives the value, and B's
+    `scan("", ..)` gives nothing until A's thread runs on. Reach: only through the `#[doc(hidden)]` options that
+    `respell` keeps for the base's suite. The public `Atomicity::Write` is right, because its bounds are MAX, and in
+    the public `Batch` no handle can write.
+  Evidence: My unit test, holding A between its claim and its store, printed `REVIEW point read [[50]], scan []` and
+    failed with `a scan without the put its own handle made before it: []`.
+  To prove it: /tmp/claude-0/s/421441576544/scratchpad/rvrun.sh
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/tables-and-bounds/find/all.patch 900 cargo test --profile checked
+    --features cipher --lib -- --exact db::shared_table::review_a_later_scan_by_the_older_names_over_a_first_claim
+    --nocapture (the module path is `db::shared_table`, not `db::tests::shared_table`)
+  In main too: no
+  Second reader: confirmed. Run at HEAD: db::shared_table::review_a_later_scan_by_the_older_names_over_a_first_claim
+    printed `REVIEW point read [[50]], scan []` and panicked at src/db/tests/shared_table.rs:3800:5, `a scan without
+    the put its own handle made before it: []`. It fails for the stated reason: the handle's point read gives the put
+    and its scan does not. Reach: hidden options only (SyncPolicy::Explicit, held_frames off, share_on_write on,
+    without put_in_place or shared_writers, which respell makes Unlogged with Batch). That is the suite's
+    supdb-heldnoframes arm. Path: memtable.rs:6510-6523 (len is 0 while entry 0 is claimed and unwritten), 6819-6833
+    (committed_at gives it as the log's bound), reader_enter.rs:1377-1386 (enter_shared sets log_bound to 0),
+    memtable.rs:6434-6439 (len_claimed_to takes 0 for `left out by a snapshot`), reader_get.rs:4614-4625 (sync_log
+    finds nothing moved), reader_forms.rs:3050 (the old key list is kept). Main's log_end ignores the bound.
+  Cure named: In Reader::enter_shared (src/db/reader_enter.rs:1377-1380) set log_bound to usize::MAX rather than to
+    committed_at's log. Tested: the test then prints `scan [[104,101,108,100],[111,119,110]]` and passes, and all 79
+    tests of db::shared_table pass. Cure alone:
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/tables-and-bounds/verify/f5fix.only.patch; with the test:
+    .../verify/f5fix.patch.
+
+[F7] Under `Atomicity::Write` a table is full after as many handles' first writes as its cap holds 64 KiB strides: in
+  a store under about 10 MB the 17th writing handle makes a commit and a segment every 16 puts
+  Where: src/db/memtable.rs:1493 (`SHARED_STRIDE`), 3117-3156 (`reserve_shared`: refusal at 3131 by the claimed end,
+    the stride at 3141), 9799-9819 (`insert_record` refused), 9787-9790 (`slot_refused` sets `full`), 9712-9714 (then
+    every handle's new key is refused); src/db/handle.rs:2569-2643 (a dropped handle gives no stride back);
+    src/db/reader_get.rs:29-66 (`threshold_for`) and src/db/reader_enter.rs:2940 (`SEAL_CAP_FLOOR`, 1 MiB);
+    src/db/options.rs:3848-3855 (`shared_cap`), 3555; docs: src/db/options.rs:2116-2118, docs/rust.md:506-509
+  Why: Each handle, and the `Db` for its own puts, claims 64 KiB of the value arena at its first write into each
+    table. The table is held to its cap by the end of what is claimed, not by what was written. The cap defaults to a
+    tenth of the store, 1 MiB at least and 32 MiB at most, so it holds 16 to 512 strides. Once the strides are gone
+    the next handle's put sets `full`, and that refuses every handle's new keys, including those with room left in
+    their own stride. The writer's commit then seals a table of a few records, and the next table goes the same way. A
+    handle dropped after one put leaves its stride claimed, so a program that takes `db.writer()` for each request
+    pays this with one handle at a time. It also makes two public sentences false: `shared_table_bytes` is called `the
+    bytes of values the live table takes before it is full`, and docs/rust.md says the table is written out at `a
+    tenth of the store or 32 MiB`. Below the edge the loss is in proportion: ten handles of which one writes leave it
+    7 strides of 16. Possible cures: size the stride by the cap and the number of writing handles, hold the cap
+    against bytes laid and not bytes claimed, or hand a dropped handle's unused stride to the next.
+  Scenario: `Options { sync: Unlogged, atomicity: Write, ..default }`. Load 50,000 keys of 8 bytes with 100-byte
+    values and flush; the store is about 5 MB, so its cap is 1 MiB, 16 strides. Get past the first table after the
+    load, which still has the 32 MiB cap an earlier commit stored. Take 17 handles by `db.writer()` and let each put
+    in turn or from its own thread, committing and retrying on Ok(false), as docs/rust.md's example does. The 16th
+    handle's first put claims the last stride, and the 17th is refused.
+  Evidence: Default options, 5,000 puts in turn: 1, 8 and 16 handles gave 6.0 to 6.2 M puts/s, 0 refused, 6 files. 17
+    handles gave 17,400 puts/s, 311 refused, 16 puts a table, 65 files and 17.8 KB written a put. 32 handles gave
+    13,300 puts/s and 23.4 KB a put. A new `db.writer()` for each put gave 18,450 puts/s and 312 refused, against 7.1
+    M/s and 0 through one kept handle. From threads that rest 200 us after a put: 16 handles gave 57,100 puts/s, 0
+    refused, longest put 0.4 ms; 17 gave 16,600, 3,701 refused, longest 20.6 ms; 64 gave 17,600 and 4,052 refused. At
+    300,000 keys 64 handles had 0 refused, and 128 had 71 refused at 69 puts a table and 50,600 puts/s. Checked
+    profile, on a machine shared with other reviewers. The same code is on main, where only hidden options reached it;
+    here the mode is documented. ROADMAP.md does not mention strides.
+  To prove it: /tmp/claude-0/s/421441576544/scratchpad/rvrun.sh
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/tables-and-bounds/find/tables.patch 900 env ZZ_PUTS=5000
+    ZZ_HANDLES=16,17,32 cargo test --profile checked --features cipher --test zz_tables -- zz_puts_in_turn --nocapture
+    ; the same with `zz_a_handle_a_put`, and with `zz_puts_from_threads` and ZZ_REST_US=200
+  In main too: yes
+  Second reader: confirmed. Run at HEAD. zz_puts_in_turn (50,000 keys, 5,000 puts): 1, 2, 8 and 16 handles make 5.4 to
+    6.1 million puts a second with none answered false; 17 handles 8,795 a second, 311 false, 16.0 puts a table, 44
+    files, 22,308 bytes written a put; 32 handles 17,191 a second, 312 false, 66 files. zz_puts_from_threads (a 200 us
+    rest): 16 handles 52,735 a second and 0 false; 17 handles 9,539 a second, 2,626 of 5,000 false, longest put 36 ms;
+    32 handles 7,503 a second, 3,166 false, longest 61 ms. zz_a_handle_a_put: one handle kept 2.6 million a second, a
+    handle a put 6,249 a second with 1,249 false. Cause: each handle reserves a whole 64 KiB stride (memtable.rs:1493,
+    3117-3156, 9787-9819), the cap is 1 MiB in a store under about 10 MB (options.rs:3848-3855), so 16 strides fill
+    it, and a dropped handle gives none back (handle.rs:2569-2643). On main the same shape is reached through hidden
+    options only.
+  Cure named: Let the table's least cap, or the stride, follow the number of handles that write, and hand a dropped
+    handle's unfinished stride on. Otherwise state the price beside Options::shared_table_bytes and in docs/rust.md.
+
+[F10] A handles' table takes its whole memory at the first handle's claim, where `shared_table_bytes` says `these
+  bytes as they are written` and `shared_index_slots` says eight bytes a slot
+  Where: docs: src/db/options.rs:2123-2126 (`shared_table_bytes`), 2141-2152 (`shared_index_slots`),
+    docs/rust.md:504-512; code: src/db/memtable.rs:6176-6211 (`populate_shared`: every block of the arena to the cap,
+    and 24-byte entries for half of the slots), src/db/flush.rs:367 and 380 (`share(handles && alive)`), 405-425
+    (`share`), 552-566 (`fresh_table` populates it)
+  Why: The public doc says the table costs `these bytes as they are written, and an index of a sixteenth to a half of
+    them, taken as the table is made`. That holds for the table of the `Db`'s own puts (`paged`). Where a handle
+    asked, `populate_shared` makes the arena resident up to the cap and also the entry slab for `slots / 2` entries of
+    24 bytes, before anything is written. The entries are in neither doc. So a table of N bytes takes up to about 1.6
+    N at once, and a slot asked for costs 8 bytes of index plus 12 of entries, however few records the table's bytes
+    can hold. It happens when handles begin to write, and again when a handle writes after a scan closed an idle
+    table; a full table's successor takes its blocks as they are claimed. Under a stated memory it is held to half of
+    the room, so no budget is passed. Cure: say so in both docs, and hold the entries made ahead to what the table's
+    bytes can hold.
+  Scenario: (a) `shared_table_bytes: 256 << 20`, `Atomicity::Write`, a store holding one key: call `db.writer()` and
+    write nothing. (b) Default table size, `shared_index_slots: 30_000_000` (the doc's three slots a key for ten
+    million keys, rounded up to 2^25): call `db.writer()` and write nothing.
+  Evidence: RssAnon before and after the one call, nothing written. `shared_table_bytes` 0: 52 MiB more; 64 MiB: 104;
+    256 MiB: 416 (256 of arena, 64 of index, 96 of entries). One put of the `Db`'s instead took 8, 16 and 32 MiB.
+    `shared_index_slots` 3,000,000: 112 MiB more; 12,000,000: 352; 30,000,000: 672 MiB in 106 ms, where the doc's
+    eight bytes a slot come to 256 MiB. With `memory_budget` at 64, 256 and 1,024 MiB a claim took 8, 52 and 52 MiB,
+    and 8, 44 and 192 MiB with a 1 GiB table and 2^28 slots asked for.
+  To prove it: /tmp/claude-0/s/421441576544/scratchpad/rvrun.sh
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/tables-and-bounds/find/tables.patch 900 cargo test --profile checked
+    --features cipher --test zz_tables -- zz_a_claim --nocapture --test-threads=1
+  In main too: no
+  Second reader: confirmed. Run at HEAD, nothing written and one handle claimed (zz_a_claim_takes_the_table_whole):
+    resident memory grows by 52 MiB at shared_table_bytes 0, 104 at 64 MiB, 416 at 256 MiB; one put of the Db's takes
+    8, 16 and 32. With an index asked for (zz_a_claim_with_an_index_asked_for): 52 MiB at 0 slots, 112 at 3,000,000,
+    352 at 12,000,000, 672 at 30,000,000. At 1,024 MiB it is 1,345 MiB with one key written, and 2,694 where scans
+    closed the table between puts. options.rs:2123-2126 says `these bytes as they are written`, and 2141-2155 says
+    eight bytes a slot. Under a real limit on the group it stays bounded (9 MiB of 64, 21 of 128, 45 to 73 of 256, 53
+    to 113 of 512), so there the guide's sentence on a limit holds. main: the sentences are new.
+  Cure named: Say that a handles' table is made resident whole (its bytes, 24 an entry, and its index) at the commit
+    after a handle's claim, or populate only what the first strides need.
+
+[F6] `Db::writer`'s public doc says it is refused in every store the documented options open, which the documented
+  `Atomicity::Write` makes false
+  Where: src/db/flush.rs:2890-2893 (`Db::writer`); src/db/handle.rs:3202 (`Reader::rmw`: `Under
+    Options::shared_writers`); src/db/write.rs:2245-2248 (`Db::put_if`: `Options::shared_writers`); against
+    src/db/modes.rs (`Atomicity::Write`), docs/rust.md:463-500 and src/db/handle.rs:2647-2650 (`Reader::put`)
+  Why: The sentence was true while the options that let a handle write were hidden. `1fa1bbbf1` made
+    `Atomicity::Write` a documented option, and the guide's own example calls `db.lock().unwrap().writer()` in such a
+    store. The docs of `Reader::rmw` and `Db::put_if` likewise name a hidden option, `Options::shared_writers`, as the
+    condition, where the public one is `Atomicity::Write`.
+  Scenario: A reader of the crate's documentation opens `Options { sync: SyncPolicy::Unlogged, atomicity:
+    Atomicity::Write, ..Options::default() }`, both documented, and looks up `Db::writer`: it says the call is
+    `Refused where no handle may write, which is every store the documented options open`. The call answers Ok, and
+    the handle writes.
+  Evidence: Read at HEAD. Every one of my `zz_tables` tests calls `db.writer()` under the documented options and gets
+    a handle that writes.
+  To prove it: Read src/db/flush.rs:2890-2893 beside the example at docs/rust.md:476-500; or run any `zz_puts_in_turn`
+    above.
+  In main too: no
+  Second reader: confirmed. By reading, still so at 38bb50521 (src unchanged since 7762c564f).
+    src/db/flush.rs:2890-2893, the public doc of Db::writer: `Refused where no handle may write, which is every store
+    the documented options open`. The documented Atomicity::Write opens a store where it is not refused, and the
+    example of docs/rust.md, `Writers on other threads`, calls db.writer(). Reader::rmw (handle.rs:3202, `Under
+    Options::shared_writers`) and Db::put_if (write.rs:2245-2248) name an option that is #[doc(hidden)]
+    (options.rs:2114-2115).
+  Cure named: Write `refused in any store but one opened with Atomicity::Write` in Db::writer's doc, and name
+    Atomicity::Write in Reader::rmw's and Db::put_if's.
+
+[F4] A scan through another handle closes an idle handle's table, and its next `put` is answered `Ok(false)` for a
+  reason neither `Reader::put` nor the guide gives
+  Where: src/db/reader_enter.rs:2088-2143 (`leave_idle` closes the live shared table); docs:
+    src/db/handle.rs:2656-2660 (`Reader::put`: the table is full, a reader holds a snapshot, or the writer has been
+    the only one to write), docs/rust.md:470-473 (`the table is full, or a snapshot has closed it`)
+  Why: Once no handle has written since the scan before, and the scans since have asked for as many entries as the
+    table holds, `leave_idle` closes the table to writes so that the scans can have their block cache back. The
+    handle's next write meets a closed table and answers Ok(false). None of the stated reasons holds: the table is not
+    full, nobody holds a snapshot, and handles have written. The advice given beside the list, have the writer commit
+    and write again, still works.
+  Scenario: `Atomicity::Write` with `SyncPolicy::Unlogged`. Handle W puts 1,000 keys, each answered true, and pauses.
+    Another handle scans the whole store two or more times. W puts again: Ok(false). `db.commit()`, and W puts again:
+    Ok(true).
+  Evidence: My test printed that after 10 scans through another handle the put answered false, and after a commit
+    true.
+  To prove it: /tmp/claude-0/s/421441576544/scratchpad/rvrun.sh
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/tables-and-bounds/find/tables.patch 900 cargo test --profile checked
+    --features cipher --test zz_tables -- zz_a_scan_closes_an_idle_handles_table --nocapture
+  In main too: no
+  Second reader: confirmed. Run at HEAD: zz_a_scan_closes_an_idle_handles_table printed `after 10 scans through
+    another handle the put answered false` and `after a commit true`. reader_enter.rs:2088-2143 (leave_idle) closes
+    the table. At 38bb50521 the guide gives this reason (docs/rust.md:496, `a snapshot or a scan has closed it`), but
+    the public doc of Reader::put (handle.rs:2656-2660) still lists only a full table, a snapshot, and a writer that
+    has been the only one to write.
+  Cure named: Add `or scans have closed it while no handle wrote` to the reasons in the doc of Reader::put, and in
+    those of append, delete, put_if, delete_if and rmw where they repeat them.
+
+[F2-F3] The docs of `shared_table_bytes` and `shared_index_slots` give default index sizes the code does not take
+  Where: src/db/options.rs:2133-2137 (`has an index for four times what seal_bytes comes to`), 2143-2144 (`two for
+    each record that table holds, at the mean size of the store's own`); code: src/db/options.rs:3536-3569
+    (`table_of`: `whole.min(slots_for(bytes))` at 3568), src/db/memtable.rs:1532-1546 (`shared_entry_bytes` clamps a
+    record to 64..256 bytes)
+  Why: (1) The table for the `Db`'s own puts gets the lesser of the whole index and one for four times the seal. With
+    the default `shared_table_bytes` of 0 the whole index is for one times the seal, so the index is for one times and
+    the table goes when its bytes are full. Four times is reached only where `shared_table_bytes` is at least four
+    times the seal. (2) The mean record size is clamped to between 64 and 256 bytes, so a store of larger values gets
+    more than two slots a record, and an empty store is sized at 64 bytes. For 4 KiB values it is about sixteen times
+    the stated size: 64 MiB of index for a 1 GiB table in place of some 4 MiB, zeroed as the table is made.
+  Scenario: (1) Default options with `Atomicity::Write`: load, flush, then the `Db`'s own `put`. (2) A store of 4 KiB
+    values opened with `shared_table_bytes: 1 << 30`, then `db.writer()`.
+  Evidence: (1) measured by RssAnon: one put of the `Db`'s took 8 MiB with the default, which is an index for 32 MiB
+    at 64 bytes a record, and 32 MiB, the index for four times that, only once `shared_table_bytes` was 256 MiB. The
+    repository's own test at src/db/tests/shared_table.rs:2551 holds the case `(0, 0, 2 * SEAL / 64, ..)`. (2) settled
+    by reading the clamp, not run.
+  To prove it: The `one put of the Db's` lines of `zz_a_claim_takes_the_table_whole` (command of F10); for (2) read
+    `shared_entry_bytes`.
+  In main too: no
+  Second reader: confirmed. Run at HEAD (zv_index_sizes) and held by the repository's own tests. (1)
+    options.rs:2133-2137 gives the first table of the Db's own puts an index for four times what seal_bytes comes to.
+    With the default shared_table_bytes of 0 that table takes 6,164,480 bytes and 16,384 slots, which is one seal's;
+    it is 65,536 slots only with 256 MiB asked for. shared_table.rs:2551 holds `(0, 0, 2 * SEAL / 64, ..)`. (2)
+    options.rs:2143-2144 gives two slots for each record at the mean size of the store's own. That is clamped to
+    records of 64 to 256 bytes (memtable.rs:1532-1544): values of 1,000 and of 4,096 bytes in a 256 MiB table both
+    give 2,097,152 slots, where the sentence gives 131,072 for 4 KiB. shared_table.rs:2492 holds `(Some(1000), 256)`.
+  Cure named: Say `four times` only where shared_table_bytes is set to more, and add `taken as 64 bytes at least and
+    256 at most` to the mean size.
+
+[F8] README.md still calls the modes behind the FASTER figures hidden and an experiment, where the crate now documents
+  both
+  Where: README.md:139 (`by an option its documentation hides`, `a mode the crate marks as an experiment`);
+    bench/README.md:108 (`Options::held_frames off, an option its documentation hides`); against src/db/modes.rs
+    (`SyncPolicy::Unlogged`, `Atomicity::Write`) and docs/rust.md:463-512
+  Why: The two sentences were printed before `1fa1bbbf1` made the modes documented options. Nothing in src calls them
+    an experiment now. The printer (bench/src/readme.rs, about lines 364-386) already has the new words, so printing
+    the results again before the tag cures it. Low severity.
+  Scenario: A reader compares README.md's paragraph on the FASTER cells with the crate's documentation of
+    `SyncPolicy::Unlogged` and `Atomicity::Write`.
+  Evidence: Read at HEAD.
+  To prove it: sed -n 139p README.md; sed -n 108p bench/README.md; grep -rn experiment src/db/modes.rs
+    src/db/options.rs src/db/handle.rs
+  In main too: no
+  Second reader: confirmed. By reading, still so at 38bb50521. README.md:139 says `by an option its documentation
+    hides` and bench/README.md:107 says the same of supdb-heldnoframes, where the crate now documents these modes
+    (SyncPolicy::Unlogged, Atomicity::Write). Low in weight: the text is printed by the suite's scripts.
+  Cure named: Change the sentence in the script that prints it and print the pages again.
+
+[F9] `wal_hold_bytes` is said to bound nothing under `SyncPolicy::Unlogged`, but it bounds and switches an ordered
+  run's pieces there
+  Where: docs: src/db/modes.rs:229-230 (`Options::wal_hold_bytes bounds nothing here`), src/db/options.rs:2765-2766
+    (`Nothing under the other policies`); code: src/db/write.rs:3676-3687 (`whole` and `set_behind(wal_hold_bytes)`
+    under `sync.by_hand()`), src/db/modes.rs:281-283 (`by_hand` is `Explicit` and `Unlogged`), src/db/write.rs:1876 (a
+    run opens under any policy), src/db/segment_writer.rs:6229-6236
+  Why: An ordered load under `Unlogged` opens a run as it does under `Explicit`. Its committed pieces wait in the
+    process for the helper that writes them, `wal_hold_bytes` of them at the most, and a value under 4 MiB turns that
+    way of writing off. So the option bounds memory and picks the way the run is written under a policy whose doc says
+    it does nothing. A nit in two sentences; the code is right.
+  Scenario: `SyncPolicy::Unlogged` with `Atomicity::Batch`, more than one processor, keys loaded in order: with
+    `wal_hold_bytes` under 4 MiB the commits write the run's pieces themselves, and above it that many bytes may wait
+    for the helper.
+  Evidence: Settled by reading the sites above to their ends; not measured.
+  To prove it: Read write.rs:3676-3687 beside modes.rs:229 and 281-283; or count the writer thread's writes of a run's
+    file under `Unlogged` with `wal_hold_bytes` at 1 MiB and at its default.
+  In main too: no
+  Second reader: confirmed. By reading. modes.rs:229-230 (`Options::wal_hold_bytes bounds nothing here`) and
+    options.rs:2765-2766 (`Nothing under the other policies`) against write.rs:3676-3687 and segment_writer.rs near
+    6229, where under SyncPolicy::Unlogged wal_hold_bytes bounds the pieces of an ordered run that wait, and zero
+    switches how they are handed over. No wrong answer comes of it.
+  Cure named: Add to both sentences that it still bounds the pieces of an ordered load that wait to be written.
+
+FOUND BY THE SECOND READER
+
+[N3] The builder ahead pins its state with no end, so every table replaced while it works stays in memory: a store
+  with default options beside short scans is killed in six times the memory its records take
+  Where: src/db/reader_enter.rs:1909-1931 (Reader::pin_at takes the state as a snapshot does and sets no end),
+    src/db/ahead.rs:480 (build_ahead_job pins for its whole job), src/db/db_seams.rs:595 and 230-231
+    (new_reader(false) gives it a caller's slot), src/db/reader_forms.rs:3552-3558 (a pass of the upkeep starts it),
+    src/db/flush.rs:2054-2060 and 2250 (a freeze that carries nothing leaves it running), src/db/memtable.rs:4691-4699
+    (Pins::holds: a pin with no end holds all retired after it)
+  Why: A snapshot's pin is given an end (snapshot_ends), so it holds nothing published later. The builder ahead holds
+    a state in the same way through pin_at, without that call. It builds a form for every overlaid block, which took
+    0.4 to 2 s here. Freezes do not stop it, and its forms are dropped once the state has moved on. Meanwhile every
+    table that is sealed and replaced is retired behind its pin. FROZEN_CAP and REPLACED_CAP bound other lists, so
+    nothing bounds these. Very probably this is the owner ROADMAP.md asks for under `A kill beside a rewrite, with no
+    owner` (83 to 252 MB in 0.58 s): the same pace and shape, though that cell itself was not run.
+  Scenario: Default options (SyncPolicy::Always, Atomicity::Batch). Load 300,000 keys of 8 bytes with values of 100
+    (about 32 MB), flush, settle. One thread puts random keys, a commit a thousand; two handles scan 500 keys from
+    random places without a rest; the process is in a memory group of 192 MiB. (1) A pass of the upkeep starts the
+    builder, which pins. (2) The writer freezes table after table, and each is retired behind that pin. (3) 28 to 36
+    retired tables stand, 276 to 355 MiB counted, and the group is killed.
+  Evidence: Census by owner up to a kill: live 1, frozen 1, pending 0, replaced 0, handed 0, retired 36 = 355 MiB. The
+    pins at that moment: one caller's slot that is no handle of the test's, for 0.4 to 1.4 s with no end, with the
+    thread supdb-ahead standing. Three arms by turns, 20 runs each at 192 MiB: as it is 7 killed; the pin given an end
+    0; no builder (scan_cache_ahead off) 0. At a million keys in 256 MiB: 3 of 24 as it is, 0 of 24 cured, which is
+    not resolved at that size. Main and head by turns at the first load: main 10 of 36, head 13 of 36. Deterministic
+    test with the builder held by Db::hold_ahead: fails as the code is with `15 tables replaced since stand for the
+    builder's pin, 148 MiB`, and passes with the cure, where 1 stands. With a memory stated (64 and 128 MiB) the
+    builder's budget stops it and no breach was seen.
+  To prove it: /tmp/claude-0/s/421441576544/scratchpad/rvrun.sh
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/tables-and-bounds/verify/pins.tests.patch 900 cargo test --profile
+    checked --features cipher --test zz_ahead -- --exact a_builder_ahead_holds_no_table_replaced_beside_it
+    --nocapture. The cure is one line, self.snapshot_ends() before pin_at's `true` (.../verify/builder.cure.patch):
+    everything the builder follows that a publish replaces in place already goes through Reader::reach. With it on,
+    tests/settle.rs (34) and the 81 tests of tests/db.rs named ahead, builder, forms, snapshot, isolation, cursor or
+    upkeep pass. I ran both arms from .../verify/zv7.patch, whose only engine change is that line behind the variable
+    ZV_CURE, plus an accessor that lists the pins. The kills: .../verify/zv5.patch, test zv_who_holds_it, under
+    .../verify/in-group.sh 192 60 with ZV_SYNC=1 ZV_BATCH=1 ZV_HANDLES=0 ZV_KEYS=300000 ZV_SCAN=500 ZV_SCANS=2
+    ZV_SECS=6 ZV_COMMIT=1000, and ZV_CURE=1 or ZV_AHEAD=0 for the other arms. Stopping the builder once its state has
+    been replaced would save its work too.
+  In main too: yes
+
+[N2] A plain scan holds every table replaced while it runs, where a cursor or a snapshot over the same walk holds one:
+  with default options the process is killed in a container of six times its records, against CHANGELOG.md and
+  README.md
+  Where: src/db/memtable.rs:4691-4699 (Pins::holds), src/db/reader_get.rs:3359, 3389, 3406 and 3546 (scan, scan_range,
+    scan_prefix, scan_page pin with no end), against src/db/reader_enter.rs:1588-1600 (cursor_ends) and 1813
+    (snapshot_ends); documents: CHANGELOG.md:317-319 (`seldom outgrows a container of about three times what its
+    records take`), README.md:60 (warns only of `a container with less memory than the records take`), and the doc of
+    Reader::scan, which says nothing of it where Reader::cursor's does
+  Why: A scan is an operation whose pin has no end, so everything retired after it began waits for it. Each table
+    takes about 10 MiB of blocks however few records it has, and while replaced tables stand the next ones are cut
+    smaller (Standing::replaced), so more of them come. Reader::cursor gives its handle's pin an end, and so does a
+    snapshot. ROADMAP.md has the commits of whole seconds beside a long scan under a small stated memory, but neither
+    the kills with nothing stated nor this difference.
+  Scenario: Default options. Load 300,000 keys (about 32 MB), flush, settle. One thread puts random keys at full
+    speed, a commit a thousand; two handles call scan(b"", usize::MAX, ..) without a rest; the process is in a memory
+    group. Or, with Atomicity::Write and SyncPolicy::Unlogged, from an empty store, the Db's own puts beside one such
+    scanner.
+  Evidence: Default options: killed in 6 of 6 runs at each of 112, 128, 160 and 192 MiB, and in none at 256 and 320;
+    main 6 of 6 at 128 and at 192. The same walk by turns: at 192 MiB a scan 6 of 8, a cursor 1 of 8, a scan under a
+    snapshot 0 of 8, and the writer is faster beside the last two; at 128 MiB a scan 12 of 12, 12 of 12 with N3's cure
+    on, a scan under a snapshot 1 of 12, and 0 of 12 with N3's cure. In the write mode at 256 MiB, eight times the
+    records: a scan 18 of 30 over three sittings (its pin stood 1.3 to 1.8 s), a cursor 0 of 10, a snapshot 0 of 10.
+    Deterministic test, a walk held at its tenth key while forty tables' puts are made: `a scan holds 50 tables, 493
+    MiB; a cursor 1 and a snapshot 1`.
+  To prove it: /tmp/claude-0/s/421441576544/scratchpad/rvrun.sh
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/tables-and-bounds/verify/pins.tests.patch 900 cargo test --profile
+    checked --features cipher --test zz_ahead -- --exact
+    a_scan_holds_the_tables_replaced_beside_it_where_a_cursor_does_not --nocapture. Cure: give a long scan's pin an
+    end as cursor_ends does, and price it, since a look at a published form then takes a pin of its own
+    (Reader::reach). So perhaps only once a table has been replaced under the scan. Until then the two documents
+    should say that it is the tables and not the records that count in a small store, and that a long scan beside a
+    writer is better made by a cursor or under a snapshot. The kills: .../verify/zv5.patch, zv_who_holds_it with
+    ZV_SCAN=0, and ZV_CURSOR=1 or 2 for the other walks.
+  In main too: yes
+
+[N1] Under Atomicity::Write a handle that puts one key between a few scans pays for a whole populated table each time:
+  up to 0.37 s a put with a large shared_table_bytes
+  Where: src/db/reader_enter.rs:2088-2143 (leave_idle closes the idle table), src/db/flush.rs:389-397, 413-434 and
+    554-565 (share_looked, share with whole=true, fresh_table), src/db/memtable.rs:6176-6211 (populate_shared)
+  Why: After two scans the idle shared table is closed. The handle's next put answers Ok(false), the caller commits,
+    and the commit makes a new handles' table whole, every block and its index touched, for the one key it takes. This
+    change cured the same shape for the Db's own puts with a small paged table (OwnPuts, MemTable::paged), not for a
+    handle's. ROADMAP.md's `Small bursts between scans` is of the Db's bursts only.
+  Scenario: Atomicity::Write with SyncPolicy::Unlogged, 1,000 keys, one writing handle and one that scans. Repeat: the
+    handle puts one key, retrying after db.commit() at Ok(false); the other handle makes two scans of 100 keys.
+  Evidence: zv_a_put_between_scans, 20 rounds, a put by the handle against one by the Db: shared_table_bytes 0: 3.5
+    against 2.4 ms; 64 MiB: 14.9 against 2.2; 256 MiB: 48.2 against 2.8; 1 GiB: 369.5 against 1.7 ms, the longest
+    1,617 ms, and up to 2,694 MiB resident. 19 of 20 puts answered false; with one scan between them a put takes 0.001
+    ms. On main, through the hidden share_on_write, 5.0, 22.2 and 104.2 ms at the first three sizes, against head's
+    4.1, 18.4 and 68.7 in the same sitting.
+  To prove it: /tmp/claude-0/s/421441576544/scratchpad/rvrun.sh
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/tables-and-bounds/verify/zv5.patch 900 cargo test --profile checked
+    --features cipher --test zz_verify -- --exact zv_a_put_between_scans --nocapture --test-threads=1. Cure: after a
+    scan's close with no handle's write since, make the next handles' table small and paged, as the Db's own, and a
+    whole one only once it fills.
+  In main too: yes
+
+[N4] The upkeep's pass does not ask whether to give up while it files keys into a new block table, so its bound on the
+  tables behind its pin is passed out of core
+  Where: src/db/reader_forms.rs:6676-6683 (make_table: a filed_owner, so a seek, for each key in snap_added, with no
+    look), called from complete_forms at 3915; the bound is abandon_by_pin, 1020-1046. Every other step of the pass
+    does look: 3897 and 3941 (the fill), 5404 (the resolves), 5613 (the apply), src/db/build.rs:189 and 212 (the
+    bounds)
+  Why: A pass pins with no end and is to give its forms up once the tables landed behind it cost more than an eighth
+    of the memory (32 MiB in a group of 256, so about two tables). It learns that only where it looks. Out of core a
+    seek in this loop can be a major fault a key, and the loop runs once a partition over every key created since the
+    snapshot, so nothing is asked for as long as it takes.
+  Scenario: Default options, 1,000,000 keys (about 108 MB) in a memory group of 256 MiB, random puts at full speed
+    beside two handles that scan 500 keys; the pages of the partitions are pushed out. A pass begins its fill, makes
+    the table of a partition, and tables land meanwhile.
+  Evidence: A stack taken with gdb in such a run (N3's cure on, to leave the builder out): the upkeep's pin 2.58 s
+    old, 121 epochs back, 10 retired tables of 99 MiB behind it, the thread in upkeep_pass, complete_forms,
+    make_table, filed_owner, cache_seek_exact. In 21 runs of that arm with the pins printed 2 were killed, and in both
+    the upkeep's pin was the old one: 0.81 s with 15 retired tables and 0.87 s with 31 (311 MiB). Not shown: that
+    those two killed runs were in this very loop, since no stack was taken of them. Without the printing the same arm
+    lost 0 of 24. Main has the same loop.
+  To prove it: A unit test that files several thousand keys into snap_added over one partition, holds the pass in this
+    loop with a seam like upkeep_held at its 64th key, lands more tables than Options::upkeep_keep_bytes allows, and
+    asserts that the pass gives up before the loop ends. Cure: self.abandon_asked() at every 64th key of the loop,
+    answered as piece_bounds_looked answers it (an Interrupted error). The run: .../verify/zv5.patch, zv_who_holds_it
+    with ZV_CURE=1 ZV_PINS=60 ZV_CENSUS=180 ZV_KEYS=1000000 ZV_SECS=12 under .../verify/in-group.sh 256 90, and
+    .../verify/catch-pass.sh for the stack.
+  In main too: yes
+
+COVERED BY THE FIRST READER
+
+- Reads beside a run of ordered ingest (`under_run`, `run_entry`, `read_run`, `read_lone`, `read_placed`,
+  `read_layers`): right. `fence_word` keeps key order for prefixes, zeros, 0xff, the empty key and keys over 16 bytes;
+  the test is strict; an empty run, or one cut to nothing by the reader's bound, gives None and the older sources
+  answer; newer tables over a frozen run are still read.
+- The same paths by the repository's fuzz at the reviewed commit, over seeds of my own: `fuzz_range` 700000..700040
+  (289,490 layered reads, 2,262 runs of appends, 63 power cuts) and 720000..720024 with policies and options varied
+  and the cache off, `concurrent_range` 710000..710040: all pass, 0 failures.
+- The sharing fuzz with `shared_table_bytes` at 0, 1, 300 KiB, 1 MiB and u32::MAX-1 and `shared_index_slots` at 0, 1,
+  3, 1,500 and 2^20, seeds 0..60, and again on one processor, seeds 1000..1030: 0 failures over 2,584 and 1,502 shared
+  tables, 154 snapshots and 1,133 tables closed by scans in the first.
+- An index that begins with half its slots (`index_ahead`, `rebuild_index`, `fill_from`): at HEAD the writer makes it
+  before the table is published, so no other thread makes a half; it doubles before a push, the 256-word buffer cannot
+  overflow, each entry takes one slot, and the old index is retired by epoch.
+- Probe loops on a full index: half load is checked before an entry is claimed, a refused insert leaves its word and
+  sets `full` first; filling the least index would take over 512 threads in flight at once.
+- `slots_for`, `table_of` and the clamps: no overflow with a top of usize::MAX, 2^28 slots or the smallest cap; the
+  index stays within a quarter of the top; the open refuses a `shared_table_bytes` past u32::MAX-1, so `new_shared`'s
+  assert is not reached.
+- Values larger than `shared_table_bytes`: taken by an empty table, and the arena addresses 16 GiB, so Ok(false) or
+  the writer's own retry cannot go on for ever. A table near 4 GiB is cut at its seal by `records_most`, and offsets
+  are guarded in `insert_record`.
+- The table for the `Db`'s own puts (`paged`, `alloc_led`): block 0 is installed with its real length before the
+  publish, large ranges start past `made_ahead`, it is charged and given back by one length and never pooled.
+  Measured: its first block is not resident until written.
+- Marks of a shared index (`mark_of`, `mark_bits`, `ALL_MARKED`): the bit is set before the slot's Release store and
+  never taken back, so a key that is there is never called absent.
+- `HeadWord` and the lean reads and overwrites (`lean_read`, `lean_overwrite`, `lean_chain`, `copy_chain`): the
+  one-put mark is given only for a small put over nothing and cleared by an append or a delete; values are copied
+  under the record's lock and given after the older sources.
+- The unsafe blocks the diff adds in my files (`Slots::new`/`drop`/`mark_of`, `unmarked`, the replaced first index,
+  arena offsets, `racy_copy_out`, `from_raw_parts` over the frame, `sched_getaffinity`/`sysconf`, the led block):
+  alignment, initialised memory and lifetimes hold as their comments say.
+- Scans and snapshots in the public `Atomicity::Write`: the bounds are MAX, and a scan waits for every entry claimed
+  before it; a bound of 0 there is only a snapshot that leaves an unwritten table out, and each lookup filters by it.
+  A written table is closed and its writers waited out before its snapshot is taken.
+- Memory counted once: index, marks, entries and the led block are all charged; `reserve_shared` refuses a new stride
+  once the charge is spent with 1 MiB in the table, with no commit needed; a refused index leaves the store usable.
+- Memory under a stated budget, with a 1 GiB table and 2^28 slots asked for and 400,000 puts through a handle: at most
+  42 MiB anonymous under 64 MiB, 113 under 256 and 201 under 1,024; with the defaults 50, 95 and 97.
+- Growth with handles, snapshots, freezes and scans: soaks of 150 and 1,400 rounds with no memory stated and 400
+  rounds under 96 MiB showed no trend in RssAnon, mappings or counted bytes (at most 135 and 78 MiB).
+- Growth with opens: 200 opens of one store in one process under each of Write, Unlogged, Explicit and EveryN(50),
+  ended by close, sync and drop, or drop alone, with handles that read and wrote: 8 to 9 MiB, 80 mappings, 4 open
+  files and 2 threads at 100 opens and at 150.
+- A run's pieces written by a helper (`PieceWriter`): at most the stated bytes wait, and a refused write or an ended
+  thread hands the rest back to the writer and wakes it.
+- The frees handed to the trim thread: the hand-off is Send by the compiler's proof, the giver or the last look frees
+  at the close, and the memory census walks what was handed over.
+- An idle handle claimed to write and never used: scans of 100 over 100,000 flushed keys were as fast beside it as
+  with none.
+- `SyncPolicy::by_hand` and `logs`, and `Db::sync` under `Unlogged`, which is a `flush`: as their docs say, but for
+  F9.
+- src/db/blocks.rs, src/bytes.rs, src/db/segment.rs, src/db/state.rs and src/db/stats.rs: every changed hunk read
+  twice with its callers, no fault found.
+
+NOT COVERED BY THE FIRST READER
+
+- No ThreadSanitizer, Miri or loom run of the changed code; the orderings were settled by reading.
+- Refused mappings (an index, a first block, a helper's thread) were followed by reading only, not injected.
+- No run inside a real cgroup limit: memory was tried with `Options::memory_budget` and with nothing stated.
+- Tables near 4 GiB and indexes of 2^28 slots were checked by arithmetic, and asked for under a stated memory that
+  cuts them down; none was filled, for want of disk and memory.
+- The branches for platforms other than Linux were only read.
+- One doubt I could not settle: a dropped block cache leaves the store's count of its bytes at once, while the trim
+  thread has still to free it, so for some milliseconds up to 32 MiB and one cache may stand uncounted under a stated
+  memory. My test for it passed without meeting its premise, so it shows nothing either way.
+- F2-F3's second half (4 KiB values) and F9 were settled by reading and not measured.
+
+THE SECOND READER'S OWN LOOK
+
+- Extremes of every public size (zx_extremes in verify/zx.patch: 15 options by 14 values by 6 modes, about 1,190
+  stores held to a model): no wrong answer, no crash; a value out of range is refused by `Unsupported` with its
+  bounds. What they cost is F10: seal_bytes of 2 GiB with handles takes about 3.3 GiB resident, shared_table_bytes of
+  2 to 4 GiB takes 3.6 to 4.6 GiB for 600 KB of data.
+- Keys and values at the ends of strides, half blocks, blocks and the key's length word (zv_large_keys_and_values:
+  keys of 0 to 65,535 bytes, values about 64 KiB and 2, 4 and 8 MiB, put, append, delete, put_if, delete_if and rmw by
+  two handles and the Db, then three threads, five table sizes, flush and reopen): right, each write in after one
+  commit at most.
+- Mappings refused at every block site, block by block, once, twice and five times (zv_every_block_refused): nothing
+  lost in silence, reopened right.
+- Snapshots beside handles' writes (zv_snapshots_beside_writes, 30 seeds, 1,371 snapshots, 2,040 checks): right.
+- The repository's sharing fuzz with the two size options at their ends, 160 seeds: no failure over 7,156 shared
+  tables, 491 snapshots, 3,253 tables closed by scans and 424 power cuts.
+- Real limits on the group with no scans beside (claims, the Db's puts and four handles over 1,000,000 keys at 64 to
+  512 MiB, default, 1 GiB and 4 GiB tables, 2^28 slots): no kill, and the guide's `neither takes more than the limit
+  leaves the table` holds.
+- Who holds the tables, by owner, up to a kill: the list of retired states, never the frozen, replaced or pending
+  lists nor the seal's. Three pins with no end stood behind them: a scan's own (N2), the builder ahead's (N3) and the
+  upkeep's pass (N4).
+- A stated memory (memory_budget of 64 and 128 MiB) beside short scans: about held (69 to 70 MiB counted of 64, at
+  most 105 of 128) with and without N3's cure. Beside scans of the whole store it is passed widely, which the option's
+  doc allows.
+- The index's second half made by another thread and its fill (index_ahead, fill_from), HeadWord and the lean paths,
+  the in-place overwrite and the reuse of replaced chunks (TableLocal::retire and reuse, which Atomicity::Write now
+  turns on): right by reading. The pins are read after the epoch's bump, behind the barrier, the writer's own
+  included.
+- The unsafe code of blocks.rs, bytes.rs, reserve_shared, reserve_shared_large, install_shared and insert_record:
+  right by reading. TSan, Miri and the loom models were not run here, and stay with the main tier.
+- A dropped block cache leaves the store's count before it is freed (state.rs:2605-2695): by reading bounded by 32 MiB
+  and one cache, and transient. The first reader's test passed without its premise, so this is not settled.
+- The Db's own puts in the write mode from an empty store at 256 MiB beside a scan of the whole store: head killed 13
+  of 20, main through its nearest hidden options 2 of 20. Main has no such mode, so this is the cost of the new mode
+  under N2 and no like for like regression; batches with no log were level, 3 of 14 each.

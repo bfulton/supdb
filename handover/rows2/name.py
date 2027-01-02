@@ -4,7 +4,7 @@ of commit LIMITED where it is given, in the pages and in the suite's tests. The 
 of scripts/final_rows.py: each store in a row of the synced arms and a row of the others. --part names
 what is there and says what is missing. Run in the repository's root."""
 import json,re,glob,sys
-short=sys.argv[1]; lshort=([a for a in sys.argv[2:] if not a.startswith('--')] or [short])[0]; part='--part' in sys.argv; B='bench/runs/'
+short=sys.argv[1][:7]; lshort=([a for a in sys.argv[2:] if not a.startswith('--')] or [short])[0][:7]; part='--part' in sys.argv; B='bench/runs/'
 have={}
 for p in sorted(glob.glob(B+'full/*-%s.json'%short)+glob.glob(B+'ooc/*-%s.json'%lshort)):
     r=json.load(open(p)); ids=r.get('keys')=='Ids'; lim=r['machine'].get('mem_limit_bytes'); a=r['asked']

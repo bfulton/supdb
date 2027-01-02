@@ -1,0 +1,216 @@
+WHAT THE OTHERS HAD MISSED: a fifth reader, January 1
+Line numbers and "HEAD" are of the tree before the repairs (src/ of 7762c564f). Paths under the first session's scratch
+folder are gone; of the programs there, handover/tests/ has the ones of general use.
+
+FOUND
+
+[critic-B-evictor-dies-on-an-uncovered-index] In a store kept in one file under a cipher, built with debug assertions,
+  the cache's evictor thread can panic when it drops the last reference to a retired index that no sync has covered;
+  from then on the cache is held to no budget
+  Where: src/db/pager.rs:1116 (thread started with no vault::counted), 1854-1885 (pass: `marked` holds Arc<Paged>),
+    1906 and about 1994 (mark_dropped and mark upgrade every file's Weak), 1933 (give waits out pins while holding
+    them); src/db/onefile.rs:2224 (Drop for Using), 1245 (dropped), 1271 (looked), 1219 (unsure), 1486 (rides);
+    src/db/vault.rs:6485 (let_go), 7200-7219 (door_asked panics), 4197-4260 (an index composed again gets its envelope
+    with no sync); src/db/manifest.rs:1623 (every manifest writes those envelopes); the landing that retires them:
+    src/db/maint.rs:1898 join_seal -> 2530 landed_decisions -> 3492 maybe_compact_at -> src/db/maint_join.rs:1233
+    join_finished -> 1269 join_merge -> src/db/maint.rs:3300 retire_segs -> 3368 unlink_retired
+  Why: The evictor holds Arc<Paged> of the files whose units it marked while it waits out the pins, so it is often the
+    last holder of a file a merge retired meanwhile. Dropping the last one runs Using::drop -> One::dropped. Where no
+    sync is known to have covered the file's last write (Gone.unsure), that goes on to looked -> still_held ->
+    File::let_go -> door_asked, which panics under debug assertions on any `supdb-` thread that has not said what
+    covers it (vault::counted). The trim thread says so, and its comment gives this very reason (src/db/state.rs,
+    start_trim_thread: `Counted: the last mapping of a merged segment goes here, and in a store of one file that looks
+    at the room it leaves`). The evictor does not. An uncovered file arises because a manifest under a cipher writes
+    the envelope of an index composed again with no sync of its own, and the landing that follows in the same turn can
+    retire it before any sync of the data file begins. Not new in this range; the door check and the evictor are on
+    main too. In release there is no panic: the evictor writes the range back and waits for the device there.
+  Scenario: Options: one_file, a cipher, debug assertions on (a dependant's dev profile, or this repository's
+    `checked`). 1. A store is reopened whose manifest names segments S1..Sk but not their ordered indexes; the open
+    composes the indexes again in memory. 2. A background merge over S1..Sk finishes, its outputs synced. 3. A seal
+    lands first: its manifest (manifest.rs:1623, persist with named = true) writes the envelopes of those indexes into
+    the data file with no sync, and `rides` notes the number of syncs begun so far. 4. The evictor marks units of such
+    an index, or upgrades every file for a look, and waits in `give` for a pinned reader. 5. In the same turn
+    landed_decisions -> join_merge retires S1..Sk and drops every other reference, with no data-file sync begun since
+    step 3. 6. The reader's pin goes, the evictor drops the last reference and panics: `the thread supdb-pager is a
+    store's and looks at the room a file left with no count a crash waits for (Life) and no word of what covers it
+    (vault::counted)`. Afterwards `stopped()` stays false, nothing is evicted, and each read past the budget line
+    waits 20 ms in breathe_swamped. By reading only: a second such file in the same list panics during the unwinding
+    and aborts the process; three such files came from one life in the run below.
+  Evidence: Seen once with a backtrace: seed 170 life 1 of my cross-mode stress (Explicit, seal 8 MiB, partitions 64
+    KiB, Background(2), ZPages::Always, memory budget 32 MiB, one file, cipher); drop chain Vec<(Arc<Paged>, usize)>
+    in Pager::run -> Paged -> Using -> looked -> let_go -> door_asked, in
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/critic/w1.out. 83 repeats of that seed did not show it again, nor did
+    a test I aimed at it (evict.patch). A diagnosis build (diag.patch) then showed why it is rare. Over 343 lives the
+    evictor was the last holder of a retired file 17,646 times, every one covered by a sync. Over 245 further lives
+    three files were let go uncovered, all ordered indexes in one life (seed 4019 life 1), `rode at 8, syncs begun 8`,
+    dropped by supdb-maint; the one backtrace I read in full is the landing chain above. So both halves are shown
+    separately and their meeting once.
+  To prove it: Unit test with a cipher and one_file: give an ordered index its envelope by a ride (Vault::persist over
+    an index composed after its segment), read a unit of it, ask for its drop (Paged::forget), hold a pin so that
+    `give` waits, remove the name and every other reference, release the pin, then assert that the evictor still gives
+    back another file's units. At HEAD the thread is gone. Cure: the evictor's thread says what covers it with
+    vault::counted as the trim thread does (Vault's crash and the last Pager::leave stop and join it); the mutant is
+    that line removed.
+  In main too: yes
+
+[critic-C-writes-into-shared-tables-never-end-near-point-reads] Under Atomicity::Write, overwrites in a shared table
+  do not count as writes since a point read, so after one point read through a handle the block cache may never take
+  the records' place, where the notes promise two stores' worth of writes at most
+  Where: src/db/db_log.rs:1009-1030 (points_far_now takes `st.mem.committed_at().0`), 1088-1104 (PointsNear::step);
+    src/db/memtable.rs:6819-6833 (committed_at of a shared table is its number of entries); src/db/write.rs:2613
+    (share_look may replace the full table at the start of a commit) and 2731 (the count, in its tail);
+    src/db/flush.rs:335-420 (share_look, share). What waits on it: src/db/reader_forms.rs:4626-4632 (grant_copies) and
+    4717 (hold_budget_look), src/db/maint.rs:2664-2673 (forms_uncovered), src/db/maint_forms.rs:2303-2306
+    (place_beside). Sentence not kept: CHANGELOG.md:131-137
+  Why: The writes since the last point read are read off the growth of the live table's log between two commits. A
+    shared table has no log: committed_at answers its entries, that is its distinct keys. Two losses follow. An
+    overwrite of a key the table already holds adds nothing. And what a full table took since the last look is lost
+    when that commit's share_look seals it and publishes the next one, because points_far_now then sees another
+    `lives` and counts the new table from nothing. So PointsNear.left does not go down and Shared::points_far stays
+    false. The count of writes that would serve exists already: Shared::handle_writes() is read at every share_look.
+    Main reads the same count for its tables shared by writing handles; the documented mode, the Db's own puts into
+    shared tables and the sentence are new.
+  Scenario: Options: Atomicity::Write with SyncPolicy::Unlogged, and a memory limit with no room for both the records
+    and the cache's copies. 1. Load N keys, flush, settle. 2. One point read through a reader handle: near, left = 2N.
+    3. Overwrite keys through a writer handle, or through the Db over a hot set, committing every 100 puts or whenever
+    a put answers false, for any number of writes. 4. The handles stop, the store leaves the shared table, and it is
+    scanned with blocks that hold later appends. The notes say the copies take the records' place after at most two
+    stores' worth of writes; here they do not, and each scan goes on with the cache at its first budget. After a point
+    read by the Db itself and a hot set the same holds until a sixteenth of the store has gone through a table that is
+    not shared. Answers stay right; only speed under a memory limit is lost.
+  Evidence: /tmp/claude-0/s/421441576544/scratchpad/rvp/critic/near.patch (tests/near.rs). 50,000 keys, commits of
+    100, writes until Reader::points_far(). After one point read by the Db: 3,300 in Batch, and 3,300 in Write over
+    all keys, but more than 2,000,000 (40 stores' worth) in Write over 1,000 hot keys, whether the Db or a handle
+    writes. After one point read by a handle: 100,100 in Batch; 100,600 in Write where the Db writes all keys; more
+    than 2,000,000 in Write where a handle writes all keys, and over hot keys whoever writes. What it does to scans,
+    with 3,000 keys, 60,000 puts, then half the keys appended and the memory figure set by the test seam to leave no
+    room beside the raw form: all four Batch cases had 2 grants and a handle's cache of 1,296,560 bytes; all four
+    Write cases after a handle's point read had 0 grants and 261,834 bytes; Write after the Db's own point read had 2
+    grants again, since the 1,500 appends counted. Scan time was not measured.
+  To prove it: Apply near.patch and run `cargo test --profile checked --features cipher --test near -- --nocapture
+    --test-threads 1`; as a regression test, assert that points_far() is true after 2N + one commit of writes in every
+    row, and that `grants` is not 0. Cure: in points_far_now add the handles' writes since the last look (the
+    difference of Shared::handle_writes().0) and the Db's own puts into the shared table, in place of the table's
+    length. Or state the exception in the notes.
+  In main too: yes
+
+[critic-A-reopened-store-loses-the-sweep-side-fences] A store reopened under Atomicity::Write never gets the
+  sweep-side fences Options::sweep_fences states for it: Db::open hands the store the replay's own Readers::new(false)
+  Where: src/db/open.rs:2437 (`let readers = Readers::new(false);`, commented as the replay's own table) moved into
+    the store's Shared at src/db/open.rs:3088 and after; the right site is Db::create, src/db/open.rs:631
+    (`Readers::new(opts.sweep_fences())`); src/db/options.rs:3804 (sweep_fences and its doc), 540 (asym_pins);
+    src/db/memtable.rs:5322 (Readers::new), 5813-5832 (pin_at); src/db/segment_work.rs:2401-2412 (own_write_begins)
+  Why: 1fa1bbbf1 gave Db::create the option's answer and left Db::open with the constant `false`. Readers.asym is
+    fixed when it is made, so in every reopened store each pin and each write of the Db's own pays a sequentially
+    consistent store where a store made by Db::create pays a plain one and the sweep issues the barrier. The hidden
+    arm asym_pins is ignored at a reopen in the same way, on main too, so a pairing of that arm over a reopened store
+    compares a thing with itself. Correctness holds: the fallback is the stronger ordering on both sides.
+  Scenario: 1. Db::create with SyncPolicy::Unlogged and Atomicity::Write: readers.asym is true where the kernel has
+    membarrier. 2. Close. 3. Db::open with the same options: readers.asym is false for the life of the store, and
+    every pin_at and own_write_begins takes the SeqCst path, against the doc of sweep_fences (`and that of a store
+    that takes each write by itself`).
+  Evidence: reopen.patch, run as a unit test: `write: made true, reopened false; the arm: made true, reopened false`.
+    Cost in the release profile, bursts of 20,000 alternated between a made and a reopened store, three runs a binary,
+    median ns at 1,000 keys: handle put 40.8 made and 40.6 reopened, handle read 38.7 and 38.9, Db put 41.5 and 41.8,
+    Db read 38.2 and 38.6; with the cure the two are level within 0.2 to 0.3. At 100,000 keys differences of up to 2
+    percent go either way in both. So at most about 1 percent on this x86 machine, not resolved, and not measured on
+    ARM. I compared every field Db::create and Db::open put into Shared, Db and Reader: `readers` is the only one
+    where the reopen drops an option.
+  To prove it: Apply /tmp/claude-0/s/421441576544/scratchpad/rvp/critic/reopen.patch and run `cargo test --profile
+    checked --features cipher --lib -- --exact db::tests::newest::zz_a_reopened_store_fences_as_the_one_made
+    --nocapture` (the lib build took 8 minutes here). Cure: `Readers::new(opts.sweep_fences())` at
+    src/db/open.rs:2437; both stresses ran over the cured open with no failure (w2, q4). The mutant is the constant
+    put back.
+  In main too: no
+
+COVERED BY THE FIRST READER
+
+- Tree: everything was built at bd3c1ed8a, whose src/ is identical to HEAD's 51033aed2 (git diff --stat is empty). My
+  patches and outputs are in /tmp/claude-0/s/421441576544/scratchpad/rvp/critic/; my binaries and stores are deleted.
+- (a) Hunks no answer speaks of, each read with its function and callers and found right unless a finding above names
+  it: db_log.rs PointsNear, points_far_now, note_read_mode (finding C); open.rs Readers::new(opts.sweep_fences()) in
+  create alone (finding A), the replay table without `from`, seal_replayed, the removal of undo, remake and
+  live_handles; upkeep.rs the assertion in hand_over_upkeep and burst_lent under Unlogged; write.rs commit's
+  `background && !sharing()`; flush.rs freeze_table_under's relaxed assertion; reader_forms.rs drop_blocks ->
+  Freer::take_tables; reader_scan.rs census; state.rs StateParts.tables; bytes.rs processors(); vault.rs place_for and
+  reopen(write); manifest.rs check_options and respell; maint_join.rs run_tail_out in the drop; maint.rs the drop's
+  early front landing; stats.rs shared_marked_out; segment_writer.rs behind, left_behind, take_in; reader_get.rs
+  read_placed's `since = i`; handle.rs rmw's marked-out path and asks_table; Shared::handle_waits on a scan's path;
+  loom_models.rs.
+- reader_get.rs read_placed: moving `since = i` above the ordered-table check hands over nothing more, since a skipped
+  run leaves frozen_n at 0; a run over the key still returns None to read_layers.
+- handle.rs rmw where the index's marks say the key is absent: only the first turn skips the probe; the write is
+  conditional on the key being absent still, and a key inserted meanwhile refuses it and the loop probes again.
+  read_shared_records giving an append last over read_below is of one moment, since everything below the table is
+  fixed by the pinned state.
+- (c) The one REFUTED answer (a forked child's puts write the parent's file) holds: docs/rust.md:271-277 forbids the
+  call, so it is outside the contract.
+- Fields of Shared, Db and Reader as Db::create and Db::open fill them, compared one by one: apart from replay state
+  and a test hook, only `readers` differs (finding A).
+- Ordered run beside a shared table: refresh_max_key counts frozen shared tables and segments, and the shared table's
+  own sequence number at its freeze makes the open remove a run past a lost table. Held by the per-write stress with
+  crashes; its mutant (flush.rs:270 removed) is caught in the third seed.
+- Reading an ordered run past the handle's bound: right; the mutant at reader_get.rs:2858-2859 is caught in 8 s. Reads
+  over a run that leave_direct cuts while a snapshot or a read holds it: right.
+- A per-write store's snapshot beside a merge, a seal and handles' writes: every snapshot read again by scans,
+  cursors, pages and point reads never moved, and forms_past handles a write of the same key in flight. About 21,400
+  snapshots counted in the two runs I tallied.
+- Scan snapshots never copy the live table's runs (build_over sets NO_RUN, snapshot_to extends with runs = false) and
+  are adopted only with live_len <= mem_len(). snapshot_at and still are reached only from Reader::snapshot,
+  set_isolation(Snapshot) and move_to(Snapshot).
+- An index asked for by slots under a memory budget: table_of holds shared_index_slots and the table for the Db's own
+  puts to half the room's top.
+- A mode's promise beside a helper's failure: EveryN's `a killed process loses nothing` holds because held pieces need
+  by_hand() (write.rs:3675-3679), so each of its commits is written; commit's early Ok while mem_handed is unreachable
+  under Unlogged; run_commit_failed under puts_share takes nothing back.
+- The builder ahead and the upkeep's understudy are not affected by held_as in a per-write store; share(true) over a
+  table a scan closed only wastes its population; populate_write of a whole block stays inside the mapping.
+- Locks: wait_shared_writers_out and still clone the writers' list and drop the lock before they wait, settle_idle and
+  handle_waits hold it for loads only, first_write takes it before its word is up: no deadlock. A handle dropped in a
+  forked child takes no writer_slots lock (handle.rs:2596).
+- Sweep's fences: every reader of the pins issues the barrier (pins_walk, oldest_reaching, oldest_lent, flush.rs:2358,
+  segment_work.rs:2178 and 2352, state.rs:4132); page_pin_at is always SeqCst; a forked child keeps the membarrier
+  registration (run: its expedited barrier answered 0).
+- close_shared beside still, checkpoint's unsealed count, handle_waits on slot reuse, count_in and unsealed_keys with
+  a tombstone in the live table, tombstones beside handles' writes: right by reading, and no failure under both
+  stresses.
+- An old table's zeroing of let-go room cannot reach a store opened since: it waits behind the old shared flock, and a
+  crashed table is dead. No store format or magic moves in the range.
+- Commits that seal in Atomicity::Batch count their writes before the seal (write.rs:2731 is ahead of the threshold),
+  so finding C is of shared tables alone.
+- Stress cx, Batch stores under every policy with drawn options, one file, cipher, checkpoints, rollbacks, snapshots,
+  cursors and crash ends, against a model: seeds 1-6, 100-210, 300-410 (over the cured open) and 1000-1060 (all one
+  file under a cipher) ran to the end with no wrong answer. Finding B's one panic was in this set. Four diagnosis runs
+  over 588 further lives, ended by their time limits, showed none either.
+- Stress cw, Atomicity::Write with handles writing, the Db writing, lives of both modes, crash ends, one file and
+  cipher: seeds 1-6, 100-180, 200-280 and 300-380 (over the cured open) with no failure; about 54 million handle
+  operations and 19 million of the Db's in the two runs I tallied.
+- The repository's fuzz_range at seeds of mine, 8 runs of 40, each of plain, cipher, one file, and one file with
+  cipher twice: no failure.
+
+NOT COVERED BY THE FIRST READER
+
+- Weakly ordered hardware, and ThreadSanitizer, AddressSanitizer, Miri or loom over the changed code: I ran none.
+  Every run was on x86-64 in the checked profile, apart from finding A's timing. The loom model of a write of the Db's
+  own covers only the side without the sweep's fences; the side with them rests on quiet_litmus.rs's own_writes.
+- The one segmentation fault the shared-table reader could not explain (rv_model, seed 1 or 2, once). I did not rerun
+  rv_model. My stresses take snapshots and cursors beside handles' writes and never crashed, which fits C1 as its
+  cause and does not prove it. Worth a rerun once C1 is cured.
+- A power cut under Atomicity::Write with handles writing: mine ended lives by Db::crash, which is a process's death.
+  Only the ordered-ingest reader's stress built cut states for that mode.
+- Finding B has no deterministic reproduction. Which ends of a life leave a manifest that names a segment without its
+  index, so that the open composes it again, I saw happen and did not trace to its cause. The abort on a second such
+  file is by reading.
+- Finding C's cost in scan time under a real memory limit was not measured, only the grants and the cache's bytes. The
+  same count feeds seal_since_scan (src/db/flush.rs:962) and the upkeep's batch (src/db/upkeep.rs:2180-2200), which
+  tell whether scans are near; there I read no user-visible consequence and ran nothing.
+- For some milliseconds after a block cache is dropped its bytes are out of the store's count while the trim thread
+  has still to free them (the tables reader's doubt). I read Freer::take_tables and found the hand-over sound, but did
+  not measure the bytes under a stated memory.
+- Real memory exhaustion (refused mappings, refused threads) and real device errors beside handles that write: by
+  reading and the repository's seams only.
+- Release-profile behaviour: the stresses ran with debug assertions and overflow checks on, so a fault that only the
+  release build shows would not have been seen.
+- macOS and kernels without membarrier: read only.
+- A handle whose refused write is never tried again keeps an empty shared table, and so keeps scans off the block
+  cache, for as long as it lives. 1fa1bbbf1 means it; I did not price it beyond what the shared-table reader measured.

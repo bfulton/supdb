@@ -1,0 +1,446 @@
+SUPDB 0.2.0: THE HAND-OVER NOTE
+
+Take over the 0.2.0 release of bfulton/supdb on the branch claude/determined-curie-j7q6l7, and push to that branch.
+This is the only note: nothing goes with it, and nothing in it is private. Read it whole, then CLAUDE.md, then start
+on section 4.
+
+
+1. START
+
+- The branch stands on main at 15b5e3a3991de59cc7c42262ead0d9e74b1e9f5c, which is green (run 52420158440, 70 of 70
+  jobs), with about a hundred signed commits of its own. It has no open request. Nothing is uncommitted and nothing
+  is running.
+- In a fresh container run sh scripts/deps.sh and wait for "all deps ready".
+- handover/ on the branch holds this note, the scripts, the reviewers' answers and programs, and the draft of the
+  request. Section 8 is its guide. It goes before the release's request: git rm -r handover.
+
+
+2. WHAT THE OWNER WANTS AND HAS DECIDED
+
+A review so thorough that the next one finds nothing significant, fixes for what it finds, a full recorded performance
+run, then the tag v0.2.0. Work by logic and local tests, find out rather than guess, no shortcuts.
+
+- THE TAG WAITS FOR THE OWNER'S WORD on version and commit. Ask before pushing it.
+- Taking the result rows again is authorised, and so is merging the one combined 0.2.0 request once it is fully green.
+  Between two ways, take the more rigorous one that favours speed. What reads slower is fixed, not excused.
+- No line goes into bench/scripts/slower.txt without the owner's exact approval of its limits.
+- Every compared cell is between arms of the same durability, isolation and memory limit. So FASTER is not compared
+  with Supdb's default durability, which it has no equivalent of.
+- Tests are never cut for time: they move to a slower suite, or more of them run in parallel.
+- The durability and isolation modes (SyncPolicy::Unlogged, Atomicity::Write) are first class and documented. No
+  default moves.
+- Two trade-offs are accepted and in CHANGELOG.md. A process killed under SyncPolicy::Explicit on more than one
+  processor can lose its last writes in order that no sync covered. Under a memory limit without room for both the
+  records and the scans' copies, the copies take the records' place once the writes outnumber the point reads before
+  them.
+- An open after a kill may be slower exactly as far as bench/scripts/slower.txt in main has it, and no further.
+- Nothing else merges before the tag. The owner's branches claude/open-after-crash, claude/reads-past-memory and
+  claude/unsynced-bursts wait.
+- Bugs are described plainly wherever they come up: in commits, requests, ROADMAP.md and notes.
+
+
+3. STATE
+
+The review of the engine, the documents and the suite's fairness is done. Every bug it confirmed (section 5) is
+repaired and pushed, in this order:
+- 1db9069a3  memory: a pin that keeps replaced tables in memory has an end
+- 6eaccb3d8  shared tables and the two modes
+- 208e818c7  an ordered load's commit that a full disk refuses
+- c67375bb1  three smaller bugs a last reader found, and five tests
+- 0943369e2  the release notes' sentences on a rewrite under a memory limit
+- d1cdb924c, e363596de  tests, lists and lint brought in line with the four above
+
+Checked since the repairs, on x86-64 with 4 processors:
+- sh scripts/check.sh lint and the suite's own lint (sh bench/scripts/check.sh lint) pass whole.
+- Unit tests: 1,694 passed, none failed, 1 ignored. All 71 integration programs pass.
+- sh scripts/check.sh lists: all but "cited", which wants each commit the documents name to be in a request's history.
+  It stays red until the request is open; all 18 are on this branch.
+- The ten programs of handover/tests, each run for 10 to 70 seconds: no failure. Among them 144 stores killed, 21.9
+  million conditional puts with none lost, 2,600 lives of a store whose writes and syncs fail or are refused, and every
+  public size at its ends in each mode (1,190 setups, none bad).
+- handover/kill/run.sh. A full disk: the refused commits are answered and are gone, and with room again the store goes
+  on. 0.1.0 goes on too, but lets a later commit carry what it had refused. A kill takes the last 58 to 66 commits of an
+  unsynced ordered load of 200,000 keys, about 1.5 MB, where 0.1.0 loses none: the first trade-off of section 2, as
+  CHANGELOG.md words it.
+
+NOT checked since the repairs: loom; the litmus tests and db::room_order; the sanitizers; the instruction count (cost);
+the speed check; the suite's own tests; macOS and ARM; any hosted run. The last hosted full run, 53156998364 at
+a923c92e9, is from before the repairs. Its five red jobs are explained: suite on three machines, which waits for the new
+rows; lists (cited); and one unit test, forms_carried_to_the_next_state_wait_with_it, cured in c67375bb1.
+
+
+4. LEFT, IN ORDER
+
+1.  A hosted full run over the branch, which runs everything listed above as not checked:
+      gh api -X POST repos/bfulton/supdb/actions/workflows/main.yml/dispatches -f ref=claude/determined-curie-j7q6l7
+    Expect red: suite on its three machines (nine tests of bench/src/readme.rs wait for the new rows) and lists (cited).
+    perf goes red for one bad machine in about two of five whole runs. Do not run it again until it passes: give the
+    test it names to pair.yml (its inputs duets and machines), which makes it on several machines and so tells the
+    engine's loss from a machine's. cost may ask for Reader::scan_ends and Reader::leave_marked in scripts/cost-hot.txt.
+    Anything else red is news.
+2.  A fresh reader attacks the two repairs nobody but their author has attacked, 6eaccb3d8 and 208e818c7. Take each as
+    wrong until shown otherwise: read the whole diff beside the code around it; ask of each bug whether its cause is
+    cured or one symptom, which other path has the same shape, and what new race, wait, leak, panic or lost write the
+    change makes possible; plant a fault in every condition it wrote and see a test fail. What the first reviewers
+    covered, what they did not and the doubts they left are in handover/review/, for example a dropped block cache whose
+    bytes, up to 32 MiB, leave the store's count some milliseconds before they are freed. The programs to run are in
+    handover/tests/.
+3.  The slow scans of section 6.
+4.  The sixteen unit tests of appendix B that are not cured, which fail only where memory is short. Four wait for
+    ever. In one of them the wait is the test's own; in the three of segment_walks and snapshot_ends it is not known
+    whether it is the test's or the engine's. Settle that first.
+5.  Small gaps in the repairs' own checks: a planted fault for each term of PointsNear::wrote; a count of instructions
+    for Db::points_far_now, which runs at every commit of a default store, and for small ordered loads; and the figures
+    of 1db9069a3 taken with a release build (handover/patches/pins-texts.py holds their sentences).
+6.  Freeze the final commit: a hosted full run green but for the two kinds of job in item 1.
+7.  The 35 rows at that commit (section 7), then the pages and the tests made from them.
+8.  The comparison with 0.1.0 and main again at that commit, before any of its figures is quoted:
+    handover/rows2/msg010.py, three idle machines (synced, unsynced, bounded). It compares with 0.1.0 alone. For main,
+    have its message call multi.py with 15b5e3a39 and add the same passes over the arms supdb-15b5e3a39 and supdb-020
+    (and their -nosync). Then refill the passages of appendix A, and have the documents read once more by someone
+    hostile to them. The day of the tag goes into CHANGELOG.md and CITATION.cff.
+9.  Copy handover/rows2/pr.md and sections 5 and 9 of this note out, git rm -r handover, then the one request into main.
+    Its ci green, merged, main green.
+10. Ask the owner for the word on version and commit, tag v0.2.0, write the final report (section 9), archive the
+    sessions. Requests 140, 156, 173, 174 and 175 are still open, all into claude/serene-keller-l3bc4p. main holds their
+    work (every function they add and 99 to 100% of their lines), so they can be closed.
+
+
+5. THE BUGS FOUND, ALL REPAIRED ON THE BRANCH, NONE IN MAIN YET
+
+In the released 0.1.0
+- Db::close behind a failure that waited to be answered, such as a key refused for its length, answered it and did
+  nothing else. Under EveryN and Explicit a power cut after it could take commits that had answered Ok. (6eaccb3d8)
+
+In main, with default options
+- On a full disk, one refused commit of an ordered load locked the store until it was reopened. 0.1.0 goes on once there
+  is room. (208e818c7)
+- put_if and delete_if answered Ok(true) for a write whose memory was refused. (6eaccb3d8)
+- A long scan, the builder that works ahead and an upkeep pass kept every table replaced while they ran, which got small
+  containers killed: of 48 runs in four of them 29 before the repair and none after, in a checked build. By its code
+  0.1.0 has this too, where no reader's hold has an end. That was read, not run. (1db9069a3)
+
+In main, under options that are hidden there or rare
+- A read by key could miss what a scan had just handed over. (6eaccb3d8)
+- A read, or Reader::rmw, of a key that others kept writing could go on without end. (6eaccb3d8)
+- A put whose next table's memory was refused tried again without end. (6eaccb3d8)
+- More than sixteen handles that write filled their table early. (6eaccb3d8)
+- Handles' writes did not count in the rule that lets the scans' copies take the records' place. (c67375bb1)
+- An encrypted store kept in one file, built with debug assertions: its cache's thread could die. (c67375bb1)
+- A close after the seal queue had stopped still landed a flush that had answered early. The manifest was refused, so
+  nothing could be lost. (253e7e853)
+- A store that shares its table on demand could install the next one with its upkeep still lent to the other thread;
+  main has a narrower form of it. (1d1285ea7)
+- The index asked for by Options::shared_index_slots was not held to the memory limit: at ten million keys under 1 GiB
+  the process was killed in two rounds of three. (2a8b72d9a)
+
+In this branch's own work
+- A snapshot taken inside a read, a scan or beside a cursor of its handle could read freed memory. (6eaccb3d8)
+- Two conditional puts over one value could both be made, and one update lost. (6eaccb3d8)
+- Valid writes made while an unrelated failure waited to be answered were dropped, at worst with no error from any call;
+  and a close under Unlogged then gave up every commit since the last sync. (6eaccb3d8)
+- A store reopened under Atomicity::Write paid a fence at every hold, which its options leave to the sweep's barrier.
+  Nothing wrong came of it, and the loss of speed is about 1% at the most. (c67375bb1)
+- After a full disk, a dropped batch of an ordered load left its table open, and the next write went over bytes readers
+  held. (208e818c7)
+- An ordered load hung for ever with SegmentOptions::sync_ahead from 1 to 8,579 bytes. (208e818c7)
+- A kill could take more of an ordered load than Options::wal_hold_bytes. (208e818c7)
+- A finished run's table stayed in memory until the next sync, and under a stated memory_budget each later seal made a
+  commit wait 100 ms for it. (208e818c7)
+- A forked child that dropped the store could hang, and each short run started a thread. (208e818c7)
+- In one hidden arm a handle's scan could miss the handle's own put. (6eaccb3d8)
+
+Found and left open: a handle's put between two scans has the handles' next table made whole, so it takes the longer the
+larger shared_table_bytes is (ROADMAP.md, "Small bursts between scans").
+
+What must hold now, for the reader of item 2:
+- 6eaccb3d8. Wherever a reader's hold has an end, the end is read after the state it keeps is loaded: a snapshot,
+  inside a callback and beside a cursor too, a cursor, and since 1db9069a3 a long scan and the builder ahead. A
+  conditional write of the writer's is checked and made in one step against handles' writes, under every table shape
+  and the changes between them. Each write answers for itself. A read and an rmw end however many writes come: a read
+  looks READ_TRIES times and then takes the key's lock; an rmw reads below the table once and lays its value over
+  under the lock, and goes round only where another writer took its insert's slot. The default store pays nothing. The
+  loom models changed (pin_over, read_again) and have not been run.
+- 208e818c7. What the device refuses is owed, never kept as a failure, while its bytes stand in memory. Kept are a
+  failed sync, a writeback error, lost bytes, a stopped seal queue (a full disk at a seal's segment or a manifest slot
+  stops it), a run's writer or commit that cannot be made again, and a run's first batch whose drop is refused memory.
+  A dropped batch is cut and the run's table stays sound for Latest, Dirty and snapshot readers. With room again the
+  store goes on. The thread behind the writer starts only for a whole piece, never hangs at any sync_ahead or
+  write_piece, and is let go of in a forked child.
+One crash has no cause shown: an early form of the test rv_model died once with signal 11, and not again in about 510
+runs. The freed memory above is the likely cause.
+
+
+6. THE OPEN SPEED LOSS: SLOW SCANS OVER RANDOM IDS UNDER 1 GIB
+
+Load three million random ids, read by key, rewrite everything, scan. In 72 of 340 stores of the branch the first scans
+after the rewrite take 15 to 28 s, against 29 of 340 of main. Both rewrite in about 3.4 s where 0.1.0 takes 17.2.
+
+- Known: merges behind the rewrite read evicted inputs again. Whether a store keeps the scans' copies through the
+  rewrite (about 5 s) or gives them up (2.6 s) is chance in both engines. Slow scans follow in 30 of 65 kept and 11 of
+  115 given up (branch), 12 of 70 and 4 of 110 (main's rule).
+- Cause of the chance: Db::unscanned_look (src/db/upkeep.rs) forgets the point reads before a burst whose first commit
+  owes nothing.
+- Candidate cure: remember over that reset that the last reads were by key, and give the copies up where they were and
+  unscanned_costs says so. Adapt a_look_asks_once_and_begins_anew_with_nothing_owed, add a case to
+  forms_nobody_scans_stand_down_until_a_scan, each with its planted fault, and count instructions. Over consecutive
+  numbers it is the kept copies that make the scans after a rewrite fast, tens of times main's rate: watch those.
+- Not known: which reader of PointsNear::step (from 656a1aa23) makes slow scans more frequent than in main:
+  Reader::grant_copies, Maint::place_beside or Maint::forms_uncovered.
+- The experiment that settles both is in handover/look/ and was NOT run: 45 to 90 minutes on each of eleven machines.
+  look.patch applies at 5356d7e75 and look.sh runs it. The variants are letters in the program's name: x as it is; p
+  gives the copies up where the last reads were by key; m takes main's rule for how long point reads count in all three
+  places, and g, h, c in one place each.
+    Machine 13 first, with the files (the cases are one quoted argument and the variants one):
+      FIRST=1 python3 handover/look/msg.py 13 90 "i100=16" "x p m c g h pm pc pg"
+    04 14 07 09 11: the same without FIRST. 01 06: 45 "n100=10" "x p m c g h pm". 03: 45 "i125=8 n125=8" "x p m pm".
+    10: 45 "n000=5 i000=5" "x p m pm". 08: as 10 with one more argument at the end, ARM=supdb-nosync.
+  Each run is two stores, so the six machines of i100=16 make 192 a variant. Bring each in with handover/hand/folder.sh
+  NN handover-look, unpack its out.tgz, and give all the out folders to one call of handover/look/look.py.
+- Judge by no fewer than 180 stores a variant: 14 of 20 was chance. Then reword CHANGELOG.md, which states the loss as
+  it stands.
+
+
+7. THE ROWS
+
+python3 -I bench/scripts/final_rows.py --list prints the 35. About 110 machine-hours, all at the release's own commit,
+on clean trees, with nothing else on the machine.
+
+- As root, mount -o remount,barrier=1 / before a machine's rows and after every restart. The script refuses a mount that
+  flushes nothing at a sync. All rows taken before midday of January 1 were on such mounts, so all are taken again.
+- The 16 limit-* rows on one processor model; each other row on the model of its -ids twin; held-out first and on 2.60
+  GHz. Machines change model when they restart: ask each first.
+- Hours, as the last set took them. In memory at three million keys 6.8 for a -durable row and 4.5 for an -others row.
+  The rest of that set had both in one row, so these are for the two rows of today together: up to one million 6.2 to
+  6.8; under a limit 8.5 to 11 at ten million and about 1 at three. Long rows 1.7 to 3.3, long-moves 5.6, held-out 2,
+  first-version 3.5. On disks whose syncs flush the durable arms take longer.
+- handover/rows2/rowmsg.py prints the message that gives a machine its rows. When they are in:
+  handover/rows2/take.sh COMMIT; python3 handover/rows2/name.py COMMIT; in bench, bench readme --write ../README.md; sh
+  bench/scripts/figures.sh. The nine waiting tests go green with that. Until then README.md shows December's rows.
+- The 16 machines are the owner's sessions titled "supdb: handoff: final row 01" to "16", idle, each pushing to
+  claude/final2-row-NN. They open no request: a row is brought in by take.sh. send_message finds them by title, and a
+  message starts one anew. Last known models: 2.30 GHz 01 04 06 12 13 14; 2.10 GHz 02 03 07 09 10 11; 2.60 GHz 08 15
+  16; 2.80 GHz 05. New ones start in the owner's environment "supdb", which is approved for it. Start only what a step
+  needs.
+- The rows at 6bee8d8 and 2a8b72d are superseded. Five bounded ones at 6bee8d8 (bench/runs/ooc/20270101T033918Z,
+  T033952Z, T033953Z, T033957Z and T034009Z) had Supdb's own arm beside FASTER, supdb-heldpartinplace, ignoring the
+  limit (2a8b72d9a): decide whether they are history or go into bench/runs/left-out.txt with why.
+
+
+8. THE FOLDER handover/
+
+Call the scripts from the repository's root. hand/folder.sh and hand/get.py put what a machine handed in under $HAND
+(/tmp/supdb-hand where it is not set), and the scripts that read such results look there. A message for another machine
+is printed by its maker and names commits by their full 40 digits.
+
+- review/     what five reviewers of the engine found, how, and what they covered and did not, one text an area.
+- tests/      programs that attack the engine through its public interface. Copy one into tests/ to run it, never commit
+              it there: cargo test --profile checked --features cipher --test rv_stress -- --exact rv_model --nocapture
+              Their settings are environment variables, read near the top of each or of each test.
+                rv_stress.rs    writing handles beside every kind of read (rv_stress, rv_model with RV_MIX=1
+                                RV_INSIDE=1, kill::rv_kill, rv_large, rv_drain); RV_CIPHER=1, RV_ONEFILE=1. With --exact
+                                a name that is not there passes as "0 passed"
+                cw.rs, cx.rs    a store lived through several lives against a model, writes one by one and in batches
+                zz_hopx.rs, zz_widex.rs   a store opened in one mode after another, ended every way
+                zz_fault.rs, zz_refuse.rs   the same with writes and syncs that fail
+                zz_tables.rs, zz_extremes.rs   many handles; every public size at its ends
+                zz_pins.rs      readers beside a writer at full speed, each value held to what one state may hold
+- kill/       run.sh WORK: a killed process and a full disk under an ordered load, 0.1.0 beside this tree. Two minutes;
+              the full disk needs root.
+- look/, storm/   the experiment of section 6, and the one before it.
+- rows2/      the rows: rowmsg.py, take.sh, name.py (section 7). fastertab.py, longtab.py, items.py, lost.py, q.py,
+              turned.py, floors.py and longcmp.py compute the figures the documents quote. msg010.py: the comparison
+              with 0.1.0. pairmsg.py and boxmsg.py pair two commits in memory and in small memory groups
+              (after/container.sh). pr.md: the draft of the request; its <...> places are filled from the final commit's
+              own results.
+- hand/       brings a machine's folder in (folder.sh NN FOLDER) and reads medians and ratios out of rows.
+- bis/        shapes2.sh: a small, a tenth and a whole rewrite in the shape of a limited row, each run's value on its
+              own (eachrun.py). multi.py and put.sh build one program out of several commits; lab/main.rs times one
+              thing at a time.
+- patches/    pair010.patch: the suite with 0.1.0's engine beside the branch's in one program. pins-texts.py: section 4,
+              item 5. lean-read.patch: another shape of a handle's short read beside writers, for speed alone:
+              unfinished, untested, untimed. It applies at 208e818c7 and no longer at the head.
+- rehearse/   every kind of final row at 10,000 keys, and a forged set to try the pages' writer on. Never commit one.
+- short/      every unit test by itself in a memory group that another program has mostly filled (appendix B).
+- iso/        cost-lite.sh: the instruction count by function against a base, run locally. redapply.py: whether the
+              planted faults of scripts/loom.sh still apply.
+
+
+9. THE FINAL REPORT, AS FAR AS IT CAN BE WRITTEN
+
+Keep the message to the owner short; this is the list behind it. <...> is to be filled. Section 5 is part of it.
+
+Released: 0.2.0 at <commit>, tagged <date>. main green: run <id>, <n> of <n> jobs.
+
+For the owner to decide or do
+- Delete branches, which a session may not: claude/review4-* but claude/review4-reader8, which ROADMAP.md names;
+  claude/final-row-*; claude/final2-row-*, which also hold the machines' folders of trial measurements.
+- claude/open-after-crash, claude/reads-past-memory and claude/unsynced-bursts can go on.
+- The hosted speed check can go red for one bad machine, about twice in five whole runs. A second sitting on another
+  machine would cure it and weaken the gate (ROADMAP.md, "A machine that times one build's sync apart from the
+  other's").
+
+Sentences in the owner's files that are no longer true, not edited
+- CLAUDE.md, "no standing figures" in README.md: it holds figures that a check writes and holds to the rows.
+- CLAUDE.md, "a ci job past twenty" minutes: the timing job fails past thirty. "The unit tests past a minute fail" is of
+  each of two halves.
+- CLAUDE.md, "Crash discipline is an order": not wholly so under EveryN and Explicit.
+- CLAUDE.md, "A sync flushes the device": only on a disk mounted with barriers. The machines of December's rows, and of
+  the first of January 1, were mounted without.
+- bench/CLAUDE.md, the store read through "before each family of mixes": before each burst of the lag sweep too.
+
+Against the others
+- FASTER leads <n> of <n> kinds of cell in memory, and <n> of <n> at three million keys under a limit.
+- The shuffled load beside FASTER in memory had ended Supdb's clock with a merge still running. With the merge inside it
+  runs at <0.53> of FASTER's rate over numbers at three million keys and <0.38> over ids, where older pages say 1.49 and
+  1.40.
+- Cold reads stay behind FASTER (<1.05 to 1.66 times>), which sizes its hash table for the known key count at open.
+  Small bursts of updates after a scan stay behind it too. Both are on the roadmap.
+- RocksDB has one allocator heap under a limit, which makes it up to four times faster there. Its flush for scans makes
+  its mix E 1.4 to 5.1 times as fast from a hundred thousand keys, and its mixes B and C 0.49 to 0.88 up to three
+  hundred thousand: left off, and said in bench/ARMS.md.
+- "Open after a crash" beside RocksDB went from 0.47 to 3.5 times mostly because RocksDB's write buffers are now its
+  shipped 64 MiB. Against the same small buffers Supdb moved from 0.47 to 0.65.
+- Supdb's loads keep 1.0 to 2.7 processors busy in memory, FASTER's 0.2 to 0.9.
+- On disks whose syncs flush, every engine's synced writes read 20 to 40% lower than on the older rows (a commit a
+  write: up to 65%), and the lead over LMDB and RocksDB is narrower.
+- Beside the rows of December 19 Supdb's own speed rose nearly everywhere (1.05 to 3.6 times), FASTER's more (1.2 to
+  3.7), from a fairer setup.
+- Under Atomicity::Write scans beside writers are several times slower than with whole batches. docs/rust.md says that
+  they cost more, without a figure.
+
+Against 0.1.0, to be measured again at the final commit. CHANGELOG.md has the slower ones but the last, and of the
+faster ones the updates beside reads and the rewrites
+- Faster: warm reads 1.04 to 1.24 times, scans 1.1 to 1.3, updates beside reads 1.35 to 4.3. A full rewrite of three
+  million keys without a sync takes 1.1 s where it took 4.5; under 1 GiB one of consecutive numbers a fifth less time,
+  and one of random ids a fifth of the time.
+- Slower: reads beside a writer that commits flat out without a sync, 0.81 to 0.96, while the writer does 1.3 to 8 times
+  as much. The first scans after a full rewrite: 0.56 s where they took 0.08 without a sync, and over random ids under 1
+  GiB a seventh of the rate. A full rewrite of consecutive numbers under 1.25 GiB, a twelfth longer. A burst of one key
+  in a hundred under a limit, a tenth to a half longer. A synced full rewrite writes 1.16 times the bytes to the device.
+  A snapshot's second walk of a million keys takes a third longer (ROADMAP.md, "A snapshot's second walk of a whole
+  store").
+
+Limits of what was tested
+- Never under attack: xfs, btrfs, macOS, cgroup v2, read faults, a read-only filesystem, large stores under power cuts,
+  weakly ordered hardware beyond the hosted ARM jobs.
+- The hosted speed check stops at 300,000 keys on one processor: it sees neither the pieces written behind the writer
+  nor the index made ahead. The new arms have no base to compare with until the request merges.
+- A synced log file deleted by hand, with nothing written after it, is not noticed at the first open. That is old, and
+  no state a crash leaves.
+- bench/DESIGN.md says the check of LMDB's and RocksDB's cells against their own tools does not pass reliably yet.
+  comparators.yml passed at 818c70674 (run 53179453813).
+- One failure of the test copies_a_share on December 25 has no cause named. One test took about 33 s once on a macOS
+  job, usually under 2.
+- 908 cells of 0.2.0 were compared with December's by hand: 7 under 0.8, 6 of them scans beside writers. <again>
+
+Also
+- Tests that failed by chance, found and fixed: about twenty, by name in the branch's commit messages.
+- Mistakes of mine that cost: an arm of Supdb's that ignored the memory limit (eight rows taken again); rows taken on
+  disks that flush nothing (all taken again); the second trade-off, first told to the owner with an in-memory side it
+  does not have; a suite test red from December 30 to January 1 behind another that was red first.
+- Size: a dependent downloads 45 MB of git and gets a 192 MB checkout, bench/runs about half. README.md is about <4,400>
+  words, half of it tables.
+- Threads start by the system's call with spare mappings kept, so the 3% penalty is gone. A panic on a thread of the
+  engine's prints <unnamed>, the "stack overflow" message is lost there, and RUST_MIN_STACK is not read.
+
+
+10. TRAPS
+
+- Before pushing tests, run sh scripts/check.sh lint (about 6 minutes) and the test program source (2 to 4). Only source
+  compares tests/data/couplings.txt with the tree. A list that grows is declared in scripts/raises.txt.
+- A wrapper's exit 0 is not the tests': read the "test result" lines. A panic on a store's thread ends a program with
+  101 though its tests say ok.
+- A change under src/ that the default store runs is counted before it is pushed: handover/iso/cost-lite.sh 15b5e3a39
+  (17 minutes, nothing beside it, and sh scripts/deps.sh profile once before), or the hosted cost.
+- Compiling the unit tests takes 4 to 6 GB and up to ten minutes: two at once at most on 16 GB. A full disk shows as
+  "ld ... exit status: 1" or signal 7.
+- Worktrees that share a target folder hand each other's programs out: take a program's path from cargo's "Executable"
+  line. Nothing edits a tree while a gate or source runs over it.
+- A message to other machines is compiled and tried locally first.
+- One round of a comparison misleads. A sentence of the release notes is held against rows of main and of 0.1.0 before
+  it is written.
+- Editing a request's text or base restarts its ci. A last commit message with [skip ci] skips it. GitHub through gh api
+  only.
+
+
+11. DO NOT
+
+Push a tag without the owner's word. Add to slower.txt. Merge anything else before the tag. Delete a branch. Take
+603584e63 or d723bb0b0 of claude/review4-firstread. Touch the owner's scheduled tasks. Put the owner's name, address or
+account details anywhere public.
+
+
+A. PASSAGES TO REFILL FROM THE NEW ROWS
+
+ROADMAP.md, by item:
+- its opening: the commits of "the full rows" and "the bounded rows".
+- The slowest commits beside a reader: 1.1 to 2.6, three and a half times, 3.9 / 2.4 / 5.8 / 4.2, 1.25 to 2.6, three to
+  eight; FASTER's half to four fifths and 15 to 23%.
+- An open that reads what it needs: two hundred and nearly three hundred times LMDB's, 12 to 90%, 8 / 1 / 15 of 24, two
+  to five times, and the cold open from 30,000 keys.
+- The mixes beside FASTER: 0.67 to 1.19, D's 0.67 to 0.81.
+- Point reads from cold caches beside FASTER's: 0.72, 0.59 to 0.67; warm 0.95 to 0.98 at three million.
+- A bound beside FASTER: "At ten million it leads the full rewrite's burst".
+- Absent keys beside FASTER near the limit: 0.09, 0.45, 0.57.
+- Reads and commits beside a paced writer: 10 to 24 in a hundred, a quarter, 2.0 to 2.9, 1.1 to 1.9.
+- Small bursts between scans: eight times, twice, 1.2 to 1.4, two and a half times, a third of a millisecond.
+- The shuffled load beside FASTER in memory: it cites no row yet; name the one that holds supdb-heldpartinplace.
+- The longest commits of a scattered load: 2.3 / four / twice / half again, and 1.3 to 2 beside a reader.
+- Buffered bursts: three quarters, three times, 2.3 times, 0.72 and 0.73, 0.54 to 0.82.
+- The buffered arm against LMDB without sync: three tenths, 1.4 to 2.2, two to eleven times, 0.36 and 0.33.
+- A commit an operation beside RocksDB's small write buffers: 1.5 to 1.8 and 1.6 times.
+- The durable ordered load: about a tenth at 10,000 keys; the p99 at ten million, more than half again, rests on
+  31ad7f1.
+- The first read pass past memory beside the load's builds: 0.53 / 0.86 / 0.92, three times LMDB's CPU a read.
+- Scans over random ids near the limit: 0.71 to 0.73.
+- Mix E under a bound: 0.92, 0.98, 2.99 and 2.25, from rows at 31ad7f1.
+- The pass after a full rewrite under a bound: 0.13 / 0.14 / 0.70, and 0.8 to 0.9 in two single reps. A later row reads
+  0.76 where the text has 0.14 (20270101T153957Z, rounds 0.14 to 1.93).
+- Keys of several values, and keys with gaps: where Supdb leads in every round; 0.59 and 0.46 at ten million numbers.
+- A snapshot's hold against the comparators: 1.3 to 1.4, 1.0, 1.8 to 1.9, 0.8 to 2.6.
+- The layouts the store picks against the best it could have: 1.04 and 1.43, by bench cells --fixed.
+- The default on a small store under a limit: 0.76 and 0.46, and the long row's file name.
+- Where the factor over RocksDB comes from: 6.5, 2.1 and 75 times, and the row's file name.
+- A row from one dedicated machine: "three CPU models".
+- RocksDB under a small limit, on one heap: its three kills in the long row under 276 MiB.
+- A burst of updates pays for the block cache: 0.48 to 0.69 and 0.36 to 0.56, by bench cells --fixed.
+Rows of supdb-heldinplace stand behind the FASTER items above. The new rows hold supdb-heldpartinplace in its place.
+docs/measurements.md:
+- "Beside FASTER in memory": its table, by rows2/fastertab.py; then drop the paragraph on the clock of the shuffled
+  load.
+- "Beside LMDB over random ids": 0.53 / 0.86 / 0.92, 0.71 / 0.73 / 0.71, the mixes, 0.13 and 0.14, the row's file name.
+- A new section "Ten minutes of a workload", by rows2/longtab.py.
+Elsewhere:
+- docs/design.md: the table of its Amplification section.
+- README.md: the container and memory figures and every printed passage.
+- bench/ARMS.md: what faster-readcache holds at ten million keys.
+- CHANGELOG.md: the comparison with 0.1.0, its date, and CITATION.cff's.
+- Figures in the source's documentation with no measurement named: ReadAdvice's and "twelve instructions by callgrind"
+  in src/db/modes.rs, and the cap of Options::shared_index_slots in src/db/bounds.rs.
+
+
+B. UNIT TESTS THAT NEED MORE FREE MEMORY THAN THEY SAY
+
+Each was run alone in a memory group with about 170 MB taken, and failed every time; each passes with the memory free
+(at 5356d7e75). The first is cured. The cure for a test that reads the machine's memory is to state it:
+Options::seal_room false, or a budget.
+
+Cured: shared_table::a_long_key_of_a_short_records_tag_is_asked_for_at_a_blocks_end
+Wait for ever:
+- owed_slot::a_flush_ended_by_an_earlier_seals_decision_leaves_no_seal_behind (the test's own wait)
+- segment_walks::a_handles_snapshot_loses_the_table_that_landed_and_no_other
+- segment_walks::a_writers_snapshot_loses_the_table_that_landed_across_a_freeze
+- snapshot_ends::forms_a_lost_landing_carried_are_counted_where_they_stay
+Their premise fails:
+- blocks::tests::a_block_the_kernel_will_not_unmap_gives_its_pages_back
+- cipher_looks::forms_given_up_are_dropped_wherever_the_writers_operation_ends
+- dropped_forms::a_pass_asked_to_give_up_leaves_its_bounds_walk, and its twin _under_a_cipher
+- held_part::a_flush_answered_unsynced_waits_for_no_helper
+- platform_reading::a_landing_beside_the_open_reads_no_platform
+- shared_table::a_first_value_past_a_block_starts_past_the_one_made_ahead
+- shared_table::a_shared_index_is_sized_by_the_records_the_store_holds
+- shared_table::the_index_for_the_writers_own_puts_is_small_until_they_fill_it
+- snapshot_ends::an_inline_store_frees_its_replaced_states_itself
+- streaming_writes::a_run_of_unsynced_commits_finds_its_next_block_made
+- table_ends::dropped_keys_are_held_to_the_number_of_the_held

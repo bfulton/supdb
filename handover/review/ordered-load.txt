@@ -1,0 +1,534 @@
+THE ORDERED LOAD: two readers, January 1
+Line numbers and "HEAD" are of the tree before the repairs (src/ of 7762c564f). Paths under the first session's scratch
+folder are gone; of the programs there, handover/tests/ has the ones of general use.
+
+FOUND
+
+[held-run-rollback-leaves-cut-table-open] Db::rollback over a held run, with one write refused, leaves the cut table
+  open to writes: the next put overwrites bytes an Isolation::Dirty read still lends, and the store is lost
+  Where: src/db/write.rs:3435-3443 (drop_staged_run: truncate_entries, then close_direct_with_room, then keep_lost
+    with no run_takes_no_write); 4066-4080 (close_direct_under's first step is now run_tail_out()?); 4034
+    (run_tail_out); 3126-3146 (rollback; its doc is 3109-3125); 2792-2798 and 2868-2871 (refuse_commit and fail_staged
+    reach the same arm with `let _ =`); 3381 (run_takes_no_write, called on the kept arm and in cut_run_at_mark only);
+    src/db/memtable.rs:6731-6774 and 4440-4485 (a cut table is never written again); src/db/handle.rs:24-27 and
+    docs/rust.md:103-105 (a Dirty read keeps what a rollback drops)
+  Why: drop_staged_run cuts the live ordered table to its last commit and rewinds its record stream, then closes the
+    run. Under held_runs_whole the close's first step now writes the earlier held commits to the file (run_tail_out).
+    If the device refuses that one write, close_direct_under returns before self.direct.take() and before the freeze,
+    and the arm only calls keep_lost: the run stays live, already cut, and still takes writes, because direct_inline
+    is not zeroed. The next put above the greatest key pushes entries and stream bytes over the ones the cut left for
+    readers. On main close_direct_under has no step that can fail, so there the same arm is reached only when the
+    memory block for the fresh table is refused. Two more effects: one refused write during a rollback ends the
+    store's writes (Kept), where main's rollback wrote nothing and answered Ok, and rollback's doc names only two
+    batches that cannot be dropped, neither of them this one. Nothing durable is harmed: the drop writes only up to
+    the committed end.
+  Scenario: SyncPolicy::Explicit, defaults, more than one processor. (1) put keys 0..100, commit: the records are held
+    in the table. (2) put keys 100..400, not committed. (3) A Reader under Isolation::Dirty begins a scan and is
+    inside its callback with a borrowed value. (4) The device refuses one write (ENOSPC or EIO); the writer calls
+    rollback(): truncate_entries at 3435, run_tail_out refused at 4080, keep_lost at 3442, answer Err(Kept). (5) The
+    writer calls put(1_000_000, ..), which goes direct into the cut table. Result: in a release build, a data race and
+    a changed &[u8] in the reader's callback, and wrong records for the rest of the scan; in any build with debug
+    assertions, a panic in put. Second route, with no rollback call: a batch of ordered puts that also holds a refused
+    write (an oversized key or value, or a key below the greatest whose leave_direct tail write was refused); commit()
+    answers that refusal, drops the batch by the same arm, and the store is lost without that commit saying so.
+  Evidence: Ran both. With debug assertions the next put panics: src/db/memtable.rs:6769 'memtable: a write into a run
+    that was cut' (left 100, right 101). With the two debug assertions off, as in a release: rollback Err(Kept); the
+    value slice lent to the callback changed under it from 100 bytes of 2 to [3,3,3,3,3,0,0,0,8,0,0,128,...]; 250 of
+    the scan's 400 records were not of the batch it began with. Control with no refused write: 400 of 400 right. The
+    writer's and handles' own later reads were right in 12 cases.
+  To prove it: Unit test: the steps above with db.fail_next_run_write() just before rollback(), then a put, beside a
+    Dirty scan parked in its callback; compare its 400 records with the batch as staged. Mine are
+    rv_f6_a_rollback_beside_one_refused_write and rv_g6_a_dirty_scan_over_a_refused_rollback in db::streaming_writes,
+    patch /tmp/claude-0/s/421441576544/scratchpad/rvp/ordered-ingest/find/t2.patch. Cures to weigh: write the tail
+    before truncate_entries, as leave_direct does (1935), or call run_takes_no_write() in that arm. The mutant is the
+    arm as it stands.
+  In main too: no
+  Second reader: confirmed. Path in the code: src/db/write.rs `drop_staged_run` cuts the run's table (3435-3437,
+    `truncate_entries`, after which `Slab::truncate` in memtable.rs 4481-4488 says the table is never pushed to
+    again), then calls `close_direct_with_room` (4066), whose `close_direct_under` now begins with
+    `self.run_tail_out()?` (4080, new since main). A refused write there returns to the arm at 3441-3443, which does
+    `keep_lost(e)` and returns. It does not call `run_takes_no_write()` (3381) or `forget_cut_entries()` (~2985) and
+    does not put `max_key` back, although the sibling arm at 3409-3417 does. Proved at HEAD (more than one processor,
+    `SyncPolicy::Explicit`, default `held_runs_whole`): - v1.patch
+    `db::tests::streaming_writes::vv1_a_write_after_a_rollback_the_device_refused`: with `held_runs_whole` off,
+    rollback, the next put and the commit are all Ok. With it on, rollback answers Kept, the run stays open with its
+    inline bound at 256, and the next put panics at src/db/memtable.rs:6775 `memtable: a write into a run that was
+    cut` (left 100, right 101). - With the debug assertion off, as a release build has it, v4.patch
+    `vv1_the_writers_own_reads_over_the_cut_run`: the writer's own scans give 40 to 3000 records that no standing
+    write made, and lack as many that stand, in all six shapes (a dropped key with the next batch's value, for one). -
+    v4.patch `vv1_a_dirty_handles_later_scans`: up to 3000 wrong records. - v1.patch
+    `vv1_a_dirty_scan_over_the_cut_run`: an `Isolation::Dirty` scan begun before the rollback answers Ok with 250 of
+    400 records made of the next puts' bytes. Lent slices are being overwritten, which is undefined behaviour. Main:
+    the arm's text is identical there, but `close_direct_under` has no `run_tail_out`, so a refused device write does
+    not reach it. Only a refused memory block for the fresh table does (v1.patch `vv1_a_rollback_refused_a_block`
+    fails with `held_runs_whole` off too). That narrower route is old and the same fix closes it.
+  Cure named: Smallest: in the failing arm of `drop_staged_run` (write.rs 3441-3443), call `self.run_takes_no_write()`
+    and `self.forget_cut_entries()` before returning. I tried this (RV_FIX1) and all the tests above pass with 0 wrong
+    records. `rollback`'s doc (3109-3125, 'Two batches cannot be dropped') must then name this third case. Better: do
+    not keep the failure at all. When `close_direct_with_room` fails with `self.lost` empty and `self.direct` still
+    there, nothing was consumed, so leave the run open, cut, for no write (`direct_inline = 0`,
+    `forget_cut_entries()`, `max_key = greatest`), return Ok, and let the next call that needs the tail ask for it
+    again. I tried this (RV_FIX5, v4.patch `vv12_a_refused_tail_is_owed`): every call answers Io or Ok while the disk
+    is full and everything goes on with room. The contents are exact for the writer, a handle and after a reopen, and
+    the next load is a run again. It also closes the new finding below.
+
+[forked-child-drop-waits-on-block-pool] After an ordered load under Explicit or Unlogged, dropping the store in a
+  forked child can hang for ever: a loose run's helper word is the last owner of a table, whose blocks go back through
+  a lock held at the fork
+  Where: src/db/forked.rs:184-214 (drop_in_child leaks direct, maint, fs and mem_handed for this very reason, and not
+    loose_runs); src/db/wal.rs:4461-4476 (LooseRun::helper); src/db/write.rs:4158 and 4175 (helper_word kept in the
+    LooseRun); src/db/segment_writer.rs:1312 and 1574-1580 (HelperShared::writes holds Arc<MemTable>), 3449
+    (helper_word); src/db/blocks.rs:1073, 1217-1218, 1275-1290 (Source::free, give, keep, held); docs/rust.md:258-263
+  Why: 702efb6e3 put an Arc<MemTable> into HelperShared (Writes::table) for the thread that writes the pieces. A run
+    that closes with unsynced commits is listed as a LooseRun, which keeps that HelperShared for its error word. Once
+    the run's segment has landed nobody else owns the table. In a forked child drop_in_child does not leak loose_runs,
+    so the Db's field drop frees the table, and BlockPool::keep takes the pool's mutex. If another thread of the
+    parent held that mutex at the fork, the child waits for ever. On main HelperShared holds no table.
+  Scenario: (1) SyncPolicy::Explicit or Unlogged, more than one processor: load in key order until a run closes; make
+    no sync or flush after it. (2) Another of the parent's threads (supdb-maint, a helper, supdb-trim, a handle) holds
+    the block pool's list lock while the program forks. (3) The child drops its inherited Db, or calls close(), which
+    answers an error and drops. It never returns. docs/rust.md says that dropping it 'writes nothing and waits for
+    nothing'.
+  Evidence: Ran it with the repository's own forked_beside_held_locks(&db, drop): with held_runs_whole false the
+    child's drop returned; with the default true the child was killed by its 10 s alarm. gdb stack of the child:
+    futex_wait <- Mutex::lock<blocks::Held> <- BlockPool::held blocks.rs:1218 <- keep 1286 <- give 1276 <-
+    Source::free 1073 <- Slab drop memtable.rs:4523 <- MemTable <- Arc<MemTable> <- segment_writer::Writes <-
+    HelperShared <- LooseRun <- Vec<LooseRun>.
+  To prove it: src/db/tests/threading.rs: build a store whose ordered run has closed loose and landed, then
+    forked_beside_held_locks(&db, drop). Mine is db::threading::rv_g8_a_forked_childs_drop_of_a_loose_runs_table in
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/ordered-ingest/find/t2.patch. One cure serves this and the next two
+    findings: the loose run keeps the word and not the table, for instance with the helper giving up its Writes as it
+    ends.
+  In main too: no
+  Second reader: confirmed. `LooseRun::helper` (src/db/wal.rs:4475, filled at write.rs 4158 and 4175 by `helper_word`)
+    keeps the `HelperShared`, whose `writes: Option<Writes>` (segment_writer.rs:1312, 1576) owns an `Arc<MemTable>`.
+    `drop_in_child` (src/db/forked.rs 184-214) leaks the run, the vault, the maintenance, the forms and the handed
+    table for exactly this reason, but not `loose_runs`, so the child frees the table's blocks through a lock that
+    another thread may have held at the fork. Proved at HEAD with v1.patch: -
+    `db::tests::threading::vv2_a_forked_childs_drop_beside_a_landed_run`: with `held_runs_whole` on, the child ends by
+    its alarm (signal 14); off, it returns. - `db::tests::threading::vv2_children_of_a_store_at_work`, no seam, a
+    store at work that forks repeatedly: 3 children hung within the first 400 forks with it on (the test stops at 3),
+    against 0 of 400 and 0 of 1500 (twice) with it off. This breaks docs/rust.md's fork section: 'dropping it writes
+    nothing and waits for nothing'.
+  Cure named: Give the `Writes` (the table's Arc) to the helper's thread itself instead of `HelperShared`, so a loose
+    run keeps only the error word. I tried this (RV_FIX4): the held child returns, 0 of 400 hang, and findings 3 and 4
+    go with it. Also leak `loose_runs` in `drop_in_child`, as its siblings are.
+
+[seals-wait-for-a-table-the-writer-keeps] Under a stated memory, after an ordered load with no sync, every seal of
+  later writes makes a commit wait the whole 100 ms of LET_GO_MOST for a table that the writer's own list keeps
+  Where: src/db/flush.rs:249-251 (seal_live asks landed_let_go); src/db/db_seams.rs:1029-1060 (landed_let_go);
+    src/db/state.rs:3898-3904 (landed_table_stands); src/db/block_cache.rs:1845 (LET_GO_MOST, 100 ms); kept by
+    src/db/wal.rs:4475, src/db/write.rs:4158 and 4175, src/db/segment_writer.rs:1312 and 1574; let go only by
+    forget_retired (src/db/db_log.rs:696-710, called at db_log.rs 310, 376, 471 and write.rs 4136, 4532) and
+    flush.rs:1906
+  Why: With Options::memory_budget stated, a freeze that would pass the statement waits for a landed table to go, up
+    to 100 ms, on the premise that it goes once the store's own threads are past it, 'which nothing here holds up'.
+    The table of a run that closed loose is held by Db::loose_runs, through LooseRun::helper and HelperShared::writes,
+    which is the waiting writer's own list. So it cannot go during the wait, and each such seal waits the full 100 ms.
+    Scattered writes after the load do not clear the entry: a seal rotates no log outside the testing feature, and
+    Unlogged has no frames to rotate by size.
+  Scenario: Options { memory_budget: Some(32 MiB), sync: Explicit, ..default }, more than one processor. (1) Put 1.4
+    million keys in order, 16-byte values, commits of 500, until the run closes at its threshold; its segment lands.
+    (2) Without a sync or flush, overwrite random keys in commits of 500, with a few scans. Each commit that seals
+    takes 100 ms, until a sync, a flush, the next ordered run's close or a log rotation.
+  Evidence: Ran it over 264 commits and 6 seals. 32 MiB stated, 16-byte values: 712 ms, longest commit 100.5 ms, 6
+    waits totalling 600,458 us; with held_runs_whole off 100 ms, longest 0.2 ms, no wait. The same 6 waits of 100 ms
+    at 16, 24, 32 and 48 MiB with 16-byte values and at 16, 24 and 32 MiB with 100-byte values, under Explicit and
+    under Unlogged; none at 56 MiB and above, and none of that length with the arm off at any size. Meanwhile the
+    tables are counted at 39.6 MiB under a statement of 16 to 48 MiB, against 12.4 MiB with the arm off.
+  To prove it: db::streaming_writes::rv_h1_a_freeze_waits_for_a_landed_runs_table in
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/ordered-ingest/find/t5.patch (env RV_BUDGET in MiB, RV_VALUE,
+    RV_UNLOGGED). As a test: beside a_freeze_waits_for_a_landed_table_the_memory_does_not_hold_beside_it
+    (src/db/tests/platform_reading.rs:1747), a store whose ordered run has closed loose and landed; seal scattered
+    writes and hold frozen_byte_waits to zero.
+  In main too: no
+  Second reader: confirmed. src/db/flush.rs:249-251 asks `landed_let_go` (db_seams.rs 1029-1060) before each freeze
+    under a stated memory. It waits up to `LET_GO_MOST` (100 ms, block_cache.rs:1845) while `landed_table_stands`. The
+    owner is the writer's own `loose_runs` entry, which nothing in that wait lets go of, so the whole 100 ms is always
+    spent. Proved at HEAD with v1.patch `db::tests::streaming_writes::vv4_a_stated_memory_behind_an_ordered_load` (an
+    ordered load with no sync, then scattered writes over 8 seals, under 16, 24, 32 and 48 MiB stated): -
+    `held_runs_whole` on: 8 to 10 freezes waited, 800-826 ms together; longest commit 102-116 ms; the tables held
+    48.3-48.8 MiB under every bound, 16 MiB included. - Off: 0 to 2 freezes waited, 19.6 ms at the most; 21.6-34.8
+    MiB. - On with RV_FIX4: 0 to 1 freezes waited (6 ms); longest commit 2.8-12 ms; 21.1-37.4 MiB. It lasts until a
+    `sync`, a `flush` or the next ordered run's close lets the loose run go.
+  Cure named: The same as for forked-child-drop-waits-on-block-pool: the helper's thread owns the table, not the word
+    a loose run keeps (RV_FIX4, tried, figures above).
+
+[landed-runs-table-kept] A run that closes unsynced keeps its whole table after its segment has landed, until a sync,
+  a flush, a log rotation or the next ordered run's close: for ever in a store that loads and then idles or reads
+  Where: src/db/wal.rs:4461-4476; src/db/write.rs:4136, 4158, 4175, 4529-4540; src/db/segment_writer.rs:1312 and
+    1574-1580; src/db/db_log.rs:696-710; docs/rust.md:147-151 and 348-352; src/db/options.rs:371-400 (memory_budget)
+  Why: LooseRun::helper keeps HelperShared for its error word, and HelperShared::writes now owns the run's table. The
+    landing notes the name retired, but the writer drops the LooseRun only in forget_retired or sync_loose. So the
+    blocks that the landing used to free stay. During an ordered load one landed table more stands at nearly all
+    times; when several runs land after the last close, all of them stay (by reading: up to FROZEN_CAP, three).
+    docs/rust.md promises a run's memory only 'for each run whose segment has not landed' and a table plus 'up to
+    three more being sealed'; memory_budget's doc allows a landed table only while a read or a thread of the store's
+    holds it. By reading, the room for later tables under a control group's limit does not count it either, where no
+    caller's pin stands (Shared::standing, Options::room_top).
+  Scenario: SyncPolicy::Explicit or Unlogged, more than one processor: load in key order past the seal threshold,
+    commit, wait for the landing, then only read, or write scattered keys with no sync.
+  Evidence: Ran it. After the landing, 16-byte values: the state names 8 KiB of tables, 27,795,456 bytes are counted,
+    and the loose run is the sole owner of a 27,787,264-byte table; dropping it takes the process from 107 to 65 MB
+    resident (61 with held_runs_whole off). 100-byte values: 16,777,216 bytes, 80 to 48 MB (off 47). With 64 MiB
+    stated: 27.8 of 67.1 MB held by it at rest (off 2.1 in all), 98 to 40 MB. Over a load of several runs, 100-byte
+    values: tables' mean 28,079 KiB against 18,391 off, most 38,912 against 31,232, at rest 26,112 against 12,800.
+  To prove it: db::streaming_writes::rv_f2_a_loose_runs_table_stands and rv_g2_tables_over_a_load in
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/ordered-ingest/find/t2.patch. As a test: after the landing of a loose
+    run, the tables' count (Shared::own().tables) equals what the state names.
+  In main too: no
+  Second reader: confirmed. Proved at HEAD with v1.patch `db::tests::streaming_writes::vv4_a_landed_runs_table`. After
+    an ordered load of 311,000 keys under `Explicit` whose segment has landed, the store's tables hold 14,344 KiB, of
+    which the state names 8 KiB. It is the same after reads, and 8 KiB after a `sync`. With `held_runs_whole` off it
+    is 8 KiB at once, and with RV_FIX4 the test passes. The owner is `LooseRun::helper` -> `HelperShared::writes` ->
+    `Arc<MemTable>`; `forget_retired` (db_log.rs ~691-710) and a sync or flush are the only ways out, so a store that
+    loads and then idles or only reads keeps it for good. This contradicts docs/rust.md 154-158 ('at most what a table
+    holds before it is sealed, for each run whose segment has not landed') and the table clause of `memory_budget`'s
+    doc (src/db/options.rs ~390-396). How much it matters: less than it sounds on its own. The process's anonymous
+    memory hardly differs, because a freed table's blocks stay in the pool: v4.patch `vv13_what_a_landed_run_keeps`
+    reads 19.3 against 18.9 MiB (with the fix) after a 32 MiB run and 99.8 against 98.5 MiB after a 512 MiB run, and a
+    sync moves neither. No kill came in a memory control group at 512, 256, 192 or 144 MiB (peak at 512: 424 MiB on,
+    417 off). The cost is that the kept blocks cannot serve the next table, which is finding 3's 48 MiB.
+  Cure named: The same as for forked-child-drop-waits-on-block-pool (RV_FIX4).
+
+[full-disk-ends-a-held-load] A full disk ends an ordered load under the held log with Kept for good, where the guide
+  says the commit answers Io and the store goes on once there is room
+  Where: docs/rust.md:399-412 ('A commit's own write'); src/db/segment_writer.rs:462-477 (take_in: refused, so behind
+    = 0), 368-420 (the writer writes on alone); src/db/write.rs:2902-2935 (run_commit_failed), 3022-3107
+    (unwrite_run_batch: its first step writes the earlier held commits); src/db/modes.rs:197-214 (the put-back rule,
+    stated of the log's batches alone)
+  Why: With the run held, taking a failed batch back needs the earlier commits of the piece on the file first. On a
+    full disk that write is refused as the batch's was, so unwrite_run_batch fails and run_commit_failed keeps the
+    failure. The guide promises Io, none of the batch in the store, and a store that 'goes on without being reopened'
+    once there is room. The difference from main is partial: with the arm off, as on main, and under Always, the
+    commit answers Io and the store goes on if room comes at once, but the closed run's seal also meets the full disk
+    and the store ends Kept where room comes later.
+  Scenario: SyncPolicy::Explicit, defaults: an ordered load on a filesystem that fills up. (1) The helper's piece
+    write gets ENOSPC. (2) The writer writes the piece itself, ENOSPC. (3) The commit fails; unwrite_run_batch's
+    write_out gets ENOSPC again. (4) The commit answers Kept (os 28), and freeing space changes nothing until the
+    store is reopened.
+  Evidence: Ran it on a tmpfs of 36 MiB filled for real. Default Explicit: 381, 374, 10 and 10 commits, then Kept (os
+    28); with room made at once or 400 ms later every commit, sync and settle after it answered Kept, 4 of 4;
+    reopened, every committed key was there. held_runs_whole off, and Always: the commit answers Io (os 28); with room
+    at once commits, sync and settle answer Ok; with room 400 ms later Kept.
+  To prove it: rv_held_full_disk in /tmp/claude-0/s/421441576544/scratchpad/rvp/ordered-ingest/find/p1.patch
+    (tests/power.rs). Either the guide and the Explicit doc say it, or a full disk is answered with the run left open
+    and its commits still held.
+  In main too: no
+  Second reader: confirmed. The documents are false for the default held run, on a tmpfs filled for real. Proved at
+    HEAD with v4.patch `vv14_the_guides_recipe` in 12 of 12 shapes (runs of 1, 3, 7 and 11 MiB; 100, 500 and 30,000
+    keys a commit). After 0 to 138 more commits taken on the full disk, the first refusal is already Kept(28). Once
+    there is room, every commit, the `sync` and the `flush` still answer Kept(28). v1.patch
+    `vv5_an_ordered_load_on_a_full_disk` says the same 24 of 24. docs/rust.md ('When the disk is full', 'A commit's
+    own write') says the commit answers `Io` and that, with room, the store goes on without being reopened. Path:
+    `commit_run_batch` needs a piece written and is refused; `run_commit_failed` -> `unwrite_run_batch` begins with
+    `d.w.write_out()` of the EARLIER held commits; that is refused too, and `keep(KEPT_RUN)` follows at write.rs:2930.
+    The code's side is intended: tests/durable.rs:3348
+    `a_held_runs_batch_whose_commits_before_it_cannot_be_written_is_kept` asserts the Kept. So the guide and
+    `SyncPolicy`'s words are what disagree. No committed key was missing at any reopen. Main and the arm off: the
+    first answer is always `Io`. The recipe can fail there as well, but only through the closed run's own segment
+    being refused (8 of 12 at a 3 MiB run, 0 of 12 at 11.5 MiB), which the guide's second bullet covers.
+  Cure named: Either say it (a guide bullet, `SyncPolicy::Explicit`'s doc and the changelog: a load in key order under
+    `Explicit` that meets a full disk keeps the failure, and the store must be opened again), or make the recipe true:
+    when the earlier commits' `write_out` is refused and no sync was lost, drop only the failing batch, keep the
+    earlier commits in the table and owed, leave the run open for no write, answer the plain `Io`, and make the run's
+    writer again once they are on the file. I tried the second (RV_FIX6, `owe_run_tail` in v4.patch): all 12 shapes
+    answer Io while the disk is full and Ok with room, with contents exact for the writer, a Dirty handle and after a
+    reopen. It is a prototype and was not run against the repository's suite; tests/durable.rs:3348 would have to
+    change with it.
+
+[helper-for-every-held-run] A held run starts its supdb-helper thread at any length, where sync_ahead's public doc
+  says that a short file starts none and a run starts it at four mebibytes
+  Where: src/db/segment_writer.rs:681-686 (landed: `self.written < self.helped_from() && !writes`), 413-415
+    (stream_flush), 430-442 (left_behind); docs at 5457-5469 (sync_ahead) and 1239-1244 (RUN_STOCKS_FROM: 'A shorter
+    run starts no thread')
+  Why: landed() skips the length test for a run whose pieces the helper writes, and it is also reached from every
+    stream_flush: so the first sync of a ten-key run, its close or its drop spawns the thread, and a longer run has it
+    from its first 2 MiB piece. The public doc says 'A file that ends shorter is synced whole at its close, with no
+    thread started for it' and 'starts the thread at four mebibytes, or half of this where that is less'.
+  Scenario: SyncPolicy::Explicit, more than one processor: put 10 keys in order, commit, sync. A thread is started for
+    a run of about a kilobyte; the same at every later run, however short.
+  Evidence: Ran it: after the first sync of a 10-key run a helper exists; with held_runs_whole off none does. Cost of
+    a round of one key committed and synced: 175, 165, 153, 158 us on against 164, 120, 137, 155 off; of 100 keys 265
+    against 255 on average. One sitting, so the cost is not resolved.
+  To prove it: db::streaming_writes::rv_f1_a_short_runs_sync_starts_a_thread in
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/ordered-ingest/find/t2.patch. Either the two comments say it, or
+    landed() is not asked for a helper at a flush of everything.
+  In main too: no
+  Second reader: confirmed. `landed` (src/db/segment_writer.rs ~667-802) skips the thread only where `self.written <
+    self.helped_from() && !writes`, and `writes` is `self.behind > 0 && self.stream_base.is_some()` (683). That is
+    true for any held run once a `write_out` lands, whatever its length. `SegmentOptions::sync_ahead`'s public doc
+    (5457-5469) says a file that ends shorter has 'no thread started for it' and that an ordered run 'starts the
+    thread at four mebibytes, or half of this where that is less'. Checked with strace over v1.patch
+    `vv6_what_short_runs_cost`: three runs of ten keys each start three `supdb-helper` threads with `held_runs_whole`
+    on, and none with it off. The price is not resolved: 181 against 140 microseconds a round, medians of 3 rounds on
+    a loaded machine.
+  Cure named: In `landed`, start the thread for `writes` only when a whole piece is being asked of it, not when
+    `stream_flush` puts a short tail out. Or correct `sync_ahead`'s doc.
+
+[more-held-than-wal-hold-bytes] A kill can lose more than Options::wal_hold_bytes of an ordered load, which the
+  changelog gives as the most
+  Where: CHANGELOG.md:93-97; docs/design.md:252-256; src/db/options.rs:1828-1831; src/db/segment_writer.rs:430-457
+    (the bound is on whole pieces asked for) with src/db/bounds.rs:91-96 (segment.write_piece up to 64 MiB);
+    src/db/write.rs:3675-3687; src/db/modes.rs:229-232
+  Why: (a) What waits is bounded by wal_hold_bytes only for pieces already whole. A SegmentOptions::write_piece above
+    it holds up to a whole piece in the process. (b) A run begun behind frames the log still holds stands or falls
+    with them: a kill that takes the held frames takes the whole run, its written pieces too. Side note: modes.rs says
+    that wal_hold_bytes 'bounds nothing here' under Unlogged, where it both decides whether runs are held (at least 4
+    MiB) and is where a commit waits for the helper.
+  Scenario: (a) wal_hold_bytes 4 MiB, segment.write_piece 16 MiB, Explicit: load 100,000 keys in order, 10.8 MB,
+    commit, kill. (b) wal_hold_bytes 4 MiB: scattered commits still held in the log behind a seal whose sync waits,
+    then an ordered run of 11.6 MB, kill.
+  Evidence: Ran both. (a) The most held was 11,604,800 bytes against a hold of 4,194,304, and 0 of 100,000 keys stood
+    after the kill. (b) 151,995 bytes of frames held, the run with 10,485,760 bytes written and 1,123,328 held: 0 of
+    101,000 keys stood, with held_runs_whole on and off, so main does route (b) too. What is left is a whole prefix in
+    every case.
+  To prove it: db::streaming_writes::rv_f5_more_is_held_than_the_hold and rv_f5_a_run_behind_held_frames in
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/ordered-ingest/find/t2.patch.
+  In main too: unknown
+  Second reader: confirmed. Only under non-default options. v1.patch
+    `db::tests::streaming_writes::vv7_what_is_held_beside_the_hold` at HEAD, as (`wal_hold_bytes`,
+    `segment.write_piece`) -> most held: - 4 MiB, 1 MiB -> 3,319,952 bytes - 4 MiB, 4 MiB -> 4,190,312 bytes - 4 MiB,
+    16 MiB -> 16,768,936 bytes, where a killed process kept 0 of 144,500 keys (15.6 MB of records) - 8 MiB, 32 MiB ->
+    17,407,200 bytes The bound counts whole pieces asked for (segment_writer.rs 430-457), while a piece may be as long
+    as `write_piece` (to 64 MiB) and `commit_run_batch` only asks for `wal_hold_bytes >= 2 * HELD_RUN_PIECE` (write.rs
+    3675-3687). False sentences: CHANGELOG.md 126-130 ('whole commits from the end, at most `Options::wal_hold_bytes`
+    of them'), docs/design.md:254 and `held_runs_whole`'s doc in src/db/options.rs. The defaults keep the bound. A run
+    that follows held log frames can also be lost whole with those frames. `SyncPolicy::Explicit`'s doc already says
+    so ('it stands or falls with the frames before it') and it happens with the arm off as well, so that half is not a
+    defect.
+  Cure named: Ask for `wal_hold_bytes >= 2 * max(HELD_RUN_PIECE, segment.write_piece)` where `whole` is decided
+    (write.rs 3675), or cap a held run's piece at half of `wal_hold_bytes`, or word the three sentences for it.
+  In main too, by the second reader: no
+
+[one-file-store-holds-too] held_runs_whole's doc says that a run in a store of one file is not held; it is
+  Where: src/db/options.rs:1836-1839 ('nor one in a store of one file'); src/db/write.rs:3675-3687 (no test of
+    one_file); src/db/segment_writer.rs:6225-6236 (set_behind: 'in a store of one file too')
+  Why: The condition that decides `whole` does not ask for one_file, and set_behind's own comment says that a one-file
+    store's runs are held too. So a kill of a one-file store under Explicit loses its last unsynced ordered commits as
+    a store of a directory does. The option is doc(hidden), so few callers read the sentence.
+  Scenario: Options { one_file: true, sync: Explicit, ..default }, more than one processor: put 100 keys in order,
+    commit, kill: none of them stands.
+  Evidence: Ran it: after one commit of 100 keys in a one-file store, bytes written to the run's file 4,288 (its head
+    alone) and bytes held 11,624, the same as in a store of a directory.
+  To prove it: db::streaming_writes::rv_f4_one_file_holds_too in
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/ordered-ingest/find/t2.patch.
+  In main too: no
+  Second reader: confirmed. The doc of `Options::held_runs_whole` (src/db/options.rs ~1822-1843, a `doc(hidden)`
+    option) says a run 'in a store of one file' is not held. `commit_run_batch`'s `whole` (write.rs 3675-3687) never
+    tests `one_file`, and `set_behind` (segment_writer.rs 6229) says 'in a store of one file too'. v1.patch
+    `db::tests::streaming_writes::vv8_a_run_in_a_store_of_one_file` at HEAD finds 4,288 bytes written and 11,624 held
+    in such a store. On one processor 0 are held, as documented. The behaviour itself is sound; only the sentence is
+    wrong.
+  Cure named: Take 'nor one in a store of one file' out of the option's doc, or add `&& !one_file` to `whole` if it
+    was meant.
+
+[forked-childs-put-writes-parents-file] A put in a forked child that ends a held run writes the run's tail into the
+  parent's file, or hangs on a helper that is not there
+  Where: src/db/write.rs:1935 (leave_direct calls run_tail_out with no question of the fork);
+    src/db/segment_writer.rs:430-477 (take_in waits for pieces asked of the parent's thread); src/db/forked.rs:1-12
+    ('nothing of the store reaches its files from there')
+  Why: leave_direct's new first step writes the held commits. In a child the writer's descriptor is the parent's open
+    file, and a piece asked for and not yet written is waited for on a condition variable that only the parent's
+    thread signals. The guide forbids every call in the child but the ones that promise durability and the drop, so
+    this is a caller's misuse; the module's own header says the file is not reached all the same. The bytes are the
+    same ones at the same place, so the parent's file is not harmed.
+  Scenario: Explicit, an open held run, fork; in the child put a key below the store's greatest. With a piece
+    outstanding the child hangs; with none the parent's file grows by the run's tail.
+  Evidence: Ran both: the child was killed by its alarm (status 14) with pieces outstanding; with none the parent's
+    file went from 4,194,304 to 5,284,472 bytes.
+  To prove it: rv_f3_a_childs_write_that_ends_a_run in
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/ordered-ingest/find/t2.patch. A question of `forked.here()` ahead of
+    run_tail_out would settle it.
+  In main too: no
+  Second reader: refuted. Not a defect against a public promise. docs/rust.md's fork section ends 'Nothing else of it,
+    a read included, is to be called there', so a `put` in the child is outside the contract. The mechanism is real
+    (v1.patch `db::tests::threading::vv9_a_childs_write_that_ends_a_run`): a child's out-of-order `put` grew the
+    parent's file from 4,194,304 to 5,284,472 bytes, or hung to its alarm where the parent's helper was held back. The
+    bytes it wrote are the parent's own committed records at their own positions, so nothing of the parent's is
+    damaged. Only the private module comment of src/db/forked.rs ('nothing of the store reaches its files from there')
+    is inexact. With `held_runs_whole` off the file is unchanged.
+  Cure named: None needed. An early return in `run_tail_out` for a child would make the private comment true.
+
+[held-run-tests-missing] No test refuses a held run a write at a rollback, seals under a stated memory after a loose
+  run, drops in a child a store with one, keeps a disk full under one, or cuts power under a helper's 2 MiB piece
+  Where: tests/fuzz.rs:2394-2475 (drop_batch rolls back with no refusal armed); tests/db.rs:31314-31387 (rolls back
+    with none refused); src/db/tests/platform_reading.rs:1747 (hashed tables alone); src/db/tests/threading.rs:47-255
+    (no loose run's table); tests/power.rs (the tests that fill whole pieces run under EveryN(u32::MAX); the ones
+    under Explicit are short)
+  Why: Each of the first five findings is a shape that no test of the repository takes, and the helper's piece writes
+    are never met by a power cut there.
+  Scenario: The repository's tests pass with every fault above in place.
+  Evidence: Read the tests that name fail_next_run_write, held_runs_whole, forked_beside_held_locks and landed_let_go,
+    and the Explicit and Unlogged uses in tests/power.rs. My own random power-cut stress of held runs found no fault
+    (see covered), so for that part only the test is missing.
+  To prove it: The stresses to take over, if wanted: rv_held_runs_cut_and_killed, rv_each_write_cut_and_killed and
+    rv_faulted_each_write in /tmp/claude-0/s/421441576544/scratchpad/rvp/ordered-ingest/find/p4.patch (tests/power.rs;
+    env RV_SEED, RV_SEEDS). Run 30 to 40 seeds a process, since a crashed store stays mapped.
+  In main too: no
+  Second reader: confirmed. The tests I wrote for findings 1 to 4 and for the new one fail at HEAD, and no test in the
+    repository takes their state. tests/durable.rs `a_held_runs_commits_refused_by_the_device_are_put_back` (3298)
+    refuses one write with no in-order batch staged. src/db/tests/threading.rs:387
+    `a_forked_childs_store_waits_for_no_piece_of_a_run` has no landed loose run. Nothing seals under a stated memory
+    behind a loose run, and nothing keeps a disk full under a held run. I did not find the power-cut gap to hide a
+    fault: 192 cuts on a real ext4 image all held (see second_look).
+  Cure named: Take in `vv1_*`, `vv10`, `vv12` and `vv14` (v4.patch, tests/vv3.rs; these need a small tmpfs, or the
+    write seam armed for every write until disarmed) and `vv2_*` and `vv4_*` (v1.patch), each with its fix. Run line
+    for v4: `rvrun.sh /tmp/claude-0/s/421441576544/scratchpad/rvp/ordered-ingest/verify/v4.patch 600 unshare -m
+    --propagation private cargo test --profile checked --features cipher --test vv3 -- --exact NAME --nocapture`. Both
+    patches also hold the switches RV_FIX1, RV_FIX4, RV_FIX5 and RV_FIX6, read from the environment, which are to be
+    left out.
+
+FOUND BY THE SECOND READER
+
+[seal-tail-refused-then-commit-kept-in-silence] On a full disk, a held ordered load's commit answers a plain `Io`
+  while the store has silently kept the failure and left a cut table open to writes, so the guide's own recipe leads
+  into undefined behaviour and `Kept`
+  Where: src/db/write.rs:2762-2764 (the seal's failure is owed), 4080 (`close_direct_under` -> `run_tail_out()?`),
+    2603 (`take_maint_err`), 2808 (`refuse_for_maint`), 2868-2871 (`fail_staged`: `let _ = self.drop_staged(); e`),
+    3441-3443 (`drop_staged_run`'s failing arm: `keep_lost`, table left open); second route 1935-1938 (`leave_direct`:
+    `run_tail_out` refused -> `refuse_write`), 2600 and 2792 (`refuse_commit`). Docs: src/db/write.rs 2570-2577
+    (`commit`: answered 'By the next `commit`, once'), docs/rust.md 417-441 ('When the disk is full')
+  Why: A tail of held commits that the device refuses is first owed as a one-time `Io`. But the commit that answers it
+    must also drop its own staged in-order batch. That goes through `drop_staged_run`, which asks the full disk for
+    the same tail again, is refused again, and keeps the failure for good. `fail_staged` and `refuse_commit` throw
+    that answer away with `let _ =` and return the first `Io`. So the caller hears the one error whose documented
+    meaning is 'stage it again once there is room', while `Db::lost` is set and the run is still open for in-order
+    writes over a table that was cut. This needs no `rollback` and no `Dirty` handle from the caller, so it is a much
+    easier way into finding held-run-rollback-leaves-cut-table-open than the one first reported.
+  Scenario: Options: `SyncPolicy::Explicit`, everything else default (a small `seal_bytes` only makes it quicker),
+    more than one processor, store in the clear. Seal route: 1. Load in key order until the run is one commit short of
+    its seal threshold, so 1 to 2 MiB of commits are held in the table. 2. The disk fills. 3. Commit N, in order,
+    answers Ok. Its seal calls `close_direct_under`, `run_tail_out` is refused with ENOSPC, and the failure is owed.
+    4. Stage the next in-order batch and commit: `take_maint_err` -> `refuse_for_maint` -> `fail_staged` ->
+    `drop_staged_run` cuts the table, is refused again, keeps the failure. The answer is `Io` (28), not `Kept`. 5.
+    Make room and do what the guide says, staging a batch and committing. A batch of greater keys is written into the
+    cut table: a panic `memtable: a write into a run that was cut` in a build with debug assertions; in a release
+    build records overwritten under readers, then `Kept`. The same batch again answers `Kept` for good. Out-of-order
+    route: with commits held and an in-order write staged, a `put` below the greatest key on the full disk makes
+    `leave_direct`'s `run_tail_out` fail into `pending_err`. The commit answers `Io` (28), with the same aftermath.
+  Evidence: Run at HEAD on a tmpfs filled for real, with no seam: - vv10, seal, held: 'on the full disk Ok, then Io
+    (28); with room the next batch PANIC memtable: a write into a run that was cut left 29200 right 29300, a sync Kept
+    (28)'. - vv10, out of order, held: 'Io (28); with room PANIC (25200 / 25300), a sync Kept (28)'. - With the debug
+    assertion off: Io (28), then Kept (28) from the next batch on, room or not. -
+    vv1_a_seal_then_a_commit_on_a_full_disk: the same batch staged again with room answers Kept (28); with
+    `held_runs_whole` off it answers Ok. - On one processor, where nothing is held, the seal and out-of-order routes
+    go on with room. - What a cut table then gives readers is measured under held-run-rollback-leaves-cut-table-open.
+    Fix tried: RV_FIX5 (owe the tail again instead of keeping it, run left open for no write) passes vv12 in all six
+    shapes: Io while full, Ok with room, contents exact for the writer, a handle and after a reopen. RV_FIX5 and
+    RV_FIX6 together pass the vv1 read tests, vv12, vv14 and every held line of vv10, with room made at once or after
+    a second. Neither was run against the repository's own suite.
+  To prove it: v4.patch: `rvrun.sh /tmp/claude-0/s/421441576544/scratchpad/rvp/ordered-ingest/verify/v4.patch 600
+    unshare -m --propagation private cargo test --profile checked --features cipher --test vv3 -- --exact
+    vv10_what_follows_a_full_disk --nocapture`, and the same with `vv12_a_refused_tail_is_owed`. `RV_RELEASE=1` turns
+    the debug assertion off and `RV_FIX5=1` tries the fix. v1.patch
+    `db::tests::streaming_writes::vv1_a_seal_then_a_commit_on_a_full_disk` shows the same-keys form. Read the lines
+    with `whole true`. The `whole false` lines of vv10 also fail at times, but by a closed run's segment being
+    refused, which the guide's second bullet covers.
+  In main too: no
+
+COVERED BY THE FIRST READER
+
+- The hand-over of a piece (asked, landed, wrote): the writer stores `asked` with Release after the bytes are laid,
+  the helper reads it with Acquire; what it wrote is published under the mutex the writer waits on; an ask precedes
+  the unpark; a start in the middle of a piece after a sync is written to the next piece edge.
+- sync, write_out and the close wait for every piece asked for, write the rest on the writer's own description, which
+  is open from the file's making, fdatasync that one and merge the helper's stored error (synced_all): a sync that
+  answers Ok covers every byte, whichever thread wrote it.
+- The run's name: one directory barrier behind the first sync that acknowledges a commit (sync_run); a marker names a
+  sync only from AlignedWriter::synced, which moves at a returned sync alone.
+- Loose runs: synced through a watch description opened as the file was made, plus the helper's word; a landing's
+  retirement is taken before the sync asks.
+- A helper refused a write, ended by a panic, never started, or with /proc missing: Ended and `refused` wake the
+  writer, which writes on from `landed`; no hang in any order; a stop leaves pieces unwritten that nobody waits for.
+- A failed commit: let_go_past(kept_to), write_out, retire, cut_run(n), resume_run; pieces that already hold the
+  failed batch's bytes are cut off behind a sync; mark_stream asks for pieces last.
+- A failed commit under Atomicity::Write: nothing is taken back, the failure is kept and the run takes no more writes,
+  as the mode's doc says.
+- A refused write at sync, seal, leave_direct and the seal at the threshold: the bytes stay owed, the run is
+  untouched, and the error is answered or is the next commit's; leave_direct writes the tail before it cuts anything.
+- share() over a held run: a refused tail is the next commit's, a handle's put answers false meanwhile and does not
+  hang, and a retry closes the run; the shared table made and dropped before a refused tail only drops forms.
+- The table's blocks are given up only below the lesser of mapped and taken, the map's length is published first, and
+  the helper reads only above `landed`: no read of a block given away.
+- Db's drop writes the run's tail ahead of the log's held frames; Db::crash gives back the helper, the file, the watch
+  and the loose runs (my stress had to run in short processes, since a crashed store stays mapped by design).
+- Replay: no page is made ahead in the file at HEAD (702efb6e3 undid it), so nothing zeroed stands for data or for an
+  end; a torn piece reads as the end; a run past the history's end is emptied behind an fdatasync, unlinked and the
+  directory synced; open.rs changes nothing of it.
+- start_writeback uses SYNC_FILE_RANGE_WRITE alone and is no durability claim; written_back reads the error or falls
+  back to an fdatasync.
+- Shapes: a run of one key, empty values, values up to 4 MiB with inline_bytes raised, the empty key (never in a run),
+  two runs, a rollback in a run with no refusal, a run that stops being ordered, one processor and a cipher (both not
+  held), a store of one file, a hold under 4 MiB (not held): read, and all but the processor and the cipher also in
+  the random stress.
+- drains, hand_tail and checkpoint: a run is handed only after sync_run or run_tail_out; the checkpoint flushes first;
+  flush_drain notes its run loose when it fails.
+- A seal of a hashed table rotates no log outside the testing feature, and Unlogged has no frames to rotate by size:
+  so nothing but a sync, a flush or another run's close lets a loose run go there.
+- blocks.rs (alloc_led, LEAD) and memtable's index_ahead serve shared and hashed tables alone and are in no path of a
+  run.
+- The calls documented for a forked child (commit, sync, flush, seal, settle, close) answer before they reach the
+  helper's wait; the drop is the second finding.
+- Random live stress (Explicit and Unlogged, one file or not, seal sizes, map sizes, budgets, pieces, refusals on both
+  threads, scans, snapshots, rollbacks, drops, kills), 2,000 seeds, the last two groups alone 60,000 helper pieces,
+  6.5 million scans and 1,400 injected errors: no fault.
+- Random power-cut and kill stress of held runs with writeback errors, failed fdatasyncs and refused writes: seeds
+  1-199, 1000-1039, 2000-2959 and 5000-5999, the last group alone 1,064 commits past a piece, 1,028 faults and 3,024
+  cuts: every reopen a whole prefix at or past the last acknowledged sync.
+- The same with the writer loading in order beside two handles that write (Atomicity::Write, Unlogged): 610 seeds, 4.1
+  million handle writes, 1,125 cuts: what stands is every write returned by some moment and none begun after it, no
+  fault.
+- The same with the device refusing the run's file (writes, syncs, writebacks; once, a few times, or for good): 1,612
+  seeds, 6.7 million handle writes, 3,061 cuts, 11,312 errors of which 10,934 Kept: every write that returned was read
+  on after the error, and every reopen kept the moment: no fault.
+
+NOT COVERED BY THE FIRST READER
+
+- macOS: a helper on a duplicated descriptor and what a writeback error is told to there; read, not run.
+- Real device errors: only injected ones, a tmpfs filled for real, and the repository's power-cut layer.
+- The peak memory of an ordered load and then scattered writes under a real control group limit with the landed run's
+  table kept: read only (the room for later tables does not count it), not measured.
+- The cost of the helper started for short runs, and the speed of held against unheld loads: one sitting beside other
+  work on the machine, not resolved.
+
+THE SECOND READER'S OWN LOOK
+
+- Real device errors (first reader's gap b): ext4 on a loop device over a tmpfs that fills, one page a request, 245
+  runs (200 held, 45 with the arm off). Failures were answered at a commit or sync and then Kept; no acknowledged sync
+  lost, no wrong record, no hang. The 3 runs that did not reopen (2 held, 1 off) were ext4's own damage (LOCK reads
+  EBADMSG, e2fsck exit 4). Sound.
+- Power cuts on a real ext4 image (a copy of the image taken under a stopped writer): 12 of 12, then 180 of 180 over
+  six shapes (held alone, mixed with scattered writes, syncs every 11 to 1000 commits, small and default seals) kept
+  every acknowledged sync; 75 kept more than was acknowledged. Sound.
+- Peak memory in a control group (gap c): 600,000 ordered keys then 600,000 scattered writes at 512, 256, 192 and 144
+  MiB, 3 rounds each below 512: no kill in either arm; peak at 512 MiB 424 MiB held against 417 off. 4,274,000 keys
+  under 2 GiB: 45,316 KiB anonymous at the most against 42,100. Nothing beyond findings 3 and 4.
+- macOS (gap a), read and not run: `SegmentFile::reopen` is a duplicate of the descriptor there, `back` is 0, and
+  every write on both sides is positioned, so the shared offset is not used. A writeback error told once to a shared
+  description is main's state too. Nothing new found; still unproved by a run.
+- Cost of a helper for short runs (gap d): 181 against 140 microseconds a round, medians of 3 on a loaded machine.
+  Unresolved.
+- The covered list called a full disk's routes sound too quickly: a refused tail at the seal and at an out-of-order
+  write leads to the new finding. Reported and proved.
+- The fork promise without a seam: 3 children hung within the first 400 forks of a store at work, against none with
+  the arm off. It is a real race, not only a seam's (finding 2).
+- An end on a full disk: dropping the `Db` loses the held tail without a word (36,000 of 45,500 keys reopen, where the
+  arm off kept all 45,500); `close` answers Io (28) for it; a `sync` refused and then made again with room keeps
+  everything. Within `Explicit`'s promise, which is nothing before a sync. Not a finding, though the guide could say
+  that only `close` tells.
+- Hand-over between the writer and the helper (asked, landed, refused and wrote words, and the wake-ups), by reading:
+  no lost wake and no piece written twice or skipped; a refused spawn or reopen leaves the writer writing its own
+  pieces. Sound.
+- Refused writeback and blocks given up: `file_taken` (segment_writer.rs 1862-1876) reads the extent before the error
+  and counts nothing behind one, and the helper has an open of its own on Linux, so an error reaches both syncers.
+  Sound.
+- One processor: nothing is held and the main-shaped path runs; the seal, out-of-order and rollback routes of the
+  full-disk tests go on with room there. Sound as documented.
+- A first batch of 2 MiB or more whose `grow_run_map` is refused: `empty_run` may cut the file while the helper still
+  writes a piece; the file is unlinked afterwards, and a file with a hole at its head is a state a power cut can leave
+  anyway. By reading only: no hazard found.
+- wal.rs, db_log.rs, open.rs (a run's replay), bytes.rs and blocks.rs read for the held run: no further hazard beyond
+  the loose run's helper word.
+- Limits of this check: whether main has a fault is from reading main's source beside HEAD and from HEAD with
+  `held_runs_whole` off; main itself was not built and run.

@@ -1,0 +1,606 @@
+THE MODES, AND THE OPEN: two readers, January 1
+Line numbers and "HEAD" are of the tree before the repairs (src/ of 7762c564f). Paths under the first session's scratch
+folder are gone; of the programs there, handover/tests/ has the ones of general use.
+
+FOUND
+
+[F5-put-if-loses-an-update] Db::put_if under Atomicity::Write is not atomic beside handles: two conditional puts over
+  one value are both answered as made, and one update is lost
+  Where: src/db/write.rs:2288-2307 (write_if: the check at 2293, the write at 2297), 2147-2158 put_pinned, 2123-2145
+    put_asked (2134 share_look publishes the shared table, 2143 writes unconditionally), 2312-2349 write_shared_own_if
+    (2319-2320 falls back to write_if once its seal made the next table the writer's own); src/db/flush.rs:335-377
+    share_look, 413-430 share, 2811 set_mem. Promises broken: src/db/write.rs:2241-2248, docs/rust.md:484-490,
+    docs/design.md:96-98
+  Why: With the writer's own table live, write_if reads the key's newest value (holds_newest, 2293) and then puts, on
+    the comment 'nothing else writes the store between this read and the stage below' (2291-2292). For a key at or
+    below the store's greatest, over an empty own table, the put goes put_pinned -> put_asked -> share_look -> share,
+    which publishes a shared table (flush.rs 422-425). From that publish on any handle may write the key. put_asked
+    then calls write_shared_own(key, Put(value)) (2143), which writes whatever the key now holds, and write_if answers
+    Ok(true). A handle's put_if, put, append, delete or rmw landing between the publish and line 2143 is overwritten
+    unseen.
+  Scenario: Options { sync: Unlogged, atomicity: Write, ..default }. (1) Load 400 keys, commit, flush. (2) Db::put of
+    a key, commit, flush, and further commits until the live table is the writer's own and empty. (3) Thread H loops
+    reader.put_if(key, Some(cur), b"h..") while it is answered Full. (4) The Db calls put_if(key, Some(cur), b"d.."):
+    check passes at 2293; share() publishes the shared table; H's put_if is answered Applied; line 2143 writes d over
+    h; the Db is answered Ok(true). Both were told they replaced the same value and H's update is gone. Two
+    inserts-if-absent (expect None) of a key below the greatest meet the same window. delete_if and appends install no
+    table and are right.
+  Evidence: Ran both. zz_race: 164 of 637 rounds had both told they were made. zz_count: 4 of 14 seeds failed; one
+    store lost 4,411 of 278,787 raises and a counter read backwards by 4,143. Over the trial fix: 0 of 725 rounds and
+    0 of 13 seeds.
+  To prove it: rvrun.sh /tmp/claude-0/s/421441576544/scratchpad/rvp/modes-and-open/find/zz19.patch 400 cargo test
+    --profile checked --features cipher --test zz_race -- --nocapture (fails at about round 19). Counters raised by
+    put_if from the Db and from handles: zz20.patch, --test zz_count. With the trial fix (fix2.patch; zz21.patch is
+    fix and tests) both pass. The fix takes the shared table before the read: in write_if, for a Put of a key <=
+    max_key where puts_share and put_asks hold, leave an open run, set share_puts[0], call share_look()? over an empty
+    table and, if the table is now shared, return write_shared_own_if.
+  In main too: no
+  Second reader: confirmed. Proved with the window held open. zv2.patch sleeps 300 ms in put_asked between
+    share_look's publish (src/db/write.rs:2134) and the write (2143) when ZV_WIDE is set. Test
+    f5_two_conditional_puts_over_one_value: one value `cur`, a Db put_if and a handle's put_if on another thread,
+    default options with Unlogged and Write. Output: 'told it was made: the Db true, the handle true; the key reads
+    ["db"]', failing at its own assertion 'both were told they replaced `cur`, and the handle's value is gone'. With
+    the trial fix (ZV_FIX5=1, same sleep) it passes: 'the Db false, the handle true; the key reads ["handle"]'. Output
+    in /tmp/claude-0/s/421441576544/scratchpad/rvp/modes-and-open/verify/zv2.out. Run: rvrun.sh zv2.patch 595 env
+    ZV_WIDE=1 cargo test --profile checked --features cipher --test zv -- f5_ --nocapture. By reading, only the Db's
+    put_if of a key at or below the greatest, over an empty table of the writer's own, has the window: delete never
+    asks for a shared table, and hand_tail and leave_direct give no second way in. Main has no table shared on demand
+    by puts (no puts_share).
+  Cure named: In write_if, for a Put where puts_share and put_asks hold and key <= max_key, take the shared table
+    before the read: leave an open run, set share_puts[0], over an empty table call share_look()?, and if the table is
+    now shared return write_shared_own_if(key, expect, w). Tried as ZV_FIX5 and passes.
+
+[F1-writes-dropped-in-silence] Under Atomicity::Write the Db's own valid writes are dropped while an earlier,
+  unrelated failure waits to be answered, in the worst case with no error from any call; put_if and delete_if answer
+  Ok(true) for a write not made
+  Where: src/db/write.rs:2134-2139 (put_asked), 2461-2471 (write_shared_own), 2296-2306 (write_if answers true),
+    3126-3146 (rollback answers Ok for a size refusal); src/db/flush.rs:133-143 (seal_live answers the waiting failure
+    and seals nothing). Promises broken: src/db/write.rs:2593-2597 ('its Err drops no write ... behind which every
+    write the store took stands'), src/db/modes.rs Atomicity::Write ('a commit that answers Err drops no write the
+    store took'), docs/rust.md:433-437 ('where its writes stand')
+  Why: A failure answered once waits in pending_err (a key or value refused for its size, a block refused) or
+    maint_err (a merge that met a damaged segment). A write of the Db's that needs a seal first, because its own table
+    is empty and a shared one is to be installed (put_asked) or because the shared table is full or closed by a
+    snapshot or scan (write_shared_own), calls seal_live, which takes the waiting failure as its own answer and seals
+    nothing. The error goes back to pending_err and the write returns unmade, though put, append and delete answer
+    nothing. Every such write until the next commit goes the same way. The next commit's Err names only the earlier
+    failure, so the caller cannot tell which writes were lost, and staging again doubles the appends that did stand.
+    Where the waiting failure is a size refusal, rollback() takes it and answers Ok, so nothing is ever reported.
+  Scenario: Options { sync: Unlogged, atomicity: Write, ..default }. Append key00000..key00399, commit, flush. Three
+    times put(key00001), commit (installs the shared table). let r = db.reader(); r.snapshot(); r.release() (closes
+    that table). db.append(&vec![b'x'; 65536], b"v") (too long, waits in pending_err). db.put(b"key00003", b"second").
+    rollback() -> Ok, commit() -> Ok, sync() -> Ok. key00003 still reads 'loaded'. The same with append and delete in
+    place of the put. With put_if(key3, Some("loaded"), "second") in its place the answer is Ok(true) and the value is
+    unchanged.
+  Evidence: Ran all four tests; outputs in zz4.out, zz14.out, zz1.out and zz2.out beside the patches.
+  To prove it: rvrun.sh .../find/zz4.patch 300 cargo test --profile checked --features cipher --test zz_fault --
+    c_a_write_lost --nocapture prints Ok for all three calls and key00003 ["loaded"]. zz13.patch --test zz_cas: put_if
+    and delete_if answered Ok(true) behind a size refusal, behind a merge's failure, and over a run a full disk keeps
+    open. zz1.patch p1 to p3 and zz2.patch q3: the same with commit answering the Err. Fix idea: under Write make the
+    seal and the write regardless of a failure that waits, and leave that failure waiting for its commit.
+  In main too: no
+  Second reader: confirmed. Three small tests fail at the reviewed tree, each at its own assertion (zv1.out, zv2.out).
+    f1a: after an append of a 65,536-byte key waits, put_if(k1, Some(old), new) answers Ok(true); k1 reads ["old"]
+    then and after two commits (Err(Refused) naming only the long key, then Ok). f1b: a snapshot has closed the shared
+    table and the same refusal waits; put(k003) is dropped, and rollback, commit, sync and commit all answer Ok(())
+    while k003 reads ["old"]. f1c: behind a merge's waiting failure (put_segment_work_err) put_if answers Ok(true) and
+    the put after it says nothing; both keys still read ["old"] after Err(Damaged), Err(Damaged), Ok. With the trial
+    fix (ZV_FIX1=1) all three pass and the waiting failure is still answered by the next commit. f1a and f1b also fail
+    over zv1.patch, which changes no source. I proved put and put_if; delete_if I took from the first reader's zz13
+    run. Main has the same early return in write_shared_own, reachable only with hidden options.
+  Cure named: In put_asked (src/db/write.rs:2134-2139) and write_shared_own (2461-2471) under Atomicity::Write: take
+    the waiting failure aside, make the seal and the write, then put the failure back for the commit to answer. Tried
+    as ZV_FIX1.
+
+[F4-cut-run-left-live] Dropping a batch of an ordered run on a full disk under Explicit or Unlogged leaves the cut
+  table live and open: the next append writes over bytes readers hold, and the Db's own scans hand over records that
+  never were
+  Where: src/db/write.rs:3435-3443 (drop_staged_run cuts the table, then returns when close_direct_with_room fails,
+    without run_takes_no_write or forget_cut_entries and with max_key still the dropped batch's), 4066-4080
+    (run_tail_out()? is what fails), 1935 (leave_direct, the same refusal), 3381 run_takes_no_write;
+    src/db/memtable.rs:6737 truncate_entries, 6769-6772 the debug assertion 'a write into a run that was cut'
+  Why: Under a policy synced by hand a run's committed records wait in its table. drop_staged_run first cuts the table
+    to the last commit (3437), then closes the run, which must write those records out (4080). On a full disk that
+    write is refused, so the function keeps the failure and returns while the cut table stays live and open. Writes
+    are still taken after a kept failure, so the next append above the greatest key is laid into the cut table, over
+    entries and stream bytes that a read under Isolation::Dirty, or the Db's own scan state, still refers to. The
+    neighbouring branch for a store already lost (3409-3416) does the two calls this path leaves out.
+  Scenario: Options { sync: Explicit (or Unlogged), ..default }, more than one processor. append key1, commit. append
+    key2, key3; the Db scans. The disk fills. rollback() -> Err(Kept). append key5, key6. In a build with debug
+    assertions: panic at memtable.rs:6769. In a release: a scan of the Db answers ["key1=one","key2=new
+    five","key3=new six"], dropped keys with other records' values. A slice a Dirty scan was holding changed from
+    'staged value of key2' to other bytes under safe code, and that scan went on to hand over a key3 that never was.
+    Also reached by commit after a refused write with something staged in the run, and through leave_direct's refusal
+    followed by a commit.
+  Evidence: Found by a fuzz of refusals over a full disk (8 of 7,013 seeds, all this assertion), then reduced. With
+    the fix, 6,089 seeds of the wider fuzz with faults failed none.
+  To prove it: rvrun.sh .../find/zz7.patch 300 cargo test --profile checked --features cipher --test zz_cut --
+    --nocapture (panics under Explicit and Unlogged, not under Always or EveryN). Release behaviour, with the
+    assertion taken out by the patch: zz15.patch --test zz_scan and zz12.patch --test zz_cut. Trial fix fix.patch: on
+    that failure call run_takes_no_write() after keep_lost; zz18.patch is the fix with the tests.
+  In main too: no
+  Second reader: confirmed. f4_an_append_behind_a_rollback_on_a_full_disk: one committed record, one staged, disk
+    full, rollback, one more append. Under Explicit and Unlogged rollback answers Err(Kept: ... writing
+    direct-00000000.tmp: No space left) and the append panics at src/db/memtable.rs:6769 'memtable: a write into a run
+    that was cut'; Always and EveryN are right (zv1.out, no source changed). With the two debug assertions switched
+    off (ZV_UNCHECKED=1, f4b), which is what a release runs, the writer's scan hands over [(key1,one),(key2,new
+    five),(key3,new six)]: pairs nobody wrote. EveryN hands over key5 and key6 rightly. With the trial fix (ZV_FIX4=1)
+    f4 passes. With held runs off (ZV_RUNOUT=1) it passes too, and over main's sources (zv4.patch, m4 in zv4_all.out)
+    no policy panics, so the held runs (656a1aa23, 702efb6e3) brought it.
+  Cure named: In drop_staged_run (src/db/write.rs:3437-3443), where close_direct_with_room fails, call
+    run_takes_no_write() after keep_lost, and do what the branch at 3409-3416 does (forget_cut_entries). Tried as
+    ZV_FIX4 with run_takes_no_write alone. leave_direct's same refusal (about 1935) needs the same look.
+
+[F6-ordered-load-hangs] With SegmentOptions::sync_ahead from 1 to 8,579 bytes an ordered load of one write piece never
+  returns from its next sync, flush, close, drop, seal or out-of-order write under Explicit or Unlogged
+  Where: src/db/segment_writer.rs:311-315 (stream_hash writes the file's head before stream_base is set), 1041 and
+    681-684 (landed starts the helper on length alone), 710-714 (writes is None), 1433-1434 (HelperShared::write
+    returns for ever), 436-455 (left_behind asks it all the same), 462-467 take_in, 1461-1470 (wrote waits with no
+    end), 2839 (create_at writes the head before set_behind: the second door); src/db/write.rs:3674-3687;
+    src/db/bounds.rs:97-99 (every value accepted)
+  Why: A held run leaves its whole pieces to a helper thread, which is given the table to write from (Writes) only if
+    it is started once the stream has its base. The head's own write comes earlier and also calls landed(). Where the
+    4,288 bytes of the head already reach helped_from(), which is min(2*(ahead/4), ahead) on Linux, the helper is
+    started there with writes: None, and its write() returns at once for ever. left_behind then stores 'asked', wakes
+    it, and take_in -> wrote() waits on a Condvar for bytes nobody writes, with no time-out and no failure to end it.
+    The second door: with segment.write_piece at its least, 4 KiB, and sync_ahead up to 4,096, the head is written
+    inside create_at, before set_behind is called, so a guard in landed() that asks whether the run leaves its pieces
+    is not enough.
+  Scenario: Db::create with Options { sync: Explicit, ..default } and segment.sync_ahead = 8192, on more than one
+    processor. Append 30,000 ordered keys of 200 bytes, a commit each hundred, then sync(): it never returns. The same
+    with flush, close or a plain drop, and under Unlogged in both atomicities. The load itself stops once more than
+    wal_hold_bytes wait. 8,579 hangs and 8,580 does not (off Linux the edge is by reading 4,288). A process that drops
+    its store cannot end.
+  Evidence: zz24: sync_ahead 1, 4096, 8192 and 8579 hung under Explicit, Unlogged and Unlogged with Write; 0, 8580,
+    16384 and 8 MiB ended in 20 to 60 ms; EveryN ended at every value. A fuzz of the documented options hung on its
+    own at seeds 60, 188 and 201; over the fix, 452 seeds and, on one processor, 297 passed. Brought by 702efb6e3.
+  To prove it: rvrun.sh .../find/zz24.patch 400 cargo test --profile checked --features cipher --test zz_hang --
+    an_ordered_load_ends --nocapture. gdb stacks in hang1.txt. Fix tried: in left_behind, where the helper's
+    shared.writes is none, set behind = 0 and return false, so the writer writes its own pieces (fix_helper2.patch).
+    It covers both doors, where a guard in landed() alone left seeds 60 and 188 hanging.
+  In main too: no
+  Second reader: confirmed. f6_an_ordered_load_ends: segment.sync_ahead 8 KiB, 30,000 ordered keys of 200 bytes, a
+    commit each hundred, then sync. EveryN: loaded and synced. Explicit and Unlogged: loaded, then no answer from sync
+    in 20 s (zv1.out, no source changed). With the trial fix (ZV_FIX6=1) all three policies load and sync, 0.09 s for
+    the whole test. With held runs off it passes, and over main's sources (m6 in zv4_all.out) EveryN and Explicit both
+    end, so main has not got it.
+  Cure named: In left_behind (src/db/segment_writer.rs:430-457): where the helper was started without the table to
+    write from (its `writes` is none), set behind to 0 and return false, so the writer writes its own pieces. Tried as
+    ZV_FIX6.
+
+[F2-close-gives-up-commits] Under Unlogged, close() gives up every commit since the last sync because of an earlier,
+  unrelated failure that is answered once, and the store is consumed so it cannot be called again
+  Where: src/db/db_seams.rs:3173-3175 close, 3190-3201 close_inner (commit_staged()? at 3195, flush()? at 3201);
+    src/db/write.rs:3465-3468; src/db/flush.rs:134-143, 1820-1824
+  Why: close_inner returns at the first failure it meets. A refused key or value waiting in pending_err, or a merge's
+    failure waiting in maint_err, is answered by commit_staged or seal_live before anything is sealed. The Db is then
+    dropped. The policies that log lose nothing, as the log is replayed. Under Unlogged nothing else holds the
+    commits, so commits that returned Ok, and that a close on a healthy device could have made durable, are gone.
+    close_ended already has the other shape: finish, then answer the failure.
+  Scenario: Options { sync: Unlogged, ..default }, atomicity Batch or Write. Store with key7 flushed. append(key7,
+    "kept?"), commit -> Ok. append(&vec![b'x'; 65536], b"v") (refused for its size), or a background merge meets a
+    damaged segment. close() -> Err(Refused), or Err(Damaged). Reopen: key7 has lost "kept?". The same steps under
+    Always, EveryN(1000) and Explicit keep it.
+  Evidence: p4's output in zz1.out: reopened key7 ["loaded","kept?"] in the three logging policies and ["loaded"] in
+    both Unlogged modes, for both failures. close's doc does say it answers a failure 'met before the flush and the
+    settle', which is why this is not rated higher.
+  To prove it: rvrun.sh .../find/zz1.patch 300 cargo test --profile checked --features cipher --test zz_modes --
+    p4_a_close_behind_a_refused_write --nocapture. Fix idea: keep the answered-once failure, go on with the flush and
+    the settle, and answer it at the end as close_ended does. Otherwise say in close's doc and in the guide that under
+    Unlogged an Err of close may have lost what was committed.
+  In main too: no
+  Second reader: confirmed. f2: a flushed value, then a second append committed with Ok, then a key refused for its
+    size, then close(). close answers Err(Refused) and the reopened store reads ["flushed"] under Unlogged+Batch and
+    Unlogged+Write; the three logging policies read both values (zv1.out, no source changed). f2b: the same with a
+    merge's failure waiting, close answering Err(Damaged). With the trial fix (ZV_FIX2=1) f2, f2b and f2c pass and
+    close still answers the failure. Main has no Unlogged, hence 'no' here, but the same early return is on main and
+    loses commits at a power cut under EveryN and Explicit: see new finding N1.
+  Cure named: close_inner (src/db/db_seams.rs:3190-3201): keep the answered-once failure aside, go on with
+    commit_staged, end_writes, flush and settle, and answer it at the end, as close_ended does for maint_err. Tried as
+    ZV_FIX2.
+
+[F3-full-disk-locks-an-ordered-load] An ordered load that meets a full disk under Explicit or Unlogged ends in
+  ErrorKind::Kept until the store is reopened, where the guide says to make room and commit again
+  Where: docs/rust.md:422-424; src/db/modes.rs:197-201 (Explicit: 'A write of the held batches the device refuses is
+    put back'); src/db/write.rs:2543-2557 (commit: a failed sync is 'the one exception'), 3116-3122 (rollback: 'Two
+    batches cannot be dropped'). Code: src/db/write.rs:2902 run_commit_failed, 3022 unwrite_run_batch, 3403-3443
+    drop_staged_run, 4034-4039, 4080
+  Why: A run under these policies holds its commits in its table until a whole piece. When the device refuses a write,
+    the failed commit is taken back by closing the run, and that close must first write out the earlier held commits,
+    which the full disk refuses too. So the failure is kept. tests/durable.rs near 3348 expects this, so it is the
+    text that is false. A bare rollback() on a full disk is kept for the same reason, and rollback's list of the
+    batches that cannot be dropped does not name it.
+  Scenario: Default options with sync Explicit or Unlogged, more than one processor. Ordered load, 500 records a
+    commit. The disk fills: nine more commits answer Ok, the tenth answers Kept. Room is made: every commit and sync
+    still answers Kept until the store is opened again. Nothing committed is lost at the reopen. Under Always and
+    EveryN(1000) the first commit after room is back answers Io once more and the next one Ok, which the guide's 'once
+    there is room, stage the batch again and commit it' does not say either. Under Atomicity::Write one refused write
+    of a run is kept even with held runs off.
+  Evidence: zz2.out q1: 'told Some((9, Kept ...', commits 0 to 2 after room Err(Kept), 19500 of 19500 committed there
+    after a reopen.
+  To prove it: rvrun.sh .../find/zz2.patch 300 cargo test --profile checked --features cipher --test zz_full --
+    q1_a_load_over_a_full_disk --nocapture; zz1.patch p5_a_runs_refused_write.
+  In main too: no
+  Second reader: confirmed. f3 (zv3.out), ordered load of 200-byte values, 1,000 a commit, disk full, room made at
+    once: Explicit 13 commits Ok, then the commit itself answers Kept ('a batch whose write failed could not be taken
+    back out of its run of ordered ingest: writing direct-00000000.tmp: No space left'), then four commits and the
+    sync Kept; Unlogged 15 Ok and the same. With held runs off the same test goes on after room in all four policies.
+    Nothing committed is lost: 12,000 of 12,000 there after a reopen (f3w in zv5.out). One thing the finding says is
+    too kind: that Always and EveryN go on after one more Io holds only where room is made within an instant. Left
+    full 300 ms they lock as well, the default included: new finding N2. On main the commit itself does not answer
+    Kept (that is new with the held runs), but the guide's same sentence is false there too: main's Explicit load
+    ended Kept in m3 and m3w, through the run's closing seal (zv4.out, zv4_all.out). My first version of this test
+    used 400-byte values, which are no run; that result is not relied on.
+  Cure named: At the least correct docs/rust.md:422-424, commit's and rollback's docs and src/db/modes.rs:90-95. In
+    the engine: where the held commits before the batch cannot be written, do not keep the failure; cut the batch out
+    of the table, shut the run to writes (run_takes_no_write's effect) and leave the held commits for the next call to
+    write, as a refused sync, seal or flush already puts them back. Not tried.
+  In main too, by the second reader: yes
+
+[F7-kill-loses-more-than-the-hold] A killed process under Explicit loses an ordered load far past
+  Options::wal_hold_bytes where segment.write_piece is larger than it: 47.1 MiB, the whole load, under a hold of 4 MiB
+  Where: CHANGELOG.md:126-131 ('at most Options::wal_hold_bytes of them where no earlier write was still held in
+    memory as the load began'); src/db/options.rs:2759-2767; code src/db/segment_writer.rs:430-457 left_behind,
+    462-464 take_in (least is held to what was asked), src/db/write.rs:3674-3687 (any write_piece is taken with a hold
+    of 4 MiB or more)
+  Why: The writer asks its helper for whole pieces only, and take_in waits for min(end - behind, asked). Until the
+    first piece is whole nothing has been asked, so nothing is waited for or written however far past the hold the run
+    stands. The loss is bounded by the piece, up to 64 MiB, and not by the hold. Both are documented options within
+    their bounds.
+  Scenario: Options { sync: Explicit, wal_hold_bytes: 4 MiB, seal_bytes: 512 MiB, segment.write_piece: 64 MiB,
+    ..default }, more than one processor, a fresh store with nothing held before. 200,000 ordered appends of 236-byte
+    values, a commit each hundred, no sync. Take the directory as a kill leaves it and open it: 0 of 200,000 records.
+  Evidence: Hold/piece in MiB and what was lost: 4/64 47.1 MiB, 16/64 47.1 MiB, 64/64 47.1 MiB (within its hold), 64/1
+    18.2 MiB, 4/1, 4/4 and 4/16 0.8 MiB. EveryN(1000000) lost nothing. At the default hold and piece a really killed
+    child lost 5.7 MiB of an ordered load at most (zz27), so this needs the two options set.
+  To prove it: rvrun.sh .../find/zz24.patch 400 cargo test --profile checked --features cipher --test zz_hang --
+    a_killed_process_loses_no_more_than_the_hold --nocapture. Fix idea: hold a run's piece to half the hold, or write
+    what stands past the hold whatever the piece; or say in both places that the bound is the larger of the two.
+  In main too: no
+  Second reader: confirmed. f7, Explicit, seal_bytes 512 MiB, 200,000 ordered records of 236 bytes, a commit each
+    hundred, then the directory copied as a kill leaves it and opened: hold 4 MiB with write_piece 1 MiB kept 196,400
+    (lost 0.8 MiB); hold 4 MiB or 16 MiB with write_piece 64 MiB kept 0 of 200,000, 47.1 MiB lost (zv1.out). Against
+    CHANGELOG.md:125-131 and src/db/options.rs:2759-2767. With held runs off, and over main's sources (m7 in
+    zv4_all.out), nothing is lost in any of the three.
+  Cure named: In the held-run condition (src/db/write.rs:3674-3687) compare wal_hold_bytes with twice the piece the
+    run will use (opts.write_piece.max(HELD_RUN_PIECE)) and not with 2 * HELD_RUN_PIECE, or cap the run's piece at
+    half the hold.
+
+[F8-a-thread-for-every-short-run] Under Explicit and Unlogged every run of ordered ingest, however short, starts and
+  joins a helper thread, against SegmentOptions::sync_ahead's doc
+  Where: src/db/segment_writer.rs:683-684 (the length test is skipped where the run leaves its pieces to the thread, a
+    tail's write at a sync or the close included); docs src/db/segment_writer.rs:5457-5469 ('A file that ends shorter
+    is synced whole at its close, with no thread started for it'; a run whose commits are not synced 'starts the
+    thread at four mebibytes') and 1242-1255 ('A shorter run starts no thread', with loads 6 to 8% slower for one
+    started too soon)
+  Why: landed() starts the helper where writes is true whatever the file's length. That is meant for the first whole
+    piece, but the tail the writer itself writes at a sync, a seal, a flush or the close comes through landed() too. A
+    run of a few records then reopens its file through /proc/self/fd, starts a thread with its buffer, and joins it at
+    once with no work done.
+  Scenario: Options { sync: Explicit, ..default }: 300 times append ten ordered records, commit, flush. 300 threads
+    named supdb-helper are started, and 300 under Unlogged. EveryN starts none.
+  Evidence: Counted 300, 300 and 0. I resolved no wall-clock difference at ten records a run, where the flushes' syncs
+    dominate; the cost is a thread and a reopened file for each run.
+  To prove it: strace -f -e trace=prctl over the test binary of zz24.patch, test short_runs, counting 'supdb-helper'.
+    Fix idea: start the thread from left_behind alone, when a whole piece is there to leave to it.
+  In main too: no
+  Second reader: confirmed. f8: ten records, commit, sync. Explicit: no helper before the sync, one after it
+    (run_helper_refused Some(false)) over a file of 5,432 bytes; EveryN none (zv1.out). With held runs off none, and
+    over main's sources m8 counts 0 threads named supdb-helper under Always, EveryN and Explicit (zv4_all.out). Only
+    the thread is proved; I measured no cost in time, nor did the first reader resolve one. Unlogged I did not count
+    myself, since its sync closes the run. The sentence it breaks is SegmentOptions::sync_ahead's
+    (src/db/segment_writer.rs:5457-5469).
+  Cure named: Start the helper from left_behind, when a whole piece is there to leave to it, and keep the length test
+    in landed (src/db/segment_writer.rs:681-684) for the tail the writer writes itself.
+
+[D1-writer-doc-says-refused] Db::writer's public doc says it is refused in every store the documented options open,
+  but Atomicity::Write is documented and it works there
+  Where: src/db/flush.rs:2887-2891; src/db/modes.rs Atomicity::Write; docs/rust.md:484-496
+  Why: The sentence 'Refused where no handle may write, which is every store the documented options open' was true
+    while the mode was hidden.
+  Scenario: Db::create with sync Unlogged and atomicity Write, both documented; db.writer() answers Ok and its handle
+    writes.
+  Evidence: Read, and used throughout my runs.
+  To prove it: Read the doc beside may_write_shared (src/db/handle.rs:3378); every test of handles' writes calls it.
+  In main too: no
+  Second reader: confirmed. src/db/flush.rs:2890-2893: 'Refused where no handle may write, which is every store the
+    documented options open'. Options { sync: Unlogged, atomicity: Write, ..default } are documented, and db.writer()
+    answers Ok and its handle writes there in my tests h1, h2, h3, h7 and l6. The sentence was true on main, where the
+    mode was hidden.
+  Cure named: Say: refused in a store not opened with Atomicity::Write.
+
+[D3-text-names-explicit-alone] Several public docs say a behaviour is Explicit's alone, or that wal_hold_bytes does
+  nothing under the other policies, where the code does the same under Unlogged
+  Where: src/db/options.rs:2759-2766 ('Nothing under the other policies'); src/db/modes.rs Unlogged ('wal_hold_bytes
+    bounds nothing here, for nothing is held for a log'); src/db/options.rs:1757-1759 (upkeep);
+    src/db/segment_writer.rs:5453-5455 (write_piece); src/db/write.rs:2531-2534 and 2564-2566 (commit). Code:
+    SyncPolicy::by_hand at src/db/write.rs:3674-3687 and src/db/upkeep.rs:2234-2235. Hidden held_runs_whole's doc
+    (options.rs:1836-1838, 'nor one in a store of one file') has no such condition in the code, and set_behind
+    (segment_writer.rs:6225-6228) says the opposite
+  Why: The code asks by_hand(), which is Explicit or Unlogged. A run under Unlogged holds its commits, is written in 2
+    MiB pieces by the helper, and is held or not by whether wal_hold_bytes is 4 MiB or more, which is also the bound
+    on what waits for the helper.
+  Scenario: Options { sync: Unlogged, wal_hold_bytes: 4 MiB - 1 } writes each commit of an ordered run to its file;
+    with 4 MiB the same run holds its commits in the process until a piece is whole.
+  Evidence: Read; zz24 under Unlogged.
+  To prove it: Read the condition at write.rs:3674-3679. F6's run shows the held path is taken under Unlogged.
+  In main too: no
+  Second reader: confirmed. d3 prints an ordered run's bytes written and held after a commit, by wal_hold_bytes
+    (zv1.out). Unlogged: (120312, 0) at 4,194,303 and (4288, 116024) at 4,194,304 and at 64 MiB, the same as Explicit;
+    EveryN (120312, 0) always. So the option decides something under Unlogged, against src/db/options.rs:2765-2766
+    ('Nothing under the other policies') and src/db/modes.rs:229-230 ('bounds nothing here'). By reading, by_hand() is
+    also what the upkeep doc (options.rs:1757-1759), write_piece's doc (segment_writer.rs:5453-5455) and commit's doc
+    (write.rs:2531-2534) call Explicit alone, and held_runs_whole's 'nor one in a store of one file'
+    (options.rs:1836-1838) has no condition in the code.
+  Cure named: Name Unlogged beside Explicit in each, and drop the clause on a store of one file.
+
+[D4-gibibyte-bound-not-for-the-handles-table] 'Whatever is asked, a table is full with a gibibyte of records' is not
+  so for the table handles write, which shared_table_bytes lets grow to 4 GiB
+  Where: src/db/options.rs:257-258 (seal_bytes); CHANGELOG.md:190-192 ('A memtable is sealed at 1 GiB');
+    src/db/modes.rs Unlogged ('the live table, whose size the seal's threshold bounds'); code src/db/options.rs:3848
+    shared_cap, src/db/memtable.rs:3131 (the cap is the only bound)
+  Why: A shared table is full by its cap alone, and the cap is shared_table_bytes, allowed up to 4,294,967,294. The
+    gibibyte bound is the one writer's table's.
+  Scenario: Options { sync: Unlogged, atomicity: Write, shared_table_bytes: 1400 MiB }: handles put 22,029 records of
+    64 KiB, 1,376 MiB, with no seal.
+  Evidence: Ran it. By reading, the seal of such a table still cuts its output under what a segment addresses.
+  To prove it: rvrun.sh .../find/zz17.patch 400 cargo test --profile checked --features cipher --test zz_big --
+    --nocapture (needs about 3 GB of memory).
+  In main too: no
+  Second reader: confirmed. src/db/options.rs:257-258 still says 'Whatever is asked, a table is full with a gibibyte
+    of records'. A shared table is full by shared_cap alone (shared_table_bytes, up to 4,294,967,294); the gibibyte
+    bound is note_records' (src/db/memtable.rs:8732), which the one writer's table goes through. I read the code and
+    the first reader's zz17.out (1,376 MiB taken, no seal) and did not run it again for want of memory and disk. The
+    CHANGELOG half was corrected at 38bb50521; the option's doc was not.
+  Cure named: Add to options.rs:257-258 that the table handles write under Atomicity::Write is as large as
+    shared_table_bytes asks.
+
+[D5-readme-calls-the-modes-hidden] README.md says the FASTER rows use an option its documentation hides and a mode the
+  crate marks as an experiment; both are documented now
+  Where: README.md:139
+  Why: Since 1fa1bbbf1 SyncPolicy::Unlogged and Atomicity::Write are documented, supported options. The sentence was
+    written before and still stands at HEAD fbab12db8.
+  Scenario: Read README.md:139 beside docs/rust.md:170-190 and 484.
+  Evidence: Read at HEAD. I did not check which exact options the rows behind the sentence were measured with.
+  To prove it: grep -n 'documentation hides' README.md.
+  In main too: no
+  Second reader: confirmed. README.md:139 at 38bb50521 still says the 250 cells are 'of a store that builds no log
+    frames, by an option its documentation hides' and 72 'of threads that write through handles of their own, a mode
+    the crate marks as an experiment'. SyncPolicy::Unlogged and Atomicity::Write are documented options since
+    1fa1bbbf1, with sections of their own in docs/rust.md.
+  Cure named: Name the two documented options in that sentence and drop 'hides' and 'experiment'.
+
+[D2-sync-doc-says-seal-nothing] Db::sync's doc says it seals nothing and leaves the memtable where it is, which is
+  false under Unlogged, where it is a flush
+  Where: src/db/flush.rs:1503-1520 against 1539-1543
+  Why: sync() returns self.flush() where the log is frameless. Its own doc does not say so; SyncPolicy::Unlogged's
+    does.
+  Scenario: sync() under Unlogged writes the live table into segments, rewrites each partition it falls in and waits
+    for merges.
+  Evidence: Read.
+  To prove it: Read.
+  In main too: no
+  Second reader: confirmed. src/db/flush.rs:1503-1512 says sync seals nothing and leaves the memtable where it is;
+    src/db/flush.rs:1539-1543 returns self.flush() where the log is frameless, which is Unlogged. Seen in a run as
+    well: a_shared_table_past_one_segments_records under Unlogged prints '0 segments before the sync, 110 after'
+    (zv2.out).
+  Cure named: One sentence in sync's doc: under SyncPolicy::Unlogged it is a flush.
+
+[L6-small-texts-under-write] Txn's doc promises reads as of begin, which a store under Atomicity::Write does not give;
+  the docs of Db::put_if and Reader::rmw name a hidden option as the mode
+  Where: src/db/txn.rs:10-11 (its paragraph on Write at 18-20 speaks of commit alone), 222-226 (read_all goes straight
+    to the store); src/db/write.rs:2245-2248; src/db/handle.rs:3202
+  Why: A transaction takes no snapshot; that only the Db writes is what makes 'as of begin' true under Batch. Under
+    Write a handle's write made after begin is read through the transaction. The other two docs say
+    'Options::shared_writers', which is hidden, where a reader of the docs has Atomicity::Write.
+  Scenario: Under Write: let t = db.begin(); a handle puts key k; t.read_all(k) gives the handle's value.
+  Evidence: Read, not run.
+  To prove it: Read txn.rs:215-240.
+  In main too: no
+  Second reader: confirmed. First half proved: l6, under Write, db.begin(), then a handle puts k1, then the
+    transaction's read_all(k1) gives ["after begin"] where src/db/txn.rs:10-11 promises the store as of begin
+    (zv1.out). Second half by reading: src/db/write.rs:2245-2248 (Db::put_if) and src/db/handle.rs:3202 (Reader::rmw)
+    name Options::shared_writers, a hidden option, where the documented mode is Atomicity::Write.
+  Cure named: Say in Txn's doc that under Atomicity::Write its reads see the handles' later writes, and name
+    Atomicity::Write in the other two.
+
+[T1-what-no-test-holds] No test of the crate reaches the states behind F1, F4, F5, F6 and F7, nor a cut under Unlogged
+  or Write with handles on threads of their own
+  Where: tests/shared.rs:1966-2060 and about 2346; tests/history.rs; tests/isolation.rs; tests/options.rs:112;
+    tests/everysync.rs:457; tests/power.rs; tests/kill.rs; tests/fuzz.rs
+  Why: tests/shared.rs raises counters by db.put_if beside handles, but with shared_writers on, so every table is
+    shared from its start and F5's window never opens. tests/history.rs's writer puts and deletes only its own keys.
+    tests/options.rs and tests/everysync.rs set a small segment.sync_ahead (8 KiB, 4 KiB) under Always alone, where no
+    run leaves its pieces to the helper. No test writes through the Db under Write while an answered-once failure
+    waits, and none rolls back a held run's batch on a full disk and writes on. tests/power.rs and tests/kill.rs open
+    no store under Unlogged or Write; tests/fuzz.rs does cut them, its handles writing from one thread. No fuzz moves
+    a store between policies from one life to the next, and none has v0.1.0's own code open a store of this release.
+  Scenario: Each finding's test above fails on the reviewed tree while the crate's tests pass.
+  Evidence: Read the named tests.
+  To prove it: grep the files named. My tests can be taken over from the patches in
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/modes-and-open/find/: zz_cas, zz_race, zz_count, zz_hang, zz_cut,
+    zz_scan, zz_hopx (policies changed between lives, kills and power cuts), zz_pairs (every two documented options),
+    zz_widex (faults), zz_old (both releases).
+  In main too: unknown
+  Second reader: confirmed. Checked by grep at the reviewed tree. tests/shared.rs:1966 ff raises counters with the
+    Db's put_if beside handles, but with shared_writers on, so F5's window never opens. Every sync_ahead under 8,580
+    bytes in the tests is under Always (tests/options.rs:112 at 8 KiB, tests/everysync.rs:457 at 4 KiB); the others
+    are 16 KiB or more, or 0, so F6 is never met. tests/fuzz.rs:1265-1268 draws wal_hold_bytes and neither
+    segment.sync_ahead nor segment.write_piece (F6, F7). tests/kill.rs names no Unlogged or Write store and
+    tests/power.rs only in a match arm (964). tests/durable.rs near 3290-3400 refuses one or two writes of a held run,
+    never a disk that stays full past the commit it refused (F3, N2). I found no test that cuts the power after a
+    close that answered an error (N1).
+  Cure named: Take over f1a, f1b, f1c, f2, f2b, f2c, f3w, f4, f5 with its window as a seam, f6 and f7 from the patches
+    in /tmp/claude-0/s/421441576544/scratchpad/rvp/modes-and-open/verify/, each with its trial fix's removal as the
+    mutant.
+  In main too, by the second reader: no
+
+FOUND BY THE SECOND READER
+
+[N2-full-disk-locks-an-ordered-load-under-every-policy] An ordered load's commit refused by a full disk locks the
+  store until it is reopened under every policy, the default Always included, where the guide says to make room, stage
+  the batch again and go on without reopening
+  Where: Text: docs/rust.md:422-424 ('A commit's own write ... Once there is room, stage the batch again and commit
+    it: the store goes on without being reopened'); src/db/modes.rs:90-95 ('the run is closed there ... and the next
+    commit commits'). Code: src/db/write.rs:2902 run_commit_failed, 3022 unwrite_run_batch and the
+    close_direct_with_room at its end, 4079 close_direct_under, 4124 close_run, 4362-4367 the seal's 'direct finish';
+    src/db/maint.rs:1212 stop_seals; src/db/state.rs:4308 wedge
+  Why: A refused commit of an ordered run is taken back by cutting the run and closing it, and the close hands the
+    run's seal to the segment work at once. That seal has to write the segment's key section to the same full disk. It
+    is refused, a failed seal stops the queue, and the failure is kept for good. So the commit's Io, which the guide
+    calls passing, is followed within moments by the kept failure of the guide's second case, unless room is made in
+    the instant between the two. The guide says nothing of this, and the caller cannot know that its batch was an
+    ordered run's. Scattered keys go on as the guide says.
+  Scenario: Options::default(). Three commits of ten ascending keys with 200-byte values. The disk fills. The fourth
+    commit answers Err(Io, 28). 300 ms later there is room again. The batch staged again: first Err(Io 28, 'writing
+    wal-00000000'), then every commit Err(Kept: 'a seal failed to make its segments durable: direct finish: writing
+    direct-00000000.tmp: No space left') until the store is reopened. The same with 1,000 keys a commit, and under
+    EveryN(1000). Under Explicit and Unlogged the commit's own answer is already Kept (F3). The same batches with
+    scattered keys: four commits Ok after room under Always and EveryN.
+  Evidence: Ran it. zv5.out, f3w: Always and EveryN locked at 10 and at 1,000 ordered keys a commit, with the words
+    above; scattered Ok. Nothing committed is lost and nothing refused comes back: Always 30 of 30 and 3,000 of 3,000
+    there after a power cut, 0 of a refused commit. Held runs off (ZV_RUNOUT=1) locks the same way in the ordered
+    shapes. Over main's sources m3w (zv4_all.out) locks under Always, EveryN and Explicit with the same words, and
+    main's guide has the same sentence. The first reader saw 'Io once more and then Ok' under Always because its test
+    made room at once.
+  To prove it: /tmp/claude-0/s/421441576544/scratchpad/rvrun.sh
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/modes-and-open/verify/zv5.patch 595 cargo test --profile checked
+    --features cipher --test zv -- f3w_ --nocapture. Over main's sources: zv4.patch with --test zvmain -- m3w_. Fix:
+    let a seal refused a write for want of room, with no sync of it failed, be put off and made again from its frozen
+    table as a merge's is (put_off), not stop the queue. At the least say in the guide and in modes.rs that a refused
+    commit of an ordered load ends in a seal, which a disk still full makes a kept failure.
+  In main too: yes
+
+[N1-close-gives-up-its-sync] Db::close behind a failure that waits to be answered once syncs nothing under EveryN and
+  Explicit: a power cut after the close takes commits that had answered Ok
+  Where: src/db/db_seams.rs:3190-3201 close_inner (self.commit_staged()? at 3195 returns before end_writes, flush and
+    settle), 3173 close; src/db/write.rs:3465 commit_staged, which answers pending_err; a merge's waiting failure
+    (maint_err) ends the close the same way. Promise: src/db/db_seams.rs:3146-3167 ('every commit is durable once
+    close returns, under every policy'; an error from the flush or the settle leaves the commits as that failure
+    leaves them, 'past them every commit is durable whatever close answers')
+  Why: The same early return as F2, in the policies that keep a log. An unrelated failure waits: a key refused for its
+    size, or a merge that met a damaged segment. close answers it at its first step and the store is dropped, so the
+    flush that would have made the commits durable never runs, and the Db is consumed, so the caller cannot sync or
+    close again. What EveryN and Explicit had not synced stays only in the page cache. close's doc says it may answer
+    a failure met before the flush, and does not say that the commits are then not durable.
+  Scenario: Options { sync: EveryN(1000) or Explicit, ..default }. append k1 and k2, commit, flush. append(k1,
+    "committed"), commit -> Ok. append of a 65,536-byte key (refused for its size), or a merge meets a damaged
+    segment. close() -> Err(Refused) or Err(Damaged). Power cut. Reopened, k1 reads ["flushed"]. Under Always, or
+    without the power cut, it reads both.
+  Evidence: Ran it, with the tests' own power cut (cutfs, Mode::Drop). zv2.out, f2c: lost under EveryN(1000) and
+    Explicit for both failures, kept under Always; with ZV_FIX2=1 all six cases keep the commit and close still
+    answers the failure. Over main's sources m2 (zv4.out) loses the same four cases.
+  To prove it: /tmp/claude-0/s/421441576544/scratchpad/rvrun.sh
+    /tmp/claude-0/s/421441576544/scratchpad/rvp/modes-and-open/verify/zv2.patch 595 cargo test --profile checked
+    --features cipher --test zv -- f2c_ --nocapture; with env ZV_FIX2=1 it passes. Over main's sources: zv4.patch with
+    --test zvmain -- m2_. Fix: the same as F2's: keep the failure aside, finish the close, answer it at the end.
+  In main too: yes
+
+COVERED BY THE FIRST READER
+
+- Opens across releases, by running both: 200 stores of this release refused by v0.1.0 and left untouched; 450 opens
+  of v0.1.0's stores right; 1,129 cuts through the upgrading open right, read by both releases where either may (zz16)
+- Opens across policies and atomicities, with logs, runs, kills and power cuts between: 2,123 and 373 seeds with no
+  failure on the tree as it is; with every documented option drawn, over the trial fixes of F4, F5 and F6, 281 and 28
+  seeds, and 219 on one processor, none failed (zz3, zz25, zz26)
+- Every two documented options at their ends, each pair created, lived and reopened: 1,609 of 1,609 over the trial
+  fixes, each taken or refused as Unsupported with the directory as found. Write under any policy but Unlogged is
+  refused (zz25, and check_options read whole)
+- A single writer with refused writes, rollbacks, transactions, conditional writes and handles in every isolation over
+  failing devices: nothing but F4 and F6. Over the trial fixes 6,090, 452 and 297 seeds failed none
+- sync and flush under Unlogged: what the writer and every handle wrote before the call was there after a cut in every
+  run; flush cannot be answered early while commits are uncovered; a failed step is kept
+- close and drop: end_writes refuses handles from inside the close and waits out writes in flight; a lent upkeep is
+  joined; 253e7e853's landing of an early-answered front seal happens only with the queue not stopped, otherwise it is
+  joined and left unnamed; NamesSync is joined by its Drop
+- Landing order in maint.rs: segments are synced and opened, the directory is synced or names_end awaited before any
+  slot; write_slot refuses behind a stop; the slot is synced before what it covers is retired; all pieces of a cut
+  table land in one manifest; a merge's inputs are named durably first
+- A damaged newest slot: the open falls back only where every file it needs stands and is refused otherwise, in all
+  five modes; no deleted key came back (zz1 p6, zz2 q2)
+- A shared table beginning with the upkeep home (1d1285ea7): every installer goes through fresh_table and
+  share_begins, every caller of hand_over_upkeep is guarded, and nothing lends between that and the publish
+- Freeze of a shared table: closed to writes and its writers waited out before it is published frozen; is_empty reads
+  what was claimed; a closed table refuses the writer's own writes too
+- A handle's write always lands on a fresh table, however long the value or small the table or the memory budget
+  (reserve_shared tests the tail and not the length), so write-commit-write loops end
+- Reader::rmw beside the Db and every change of table: each value handed over once (zz_count)
+- Reads under Write (held_as, enter_dirty, snapshot_at, still, own_write_begins with and without membarrier): right by
+  reading and in the counter runs
+- Kept and answered-once failures: seal_live, share, unshare, unfreeze, fresh_table, freeze, hand_tail, flush_drain,
+  unwrite_run_batch and run_commit_failed read to the end; nothing lost or leaked but F1 to F4
+- The held run's helper but for F6: a refused or panicked piece is taken up by the writer, it is joined before a cut,
+  its failed sync is kept, a thread the system refuses leaves the work to the writer; blocks are given up only below
+  what was taken
+- A kill under Explicit with the default hold and piece: 5.7 MiB of a pure ordered load at most, 52.0 MiB of a
+  scattered one, both under the 64 MiB hold (zz27, a real SIGKILL of a child)
+- An ordered load begun behind held scattered writes goes whole with them until their seal lands: 272.7 MiB behind a
+  200 MiB table, up to 60.9 MiB at the defaults (zz28). That is what SyncPolicy::Explicit says ('stands or falls with
+  the frames before it') and what CHANGELOG.md:129-130 now excepts, so it is no finding
+- A run begun after an unlanded frameless or shared table says it is not chained, so an open drops it and never serves
+  it past a gap
+- Checkpoint under Unlogged and Write; crash() drops the helper and the file with nothing written; a forked child's
+  every durability call is refused before it touches a run (by reading)
+- open and create: options checked before anything is made or read; older and newer formats refused by name; replayed
+  frames synced before the open returns; the newest durable slot is never the one written
+- set_isolation and snapshot as documented, a second snapshot() on a holding handle keeping the first
+- CHANGELOG.md's 0.2.0 section, docs/rust.md and docs/design.md on modes, commits, failures and crashes, read against
+  the code, at HEAD fbab12db8 for the changed sentences: what is not listed above as false was found kept
+
+NOT COVERED BY THE FIRST READER
+
+- Everything was run at bd3c1ed8a, whose src/ is HEAD's; line numbers in the documents are of fbab12db8 and move as
+  they are edited
+- macOS, and kernels without membarrier: by reading only, with nothing run there
+- A fork in a store under Atomicity::Write, and a shared table's memory-room refusals at the allocator: by reading
+  only
+- The segments cut from a shared table of more than 1 GiB: the table was filled, its output's cuts only read, for want
+  of disk
+- Held log frames and a held run standing at once may come to twice wal_hold_bytes of memory: by reading, not measured
+- The lean point-read path and a cursor's end against the reuse of chunks in a shared table were left to the
+  shared-table reviewer
+- F8's cost in time was not resolved; only the threads were counted
+
+THE SECOND READER'S OWN LOOK
+
+- Fork (left to reading by the first reader): run, 60 forks over six shapes: held runs under Explicit and Unlogged, an
+  Unlogged table, Write with the writer's own table, with a shared one, and with a handle writing at the fork
+  (zvfork.rs, zv3.out). The child's calls are refused and the parent's store is whole: right. An earlier failure was
+  my test's own count and is corrected.
+- Kernels without membarrier (by reading before): run with the registration made to answer false (ZV_NOBARRIER,
+  zv3.out). Crashes, a close, snapshots and checkpoints beside writing handles all right. Not run on macOS, by either
+  of us.
+- Segments cut from a shared table (only read before): run with a segment's key section held to 256 KiB and an 8 MiB
+  table, three handles and the writer, four rounds of 110 segments; every key read back before the sync, after it and
+  reopened: right. The real size, past 1 GiB, was not run.
+- A crash, kill or drop under Write is of one moment (h1): 40 of 40 ends left some writes and took others, no write
+  out of order: right.
+- close beside three writing handles (h2): 962,702 writes answered as made, all there after the reopen, every later
+  one answered an error: right.
+- checkpoint beside three writing handles (h7): 12 rounds, and 12 without membarrier; every write made before the call
+  is in it and none made after it: right.
+- A write is seen through another handle as its call returns (h3): in the writer's table, in a shared one and in an
+  open run: right.
+- A store dropped without close (h4): every commit of ordered and scattered loads there under Always, EveryN and
+  Explicit, with a snapshot held through the drop: right.
+- A failed sync on a full disk and the next one under Explicit (h5): the first answers Io and promises nothing, the
+  next promises all, held runs included: right. Where a background seal meets the same full disk the store is kept,
+  which the guide says.
+- Scattered commits over a full disk under all four policies (g1): what answered Ok is kept, what answered Err is
+  gone, and the store goes on: right.
+- The first reader's claim that Always and EveryN go on after a full disk in an ordered load was too quick: true only
+  if room is made at once (N2).
+- close's waiting failure under the logging policies was passed over as losing nothing: true of a reopen, false after
+  a power cut (N1).
+- A close or flush that answers a merge's want of room: by reading, every seal is landed and its slot synced before
+  the answer's loop ends (src/db/maint.rs:184-212, 252-262, 1898-1951), so no commit is lost: right.
+- A landing of an early-answered flush beside a stopped queue (253e7e853): by reading, landed only while the queue has
+  not stopped, and under Unlogged the early answer is withheld while commits are uncovered: right.
+- Twice wal_hold_bytes of memory with held frames and a held run at once: by reading, the option bounds the log's
+  frames, and a run's records stand in its table anyway; no sentence is broken. Not measured.
+- snapshot, set_isolation, release and rmw called on the Db itself through its Deref: by reading, the first three do
+  nothing there, as their docs say, and rmw is refused: right.
+- rollback's doc names two batches that cannot be dropped and leaves out a held run's on a full disk: part of F3 and
+  F4.
+- Refusals of a shared table's memory at the allocator: read only as far as F1's path, which a refused block takes as
+  well; the rest left to the shared-table reviewer.

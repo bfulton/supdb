@@ -33,7 +33,7 @@ for d in sys.argv[1:]:
                     x = re.search(pat, t[arm]); r[a] = float(x[1]) if x else float('nan')
             rows.append(r)
 import json
-json.dump(rows, open('/tmp/claude-0/s/421441576544/scratchpad/storm/rows.json', 'w'))
+json.dump(rows, open(os.environ.get('ROWS', '/tmp/storm-rows.json'), 'w'))
 for b in 'ab':
     R = [r for r in rows if r['build'] == b]
     if not R: continue

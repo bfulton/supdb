@@ -1,5 +1,7 @@
+"""byshape.py: storm.sh's stores by whether the scans' copies were kept and whether the scans after were slow. It reads $HAND/storm/NN/out, what
+hand/folder.sh NN handover-storm brings in of machines 04, 13 and 14, unpacked there by hand."""
 import re,glob,os,statistics as st
-base='/tmp/claude-0/s/421441576544/scratchpad/storm/res/'
+base=os.environ.get('HAND', '/tmp/supdb-hand')+'/storm/'
 rows=[]
 for n in ('04','13','14'):
     for f in glob.glob(base+n+'/out/*.out'):

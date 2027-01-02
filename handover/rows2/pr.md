@@ -9,8 +9,12 @@ Release 0.2.0: the notes, the result pages of its commit, two durability and iso
 - An ordered load under `SyncPolicy::Explicit` is written in pieces of 2 MiB by a thread behind the writer, where there is a second processor.
 - The block cache of scans takes the records' place once the writes since the last point reads outnumber them.
 - Under a log a full table's successor begins with half its index where there is a second processor.
-- <REPAIRS: one line for each engine change after `5356d7e75`, in the words of its commit: pins that end, a shared table's writes and refusals, an ordered load's commit on a full disk, writes of a shared table counted toward the point reads>
 - A close lands no flush that was answered once the seal queue has stopped. A shared table begins with the upkeep home, whoever installs it.
+
+**Fixed**
+- In 0.1.0 too: `Db::close` behind a failure that waited to be answered did nothing else, so under `EveryN` and `Explicit` a power cut after it could take commits that had answered `Ok`.
+- In `main` too: a commit of an ordered load that a full disk refused locked the store until it was reopened. `Db::put_if` and `Db::delete_if` answered `Ok(true)` for a write refused its memory. A long scan, the builder ahead and an upkeep pass kept every table replaced while they ran, which could get a small container killed.
+- In `main` too, under options it hides: a read by key could miss what a scan had just handed over, a read or a `Reader::rmw` beside writers of its key had no end, and neither had a put whose next table was refused its memory.
 
 **Two trades**, each in the release notes
 - A process killed under `Explicit` on more than one processor can lose its last writes in order that no `sync` covered: whole commits from the end, at most `Options::wal_hold_bytes` of them where no earlier write was still held in memory as they began.
@@ -25,13 +29,13 @@ Release 0.2.0: the notes, the result pages of its commit, two durability and iso
 - Every cell compares arms of one durability, one isolation and one memory limit, and a run refuses a pair that differs. Beside FASTER, Supdb writes a record at a time and has all of its work done where its load's clock stops, as FASTER does.
 - RocksDB under a memory limit has one allocator heap. Two arms by name have it flush its memtable for scans.
 - Each store a machine is hours at is two rows, by what a commit survives. A row is refused on a disk mounted to flush nothing at a sync.
-- The pages name <ROWS> rows, all of `<SHA>`. TURNED
+- The pages name <ROWS> rows, all of `<SHA>`. <TURNED: the cells that changed side since the rows before, by rows2/turned.py>
 
 **Checks**
-- <RUN> on `<SHA>`. SUPPORT
+- <RUN> on `<SHA>`. <SUPPORT: what else was run on that commit, and its verdict>
 - `comparators.yml` on `818c70674`: <COMPARATORS>
 - `scripts/raises.txt` declares <RAISES>.
 
-OWNERNOTE
+<OWNERNOTE: what the owner must know before merging, or nothing>
 
 <the attribution lines the session that opens the request is told to use>

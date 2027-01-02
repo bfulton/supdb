@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """boxmsg.py NN OLD NEW CASE...: the message that has idle machine NN run container.sh over two commits (full SHAs)."""
-import hashlib, sys
+import hashlib, os, sys
 nn, old, new, *cases = sys.argv[1:]
 assert len(old) == 40 and len(new) == 40 and cases
-f = open('/tmp/claude-0/s/421441576544/scratchpad/after/container.sh').read()
+f = open(os.path.dirname(os.path.abspath(__file__)) + '/../after/container.sh').read()
 h = hashlib.sha256(f.encode()).hexdigest()
 print(f"""{nn}: a store beside scans in small memory groups, two commits by turns. About an hour and a half. Nothing else beside it. Start at once, no questions back unless something fails. Nothing of it is a row.
 
