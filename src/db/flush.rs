@@ -1536,12 +1536,12 @@ impl Db {
         Ok(())
     }
 
-    /// `settle`'s waits for the work in flight, in an operation, which holds
-    /// what that work replaced: all the engine's own callers ask, the close
+    /// `settle`'s waits for the work in flight, and not for what that work
+    /// replaced to be let go: all the engine's own callers ask, the close
     /// among them, which frees what was handed over itself
     /// (`Db::stop_trimmer`).
     pub(super) fn settle_work(&mut self) -> crate::Result<()> {
-        let _op = self.op();
+        let op = self.op();
         // The writer's kept failure first (`Db::lost`); the segment
         // work's, which the writer may not yet have looked at, is the
         // first answer of its join below (`Maint::join_seal`), kept as it
@@ -1562,7 +1562,12 @@ impl Db {
         // The upkeep first: every join after it touches the writer's
         // upkeep, and a touch takes it back from the thread untouched.
         self.join_upkeep();
+        // Asked in no operation: the work's merges land by rounds, and a pin
+        // over them all would keep what each replaced, the blocks of its
+        // files among it, until the last had landed (`Maint::join_round`).
+        drop(op);
         self.maint_request(MaintAsk::Settle)?;
+        let _op = self.op();
         self.r.unlent(|| self.join_ahead());
         // A store under a cipher whose read met a changed byte answers
         // every operation after it, a settle's among them, whatever this

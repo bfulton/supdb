@@ -3706,7 +3706,9 @@ impl Reader {
     /// 332 MiB at thirty million keys, 35 states and 1,504 merged pieces
     /// in 25 s, 137 MB of the allocator's bytes, and the bound's kill.
     /// The caller holds nothing of the state across it but what it keeps
-    /// alive itself, and reads the state again after.
+    /// alive itself, and reads the state again after. The segment work lets
+    /// go of what it has replaced itself by a `wait` for nothing
+    /// (`Maint::join_round`).
     pub(super) fn unpinned<R>(&self, wait: impl FnOnce() -> R) -> R {
         // The engine's own slot, inside an operation: what is given up.
         let slot = self.pin_slot.filter(|_| self.depth.get() > 0);

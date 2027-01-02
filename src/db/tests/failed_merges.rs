@@ -2741,6 +2741,125 @@ fn a_settle_with_a_range_due_makes_no_failed_fold_again() {
     }
 }
 
+/// `db` settled on a thread of its own, its merges let go one at a time, the
+/// first in flight already and held at its start (`Db::hold_merge_start`): at
+/// the settle's wait for each, how many of the segments live before it have
+/// gone from the directory, once nothing holds any of those.
+fn replaced_by_round(db: &mut Db) -> Vec<usize> {
+    // Lifted however the test ends, for the settle's thread to end.
+    struct Holds(std::sync::Arc<Shared>);
+    impl Drop for Holds {
+        fn drop(&mut self) {
+            self.0.merge_hold.store(0, AtomicOrdering::Release);
+        }
+    }
+    let sh = db.shared.clone();
+    let was: Vec<(PathBuf, std::sync::Weak<Seg>)> = {
+        let _op = db.op();
+        let of = |s: &std::sync::Arc<Seg>| (db.dir.join(&s.name), std::sync::Arc::downgrade(s));
+        db.segs().iter().map(of).collect()
+    };
+    let hold = |bit: u8, on: bool| Db::set_hold(&sh.merge_hold, bit, on);
+    let joins = || sh.joins_begun.load(AtomicOrdering::Acquire);
+    let begun = joins();
+    let mut rounds = Vec::new();
+    std::thread::scope(|s| {
+        let _lifted = Holds(sh.clone());
+        let settle = s.spawn(|| db.settle().unwrap());
+        loop {
+            crate::bytes::wait_for("the settle's next wait for a merge, or its end", || {
+                joins() > begun + rounds.len() || settle.is_finished()
+            });
+            if joins() == begun + rounds.len() {
+                break;
+            }
+            let gone: Vec<_> = was.iter().filter(|(p, _)| !vault::exists(p)).collect();
+            let kept = || gone.iter().filter(|(_, s)| s.strong_count() > 0).count();
+            crate::bytes::wait_for_with(
+                || kept() == 0,
+                || format!("{} of {} to go, past {rounds:?}", kept(), gone.len()),
+            );
+            rounds.push(gone.len());
+            // This merge let by, and the next one held: it stands at its
+            // landing while the starts are held again.
+            hold(MERGE_HOLD_LANDING, true);
+            hold(MERGE_HOLD_START, false);
+            crate::bytes::wait_for("the merge at its landing", || {
+                sh.merge_hold.load(AtomicOrdering::Acquire) & MERGE_HOLD_WAITING != 0
+            });
+            hold(MERGE_HOLD_START, true);
+            hold(MERGE_HOLD_LANDING, false);
+        }
+        settle.join().unwrap();
+    });
+    rounds
+}
+
+/// A settle lets go of what each of its merges replaced before it waits for
+/// the next: of the one it found in flight, of those that had failed, of the
+/// ranges due by their deletes, and of the joins of what these left small.
+/// Kept until it answered, the inputs of them all would have their room
+/// beside the outputs.
+#[test]
+fn a_settle_lets_go_of_what_each_merge_replaced_before_the_next() {
+    let d = scratch("settle-rounds");
+    let mut model = Model::new();
+    let mut db = apart(&d, &mut model, 13, true, 1);
+    db.hold_merge_start(true);
+    // The first three ranges due by their deletes, and three that are not.
+    for k in [8, 9, 108, 109, 208, 209, 305, 405, 505] {
+        db.delete(&key(k));
+        model.remove(&key(k));
+    }
+    db.commit().unwrap();
+    db.seal().unwrap();
+    db.with_maint(|m| {
+        m.join_seal(false)?;
+        assert_eq!((m.compacting.len(), m.l0_len()), (1, 6), "premise");
+        for r in [3, 4] {
+            let at = (m.segs()[r].lo.clone(), m.segs()[r].hi.clone());
+            let of = |s: &&std::sync::Arc<Seg>| s.lo == at.0 && s.hi == at.1;
+            let names: Vec<String> = m.segs().iter().filter(of).map(|s| s.name.clone()).collect();
+            assert_eq!(names.len(), 2, "premise: a piece over range {r}");
+            m.not_yet_again(names, false);
+        }
+        Ok(())
+    })
+    .unwrap();
+    joins_on(&mut db);
+    // The first range, the two that failed, the two others that are due, and
+    // the joins of the six above the piece that stays and of the five below.
+    assert_eq!(replaced_by_round(&mut db), [0, 2, 4, 6, 8, 10, 16]);
+    assert_eq!(db.levels(), (4, 1));
+    holds(&db, &model, "settled");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// As above where the segment work has a thread, whose answer the writer
+/// waits for: neither of the two keeps what a merge replaced.
+#[test]
+fn a_settle_keeps_nothing_replaced_while_it_waits_for_the_works_thread() {
+    let d = scratch("settle-rounds-away");
+    let mut model = Model::new();
+    let db = apart(&d, &mut model, 6, true, 1);
+    let o = Options {
+        publish_in_background: true,
+        ..db.opts.clone()
+    };
+    drop(db);
+    let mut db = Db::open(&d, o).unwrap();
+    db.hold_merge_start(true);
+    thin(&mut db, &mut model, &[0, 1, 2, 3, 4, 5], 5);
+    crate::bytes::wait_for("a merge in flight", || db.in_flight().1);
+    assert_eq!(db.levels(), (6, 6), "premise: a piece a range");
+    assert_eq!(replaced_by_round(&mut db), [0, 2, 4, 6, 8, 10]);
+    assert_eq!(db.levels(), (6, 0));
+    holds(&db, &model, "settled");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A flush that does not partition, and an inline store's commit, land a
 /// merge that has ended, and give away what it emptied.
 #[test]
