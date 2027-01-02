@@ -156,10 +156,13 @@ impl Db {
     /// for what waits. Not behind another refusal in a store that takes each write
     /// by itself (`Atomicity::Write`), a write too long for instance: that is
     /// answered once, and of the writes behind it alone by an answer of their own.
+    /// Nor under a kept failure (`Db::lost`), which waits for every call: the
+    /// close asks for nothing there (`run_close_asks`), and is made.
     #[cold]
     #[inline(never)]
     fn close_refused(&self) -> bool {
-        self.pending_err.is_some()
+        self.lost.is_none()
+            && self.pending_err.is_some()
             && (matches!(self.refused, Refused::Waits { close: true }) || !self.goes_past())
     }
 
