@@ -9,7 +9,7 @@
    Compiling memmap2 v0.9.11
    Compiling ring v0.17.14
    Compiling supdb v0.2.0 (/tmp/faults/tree)
-    Finished `checked` profile [optimized + debuginfo] target(s) in 8m 23s
+    Finished `checked` profile [optimized + debuginfo] target(s) in 9m 44s
   Executable unittests src/lib.rs (target/checked/build/supdb/683426cb38dc8c97/out/supdb-683426cb38dc8c97)
   Executable tests/db.rs (target/checked/build/supdb/e2f140a8975e9cc1/out/db-e2f140a8975e9cc1)
   Executable tests/durable.rs (target/checked/build/supdb/c812dde13608e193/out/durable-c812dde13608e193)
