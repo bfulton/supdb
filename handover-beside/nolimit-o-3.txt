@@ -1,0 +1,35 @@
+load 2.47 s
+sec before 1 scans 371710 writes 0 slowest_us 508
+sec before 2 scans 321279 writes 0 slowest_us 1565
+sec before 3 scans 285994 writes 0 slowest_us 332
+part before 3.00 s, 326268 scans a second, 0 writes a second
+count before rd_scans=979033 rd_blockpath=979034 canon_tried=979035 merge_plans=1 table_drops=1 maint_cpu_us=8893 zpage_sel_steps=29 zpage_sel_s1=3
+sec rewrite 1 scans 135858 writes 148000 slowest_us 20319
+sec rewrite 2 scans 208915 writes 116000 slowest_us 27565
+sec rewrite 3 scans 132545 writes 186000 slowest_us 42683
+sec rewrite 4 scans 54987 writes 150000 slowest_us 30060
+sec rewrite 5 scans 70525 writes 150000 slowest_us 48055
+sec rewrite 6 scans 121288 writes 150000 slowest_us 17758
+sec rewrite 7 scans 45080 writes 85000 slowest_us 47770
+sec rewrite 8 scans 131793 writes 74000 slowest_us 74580
+sec rewrite 9 scans 100505 writes 291000 slowest_us 61975
+sec rewrite 10 scans 134753 writes 150000 slowest_us 29640
+sec rewrite 11 scans 134949 writes 150000 slowest_us 32569
+sec rewrite 12 scans 118072 writes 150000 slowest_us 19732
+sec rewrite 13 scans 160180 writes 99000 slowest_us 37721
+sec rewrite 14 scans 195631 writes 128000 slowest_us 34910
+sec rewrite 15 scans 105138 writes 223000 slowest_us 39498
+sec rewrite 16 scans 77821 writes 150000 slowest_us 27054
+sec rewrite 17 scans 92912 writes 150000 slowest_us 32810
+sec rewrite 18 scans 103643 writes 150000 slowest_us 17413
+sec rewrite 19 scans 172964 writes 89000 slowest_us 33082
+sec rewrite 20 scans 168375 writes 126000 slowest_us 22050
+sec rewrite 21 scans 3288 writes 85000 slowest_us 33481
+part rewrite 20.17 s, 122443 scans a second, 148763 writes a second
+count rewrite wal_pages=123542 snapshots_stood=40 snapshot_extends=132 form_takes=1838142 blk_by_reader=801130 blk_by_engine=92765 rd_scans=2476116 rd_blockpath=2476115 canon_tried=2476115 canon_hit=488102 cache_bytes_at_end=348006784 seals=13 publishes=40 wal_rotations=15 freeze_ms=8 frozen_ahead0=13 publish_ms=9 seal_sorts=13 seal_sort_ms=365 seal_snap_ms=522 frozen_sorts=16 seal_table_copies=13 upkeep_ms=19476 upkeep_holds=3000 upkeep_hold_us=5991335 upkeep_passes=969 merge_syncs=124 segments=13 pieces=13 merge_record_inputs=195 unsealed_keys=49000 pool_bytes=30277632 pool_takes=222 pool_gives=237 merges_landed=27 merge_plans=68 merges_beside=20 keyseqs_kept=39 blk_by_upkeep=92765 table_drops=13 ahead_starts=1 ahead_installed=994 settle_notable=222107 fill_fresh=965 ahead_skip_overlay=45886 ahead_built=994 fill_from_form=135561 patch_at_rank=1718638 copies_packed=46879 sweep_shortcuts=1093 builds_copy=46879 builds_sparse=45886 seeks_planned=2995000 patch_asks=2230188 form_heads_ahead=2874903 table_lines_ahead=2840900 settle_runs=977 settle_keys=2995000 settle_blocks=2565096 settle_built=44921 upkeep_wait_us=78718 upkeep_cpu_us=17200049 maint_cpu_us=894105 convert_build_us=1052614 pass_settle_us=15088621 pass_snap_us=551324 pass_fillwalk_us=454487 pass_fillbuild_us=539 fill_walked=15252142 fill_passes=968 fill_deferred=482 forms_cloned=2253541 settle_placed=1104704 settle_converted=135561 forms_trims=4 forms_trim_looks=18 forms_trim_us=864637 forms_rebased=39 forms_recut=2897 deltas_recut=40220 cut_asks=5658120 cut_record_reads=5658120 bounds_by_head=5400639 bounds_records=201011 land_bound_walks=169 bounds_walks=1600 zpage_sel_steps=190 zpage_sel_s1=19
+sec after 1 scans 254899 writes 0 slowest_us 2374
+sec after 2 scans 307889 writes 0 slowest_us 714
+sec after 3 scans 284148 writes 0 slowest_us 2425
+part after 3.00 s, 282230 scans a second, 0 writes a second
+count after blk_by_reader=32184 rd_scans=847001 rd_blockpath=847001 canon_tried=847001 settle_notable=885 maint_cpu_us=26831 pass_settle_us=59874 pass_snap_us=3295 fill_passes=1 fill_deferred=1 settle_placed=44006 forms_trims=1 forms_trim_looks=1 forms_trim_us=312691 cut_asks=155722 cut_record_reads=155722 zpage_sel_steps=30 zpage_sel_s1=3
+exit 0

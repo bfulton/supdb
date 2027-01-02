@@ -1,0 +1,23 @@
+load 1.89 s
+sec before 1 scans 490365 writes 0 slowest_us 380
+sec before 2 scans 505962 writes 0 slowest_us 311
+sec before 3 scans 508659 writes 0 slowest_us 121
+part before 3.00 s, 501611 scans a second, 0 writes a second
+count before snapshot_builds=1 rd_scans=1505066 rd_blockpath=1505067 canon_tried=1505067 merge_plans=1 table_drops=1 maint_cpu_us=7708 zpage_sel_steps=29 zpage_sel_s1=3
+sec rewrite 1 scans 204167 writes 217000 slowest_us 22459
+sec rewrite 2 scans 147536 writes 143000 slowest_us 34887
+sec rewrite 3 scans 35 writes 740000 slowest_us 146415
+sec rewrite 4 scans 17 writes 521000 slowest_us 112925
+sec rewrite 5 scans 13 writes 398000 slowest_us 233867
+sec rewrite 6 scans 20 writes 506000 slowest_us 105511
+sec rewrite 7 scans 16940 writes 276000 slowest_us 115520
+sec rewrite 8 scans 39977 writes 167000 slowest_us 44230
+sec rewrite 9 scans 1505 writes 32000 slowest_us 29168
+part rewrite 8.36 s, 49066 scans a second, 358832 writes a second
+count rewrite wal_pages=123542 snapshots_stood=31 snapshot_extends=78 form_takes=527584 blk_by_reader=164071 blk_by_engine=134793 rd_scans=410305 rd_blockpath=410304 canon_tried=410304 canon_hit=166508 forms_held_at_end=25768 form_bytes_at_end=186103656 cache_bytes_at_end=186103656 seals=13 publishes=37 wal_rotations=15 freeze_ms=181 join_wait_ms=159 frozen_ahead0=13 frozen_byte_waits=1 frozen_byte_wait_ms=159 publish_ms=7 seal_sorts=13 seal_sort_ms=441 seal_snap_ms=639 frozen_sorts=14 seal_table_copies=13 upkeep_ms=8040 upkeep_holds=2953 upkeep_hold_us=2957751 upkeep_passes=697 upkeep_abandons=4 upkeep_abandons_pinned=3 upkeep_abandons_unscanned=1 settle_apply_abandons=1 cache_growths=3 cache_copies_grants=2 merge_syncs=111 segments=17 pieces=17 merge_record_inputs=187 unsealed_keys=49000 pool_bytes=-4849664 pool_takes=60 pool_gives=63 merges_landed=24 merge_plans=58 merges_beside=17 keyseqs_kept=35 blk_by_upkeep=134793 table_drops=20 ahead_starts=5 ahead_stops=2 ahead_installed=29143 settle_notable=2043536 fill_fresh=28502 ahead_skip_overlay=45887 ahead_built=41175 install_gen_drop=51 fill_from_form=13247 patch_at_rank=120185 copies_packed=25776 sweep_shortcuts=4593 builds_copy=25776 builds_sparse=51773 builds_wide=57244 seeks_planned=1452000 patch_asks=130774 heads_owned=48 heads_owned_mb=22 heads_past_fill=48 form_heads_ahead=524706 table_lines_ahead=586614 settle_runs=664 settle_far=31 settle_keys=1297065 settle_blocks=985674 settle_built=101500 settle_sheds_declined=1 upkeep_wait_us=223 upkeep_cpu_us=4645269 maint_cpu_us=466005 convert_build_us=159604 pass_settle_us=6221694 pass_snap_us=472717 pass_fillwalk_us=406733 pass_fillbuild_us=362619 fill_walked=15713215 fill_passes=666 fill_deferred=636 ahead_skip_cold=4 forms_cloned=437452 settle_placed=66687 settle_converted=13247 forms_trims=11 forms_trim_looks=29 forms_trim_us=662575 forms_rebased=35 forms_recut=2022 deltas_recut=28143 zpage_stride_no_not_shaped=35 cut_asks=1596075 cut_record_reads=1596075 zpage_builds=35 zpage_build_pages=168097 zpage_build_bytes=703488000 zpage_build_stored=315 zpage_prebuilt=35 zpage_finish_builds=35 zpage_finish_waits=22 zpage_build_ahead_bytes=1000184000 bounds_by_head=3039780 bounds_records=129195 land_bound_walks=234 bounds_walks=968 zpage_sel_steps=76 zpage_sel_s1=8 zpage_build_wall_ms=4203 zpage_build_cpu_ms=3306 zpage_build_majflt=3 quiets=57 zpage_raw_rewarms=1 zpage_refills=1 zpage_raw_rewarm_files=50 zpage_raw_rewarm_bytes=149115128
+sec after 1 scans 267909 writes 0 slowest_us 1579
+sec after 2 scans 288867 writes 0 slowest_us 1226
+sec after 3 scans 289416 writes 0 slowest_us 305
+part after 3.00 s, 282039 scans a second, 0 writes a second
+count after form_takes=1903069 blk_by_reader=19294 rd_scans=846235 rd_blockpath=846235 canon_tried=846236 canon_hit=846236 pool_bytes=-9830400 maint_cpu_us=17170 pass_fillwalk_us=171 fill_walked=3407 fill_cuts=1 forms_trims=1 forms_trim_looks=2 forms_trim_us=52754 cut_asks=191609 cut_record_reads=191609 piece_willneeds=2800 block_willneeds=1317 dir_willneeds=2800 zpage_gate_at_end=1 zpage_phase_at_end=1 zpage_sel_steps=29 zpage_sel_s1=3 zpage_sel_t_f_ns=59897 zpage_sel_t_hit_scan_ns=2737 zpage_census_windows=27 zpage_census_scans=782120 zpage_census_scan_faults=16 zpage_census_scan_keys=78212000 zpage_census_t_hit_scan_ns=2737 zpage_samples=1 zpage_sampled=13 zpage_sample_us=104431 zpage_sample_w_z_bytes=391136712 zpage_sample_w_z_raw_bytes=391136712 zpage_coding_picks_raw=1 fills=1 zpage_sel_samples=1 zpage_sel_c_build_ns=446456655
+exit 0

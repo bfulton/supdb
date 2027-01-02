@@ -1,0 +1,35 @@
+load 2.06 s
+sec before 1 scans 448256 writes 0 slowest_us 147
+sec before 2 scans 474798 writes 0 slowest_us 720
+sec before 3 scans 467760 writes 0 slowest_us 150
+part before 3.00 s, 463478 scans a second, 0 writes a second
+count before rd_scans=1390879 rd_blockpath=1390880 canon_tried=1390880 merge_plans=1 table_drops=1 maint_cpu_us=8066 zpage_sel_steps=30 zpage_sel_s1=3
+sec rewrite 1 scans 231009 writes 150000 slowest_us 9710
+sec rewrite 2 scans 163630 writes 130000 slowest_us 26056
+sec rewrite 3 scans 136695 writes 170000 slowest_us 34597
+sec rewrite 4 scans 80584 writes 150000 slowest_us 35353
+sec rewrite 5 scans 100108 writes 150000 slowest_us 36252
+sec rewrite 6 scans 134929 writes 150000 slowest_us 14179
+sec rewrite 7 scans 46420 writes 143000 slowest_us 37494
+sec rewrite 8 scans 207766 writes 101000 slowest_us 29176
+sec rewrite 9 scans 123386 writes 206000 slowest_us 41099
+sec rewrite 10 scans 48592 writes 150000 slowest_us 28500
+sec rewrite 11 scans 97126 writes 150000 slowest_us 32077
+sec rewrite 12 scans 145009 writes 150000 slowest_us 10478
+sec rewrite 13 scans 58258 writes 92000 slowest_us 65386
+sec rewrite 14 scans 217346 writes 93000 slowest_us 8114
+sec rewrite 15 scans 96049 writes 265000 slowest_us 42094
+sec rewrite 16 scans 86509 writes 150000 slowest_us 30496
+sec rewrite 17 scans 124018 writes 150000 slowest_us 35847
+sec rewrite 18 scans 135028 writes 150000 slowest_us 12558
+sec rewrite 19 scans 104293 writes 121000 slowest_us 31272
+sec rewrite 20 scans 196051 writes 126000 slowest_us 16489
+sec rewrite 21 scans 28464 writes 53000 slowest_us 33937
+part rewrite 20.31 s, 126123 scans a second, 147727 writes a second
+count rewrite wal_pages=123542 snapshot_builds=1 snapshots_stood=40 snapshot_extends=126 form_takes=1765862 blk_by_reader=804835 blk_by_engine=127277 rd_scans=2561315 rd_blockpath=2561314 canon_tried=2561313 canon_hit=500263 forms_held_at_end=46880 form_bytes_at_end=347950272 cache_bytes_at_end=347957464 seals=13 publishes=40 wal_rotations=15 freeze_ms=10 frozen_ahead0=13 publish_ms=6 seal_sorts=13 seal_sort_ms=361 seal_snap_ms=491 frozen_sorts=16 seal_table_copies=13 upkeep_ms=19698 upkeep_holds=3000 upkeep_hold_us=6007578 upkeep_passes=997 merge_syncs=123 segments=13 pieces=13 merge_record_inputs=195 unsealed_keys=49000 pool_bytes=35520512 pool_takes=214 pool_gives=229 merges_landed=27 merge_plans=70 merges_beside=22 keyseqs_kept=39 blk_by_upkeep=127277 table_drops=13 ahead_starts=1 ahead_installed=994 settle_notable=162469 fill_fresh=965 ahead_skip_overlay=45886 ahead_built=994 fill_from_form=148933 patch_at_rank=1532203 copies_packed=58818 sweep_shortcuts=1054 builds_copy=58817 builds_sparse=57035 builds_wide=11425 seeks_planned=2979000 patch_asks=2132118 form_heads_ahead=2841851 table_lines_ahead=2820532 settle_runs=1005 settle_keys=2979000 settle_blocks=2514255 settle_built=68317 upkeep_wait_us=1627 upkeep_cpu_us=17222996 maint_cpu_us=610245 convert_build_us=1076384 pass_settle_us=15471132 pass_snap_us=659183 pass_fillwalk_us=739665 pass_fillbuild_us=464 fill_walked=28950275 fill_passes=997 fill_deferred=772 forms_cloned=2118307 settle_placed=1242901 settle_converted=148933 forms_trims=4 forms_trim_looks=20 forms_trim_us=1320451 forms_rebased=39 forms_recut=3712 deltas_recut=51476 cut_asks=5634066 cut_record_reads=5634066 bounds_by_head=5949401 bounds_records=209277 land_bound_walks=173 bounds_walks=1779 zpage_sel_steps=196 zpage_sel_s1=20
+sec after 1 scans 269597 writes 0 slowest_us 11788
+sec after 2 scans 311480 writes 0 slowest_us 733
+sec after 3 scans 252275 writes 0 slowest_us 1102
+part after 3.00 s, 277748 scans a second, 0 writes a second
+count after snapshot_extends=1 blk_by_reader=22927 rd_scans=833394 rd_blockpath=833394 canon_tried=833395 form_bytes_at_end=7192 fill_from_form=2 maint_cpu_us=15401 convert_build_us=11 fill_deferred=1 settle_placed=2 settle_converted=2 forms_trims=1 forms_trim_looks=1 forms_trim_us=195273 cut_asks=110543 cut_record_reads=110543 bounds_by_head=46200 bounds_records=666 bounds_walks=13 zpage_sel_steps=29 zpage_sel_s1=3
+exit 0
