@@ -7,11 +7,11 @@ cost: the head side's probes built
   declared gain spent, the base has it: supdb::blob::Blob::read_all_fixed_hashed 0.00564
   declared gain spent, the base has it: supdb::blob::Blob::read_all_fixed_hashed 0.996
   7 hot functions ran (3 on no line), 0 of them moved, +0.000 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
-== read_z (toggle): total 808,674,394 -> 807,674,601 (-5.00 an op over 200,000)
+== read_z (toggle): total 808,674,348 -> 807,674,601 (-5.00 an op over 200,000)
   3 functions moved
      -3.000 an op     -600,000       8,400,000 ->      7,800,000  supdb::db::Reader::read_placed
      -2.000 an op     -400,000      21,200,006 ->     20,800,006  supdb_bench::engines::supdb_get
-     +0.001 an op         +207       1,937,571 ->      1,937,778  read_only::heap::own_aligned
+     +0.001 an op         +253       1,937,525 ->      1,937,778  read_only::heap::own_aligned
   declared gain spent, the base has it: supdb::db::Reader::read_sources 7.01
   declared gain spent, the base has it: supdb::blob::Blob::read_exts 2
   declared gain spent, the base has it: supdb::blob::Blob::read_exts 2.01
@@ -69,12 +69,12 @@ cost: the head side's probes built
   declared gain spent, the base has it: supdb::db::Reader::refresh_snapshot_to 2.01
   declared gain spent, the base has it: supdb::db::Reader::sync_log 4.01
   38 hot functions ran (26 on no line), 5 of them moved, -2.929 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
-== scan_long (toggle): total 106,943,465 -> 106,947,697 (+4.23 an op over 1,000)
+== scan_long (toggle): total 106,943,580 -> 106,951,697 (+8.12 an op over 1,000)
   8 functions moved
+     +7.000 an op       +7,000               0 ->          7,000  supdb::db::Reader::scan_ends
      +6.000 an op       +6,000          30,011 ->         36,011  supdb::db::Reader::advise_scan
      -5.000 an op       -5,000         229,984 ->        224,984  supdb_bench::engines::supdb_range
-     +3.000 an op       +3,000               0 ->          3,000  supdb::db::Reader::scan_ends
-     +0.161 an op         +161             924 ->          1,085  lag0_probe::heap::own_aligned
+     +0.046 an op          +46           1,039 ->          1,085  lag0_probe::heap::own_aligned
      +0.045 an op          +45               0 ->             45  supdb::db::Reader::layout_of_seg
      +0.043 an op          +43               0 ->             43  core::iter::adapters::filter::Filter::next (over the engine)
      -0.033 an op          -33           4,382 ->          4,349  supdb::db::Reader::make_table
@@ -106,9 +106,9 @@ cost: the head side's probes built
   declared gain spent, the base has it: supdb::db::Reader::first_reaching 60.1
   declared gain spent, the base has it: supdb::db::Reader::scan_enters 54.2
   declared gain spent, the base has it: supdb::db::State::pieces_over 20.1
-  46 hot functions ran (33 on no line), 7 of them moved, +4.071 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+  46 hot functions ran (33 on no line), 7 of them moved, +8.071 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
   HOT GAINED: supdb::db::Reader::advise_scan +6.000 an op, +6,000 over the run
-  HOT GAINED: supdb::db::Reader::scan_ends +3.000 an op, +3,000 over the run
+  HOT GAINED: supdb::db::Reader::scan_ends +7.000 an op, +7,000 over the run
 == scan_z (toggle): total 76,382,307 -> 76,380,737 (-1.57 an op over 1,000)
   3 functions moved
      -2.000 an op       -2,000         453,985 ->        451,985  supdb_bench::engines::supdb_range
@@ -139,11 +139,11 @@ cost: the head side's probes built
   declared gain spent, the base has it: supdb::db::zpages::ZFence::tied_at_or_below 0.841
   80 hot functions ran (23 on no line), 2 of them moved, -1.984 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
   declared gain of 2.01 an op: supdb_bench::engines::supdb_range -2.000 an op
-== scan_long_z (toggle): total 609,473,057 -> 609,478,487 (+5.43 an op over 1,000)
+== scan_long_z (toggle): total 609,473,057 -> 609,482,487 (+9.43 an op over 1,000)
   5 functions moved
+     +7.000 an op       +7,000               0 ->          7,000  supdb::db::Reader::scan_ends
      +6.000 an op       +6,000          30,011 ->         36,011  supdb::db::Reader::advise_scan
      -4.000 an op       -4,000         460,835 ->        456,835  supdb_bench::engines::supdb_range
-     +3.000 an op       +3,000               0 ->          3,000  supdb::db::Reader::scan_ends
      +0.414 an op         +414       1,596,167 ->      1,596,581  lag0_probe::heap::own_aligned
      +0.016 an op          +16             101 ->            117  supdb::db::Reader::drop_blocks
   declared gain spent, the base has it: supdb::db::Reader::drop_blocks 0.0145
@@ -174,10 +174,10 @@ cost: the head side's probes built
   declared gain spent, the base has it: supdb::db::blocks::alloc 0.0615
   declared gain spent, the base has it: supdb::db::zpages::ZFence::at_or_below 1.41
   declared gain spent, the base has it: supdb::db::zpages::ZFence::tied_at_or_below 0.841
-  88 hot functions ran (29 on no line), 4 of them moved, +5.016 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+  88 hot functions ran (29 on no line), 4 of them moved, +9.016 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
   declared gain of 2.01 an op: supdb_bench::engines::supdb_range -4.000 an op
   HOT GAINED: supdb::db::Reader::advise_scan +6.000 an op, +6,000 over the run
-  HOT GAINED: supdb::db::Reader::scan_ends +3.000 an op, +3,000 over the run
+  HOT GAINED: supdb::db::Reader::scan_ends +7.000 an op, +7,000 over the run
 == scan_s (toggle): total 17,884,150 -> 17,882,166 (-1.98 an op over 1,000)
   2 functions moved
      -2.000 an op       -2,000         453,985 ->        451,985  supdb_bench::engines::supdb_range
@@ -191,11 +191,11 @@ cost: the head side's probes built
   declared gain spent, the base has it: supdb::db::zfile::ZCursor::walk_off_block 3.01
   39 hot functions ran (13 on no line), 2 of them moved, -1.984 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
   declared gain of 2.01 an op: supdb_bench::engines::supdb_range -2.000 an op
-== scan_long_s (toggle): total 292,991,448 -> 292,996,464 (+5.02 an op over 1,000)
+== scan_long_s (toggle): total 292,991,448 -> 293,000,464 (+9.02 an op over 1,000)
   4 functions moved
+     +7.000 an op       +7,000               0 ->          7,000  supdb::db::Reader::scan_ends
      +6.000 an op       +6,000          30,011 ->         36,011  supdb::db::Reader::advise_scan
      -4.000 an op       -4,000         460,835 ->        456,835  supdb_bench::engines::supdb_range
-     +3.000 an op       +3,000               0 ->          3,000  supdb::db::Reader::scan_ends
      +0.016 an op          +16             101 ->            117  supdb::db::Reader::drop_blocks
   declared gain spent, the base has it: supdb::db::Reader::drop_blocks 0.0145
   declared gain spent, the base has it: supdb::db::Reader::log_moved 0.165
@@ -209,37 +209,37 @@ cost: the head side's probes built
   declared gain spent, the base has it: supdb::db::zfile::ZCursor::walk_impl 1.01
   declared gain spent, the base has it: supdb::db::zfile::ZCursor::walk_off_block 3
   declared gain spent, the base has it: supdb::db::zfile::ZCursor::walk_off_block 3.01
-  49 hot functions ran (21 on no line), 4 of them moved, +5.016 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+  49 hot functions ran (21 on no line), 4 of them moved, +9.016 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
   declared gain of 2.01 an op: supdb_bench::engines::supdb_range -4.000 an op
   HOT GAINED: supdb::db::Reader::advise_scan +6.000 an op, +6,000 over the run
-  HOT GAINED: supdb::db::Reader::scan_ends +3.000 an op, +3,000 over the run
-== load_durable (whole): total 267,437,105 -> 267,446,601 (+0.09 an op over 100,000)
-  105 functions moved
+  HOT GAINED: supdb::db::Reader::scan_ends +7.000 an op, +7,000 over the run
+== load_durable (whole): total 267,432,086 -> 267,447,740 (+0.16 an op over 100,000)
+  107 functions moved
      +0.128 an op      +12,794       2,217,110 ->      2,229,904  __memcmp_avx2_movbe
-     -0.045 an op       -4,505          33,562 ->         29,057  supdb::db::Maint::z_tick
+     -0.044 an op       -4,447          33,562 ->         29,115  supdb::db::Maint::z_tick
+     +0.038 an op       +3,780           7,579 ->         11,359  supdb::db::Readers::walk_pins_at
      +0.026 an op       +2,630          14,492 ->         17,122  supdb::db::MemTable::recycle_stream
      +0.017 an op       +1,700           7,997 ->          9,697  supdb::db::Db::note_read_mode
-     -0.012 an op       -1,152          12,646 ->         11,494  supdb::bytes::start_thread::{closure#0}::call_once::{shim:vtable#0}
+     +0.010 an op         +995          73,326 ->         74,321  _int_malloc
+     -0.009 an op         -909          12,710 ->         11,801  supdb::bytes::start_thread::{closure#0}::call_once::{shim:vtable#0}
      +0.008 an op         +834          21,081 ->         21,915  supdb::db::AlignedWriter::stream_flush
-     -0.007 an op         -694           5,874 ->          5,180  std::thread::functions::park_timeout
-     -0.006 an op         -648          12,672 ->         12,024  std::sys::pal::unix::time::Timespec::sub_timespec
-     +0.006 an op         +577          73,737 ->         74,314  _int_malloc
-     -0.004 an op         -448          10,496 ->         10,048  std::sys::pal::unix::time::Timespec::now
-     -0.004 an op         -385           7,865 ->          7,480  clock_gettime@@GLIBC_2.17
-     -0.004 an op         -350           2,795 ->          2,445  std::sync::mpmc::Receiver::try_recv
-     -0.003 an op         -292           2,176 ->          1,884  supdb::db::Maint::collect
-     -0.003 an op         -280           2,040 ->          1,760  supdb::db::Maint::z_step
-     +0.003 an op         +260           4,221 ->          4,481  supdb::db::AlignedWriter::landed
-     -0.003 an op         -259           1,924 ->          1,665  supdb::db::Maint::sweep_spares
+     -0.006 an op         -566           5,950 ->          5,384  std::thread::functions::park_timeout
+     -0.005 an op         -540          12,708 ->         12,168  std::sys::pal::unix::time::Timespec::sub_timespec
+     +0.005 an op         +487           1,009 ->          1,496  supdb::db::RetireList::sweep_taking
+     -0.004 an op         -368          10,528 ->         10,160  std::sys::pal::unix::time::Timespec::now
+     -0.003 an op         -319           7,887 ->          7,568  clock_gettime@@GLIBC_2.17
+     -0.003 an op         -300           2,795 ->          2,495  std::sync::mpmc::Receiver::try_recv
+     +0.003 an op         +255           4,221 ->          4,476  supdb::db::AlignedWriter::landed
      +0.002 an op         +247       5,451,506 ->      5,451,753  __memcpy_avx_unaligned_erms
+     -0.002 an op         -240           2,040 ->          1,800  supdb::db::Maint::z_step
+     -0.002 an op         -234           2,138 ->          1,904  supdb::db::Maint::collect
      -0.002 an op         -225             225 ->              0  supdb::db::Db::close_run::{closure#2}
-     -0.002 an op         -209           1,647 ->          1,438  supdb::db::RetireList::sweep_taking
+     -0.002 an op         -222           1,924 ->          1,702  supdb::db::Maint::sweep_spares
      +0.002 an op         +200               0 ->            200  supdb::db::SegmentWriter::finished_len_bound
+     +0.002 an op         +189           4,370 ->          4,559  malloc_consolidate
+     +0.002 an op         +185             277 ->            462  supdb::db::Reader::sweep_retired_states
      +0.001 an op         +143          83,129 ->         83,272  _dl_relocate_object
      -0.001 an op         -140           1,064 ->            924  _int_memalign
-     -0.001 an op         -126           1,297 ->          1,171  supdb::db::Reader::leave
-     -0.001 an op         -126             936 ->            810  supdb::db::Maint::one_look
-     +0.001 an op         +112           1,988 ->          2,100  std::thread::functions::park
   declared gain spent, the base has it: supdb::blob::open_head 0.0131
   declared gain spent, the base has it: supdb::db::Db::commit_direct 0.0119
   declared gain spent, the base has it: supdb::db::Db::create::{closure#6} 0.0149
@@ -254,37 +254,37 @@ cost: the head side's probes built
   declared gain spent, the base has it: supdb::db::AlignedWriter::stream_hash 0.0324
   declared gain spent, the base has it: supdb::db::Db::append_pinned 1.01
   declared gain spent, the base has it: supdb::db::Db::append_pinned 1.01
-  384 hot functions ran (319 on no line), 48 of them moved, +0.058 an op between them; slack 1,000 instructions a function over the run, 0 functions held to a bound of their own
+  384 hot functions ran (319 on no line), 51 of them moved, +0.059 an op between them; slack 1,000 instructions a function over the run, 0 functions held to a bound of their own
   declared gain of 0.0114 an op: supdb::db::Db::commit_direct -0.000 an op
   declared gain of 0.0161 an op: supdb::db::Db::note_read_mode +0.017 an op
   HOT GAINED: supdb::db::MemTable::recycle_stream +0.026 an op, +2,630 over the run
-== load_buffered (whole): total 235,739,871 -> 235,641,886 (-1.63 an op over 60,000)
+== load_buffered (whole): total 235,790,686 -> 235,644,835 (-2.43 an op over 60,000)
   134 functions moved
-     -1.639 an op      -98,334       6,959,646 ->      6,861,312  __memset_avx2_unaligned_erms
-     -0.129 an op       -7,752          35,170 ->         27,418  supdb::db::Maint::z_tick
-     -0.082 an op       -4,946         231,128 ->        226,182  _int_malloc
-     +0.063 an op       +3,765          64,389 ->         68,154  supdb::db::Readers::walk_pins_at
+     -2.732 an op     -163,891       7,025,226 ->      6,861,335  __memset_avx2_unaligned_erms
+     +0.099 an op       +5,919       1,328,280 ->      1,334,199  __memcmp_avx2_movbe
+     +0.033 an op       +1,985          27,599 ->         29,584  supdb::db::Maint::z_tick
+     +0.025 an op       +1,478          26,267 ->         27,745  malloc_consolidate
      -0.021 an op       -1,254           1,254 ->              0  supdb::db::Db::close_run::{closure#2}
-     +0.019 an op       +1,138       1,331,589 ->      1,332,727  __memcmp_avx2_movbe
      +0.018 an op       +1,104               0 ->          1,104  supdb::db::SegmentWriter::finished_len_bound
      +0.017 an op       +1,020           4,782 ->          5,802  supdb::db::Db::note_read_mode
-     +0.013 an op         +788          39,157 ->         39,945  _int_free_merge_chunk
-     -0.012 an op         -732           9,244 ->          8,512  supdb::db::RetireList::sweep_taking
-     +0.012 an op         +716         146,434 ->        147,150  _int_free
-     +0.010 an op         +599          18,738 ->         19,337  __malloc_arena_thread_freeres
+     +0.016 an op         +989       4,322,584 ->      4,323,573  __memcpy_avx_unaligned_erms
+     -0.015 an op         -917           9,603 ->          8,686  supdb::db::RetireList::sweep_taking
      +0.010 an op         +576               0 ->            576  supdb::db::Slots::new
-     +0.009 an op         +516               0 ->            516  supdb::db::Reader::sweep_behind
+     +0.010 an op         +573         225,910 ->        226,483  _int_malloc
+     +0.009 an op         +540             255 ->            795  sbrk
+     +0.009 an op         +537          29,565 ->         30,102  unlink_chunk.isra.0
+     +0.009 an op         +527          64,240 ->         64,767  free
+     +0.009 an op         +525               0 ->            525  supdb::db::Reader::sweep_behind
      +0.008 an op         +504          12,462 ->         12,966  supdb::db::AlignedWriter::stream_flush
-     +0.006 an op         +386          17,187 ->         17,573  _int_free_maybe_consolidate
-     -0.006 an op         -379          11,705 ->         11,326  supdb::bytes::start_thread::{closure#0}::call_once::{shim:vtable#0}
+     -0.008 an op         -462           5,429 ->          4,967  _int_memalign
+     +0.008 an op         +452          22,119 ->         22,571  calloc
+     +0.007 an op         +415          79,064 ->         79,479  malloc
+     +0.006 an op         +378          10,022 ->         10,400  supdb::db::Db::create_in::{closure#6}
      -0.006 an op         -360             360 ->              0  supdb::db::Index::with_slots
-     +0.006 an op         +356          64,365 ->         64,721  free
-     +0.005 an op         +324             471 ->            795  sbrk
-     +0.005 an op         +324          10,022 ->         10,346  supdb::db::Db::create_in::{closure#6}
-     +0.005 an op         +323             456 ->            779  supdb::db::Shared::trim_swept
-     -0.005 an op         -301          30,323 ->         30,022  unlink_chunk.isra.0
-     +0.004 an op         +247          26,325 ->         26,572  malloc_consolidate
-     +0.004 an op         +241       4,322,650 ->      4,322,891  __memcpy_avx_unaligned_erms
+     +0.006 an op         +342             456 ->            798  supdb::db::Shared::trim_swept
+     +0.005 an op         +328             386 ->            714  supdb::db::Maint::seal_placed_wait
+     -0.005 an op         -273          11,422 ->         11,149  supdb::bytes::start_thread::{closure#0}::call_once::{shim:vtable#0}
+     +0.004 an op         +265               0 ->            265  systrim.constprop.0
   declared gain spent, the base has it: supdb::blob::open_head 0.131
   declared gain spent, the base has it: supdb::bytes::MmapBytes::store_map 0.014
   declared gain spent, the base has it: supdb::bytes::ThreadHandle::join 0.0187
@@ -350,25 +350,26 @@ cost: the head side's probes built
   declared gain spent, the base has it: supdb::db::AlignedWriter::stream_hash 0.0324
   declared gain spent, the base has it: supdb::db::Db::append_pinned 1.01
   declared gain spent, the base has it: supdb::db::Db::append_pinned 1.01
-  374 hot functions ran (317 on no line), 59 of them moved, +0.071 an op between them; slack 600 instructions a function over the run, 0 functions held to a bound of their own
+  373 hot functions ran (316 on no line), 55 of them moved, +0.084 an op between them; slack 600 instructions a function over the run, 0 functions held to a bound of their own
   declared gain of 0.011 an op: supdb::db::Db::commit_direct -0.000 an op
   declared gain of 0.0161 an op: supdb::db::Db::note_read_mode +0.017 an op
   HOT GAINED: supdb::db::SegmentWriter::finished_len_bound +0.018 an op, +1,104 over the run
-== commit_durable (toggle): total 44,732,510 -> 44,751,393 (+0.19 an op over 100,000)
-  19 functions moved
+== commit_durable (toggle): total 44,732,517 -> 44,751,393 (+0.19 an op over 100,000)
+  20 functions moved
      +0.128 an op      +12,794       2,216,792 ->      2,229,586  __memcmp_avx2_movbe
      +0.026 an op       +2,630          14,492 ->         17,122  supdb::db::MemTable::recycle_stream
      +0.017 an op       +1,700           7,997 ->          9,697  supdb::db::Db::note_read_mode
      +0.008 an op         +834          21,081 ->         21,915  supdb::db::AlignedWriter::stream_flush
      +0.005 an op         +498           9,479 ->          9,977  _int_malloc
-     +0.003 an op         +250           4,058 ->          4,308  supdb::db::AlignedWriter::landed
+     +0.002 an op         +235           4,073 ->          4,308  supdb::db::AlignedWriter::landed
      +0.001 an op         +100          12,000 ->         12,100  supdb::db::Db::commit
      +0.000 an op          +42             984 ->          1,026  unlink_chunk.isra.0
      -0.000 an op          -39          39,410 ->         39,371  supdb::db::Db::commit_direct
+     +0.000 an op          +32              32 ->             64  supdb::bytes::ThreadWaker::owe
      +0.000 an op          +32           6,930 ->          6,962  malloc
      -0.000 an op          -16         259,451 ->        259,435  __memset_avx2_unaligned_erms
      +0.000 an op          +15             113 ->            128  supdb::db::Db::open_direct_table
-     +0.000 an op          +12             384 ->            396  syscall
+     -0.000 an op          -12             408 ->            396  syscall
      +0.000 an op          +11       4,417,008 ->      4,417,019  __memcpy_avx_unaligned_erms
      +0.000 an op           +8              64 ->             72  alloc_perturb
      +0.000 an op           +4              79 ->             83  supdb::db::StoreThread::spawn
@@ -411,8 +412,8 @@ cost: the head side's probes built
   declared gain spent, the base has it: supdb::db::ByteArena::pages_to 0.0504
   declared gain spent, the base has it: supdb::db::Db::commit_direct 0.016
   declared gain spent, the base has it: supdb::db::Db::append_pinned 1.01
-  122 hot functions ran (78 on no line), 11 of them moved, +0.055 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
-  declared gain of 0.0058 an op: supdb::db::AlignedWriter::landed +0.003 an op
+  122 hot functions ran (78 on no line), 12 of them moved, +0.055 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+  declared gain of 0.0058 an op: supdb::db::AlignedWriter::landed +0.002 an op
   declared gain of 0.0084 an op: supdb::db::AlignedWriter::stream_flush +0.008 an op
   declared gain of 0.0114 an op: supdb::db::Db::commit_direct -0.000 an op
   declared gain of 0.0161 an op: supdb::db::Db::note_read_mode +0.017 an op
@@ -431,8 +432,8 @@ cost: the head side's probes built
      +0.002 an op          +15             113 ->            128  supdb::db::Db::open_direct_table
      +0.001 an op          +11         454,314 ->        454,325  __memcpy_avx_unaligned_erms
      +0.001 an op          +10           1,200 ->          1,210  supdb::db::Db::commit
-     -0.000 an op           -4              60 ->             56  alloc_perturb
      +0.000 an op           +4             448 ->            452  supdb::db::RetireList::sweep_taking
+     -0.000 an op           -4              60 ->             56  alloc_perturb
      +0.000 an op           +3             476 ->            479  supdb::db::Db::hand_over_upkeep
      +0.000 an op           +1         148,101 ->        148,102  core::ptr::drop_glue (over the engine)
      -0.000 an op           -1           4,308 ->          4,307  supdb::db::Db::commit_direct
@@ -471,33 +472,33 @@ cost: the head side's probes built
   declared gain of 0.0084 an op: supdb::db::AlignedWriter::stream_flush +0.008 an op
   declared gain of 0.011 an op: supdb::db::Db::commit_direct -0.000 an op
   declared gain of 0.0161 an op: supdb::db::Db::note_read_mode +0.017 an op
-== work (whole): total 609,421,125 -> 609,115,582 (-1.02 an op over 300,000)
-  103 functions moved
+== work (whole): total 609,406,617 -> 609,106,217 (-1.00 an op over 300,000)
+  117 functions moved
      -3.665 an op   -1,099,451      29,058,146 ->     27,958,695  supdb::db::Db::put_pinned
      +1.374 an op     +412,284       3,947,510 ->      4,359,794  supdb::db::MemTable::rebuild_index
      +1.333 an op     +400,000       2,600,000 ->      3,000,000  supdb::db::Reader::read_placed
-     -0.025 an op       -7,463          95,760 ->         88,297  supdb::bytes::start_thread::{closure#0}::call_once::{shim:vtable#0}
-     -0.017 an op       -5,062          36,430 ->         31,368  std::thread::functions::park_timeout
+     -0.016 an op       -4,787          90,538 ->         85,751  supdb::bytes::start_thread::{closure#0}::call_once::{shim:vtable#0}
+     -0.011 an op       -3,381          32,987 ->         29,606  std::thread::functions::park_timeout
      -0.009 an op       -2,658          88,482 ->         85,824  _int_malloc
      +0.009 an op       +2,576          12,084 ->         14,660  supdb::db::Db::note_read_mode
-     -0.005 an op       -1,504          23,728 ->         22,224  std::sys::pal::unix::time::Timespec::now
-     -0.004 an op       -1,277          62,627 ->         61,350  supdb::db::Maint::z_tick
-     -0.004 an op       -1,144          20,658 ->         19,514  clock_gettime@@GLIBC_2.17
+     -0.004 an op       -1,215          57,459 ->         56,244  __vfscanf_internal
      +0.004 an op       +1,134       4,282,015 ->      4,283,149  __memcmp_avx2_movbe
-     -0.004 an op       -1,104          10,008 ->          8,904  syscall
+     -0.003 an op       -1,022          62,118 ->         61,096  supdb::db::Maint::z_tick
      +0.003 an op         +984       3,587,211 ->      3,588,195  __memset_avx2_unaligned_erms
+     -0.003 an op         -944          22,640 ->         21,696  std::sys::pal::unix::time::Timespec::now
      +0.003 an op         +903          34,062 ->         34,965  supdb::db::Db::hand_over_upkeep
-     -0.003 an op         -792          18,324 ->         17,532  std::sys::pal::unix::time::Timespec::sub_timespec
+     -0.003 an op         -796           9,284 ->          8,488  syscall
+     -0.002 an op         -704          19,811 ->         19,107  clock_gettime@@GLIBC_2.17
      +0.002 an op         +604          22,952 ->         23,556  supdb::db::Db::commit
+     -0.002 an op         -582          26,934 ->         26,352  ____strtoul_l_internal
      -0.002 an op         -576          22,062 ->         21,486  unlink_chunk.isra.0
      -0.002 an op         -572          42,392 ->         41,820  _int_free_merge_chunk
-     -0.002 an op         -500           5,043 ->          4,543  std::sync::mpmc::Receiver::try_recv
      +0.002 an op         +480               0 ->            480  supdb::db::Slots::new
-     -0.001 an op         -400           3,760 ->          3,360  supdb::db::Maint::z_step
-     -0.001 an op         -390           3,666 ->          3,276  supdb::db::Maint::collect
+     -0.001 an op         -432          17,676 ->         17,244  std::sys::pal::unix::time::Timespec::sub_timespec
      +0.001 an op         +382      24,351,699 ->     24,352,081  _int_free
-     -0.001 an op         -370           3,515 ->          3,145  supdb::db::Maint::sweep_spares
      +0.001 an op         +302             604 ->            906  supdb::db::Db::rotate_wal_by_size
+     -0.001 an op         -300             300 ->              0  supdb::db::Index::with_slots
+     +0.001 an op         +273      15,721,926 ->     15,722,199  __memcpy_avx_unaligned_erms
   declared gain spent, the base has it: supdb::db::KeyWord::of 3.03
   declared gain spent, the base has it: supdb::db::Reader::count 2.84
   declared gain spent, the base has it: supdb::db::Reader::emit_unsealed 1.69
@@ -523,36 +524,36 @@ cost: the head side's probes built
   declared gain spent, the base has it: work_probe::reads::{closure#0} 94.51
   declared gain spent, the base has it: work_probe::round 2.5
   declared gain spent, the base has it: work_probe::round 15.8
-  280 hot functions ran (224 on no line), 48 of them moved, -0.943 an op between them; slack 3,000 instructions a function over the run, 0 functions held to a bound of their own
+  280 hot functions ran (224 on no line), 47 of them moved, -0.943 an op between them; slack 3,000 instructions a function over the run, 0 functions held to a bound of their own
   declared gain of 1.37 an op: supdb::db::MemTable::rebuild_index +1.374 an op
   declared gain of 1.334 an op: supdb::db::Reader::read_placed +1.333 an op
-== merge (whole): total 1,353,294,176 -> 1,352,343,554 (-4.75 an op over 200,000)
-  162 functions moved
+== merge (whole): total 1,354,264,762 -> 1,352,672,666 (-7.96 an op over 200,000)
+  163 functions moved
      -5.984 an op   -1,196,885       3,918,785 ->      2,721,900  supdb::db::MemTable::rebuild_index
-     +5.720 an op   +1,143,941      84,992,441 ->     86,136,382  __memcpy_avx_unaligned_erms
-     -3.680 an op     -735,901      39,258,914 ->     38,523,013  __memset_avx2_unaligned_erms
+     -3.680 an op     -735,934      39,258,923 ->     38,522,989  __memset_avx2_unaligned_erms
+     +1.557 an op     +311,401      54,132,129 ->     54,443,530  __memcmp_avx2_movbe
      -1.025 an op     -205,036       4,863,264 ->      4,658,228  supdb::db::MemTable::probe_entry
-     +0.997 an op     +199,484       6,713,878 ->      6,913,362  free
+     +0.993 an op     +198,556       6,714,400 ->      6,912,956  free
+     +0.749 an op     +149,877      85,966,484 ->     86,116,361  __memcpy_avx_unaligned_erms
      -0.552 an op     -110,404       2,818,637 ->      2,708,233  supdb::db::MemTable::index_insert
-     -0.131 an op      -26,193      54,127,944 ->     54,101,751  __memcmp_avx2_movbe
-     -0.048 an op       -9,516         438,048 ->        428,532  _int_malloc
-     +0.038 an op       +7,571          64,414 ->         71,985  supdb::db::Readers::walk_pins_at
-     -0.021 an op       -4,279       4,739,564 ->      4,735,285  supdb::bytes::start_thread::{closure#0}::call_once::{shim:vtable#0}
-     -0.020 an op       -4,005          78,667 ->         74,662  _int_free_merge_chunk
-     -0.013 an op       -2,511          62,841 ->         60,330  unlink_chunk.isra.0
-     -0.009 an op       -1,741          33,607 ->         31,866  _int_free_maybe_consolidate
+     +0.038 an op       +7,573          64,414 ->         71,987  supdb::db::Readers::walk_pins_at
+     -0.028 an op       -5,562         436,560 ->        430,998  _int_malloc
+     -0.020 an op       -4,023          79,653 ->         75,630  _int_free_merge_chunk
+     -0.015 an op       -2,911          64,149 ->         61,238  unlink_chunk.isra.0
+     -0.014 an op       -2,873       4,738,395 ->      4,735,522  supdb::bytes::start_thread::{closure#0}::call_once::{shim:vtable#0}
+     +0.014 an op       +2,862          53,787 ->         56,649  malloc_consolidate
+     +0.009 an op       +1,717          33,369 ->         35,086  _int_free_maybe_consolidate
+     -0.007 an op       -1,363           6,527 ->          5,164  _int_memalign
      +0.006 an op       +1,104               0 ->          1,104  supdb::db::Slots::new
      -0.005 an op       -1,020           1,020 ->              0  supdb::db::Index::with_slots
-     -0.005 an op       -1,010           6,112 ->          5,102  _int_memalign
-     -0.004 an op         -872      11,087,541 ->     11,086,669  _int_free
-     -0.004 an op         -868       8,547,072 ->      8,546,204  malloc
-     -0.003 an op         -662          56,415 ->         55,753  malloc_consolidate
+     +0.004 an op         +824          29,663 ->         30,487  __malloc_arena_thread_freeres
      -0.003 an op         -599           3,383 ->          2,784  supdb::db::blocks::Source::alloc
-     -0.003 an op         -596       2,226,921 ->      2,226,325  core::ptr::drop_glue
+     -0.003 an op         -590       2,226,949 ->      2,226,359  core::ptr::drop_glue
+     -0.003 an op         -550       8,513,959 ->      8,513,409  realloc
+     -0.003 an op         -529       8,546,764 ->      8,546,235  malloc
      +0.003 an op         +515           8,265 ->          8,780  supdb::db::RetireList::sweep_taking
-     -0.002 an op         -465           4,776 ->          4,311  _mid_memalign.isra.0
-     -0.002 an op         -450             840 ->            390  supdb::db::MemTable::doubling_passes_top
-     -0.002 an op         -344          12,815 ->         12,471  std::thread::functions::park_timeout
+     -0.003 an op         -504           4,799 ->          4,295  _mid_memalign.isra.0
+     -0.002 an op         -496           3,231 ->          2,735  supdb::db::Maint::seal_phase_wait
   declared gain spent, the base has it: supdb::db::blocks::Held::give 0.0165
   declared gain spent, the base has it: merge_walk::main 0.51
   declared gain spent, the base has it: supdb::blob::Blob::check_as_read 0.0146
@@ -628,14 +629,15 @@ cost: the head side's probes built
   declared gain spent, the base has it: supdb::flatindex::regions_apart 0.018
   declared gain spent, the base has it: supdb::ordindex::OrdIndex::in_order 8.6
   declared gain spent, the base has it: supdb::db::Db::append_pinned 1.01
-  549 hot functions ran (436 on no line), 75 of them moved, -7.558 an op between them; slack 2,000 instructions a function over the run, 1 functions held to a bound of their own
+  549 hot functions ran (436 on no line), 77 of them moved, -7.557 an op between them; slack 2,000 instructions a function over the run, 1 functions held to a bound of their own
   bound 0.004 an op: supdb::db::blocks::Source::alloc -0.003 an op
-== land (toggle): total 352,874,619 -> 349,747,791 (-31.27 an op over 100,000)
-  77 functions moved
+== land (toggle): total 352,875,078 -> 349,736,764 (-31.38 an op over 100,000)
+  78 functions moved
     -14.205 an op   -1,420,476       3,876,214 ->      2,455,738  supdb::db::MemTable::rebuild_index
      -9.243 an op     -924,349      27,044,181 ->     26,119,832  supdb::db::Db::put_pinned
      -8.014 an op     -801,413       6,719,498 ->      5,918,085  __memset_avx2_unaligned_erms
      +0.125 an op      +12,456         707,472 ->        719,928  supdb::db::BuildCtx::prefetch_overlay
+     -0.108 an op      -10,812         155,716 ->        144,904  supdb::db::Maint::rank_before_publish
      +0.076 an op       +7,570          73,841 ->         81,411  supdb::db::Readers::walk_pins_at
      +0.023 an op       +2,343         189,196 ->        191,539  supdb::db::BuildCtx::table_bounds::{closure#2}
      -0.020 an op       -1,965         821,313 ->        819,348  land_probe::heap::own_aligned
@@ -652,11 +654,10 @@ cost: the head side's probes built
      -0.005 an op         -520         193,653 ->        193,133  land_probe::heap::free
      +0.005 an op         +464               0 ->            464  supdb::bytes::processors
      +0.004 an op         +390      20,918,499 ->     20,918,889  __memcpy_avx_unaligned_erms
-     -0.003 an op         -336           2,604 ->          2,268  supdb::db::blocks::free
      -0.003 an op         -336             336 ->              0  supdb::db::Db::take_fresh_mem
+     -0.003 an op         -336           2,604 ->          2,268  supdb::db::blocks::free
      -0.003 an op         -273             520 ->            247  land_probe::heap::posix_memalign
      +0.003 an op         +263             847 ->          1,110  supdb::db::WriterOp::drop
-     +0.002 an op         +240             791 ->          1,031  supdb::db::Maint::join_seal
   declared gain spent, the base has it: <<supdb::db::RetireList>::new::{closure#1} as core::ops::function::FnOnce>::call_once (over the engine) 0.0015
   declared gain spent, the base has it: <<supdb::db::RetireList>::new::{closure#2} as core::ops::function::FnOnce>::call_once (over the engine) 0.0011
   declared gain spent, the base has it: <<supdb::db::RetireList>::new::{closure#3} as core::ops::function::FnOnce>::call_once (over the engine) 0.00147
@@ -915,7 +916,7 @@ cost: the head side's probes built
   declared gain spent, the base has it: supdb::db::Reader::cache_over_binds 1.87
   declared gain spent, the base has it: supdb::db::Reader::settle_each 0.88
   declared gain spent, the base has it: supdb::db::blocks::Held::give 0.0165
-  354 hot functions ran (303 on no line), 55 of them moved, -23.244 an op between them; slack 64 instructions a function over the run, 1 functions held to a bound of their own
+  355 hot functions ran (304 on no line), 56 of them moved, -23.351 an op between them; slack 64 instructions a function over the run, 1 functions held to a bound of their own
   declared gain of 0.0047 an op: supdb::bytes::processors +0.005 an op
   declared gain of 0.001 an op: supdb::db::Db::commit +0.002 an op
   declared gain of 0.0009 an op: supdb::db::Db::fresh_table +0.001 an op
@@ -931,21 +932,22 @@ cost: the head side's probes built
   HOT GAINED: supdb::db::Db::op_begin +0.002 an op, +189 over the run
   HOT GAINED: supdb::db::Maint::join_compact +0.002 an op, +202 over the run
   HOT GAINED: supdb::db::Maint::join_seal +0.002 an op, +240 over the run
-  HOT GAINED: supdb::db::Maint::rank_before_publish +0.001 an op, +70 over the run
   HOT GAINED: supdb::db::Readers::pins_walk +0.001 an op, +116 over the run
   HOT GAINED: supdb::db::Readers::walk_pins_at +0.076 an op, +7,570 over the run
+  HOT GAINED: supdb::db::RecordWaits::over +0.002 an op, +161 over the run
   HOT GAINED: supdb::db::RetireList::sweep_taking +0.008 an op, +818 over the run
   HOT GAINED: supdb::db::WriterOp::drop +0.003 an op, +263 over the run
-== land_many (toggle): total 245,195,940 -> 245,218,217 (+0.89 an op over 25,000)
-  59 functions moved
+== land_many (toggle): total 245,193,645 -> 245,260,245 (+2.66 an op over 25,000)
+  60 functions moved
      -6.999 an op     -174,984       6,762,749 ->      6,587,765  supdb::db::Db::put_pinned
      -5.053 an op     -126,328         311,226 ->        184,898  supdb::db::Reader::make_table
      +4.287 an op     +107,187         212,762 ->        319,949  supdb::db::BuildCtx::table_bounds
      +4.040 an op     +101,000         944,933 ->      1,045,933  supdb::db::MemTable::rebuild_index
      +1.484 an op      +37,105         132,008 ->        169,113  alloc::vec::Vec::from_iter (over the engine)
+     +1.257 an op      +31,418               0 ->         31,418  supdb::db::RecordWaits::over
+     +1.038 an op      +25,955         309,177 ->        335,132  supdb::db::Maint::rank_before_publish
      +0.821 an op      +20,520               0 ->         20,520  supdb::db::Reader::layout_of_seg
      +0.819 an op      +20,467      18,578,854 ->     18,599,321  __memcmp_avx2_movbe
-     +0.546 an op      +13,662         309,177 ->        322,839  supdb::db::Maint::rank_before_publish
      +0.344 an op       +8,607               0 ->          8,607  supdb::db::Reader::make_table_kept_up
      +0.248 an op       +6,210         355,804 ->        362,014  supdb::db::BuildCtx::prefetch_overlay
      +0.151 an op       +3,785          41,658 ->         45,443  supdb::db::Readers::walk_pins_at
@@ -957,12 +959,11 @@ cost: the head side's probes built
      +0.062 an op       +1,540       1,796,087 ->      1,797,627  alloc::raw_vec::RawVecInner::finish_grow
      +0.038 an op         +960               0 ->            960  supdb::db::Slots::new
      -0.024 an op         -600             600 ->              0  supdb::db::Index::with_slots
-     -0.016 an op         -408           5,610 ->          5,202  clock_nanosleep@@GLIBC_2.17
      +0.016 an op         +407           5,341 ->          5,748  supdb::db::RetireList::sweep_taking
-     -0.008 an op         -192           2,640 ->          2,448  usleep
+     -0.008 an op         -204           4,845 ->          4,641  clock_nanosleep@@GLIBC_2.17
      +0.007 an op         +184      15,190,092 ->     15,190,276  __memcpy_avx_unaligned_erms
-     -0.006 an op         -152           2,226 ->          2,074  land_probe::alone
      +0.006 an op         +147             419 ->            566  supdb::db::WriterOp::drop
+     +0.005 an op         +120             407 ->            527  supdb::db::Maint::join_seal
   declared gain spent, the base has it: supdb::db::Db::put_pinned 3.03
   declared gain spent, the base has it: supdb::db::Reader::cache_over_binds 0.165
   declared gain spent, the base has it: supdb::db::Reader::cache_over_binds 1.87
@@ -1216,7 +1217,7 @@ cost: the head side's probes built
   declared gain spent, the base has it: supdb::ordindex::OrdIndex::over 0.274
   declared gain spent, the base has it: supdb::ordindex::OrdIndex::over 0.37
   declared gain spent, the base has it: unlink_chunk.isra.0 7.37
-  357 hot functions ran (306 on no line), 48 of them moved, +0.033 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+  358 hot functions ran (307 on no line), 49 of them moved, +1.781 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
   declared gain of 0.062 an op: alloc::raw_vec::RawVecInner::finish_grow +0.062 an op
   declared gain of 0.128 an op: supdb::db::Maint::promote_ranges +0.127 an op
   declared gain of 3.88 an op: supdb::db::MemTable::rebuild_index +4.040 an op
@@ -1230,11 +1231,12 @@ cost: the head side's probes built
   HOT GAINED: supdb::db::Db::op_begin +0.004 an op, +105 over the run
   HOT GAINED: supdb::db::Maint::join_compact +0.004 an op, +108 over the run
   HOT GAINED: supdb::db::Maint::join_seal +0.005 an op, +120 over the run
-  HOT GAINED: supdb::db::Maint::rank_before_publish +0.546 an op, +13,662 over the run
+  HOT GAINED: supdb::db::Maint::rank_before_publish +1.038 an op, +25,955 over the run
   HOT GAINED: supdb::db::MemTable::rebuild_index +4.040 an op, +101,000 over the run (declared 3.88 an op)
   HOT GAINED: supdb::db::Reader::layout_of_seg +0.821 an op, +20,520 over the run
   HOT GAINED: supdb::db::Reader::make_table_kept_up +0.344 an op, +8,607 over the run
   HOT GAINED: supdb::db::Readers::walk_pins_at +0.151 an op, +3,785 over the run
+  HOT GAINED: supdb::db::RecordWaits::over +1.257 an op, +31,418 over the run
   HOT GAINED: supdb::db::RetireList::sweep_taking +0.016 an op, +407 over the run
   HOT GAINED: supdb::db::WriterOp::drop +0.006 an op, +147 over the run
 == seal (toggle): total 90,770,177 -> 90,770,225 (+0.00 an op over 100,000)
