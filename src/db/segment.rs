@@ -2148,8 +2148,14 @@ pub(super) fn fences_met<R: Ranged>(
 
 /// Each partition's pieces, by their places in `l0`, in its order: the
 /// pieces that meet its range. One walk of the pieces, each finding its
-/// partitions, for whoever asks it of every partition.
+/// partitions, for whoever asks it of every partition. `parts` stand in
+/// key order, as a state holds them, which the search asks (`fences_met`).
 pub(super) fn pieces_met(parts: &[std::sync::Arc<Seg>], l0: &[std::sync::Arc<Seg>]) -> PiecesMet {
+    debug_assert!(
+        parts.is_sorted_by(|a, b| a.hi.as_ref().is_some_and(|hi| *hi <= b.lo)),
+        "the partitions are not in key order: {:?}",
+        parts.iter().map(|s| s.name.as_str()).collect::<Vec<_>>()
+    );
     let over: Vec<_> = l0.iter().map(|p| fences_met(parts, &p.lo, &p.hi)).collect();
     // Each partition's count, then where its places begin, then, as they
     // are laid down, where they end.

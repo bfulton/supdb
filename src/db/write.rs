@@ -3368,8 +3368,8 @@ impl Db {
     /// (`run_takes_no_write`), since it stays live behind the cut. The
     /// file and its writer are left alone, which under a kept failure no
     /// seal finishes, and the sequence numbers the batch took stay taken,
-    /// as the file holds them: a kept store writes no frame and names no
-    /// segment after, so nothing reads them in this life.
+    /// as the file holds them: a kept store writes no frame after, and a run
+    /// closed after (`leave_direct`) says by its name that it covers them.
     #[cold]
     #[inline(never)]
     pub(super) fn cut_run_at_mark(&mut self) {
@@ -4400,7 +4400,10 @@ impl Db {
             // commit with the run as the last one left it
             // (`run_commit_failed`).
             let arena = mem.stream_arena();
-            let to = arena.reserve_contig(wk.writing(), DIRECT_MARK_LEN)?;
+            let to = match arena.reserve_contig(wk.writing(), DIRECT_MARK_LEN) {
+                Ok(to) => to,
+                Err(e) => arena.mark_past_end(wk.writing(), DIRECT_MARK_LEN, e)?,
+            };
             if d.w.3 {
                 // The batch at once: its records lie one after another in
                 // the stream from where the last commit's marker ended,

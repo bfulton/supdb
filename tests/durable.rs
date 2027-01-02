@@ -1466,6 +1466,47 @@ fn a_write_that_cannot_be_put_back_is_kept_by_a_runs_commit_under_a_cipher() {
     a_stray_write_is_kept("run", under_cipher(), true, |db| db.commit());
 }
 
+/// A run closed after a write of the log that could not be put back leaves a
+/// store that opens: the slot that names its segment says where the log ends
+/// by the last record the log took. It said the record the device had refused,
+/// and every open after took the log for another history's. Under the policy
+/// that holds its commits, where the refusal is a sync's and the run stands
+/// whole: one whose own commit meets it is closed by no later call.
+#[cfg(target_os = "linux")]
+#[test]
+#[cfg(feature = "cipher")]
+fn a_run_closed_behind_a_write_that_cannot_be_put_back_leaves_a_store_that_opens() {
+    let d = scratch("dur-walwrite-stray-closed");
+    let opts = Options {
+        sync: SyncPolicy::Explicit,
+        adaptive_shape: false,
+        ..under_cipher()
+    };
+    let mut db = Db::create(&d, opts.clone()).unwrap();
+    db.append(b"a0", b"v0");
+    db.commit().unwrap();
+    db.sync().unwrap();
+    db.append(b"a1", b"v1");
+    db.commit().unwrap();
+    assert_eq!(db.direct_runs().0, 1, "the premise, one logged run");
+    db.fail_next_wal_write(5);
+    db.fail_next_wal_cut();
+    kept(db.sync(), "the sync whose write could not be put back");
+    // A write of a key below the run's last ends the run, and is not made.
+    let named = db.manifest_seq();
+    db.delete(b"a0");
+    wait_for("the run's segment named", || {
+        !db.in_flight().0 && db.manifest_seq() > named
+    });
+    assert_ne!(db.levels(), (0, 0), "the premise, the run's segment");
+    drop(db);
+    let db = Db::open(&d, opts).unwrap_or_else(|e| panic!("the store opens again: {e}"));
+    reads(&db, "a0", "v0", "reopened");
+    reads(&db, "a1", "v1", "reopened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Under the default policy a commit whose fdatasync failed leaves the
 /// store unable to answer `Ok` for anything after it until it is reopened,
 /// and an `Ok` that was given anyway is durable: every commit answered

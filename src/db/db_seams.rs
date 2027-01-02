@@ -1133,7 +1133,8 @@ impl Db {
     /// as its seal adds, and the pieces standing rise no further however many
     /// the partitions (`PiecesOwed`). Not where no merge is in flight or due
     /// (`pieces_past`): pieces under every partition's trigger are retired by
-    /// nobody, and the writer goes on. One load and a compare where the
+    /// nobody, and the writer goes on, as it does where the device has no room
+    /// for a merge. One load and a compare where the
     /// store's segments, pieces and partitions together, are within the
     /// allowance, which is every store out of reach of its room.
     #[inline]
@@ -1163,6 +1164,7 @@ impl Db {
         if pieces <= allow {
             return false;
         }
+        let put_off = self.shared.merges_put_off.load(AtomicOrdering::Relaxed);
         let owed = owed.get_or_insert_with(|| {
             let piece_ns = room.piece_ns();
             #[cfg(feature = "testing")]
@@ -1171,9 +1173,16 @@ impl Db {
                 .inject()
                 .and_then(|i| i.piece_ns())
                 .unwrap_or(piece_ns);
-            room.owed(allow, pieces, st.frozen.len(), piece_ns, self.seal_handed)
+            PiecesOwed {
+                put_off,
+                ..room.owed(allow, pieces, st.frozen.len(), piece_ns, self.seal_handed)
+            }
         });
-        if owed.paid(pieces, st.frozen.len()) {
+        // Nor for a merge behind one the device had no room for in the wait:
+        // that one gave no piece back, and the next range due has its merge in
+        // flight at once, refused as it was, for as long as the device is full
+        // and a range is due.
+        if owed.paid(pieces, st.frozen.len()) || owed.put_off != put_off {
             return false;
         }
         if self.shared.in_merge.load(AtomicOrdering::Acquire) > 0 {
@@ -2235,9 +2244,6 @@ impl Db {
         vault::guarded(path)
     }
 
-    /// A test's: the next seal's readable landing fails as a `Seg::open`
-    /// that cannot read the segment would, so the queue behind it is seen
-    /// to stop and a reopen to replay what the failed seal covered.
     /// A test's: the writer's next directory barrier fails, as a device
     /// error in the fsync would -- a rotation's for its new log file, or
     /// a run of ordered ingest's for its temp name.
@@ -2249,6 +2255,9 @@ impl Db {
             .store(true, AtomicOrdering::Release);
     }
 
+    /// A test's: the next seal's readable landing fails as a `Seg::open`
+    /// that cannot read the segment would, so the queue behind it is seen
+    /// to stop and a reopen to replay what the failed seal covered.
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn fail_next_landing(&self) {

@@ -2887,6 +2887,13 @@ impl Reader {
         }
     }
 
+    /// A test's: `Db::hold_merge_start` from a handle, for the same.
+    #[cfg(feature = "testing")]
+    #[doc(hidden)]
+    pub fn hold_merge_starts_from_handle(&self, on: bool) {
+        Db::set_hold(&self.shared.merge_hold, MERGE_HOLD_START, on);
+    }
+
     /// A test's: whether a merge's thread has written and dir-fsynced its
     /// outputs and waits at `Db::hold_merge_landing`. A handle's, and so
     /// the writer's: a test whose writer is parked on the merge reads it

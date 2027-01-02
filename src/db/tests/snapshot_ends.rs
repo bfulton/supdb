@@ -573,7 +573,9 @@ fn a_long_scan_alone(name: &str, opts: Options) {
     assert_eq!(ends_over(&r, "a dirty one", all), [ENDLESS; 2], "{name}");
     r.set_isolation(Isolation::Latest);
     assert!(a_scans(ends_over(&r, "again", all)[0]), "{name}: again");
-    assert_eq!(ends_over(&db, "the store's own", all), [ENDLESS; 2]);
+    for scan in [all, range] {
+        assert_eq!(ends_over(&db, "the store's own", scan), [ENDLESS; 2]);
+    }
     drop((r, db));
     let _ = std::fs::remove_dir_all(&d);
 }

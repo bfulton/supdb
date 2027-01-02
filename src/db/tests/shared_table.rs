@@ -5316,8 +5316,12 @@ fn a_run_due(name: &str) -> (std::path::PathBuf, crate::db::Db) {
     let mut n = 0u32;
     while db.live_table_bytes() < SEAL {
         db.put(format!("k{n:08}").as_bytes(), &[7; 100]);
+        if n == 0 {
+            db.commit().unwrap();
+        }
         n += 1;
     }
+    assert!(db.direct.is_some(), "premise: a run, begun");
     assert!(!db.table_handed(), "premise: held by nothing yet");
     (dir, db)
 }

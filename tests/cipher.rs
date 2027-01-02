@@ -7650,6 +7650,85 @@ fn a_log_file_from_another_history_behind_its_own_is_refused() {
     splice_after_a_cut_is_refused(Splice::Behind);
 }
 
+/// A slot of another history of the store beside the newest one, as a copy of
+/// the store that went on apart leaves it: a segment's name is counted, so both
+/// histories hold one name for two files, and the slot the open takes says
+/// which. Where the other slot stood in the file read first, the open read that
+/// history's segment among the newest's, a state the store never held, and
+/// removed the newest's own.
+#[test]
+fn a_slot_of_another_history_lends_no_file_to_the_one_taken() {
+    let _one = one_at_a_time();
+    let dir = common::scratch_name("slots-of-two-histories");
+    // A store of files: in one file the slot taken says where each stands.
+    let opts = || Options {
+        direct_ingest: false,
+        compact: false,
+        one_file: false,
+        ..under(14)
+    };
+    drop(Db::create(&dir, opts()).unwrap());
+    let copy = snapshot(&dir);
+    // A history run on from the copy, each key put and flushed in turn.
+    let run = |keys: u32, tag: u32| {
+        restore(&dir, &copy);
+        let mut db = Db::open(&dir, opts()).unwrap();
+        for i in 0..keys {
+            db.put(&k(i), &v(i, tag));
+            db.commit().unwrap();
+            db.flush().unwrap();
+            db.settle().unwrap();
+        }
+        drop(db);
+        snapshot(&dir)
+    };
+    let (first, second) = (run(1, 1), run(2, 2));
+    const SLOTS: [&str; 2] = ["manifest", "manifest.alt"];
+    let seq = |b: &[u8]| u64::from_le_bytes(b[9..17].try_into().unwrap());
+    let newest = |s: &[(String, Vec<u8>)]| {
+        let slots = s.iter().filter(|(n, _)| SLOTS.contains(&n.as_str()));
+        slots
+            .map(|(_, b)| b.clone())
+            .max_by_key(|b| seq(b))
+            .unwrap()
+    };
+    let (other, taken) = (newest(&first), newest(&second));
+    assert!(
+        seq(&other) < seq(&taken),
+        "the premise: the second history's slot is the newest"
+    );
+    let envelopes = |s: &[(String, Vec<u8>)]| -> Vec<(String, Vec<u8>)> {
+        let held = s.iter().filter(|(n, _)| n.starts_with("x-"));
+        held.cloned().collect()
+    };
+    for at in [0, 1] {
+        let mut mixed = second.clone();
+        mixed.retain(|(n, _)| !SLOTS.contains(&n.as_str()));
+        mixed.extend(envelopes(&first));
+        mixed.push((SLOTS[at].into(), other.clone()));
+        mixed.push((SLOTS[1 - at].into(), taken.clone()));
+        restore(&dir, &mixed);
+        for open in ["the open", "the open after"] {
+            let db = Db::open(&dir, opts()).unwrap();
+            for i in 0..2 {
+                let mut got = Vec::new();
+                db.read_all(&k(i), vf(&mut |x| got.push(x.to_vec())))
+                    .unwrap();
+                assert_eq!(
+                    got,
+                    [v(i, 2)],
+                    "{open}, the other slot in {}: key {i} of the newest's history",
+                    SLOTS[at]
+                );
+            }
+        }
+        for (n, _) in envelopes(&second) {
+            assert!(dir.join(&n).exists(), "{n}, the newest's own, stands");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Where an open's walk of the log is cut, for
 /// `a_slot_written_before_the_open_s_table_is_sealed_hands_on_to_what_it_needs`:
 /// straight after the open, before any slot; once a merge's slot is

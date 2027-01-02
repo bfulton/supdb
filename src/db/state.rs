@@ -4477,7 +4477,8 @@ impl Shared {
             }
         }
         drop(closing);
-        // The writer's wait for room reads an error as its answer.
+        // The writer's wait for room reads an error as its answer, where it is
+        // not a close's.
         self.room_wakers.wake();
     }
 

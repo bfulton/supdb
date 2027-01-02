@@ -537,14 +537,14 @@ A commit that returns `Err` has committed none of its batch, unless a sync
 failed: then what the device holds is unknown. Linux reports a writeback error
 once, so a second would answer `Ok` over bytes the device never took. A
 failed sync, a seal that fails, and a write that cannot be put back are kept
-(`Db::lost`), never retried: no manifest is written after them, and every later
-commit, `sync`, `flush`, `settle` and `close` answers the first failure until a
-reopen, past one word of a write refused before. Reads go on.
+(`Db::lost`), never retried: no manifest is written after a seal's, and every
+later commit, `sync`, `flush`, `settle` and `close` answers the first failure
+until a reopen, past one word of a write refused before. Reads go on.
 
 Two things are still synced after it, neither resting on that sync: the
 directory, once a file whose name it may have lost has a second name
-(a [guard](glossary.md#tables-and-seals)); and a manifest slot written before,
-whose segments were all durable.
+(a [guard](glossary.md#tables-and-seals)); and a manifest slot, whose segments
+are all durable.
 
 One case is given up for speed: damage among the last sync's commits before a
 crash reads as a torn tail, since nothing durable names them

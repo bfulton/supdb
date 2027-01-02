@@ -96,6 +96,82 @@ fn a_batch_past_what_a_table_addresses_is_refused_at_its_commit() {
     ARENA_TOP.with(|t| t.set(ARENA_BLOCKS));
 }
 
+/// A run whose records fill its stream to the end, or to less than a marker
+/// from it, commits. Refused its marker's place it was refused it by every
+/// call after, and in a store that takes no write back (`Atomicity::Write`)
+/// none of what it held could be committed, sealed or closed over again. A
+/// record's length is a multiple of four.
+#[test]
+fn a_run_that_fills_its_stream_commits() {
+    ARENA_TOP.with(|t| t.set(2));
+    let end = 2 << STREAM_SHIFT;
+    let key = |i: usize| format!("{i:020}").into_bytes();
+    for (by_write, left) in [true, false]
+        .into_iter()
+        .flat_map(|w| [0, 4, DIRECT_MARK_LEN - 4, DIRECT_MARK_LEN].map(|left| (w, left)))
+    {
+        let what = format!("by write {by_write}, {left} bytes left");
+        let dir = crate::scratch::path("table-ends-marker");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut opts = Options {
+            seal_bytes: 1 << 20,
+            ..Options::default()
+        };
+        if by_write {
+            (opts.sync, opts.atomicity) = (SyncPolicy::Unlogged, Atomicity::Write);
+        }
+        let mut db = Db::create(&dir, opts.clone()).unwrap();
+        let mut vals: Vec<usize> = Vec::new();
+        let mut put = |db: &mut Db, v: usize| {
+            db.append(&key(vals.len()), &vec![b'v'; v]);
+            vals.push(v);
+            let mem = {
+                let _op = db.op();
+                db.r.mem().clone()
+            };
+            assert!(mem.ordered, "{what}: the premise, a run");
+            mem.stream_tail(db.wkey.writing())
+        };
+        let compact = opts.segment.compact_records;
+        let rec = |v: usize| {
+            let (ext, tail) = MemTable::stream_ext(v);
+            flatindex::record_len_for(20, &[ext], tail, compact).unwrap()
+        };
+        let mut at = 0;
+        while end - left - at > 2 * rec(100) {
+            at = put(&mut db, 100);
+        }
+        // The last two to the byte.
+        let (a, b) = (1..=200)
+            .flat_map(|a| (1..=200).map(move |b| (a, b)))
+            .find(|&(a, b)| at + rec(a) + rec(b) == end - left)
+            .expect("two records that come to the place");
+        put(&mut db, a);
+        assert_eq!(put(&mut db, b), end - left, "{what}: the premise");
+        db.commit().unwrap_or_else(|e| panic!("{what}: {e}"));
+        db.append(&key(vals.len()), b"after");
+        vals.push(5);
+        db.commit()
+            .unwrap_or_else(|e| panic!("{what}: the next: {e}"));
+        let holds = |db: &Db, when: &str| {
+            let mut n = 0;
+            db.scan(b"", usize::MAX, |k, v| {
+                assert!(k == key(n) && v.len() == vals[n], "{what}, {when}: {n}");
+                n += 1;
+            })
+            .unwrap();
+            assert_eq!(n, vals.len(), "{what}, {when}");
+        };
+        holds(&db, "before the close");
+        db.close().unwrap();
+        let db = Db::open(&dir, opts).unwrap();
+        holds(&db, "reopened");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    ARENA_TOP.with(|t| t.set(ARENA_BLOCKS));
+}
+
 /// A key arena ends where the word that names a key in it does, the entry
 /// slab at its last block, and a refusal at either takes nothing: the
 /// tail and the length stand.
@@ -144,6 +220,33 @@ fn a_tables_ends_refuse_and_take_nothing() {
     assert_eq!(a.tail(writing()), 5000);
     a.reserve_contig(writing(), 3 * 4096 - 5000).unwrap();
     assert!(a.reserve_contig(writing(), 1).is_err());
+    // Whose marker has a place past the end, and nothing has one behind it.
+    for left in [0, 10] {
+        let a = ByteArena::with_shift(12, heap()).ending_at(3 << 12);
+        let to = 3 * 4096 - left;
+        a.reserve_contig(writing(), 5000).unwrap();
+        let refused = std::io::Error::from_raw_os_error(libc::ENOMEM);
+        let e = a.mark_past_end(writing(), 24, refused).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ENOMEM), "short of the end");
+        assert_eq!(a.tail(writing()), 5000);
+        a.reserve_contig(writing(), to - 5000).unwrap();
+        for _ in 0..2 {
+            let e = a.reserve_contig(writing(), 24).unwrap_err();
+            assert_eq!(a.mark_past_end(writing(), 24, e).unwrap(), to);
+            assert_eq!((a.tail(writing()), a.used()), (to + 24, to + 24));
+            a.write_contig(to, &[7; 24]);
+            let read = |at: usize, n: usize| a.try_slice(at, n).unwrap().to_vec();
+            let first = if left == 0 { 24 } else { left };
+            let mark = [read(to, first), read(to + first, 24 - first)].concat();
+            assert_eq!(mark, [7; 24]);
+            let e = a.reserve_contig(writing(), 1).unwrap_err();
+            a.mark_past_end(writing(), 1, e).unwrap_err();
+            // And taken back, for the next commit to ask for again.
+            a.rewind(writing(), to);
+        }
+        a.reserve_contig(writing(), left).unwrap();
+        a.reserve_contig(writing(), 1).unwrap_err();
+    }
     // The slab, at its last number.
     let s = Slab::<u32>::new(heap());
     s.len

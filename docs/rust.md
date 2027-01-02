@@ -456,7 +456,7 @@ answered by no commit. Stage the refused batch again, but not under
 `Atomicity::Write`, where its writes stand and an `append` made again is a
 second value. A `close` that meets one goes on, commits what is staged, and
 answers it once every commit is durable. A second one, met by the same step of
-the close, ends it. Where it met several its answer tells of each.
+the close, ends it. Where it met several its answer tells of each kind.
 
 ## Readers on other threads
 

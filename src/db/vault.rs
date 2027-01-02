@@ -165,6 +165,9 @@
 //! there, takes nothing that does not follow it, and reads no record before
 //! it: a file before the place it does not read, and one at it or after it
 //! that was not written after what the open holds is refused (`Wal::replay`).
+//! Two are not: a file whose records go on from the place where the slot covers
+//! batches that were held and never written (`Wal::drop_covered`), and one of
+//! v0.1.0's form, whose records are in no chain.
 //!
 //! What a directory cannot refuse is the store taken back to an earlier
 //! state of itself: an old copy of the whole directory, or the log cut at a

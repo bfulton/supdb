@@ -684,6 +684,9 @@ pub(super) struct PiecesOwed {
     /// The merges landed when this wait last asked for a plan: asked for once
     /// a landing, so that a merge due and refused is not waited for.
     pub(super) asked: Option<u64>,
+    /// The merges the device had no room for as the wait began
+    /// (`Shared::merges_put_off`): one more, and none is waited for.
+    pub(super) put_off: u64,
 }
 
 impl PiecesOwed {
@@ -862,6 +865,7 @@ impl Room {
             seal,
             from: pieces + frozen * seal,
             asked: None,
+            put_off: 0,
         }
     }
 
@@ -3011,6 +3015,14 @@ pub(super) const ARENA_SHIFT: u32 = 22;
 /// many as it takes where it does not, to the run's seal. The arena addresses
 /// four gigabytes of one run in them.
 pub(super) const STREAM_SHIFT: u32 = 21;
+/// A stream's end, in blocks (`flatindex::MAX_RECS`): a marker past it, in a
+/// block of its own (`ByteArena::mark_past_end`), is within what an offset and
+/// a segment's records reach.
+const STREAM_END: usize = flatindex::MAX_RECS >> STREAM_SHIFT;
+const _: () = assert!(
+    STREAM_END < ARENA_BLOCKS
+        && (STREAM_END << STREAM_SHIFT) + DIRECT_MARK_LEN <= flatindex::MAX_RECS
+);
 /// What of a fresh block of a record stream is given its pages in one call
 /// (`ByteArena::pages_to`).
 pub(super) const STREAM_STEP: usize = 64 << 10;
@@ -3542,6 +3554,41 @@ impl ByteArena {
     #[inline(never)]
     pub(super) fn reserve_contig(&self, w: Writing<'_>, n: usize) -> std::io::Result<usize> {
         self.tail.with(w, |t| self.reserve_contig_tail(t, n))
+    }
+
+    /// Writer: the place of a run's marker, `n` bytes behind the records its
+    /// commit is of, which `reserve_contig` refused with `e`. A stream they
+    /// fill to its end, or to less than a marker from it, has the place past
+    /// the end, in a block that holds nothing else: the records are taken,
+    /// and no later call could make room for what commits them.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn mark_past_end(
+        &self,
+        w: Writing<'_>,
+        n: usize,
+        e: std::io::Error,
+    ) -> std::io::Result<usize> {
+        self.tail.with(w, |t| {
+            let b = self.top;
+            // A block the kernel refused is one before the end, and behind
+            // the marker's own nothing is taken that wants another.
+            if t.next_block != b {
+                return Err(e);
+            }
+            self.block_at(t, b)?;
+            t.fresh.retain(|&f| f != b);
+            let (off, start) = (t.at, b << self.shift);
+            let end = off + n;
+            if t.block_end > 0 {
+                t.at = t.block_end;
+                self.pages_to(t);
+            }
+            (t.block_start, t.block_end, t.next_block) = (start, end, b + 1);
+            (t.at, t.ready, t.whole) = (end, end, true);
+            self.used.fetch_add(n, AtomicOrdering::Relaxed);
+            Ok(off)
+        })
     }
 
     pub(super) fn reserve_contig_tail(

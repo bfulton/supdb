@@ -7817,6 +7817,103 @@ fn a_device_that_stays_full_to_the_merges_is_not_asked_at_every_commit() {
     }
 }
 
+/// A writer past the pieces its room allows waits for the merges to take them,
+/// and for none behind one the device had no room for: that one lets it go,
+/// though the next range's merge is in flight by then, to be refused as well.
+/// Waited for one after another they kept a commit from returning for as long
+/// as the device was full and a range was due.
+#[test]
+fn a_writer_past_its_pieces_goes_on_from_a_merge_that_found_no_room() {
+    use std::sync::mpsc::RecvTimeoutError::Timeout;
+    use std::time::Duration;
+    let d = scratch("full-pieces");
+    let s = cutfs::watch(&[&d]);
+    // A room with nothing to spare, where a piece that stands is past the
+    // allowance and takes the merges longer than any wait of a test's.
+    let inject = std::sync::Arc::new(supdb::ZInject::new());
+    inject.set_room(64 << 20, 64 << 20, 0);
+    inject.set_room_piece(4 << 20);
+    inject.set_piece_ns(u64::MAX - 1);
+    let opts = Options {
+        memory_budget: None,
+        seal_bytes: 1 << 30,
+        l0_trigger: 2,
+        // One merge at a time, over one range of several.
+        merge_parallel: 1,
+        merge_parallel_quiet: 1,
+        merge_bytes_cap: 1,
+        zpages_inject: Some(inject),
+        ..common::files(base())
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let keys = || (0..200).map(|i| format!("key-{i:04}").into_bytes());
+    let seal = |db: &mut Db, round: u8| {
+        keys().for_each(|k| db.append(&k, &[round; 400]));
+        db.commit().unwrap();
+        db.seal().unwrap();
+    };
+    seal(&mut db, 0);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    assert!(db.levels().0 > 2, "premise: {} partitions", db.levels().0);
+    // Every range due, and the first one's merge held at its start.
+    db.hold_merge_start(true);
+    (1..3).for_each(|round| seal(&mut db, round));
+    common::wait_for("a merge, the seals landed", || {
+        db.stats().merges_in_flight == 1
+    });
+    let hold = db.reader().unwrap();
+    s.fault(Box::new(move |w, p| {
+        (on_a_merge() && an_output(w, p)).then(|| {
+            // The next range's merge stands where it begins.
+            hold.hold_merge_starts_from_handle(true);
+            libc::ENOSPC
+        })
+    }));
+    let (h, parks) = (db.reader().unwrap(), db.wake_counts().room.0);
+    // The writer's one way out its wake.
+    h.set_wait_floor(Duration::from_secs(600));
+    let (back, returned) = std::sync::mpsc::channel();
+    let beside = std::thread::spawn(move || {
+        common::wait_past("the writer's park for the pieces", parks, || {
+            h.wake_counts().room.0
+        });
+        let mut held = Duration::from_secs(10);
+        let mut more = 0;
+        loop {
+            h.hold_merge_starts_from_handle(false);
+            if returned.recv_timeout(held) != Err(Timeout) {
+                return more;
+            }
+            (more, held) = (more + 1, Duration::from_millis(50));
+        }
+    });
+    seal(&mut db, 3);
+    back.send(()).unwrap();
+    assert_eq!(
+        beside.join().unwrap(),
+        0,
+        "merges waited for past the first"
+    );
+    common::wait_for("the next range's merge", || {
+        db.stats().merges_in_flight == 1
+    });
+    assert_eq!(db.stats().merges_put_off, 1, "premise: one was refused");
+    s.fault(Box::new(|_, _| None));
+    db.hold_merge_start(false);
+    db.flush().unwrap();
+    db.settle().unwrap();
+    for k in keys() {
+        let mut got = Vec::new();
+        db.read_all(&k, common::vf(&mut |v: &[u8]| got.push(v[0])))
+            .unwrap();
+        assert_eq!(got, [0, 1, 2, 3]);
+    }
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A settle answers the merge it waits for that found no room, which the
 /// flush before it began and did not wait for. The store has no thread of its
 /// own here, so that nobody but the settle can be the one to join it.

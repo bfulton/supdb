@@ -1005,6 +1005,17 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   the segment's key section beside the name would tell two segments of one range
   apart. It is a change of the format. Done when the next format has it and an
   open holds each named segment to it.
+- **A failure told twice, or by nobody, as a store closes.** A manifest slot whose
+  write fails is kept (`Maint::slot_failed`) and left for a call to answer as
+  well, so a `close` tells of it twice. A merge's failure met by the ask that finds
+  the seal queue stopped gives way to the stop's (`Db::heard`), and that of a seal
+  still with the store's thread as it ends (`Maint::run`) is dropped. Done when
+  each is told once, held by a test of each.
+- **A file put there with a number near the limit.** An open takes a log file, or a
+  run's, numbered under `NUMBER_END` for the store's own and counts on from it, so
+  one at the limit's edge, which nothing but a hand puts there, has the store
+  write commits into a file the next open refuses. Done when an open refuses a
+  number nothing before it leads to, with the directory as found.
 - **A seal refused for want of a resource ends the store's writes.** A seal
   whose step is refused a mapping or a descriptor before anything of it is
   published is kept as a failed sync is, though nothing on the device is in
@@ -1020,6 +1031,18 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   write and fails another. The layer also owes a failure by descriptor number,
   where a kernel owes it by description. Done when the case is there and the
   layer owes by description.
+- **A log of another history behind commits the log never took.** Under
+  `SyncPolicy::Explicit` and `Unlogged` a slot covers batches dropped unwritten,
+  and its place is the last record written before them, so a log that went on from
+  that record in another history [opens behind
+  it](docs/encryption.md#what-is-not-detected). Done when what is written after
+  such a drop is bound to it, at no write more a flush, and a test that puts such a
+  log back is refused.
+- **The logs 0.1.0 wrote, left at the first open.** A store it made goes on in its
+  log's last file, whose records are in no chain, and takes [a record of another
+  history](docs/encryption.md#what-is-not-detected) until the log's first
+  rotation. Done when the open that brings such a store up begins a file of this
+  release's behind a slot that covers the old ones.
 - **The paged log's walk at the plain walk's count.** An open spends some 32
   instructions a record on finding which frame lies whole in its page. Done
   when the walk is within five a record of an unpaged log's.
@@ -1211,6 +1234,10 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 
 ### Performance in memory
 
+- **A range whose callback drops its handle's last cursor.** It takes each block
+  after that by a look of its own, as beside a cursor, where a range by itself
+  walks the published copies as they lie: the end the cursor left it says nothing
+  of them (`IN_PLACE`). Done when such a range walks them so from its next page.
 - **An absent key in the smallest store.** At 10,000 keys a read of one takes 55
   ns against the 40 of the [first version](bench/ARMS.md#the-first-version)
   (`supdb-v0`), which is behind or level from 30,000 and takes ten times as long
@@ -1432,6 +1459,11 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 
 ### Performance past memory
 
+- **The bounds a landing makes for nobody.** A landing reads the key each block of
+  its pieces begins at wherever a handle stands open, one that only reads points
+  among them, and where the scans' copies are given up it goes on to the end of
+  the partition it is at (`Maint::bounds_unread`). Done when it asks whether
+  anything scans, and stops within one rest's records.
 - **The mappings of a flush over every partition.** Every merge's outputs are
   opened before any of its inputs is let go, so such a flush holds about eight
   mappings a partition at its peak, twelve under a cipher, against two and four
@@ -1837,7 +1869,13 @@ Work on what holds the engine, not on the engine itself.
   by a call; five tests in `tests/blob.rs` hand closures straight to
   `Blob::scan_at`; the ordered index skips its checksum without asking
   `Bytes::authenticated`; the store's cache counts no advice; three red inputs
-  outside the tree run nowhere. Done when each is fixed or run.
+  outside the tree run nowhere; a run's ask for room spells the last partition's
+  fence before a merge may lengthen it, which its slack covers; `leave_direct`
+  keeps a refusal under a kept failure, where nobody reads one; a commit that
+  answers a refusal while a handle waits for a table asks a full device twice;
+  `Db::close` gives the allocator's memory back while it still holds the state it
+  reads its answer from; an open takes a sealed log file of one page as synced
+  where its slot covers all of it. Done when each is fixed or run.
 - **Unsafe code's contracts in types and checks.** `prefetch_lines` forms
   addresses outside its allocation; five types that own raw pointers are built
   in safe code; nine invariants are held by `debug_assert!` alone. Done when

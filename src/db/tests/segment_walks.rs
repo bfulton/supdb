@@ -320,6 +320,78 @@ fn a_landings_walks_end_where_nobody_is_left_to_read_them() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A merge's landing binds each piece to the partitions it meets and to no
+/// other, whichever range the merge rewrote: a piece that landed while it ran
+/// has its bounds against the output before a reader comes, and one over
+/// another range is given none that no reader asks for, however many merges
+/// land beside it.
+#[test]
+fn a_merges_landing_binds_a_piece_to_the_partitions_it_meets_alone() {
+    let opts = Options {
+        publish_in_background: false,
+        l0_trigger: 2,
+        zpages: ZPages::Off,
+        ..Options::default()
+    };
+    let (mut db, d, _) = partitioned("merge-binds", 4, opts);
+    let h = db.reader().unwrap();
+    // A piece of one key, landed near a scan, which a landing's bounds are for.
+    let piece = |db: &mut Db, k: &[u8]| {
+        h.scan(b"", 1, |_, _| ()).unwrap();
+        db.put(k, b"again");
+        db.commit().unwrap();
+        db.seal().unwrap();
+        crate::bytes::wait_for("the seal's landing", || {
+            db.commit().unwrap();
+            !db.in_flight().0
+        });
+    };
+    let bound = |db: &Db, after: &str| {
+        in_op(db, |st| {
+            let (parts, pieces) = st.segs.split_at(st.parts);
+            for p in parts {
+                for q in pieces {
+                    let met = fences_overlap(&q.lo, &q.hi, &p.lo, &p.hi);
+                    let has = q.bounds.get(p.blob.id()).is_some();
+                    assert_eq!(has, met, "after {after}: {} against {}", q.name, p.name);
+                }
+            }
+            pieces.len()
+        })
+    };
+    piece(&mut db, &key(0));
+    assert_eq!(bound(&db, "a seal"), 1, "premise: one piece");
+    let ranges = in_op(&db, |st| {
+        [st.parts - 1, st.parts / 2, 1].map(|at| st.segs[at].lo.clone())
+    });
+    let merges = |db: &Db| {
+        let merges = &db.shared.seal_counts.merges;
+        merges.load(AtomicOrdering::Relaxed)
+    };
+    for (i, k) in ranges.iter().enumerate() {
+        let before = merges(&db);
+        db.hold_merge_landing(true);
+        piece(&mut db, k);
+        piece(&mut db, k);
+        crate::bytes::wait_for("the merge", || db.merge_waits_at_landing());
+        // One the merge has no part in, which stands past its landing.
+        piece(&mut db, k);
+        db.hold_merge_landing(false);
+        db.settle().unwrap();
+        assert_eq!(merges(&db), before + 1, "premise: a merge landed");
+        assert_eq!(bound(&db, "a merge"), 2 + i, "premise: its piece stands");
+    }
+    in_op(&db, |st| {
+        let first = &st.segs[st.parts];
+        assert!(first.lo.is_empty(), "premise: the first range's piece");
+        let mut held = 0;
+        first.bounds.each(|_| held += 1);
+        assert_eq!(held, 1, "the bounds it holds");
+    });
+    drop((h, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Whether the look after a scan planned.
 fn planned(db: &mut Db) -> bool {
     db.scan(b"", 10, |_, _| ()).unwrap();

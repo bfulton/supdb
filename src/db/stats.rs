@@ -48,8 +48,9 @@ pub struct ZCounts {
     pub bounds_by_head: u64,
     pub bounds_records: u64,
     /// Bounds walks made at a landing before its publish, a piece against
-    /// a partition each, and landings that left theirs to a reader because
-    /// no table stood to read them (`Options::land_bounds_read`).
+    /// a partition each, and landings that left theirs, or the rest of them,
+    /// to a reader because no table stood to read them
+    /// (`Options::land_bounds_read`).
     pub land_bound_walks: u64,
     pub land_bounds_left: u64,
     /// Bounds walks of every kind, a landing's and a reader's own.

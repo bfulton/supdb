@@ -327,7 +327,7 @@ impl Maint {
             .shared
             .fail_return_rank
             .swap(false, AtomicOrdering::AcqRel)
-            && self.rank_before_publish(&segs).is_ok();
+            && self.rank_before_publish(&mut segs).is_ok();
         if !ranked {
             for r in ready {
                 if let Some(l) = r.lazy.as_deref() {

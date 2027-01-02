@@ -251,7 +251,8 @@ found. Each row is held by the tests it names, of `tests/cipher.rs`,
 | a byte of a log record past that, which a page's header names as durable | the `open` is refused | `damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher` |
 | a byte of a log record no header names yet | the log ends before it, as at a torn write, or the `open` is refused where a mark names more | `a_changed_byte_is_refused_or_is_where_the_log_ends` |
 | a byte of the header of a log file at the slot's place or after it | the `open` is refused | `a_changed_byte_in_a_logs_header_is_refused` |
-| a log file from a history the store left behind | the `open` is refused: each record's tag covers the one before it, a file's header holds the tag of the last record before the file, and a slot the tag of the last record it covers. A file from before the slot's place is not read | `a_log_file_from_another_history_after_a_cut_is_refused`, `a_log_file_from_another_history_behind_its_own_is_refused`, `a_log_file_of_another_history_whose_records_are_covered_is_refused`, `a_retired_log_put_back_from_another_history_is_not_read` |
+| a log file from a history the store left behind | the `open` is refused: each record's tag covers the one before it, a file's header holds the tag of the last record before the file, and a slot the tag of the record its place in the log stands behind. A file from before that place is not read, and [two kinds](#what-is-not-detected) are not told from the store's own | `a_log_file_from_another_history_after_a_cut_is_refused`, `a_log_file_from_another_history_behind_its_own_is_refused`, `a_log_file_of_another_history_whose_records_are_covered_is_refused`, `a_retired_log_put_back_from_another_history_is_not_read` |
+| the older manifest slot, and the files it lists, put there from a history the store left behind | the `open` takes the newest slot and reads the files that one lists | `a_slot_of_another_history_lends_no_file_to_the_one_taken` |
 | the empty file `dir-lost` put there, which is in the clear with no tag and says a sync of the directory failed | the next `open` makes the names of the logs, the runs, the slots and the segments a slot does not know durable anew, syncs the directory, and answers as it would have | `a_directory_sync_whose_failure_was_kept_is_made_by_the_next_open` |
 | with [a mark you hold](#a-mark-you-hold): the store replaced by another under the same key, or taken back to before the mark, or its log cut before it | the `open` is refused | `a_store_behind_the_mark_or_another_store_is_refused` |
 
@@ -285,6 +286,13 @@ reads the id without the key.
   from an older copy, or the log cut at a record's end.
   A log page's header names what was durable under a checksum anyone can
   compute, so rewriting one gains nothing such a cut does not;
+- a log file of another history of the store, in two cases, and the store then
+  opens with commits of both:
+  - under `SyncPolicy::Explicit` and `SyncPolicy::Unlogged`, where a flush covers
+    commits that never went to the log, and the other history's file goes on from
+    the last record that did;
+  - in a store 0.1.0 made, until its log goes on to a file this release begins:
+    the records of 0.1.0's log files do not hold the tag of the one before;
 - with a mark, another history of the same store. A mark names a store and a
   sequence, not which history reached it. Where the store went on from an
   earlier state of itself (an older copy, or a crash or a cut that took commits

@@ -2168,7 +2168,7 @@ impl Maint {
             self.count_install(&seg);
             segs.push(seg);
         }
-        self.rank_before_publish(&segs)?;
+        self.rank_before_publish(&mut segs)?;
         // The live table that replaces a handed one, made before the
         // publish: a block the kernel or the allocator will not give fails
         // the landing here, as a failed rank does, with nothing published.
@@ -2358,7 +2358,12 @@ impl Maint {
     /// thousand, in a scan pass of 0.2 and 4.5 ms. A promotion took none
     /// at all, and its re-opened partition has a new id. Nothing where
     /// the block cache is off, since nothing reads them then.
-    pub(super) fn rank_before_publish(&self, segs: &[std::sync::Arc<Seg>]) -> Result<()> {
+    ///
+    /// `segs` is put in the order the publish gives it first (`sort_segs`),
+    /// by which the walk finds the partitions a piece meets: a merge's
+    /// outputs come ahead of every partition it kept, and a promoted piece
+    /// where it stood among the pieces.
+    pub(super) fn rank_before_publish(&self, segs: &mut [std::sync::Arc<Seg>]) -> Result<()> {
         if self.shared.pager.is_some() {
             self.tops_before_publish(segs);
         }
@@ -2369,6 +2374,7 @@ impl Maint {
             let (asks, unread) = (&self.shared.asks, || self.bounds_unread());
             let ask = out_of_core(&self.opts, self.shared.zgate.load()).then_some(&*self.shared);
             let by_heads = (self.opts.bounds_by_heads, asks);
+            sort_segs(segs);
             if unread()
                 || !bound_pieces_of(segs, ask, by_heads, &asks.land_bounds, &self.r, &unread)?
             {
@@ -4354,7 +4360,7 @@ impl Maint {
         // that takes the segment.
         vault::check(&self.dir)?;
         self.dir_sync()?;
-        self.rank_before_publish(&segs)?;
+        self.rank_before_publish(&mut segs)?;
         Ok(Linked { segs, replaced })
     }
 

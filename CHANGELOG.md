@@ -409,6 +409,9 @@ the open, and refuses a newer one by its version.
   absent.
 - Threads that read a store under a cipher past its cache's bound read what its
   files hold. A read could answer that a good file was damaged, or zeroes.
+- An open under a cipher reads the files the manifest slot it takes lists. Given
+  the other slot and its files from a copy of the store that had gone on apart, it
+  could read that copy's segment in place of the store's, and remove the store's.
 - The writer's block cache makes room for the forms readers still hold and the
   ones being built.
 - A store short of memory whose partitions a merge has made more or fewer no longer

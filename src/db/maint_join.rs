@@ -1460,7 +1460,7 @@ impl Maint {
         // Partitions first (older, disjoint), then whatever L0 arrived
         // while the merge ran, oldest to newest.
         merged.extend(kept);
-        self.rank_before_publish(&merged)?;
+        self.rank_before_publish(&mut merged)?;
         Ok(merged)
     }
 }

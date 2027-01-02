@@ -1678,10 +1678,10 @@ pub(super) fn manifest_open(dir: &Path, buf: &[u8]) -> Result<Manifest> {
         let (plain, files, place) = v.open_manifest(buf)?;
         manifest_of_version_1(dir, &plain)?;
         let mut m = manifest_parse(&plain)?;
-        v.adopt_all(&Db::with_ords(&m.names), files)?;
         if !place.is_none_or(|p| wal_place_may_be(p.id, p.own.is_some(), p.at)) {
             return Err(err("manifest's place in the log is none a log has"));
         }
+        v.adopt_all(&Db::with_ords(&m.names), files)?;
         m.place = place;
         Ok(m)
     };
@@ -2047,8 +2047,7 @@ fn manifest_read(f: &mut vault::File, buf: &mut Vec<u8>) -> Result<()> {
 /// makes the slot files durable through these descriptors, whatever they
 /// read as.
 pub(super) fn manifest_read_all(dir: &Path) -> Result<(Vec<Manifest>, [Option<vault::File>; 2])> {
-    let mut valid: Vec<Manifest> = Vec::new();
-    let mut torn: Option<std::io::Error> = None;
+    let mut read: Vec<(u64, usize, Vec<u8>)> = Vec::new();
     let mut files: [Option<vault::File>; 2] = [None, None];
     for (i, slot) in MANIFEST_SLOTS.iter().enumerate() {
         let mut buf = Vec::new();
@@ -2061,9 +2060,20 @@ pub(super) fn manifest_read_all(dir: &Path) -> Result<(Vec<Manifest>, [Option<va
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        if buf.is_empty() {
-            continue;
+        if !buf.is_empty() {
+            let seq = buf.get(9..17).map_or([0; 8], |b| b.try_into().unwrap());
+            read.push((u64::from_le_bytes(seq), i, buf));
         }
+    }
+    // The newest first, by the sequence its head says and its check covers:
+    // under a cipher a name is known by the file the first slot opened lists
+    // for it, and the slot an open takes is the newest that checks. In the
+    // order of the two files, a slot of another history of the store, put
+    // beside the newest, gave the names both hold its own files.
+    read.sort_by_key(|(seq, ..)| std::cmp::Reverse(*seq));
+    let mut valid: Vec<Manifest> = Vec::new();
+    let mut torn: Option<std::io::Error> = None;
+    for (_, i, buf) in read {
         match manifest_open(dir, &buf) {
             Ok(m) => valid.push(Manifest { slot: i, ..m }),
             // Torn only by what its bytes say, each such refusal of kind

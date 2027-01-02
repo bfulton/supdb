@@ -1478,9 +1478,9 @@ impl Reader {
     /// Under `MOVED`, an operation's end gives back what it put aside at
     /// its start, and the outermost one's makes the move the handle's.
     /// Under `ENDED`, the outermost one's takes away the end a long scan
-    /// gave the handle's pin, before the unpin, so that the slot's next pin
-    /// is found with none, and before a move to a snapshot is made the
-    /// handle's, whose end is its own.
+    /// gave the handle's pin or its last cursor left there, before the unpin,
+    /// so that the slot's next pin is found with none, and before a move to a
+    /// snapshot is made the handle's, whose end is its own.
     ///
     /// The outermost: the handle is put where a caller who had made the
     /// same calls outside any operation would have left it, through the
@@ -1688,13 +1688,12 @@ impl Reader {
     /// as long as its keys and its caller's callback take, over the state it
     /// began at, as a cursor does: the handle's pin is given an end as a
     /// cursor's is (`cursor_ends`), and where a cursor's is given none
-    /// neither is a scan's. `depth` says from here that a long scan is in
-    /// progress (`ENDED`), and the end goes with the handle's last operation, a
-    /// cursor the callback made and kept among them (`leave_marked`). Under
-    /// `Isolation::Dirty` it says so with no end to take away, for what the
-    /// scan's own end does over a store that has closed (`long_read_gone`);
-    /// of the store's own handle, whose sweeps are the store's, it says
-    /// nothing.
+    /// neither is a scan's. `depth` says so from here (`ENDED`), and the end
+    /// goes with the handle's last operation, a cursor the callback made and
+    /// kept among them (`leave_marked`). Under `Isolation::Dirty` it says so
+    /// with no end to take away, for what the scan's own end does over a store
+    /// that has closed (`long_read_gone`); of the store's own handle, whose
+    /// sweeps are the store's, it says nothing.
     ///
     /// The scan walks the published forms where they lie, and its caller's
     /// callback runs with one in hand, so its end holds the forms beside what

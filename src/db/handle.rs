@@ -106,8 +106,8 @@ pub struct Reader {
     pub(super) snap_owed: std::cell::Cell<bool>,
     /// The end of what this handle's snapshot holds, as its slot says it
     /// (`Slot::upto`), or where it holds none its cursors' (`cursor_upto`) or
-    /// its long scan's (`ENDED`): `u64::MAX` where the handle has none of
-    /// them.
+    /// that of the call in progress (`ENDED`): `u64::MAX` where the handle has
+    /// none of them.
     pub(super) upto: std::cell::Cell<u64>,
     /// Whether the handle looks at a word a publish replaces in place under
     /// a pin of its own (`Reader::reach`), and the slot of that pin: claimed
@@ -146,8 +146,9 @@ pub struct Reader {
     /// otherwise (`RESTED`).
     pub(super) cursors: std::cell::Cell<u32>,
     /// Whether the end the handle's pin has (`upto`) is of the cursors that
-    /// stand (`Reader::cursor_ends`) and not of a snapshot or a scan: the
-    /// last of them to go takes it away.
+    /// stand (`Reader::cursor_ends`) and not of a snapshot or a call: the
+    /// last of them to go takes it away, or leaves it to the call in progress
+    /// (`Reader::cursor_gone`).
     pub(super) cursor_upto: std::cell::Cell<bool>,
     /// The state pinned by `snapshot`, or null: what `state` answers
     /// instead of the writer's latest while it is held. An atomic only
@@ -2532,7 +2533,8 @@ pub(super) const RESTED: u32 = 1 << 29;
 
 /// The bit `Reader::depth` carries while a long scan of a caller's handle is
 /// in progress (`Reader::scan_ends`), whose pin has the end the scan gave it
-/// but under `Isolation::Dirty`, where it has none: as `MOVED`, so that the
+/// but under `Isolation::Dirty`, where it has none, or a call the last cursor
+/// left the pin's end to (`Reader::cursor_gone`): as `MOVED`, so that the
 /// outermost operation's end, however it comes, finds the end to take away
 /// and a closed store's lists to sweep (`Reader::leave_marked`), and a scan
 /// of a few keys pays nothing for it. Below the other marks: a nested start
@@ -2694,7 +2696,8 @@ impl Reader {
     /// table is full; a snapshot has closed it, or scans that asked for as
     /// many entries as it holds while no handle wrote; or the writer has been
     /// the only one to write. The caller has the writer commit, on whichever
-    /// thread holds it, and makes the write again.
+    /// thread holds it, and makes the write again. Where that commit answers
+    /// `ErrorKind::Kept` none makes room again.
     ///
     /// `ErrorKind::Refused`, with nothing written, for a key longer than
     /// [`MAX_KEY_LEN`] or a value longer than [`MAX_VALUE_LEN`], through a
@@ -3257,12 +3260,14 @@ impl Reader {
     /// all of them, and no two calls are given one value. `Ok(false)` where
     /// `put` answers it, nothing written and `f` not called.
     ///
-    /// `f` is called once the put is made, with nothing held, as a read's
+    /// `f` is called once the put is made, with nothing locked, as a read's
     /// callback is: it may read and write the store, the key's own included,
     /// through this handle or any other, ask the writer for a commit, a
     /// flush or a close, and wait for a thread that does. A read it makes
     /// through this handle is of the one state its operation holds, this put
-    /// in it. A panic out of `f` passes through, and the put stands.
+    /// in it, and what the store replaces is kept until it returns, as a
+    /// read's callback has it kept (`read_all`). A panic out of `f` passes
+    /// through, and the put stands.
     pub fn rmw(&self, key: &[u8], value: &[u8], mut f: impl FnMut(&[u8])) -> crate::Result<bool> {
         // As `put` refuses a key or a value past its limit.
         write_fits(key, value)?;

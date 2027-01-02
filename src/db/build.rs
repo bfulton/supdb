@@ -67,8 +67,9 @@ pub(super) struct AskCounts {
     pub(super) bounds_by_head: AtomicU64,
     pub(super) bounds_records: AtomicU64,
     /// Bounds walks a landing made before its publish, a piece against a
-    /// partition each, and those it left to a reader because no table
-    /// stood to read them (`Options::land_bounds_read`).
+    /// partition each, and the landings that left theirs, or the rest of
+    /// them, to a reader because no table stood to read them
+    /// (`Options::land_bounds_read`).
     pub(super) land_bounds: AtomicU64,
     pub(super) land_bounds_left: AtomicU64,
     /// Bounds walks of every kind, a landing's and a reader's own

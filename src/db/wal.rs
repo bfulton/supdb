@@ -2640,16 +2640,16 @@ impl Wal {
         }
         if let Err(e) = r {
             let e = self.put_back(e);
-            // The records sealed are no part of the file once it is cut
-            // back, and the next file is linked to the last that is: left
-            // at a record the cut took, a rotation with no write between
-            // began a file the open after refused as another history's. A
-            // file that could not be cut back holds them still, and
-            // nothing more is written to it (`stray`).
-            if !self.stray {
-                if let Some(enc) = self.enc.as_mut() {
-                    enc.resume_after(last);
-                }
+            // The records sealed are no part of the log, and the next file
+            // is linked to the last that is: left at a record the cut took,
+            // a rotation with no write between began a file the open after
+            // refused as another history's. Nor are they of a file that could
+            // not be cut back, which may hold them still and is written no
+            // more (`stray`): a run closed after it is named by a slot,
+            // which says where the log ends by the same record, and said so
+            // of one refused the open took the file for another history's.
+            if let Some(enc) = self.enc.as_mut() {
+                enc.resume_after(last);
             }
             // A record kept the page of its own end, past where the file
             // is cut back to: the page read again from the file.
