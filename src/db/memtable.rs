@@ -5780,17 +5780,17 @@ impl Readers {
         // Its own loop, of the epochs alone: through `walk_pins_at` the
         // slot each was found in lived past the loop for the chunks' walk,
         // a select a slot more than the loop that drops it
-        // (`scripts/cost.sh`, the load's `MemTable::recycle_stream`).
-        let mut low = u64::MAX;
+        // (`scripts/cost.sh`, the load's `MemTable::recycle_stream`). The
+        // lowest less one, so that one compare passes both a slot with no
+        // pin, zero, and one claimed with none yet, the largest.
+        let mut under = u64::MAX - 1;
         for s in self.slots.first() {
-            let v = s.epoch.load(AtomicOrdering::SeqCst);
-            if v != 0 && v < low {
-                let upto = s.upto.load(AtomicOrdering::SeqCst);
-                if upto == u64::MAX || end_reaches(upto, born) {
-                    low = v;
-                }
+            let v = s.epoch.load(AtomicOrdering::SeqCst).wrapping_sub(1);
+            if v < under && end_reaches(s.upto.load(AtomicOrdering::SeqCst), born) {
+                under = v;
             }
         }
+        let mut low = under + 1;
         if self.slots.grew() {
             low = low.min(self.walk_past_epochs(born));
         }
