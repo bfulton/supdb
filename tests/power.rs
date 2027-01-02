@@ -3612,6 +3612,13 @@ fn an_ordered_load_given_room_a_little_at_a_time_never_keeps_a_refusal() {
             if goes {
                 went_on += 1;
                 refused = 0;
+                if single {
+                    // Full again: a store of one file has the run in its data file
+                    // now and the run's own file gone, in whose room the next one
+                    // would come to its seal with no room asked for.
+                    kept_by_nothing(db.settle(), &arm);
+                    room.store(bytes_under(&d), SeqCst);
+                }
             }
             if !took {
                 refused += 1;

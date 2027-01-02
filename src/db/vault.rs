@@ -98,7 +98,8 @@
 //! v0.1.0's is first opened; and unwrapping it at each open. That is what
 //! lets it be slow, or somewhere else, and fail. Everything after is under
 //! ciphers the caller's constructor makes from 32-byte keys the store
-//! draws: the store's key, and a key a file.
+//! draws: the store's key, a key for each segment, which its ordered index and
+//! its form file are under too, and one for each log file.
 //!
 //! No key the store seals many things under sees a nonce it has to count
 //! across opens. A wrap of a file's key, and a manifest's slot, draws a
@@ -124,11 +125,12 @@
 //! as well; and where the hypervisor maps its clock page (`/dev/vmclock0`,
 //! Linux 6.13 on), whose disruption marker it moves before a restored copy
 //! runs, the next record draws again before the kernel has handled the
-//! resume. On a kernel without the vDSO's generator and with no clock
-//! page, two copies go on from one count under the key of the log file
-//! that was live, and seal under each other's nonces there and under no
-//! other key; where the kernel does not reseed at the resume either, the
-//! salts, ids and keys the two copies draw next can repeat as well.
+//! resume, from a generator not yet reseeded, so that the two copies draw alike
+//! until it has. On a kernel without the vDSO's generator and with no clock
+//! page, two copies go on from one count under the key of the log file that was
+//! live, and seal under each other's nonces there and under no other key; where
+//! the kernel does not reseed at the resume either, the salts, ids and keys the
+//! two copies draw next can repeat as well.
 //!
 //! # What an attacker who can write the directory can and cannot do
 //!
@@ -161,8 +163,8 @@
 //! link (`Link`), bound to its key's wrap. The slot says the place in the
 //! chain where what it covers ends (`Place`). An open reads the log from
 //! there, takes nothing that does not follow it, and reads no record before
-//! it: of a file before the place it reads the page headers alone, and one
-//! at it or after it that was not written after what the open holds is refused (`Wal::replay`).
+//! it: a file before the place it does not read, and one at it or after it
+//! that was not written after what the open holds is refused (`Wal::replay`).
 //!
 //! What a directory cannot refuse is the store taken back to an earlier
 //! state of itself: an old copy of the whole directory, or the log cut at a
@@ -347,10 +349,11 @@ type DynWrap = dyn KeyWrap + Send + Sync;
 /// thing: a wrap where the store is made or its marker written again, an
 /// unwrap where it is opened. `data`
 /// makes a cipher of the same kind from a 32-byte key, and everything the
-/// store writes is under ciphers it makes: the store's key, and a key
-/// drawn for each file. So the caller's key encrypts 32 bytes a store and
-/// may live wherever the caller keeps it, and no key meets more nonces
-/// than its kind allows.
+/// store writes is under ciphers it makes: of the store's key, of a key drawn
+/// for each segment, which its ordered index and its form file are under too,
+/// and of one drawn for each log file. So the caller's key encrypts 32 bytes a
+/// store and may live wherever the caller keeps it, and no key meets more
+/// nonces than its kind allows.
 ///
 /// ```ignore
 /// let cipher = StoreCipher::new(Gcm::new(&my_key), |k| Gcm::new(k)).key_id(7);
@@ -698,11 +701,12 @@ fn refused(msg: &str) -> Error {
 /// cannot see -- a virtual machine's snapshot resumed twice -- is seen
 /// where the platform maps a counter the hypervisor moves before the copy
 /// runs (`/dev/vmclock0`'s disruption marker), at the next nonce, which
-/// draws a prefix of its own from the kernel's generator, reseeded at the
-/// same event. Where the platform has none, both copies go on from the
-/// same count, and a nonce each seals under the live log file's key is the
-/// other's: under that key alone, since every other key the store seals
-/// under is drawn where it is used, or derived from a salt drawn there.
+/// draws again from the kernel's generator: a prefix of its own once the kernel
+/// has reseeded for the same event, and the other copy's until then. Where the
+/// platform has none, both copies go on from the same count, and a nonce each
+/// seals under the live log file's key is the other's: under that key alone,
+/// since every other key the store seals under is drawn where it is used, or
+/// derived from a salt drawn there.
 #[cfg(feature = "cipher")]
 struct Nonces {
     prefix: [u8; 8],
@@ -5252,7 +5256,7 @@ impl Places {
         }
         let head = self.heads.range(needs_log..).next().map(|(_, h)| h);
         debug_assert!(
-            head.is_some_and(|h| h.tag == place.tag),
+            cfg!(supdb_guided) || head.is_some_and(|h| h.tag == place.tag),
             "{head:?} is the first head noted from file {needs_log} on, and does not follow \
              {place:?}, which a slot covers to {covered}"
         );

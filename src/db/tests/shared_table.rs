@@ -5297,13 +5297,11 @@ fn by_the_older_names_the_writer_batches_until_a_handle_writes() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
-/// Under a failure the store keeps, a run that has come to a seal's size is
-/// held from no write: every call answers the failure there, and no close is
-/// asked of the device ahead of a write.
-#[test]
-fn a_kept_failure_holds_no_run_from_its_writes() {
+/// A store that takes each write by itself, its run come to a seal's size with
+/// nothing committed of it since.
+fn a_run_due(name: &str) -> (std::path::PathBuf, crate::db::Db) {
     const SEAL: usize = 64 << 10;
-    let dir = crate::scratch::path("kept-holds-no-run");
+    let dir = crate::scratch::path(name);
     let _ = std::fs::remove_dir_all(&dir);
     let mut db = crate::db::Db::create(
         &dir,
@@ -5321,6 +5319,15 @@ fn a_kept_failure_holds_no_run_from_its_writes() {
         n += 1;
     }
     assert!(!db.table_handed(), "premise: held by nothing yet");
+    (dir, db)
+}
+
+/// Under a failure the store keeps, a run that has come to a seal's size is
+/// held from no write: every call answers the failure there, and no close is
+/// asked of the device ahead of a write.
+#[test]
+fn a_kept_failure_holds_no_run_from_its_writes() {
+    let (dir, mut db) = a_run_due("kept-holds-no-run");
     {
         let _op = db.op();
         assert!(db.run_waits(), "premise: a run");
@@ -5329,6 +5336,33 @@ fn a_kept_failure_holds_no_run_from_its_writes() {
     }
     assert!(!db.table_handed(), "held for a close nobody may ask");
     drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A run held for its size before the store kept a failure is closed by the next
+/// write all the same, and the write is made and read as each is by itself: its
+/// writer has hashed no dropped batch, which alone leaves a run standing there
+/// (`Db::close_cut_run`). The commit answers what is kept.
+#[test]
+fn a_run_held_before_a_kept_failure_is_closed_by_the_next_write() {
+    let (dir, mut db) = a_run_due("kept-closes-held");
+    let h = db.reader().unwrap();
+    {
+        let _op = db.op();
+        db.hold_run_writes();
+        assert!(db.run_waits(), "premise: a run");
+        db.keep_lost(std::io::Error::other("a barrier"));
+    }
+    assert!(db.table_handed(), "premise: held");
+    db.put(b"x", b"1");
+    assert!(db.direct.is_none(), "the close is made");
+    for (r, who) in [(&db.r, "the writer"), (&h, "a handle")] {
+        assert_eq!(r.count(b"x").unwrap(), 1, "{who}: the write");
+        assert_eq!(r.count(b"k00000000").unwrap(), 1, "{who}: the run");
+    }
+    let e = db.commit().expect_err("the kept failure");
+    assert_eq!(e.kind(), crate::ErrorKind::Kept, "{e}");
+    drop((h, db));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

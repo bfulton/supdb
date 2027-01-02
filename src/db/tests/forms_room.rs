@@ -208,7 +208,8 @@ fn a_landing_that_waits_for_the_records_of_its_bounds_gives_the_forms_up() {
         Resident,
         Heads,
     }
-    const KEYS: u32 = 5_000;
+    // Of fewer boundaries than a stretch, which the walk's end tells.
+    const KEYS: u32 = 4_000;
     for case in [Case::Waits, Case::Short, Case::Resident, Case::Heads] {
         let d = crate::scratch::path(&format!("forms-room-landing-{case:?}"));
         let _ = std::fs::remove_dir_all(&d);
@@ -250,6 +251,7 @@ fn a_landing_that_waits_for_the_records_of_its_bounds_gives_the_forms_up() {
         let count = |c: &AtomicU64| c.load(AtomicOrdering::Relaxed);
         let (walks, records) = (count(&asks.land_bounds), count(&asks.bounds_records));
         let blocks = u64::from(KEYS).div_ceil(CACHE_BLOCK as u64);
+        assert!(blocks <= u64::from(RECORDS_TOLD), "premise: one stretch");
         let waited = blocks * FORM_BUILD_NS - u64::from(case == Case::Short);
         inject.op_cpu_ns.store(7, AtomicOrdering::Release);
         inject.op_wall_ns.store(7 + waited, AtomicOrdering::Release);

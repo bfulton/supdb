@@ -3485,26 +3485,36 @@ impl Wal {
                 apply,
                 fill,
             )?;
+            // The last record the walk keeps of the file, which has none
+            // where the log ended at it.
+            let kept = opened
+                .ends
+                .iter()
+                .rev()
+                .find(|&&(plain_end, _)| plain_end as u64 <= valid)
+                .map(|&(_, end)| end);
             // The file's link held to the history it is walked after, where
-            // the walk goes on past it: a file of another history of the store
+            // the file holds a record: a file of another history of the store
             // -- put back from a copy taken before a cut, or written after one
             // -- whose records open under its key as readily as the history's
             // own, and whose sequences may line up with the files around it,
-            // does not splice its commits into this one. A file the log ended
-            // at applies nothing, and is not held to it: the loose tail before
-            // it a power loss took is the reason its link differs. Nor is a
-            // file that applies nothing past where the walk stands: a header
-            // over no record, after a power loss took the unsynced tail of the
-            // file before it, which a rotation under a policy that held its
-            // frames left. Such a file says nothing of the state, and an open
-            // that goes on in it begins it again after the history it follows
-            // (`Wal::open_append`).
+            // does not splice its commits into this one. Nor is one taken
+            // whose records are all of sequences the walk is past: an open
+            // that went on in it left a header that says the other history
+            // over its own commits, and the open after refused those. A file
+            // the log ended at is not held to its link: the loose tail before
+            // it a power loss took is the reason the two differ. Nor is a
+            // header over no record, after a power loss took the unsynced tail
+            // of the file before it, which a rotation under a policy that held
+            // its frames left. Such a file says nothing of the state, and an
+            // open that goes on in it begins it again after the history it
+            // follows (`Wal::open_append`).
             //
             // A file with no link, of v0.1.0's form, is held to the same where
             // the file it stands for has one: the slot names a link for the
             // file it hands on to only where that file's header holds it, and
             // every file begun after such a one is of this layout.
-            if mismatched && next != from && !ended {
+            if mismatched && kept.is_some() {
                 return Err(Wal::another_history(id));
             }
             // What follows the file is the last record the walk kept, which
@@ -3514,12 +3524,6 @@ impl Wal {
             // it, as its own link says or, of v0.1.0's form, cannot. Whole,
             // one of that form with no record leaves nothing: the file
             // after it is held to none, and may say zeroes.
-            let kept = opened
-                .ends
-                .iter()
-                .rev()
-                .find(|&&(plain_end, _)| plain_end as u64 <= valid)
-                .map(|&(_, end)| end);
             let on = |link| After {
                 link,
                 linked: enc.link().is_some(),
