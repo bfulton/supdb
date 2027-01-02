@@ -1,9 +1,10 @@
 """forge.py TREE KIND=ROW.json...: writes into TREE (a scratch copy, never committed) a whole set of the release's rows made of
 small ones, to try the writer of the pages on. KIND is memory-durable, memory-others, limit-1gib-durable ... each with or without
 -ids, held-out, first-version. Every rung of a row is its small row's one rung, each sample moved by up to 3% so that no two are equal."""
-import json,sys,os,random,copy
+import json,sys,os,random,copy,subprocess
 tree=sys.argv[1]; src=dict(a.split('=',1) for a in sys.argv[2:])
-assert os.path.realpath(tree)!='/home/user/supdb'
+top=subprocess.run(['git','-C',tree,'rev-parse','--show-toplevel'],capture_output=True,text=True,check=True).stdout.strip()
+assert os.path.realpath(top)!='/home/user/supdb','TREE is the repository itself, or a folder of it: give a scratch copy'
 K,M=1000,1000*1000
 UP=[10*K,30*K,100*K,300*K,M]
 GIB=1<<30

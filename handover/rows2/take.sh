@@ -14,4 +14,4 @@ for b in $(git for-each-ref --format='%(refname:short)' 'refs/remotes/origin/cla
     mkdir -p "$(dirname "$f")"; git show "$b:$f" > "$f" && [ "$(git hash-object "$f")" = "$h" ] && echo "$b $f"
   done < <(git ls-tree -r "$b" bench/runs | grep -E -- "-$s\.json")
 done
-ls bench/runs/*/*-$s.json bench/runs/*/*/*-$s.json > /dev/null 2>&1 || [ -n "$(git ls-files "bench/runs/*-$s.json")" ] || { echo "no row of $s on any branch"; exit 1; }
+compgen -G "bench/runs/*/*-$s.json" > /dev/null || compgen -G "bench/runs/*/*/*-$s.json" > /dev/null || { echo "no row of $s on any branch"; exit 1; }

@@ -9,7 +9,9 @@
 set -eu
 H=$(cd "$(dirname "$0")" && pwd)
 T=${2:-$(git -C "$H" rev-parse --show-toplevel 2>/dev/null || git rev-parse --show-toplevel)}; T=$(cd "$T" && pwd)
-mkdir -p "$1"; W=$(cd "$1" && pwd); cd "$W"
+W=$(realpath -m "${1:?run.sh WORK [TREE]}"); case "$W/" in "$T"/*) echo "WORK is inside the repository: $W"; exit 2;; esac
+mkdir -p "$W"; cd "$W"
+git -C "$T" rev-parse -q --verify "v0.1.0^{commit}" > /dev/null || git -C "$T" fetch -q --no-tags origin tag v0.1.0
 [ -d lib010 ] || { rm -rf lib010.new; mkdir lib010.new; git -C "$T" archive v0.1.0 | tar -x -C lib010.new; mv lib010.new lib010; }
 for v in old new; do
   for p in kill full; do

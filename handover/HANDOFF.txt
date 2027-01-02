@@ -10,7 +10,8 @@ on section 4.
 - The branch stands on main at 15b5e3a3991de59cc7c42262ead0d9e74b1e9f5c, which is green (run 52420158440, 70 of 70
   jobs), with about a hundred signed commits of its own. It has no open request. Nothing is uncommitted and nothing
   is running.
-- In a fresh container run sh scripts/deps.sh and wait for "all deps ready".
+- In a fresh container: git fetch --tags origin, with --unshallow where git rev-parse --is-shallow-repository says true,
+  since older commits and the tag v0.1.0 are needed. Then sh scripts/deps.sh, and wait for "all deps ready".
 - handover/ on the branch holds this note, the scripts, the reviewers' answers and programs, and the draft of the
   request. Section 8 is its guide. It goes before the release's request: git rm -r handover.
 
@@ -55,9 +56,9 @@ Checked since the repairs, on x86-64 with 4 processors:
 - Unit tests: 1,694 passed, none failed, 1 ignored. All 71 integration programs pass.
 - sh scripts/check.sh lists: all but "cited", which wants each commit the documents name to be in a request's history.
   It stays red until the request is open; all 18 are on this branch.
-- The ten programs of handover/tests, each run for 10 to 70 seconds: no failure. Among them 144 stores killed, 21.9
-  million conditional puts with none lost, 2,600 lives of a store whose writes and syncs fail or are refused, and every
-  public size at its ends in each mode (1,190 setups, none bad).
+- The ten programs of handover/tests, each run briefly (none past 75 seconds): no failure. Among them 144 stores killed,
+  21.9 million conditional puts with none lost, 2,600 lives of a store whose writes and syncs fail or are refused, and
+  every public size at its ends in each mode (1,190 setups, none bad).
 - handover/kill/run.sh. A full disk: the refused commits are answered and are gone, and with room again the store goes
   on. 0.1.0 goes on too, but lets a later commit carry what it had refused. A kill takes the last 58 to 66 commits of an
   unsynced ordered load of 200,000 keys, about 1.5 MB, where 0.1.0 loses none: the first trade-off of section 2, as
@@ -92,7 +93,8 @@ rows; lists (cited); and one unit test, forms_carried_to_the_next_state_wait_wit
 5.  Small gaps in the repairs' own checks: a planted fault for each term of PointsNear::wrote; a count of instructions
     for Db::points_far_now, which runs at every commit of a default store, and for small ordered loads; and the figures
     of 1db9069a3 taken with a release build (handover/patches/pins-texts.py holds their sentences).
-6.  Freeze the final commit: a hosted full run green but for the two kinds of job in item 1.
+6.  Freeze the final commit: a hosted full run green but for suite and lists (item 1), and for a perf that pair.yml has
+    shown to be a machine's loss and not the engine's.
 7.  The 35 rows at that commit (section 7), then the pages and the tests made from them.
 8.  The comparison with 0.1.0 and main again at that commit, before any of its figures is quoted:
     handover/rows2/msg010.py, three idle machines (synced, unsynced, bounded). It compares with 0.1.0 alone. For main,
@@ -101,9 +103,10 @@ rows; lists (cited); and one unit test, forms_carried_to_the_next_state_wait_wit
     hostile to them. The day of the tag goes into CHANGELOG.md and CITATION.cff.
 9.  Copy handover/rows2/pr.md and sections 5 and 9 of this note out, git rm -r handover, then the one request into main.
     Its ci green, merged, main green.
-10. Ask the owner for the word on version and commit, tag v0.2.0, write the final report (section 9), archive the
-    sessions. Requests 140, 156, 173, 174 and 175 are still open, all into claude/serene-keller-l3bc4p. main holds their
-    work (every function they add and 99 to 100% of their lines), so they can be closed.
+10. Ask the owner for the word on version and commit, then push the tag v0.2.0, which starts main.yml once more. Write
+    the final report (section 9) and archive the sessions. Requests 140, 156, 173, 174 and 175 are still open, all
+    into claude/serene-keller-l3bc4p. main holds their work (every function they add and 99 to 100% of their lines),
+    so they can be closed.
 
 
 5. THE BUGS FOUND, ALL REPAIRED ON THE BRANCH, NONE IN MAIN YET
@@ -214,6 +217,11 @@ on clean trees, with nothing else on the machine.
   The rest of that set had both in one row, so these are for the two rows of today together: up to one million 6.2 to
   6.8; under a limit 8.5 to 11 at ten million and about 1 at three. Long rows 1.7 to 3.3, long-moves 5.6, held-out 2,
   first-version 3.5. On disks whose syncs flush the durable arms take longer.
+- A division that fits sixteen machines at about 7 hours each, by those hours and by an estimate, not timed, of 7 for
+  a limit-*-10m-durable row alone. Six machines of one model: those four rows, one each; the four limit-*-10m-others
+  on the fifth; the eight limit-*-3m rows and a long row on the sixth. Six of one model: memory-3m-durable; its twin;
+  memory-3m-others and a long row; its twin and a long row; memory-to-1m-durable and -others; their twins. The last
+  four: held-out and two long rows; first-version and a long row; long-moves; the last two long rows.
 - handover/rows2/rowmsg.py prints the message that gives a machine its rows. When they are in:
   handover/rows2/take.sh COMMIT; python3 handover/rows2/name.py COMMIT; in bench, bench readme --write ../README.md; sh
   bench/scripts/figures.sh. The nine waiting tests go green with that. Until then README.md shows December's rows.
@@ -222,16 +230,17 @@ on clean trees, with nothing else on the machine.
   message starts one anew. Last known models: 2.30 GHz 01 04 06 12 13 14; 2.10 GHz 02 03 07 09 10 11; 2.60 GHz 08 15
   16; 2.80 GHz 05. New ones start in the owner's environment "supdb", which is approved for it. Start only what a step
   needs.
-- The rows at 6bee8d8 and 2a8b72d are superseded. Five bounded ones at 6bee8d8 (bench/runs/ooc/20270101T033918Z,
-  T033952Z, T033953Z, T033957Z and T034009Z) had Supdb's own arm beside FASTER, supdb-heldpartinplace, ignoring the
-  limit (2a8b72d9a): decide whether they are history or go into bench/runs/left-out.txt with why.
+- The rows at 6bee8d8 and 2a8b72d are superseded. Four of the seven at 2a8b72d stand on the branches of 03, 10, 11 and
+  13 alone and need not be brought in. Five bounded ones at 6bee8d8 (bench/runs/ooc/20270101T033918Z, T033952Z,
+  T033953Z, T033957Z and T034009Z) had Supdb's own arm beside FASTER, supdb-heldpartinplace, ignoring the limit
+  (2a8b72d9a): decide whether they are history or go into bench/runs/left-out.txt with why.
 
 
 8. THE FOLDER handover/
 
 Call the scripts from the repository's root. hand/folder.sh and hand/get.py put what a machine handed in under $HAND
-(/tmp/supdb-hand where it is not set), and the scripts that read such results look there. A message for another machine
-is printed by its maker and names commits by their full 40 digits.
+(a folder off the tree, /tmp/supdb-hand where it is not set), and the scripts that read such results look there. A
+message for another machine is printed by its maker and names commits by their full 40 digits.
 
 - review/     what five reviewers of the engine found, how, and what they covered and did not, one text an area.
 - tests/      programs that attack the engine through its public interface. Copy one into tests/ to run it, never commit
@@ -335,6 +344,9 @@ Limits of what was tested
 - 908 cells of 0.2.0 were compared with December's by hand: 7 under 0.8, 6 of them scans beside writers. <again>
 
 Also
+- Repaired in main before this branch, both for encrypted stores: one that had lost nothing and was only killed could
+  refuse every later open (25c388a41; 0.1.0 has no such check), and a merge whose input did not decrypt kept the file
+  as damaged instead of answering with the failure (15b5e3a39).
 - Tests that failed by chance, found and fixed: about twenty, by name in the branch's commit messages.
 - Mistakes of mine that cost: an arm of Supdb's that ignored the memory limit (eight rows taken again); rows taken on
   disks that flush nothing (all taken again); the second trade-off, first told to the owner with an in-memory side it
