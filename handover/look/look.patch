@@ -1,0 +1,248 @@
+diff --git a/bench/src/run.rs b/bench/src/run.rs
+index 40a22f6e3..6151d1b39 100644
+--- a/bench/src/run.rs
++++ b/bench/src/run.rs
+@@ -1279,2 +1279,9 @@ fn counters_line(
+     let d = |n: &str| get(c1, n) - get(c0, n);
++    let all: Vec<String> = c1
++        .iter()
++        .map(|(n, v)| (n, v - get(c0, n)))
++        .filter(|(_, v)| *v != 0.0)
++        .map(|(n, v)| format!("{n}={v:.0}"))
++        .collect();
++    eprintln!("{tag}delta {arm} {point} {}", all.join(" "));
+     eprintln!(
+diff --git a/src/db/db_log.rs b/src/db/db_log.rs
+index 49ec50278..e3c959fe5 100644
+--- a/src/db/db_log.rs
++++ b/src/db/db_log.rs
+@@ -1023,3 +1023,12 @@ impl Db {
+             .step(mine, handles, batch as u64, keys as u64);
++        let zzf = !self.points_near.zz_near;
++        if super::upkeep::ZZ_FAR.swap(zzf, AtomicOrdering::Release) != zzf
++            && super::upkeep::zz_looks()
++        {
++            eprintln!("zzmain {} {zzf}", super::upkeep::zz_ms());
++        }
+         if self.shared.points_far.load(AtomicOrdering::Relaxed) != far {
++            if super::upkeep::zz_looks() {
++                eprintln!("zzfar {} {far}", super::upkeep::zz_ms());
++            }
+             self.shared.points_far.store(far, AtomicOrdering::Release);
+@@ -1043,2 +1052,4 @@ pub(super) struct PointsNear {
+     left: u64,
++    zz_left: u64,
++    zz_near: bool,
+ }
+@@ -1058,2 +1069,8 @@ impl PointsNear {
+         let most = keys.saturating_mul(2);
++        self.zz_left = if said || made > 0 {
++            most
++        } else {
++            self.zz_left.saturating_sub(batch)
++        };
++        self.zz_near = said || made > 0 || self.zz_left > 0;
+         self.left = self.left.saturating_sub(batch);
+diff --git a/src/db/maint.rs b/src/db/maint.rs
+index 858c2639b..3f67ba49d 100644
+--- a/src/db/maint.rs
++++ b/src/db/maint.rs
+@@ -2672,3 +2672,3 @@ impl Maint {
+             || !self.scans_near()
+-            || !self.shared.points_far.load(AtomicOrdering::Acquire)
++            || !super::upkeep::zz_far(&self.shared, b'c')
+     }
+diff --git a/src/db/maint_forms.rs b/src/db/maint_forms.rs
+index 02140c412..01ab1bd6e 100644
+--- a/src/db/maint_forms.rs
++++ b/src/db/maint_forms.rs
+@@ -2303,3 +2303,3 @@ impl Maint {
+     pub(super) fn place_beside(&self) -> bool {
+-        self.shared.points_far.load(AtomicOrdering::Acquire)
++        super::upkeep::zz_far(&self.shared, b'h')
+             && (self.z_misfit_caches || self.shared.copies_stand.load(AtomicOrdering::Acquire) != 0)
+diff --git a/src/db/reader_forms.rs b/src/db/reader_forms.rs
+index 7d391bc24..1457a153c 100644
+--- a/src/db/reader_forms.rs
++++ b/src/db/reader_forms.rs
+@@ -4629,3 +4629,3 @@ impl Reader {
+             || self.shared.mem_files().is_some()
+-            || !self.shared.points_far.load(AtomicOrdering::Acquire)
++            || !super::upkeep::zz_far(&self.shared, b'g')
+         {
+@@ -4634,2 +4634,3 @@ impl Reader {
+         let (place, copies) = self.copies_place(page_cache);
++        let zzplace = place;
+         if copies == 0 || copies > place || place <= now as u64 {
+@@ -4660,2 +4661,14 @@ impl Reader {
+         };
++        if super::upkeep::zz_looks() {
++            eprintln!(
++                "zzgrant {} first {} cache {} from {} to {} place {} copies {}",
++                super::upkeep::zz_ms(),
++                !fs.auto_credit.get(),
++                own >> 20,
++                now >> 20,
++                mine >> 20,
++                zzplace >> 20,
++                copies >> 20
++            );
++        }
+         if !fs.auto_credit.replace(true) {
+@@ -4682,2 +4695,5 @@ impl Reader {
+         if had {
++            if super::upkeep::zz_looks() {
++                eprintln!("zzback {}", super::upkeep::zz_ms());
++            }
+             fs.auto_grown.set(fs.auto_base.get());
+@@ -4716,3 +4732,3 @@ impl Reader {
+         }
+-        if !self.shared.points_far.load(AtomicOrdering::Acquire) {
++        if !super::upkeep::zz_far(&self.shared, b'g') {
+             self.give_copies_back();
+diff --git a/src/db/reader_get.rs b/src/db/reader_get.rs
+index 533c78cd1..c1514969b 100644
+--- a/src/db/reader_get.rs
++++ b/src/db/reader_get.rs
+@@ -233,2 +233,3 @@ impl Reader {
+                     m.near_out.set(true);
++                    super::upkeep::ZZ_FAR.store(false, AtomicOrdering::Release);
+                     self.shared.points_far.store(false, AtomicOrdering::Release);
+@@ -258,2 +259,3 @@ impl Reader {
+             if !scan && self.shared.points_far.load(AtomicOrdering::Relaxed) {
++                super::upkeep::ZZ_FAR.store(false, AtomicOrdering::Release);
+                 self.shared.points_far.store(false, AtomicOrdering::Release);
+diff --git a/src/db/upkeep.rs b/src/db/upkeep.rs
+index f6dd5d130..dd577376d 100644
+--- a/src/db/upkeep.rs
++++ b/src/db/upkeep.rs
+@@ -1848,2 +1848,53 @@ pub(super) struct Unscanned {
+     begun: bool,
++    zz: Zz,
++}
++
++/// An experiment's.
++#[derive(Default)]
++pub(super) struct Zz {
++    seen: (u64, u64),
++    pointed: bool,
++    looks: u64,
++    said: u8,
++}
++
++pub(super) fn zz_has(letter: u8) -> bool {
++    static R: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
++    R.get_or_init(|| {
++        let exe = std::env::current_exe().unwrap_or_default();
++        let ext = exe.extension().and_then(|e| e.to_str()).unwrap_or("");
++        ext.as_bytes().to_vec()
++    })
++    .contains(&letter)
++}
++
++fn zz_rule() -> u8 {
++    match (zz_has(b'p'), zz_has(b'n')) {
++        (true, _) => 1,
++        (_, true) => 2,
++        _ => 0,
++    }
++}
++
++/// Main's word of whether the store reads as far from point reads: the
++/// experiment has one store a process.
++pub(super) static ZZ_FAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
++
++pub(super) fn zz_far(sh: &Shared, letter: u8) -> bool {
++    if zz_has(b'm') || zz_has(letter) {
++        ZZ_FAR.load(AtomicOrdering::Acquire)
++    } else {
++        sh.points_far.load(AtomicOrdering::Acquire)
++    }
++}
++
++/// Milliseconds since the first ask.
++pub(super) fn zz_ms() -> u128 {
++    static T: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++    T.get_or_init(std::time::Instant::now).elapsed().as_millis()
++}
++
++pub(super) fn zz_looks() -> bool {
++    static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *R.get_or_init(|| std::env::var_os("ZZ_LOOK").is_some())
+ }
+@@ -2098,2 +2149,27 @@ impl Db {
+         let scans = sh.scans_all();
++        let zzp = sh.mode_points.load(AtomicOrdering::Relaxed) + r.mode_note.points.get();
++        let (ds, dp) = (
++            scans.saturating_sub(u.zz.seen.0),
++            zzp.saturating_sub(u.zz.seen.1),
++        );
++        u.zz.seen = (scans, zzp);
++        if dp > 0 {
++            u.zz.pointed = true;
++        } else if ds > 0 {
++            u.zz.pointed = false;
++        }
++        u.zz.looks += 1;
++        if ds > 0 || dp > 0 {
++            if zz_looks() && (ds > 100 || dp > 100) {
++                eprintln!(
++                    "zzlook {} gap: scans {ds} points {dp} after {} looks; owed {} us, faulted {} us, asked {:?}",
++                    zz_ms(),
++                    u.zz.looks,
++                    u.owed_held / 1000,
++                    u.owed_faulted / 1000,
++                    u.asked
++                );
++            }
++            (u.zz.looks, u.zz.said) = (0, 0);
++        }
+         if u.asked == Some(scans) {
+@@ -2105,4 +2181,12 @@ impl Db {
+             // this asked again: nothing is owed of the forms before.
++            if zz_looks() {
++                eprintln!(
++                    "zzlook {} outran: {} looks into the stretch",
++                    zz_ms(),
++                    u.zz.looks
++                );
++            }
+             *u = Unscanned {
+                 outran_at,
++                zz: std::mem::take(&mut u.zz),
+                 ..Unscanned::default()
+@@ -2122,2 +2206,9 @@ impl Db {
+         if held + faulted == 0 {
++            if zz_looks() && u.points != points && u.zz.looks < 50 {
++                eprintln!(
++                    "zzlook forgets {} point reads: nothing owed at look {} of the stretch",
++                    points - u.points,
++                    u.zz.looks
++                );
++            }
+             (u.since, u.lately, u.points) = (None, Lately::default(), points);
+@@ -2132,3 +2223,23 @@ impl Db {
+         let blocks = keys.div_ceil(CACHE_BLOCK) as u64;
+-        if points == u.points || !unscanned_costs(held, faulted, blocks, lately) {
++        let unread = match zz_rule() {
++            1 => !u.zz.pointed,
++            2 => false,
++            _ => points == u.points,
++        };
++        if zz_looks() && u.zz.said == 0 && unscanned_costs(held, faulted, blocks, lately) {
++            u.zz.said = 1;
++            eprintln!(
++                "zzlook {} due at look {}: owed {} us, faulted {} us of {} us; points since owed {}, pointed {}, rule {}: {}",
++                zz_ms(),
++                u.zz.looks,
++                held / 1000,
++                faulted / 1000,
++                blocks * FORM_BUILD_NS / 1000,
++                points - u.points,
++                u.zz.pointed,
++                zz_rule(),
++                if unread { "kept" } else { "given up" }
++            );
++        }
++        if unread || !unscanned_costs(held, faulted, blocks, lately) {
+             return false;

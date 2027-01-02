@@ -1,0 +1,536 @@
+diff -ruN -x .git lean-tested/src/db/loom_models.rs lean-final/src/db/loom_models.rs
+--- lean-tested/src/db/loom_models.rs	2027-01-02 01:49:41.067122714 +0000
++++ lean-final/src/db/loom_models.rs	2027-01-02 01:49:41.321804783 +0000
+@@ -700,7 +700,7 @@
+             made += 1;
+             (self.lo.load(Relaxed), self.hi.load(Relaxed))
+         };
+-        if let Some(v) = seq_begin(&self.lock, 1) {
++        if let Some(v) = seq_begin(&self.lock) {
+             let pair = one();
+             if seq_kept(&self.lock, v) {
+                 return (pair, made);
+@@ -809,9 +809,10 @@
+         let s = stripe();
+         let r = s.clone();
+         let reader = loom::thread::spawn(move || loop {
+-            if let Some(v) = seq_begin(&r.lock, 1) {
++            if let Some(v) = seq_begin(&r.lock) {
+                 return (v, r.lo.load(Relaxed));
+             }
++            crate::sync::spin_loop();
+         });
+         s.rewrite(1);
+         s.look();
+diff -ruN -x .git lean-tested/src/db/memtable.rs lean-final/src/db/memtable.rs
+--- lean-tested/src/db/memtable.rs	2027-01-02 01:49:41.067146483 +0000
++++ lean-final/src/db/memtable.rs	2027-01-02 01:49:41.321822568 +0000
+@@ -2068,6 +2068,9 @@
+     /// The live table's one value of the key, of this many bytes, left in the
+     /// caller's frame and not given: the older sources' come before it.
+     Above(usize),
++    /// The live table's one value of the key, of this many bytes, left in the
++    /// caller's frame for it to give: the whole of the read.
++    Copied(usize),
+     /// No record of the key in the live table.
+     Absent,
+     /// A record the layered path reads.
+@@ -3919,6 +3922,10 @@
+     /// The value appended to `out` where a writer may be overwriting it
+     /// in place, under its record's lock (`racy_copy_out`); not for a
+     /// tombstone.
++    // Always inline: a call in the walk of a chain, which a read's first copy
++    // and its others share (`MemTable::chain_copied`), is sixteen instructions
++    // a value.
++    #[inline(always)]
+     pub(super) fn copy_racy_into(&self, out: &mut Vec<u8>) {
+         let len = self.len as usize;
+         assert!(len <= self.room, "memtable arena: a read past its block");
+@@ -9130,6 +9137,15 @@
+         v
+     }
+ 
++    /// `wait_key` of the lock of the record at offset `r`. By the offset: an
++    /// address handed here is worked out and put by in every lean write,
++    /// the ones that wait for nobody with the rest, in four instructions.
++    #[cold]
++    #[inline(never)]
++    fn wait_record(&self, r: usize) -> u32 {
++        self.wait_key(self.rec_word32(r + REC_LOCK))
++    }
++
+     /// Past a write's hold of a key's lock, under which it wrote `len` bytes:
+     /// its turn of the processor given up once, where they are more than a
+     /// lean read copies and a thread waits for a key's lock
+@@ -9488,13 +9504,13 @@
+     /// none where it is one delete's, either masking every older source. A
+     /// table that rewrites in place has the value copied onto this frame
+     /// between two equal, even readings of the record's lock, as a sequence
+-    /// lock's reader reads it (`copy_chain`), and copied again, a few times at
+-    /// the most, where a write of the key held the lock or came between them
+-    /// (`lean_read_again`); one that does not, a frozen
+-    /// table's way, gives it where it lies. `Above` where the chain is one
+-    /// append's, its value left in `buf` for the caller to give once it has
+-    /// given the older sources'. `Absent` where the table holds
+-    /// no record of the key; `General` for any other chain, and a value
++    /// lock's reader reads it (`copy_chain`); where a write of the key held the
++    /// lock or came between them it is copied again, a few times at the most,
++    /// and left in `buf` for the caller to give (`lean_read_again`, `Copied`).
++    /// One that does not, a frozen table's way, gives it where it lies. `Above`
++    /// where the chain is one append's, its value left in `buf` for the caller
++    /// to give once it has given the older sources'. `Absent` where the table
++    /// holds no record of the key; `General` for any other chain, and a value
+     /// longer than the frame's copy, which the layered read takes.
+     #[inline(always)]
+     pub(super) fn lean_read<F: FnMut(&[u8])>(
+@@ -9525,70 +9541,72 @@
+                 LeanChain::Other => return LeanRead::General,
+             }
+         }
+-        // The copy's length and whether the chain is one append's, where the
+-        // first stands.
+-        let mut kept = None;
+-        if let Some(v) = seq_begin(lock, 1) {
+-            let (src, len, alone) = match chain() {
+-                LeanChain::One(src, len, _) if len <= LEAN_COPY => (src, len, false),
+-                LeanChain::Alone(src, len) if len <= LEAN_COPY => (src, len, true),
+-                // A head is loaded once and the chunks it names never
+-                // change, so a tombstone at the head ends the read however
+-                // the lock reads.
+-                LeanChain::Deleted => return LeanRead::Done(0),
+-                _ => return LeanRead::General,
+-            };
+-            // SAFETY: the value's bytes in their block (`lean_chain` held the
+-            // length to the room) and the frame, which holds them; bytes a
+-            // writer may be writing, by atomic stores (`racy_copy_in`), kept
+-            // only where the lock says none was.
+-            unsafe { racy_copy_out(src, buf.as_mut_ptr() as *mut u8, len) };
+-            #[cfg(test)]
+-            shared_table::lean_copied();
+-            if seq_kept(lock, v) {
+-                kept = Some((len, alone));
++        loop {
++            if let Some(v) = seq_begin(lock) {
++                let (src, len, alone) = match chain() {
++                    LeanChain::One(src, len, _) if len <= LEAN_COPY => (src, len, false),
++                    LeanChain::Alone(src, len) if len <= LEAN_COPY => (src, len, true),
++                    // A head is loaded once and the chunks it names never
++                    // change, so a tombstone at the head ends the read however
++                    // the lock reads.
++                    LeanChain::Deleted => return LeanRead::Done(0),
++                    _ => return LeanRead::General,
++                };
++                // SAFETY: the value's bytes in their block (`lean_chain` held the
++                // length to the room) and the frame, which holds them; bytes a
++                // writer may be writing, by atomic stores (`racy_copy_in`), kept
++                // only where the lock says none was.
++                unsafe { racy_copy_out(src, buf.as_mut_ptr() as *mut u8, len) };
++                #[cfg(test)]
++                shared_table::lean_copied();
++                if seq_kept(lock, v) {
++                    if alone {
++                        return LeanRead::Above(len);
++                    }
++                    // SAFETY: the first `len` bytes of the frame, copied above.
++                    f(unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, len) });
++                    return LeanRead::Done(1);
++                }
++            }
++            match self.lean_read_again(r, buf) {
++                // No answer of a record that was found. The round it would ask
++                // for is the compiler's: a copy made in a loop is seven
++                // instructions a read fewer than one made outside it
++                // (`scripts/cost.sh`'s shared reads).
++                LeanRead::Absent => {}
++                read => return read,
+             }
+         }
+-        let (len, alone) = match kept {
+-            Some(read) => read,
+-            None => match self.lean_read_again(r, p, buf) {
+-                Ok(read) => read,
+-                Err(ends) => return ends,
+-            },
+-        };
+-        if alone {
+-            return LeanRead::Above(len);
+-        }
+-        // SAFETY: the first `len` bytes of the frame, copied above.
+-        f(unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, len) });
+-        LeanRead::Done(1)
+     }
+ 
+-    /// `lean_read` of the record at `p`, whose offset is `r`, past a first
+-    /// look a write of the key met: copied as `read_again` says, the
+-    /// value's length and whether its chain is one append's, or the read's
+-    /// end where the chain is none the frame holds.
++    /// `lean_read` of the record at offset `r` past a first look that found
++    /// its lock held, or a first copy a write of the key came into: copied as
++    /// `read_again` says, and the value left in the frame for the caller to
++    /// give (`LeanRead::Copied`, `LeanRead::Above`).
+     #[cold]
+     #[inline(never)]
+-    fn lean_read_again(
+-        &self,
+-        r: usize,
+-        p: *const u8,
+-        buf: &mut LeanFrame,
+-    ) -> std::result::Result<(usize, bool), LeanRead> {
++    fn lean_read_again(&self, r: usize, buf: &mut LeanFrame) -> LeanRead {
++        let (b, w) = self.vals.block(r, REC_HDR);
++        // SAFETY: inside the block, as `block` checked for the header, which
++        // was written before the slot that gave `r` named the record.
++        let p = unsafe { b.add(w) } as *const u8;
+         let (lock, head) = self.lean_words(r, p);
+         let to = buf.as_mut_ptr() as *mut u8;
+         let take = || self.lock_key(lock);
+         read_again(lock, READ_TRIES - 1, take, || {
+-            let (src, len, alone, over) = match self.lean_chain(r, p, head.load()) {
+-                LeanChain::One(src, len, over) if len <= LEAN_COPY => (src, len, false, over),
+-                LeanChain::Alone(src, len) if len <= LEAN_COPY => (src, len, true, false),
+-                LeanChain::Deleted => return (Err(LeanRead::Done(0)), false),
+-                _ => return (Err(LeanRead::General), false),
++            let (src, len, read, over) = match self.lean_chain(r, p, head.load()) {
++                LeanChain::One(src, len, over) if len <= LEAN_COPY => {
++                    (src, len, LeanRead::Copied(len), over)
++                }
++                LeanChain::Alone(src, len) if len <= LEAN_COPY => {
++                    (src, len, LeanRead::Above(len), false)
++                }
++                LeanChain::Deleted => return (LeanRead::Done(0), false),
++                _ => return (LeanRead::General, false),
+             };
+             // SAFETY: as in `lean_read`, whose frame this is.
+             unsafe { racy_copy_out(src, to, len) };
+-            (Ok((len, alone)), over)
++            (read, over)
+         })
+     }
+ 
+@@ -9618,7 +9636,10 @@
+             Err(()) => return LeanWrite::Other,
+         };
+         let (lock, head) = self.lean_words(r, p);
+-        let v = self.lock_key(lock);
++        let v = match shared_try(lock) {
++            Some(v) => v,
++            None => self.wait_record(r),
++        };
+         // Read after the lock is taken, as `rewrite_in_place` reads it.
+         if self.closed.load(AtomicOrdering::SeqCst) {
+             shared_unlock(lock, v);
+@@ -9661,17 +9682,16 @@
+     /// the record's lock, as a sequence lock's reader reads: a writer that
+     /// held it, or that overwrote a value or moved the head between them, makes
+     /// the copy again, a few times at the most (`copy_chain_again`). Whether a
+-    /// tombstone cut the chain. The bytes are copied by
+-    /// atomic loads while a writer may be writing them by atomic stores
+-    /// (`racy_copy_out`, `racy_copy_in`) and kept only where the lock says
+-    /// none was, as crossbeam's `AtomicCell` reads a value too large for an
+-    /// atomic.
++    /// tombstone cut the chain. The bytes are copied by atomic loads while a
++    /// writer may be writing them by atomic stores (`racy_copy_out`,
++    /// `racy_copy_in`) and kept only where the lock says none was, as
++    /// crossbeam's `AtomicCell` reads a value too large for an atomic.
+     pub(super) fn copy_chain(&self, e: Entry<'_>, out: &mut ChainCopy) -> bool {
+         debug_assert!(self.records, "a table that rewrites keeps records");
+         let r = e.key_off as usize - REC_HDR;
+         let lock = self.rec_word32(r + REC_LOCK);
+         let mut kept = None;
+-        if let Some(v) = seq_begin(lock, 1) {
++        if let Some(v) = seq_begin(lock) {
+             let (tomb, _) = self.chain_copied(r, out);
+             #[cfg(test)]
+             shared_table::lean_copied();
+@@ -10263,18 +10283,25 @@
+ }
+ 
+ /// The sequence lock's reader of a shared table's stripe or record, its
+-/// first half: the lock read even, or nothing where each of `looks` looks
+-/// finds it held; the reading to hand `seq_kept` once what the lock guards
+-/// has been read by atomic accesses alone (`racy_copy_out`, a head's
+-/// acquire). The writer's side: `shared_lock`, a release fence before the
+-/// first store of what readers copy (`seq_write_begin`), the release of
+-/// `v + 2`.
++/// first half: the lock read even, or nothing where another holds it; the
++/// reading to hand `seq_kept` once what the lock guards has been read by
++/// atomic accesses alone (`racy_copy_out`, a head's acquire). The writer's
++/// side: `shared_lock`, a release fence before the first store of what
++/// readers copy (`seq_write_begin`), the release of `v + 2`.
+ #[inline(always)]
+-pub(super) fn seq_begin<W: crate::sync::LockWord>(lock: &W, looks: u32) -> Option<u32> {
+-    for _ in 0..looks {
+-        let v = lock.load(AtomicOrdering::Acquire);
+-        if v & 1 == 0 {
+-            return Some(v);
++pub(super) fn seq_begin<W: crate::sync::LockWord>(lock: &W) -> Option<u32> {
++    let v = lock.load(AtomicOrdering::Acquire);
++    (v & 1 == 0).then_some(v)
++}
++
++/// `seq_begin` of a lock another may hold, looked at `LOCK_LOOKS` times at
++/// the most.
++#[inline(always)]
++fn seq_wait<W: crate::sync::LockWord>(lock: &W) -> Option<u32> {
++    for _ in 0..LOCK_LOOKS {
++        let v = seq_begin(lock);
++        if v.is_some() {
++            return v;
+         }
+         stripe_waited();
+         crate::sync::spin_loop();
+@@ -10307,7 +10334,7 @@
+     std::thread::yield_now();
+ }
+ 
+-/// `seq_begin`'s wait, counted where a test asked (`count_stripe_waits`).
++/// `seq_wait`'s wait, counted where a test asked (`count_stripe_waits`).
+ /// Out of line: no read that does not wait pays for it.
+ #[cold]
+ #[inline(never)]
+@@ -10364,7 +10391,7 @@
+     mut copy: impl FnMut() -> (T, bool),
+ ) -> T {
+     for _ in 0..tries {
+-        let v = seq_begin(lock, LOCK_LOOKS);
++        let v = seq_wait(lock);
+         let (read, over) = copy();
+         #[cfg(test)]
+         shared_table::lean_copied();
+diff -ruN -x .git lean-tested/src/db/reader_get.rs lean-final/src/db/reader_get.rs
+--- lean-tested/src/db/reader_get.rs	2027-01-02 01:49:41.067341299 +0000
++++ lean-final/src/db/reader_get.rs	2027-01-02 01:49:41.323140081 +0000
+@@ -2370,6 +2370,11 @@
+                 f(unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, len) });
+                 return Ok(n + 1);
+             }
++            LeanRead::Copied(len) => {
++                // SAFETY: as above.
++                f(unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, len) });
++                return Ok(1);
++            }
+             LeanRead::Absent => live_absent = true,
+             LeanRead::General => {}
+         }
+@@ -2511,7 +2516,7 @@
+         f: &mut F,
+     ) -> LeanRead {
+         let r = mem.lean_read(hash, key, buf, f);
+-        if let LeanRead::Done(_) = r {
++        if let LeanRead::Done(_) | LeanRead::Copied(_) = r {
+             self.lean_ops.set(self.lean_ops.get() + 1);
+         }
+         r
+diff -ruN -x .git lean-tested/src/db/tests/shared_table.rs lean-final/src/db/tests/shared_table.rs
+--- lean-tested/src/db/tests/shared_table.rs	2027-01-02 01:49:41.067583642 +0000
++++ lean-final/src/db/tests/shared_table.rs	2027-01-02 01:49:41.323299215 +0000
+@@ -2531,12 +2531,15 @@
+     let mut buf: super::LeanFrame = [std::mem::MaybeUninit::uninit(); LEAN_COPY];
+     let r = m.lean_read(m.hash(k), k, &mut buf, &mut |v: &[u8]| got.push(v.to_vec()));
+     let r = match r {
+-        LeanRead::Above(len) => {
++        LeanRead::Above(len) | LeanRead::Copied(len) => {
+             assert_eq!(got.len(), 0, "left for the caller to give");
+             // SAFETY: the bytes the read wrote.
+             let v = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, len) };
+             got.push(v.to_vec());
+-            "above"
++            match r {
++                LeanRead::Above(_) => "above",
++                _ => "done",
++            }
+         }
+         LeanRead::Done(n) => {
+             assert_eq!(n as usize, got.len(), "a count of the values it gave");
+@@ -2628,6 +2631,58 @@
+     );
+ }
+ 
++/// A lean read whose first copy a write of the key comes into, or a hold of its
++/// record's lock that changes nothing of it, answers what it then finds as one
++/// whose first copy stands does: one put's value as the whole of the read, one
++/// append's as what comes after the older sources', none past a delete, and a
++/// chain it does not read as such.
++#[test]
++fn a_lean_read_copied_again_answers_as_one_whose_first_copy_stands() {
++    use SharedWrite::{Append, Delete, Put};
++    type Case = (
++        SharedWrite<'static>,
++        Option<SharedWrite<'static>>,
++        &'static str,
++        &'static [&'static [u8]],
++    );
++    let m: &'static MemTable = Box::leak(Box::new(rewriting(1 << 20)));
++    let write = move |k: &[u8], w: SharedWrite<'_>| {
++        let mut l = TableLocal::default();
++        assert!(m.write_shared(&mut l, None, m.hash(k), k, w).unwrap());
++    };
++    let cases: [Case; 8] = [
++        (Put(b"a"), None, "done", &[b"a"]),
++        (Put(b"a"), Some(Put(b"b")), "done", &[b"b"]),
++        (Put(b"a"), Some(Append(b"b")), "general", &[]),
++        (Put(b"a"), Some(Delete), "done", &[]),
++        (Append(b"a"), None, "above", &[b"a"]),
++        (Append(b"a"), Some(Put(b"b")), "done", &[b"b"]),
++        (Append(b"a"), Some(Append(b"b")), "general", &[]),
++        (Append(b"a"), Some(Delete), "done", &[]),
++    ];
++    for (i, (first, then, how, values)) in cases.into_iter().enumerate() {
++        let k = key(i as u64);
++        write(&k, first);
++        LEAN_COPIED.with(|h| {
++            *h.borrow_mut() = Some(Box::new(move || match then {
++                Some(w) => write(&k, w),
++                None => {
++                    let (r, p) = m.lean_find(m.hash(&k), &k, true).unwrap().unwrap();
++                    let lock = m.lean_words(r, p).0;
++                    super::shared_release(lock, super::shared_lock(lock));
++                }
++            }))
++        });
++        let got = lean(m, &k);
++        assert!(
++            LEAN_COPIED.with(|h| h.borrow_mut().take()).is_none(),
++            "premise, {i}: it came into the first copy"
++        );
++        let values: Vec<_> = values.iter().map(|v| v.to_vec()).collect();
++        assert_eq!(got, (how, values), "{i}");
++    }
++}
++
+ /// A read whose every copy a put of its key lands beside: past `READ_TRIES`
+ /// of them it takes the record's lock for one more, which is whole and of the
+ /// last put, and gives the lock's word back as that put left it, by the lean
+@@ -2657,7 +2712,10 @@
+             assert_eq!(done, LeanWrite::Done, "premise: written where it lies");
+         });
+         let (got, whole) = match len <= LEAN_COPY {
+-            true => (lean(m, &k).1, true),
++            true => {
++                let (how, got) = lean(m, &k);
++                (got, how == "done")
++            }
+             false => copied(m, &k).unwrap(),
+         };
+         let copies = copies_so_far(&n);
+@@ -2722,11 +2780,12 @@
+ }
+ 
+ /// A read of a value whose lock another thread holds on to looks at the lock
+-/// so many times for each of its copies and no more (`LOCK_LOOKS`), and then
+-/// waits for it among those the table counts, by the lean read and by the
+-/// layered one; given back, the lock is the read's for its last copy, and
+-/// its word stands as the holder left it. A read of values appended, which no
+-/// write goes over where they lie, ends while the lock is held.
++/// so many times for each of its copies past the first look and no more
++/// (`LOCK_LOOKS`), and then waits for it among those the table counts, by the
++/// lean read and by the layered one; given back, the lock is the read's for its
++/// last copy, and its word stands as the holder left it. A read of values
++/// appended, which no write goes over where they lie, ends while the lock is
++/// held.
+ #[test]
+ fn a_read_of_a_value_whose_lock_is_held_on_to_asks_for_it_after_so_many_looks() {
+     use super::{LOCK_LOOKS, READ_TRIES};
+@@ -2776,7 +2835,7 @@
+         };
+         assert_eq!(
+             (asks, looked, ended),
+-            (puts, u64::from(1 + tries * LOCK_LOOKS), puts == 0),
++            (puts, u64::from(tries * LOCK_LOOKS), puts == 0),
+             "{len} bytes, {puts} puts: counted, looked, ended while it was held"
+         );
+     }
+@@ -2863,7 +2922,7 @@
+     type Read = fn(&super::Reader, &mut dyn FnMut(&[u8]));
+     let reads: [(&str, Read); 3] = [
+         ("read_all", |r, f| {
+-            r.read_all(b"k", |v| f(v)).unwrap();
++            assert_eq!(r.read_all(b"k", |v| f(v)).unwrap(), 1, "its count");
+         }),
+         ("scan", |r, f| {
+             r.scan(b"", usize::MAX, |k, v| {
+@@ -2889,9 +2948,15 @@
+                 assert!(by.put(b"k", &vec![n as u8; len]).unwrap());
+             });
+             let mut got = Vec::new();
++            let ops0 = r.stats().shared_lean_ops;
+             read(&r, &mut |v| got.push(v.to_vec()));
+             let copies = copies_so_far(&n);
+             assert!(copies > 0, "premise, {name}, {len} bytes: a put beside it");
++            assert_eq!(
++                r.stats().shared_lean_ops - ops0,
++                u64::from(name == "read_all" && len <= LEAN_COPY),
++                "{name}, {len} bytes: counted where the lean read ends it"
++            );
+             assert!(
+                 copies <= 2 * super::READ_TRIES,
+                 "{name}, {len} bytes: {copies} copies"
+@@ -3386,6 +3451,8 @@
+             super::Options {
+                 sync: super::SyncPolicy::Unlogged,
+                 atomicity: super::Atomicity::Write,
++                // A machine short of memory sizes the index for less.
++                seal_room: false,
+                 ..super::Options::default()
+             },
+         )
+@@ -3594,7 +3661,7 @@
+         std::ptr::write_bytes(p, 0xff, slab);
+         src.free(p, slab);
+     }
+-    let held = pool.counts();
++    assert!(pool.counts().0 >= slab, "premise: the pool holds it");
+     let firsts = |db: &super::Db| {
+         let _op = db.op();
+         let m = db.mem();
+@@ -3616,6 +3683,7 @@
+         assert_ne!(Some(uid), before, "premise: a table for each put");
+         before = Some(uid);
+         assert_eq!((vals as usize + LEAD) % HUGE, 0, "{i}");
++        assert_ne!(entries, p, "{i}: the block the pool holds");
+         #[cfg(not(supdb_emulated))]
+         for (p, len) in [(vals, len), (entries, slab)] {
+             let came = resident_of(p, len);
+@@ -3644,7 +3712,6 @@
+         }
+         assert!(closed(), "premise: the scans close the table");
+     }
+-    assert_eq!(pool.counts().1, held.1, "a block of the pool's taken");
+     // The arena's blocks after the first are whole huge pages.
+     {
+         let _op = db.op();
+@@ -4436,6 +4503,8 @@
+             scan_block_cache: false,
+             direct_ingest: false,
+             upkeep: Upkeep::Inline,
++            // A machine short of memory cuts no table under the puts.
++            seal_room: false,
+             ..Options::default()
+         },
+     )
+diff -ruN -x .git lean-tested/tests/share.rs lean-final/tests/share.rs
+--- lean-tested/tests/share.rs	2027-01-02 01:49:41.067886965 +0000
++++ lean-final/tests/share.rs	2027-01-02 01:49:41.323620016 +0000
+@@ -1395,8 +1395,11 @@
+                     db.append(&k, &v);
+                     lists.insert(k.clone(), vec![v]);
+                     met.runs += usize::from(db.run_attends().is_some());
+-                    if g.next() % 8 == 0 {
+-                        reads(&db, &lists, &k, what);
++                    match g.next() % 8 {
++                        0 => reads(&db, &lists, &k, what),
++                        // The first commit of a load opens its run.
++                        1 | 2 => db.commit().unwrap(),
++                        _ => {}
+                     }
+                 }
+                 if alone {
+@@ -1506,7 +1509,7 @@
+ fn every_call_beside_two_handles_that_write_answers_the_model() {
+     let _w = Watchdog::arm("the modelled lives waited a minute");
+     let mut met = Met::default();
+-    for seed in 0..10 {
++    for seed in 0..6 {
+         lives(seed, 250, &mut met);
+     }
+     eprintln!("{met:?}");

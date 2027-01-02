@@ -1,0 +1,462 @@
+diff --git a/bench/Cargo.lock b/bench/Cargo.lock
+index 95e22e6..159fd1a 100644
+--- a/bench/Cargo.lock
++++ b/bench/Cargo.lock
+@@ -446,6 +446,9 @@ name = "lz4_flex"
+ version = "0.11.7"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "13591d77a9b6d941f7e6fcade7f9dfd9e801308752bde50c0a9bb5852778c22c"
++dependencies = [
++ "twox-hash",
++]
+ 
+ [[package]]
+ name = "memchr"
+@@ -734,6 +737,15 @@ version = "1.2.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
+ 
++[[package]]
++name = "supdb"
++version = "0.1.0"
++dependencies = [
++ "libc",
++ "lz4_flex",
++ "memmap2",
++]
++
+ [[package]]
+ name = "supdb"
+ version = "0.2.0"
+@@ -760,7 +772,8 @@ dependencies = [
+  "serde",
+  "serde_json",
+  "snap",
+- "supdb",
++ "supdb 0.1.0",
++ "supdb 0.2.0",
+  "zstd",
+ ]
+ 
+@@ -826,6 +839,12 @@ dependencies = [
+  "zerovec",
+ ]
+ 
++[[package]]
++name = "twox-hash"
++version = "2.1.5"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
++
+ [[package]]
+ name = "unicode-ident"
+ version = "1.0.24"
+diff --git a/bench/Cargo.toml b/bench/Cargo.toml
+index 0b41c74..429c541 100644
+--- a/bench/Cargo.toml
++++ b/bench/Cargo.toml
+@@ -25,6 +25,8 @@ path = "src/main.rs"
+ [dependencies]
+ # The engine under test: the repository this directory is in.
+ supdb = { path = ".." }
++# 0.1.0, as released, beside it (`src/pair010.rs`). Not committed.
++supdb010 = { package = "supdb", path = "vendor/v010-engine" }
+ libc = "0.2"
+ serde = { version = "1", features = ["derive"] }
+ memmap2 = "0.9"
+diff --git a/bench/src/engines.rs b/bench/src/engines.rs
+index 81ed728..3635e7e 100644
+--- a/bench/src/engines.rs
++++ b/bench/src/engines.rs
+@@ -5165,7 +5165,7 @@ const UPKEEP_EVERY: usize = 64;
+ /// instructions of a point read's 539, which FASTER's arm, copying a
+ /// constant hundred bytes into an array of its own, never paid.
+ #[inline]
+-fn consume(v: &[u8]) -> usize {
++pub(crate) fn consume(v: &[u8]) -> usize {
+     const N: usize = crate::run::VALUE_SIZE;
+     if v.len() == N {
+         SINK_BUF.with(|s| {
+@@ -10682,6 +10682,11 @@ pub fn write_once(arm: &str) -> bool {
+ }
+ 
+ pub fn guarantee(arm: &str) -> Option<Guarantee> {
++    match arm {
++        "supdb-010" | "supdb-020" => return Some(Guarantee::Durable),
++        "supdb-010-nosync" | "supdb-020-nosync" => return Some(Guarantee::Buffered),
++        _ => {}
++    }
+     if let Some((_, sync, _)) = rocks_priced(arm) {
+         return Some(match sync {
+             Tuned::Durable | Tuned::Lz4 => Guarantee::Durable,
+@@ -11011,6 +11016,11 @@ thread_local! {
+     static DRY_SHAPE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+ }
+ 
++/// Whether the open under way is of a store that stands (`reopen_sized`).
++pub(crate) fn reopening() -> bool {
++    REOPEN.with(|r| r.get())
++}
++
+ /// The error a dry open answers (`shape_of`).
+ #[cfg(test)]
+ const DRY_OPEN: &str = "a dry open: the arm's policy taken, nothing made";
+@@ -11143,6 +11153,9 @@ fn open_arm(arm: &str, dir: &Path, map_gb: usize) -> Res<Box<dyn Engine>> {
+         "supdb-v0" => Box::new(crate::v0::V0::create(dir, "supdb-v0", true)?),
+         "supdb-v0held" => Box::new(crate::v0::V0::create(dir, "supdb-v0held", false)?),
+         "supdb" => supdb_arm(Supdb::create, dir)?,
++        "supdb-010" | "supdb-020" | "supdb-010-nosync" | "supdb-020-nosync" => {
++            crate::pair010::open(arm, dir)?
++        }
+         "supdb-settle" => supdb_arm(Supdb::create_settle, dir)?,
+         "supdb-snapcarry" => supdb_arm(Supdb::create_snapcarry, dir)?,
+         "supdb-fullrec" => supdb_arm(Supdb::create_fullrec, dir)?,
+diff --git a/bench/src/lib.rs b/bench/src/lib.rs
+index 9063017..d1ac6c2 100644
+--- a/bench/src/lib.rs
++++ b/bench/src/lib.rs
+@@ -41,6 +41,7 @@ pub mod machine;
+ pub mod memory;
+ pub mod moves;
+ pub mod multi;
++pub mod pair010;
+ pub mod proto;
+ pub mod readme;
+ pub mod row;
+diff --git a/bench/src/pair010.rs b/bench/src/pair010.rs
+new file mode 100644
+index 0000000..1aa15ca
+--- /dev/null
++++ b/bench/src/pair010.rs
+@@ -0,0 +1,331 @@
++//! This release's engine beside the released 0.1.0, in one process: the
++//! suite's `Engine` adapter written once and expanded over each crate, so
++//! that the two arms differ in the engine and in nothing of the harness.
++//! Not part of the suite; it settles what the release notes say changed
++//! since 0.1.0.
++//!
++//! Every option is the release's own `Options::default()` but for what the
++//! suite's `supdb` arm moves from it: segment checksums off, and for the
++//! `-nosync` arms `SyncPolicy::EveryN(u32::MAX)`.
++//!
++//! Left out, and so absent from a pass rather than faked: writes from
++//! several threads (`thread_writers`), snapshot holds, and the engine's
++//! counters and censuses.
++
++use crate::engines::{consume, dir_size, reopening, Engine, Features, ReaderOpener, ThreadReader};
++use std::path::{Path, PathBuf};
++
++type Res<T> = Result<T, String>;
++
++macro_rules! adapter {
++    ($module:ident, $krate:ident) => {
++        pub mod $module {
++            use super::*;
++
++            pub struct Arm {
++                name: &'static str,
++                db: Option<$krate::Db>,
++                path: PathBuf,
++                durable: bool,
++            }
++
++            impl Arm {
++                pub fn open(path: &Path, name: &'static str, durable: bool) -> Res<Arm> {
++                    std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
++                    let opts = $krate::Options {
++                        segment: $krate::SegmentOptions {
++                            checksums: false,
++                            ..Default::default()
++                        },
++                        sync: if durable {
++                            $krate::SyncPolicy::Always
++                        } else {
++                            $krate::SyncPolicy::EveryN(u32::MAX)
++                        },
++                        ..Default::default()
++                    };
++                    let db = if reopening() {
++                        $krate::Db::open(path, opts)
++                    } else {
++                        $krate::Db::create(path, opts)
++                    }
++                    .map_err(|e| e.to_string())?;
++                    Ok(Arm {
++                        name,
++                        db: Some(db),
++                        path: path.to_path_buf(),
++                        durable,
++                    })
++                }
++
++                /// Every pair a scan of the whole store answers, for the
++                /// test that the arm stores what it was given.
++                #[cfg(test)]
++                pub fn scan_all(&self) -> Vec<(Vec<u8>, Vec<u8>)> {
++                    let mut out = Vec::new();
++                    self.db
++                        .as_ref()
++                        .expect("open")
++                        .scan(&[], usize::MAX, |k, v| out.push((k.to_vec(), v.to_vec())))
++                        .expect("scan");
++                    out
++                }
++
++                /// The sealed segments, for the same test's premise.
++                #[cfg(test)]
++                pub fn segments(&self) -> usize {
++                    self.db.as_ref().expect("open").segments()
++                }
++            }
++
++            fn get_in(r: &$krate::Reader, key: &[u8]) -> Res<usize> {
++                let mut n = 0usize;
++                r.read_all(key, |v| n += consume(v))
++                    .map_err(|e| e.to_string())?;
++                Ok(n)
++            }
++
++            fn range_in(r: &$krate::Reader, from: &[u8], n: usize) -> Res<usize> {
++                let mut bytes = 0usize;
++                r.scan(from, n, |_k, v| bytes += consume(v))
++                    .map_err(|e| e.to_string())?;
++                Ok(bytes)
++            }
++
++            struct Handle($krate::Reader);
++
++            impl ThreadReader for Handle {
++                fn get(&mut self, key: &[u8]) -> Res<usize> {
++                    get_in(&self.0, key)
++                }
++                fn range(&mut self, from: &[u8], n: usize) -> Res<usize> {
++                    range_in(&self.0, from, n)
++                }
++            }
++
++            impl Engine for Arm {
++                fn name(&self) -> &'static str {
++                    self.name
++                }
++                fn features(&self) -> Features {
++                    Features {
++                        durable_commit: self.durable,
++                        transactions: true,
++                        checksums: false,
++                        reopen_for_write: true,
++                        read_your_writes: true,
++                        ordered_scan: true,
++                        write_calls: true,
++                    }
++                }
++                fn write_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
++                    let db = self.db.as_mut().ok_or("db closed")?;
++                    db.append_batch(items);
++                    db.commit().map_err(|e| e.to_string())
++                }
++                fn appends(&self) -> bool {
++                    true
++                }
++                fn update_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
++                    let db = self.db.as_mut().ok_or("db closed")?;
++                    db.put_batch(items);
++                    db.commit().map_err(|e| e.to_string())
++                }
++                fn stage_batch(&mut self, items: &[(&[u8], &[u8])]) -> Res<()> {
++                    let db = self.db.as_mut().ok_or("db closed")?;
++                    db.append_batch(items);
++                    Ok(())
++                }
++                fn delete_batch(&mut self, keys: &[&[u8]]) -> Res<()> {
++                    let db = self.db.as_mut().ok_or("db closed")?;
++                    for k in keys {
++                        db.delete(k);
++                    }
++                    db.commit().map_err(|e| e.to_string())
++                }
++                fn get(&mut self, key: &[u8]) -> Res<usize> {
++                    let db = self.db.as_ref().ok_or("db closed")?;
++                    get_in(db, key)
++                }
++                fn range(&mut self, from: &[u8], n: usize) -> Res<usize> {
++                    let db = self.db.as_ref().ok_or("db closed")?;
++                    range_in(db, from, n)
++                }
++                fn thread_reader(&self) -> Res<ReaderOpener> {
++                    let db = self.db.as_ref().ok_or("db closed")?;
++                    let r = Handle(db.reader().map_err(|e| e.to_string())?);
++                    Ok(Box::new(move || Ok(Box::new(r) as Box<dyn ThreadReader>)))
++                }
++                fn memtable_entries(&self) -> Option<u64> {
++                    self.db.as_ref().map(|db| db.unsealed_keys() as u64)
++                }
++                fn rewrites(&self) -> Option<u64> {
++                    self.db.as_ref().map(|db| {
++                        let w = db.seal_waits();
++                        w.joins + w.merges
++                    })
++                }
++                fn background(&self) -> Vec<(&'static str, u64)> {
++                    self.db.as_ref().map_or_else(Vec::new, |db| {
++                        let (seal, merge) = db.in_flight();
++                        vec![
++                            ("seal_in_flight", u64::from(seal)),
++                            ("merge_in_flight", u64::from(merge)),
++                        ]
++                    })
++                }
++                fn sync(&mut self) -> Res<()> {
++                    if let Some(db) = self.db.as_mut() {
++                        db.flush().map_err(|e| e.to_string())?;
++                    }
++                    Ok(())
++                }
++                fn settle(&mut self) -> Res<()> {
++                    if let Some(db) = self.db.as_mut() {
++                        db.settle().map_err(|e| e.to_string())?;
++                    }
++                    Ok(())
++                }
++                fn compact(&mut self) -> Res<()> {
++                    if let Some(db) = self.db.as_mut() {
++                        db.flush().map_err(|e| e.to_string())?;
++                        db.settle().map_err(|e| e.to_string())?;
++                    }
++                    Ok(())
++                }
++                fn size_bytes(&self) -> u64 {
++                    dir_size(&self.path)
++                }
++            }
++        }
++    };
++}
++
++adapter!(old, supdb010);
++adapter!(new, supdb);
++
++/// The four arms by name.
++pub(crate) fn open(arm: &str, dir: &Path) -> Res<Box<dyn Engine>> {
++    Ok(match arm {
++        "supdb-010" => Box::new(old::Arm::open(dir, "supdb-010", true)?),
++        "supdb-020" => Box::new(new::Arm::open(dir, "supdb-020", true)?),
++        "supdb-010-nosync" => Box::new(old::Arm::open(dir, "supdb-010-nosync", false)?),
++        "supdb-020-nosync" => Box::new(new::Arm::open(dir, "supdb-020-nosync", false)?),
++        _ => return Err(format!("no arm named {arm}")),
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::engines::{open_sized, reopen_sized, Sizing};
++
++    const KEYS: u64 = 700_000;
++
++    fn key(i: u64) -> [u8; 16] {
++        let mut k = [b'0'; 16];
++        let s = format!("{i:016}");
++        k.copy_from_slice(s.as_bytes());
++        k
++    }
++
++    fn value(i: u64, round: u64) -> Vec<u8> {
++        let mut v = format!("{i}/{round}/").into_bytes();
++        v.resize(100, (i % 251) as u8);
++        v
++    }
++
++    /// The value the store must hold under key `i`: every seventh key was
++    /// written a second time.
++    fn want(i: u64) -> Vec<u8> {
++        value(i, u64::from(i % 7 == 0))
++    }
++
++    fn write(e: &mut dyn Engine, keys: impl Iterator<Item = u64>, round: u64) {
++        let keys: Vec<u64> = keys.collect();
++        for c in keys.chunks(1000) {
++            let held: Vec<([u8; 16], Vec<u8>)> =
++                c.iter().map(|&i| (key(i), value(i, round))).collect();
++            let items: Vec<(&[u8], &[u8])> = held
++                .iter()
++                .map(|(k, v)| (k.as_slice(), v.as_slice()))
++                .collect();
++            if round == 0 {
++                e.write_batch(&items).unwrap();
++            } else {
++                e.update_batch(&items).unwrap();
++            }
++        }
++    }
++
++    fn check_gets(e: &mut dyn Engine, when: &str) {
++        for i in 0..KEYS {
++            assert!(
++                e.holds(&key(i), &want(i)).unwrap(),
++                "{when}: {} key {i}",
++                e.name()
++            );
++        }
++        assert_eq!(e.get(b"no such key here").unwrap(), 0);
++        assert_eq!(e.range(&key(0), 1000).unwrap(), 100_000);
++        let mut r = e.thread_reader().unwrap()().unwrap();
++        assert_eq!(r.get(&key(7)).unwrap(), 100);
++        assert_eq!(r.range(&key(0), 100).unwrap(), 10_000);
++    }
++
++    fn check_scan(got: Vec<(Vec<u8>, Vec<u8>)>, when: &str) {
++        assert_eq!(got.len() as u64, KEYS, "{when}: entries");
++        for (i, (k, v)) in got.into_iter().enumerate() {
++            assert_eq!(k, key(i as u64), "{when}: key {i}");
++            assert_eq!(v, want(i as u64), "{when}: value {i}");
++        }
++    }
++
++    macro_rules! reads_back {
++        ($test:ident, $module:ident, $arm:literal, $durable:literal) => {
++            #[test]
++            fn $test() {
++                let dir = std::env::temp_dir()
++                    .join(format!("supdb-p010-{}-{}", $arm, std::process::id()));
++                let _ = std::fs::remove_dir_all(&dir);
++                let sizing = Sizing::map(1);
++                // Through the suite's registration, as a pass opens it.
++                {
++                    let mut e = open_sized($arm, &dir, &sizing).unwrap();
++                    assert_eq!(e.name(), $arm);
++                    assert_eq!(e.features().durable_commit, $durable);
++                    write(&mut *e, 0..KEYS, 0);
++                    write(&mut *e, (0..KEYS).step_by(7), 1);
++                    check_gets(&mut *e, "unsynced");
++                    e.sync().unwrap();
++                    e.settle().unwrap();
++                    check_gets(&mut *e, "synced");
++                }
++                {
++                    let mut e = reopen_sized($arm, &dir, &sizing).unwrap();
++                    check_gets(&mut *e, "reopened");
++                }
++                // The scan, value for value, on the adapter itself.
++                let _ = std::fs::remove_dir_all(&dir);
++                {
++                    let mut a = $module::Arm::open(&dir, $arm, $durable).unwrap();
++                    write(&mut a, 0..KEYS, 0);
++                    write(&mut a, (0..KEYS).step_by(7), 1);
++                    check_scan(a.scan_all(), "unsynced");
++                    a.sync().unwrap();
++                    a.settle().unwrap();
++                    // The premise: the store holds sealed segments, so the
++                    // reads were not all the memtable's.
++                    assert!(a.segments() > 0, "nothing was sealed");
++                    check_scan(a.scan_all(), "synced");
++                }
++                let _ = std::fs::remove_dir_all(&dir);
++            }
++        };
++    }
++
++    reads_back!(durable_010, old, "supdb-010", true);
++    reads_back!(durable_020, new, "supdb-020", true);
++    reads_back!(buffered_010, old, "supdb-010-nosync", false);
++    reads_back!(buffered_020, new, "supdb-020-nosync", false);
++}

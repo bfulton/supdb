@@ -1,0 +1,38 @@
+"""msg.py NN MINUTES "CASES" "VARIANTS" [ENV]: the message that gives machine NN its part of look.sh. FIRST=1: the one that is given the
+files and puts them on its branch for the others, who fetch them there (FROM=13)."""
+import sys,hashlib
+S='/tmp/claude-0/s/421441576544/scratchpad/look/'
+nn,mins,cases,variants=sys.argv[1:5]; env=sys.argv[5] if len(sys.argv)>5 else ''
+SHA='5356d7e75b497ca945c64d12b1d0907e62cf3bac'
+sh=open(S+'look.sh').read(); pa=open(S+'look.patch').read()
+h=lambda t: hashlib.sha256(t.encode()).hexdigest()
+assert sh.endswith('\n') and pa.endswith('\n') and '=====' not in sh and '===== ' not in pa
+n=sum(int(c.split('=')[1]) for c in cases.split())*len(variants.split())
+import os
+first=os.environ.get('FIRST'); frm=os.environ.get('FROM','13')
+if first:
+    files=f"""2. mkdir -p /tmp/look, and write these two files byte for byte (each ends with a newline after its last line); check their sha256 before going on, since the patch's lines begin with spaces that matter:
+/tmp/look/look.sh     {h(sh)}
+/tmp/look/look.patch  {h(pa)}
+   Then, before anything else, put both files as they are in handover-look-in/ on your branch claude/final2-row-{nn}, commit and push: other machines are waiting to fetch them from there. Then back to the commit of step 1.
+
+===== look.sh =====
+{sh}===== end =====
+
+===== look.patch =====
+{pa}===== end =====
+"""
+else:
+    files=f"""2. mkdir -p /tmp/look, and get two files that machine {frm} puts on its branch within a few minutes: every 30 s or so, for 15 minutes at most, `git fetch origin claude/final2-row-{frm}` and, once `git show origin/claude/final2-row-{frm}:handover-look-in/look.patch` answers, `git show` both handover-look-in/look.sh and handover-look-in/look.patch of that branch into /tmp/look/. Their sha256 must be
+/tmp/look/look.sh     {h(sh)}
+/tmp/look/look.patch  {h(pa)}
+   If not, or if they never come, say so and stop.
+"""
+print(f"""{nn}: one more short job, about {mins} minutes, before the release's own rows. Nothing else beside it. Start at once, no questions back unless something fails.
+
+1. In /home/user/supdb: git fetch origin claude/determined-curie-j7q6l7 && git switch --detach {SHA} (tree clean, untracked target folders aside). The suite's fetched sources under bench/vendor stay as they are.
+   As root: mount -o remount,barrier=1 / ; then `grep ' / ' /proc/mounts` must show neither nobarrier nor barrier=0.
+{files}
+3. Start it detached: {env+' ' if env else ''}setsid nohup bash /tmp/look/look.sh "{cases}" {variants} > /tmp/look/log 2>&1 &
+   It applies the patch, builds one binary (about 4 to 6 minutes), takes the patch back, then makes {n} runs of about 25 to 60 s each. After the build, look at /tmp/look/progress every 10 minutes or so.
+4. When progress ends with ALLDONE: `git -C /home/user/supdb status --short` must show nothing changed under src or bench/src. Make handover-look/ on your branch claude/final2-row-{nn} with out.tgz (tar czf handover-look/out.tgz -C /tmp/look out), progress and log, commit, push, and answer "look {nn} ALLDONE: commit ..., exit codes other than 0: ...". If it stops early, answer with the last lines of /tmp/look/log, /tmp/look/build.log and /tmp/look/progress.""")
