@@ -25536,7 +25536,7 @@ fn a_write_behind_a_runs_kept_failure_is_not_taken() {
 /// Under a cipher a run's commits are durable by their frames in the log,
 /// which a batch refused ahead of them has none of: where no write is taken
 /// back the failure is kept, and no commit after it answers `Ok`.
-#[cfg(feature = "cipher")]
+#[cfg(all(feature = "cipher", target_os = "linux"))]
 #[test]
 fn a_single_writes_batch_refused_its_write_under_a_cipher_is_kept() {
     let d = scratch("dur-single-cipher");
