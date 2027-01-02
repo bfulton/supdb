@@ -1,0 +1,8 @@
+
+running 1 test
+test a_wide ... 0 seeds failed, up to seed 661005177, in 1801.577515335s
+lives 18174, faulted 8760, kept 8711 (8711), told once 34055, unknown batch there 38, second opens 0, checkpoints read 0, gone 0, committed by a call that failed 1640
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1801.58s
+
