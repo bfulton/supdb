@@ -1,0 +1,5 @@
+bench: supdb 7762c564f0377701b27fca9e3907e76f006fb5b2-dirty with features: none
+bench: bound 1073741824 bytes in group /sys/fs/cgroup/memory/process_api/01a2d3c3-3561-7245-85f3-6f2510a967c8/claude-code-bash/supdb-bench-24746
+bench: each pass in a group of its own with the bound on it, this process in none
+bench ab: supdb-15b5e3a39 against supdb-020 at 3000000 keys (ids for keys), scans of 100, 1 pairs, each pass in a process of its own, under a bound of 1073741824 bytes, passes lag, ops divided by 10
+    20s  rep 1/1
