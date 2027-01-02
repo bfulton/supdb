@@ -3528,11 +3528,17 @@ impl Db {
     /// What the close of the open run needs asked for, before anything of the
     /// run is taken: its table a place in the frozen list, and the device the
     /// room for what the close writes (`run_close_writes`), which the seals in
-    /// flight have landed out of first where they are to (`land`).
+    /// flight have landed out of first where they are to (`land`). Under a kept
+    /// failure the place alone: the device is asked so that none has to be kept,
+    /// and no seal finishes a run cut under one (`cut_run_at_mark`), whose writer
+    /// holds more than its table.
     #[cold]
     #[inline(never)]
     fn run_close_asks(&mut self, land: bool) -> Result<vault::Given> {
         self.run_has_room()?;
+        if self.lost.is_some() {
+            return Ok(None);
+        }
         if land {
             self.seals_land()?;
         }
