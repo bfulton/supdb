@@ -205,6 +205,7 @@ set -- \
   "lib::db::room_order::*=$litmus" \
   "lib::db::vault::tests::a_state_resumed_twice_seals_under_nonces_of_its_own=$copied" \
   "lib::db::threading::a_forked_childs_drop_waits_for_no_lock_held_at_the_fork=$fork" \
+  "lib::db::threading::a_forked_childs_drop_waits_for_no_lock_over_a_landed_run=$fork" \
   "lib::db::threading::a_forked_child_frees_nothing_its_parent_had_replaced=$fork" \
   "lib::db::threading::a_forked_childs_drop_leaves_the_memo_and_a_handed_table=$fork" \
   "lib::db::threading::a_forked_childs_store_waits_for_no_piece_of_a_run=$fork" \
