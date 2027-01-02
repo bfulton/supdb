@@ -972,6 +972,20 @@ sittings of 24 runs lost none with nothing stated, at `4b7543413`, and three
 with 128 MiB, at `bab8981e4`. It does move the work: the writer commits 1.65
 times as fast, and the scans run at 0.42 of the rate.
 
+Three hundred thousand of the same keys, some 35 MB of records, written ten
+times over at full speed, a commit a thousand, beside two handles that scan
+without a rest, nothing stated, at `d6f4368b`:
+
+| Group | Options | Keys a scan | Runs | Killed | Peak, MiB | Commits/s | Longest commit, s |
+|---|---|---|---|---|---|---|---|
+| 192 MiB | `passes 300000 10 0 DIR 1000 2 0 0` | 500 | 12 | 0 | 147 (136-161) | 388 (263-429) | 0.117 (0.069-0.148) |
+| 192 MiB | `load 300000 10 0 DIR` | 200,000 | 12 | 0 | 153 (142-170) | 455 (423-484) | 0.152 (0.093-0.237) |
+| 128 MiB | `load 300000 10 0 DIR` | 200,000 | 12 | 0 | 106 (90-120) | 531 (417-612) | 0.112 (0.071-0.182) |
+
+Of what the writer replaces, a scan long by its limit keeps what stood as it
+began, and a bounded part of the block cache, however long it takes
+(`Reader::scan`).
+
 ### The block cache's budget grows into the room
 
 The block cache, which holds merged results of scans, takes an eighth of the

@@ -720,18 +720,23 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   time for a write is up by more than a quarter. `7e479bd4b` was level with
   0.1.0 and `60ed0fcf4` was not. The scans after it are as fast. Done when the
   burst reads level with 0.1.0's, in one binary (*The release before*).
-- **A kill beside a rewrite, with no owner.** Under a 256 MiB bound one
-  run in twenty-eight of three million keys is killed in `beside-rewrite`,
+- **A kill beside a rewrite, to be counted again.** Under a 256 MiB bound one
+  run in twenty-eight of three million keys was killed in `beside-rewrite`,
   the group's anonymous memory going from 83 to 252 MB in 0.58 s (`sh
   bench/scripts/ooc.sh 268435456 --arms supdb --top 3000000 --bottom
   3000000 --reps 1` at `bfec7abd5`). No segment writer held a byte of
   records or blocks there, over the 328 outputs of one run that finished.
-  The pass alone is not killed, in twenty-five runs. The kill at thirty
+  The pass alone was not killed, in twenty-five runs. The kill at thirty
   million keys under 332 MiB (*The bounded figure across what it turns
-  on*) is in the same pass. Candidates: the tables standing frozen; the
+  on*) is in the same pass. The thread that builds blocks ahead kept every
+  table the writer replaced while it built, a long scan did while it ran, and
+  an upkeep pass did while it made a handle's table. Since `d6f4368b` the first
+  two keep none, and the pass gives up within 64 keys of being asked to: of
+  `bench/examples/beside_scans.rs passes 300000 10 0 DIR 1000 2 0 0` under 192
+  MiB six runs of twelve were killed at `7762c564f` and none of twelve at
+  `d6f4368b`. The command above has not been run since. Another candidate is the
   cached blocks an upkeep pass copies under a reader's pin, counted once it
-  publishes. Done when the owner is named by count and fifty runs in a row
-  end.
+  publishes. Done when fifty runs of it in a row end.
 - **A small stated memory is passed by the store's own count.** At 64 MiB and
   under (`Options::memory_budget`), a cache that a handle grew and then left
   idle is kept, two tables at the least size they are cut to take what is left
@@ -741,12 +746,15 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   up counts nothing past the statement.
 - **Commits of whole seconds beside a long scan under a small stated memory.**
   What a caller's pin holds of the tables replaced is left out of the next
-  tables' room (`Standing::replaced`), so beside a scan that stands long the
-  tables are cut at the floor of 1 MiB, the pieces pile up, the scan over them
-  is longer and holds more, and a commit waits on the seals: with 128 MiB stated
+  tables' room (`Standing::replaced`). Beside a scan that stood long the tables
+  were cut at the floor of 1 MiB, the pieces piled up, the scan over them was
+  longer and held more, and a commit waited on the seals: with 128 MiB stated
   and no limit on the group the longest was 2.4 to 11.0 s over six runs, past 3
   s in five (`bench/examples/beside_scans.rs load 3000000 3 128 DIR`, at
-  `f41445e5b`). In the second load below, with 128 stated, all
+  `f41445e5b`). Over six runs each it was 0.10 to 0.18 s at `7762c564f`, and
+  0.11 to 0.19 at `d6f4368b`, where a long scan's pin holds the tables that
+  stood as it began and none made since (`Reader::scan_ends`). In the second
+  load below, with 128 stated, all
   130 commits over 200 ms of twelve runs waited for a seal to land, the longest
   0.73 s, by stacks sampled with a program that is not in this tree (at
   `bab8981e4`); what the seal waits for was not sampled. The term cannot simply
