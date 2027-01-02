@@ -498,6 +498,39 @@ fn a_flush_that_meets_a_second_failure_answers_both() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store of batches with a write refused and, behind it, a failure of the
+/// segment work's: a commit, a seal and a flush each answer the refusal first,
+/// its batch dropped with it, and the failure by the call after. The other way
+/// round the refusal would be left for a batch that holds no such write.
+#[test]
+fn what_waits_is_answered_by_a_seal_and_a_flush_in_a_commits_order() {
+    type Call = fn(&mut Db) -> crate::Result<()>;
+    let calls: [(&str, Call); 3] = [
+        ("commit", Db::commit),
+        ("seal", Db::seal),
+        ("flush", Db::flush),
+    ];
+    let (long, why) = (vec![b'k'; MAX_KEY_LEN + 1], "a merge that failed before it");
+    for (call, ask) in calls {
+        let d = scratch(&format!("order-{call}"));
+        let mut db = Db::create(&d, opts()).unwrap();
+        let mut model = Model::new();
+        write(&mut db, &mut model, 0..1, 0);
+        db.append(&key(0), b"dropped with its batch");
+        db.append(&long, b"v");
+        db.put_segment_work_err(why);
+        let e = ask(&mut db).expect_err("the refused write");
+        assert_eq!(e.kind(), crate::ErrorKind::Refused, "{call}: {e}");
+        let e = ask(&mut db).expect_err("the failure");
+        assert!(e.to_string().contains(why), "{call}: {e}");
+        write(&mut db, &mut model, 0..2, 1);
+        ask(&mut db).unwrap_or_else(|e| panic!("{call}: nothing waits: {e}"));
+        holds(&db, &model, call);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A form a commit's upkeep cannot build, over a damaged block, is no
 /// commit's failure: every commit is taken, on the upkeep's thread and on
 /// the writer's own, the block is read for a form once, and the scan that

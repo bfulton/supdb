@@ -22,8 +22,9 @@ for d in args:
             if m2:
                 k=(m2[1],m2[2]); j=seen.get(k,0); seen[k]=j+1
                 if j<2: C[j][k]=m2[3]
+        # A pair's first rep runs the second arm first, and the counters stand in the order run.
         for arm in (0,1):
-            c=C[arm]; lc=c.get(('lagcounters','100'),''); de=c.get(('lagcountersdelta','100'),''); dv=c.get(('lagdev','100'),'')
+            c=C[1-arm]; lc=c.get(('lagcounters','100'),''); de=c.get(('lagcountersdelta','100'),''); dv=c.get(('lagdev','100'),'')
             g=lambda n:num(r'\b%s=(-?\d+)'%n,de,0.0)
             r=dict(d=d,case=m[1],v=m[2],i=int(m[3]),arm=arm,
               s100=q['lag-burst secs_upd100pct'][arm],s10=q['lag-burst secs_upd10pct'][arm],s1=q['lag-burst secs_upd1pct'][arm],
