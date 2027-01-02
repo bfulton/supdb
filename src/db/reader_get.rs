@@ -3408,7 +3408,7 @@ impl Reader {
     /// moments of two keys in either order, and under [`Isolation::Snapshot`]
     /// every key at one. It keeps what `scan` says, and is long once the keys
     /// it has walked make it so, the limit saying nothing of where a range
-    /// ends.
+    /// ends (`Options::scan_readahead_bytes`).
     pub fn scan_range<F: FnMut(&[u8], &[u8])>(
         &self,
         from: &[u8],
@@ -3498,8 +3498,21 @@ impl Reader {
             next.extend_from_slice(&last);
             next.push(0);
             page = (page * 2).min(SCAN_REST);
+            self.range_long(page);
         }
         Ok(seen)
+    }
+
+    /// The pin of a range's walk whose next page is of `page` keys given its
+    /// end (`scan_ends`) where nothing is sealed: with no mean of the keys'
+    /// bytes to call it long by (`scan_wants_readahead`), it is once its pages
+    /// have come to their most. Of `scan`, over such a store, one of no limit is
+    /// from its start (`scan_walked`), which the limit of a range does not say.
+    #[inline(always)]
+    fn range_long(&self, page: usize) {
+        if page == SCAN_REST && self.state().mean_key_bytes == 0 {
+            self.scan_ends();
+        }
     }
 
     /// `scan_below` as the outermost read of a store under a cipher: a
@@ -3551,10 +3564,13 @@ impl Reader {
                 })?;
                 seen += kept;
                 next = on.filter(|k| !ended && within(&k[..k.len() - 1]));
-                if next.is_some() && slot.is_some() {
-                    self.read_rest();
-                }
                 page = (page * 2).min(SCAN_REST);
+                if next.is_some() {
+                    if slot.is_some() {
+                        self.read_rest();
+                    }
+                    self.range_long(page);
+                }
             }
             Ok(seen)
         }
@@ -3713,7 +3729,7 @@ impl Reader {
     /// The caller holds nothing of the state across it but what it keeps
     /// alive itself, and reads the state again after. The segment work lets
     /// go of what it has replaced itself by a `wait` for nothing
-    /// (`Maint::join_round`).
+    /// (`Maint::join_seal`, `Maint::join_compact`).
     pub(super) fn unpinned<R>(&self, wait: impl FnOnce() -> R) -> R {
         // The engine's own slot, inside an operation: what is given up.
         let slot = self.pin_slot.filter(|_| self.depth.get() > 0);

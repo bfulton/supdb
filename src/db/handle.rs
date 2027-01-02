@@ -44,7 +44,9 @@ pub struct Page {
 /// block tables -- so that no two handles share anything but what the
 /// writer published. A `Db` is one of these plus the writer; another
 /// comes from `Db::reader`, is `Send`, and reads from whatever thread
-/// holds it while the writer keeps writing, with no lock between them.
+/// holds it while the writer keeps writing, with no lock between them, but
+/// that under [`Atomicity::Write`] a read may wait for a write being made to
+/// its key, and a write for a read of its key.
 pub struct Reader {
     pub(super) shared: std::sync::Arc<Shared>,
     /// Whether this handle is one the caller asked for, and so one the
@@ -2267,7 +2269,9 @@ impl Cursor<'_> {
                 // Counted out before its end, which then reads the calls
                 // in progress as they are (`Reader::cursors`).
                 self.r.cursor_gone();
-                e.finish_apart(r).inspect_err(|_| self.bufs.items.clear())
+                let r = e.finish_apart(r).inspect_err(|_| self.bufs.items.clear());
+                self.r.long_read_gone();
+                r
             }
             None => r,
         }
@@ -2315,8 +2319,10 @@ impl Drop for Cursor<'_> {
     fn drop(&mut self) {
         // A cursor dropped before its end: counted out before the guard's
         // drop ends its read (`Cursor::end`).
-        if self.entered.is_some() {
+        if let Some(read) = self.entered.take() {
             self.r.cursor_gone();
+            drop(read);
+            self.r.long_read_gone();
         }
         CursorBufs::give(std::mem::take(&mut self.bufs));
     }
@@ -2653,17 +2659,17 @@ impl Drop for Reader {
                 .snapshot
                 .store(false, AtomicOrdering::SeqCst);
             self.shared.readers.release(slot);
-            // A handle whose cursor was given to `std::mem::forget` is in
-            // that cursor's operation to its drop, where `release` leaves
-            // the sweep of what the snapshot held to the operation's end:
-            // made here, behind the slot, as a release makes it.
-            if self.depth.get() > 0 {
-                sweep_waiting(&self.shared.readers, &self.shared.quiet_lists());
-                self.shared.trim_swept();
-            }
         }
         if let Some(slot) = self.look_slot.get() {
             self.shared.readers.release(slot);
+        }
+        // A handle whose cursor was given to `std::mem::forget`, the store's
+        // own (`Db::cursor`) or another, is in that cursor's operation to its
+        // drop, where `release` leaves the sweep of what the snapshot held to
+        // the operation's end: made here, behind the slot, as a release makes
+        // it. So is that of what a handle held that outlived its store.
+        if self.depth.get() > 0 || self.store_ended() {
+            self.sweep_behind();
         }
         // Behind the slot, which the evictor may be waiting for.
         if let (true, Some(p)) = (self.counted, self.shared.pager.as_ref()) {

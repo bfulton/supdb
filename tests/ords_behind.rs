@@ -462,6 +462,43 @@ fn an_index_is_written_at_its_landing_where_it_is_not_written_behind() {
     }
 }
 
+/// A checkpoint answers for itself: a failure of the segment work's that came to
+/// wait while the checkpoint was made is the next commit's, once, and the copy
+/// that was made stands whole.
+#[test]
+fn a_checkpoint_that_was_made_leaves_anothers_failure_to_the_next_commit() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let root = scratch("ords-ckpt-told");
+    std::fs::create_dir_all(&root).unwrap();
+    let (d, c) = (root.join("store"), root.join("copy"));
+    let mut db = Db::create(&d, opts()).unwrap();
+    load(&mut db, 0, b"one");
+    let (h, why) = (db.reader().unwrap(), "a merge met a damaged segment");
+    let posted = std::sync::Arc::new(AtomicBool::new(false));
+    let (once, s) = (posted.clone(), cutfs::watch(&[&root]));
+    s.fault(Box::new(move |_, p| {
+        let copying = p.to_string_lossy().contains("checkpoint-tmp");
+        if copying && !once.swap(true, SeqCst) {
+            h.put_segment_work_err(why);
+        }
+        None
+    }));
+    let made = db.checkpoint(&c);
+    s.fault(Box::new(|_, _| None));
+    assert!(
+        posted.load(SeqCst),
+        "premise: it came while the copy was made"
+    );
+    made.expect("the checkpoint was made");
+    let e = db.commit().expect_err("the merge's failure");
+    assert!(e.to_string().contains(why), "{e}");
+    db.commit().expect("told once");
+    let copy = Db::open(&c, opts()).unwrap();
+    right(&copy, 0, &[b"one"], "the copy");
+    drop((copy, db, s));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// A checkpoint made with indexes owed has them all: its open composes none.
 #[test]
 fn a_checkpoint_has_the_indexes_the_store_owed() {

@@ -1564,7 +1564,7 @@ impl Db {
         self.join_upkeep();
         // Asked in no operation: the work's merges land by rounds, and a pin
         // over them all would keep what each replaced, the blocks of its
-        // files among it, until the last had landed (`Maint::join_round`).
+        // files among it, until the last had landed (`Maint::join_compact`).
         drop(op);
         self.maint_request(MaintAsk::Settle)?;
         let _op = self.op();
@@ -1910,7 +1910,7 @@ impl Db {
 
     /// `flush`'s drain, whose `Ok` makes every commit before it durable.
     fn flush_drain(&mut self, early: bool) -> Result<()> {
-        let _op = self.op();
+        let op = self.op();
         self.lock.ask_dir();
         self.shared.drain_steps.stamp(0);
         self.commit_staged()?;
@@ -1959,9 +1959,14 @@ impl Db {
                 self.shared.drain_steps.stamp(18);
             }
             let early = self.drain_early && !self.owes_sync() && self.drain_run.is_none();
+            // Asked in no operation, as a settle asks (`settle_work`): a pin
+            // over the drain would keep the table just sealed, and what each
+            // merge behind it replaces, until the last had landed.
+            drop(op);
             self.maint_request(MaintAsk::Drain { early })
                 .map_err(crate::Error::from)
         });
+        let _op = self.op();
         self.draining = false;
         self.shared.drain_steps.stamp(13);
         self.shared.drain_steps.report();
@@ -2101,8 +2106,10 @@ impl Db {
                 "a checkpoint is of a drained store, and the flush left {unsealed} keys unsealed"
             ))));
         }
-        self.maint_request(MaintAsk::Checkpoint(dest.clone()))
-            .map_err(crate::Error::from)
+        // By the ask's own answer, past which `dest` stands or does not: a
+        // failure that came to wait meanwhile is the next commit's.
+        self.maint_asked(MaintAsk::Checkpoint(dest.clone()))
+            .map_err(|e| self.heard(e).into())
     }
 
     /// The state the writer's operation holds moved to whatever is

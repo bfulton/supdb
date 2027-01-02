@@ -805,6 +805,88 @@ fn by_write() -> Options {
     }
 }
 
+/// A store that takes each write by itself, whose puts of keys in order begin a
+/// run of ordered ingest.
+fn by_write_in_order() -> Options {
+    Options {
+        direct_puts: true,
+        ..by_write()
+    }
+}
+
+/// The `i`th key of such a run.
+fn run_key(i: usize) -> Vec<u8> {
+    format!("{i:06}").into_bytes()
+}
+
+/// Every key the store reads and its value's length, in order.
+fn lengths(r: &Reader) -> Vec<(Vec<u8>, usize)> {
+    let mut n = Vec::new();
+    let mut each = |k: &[u8], v: &[u8]| n.push((k.to_vec(), v.len()));
+    r.scan(b"", usize::MAX, kv(&mut each)).unwrap();
+    n
+}
+
+/// A store whose run's stream is refused its next block from `before` committed
+/// writes on, one more staged.
+fn run_out_of_blocks(tag: &str, before: usize) -> (std::path::PathBuf, Db) {
+    let d = common::scratch(tag);
+    let mut db = Db::create(&d, by_write_in_order()).unwrap();
+    for i in 0..before {
+        db.append(&run_key(i), b"v");
+    }
+    db.commit().unwrap();
+    let open = db.run_attends().is_some();
+    assert_eq!(open, before > 0, "premise: a run");
+    db.append(&run_key(before), b"first");
+    db.refuse_blocks(BlockSite::ArenaTail, 0, u64::MAX);
+    (d, db)
+}
+
+/// The lengths of the values that fill that block, halved: what is left of it
+/// takes no record more, and no marker.
+fn lengths_that_fill(before: usize) -> Vec<usize> {
+    let (d, mut db) = run_out_of_blocks("marker-fill", before);
+    let mut lens = Vec::new();
+    for len in (0..=10).rev().map(|p| 1usize << p).chain([0]) {
+        loop {
+            let k = run_key(before + 1 + lens.len());
+            db.append(&k, &vec![7; len]);
+            if read_vec(&db, &k).is_empty() {
+                break;
+            }
+            lens.push(len);
+        }
+    }
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+    lens
+}
+
+/// A store whose run is to be refused the commit of a block's worth of writes,
+/// `lens`, behind `before` committed: its marker's place where `marker` says so,
+/// and otherwise its bytes on the file. With what the store then holds.
+fn run_to_refuse(
+    before: usize,
+    lens: &[usize],
+    marker: bool,
+    what: &str,
+) -> (std::path::PathBuf, Db, Vec<(Vec<u8>, usize)>) {
+    let (d, mut db) = run_out_of_blocks("marker", before);
+    let mut want: Vec<_> = (0..before).map(|i| (run_key(i), 1)).collect();
+    want.push((run_key(before), 5));
+    for (i, &len) in lens.iter().enumerate() {
+        db.append(&run_key(before + 1 + i), &vec![7; len]);
+        want.push((run_key(before + 1 + i), len));
+    }
+    assert!(lengths(&db) == want, "{what}: premise: each write taken");
+    if !marker {
+        db.refuse_blocks(BlockSite::ArenaTail, 0, 0);
+        db.fail_next_run_write();
+    }
+    (d, db, want)
+}
+
 /// A commit of a run of ordered ingest in a store that takes each write by
 /// itself, refused the block that its marker alone needs, or the write of a run's
 /// first bytes: the writes stand, each as it was made, and the commit after writes
@@ -813,71 +895,19 @@ fn by_write() -> Options {
 /// commit before it and in one the commit begins.
 #[test]
 fn a_commit_refused_its_marker_or_its_first_bytes_is_made_by_the_next() {
-    let o = Options {
-        direct_puts: true,
-        ..by_write()
-    };
-    let key = |i: usize| format!("{i:06}").into_bytes();
-    let held = |r: &Reader| {
-        let mut n = Vec::new();
-        r.scan(
-            b"",
-            usize::MAX,
-            kv(&mut |k, v| n.push((k.to_vec(), v.len()))),
-        )
-        .unwrap();
-        n
-    };
     for before in [0, 10] {
-        // A store whose run's stream is refused its next block from `before`
-        // committed writes on.
-        let begun = |tag: &str| {
-            let d = common::scratch(tag);
-            let mut db = Db::create(&d, o.clone()).unwrap();
-            for i in 0..before {
-                db.append(&key(i), b"v");
-            }
-            db.commit().unwrap();
-            let open = db.run_attends().is_some();
-            assert_eq!(open, before > 0, "premise: a run");
-            db.append(&key(before), b"first");
-            db.refuse_blocks(BlockSite::ArenaTail, 0, u64::MAX);
-            (d, db)
-        };
-        // The values that fill the block, the lengths halved: what is left of it
-        // takes no record more, and no marker.
-        let (d, mut db) = begun("marker-fill");
-        let mut lens = Vec::new();
-        for len in (0..=10).rev().map(|p| 1usize << p).chain([0]) {
-            loop {
-                let k = key(before + 1 + lens.len());
-                db.append(&k, &vec![7; len]);
-                if read_vec(&db, &k).is_empty() {
-                    break;
-                }
-                lens.push(len);
-            }
-        }
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
+        let lens = lengths_that_fill(before);
         for (refused, closed) in [(true, true), (true, false), (false, true), (false, false)] {
             let what = format!("{before} before, its marker: {refused}, closed: {closed}");
-            let (d, mut db) = begun("marker");
-            let mut want: Vec<_> = (0..before).map(|i| (key(i), 1)).collect();
-            want.push((key(before), 5));
-            for (i, &len) in lens.iter().enumerate() {
-                db.append(&key(before + 1 + i), &vec![7; len]);
-                want.push((key(before + 1 + i), len));
-            }
-            assert!(held(&db) == want, "{what}: premise: each write taken");
-            if !refused {
-                db.refuse_blocks(BlockSite::ArenaTail, 0, 0);
-                db.fail_next_run_write();
-            }
+            let (d, mut db, mut want) = run_to_refuse(before, &lens, refused, &what);
             for turn in 0..if refused { 2 } else { 1 } {
                 let e = db.commit().expect_err("the commit was refused");
-                assert_eq!(e.kind(), supdb::ErrorKind::Io, "{what}, {turn}: {e}");
-                assert!(held(&db) == want, "{what}, {turn}: refused");
+                if refused {
+                    assert_eq!(e.kind(), supdb::ErrorKind::Io, "{what}, {turn}: {e}");
+                } else {
+                    assert!(e.to_string().contains("injected"), "{what}: {e}");
+                }
+                assert!(lengths(&db) == want, "{what}, {turn}: refused");
             }
             assert!(refused || !db.fail_no_run_write(), "{what}: premise");
             db.refuse_blocks(BlockSite::ArenaTail, 0, 0);
@@ -885,18 +915,52 @@ fn a_commit_refused_its_marker_or_its_first_bytes_is_made_by_the_next() {
                 .unwrap_or_else(|e| panic!("{what}: with the memory there: {e}"));
             assert!(db.run_attends().is_some(), "{what}: its run goes on");
             let last = before + 1 + lens.len();
-            db.append(&key(last), b"last");
-            want.push((key(last), 4));
+            db.append(&run_key(last), b"last");
+            want.push((run_key(last), 4));
             db.commit().unwrap();
             db.sync().unwrap();
-            assert!(held(&db) == want, "{what}: made");
+            assert!(lengths(&db) == want, "{what}: made");
             if closed {
                 db.close().unwrap();
             } else {
                 db.crash();
             }
-            let db = Db::open(&d, o.clone()).unwrap();
-            assert!(held(&db) == want, "{what}: reopened");
+            let db = Db::open(&d, by_write_in_order()).unwrap();
+            assert!(lengths(&db) == want, "{what}: reopened");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// A run whose commit was refused its marker's place or the write of its bytes,
+/// ended by a write below them in place of a commit made again: every write of it
+/// stands but the one deleted, in the store and in one opened from its files. Of a
+/// run with a commit before, and of one with none, which has nothing of its own
+/// to close: it stands where its writer took nothing, and begins again where the
+/// device refused its first bytes.
+#[test]
+fn a_run_refused_its_commit_is_ended_by_a_write_below_it() {
+    for before in [0, 10] {
+        let lens = lengths_that_fill(before);
+        for marker in [true, false] {
+            let what = format!("{before} before, its marker: {marker}");
+            let (d, mut db, mut want) = run_to_refuse(before, &lens, marker, &what);
+            db.commit().expect_err("the commit was refused");
+            let stands = before > 0 || marker;
+            assert_eq!(db.run_attends().is_some(), stands, "{what}: premise: a run");
+            db.refuse_blocks(BlockSite::ArenaTail, 0, 0);
+            db.delete(&run_key(before));
+            want.remove(before);
+            db.commit()
+                .unwrap_or_else(|e| panic!("{what}: with the memory there: {e}"));
+            assert!(db.run_attends().is_none(), "{what}: premise: ended");
+            assert!(lengths(&db) == want, "{what}: ended");
+            db.flush().unwrap();
+            assert!(lengths(&db) == want, "{what}: flushed");
+            db.close().unwrap();
+            let db = Db::open(&d, by_write_in_order()).unwrap();
+            assert!(lengths(&db) == want, "{what}: reopened");
             drop(db);
             let _ = std::fs::remove_dir_all(&d);
         }

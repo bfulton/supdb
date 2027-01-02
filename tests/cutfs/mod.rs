@@ -2098,6 +2098,13 @@ fn cached(fd: c_int, at: i64, len: i64) -> bool {
     }
 }
 
+/// How much of the file `fd` a copy of at most `n` bytes from `at`, or from
+/// where the descriptor stands, reads: what it writes of the other.
+fn copies(fd: c_int, at: Option<i64>, n: usize) -> usize {
+    let len = std::fs::metadata(format!("/proc/self/fd/{fd}")).map_or(0, |m| m.len());
+    n.min(len.saturating_sub(write_at(fd, at, len)) as usize)
+}
+
 /// # Safety
 /// libc's `copy_file_range`: a write of the file it copies into.
 #[no_mangle]
@@ -2109,8 +2116,12 @@ pub unsafe extern "C" fn copy_file_range(
     len: usize,
     flags: u32,
 ) -> isize {
+    // SAFETY: as `fsync`, and where it is given, the caller's offset.
+    let at = unsafe { off_out.as_ref() }.copied();
+    // SAFETY: as above, of the file it reads.
+    let n = copies(fd_in, unsafe { off_in.as_ref() }.copied(), len);
     // SAFETY: as `fsync`.
-    on_fd(fd_out, "copy_file_range", || unsafe {
+    on_fd_over(fd_out, "copy_file_range", Some((at, n)), || unsafe {
         libc::syscall(
             libc::SYS_copy_file_range,
             fd_in,
@@ -2127,8 +2138,10 @@ pub unsafe extern "C" fn copy_file_range(
 /// libc's `sendfile64`: a write of the file it sends into.
 #[no_mangle]
 pub unsafe extern "C" fn sendfile64(out_fd: c_int, in_fd: c_int, off: *mut i64, n: usize) -> isize {
+    // SAFETY: the caller's offset, by the call's contract.
+    let n = copies(in_fd, unsafe { off.as_ref() }.copied(), n);
     // SAFETY: as `fsync`.
-    on_fd(out_fd, "sendfile", || unsafe {
+    on_fd_over(out_fd, "sendfile", Some((None, n)), || unsafe {
         libc::syscall(libc::SYS_sendfile, out_fd, in_fd, off, n)
     }) as isize
 }

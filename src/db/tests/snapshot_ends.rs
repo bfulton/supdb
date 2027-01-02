@@ -610,6 +610,22 @@ fn a_scan_of_no_limit_ends_its_pin_whatever_it_reads() {
             let [first, last] = of(usize::MAX);
             assert!(a_scans(first) && first == last, "{what}");
             assert_eq!(of(20), [ENDLESS; 2], "{what}: of a few keys");
+            // One with an end is long once it has walked as many keys as the
+            // walks between two rests come to.
+            let to = |n: u32| {
+                let to = n.to_be_bytes();
+                ends_over(&r, &what, &|r, f| {
+                    r.scan_range(b"", &to, usize::MAX, |_: &[u8], _: &[u8]| f())
+                })
+            };
+            let prefix = ends_over(&r, &what, &|r, f| {
+                r.scan_prefix(b"", usize::MAX, |_: &[u8], _: &[u8]| f())
+            });
+            for [first, last] in [to(4000), prefix] {
+                assert_eq!(first, ENDLESS, "{what}: a range, no longer yet");
+                assert!(a_scans(last), "{what}: none at a range's last key");
+            }
+            assert_eq!(to(900), [ENDLESS; 2], "{what}: of a short range");
             sees(&r, 1);
             drop((r, db));
             let _ = std::fs::remove_dir_all(&d);
@@ -2112,6 +2128,99 @@ fn a_dropped_handle_leaves_nothing_whatever_it_forgot() {
         assert_eq!(look[0], look[1], "{what}: the look it owed is asked for");
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// What a store that has dropped kept for a read is swept with no thread of it
+/// left to: for a cursor of its own given to `std::mem::forget`, as it drops, and
+/// for a handle's cursor or long scan that stood over the drop, as that ends. For
+/// a read of a few keys that did, as its handle drops.
+#[test]
+fn a_dropped_store_leaves_nothing_behind_the_read_that_kept_it() {
+    use std::cell::RefCell;
+    for reads in [
+        "its own",
+        "a cursor",
+        "a cursor to its end",
+        "a scan",
+        "a few",
+    ] {
+        let (dir, mut db) = fixture("ends-dropped", inline());
+        let sh = db.shared.clone();
+        fill(&mut db, 1);
+        let r = db.reader().unwrap();
+        let waits_now = || sh.quiet_lists().map(|l| l.len_quiet());
+        // Written over, and dropped, under the read.
+        let drops = |mut db: Db| {
+            fill(&mut db, 2);
+            assert!(waits(&sh)[0] > 0, "{reads}: premise: a state waits");
+            drop(db);
+        };
+        let db = RefCell::new(Some(db));
+        let scan = |limit: usize| {
+            r.scan(b"", limit, |_: &[u8], _: &[u8]| {
+                db.borrow_mut().take().into_iter().for_each(&drops)
+            })
+            .unwrap();
+        };
+        match reads {
+            "its own" => {
+                let db = db.borrow_mut().take().expect("the store");
+                std::mem::forget(db.cursor(b"", usize::MAX));
+                drops(db);
+            }
+            "a scan" => scan(usize::MAX),
+            "a few" => scan(10),
+            _ => {
+                let mut c = r.cursor(b"", usize::MAX);
+                drops(db.borrow_mut().take().expect("the store"));
+                assert!(waits_now()[0] > 0, "{reads}: premise: kept for it");
+                while reads == "a cursor to its end" && c.next_value().unwrap().is_some() {}
+                if reads == "a cursor" {
+                    drop(c);
+                }
+            }
+        }
+        if reads == "a few" {
+            assert!(waits_now()[0] > 0, "{reads}: premise: left to the handle");
+            drop(r);
+        }
+        assert_eq!(waits_now(), [0; 5], "{reads}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A read made inside another read sees what the live table of the state that
+/// one began with has taken since, where handles write that table; one the
+/// store's writer alone writes it reads as it was when the first began.
+#[test]
+fn a_read_inside_a_read_sees_what_its_states_shared_table_took() {
+    for shared in [false, true] {
+        let (d, mut db) = fixture(&format!("inside-table-{shared}"), each_write());
+        let r = db.reader().unwrap();
+        db.append(b"a", b"1");
+        db.commit().unwrap();
+        if shared {
+            while !r.put(b"a", b"2").unwrap() {
+                db.commit().unwrap();
+            }
+        }
+        {
+            let _op = r.entered();
+            assert_eq!(r.state().mem.shared.is_some(), shared, "premise");
+        }
+        let mut inside = None;
+        r.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {
+            if inside.is_none() {
+                db.append(b"b", b"1");
+                db.commit().unwrap();
+                inside = Some(r.read_all(b"b", |_: &[u8]| {}).unwrap());
+            }
+        })
+        .unwrap();
+        assert_eq!(inside, Some(u64::from(shared)), "shared: {shared}");
+        drop((r, db));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 

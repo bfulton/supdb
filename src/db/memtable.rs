@@ -1568,9 +1568,12 @@ pub(super) const SLOT_TENTATIVE: u64 = 0xffff_ffff;
 ///
 /// A put of a key the table holds lays a tombstone and the value down where
 /// its writer's stride has room and swaps them in at the head of the key's
-/// chain, under the entry's stripe of `vers`, which writers alone take.
-/// Published bytes never change, so a reader reads the table as it reads
-/// the one writer's. A put of a key the table does not hold first claims the
+/// chain, under the key's lock (`MemTable::key_cells`): a word of its record in
+/// a table of records, as every one a store makes is, or else the entry's stripe
+/// of `vers`. In such a table a put of its value's length goes over the value
+/// where it lies (`MemTable::rewrite_in_place`), so that a read copies what it
+/// reads between two looks at the lock, and past so many tries takes the lock as
+/// a reader (`read_again`). A put of a key the table does not hold first claims the
 /// vacant slot its probe ended at with a tentative word, so that no other
 /// writer makes a second entry for the key -- one that meets the word waits
 /// for it to resolve or for the table to be full, where an insert refused
@@ -5983,6 +5986,14 @@ impl Readers {
         s.epoch.store(u64::MAX, AtomicOrdering::SeqCst);
     }
 
+    /// Between an unpin that is no snapshot's (`unpin_at`) and a look at the
+    /// lists' lengths by whoever gave the pin up (`Reader::sweep_behind`): the
+    /// fence that makes of the two the half of a pair that `unpin_snapshot` and
+    /// that look are. Held by `quiet_litmus` as that is.
+    pub(super) fn fence_unpin(&self) {
+        crate::sync::fence(AtomicOrdering::SeqCst);
+    }
+
     /// Whether a pin older than `below` stands that is no snapshot's,
     /// `snapshot` saying of a slot whether its pin is (`WriteCount`'s
     /// flag, set after a snapshot's pin and cleared before its unpin): a
@@ -9074,19 +9085,26 @@ impl MemTable {
             == (head != NO_CHUNK)
                 .then(|| self.vals.chunk(head as usize))
                 .and_then(|ch| (ch.len != TOMB_LEN).then(|| ch.value()));
+        // The compare was made under the lock, and was as long as a write of
+        // what it compared with (`give_way`).
+        let compared = newest.map_or(0, <[u8]>::len);
         if !met {
             shared_unlock(c.lock, v);
+            self.give_way(c.lock, compared);
             return CondWrite::Refused;
         }
         // Full for a block refused is answered by the caller
         // (`MemTable::refused_or`).
-        if self
+        let done = self
             .chain_write_locked(st, l, rd, &c, v, w)
-            .unwrap_or(false)
-        {
-            CondWrite::Applied
-        } else {
-            CondWrite::Full
+            .unwrap_or(false);
+        // A write as long as the compare gives the turn up itself.
+        if compared > LEAN_COPY && shared_chunk_len(w) <= LEAN_COPY {
+            self.give_way_asked(c.lock);
+        }
+        match done {
+            true => CondWrite::Applied,
+            false => CondWrite::Full,
         }
     }
 

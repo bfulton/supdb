@@ -30,6 +30,49 @@ fn key(i: u32) -> Vec<u8> {
     format!("a{i:04}").into_bytes()
 }
 
+/// A conditional write that ends a run of ordered ingest whose seal the system
+/// refuses a thread answers the failure the store keeps, and is not made: the
+/// writer and its handle read the value there was. In a store that takes each
+/// write by itself and in one that commits batches.
+#[test]
+fn a_conditional_write_answered_a_kept_failure_is_not_made() {
+    for (by_write, delete) in [(true, true), (true, false), (false, true), (false, false)] {
+        let what = format!("by write: {by_write}, a delete: {delete}");
+        let d = scratch(&format!("cond-{by_write}-{delete}"));
+        let mut o = Options {
+            direct_puts: true,
+            ..Options::default()
+        };
+        if by_write {
+            (o.sync, o.atomicity) = (SyncPolicy::Unlogged, Atomicity::Write);
+        }
+        let mut db = Db::create(&d, o).unwrap();
+        for i in 0..100 {
+            db.append(&key(i), b"A");
+        }
+        db.commit().unwrap();
+        assert!(db.live_ordered(), "{what}: premise: a run");
+        let r = db.reader().unwrap();
+        refuse(&db, REFUSE_SEAL);
+        let made = match delete {
+            true => db.delete_if(&key(0), Some(b"A")),
+            false => db.put_if(&key(0), Some(b"A"), b"B"),
+        };
+        let e = made.expect_err("the seal's refusal");
+        assert!(!standing(&db, REFUSE_SEAL), "{what}: premise: refused");
+        assert_eq!(e.kind(), crate::ErrorKind::Kept, "{what}: {e}");
+        for (r, who) in [(&*db, "the writer"), (&r, "a handle")] {
+            let mut got = Vec::new();
+            r.read_all(&key(0), |v| got.push(v.to_vec())).unwrap();
+            assert_eq!(got, [b"A".to_vec()], "{what}: {who}");
+        }
+        let e = db.commit().expect_err("kept");
+        assert_eq!(e.kind(), crate::ErrorKind::Kept, "{what}: {e}");
+        drop((r, db));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// What hands the seal whose thread is refused.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hands {

@@ -1320,7 +1320,8 @@ pub struct Options {
     /// more of the tables and files the store replaces while it runs than a
     /// snapshot does, until a write is made through its own handle or an
     /// isolation set there (`Reader::scan`). Where nothing is sealed there is
-    /// no such mean, and a scan of no limit alone is long.
+    /// no such mean: a scan of no limit alone is long, and one with an end once
+    /// it has walked about a thousand keys.
     pub scan_readahead_bytes: usize,
     /// Recycle retired WAL files instead of removing them, and pre-write a
     /// file not yet written through ahead of the commits that gain by it
@@ -2110,9 +2111,10 @@ pub struct Options {
     /// at once, beside the writer's and with no lock but the key's own
     /// (`Reader::put`, `Reader::append`, `Reader::delete`; `SharedTable`).
     /// A write lays its chunks down where nothing reads them and swaps them
-    /// in at the head of its key's chain, and a new key's entry is
-    /// published by a compare-and-swap of its index slot, so a reader reads
-    /// the table as it reads the one writer's; no read is isolated from the
+    /// in at the head of its key's chain, but for a put of its value's length,
+    /// which goes over the value where it lies (`SharedTable`), and a new key's
+    /// entry is published by a compare-and-swap of its index slot; no read is
+    /// isolated from the
     /// writers, and a handle reads every write as it lands. A table that
     /// fills answers a handle's write with `false` and is frozen by the
     /// writer's next commit, which closes it to writes and waits out the

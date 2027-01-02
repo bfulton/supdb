@@ -2761,10 +2761,11 @@ impl Load {
     }
 }
 
-/// Whether the call of this name asks the disk for room: a write, or the
-/// reservation a store of one file makes before it.
+/// Whether the call of this name asks the disk for room: a write, the kernel's
+/// copy of a file into another, or the reservation a store of one file makes
+/// before a write.
 fn asks_room(w: &str) -> bool {
-    writes_to(w) || w == "fallocate"
+    writes_to(w) || ["copy_file_range", "sendfile", "fallocate"].contains(&w)
 }
 
 /// Every write of the session's files refused while the flag is up, as a disk
@@ -3196,6 +3197,142 @@ fn a_refused_runs_table_of_single_writes_is_held_to_what_a_seal_takes() {
     }
 }
 
+/// Until there is room again, a write that would end the ordered load of a
+/// refused commit's is not taken, and the next commit says so, while one that
+/// goes on with that load is, and is read at once.
+#[test]
+fn an_ordered_write_behind_a_refused_one_that_ends_the_load_is_taken() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let tag = "a write that ends a refused load";
+    let d = scratch("full-ends");
+    let s = cutfs::watch(&[&d]);
+    let mut opts = Options {
+        sync: SyncPolicy::Unlogged,
+        atomicity: supdb::Atomicity::Write,
+        direct_puts: true,
+        ..common::options()
+    };
+    opts.segment.write_piece = 4 << 10;
+    let mut db = Db::create(&d, opts).unwrap();
+    let h = db.reader().unwrap();
+    let mut load = Load::of(1_000);
+    let full = std::sync::Arc::new(AtomicBool::new(false));
+    full_while(&s, &full, false);
+    for _ in 0..3 {
+        assert!(single_writes(&mut load, &mut db, Some(&h), tag), "{tag}");
+    }
+    full.store(true, SeqCst);
+    while single_writes(&mut load, &mut db, Some(&h), tag) {
+        assert!(load.next < 40, "{tag}: premise: a commit refused");
+    }
+    assert!(!db.table_handed(), "{tag}: premise: below the seal's size");
+    let (first, after) = (Load::key(0, 0), b"z".to_vec());
+    db.delete(&first);
+    db.put(&after, b"above");
+    for turn in ["before the answer", "after it"] {
+        for (r, who) in [(&*db, "the writer"), (&h, "a handle")] {
+            let what = format!("{tag}: {who}, {turn}");
+            assert_eq!(read_vec(r, &after), [b"above".to_vec()], "{what}");
+            assert_eq!(read_vec(r, &first), [val(0)], "{what}: the delete");
+        }
+        if turn == "before the answer" {
+            let e = db.commit().expect_err("the delete's refusal");
+            assert!(e.to_string().contains(NOT_TAKEN), "{tag}: {e}");
+        }
+    }
+    drop((h, db));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A store that takes each write by itself over a disk that fills behind its
+/// run's first commit: the run's table has come to what a seal takes, so that
+/// the run is to be closed ahead of the next write (`Db::hold_run_writes`), and
+/// every refusal has been told. The flag says whether the disk is full.
+fn run_to_close(
+    d: &Path,
+    s: &cutfs::Session,
+    tag: &str,
+) -> (Db, Load, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let mut opts = Options {
+        sync: SyncPolicy::Unlogged,
+        atomicity: supdb::Atomicity::Write,
+        direct_puts: true,
+        seal_bytes: 256 << 10,
+        ..common::options()
+    };
+    opts.segment.write_piece = 4 << 10;
+    let mut db = Db::create(d, opts).unwrap();
+    let mut load = Load::of(1_000);
+    let full = std::sync::Arc::new(AtomicBool::new(false));
+    full_while(s, &full, false);
+    assert!(single_writes(&mut load, &mut db, None, tag), "{tag}");
+    full.store(true, SeqCst);
+    while !db.table_handed() {
+        single_writes(&mut load, &mut db, None, tag);
+        assert!(load.next < 40, "{tag}: premise: a table due for a seal");
+    }
+    (db, load, full)
+}
+
+/// A write too long for the store, put ahead of others over a run that is to be
+/// closed, is refused alone: those behind it are made where the disk has the room
+/// of the close, asked for once, and where it has not the first of them asks it
+/// and the others ask nothing. The commit tells of the write too long, the first.
+#[test]
+fn a_write_too_long_stops_no_write_behind_it_over_a_run_to_close() {
+    use std::sync::atomic::Ordering::SeqCst;
+    for room in [true, false] {
+        let tag = format!("with room: {room}");
+        let d = scratch("full-too-long");
+        let s = cutfs::watch(&[&d]);
+        let (mut db, mut load, full) = run_to_close(&d, &s, &tag);
+        full.store(!room, SeqCst);
+        let (before, failed) = (room_asked(&s), s.faults());
+        db.append(&vec![b'k'; supdb::MAX_KEY_LEN + 1], b"v");
+        let put = |db: &mut Db, j| db.put(&Load::key(load.next, j), &val(load.next * 7 + j));
+        put(&mut db, 0);
+        assert_eq!(s.faults() > failed, !room, "{tag}: asked");
+        let asked = s.steps();
+        for j in 1..load.keys {
+            put(&mut db, j);
+        }
+        if room {
+            assert_eq!(room_asked(&s), before + 1, "{tag}: asked for once");
+            load.made.push(load.next);
+        } else {
+            assert_eq!(s.steps(), asked, "{tag}: asked again");
+        }
+        assert_eq!(load.held_by(&db, &tag), load.made.len(), "{tag}");
+        let e = db.commit().expect_err("the write too long");
+        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{tag}: {e}");
+        assert_eq!(load.held_by(&db, &tag), load.made.len(), "{tag}: told");
+        full.store(false, SeqCst);
+        db.commit()
+            .unwrap_or_else(|e| panic!("{tag}: nothing waits: {e}"));
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A close that the full disk ends tells, beside the failure that ended it, of
+/// the write before it that the store did not take: it is the last call that can.
+#[test]
+fn a_close_that_fails_tells_of_a_write_that_was_not_taken() {
+    let tag = "a close on a full disk";
+    let d = scratch("full-close-tells");
+    let s = cutfs::watch(&[&d]);
+    let (mut db, load, _full) = run_to_close(&d, &s, tag);
+    db.put(&Load::key(load.next, 0), b"v");
+    let e = db.close().expect_err("no room").to_string();
+    let at = e.find(NOT_TAKEN);
+    assert!(at.is_some_and(|at| at > 0), "{tag}: {e}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A conditional write over a run that waits to be closed
 /// (`Db::hold_run_writes`) closes it first, and the table that leaves is the
 /// handles' where one has asked: the key is checked there, in the write's own hold
@@ -3371,7 +3508,8 @@ enum Before {
 ///
 /// What the store owes of an earlier run it writes before it asks, and not into
 /// the room asked for. And it asks for the whole segment where the filesystem has
-/// no hard links, in the store's first run too, whose file it copies: a store of
+/// no hard links, in the store's first run too, whose file it copies, its index
+/// written behind the records first: a store of
 /// one file into its data file, on a boundary too, which is made longer by that
 /// and no step ahead, and by the step again once the run has landed.
 #[test]
@@ -3382,6 +3520,7 @@ fn a_run_closed_for_want_of_room_takes_no_more_than_it_asked_for() {
             (1_000, if opts.one_file { 66 } else { 33 }, Before::Settled),
             (20, 1, Before::Owed),
             (1_000, 8, Before::NoLinks),
+            (1_000, 25, Before::NoLinks),
         ] {
             let tag = format!("{arm}, {commits} commits of {keys} keys, {before:?}");
             let d = scratch("full-asked");
@@ -3641,6 +3780,147 @@ fn every_call_that_closes_a_refused_run_asks_for_the_room_first() {
     }
 }
 
+/// How often a run that closes has asked the disk for its room: the files made
+/// to ask with (`vault::room_for`).
+fn room_asked(s: &cutfs::Session) -> usize {
+    let of = |l: &&String| l.contains(" create") && l.contains("held.tmp");
+    s.trail().iter().filter(of).count()
+}
+
+/// The close of a refused run with a batch staged behind its commits, a batch a
+/// rollback drops or one a write below the run ends, asks for the index of those
+/// commits all the same: on a disk with room for everything else of the close it
+/// is refused before anything is written, and the store keeps nothing.
+#[test]
+fn a_refused_runs_close_over_a_staged_batch_asks_for_its_index_too() {
+    use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+    type Call = fn(&mut Db) -> supdb::Result<()>;
+    let calls: [(&str, Call); 2] = [
+        ("a rollback", |db| {
+            db.put(b"z", b"dropped");
+            db.rollback()
+        }),
+        ("a delete behind an ordered put", |db| {
+            db.put(b"z", b"1");
+            db.delete(b"a");
+            db.commit()
+        }),
+    ];
+    for (what, call) in calls {
+        let d = scratch("full-staged");
+        let s = cutfs::watch(&[&d]);
+        let mut opts = Options {
+            sync: SyncPolicy::Explicit,
+            direct_puts: true,
+            compact: false,
+            adaptive_shape: false,
+            ..common::files(common::options())
+        };
+        opts.segment.write_piece = 4 << 10;
+        let room = std::sync::Arc::new(AtomicU64::new(u64::MAX));
+        let (of, has) = (d.clone(), room.clone());
+        s.fault(Box::new(move |w, _| {
+            let full = || bytes_under(&of) + cutfs::grows() > has.load(SeqCst);
+            (asks_room(w) && full()).then_some(libc::ENOSPC)
+        }));
+        let mut db = Db::create(&d, opts).unwrap();
+        let mut load = Load::of(1_000);
+        for _ in 0..25 {
+            load.commit(&mut db, &s, SyncPolicy::Explicit).unwrap();
+        }
+        let tail = db.run_written_and_held().expect("premise: a run").1;
+        assert!(tail > 0, "{what}: premise: a tail held");
+        room.store(bytes_under(&d), SeqCst);
+        assert!(
+            !kept_by_nothing(db.sync(), what),
+            "{what}: premise: refused"
+        );
+        // The tail, all of the close but the index of 25,000 keys, which is
+        // some 650 KB, and 100 KiB more.
+        let short = 16 * 25_001 + (64 << 10);
+        room.store(bytes_under(&d) + tail + short + (100 << 10), SeqCst);
+        kept_by_nothing(call(&mut db), what);
+        kept_by_nothing(db.commit(), what);
+        assert_eq!(load.held_by(&db, what), 25, "{what}");
+        room.store(u64::MAX, SeqCst);
+        load.commit(&mut db, &s, SyncPolicy::Explicit).unwrap();
+        assert_eq!(load.held_by(&db, what), 26, "{what}: with room");
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A batch of writes that would each end a refused run asks the disk once for the
+/// room of its close, and nothing more of it once refused, whether it was the
+/// room that was refused or the tail of the run's own writes ahead of it. One
+/// behind a write too long for the store, whose commit drops it, asks for none;
+/// in a store that takes each write by itself, whose commit drops that one alone,
+/// it asks as any does.
+#[test]
+fn a_batch_asks_for_a_refused_runs_room_once() {
+    for by_write in [false, true] {
+        a_batch_asks_once(by_write);
+    }
+}
+
+fn a_batch_asks_once(by_write: bool) {
+    let tag = &format!("writes that end a refused run, each by itself: {by_write}");
+    let d = scratch("full-asked-once");
+    let s = cutfs::watch(&[&d]);
+    let mut opts = Options {
+        sync: SyncPolicy::Explicit,
+        direct_puts: true,
+        compact: false,
+        adaptive_shape: false,
+        ..common::files(common::options())
+    };
+    if by_write {
+        (opts.sync, opts.atomicity) = (SyncPolicy::Unlogged, supdb::Atomicity::Write);
+    }
+    opts.segment.write_piece = 4 << 10;
+    // Refused its tail by a flush: room for the tail and not for the index.
+    let (mut db, load, room) = refused_run(&d, &s, &opts, false, tag);
+    assert!(!db.table_handed(), "{tag}: premise: the run is not cut");
+    let has = room.swap(0, std::sync::atomic::Ordering::SeqCst);
+    for (batch, asks) in [
+        ("no room for its tail", 0),
+        ("none past it", 1),
+        ("too long", usize::from(by_write)),
+    ] {
+        if batch == "none past it" {
+            room.store(has, std::sync::atomic::Ordering::SeqCst);
+        }
+        if batch == "too long" {
+            db.append(&vec![b'k'; supdb::MAX_KEY_LEN + 1], b"v");
+        }
+        let (before, failed) = (room_asked(&s), s.faults());
+        db.delete(b"a000");
+        assert_eq!(room_asked(&s), before + asks, "{tag}: {batch}");
+        let refused = batch != "too long";
+        assert_eq!(
+            s.faults() > failed,
+            refused || by_write,
+            "{tag}: {batch}: premise"
+        );
+        let asked = s.steps();
+        for i in 1..100 {
+            db.delete(format!("a{i:03}").as_bytes());
+        }
+        assert_eq!(s.steps(), asked, "{tag}: {batch}: asked for no more");
+        let e = db.commit().expect_err("the batch's refusal");
+        let kind = match refused {
+            true => supdb::ErrorKind::Io,
+            false => supdb::ErrorKind::Refused,
+        };
+        assert_eq!(e.kind(), kind, "{tag}: {batch}: {e}");
+        assert_eq!(load.held_by(&db, tag), load.made.len(), "{tag}: {batch}");
+    }
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A commit the disk has no room for answers once its run has closed for good,
 /// where there is room for that: the seal in flight before it lands before the
 /// room is asked for, and the run's own behind it, so that nothing of either is
@@ -3716,6 +3996,62 @@ fn a_refused_commit_answers_behind_the_landing_of_its_run() {
         drop(s);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// A run whose batch the device refused goes on through another open of its
+/// file, which is told of no writeback that failed before it was made once any
+/// open has been told. So the file is synced first through the open its commits
+/// were written by, and a failure of that sync is kept: the answer of the commit
+/// that was refused, and of every call after it.
+#[test]
+fn a_run_is_synced_by_the_open_that_wrote_it_before_another_goes_on() {
+    let d = scratch("run-old-open");
+    let s = cutfs::watch(&[&d]);
+    let sync = SyncPolicy::Explicit;
+    let mut opts = Options {
+        sync,
+        direct_puts: true,
+        ..common::options()
+    };
+    opts.segment.write_piece = 4 << 10;
+    let mut db = Db::create(&d, opts).unwrap();
+    let mut load = Load::of(20);
+    while load.next < 20 {
+        load.commit(&mut db, &s, sync).unwrap();
+    }
+    let (written, _) = db.run_written_and_held().expect("a run open");
+    let (synced, _) = db.run_device_synced().expect("a run open");
+    assert!(
+        written > synced,
+        "premise: commits on the file that no sync covers"
+    );
+    // The batch's write, by the run's thread and then by the writer, and the
+    // first sync of the file behind them.
+    let (mut writes, mut syncs) = (2, 1);
+    s.fault(Box::new(move |w, p| {
+        let run = named(p, "direct-");
+        let refused = run && writes > 0 && writes_to(w);
+        let failed = run && writes == 0 && syncs > 0 && w == "fdatasync";
+        writes -= u32::from(refused);
+        syncs -= u32::from(failed);
+        (refused || failed).then_some(libc::EIO)
+    }));
+    let e = loop {
+        if let Err(e) = load.commit(&mut db, &s, sync) {
+            break e;
+        }
+        assert!(load.next < 1_000, "premise: a commit refused");
+    };
+    assert_eq!(e.kind(), supdb::ErrorKind::Kept, "{e}");
+    assert_eq!(s.faults(), 3, "premise: each was refused");
+    for call in [Db::commit, Db::sync, Db::flush] {
+        let e = call(&mut db).expect_err("kept until the store is reopened");
+        assert_eq!(e.kind(), supdb::ErrorKind::Kept, "{e}");
+    }
+    assert_eq!(load.held_by(&db, "kept"), load.made.len());
+    drop(db);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A `sync` that has synced a run's file and is refused the word that says so,

@@ -305,6 +305,20 @@ fn internal(msg: &str) -> std::io::Error {
     std::io::Error::other(msg)
 }
 
+/// `e`, a call's answer, with `waited` told beside it: a failure that waited
+/// for a call to tell it, which this one has taken from where the next would
+/// have found it. Of `e`'s kind, a kept failure's answer where `e` is one.
+#[cold]
+#[inline(never)]
+fn told_beside(e: std::io::Error, waited: &std::io::Error) -> std::io::Error {
+    let words = format!("{e}; and a failure that waited for a call to tell it: {waited}");
+    let both = vault::reworded(&e, words);
+    match crate::Error::from(e).kind() {
+        crate::ErrorKind::Kept => kept_copy(&both),
+        _ => both,
+    }
+}
+
 /// Options this release does not make a store under
 /// (`ErrorKind::Unsupported`).
 #[cold]

@@ -1360,14 +1360,11 @@ impl Db {
     }
 
     /// `ask` answered by the segment work, inline or on its thread, and
-    /// the writer's held state moved to what it published.
-    pub(super) fn maint_request(&mut self, ask: MaintAsk) -> Result<()> {
+    /// the writer's held state moved to what it published: the ask's own answer,
+    /// and nothing of a failure that waits for a commit.
+    pub(super) fn maint_asked(&mut self, ask: MaintAsk) -> Result<()> {
         let rx = match &mut self.maint {
-            MaintHome::Here(_) => {
-                return self
-                    .with_maint(|m| m.answer(ask))
-                    .map_err(|e| self.heard(e))
-            }
+            MaintHome::Here(_) => return self.with_maint(|m| m.answer(ask)),
             MaintHome::Away(a) => {
                 let (tx, rx) = std::sync::mpsc::channel();
                 a.hand(MaintJob::Ask(ask, tx));
@@ -1382,16 +1379,22 @@ impl Db {
             })
             .unwrap_or_else(|_| Err(internal("the store's segment work has stopped")));
         self.rehold();
-        let met = match (answered, self.shared.take_maint_err()) {
+        answered
+    }
+
+    /// `maint_asked` for a call that answers as a commit does: with a failure
+    /// that waited for one as well, where the segment work has a thread of its
+    /// own, whose wait for the answer may have been for that.
+    pub(super) fn maint_request(&mut self, ask: MaintAsk) -> Result<()> {
+        let answered = self.maint_asked(ask);
+        let waited = match self.maint {
+            MaintHome::Here(_) => None,
+            MaintHome::Away(_) => self.shared.take_maint_err(),
+        };
+        let met = match (answered, waited) {
             (Ok(()), None) => return Ok(()),
             (Ok(()), Some(e)) | (Err(e), None) => e,
-            // One that waited is taken by this call and by none after it, so
-            // it is told beside the ask's own.
-            (Err(e), Some(waited)) => {
-                let both =
-                    format!("{e}; and a failure that waited for a call to tell it: {waited}");
-                vault::reworded(&e, both)
-            }
+            (Err(e), Some(waited)) => told_beside(e, &waited),
         };
         Err(self.heard(met))
     }
@@ -3196,13 +3199,23 @@ impl Db {
     /// a merge is work the next open does again. A failure the store keeps
     /// (`ErrorKind::Kept`), or a second one of the commit, the flush or the
     /// settle, is the answer and ends the close there, and leaves the commits
-    /// as that failure leaves them (`SyncPolicy`).
+    /// as that failure leaves them (`SyncPolicy`): its words tell of the one
+    /// that had waited as well, since no call is left that would.
     ///
     /// A handle's read goes on past the close, over the store as it ended.
     /// Its write (`Reader::put`) is refused once the store has closed or
     /// dropped, and from inside the close.
     pub fn close(mut self) -> crate::Result<()> {
-        let met = self.close_inner()?;
+        let mut met = None;
+        if let Err(e) = self.close_inner(&mut met) {
+            // One the store keeps is the first try's answer too
+            // (`close_step`), and is told once.
+            let e = match met.filter(|m| m.to_string() != e.to_string()) {
+                Some(waited) => told_beside(e, &waited),
+                None => e,
+            };
+            return Err(e.into());
+        }
         let ended = self.close_ended();
         match met {
             Some(e) => Err(e.into()),
@@ -3239,27 +3252,26 @@ impl Db {
         step(self).map_err(std::io::Error::from)
     }
 
-    /// The close up to its settle, and the first failure answered once that
-    /// it went past (`close_step`).
-    pub(super) fn close_inner(&mut self) -> Result<Option<std::io::Error>> {
-        let mut met = None;
+    /// The close up to its settle: `met` the first failure answered once that
+    /// it went past (`close_step`), and the answer the one that ended it.
+    pub(super) fn close_inner(&mut self, met: &mut Option<std::io::Error>) -> Result<()> {
         {
             // What is staged first: the tables made past it take no write,
             // the writer's own included.
             let _op = self.op();
-            self.close_step(&mut met, |db| Ok(db.commit_staged()?))?;
+            self.close_step(met, |db| Ok(db.commit_staged()?))?;
             // The live table closed, the flush freezes it whatever it holds
             // (`seal_live`), and the freeze waits out the handles' writes in
             // flight: what one answered is in what the flush seals.
             self.end_writes();
         }
-        self.close_step(&mut met, Db::flush)?;
+        self.close_step(met, Db::flush)?;
         // A flush is answered before the slot's fdatasync and the WAL's
         // retirement, which follow on the segment work's thread and are
         // what offers the spare (`Maint::retire_covered`): wait for them,
         // or the spare is offered after it was taken here and outlives
         // the close.
-        self.close_step(&mut met, Db::settle_work)?;
+        self.close_step(met, Db::settle_work)?;
         // Nothing will rotate into a spare again.
         if let Some(spare) = self.shared.take_spare() {
             let _ = vault::remove_file(spare);
@@ -3272,7 +3284,7 @@ impl Db {
         self.shared
             .spare_run_off
             .store(true, AtomicOrdering::Release);
-        Ok(met)
+        Ok(())
     }
 }
 

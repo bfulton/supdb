@@ -4891,8 +4891,11 @@ impl SegmentWriter {
     /// (`flatindex::stream_section_len`), its checksum row, and the block
     /// table at the file's end, where the finish may put it in the head's
     /// reserve instead. The fence's keys are `src`'s where the keys were
-    /// deferred and the writer's own copies otherwise. `None` for a writer
-    /// with value blocks, which the finish writes after the row, and for
+    /// deferred and the writer's own copies otherwise. A run's table holds the
+    /// writes staged in it behind the writer's keys, which are its first ones
+    /// (`Db::run_close_writes`). `None` for a writer
+    /// with value blocks, which the finish writes after the row, for one that
+    /// has been given no record, and for
     /// one whose keys it cannot see. For a caller that decides by the
     /// finished length before the finish (`DirectFinished`).
     pub(crate) fn finished_len_bound<S: KeySource + ?Sized>(&self, src: Option<&S>) -> Option<u64> {
@@ -4905,7 +4908,7 @@ impl SegmentWriter {
             return None;
         }
         let (n, fence) = match (self.deferred, src) {
-            (Some(n), Some(s)) if s.len() == n => {
+            (Some(n), Some(s)) if s.len() >= n => {
                 (n, flatindex::fence_blob_len(n, |i| s.key_at(i).len()))
             }
             (None, _) => {

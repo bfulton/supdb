@@ -81,7 +81,7 @@
 //!   stands, is part of that read or cursor. It reads under the isolation,
 //!   and at the state and the commit, the outermost one began under, so
 //!   under [`Isolation::Latest`] it does not see a commit made since. In a
-//!   store that takes each write by itself ([`Atomicity::Write`]) it sees the
+//!   store that takes each write by itself ([`Atomicity::Write`]) it may see
 //!   writes the live table of that state has taken since, and a write made
 //!   there through the handle moves the reads after it to the store as it is,
 //!   as `set_isolation` does. A scan made from inside a scan's callback merges

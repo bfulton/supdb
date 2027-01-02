@@ -3224,6 +3224,83 @@ fn a_write_of_a_long_value_gives_its_turn_up_while_a_thread_waits_for_its_lock()
     }
 }
 
+/// A conditional write's compare is made in its hold of the key's lock. Past a
+/// long one it gives its turn up once while a thread waits for that lock, the
+/// lock given back by then: refused, or made of a delete, of a short value, of
+/// one of the same length or of a longer. Past a short one it gives none up, and
+/// past a long one none where no thread waits.
+#[test]
+fn a_conditional_write_gives_its_turn_up_past_a_long_compare() {
+    use super::{CondWrite, Expect, SharedIf};
+    let m: &'static MemTable = Box::leak(Box::new(rewriting(8 << 20)));
+    let k = key(1);
+    let (long, short) = (vec![1u8; LEAN_COPY + 1], vec![2u8; 8]);
+    let (mut other, longer) = (long.clone(), vec![4u8; 2 * LEAN_COPY]);
+    other[LEAN_COPY] = 3;
+    let turns = std::rc::Rc::new(std::cell::Cell::new(0));
+    let n = turns.clone();
+    GAVE_WAY.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            // One given up with the lock still held counts for a hundred.
+            let held = lock_at(m, &key(1)).load(Acquire) & LOCK_HELD;
+            n.set(n.get() + 1 + 99 * held);
+        }))
+    });
+    // What the key holds, what it is asked to hold, the write, and the turns
+    // it gives up beside a thread that waits.
+    let cases: [(&[u8], &[u8], SharedWrite<'_>, u32); 8] = [
+        (&long, &other, SharedWrite::Put(&short), 1),
+        (&long, &other, SharedWrite::Delete, 1),
+        (&long, &long, SharedWrite::Delete, 1),
+        (&long, &long, SharedWrite::Put(&short), 1),
+        (&long, &long, SharedWrite::Put(&other), 1),
+        (&long, &long, SharedWrite::Put(&longer), 1),
+        (&short, &short, SharedWrite::Delete, 0),
+        (&short, b"another", SharedWrite::Put(&long), 0),
+    ];
+    for (i, (has, asked, w, want)) in cases.into_iter().enumerate() {
+        for waits in [true, false] {
+            let what = format!("case {i}, a thread waits: {waits}");
+            let mut l = TableLocal::default();
+            let put = m.write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(has));
+            assert!(put.unwrap(), "{what}: premise: room");
+            turns.set(0);
+            let mut write = || {
+                let asks = Expect::Newest(Some(asked));
+                m.write_shared_if(&mut l, None, m.hash(&k), &k, w, asks)
+            };
+            let done = std::thread::scope(|s| {
+                if !waits {
+                    return write();
+                }
+                let (open, gate) = std::sync::mpsc::channel::<()>();
+                let (at_it, at) = std::sync::mpsc::channel();
+                let held = HeldLock::of(m, &k, HeldBy::Writer);
+                let lock = held.0;
+                let waiter = s.spawn(move || {
+                    let shut = move || {
+                        at_it.send(()).unwrap();
+                        let _ = gate.recv();
+                    };
+                    LOCK_ASKED.with(|h| *h.borrow_mut() = Some(Box::new(shut)));
+                    super::shared_unlock(lock, m.lock_key(lock, HeldBy::Writer));
+                });
+                at.recv().expect("premise: it waits for the lock");
+                drop(held);
+                let done = write();
+                drop(open);
+                waiter.join().unwrap();
+                done
+            });
+            let met = has == asked;
+            let made = matches!(done, SharedIf::Done(CondWrite::Applied));
+            let refused = matches!(done, SharedIf::Done(CondWrite::Refused));
+            assert!(if met { made } else { refused }, "{what}: premise");
+            assert_eq!(turns.get(), if waits { want } else { 0 }, "{what}");
+        }
+    }
+}
+
 /// A handle's reads of a key that another handle puts beside every copy they
 /// make: a point read, a page and a scan each end, with one value of the key
 /// and that whole, for a value of the lean read's frame and one past it.

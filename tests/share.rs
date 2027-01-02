@@ -4192,10 +4192,11 @@ fn a_failure_a_conditional_write_is_made_past_is_the_commits() {
 /// A write refused behind a failure that waits goes with the batch the commit, or
 /// the rollback, drops for that failure, and is told to nobody after: a
 /// conditional write of the next batch, which meets such a failure itself and is
-/// made past it, answers that it was made.
+/// made past it, answers that it was made. The failure is the log's, which is told
+/// of the run each ends: in the header of a file with no frame, and by a file
+/// begun behind one with frames that no sync has covered.
 #[test]
 fn a_refusal_behind_a_failure_is_no_later_writes_answer() {
-    let log = "the log's write failed";
     let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
     for rolled in [false, true] {
         let what = format!("rolled back: {rolled}");
@@ -4206,14 +4207,17 @@ fn a_refusal_behind_a_failure_is_no_later_writes_answer() {
         };
         let mut db = Db::create(&d, batches).unwrap();
         db.append(&key(0), b"a");
-        for turn in 1..3 {
+        for (turn, log) in [(1, "the log's write failed"), (2, "was not duplicated")] {
             let what = format!("{what}, batch {turn}");
             db.append(&key(turn), b"b");
             db.commit().unwrap();
             assert!(db.run_attends().is_some(), "{what}, premise: a run");
-            db.fail_next_wal_write(0);
+            if turn == 1 {
+                db.fail_next_wal_write(0);
+            } else {
+                db.fail_next_loose_wal_handle();
+            }
             assert!(db.delete_if(&key(0), Some(b"a")).unwrap(), "{what}: made");
-            assert!(!db.fail_no_wal_write(), "{what}, premise: refused");
             db.append(&long, b"v");
             let e = if rolled { db.rollback() } else { db.commit() };
             let e = e.expect_err("the log's failure").to_string();
@@ -4221,7 +4225,6 @@ fn a_refusal_behind_a_failure_is_no_later_writes_answer() {
             db.commit()
                 .unwrap_or_else(|e| panic!("{what}: told again: {e}"));
             assert_eq!(values(&db, &key(0)), [b"a".to_vec()], "{what}: dropped");
-            // A frame in the log, whose next file says nothing of a run yet.
             db.put(&key(0), b"a");
             db.commit().unwrap();
             db.flush().unwrap();

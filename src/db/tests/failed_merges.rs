@@ -531,6 +531,70 @@ fn what_waits_is_answered_by_a_seal_and_a_flush_in_a_commits_order() {
     }
 }
 
+/// A store that takes each write by itself, a write too long for it refused and
+/// waiting for its commit, and its seal queue stopped since with nobody told.
+fn stopped_behind_a_refusal(name: &str) -> (PathBuf, Db) {
+    let d = scratch(name);
+    let o = Options {
+        publish_in_background: true,
+        ..taking(true)
+    };
+    let mut db = Db::create(&d, o).unwrap();
+    db.append(&vec![b'k'; MAX_KEY_LEN + 1], b"v");
+    let e = std::io::Error::other("a seal's sync");
+    db.shared.wedge(KEPT_SEAL, &e);
+    (d, db)
+}
+
+/// A call behind a refusal that waits and a stop nobody has heard of. A
+/// conditional write is answered by the stop, and the refusal by the commit
+/// after it; a rollback answers the refusal, whether the stop has been told by
+/// then or not, and a close both. The stop is every answer after.
+#[test]
+fn a_refusal_that_waits_behind_a_stop_is_told_by_the_call_that_takes_it() {
+    use crate::ErrorKind::{Kept, Refused};
+    let of = |r: crate::Result<()>| r.map_err(|e| e.kind());
+    for first in ["a conditional write", "a settle", "a rollback"] {
+        let (d, mut db) = stopped_behind_a_refusal("told-behind");
+        let answer = match first {
+            "a conditional write" => of(db.put_if(b"k", None, b"v").map(|_| ())),
+            "a settle" => of(db.settle()),
+            _ => of(db.rollback()),
+        };
+        let want = match first {
+            "a rollback" => Refused,
+            _ => Kept,
+        };
+        assert_eq!(answer, Err(want), "{first}");
+        if want == Kept {
+            let then = match first {
+                "a settle" => of(db.rollback()),
+                _ => of(db.commit()),
+            };
+            assert_eq!(then, Err(Refused), "behind {first}");
+        }
+        for _ in 0..2 {
+            assert_eq!(of(db.commit()), Err(Kept), "after {first}");
+        }
+        assert_eq!(of(db.rollback()), Err(Kept), "after {first}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+    let (d, db) = stopped_behind_a_refusal("told-by-close");
+    let e = db.close().expect_err("the two");
+    assert_eq!(e.kind(), Kept, "{e}");
+    let words = e.to_string();
+    let told = |part: &str| words.matches(part).count();
+    assert_eq!((told(KEPT_SEAL), told("a key of")), (1, 1), "{words}");
+    let _ = std::fs::remove_dir_all(&d);
+    // The stop alone, which is every step's answer, is told once.
+    let (d, mut db) = stopped_behind_a_refusal("told-once-by-close");
+    db.commit().expect_err("the refusal");
+    let words = db.close().expect_err("the stop").to_string();
+    assert_eq!(words.matches(KEPT_SEAL).count(), 1, "{words}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A form a commit's upkeep cannot build, over a damaged block, is no
 /// commit's failure: every commit is taken, on the upkeep's thread and on
 /// the writer's own, the block is read for a form once, and the scan that
@@ -2779,11 +2843,13 @@ fn a_settle_with_a_range_due_makes_no_failed_fold_again() {
     }
 }
 
-/// `db` settled on a thread of its own, its merges let go one at a time, the
+/// `db` settled, or flushed, on a thread of its own, its merges let go one at a
+/// time, the
 /// first in flight already and held at its start (`Db::hold_merge_start`): at
-/// the settle's wait for each, how many of the segments live before it have
-/// gone from the directory, once nothing holds any of those.
-fn replaced_by_round(db: &mut Db) -> Vec<usize> {
+/// the call's wait for each, how many of the segments live before it have
+/// gone from the directory, once nothing holds any of those, nor the table a
+/// flush has sealed.
+fn replaced_by_round(db: &mut Db, flush: bool) -> Vec<usize> {
     // Lifted however the test ends, for the settle's thread to end.
     struct Holds(std::sync::Arc<Shared>);
     impl Drop for Holds {
@@ -2797,20 +2863,28 @@ fn replaced_by_round(db: &mut Db) -> Vec<usize> {
         let of = |s: &std::sync::Arc<Seg>| (db.dir.join(&s.name), std::sync::Arc::downgrade(s));
         db.segs().iter().map(of).collect()
     };
+    let live = {
+        let _op = db.op();
+        std::sync::Arc::downgrade(&db.state().mem)
+    };
     let hold = |bit: u8, on: bool| Db::set_hold(&sh.merge_hold, bit, on);
     let joins = || sh.joins_begun.load(AtomicOrdering::Acquire);
     let begun = joins();
     let mut rounds = Vec::new();
     std::thread::scope(|s| {
         let _lifted = Holds(sh.clone());
-        let settle = s.spawn(|| db.settle().unwrap());
+        let call = s.spawn(|| if flush { db.flush() } else { db.settle() }.unwrap());
         loop {
-            crate::bytes::wait_for("the settle's next wait for a merge, or its end", || {
-                joins() > begun + rounds.len() || settle.is_finished()
+            crate::bytes::wait_for("the call's next wait for a merge, or its end", || {
+                joins() > begun + rounds.len() || call.is_finished()
             });
             if joins() == begun + rounds.len() {
                 break;
             }
+            crate::bytes::wait_for_with(
+                || !flush || live.strong_count() == 0,
+                || format!("the table it sealed to go, past {rounds:?}"),
+            );
             let gone: Vec<_> = was.iter().filter(|(p, _)| !vault::exists(p)).collect();
             let kept = || gone.iter().filter(|(_, s)| s.strong_count() > 0).count();
             crate::bytes::wait_for_with(
@@ -2828,7 +2902,7 @@ fn replaced_by_round(db: &mut Db) -> Vec<usize> {
             hold(MERGE_HOLD_START, true);
             hold(MERGE_HOLD_LANDING, false);
         }
-        settle.join().unwrap();
+        call.join().unwrap();
     });
     rounds
 }
@@ -2867,7 +2941,7 @@ fn a_settle_lets_go_of_what_each_merge_replaced_before_the_next() {
     joins_on(&mut db);
     // The first range, the two that failed, the two others that are due, and
     // the joins of the six above the piece that stays and of the five below.
-    assert_eq!(replaced_by_round(&mut db), [0, 2, 4, 6, 8, 10, 16]);
+    assert_eq!(replaced_by_round(&mut db, false), [0, 2, 4, 6, 8, 10, 16]);
     assert_eq!(db.levels(), (4, 1));
     holds(&db, &model, "settled");
     drop(db);
@@ -2891,11 +2965,57 @@ fn a_settle_keeps_nothing_replaced_while_it_waits_for_the_works_thread() {
     thin(&mut db, &mut model, &[0, 1, 2, 3, 4, 5], 5);
     crate::bytes::wait_for("a merge in flight", || db.in_flight().1);
     assert_eq!(db.levels(), (6, 6), "premise: a piece a range");
-    assert_eq!(replaced_by_round(&mut db), [0, 2, 4, 6, 8, 10]);
+    assert_eq!(replaced_by_round(&mut db, false), [0, 2, 4, 6, 8, 10]);
     assert_eq!(db.levels(), (6, 0));
     holds(&db, &model, "settled");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A flush lets go of the table it sealed before it waits for a merge, and of
+/// what each merge replaced before the next, as a settle does: of the one it
+/// found in flight and of the one that merges the piece it sealed. Of a flush that
+/// starts no merge, its store's `partition_on_flush` off, the settle after it
+/// begins the one it left owed once it has let go of the first's.
+#[test]
+fn a_flush_lets_go_of_what_it_sealed_and_of_what_each_merge_replaced() {
+    for (away, owed) in [(false, false), (true, false), (false, true)] {
+        let d = scratch(&format!("flush-rounds-{away}-{owed}"));
+        let mut model = Model::new();
+        let mut db = apart(&d, &mut model, 3, !owed, 1);
+        if away {
+            let o = Options {
+                publish_in_background: true,
+                ..db.opts.clone()
+            };
+            drop(db);
+            db = Db::open(&d, o).unwrap();
+        }
+        db.hold_merge_start(true);
+        thin(&mut db, &mut model, &[0], 5);
+        if away {
+            crate::bytes::wait_for("a merge in flight", || db.in_flight().1);
+        } else {
+            db.with_maint(|m| m.join_seal(false)).unwrap();
+        }
+        assert_eq!(db.levels(), (3, 1), "premise: a piece, and its merge begun");
+        // A piece over the second range.
+        write(&mut db, &mut model, 100..101, 1);
+        if owed {
+            db.flush().unwrap();
+            let left = db
+                .shared
+                .seal_counts
+                .drains_owed
+                .load(AtomicOrdering::Relaxed);
+            assert_eq!(left, 1, "premise: the flush left its merge owed");
+        }
+        let rounds = replaced_by_round(&mut db, !owed);
+        assert_eq!(rounds, [0, 2], "away: {away}, owed: {owed}");
+        holds(&db, &model, "flushed");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// A flush that does not partition, and an inline store's commit, land a

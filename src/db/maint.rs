@@ -1942,6 +1942,10 @@ impl Maint {
                 }
                 decided.get_or_insert(e);
             }
+            // The table it sealed let go, as `join_compact` lets go of what a
+            // merge replaced: of a flush's, the merges behind it are still to
+            // run.
+            self.r.unpinned(|| ());
         }
         decided.map_or(Ok(()), Err)
     }
@@ -2760,7 +2764,7 @@ impl Maint {
     /// stands still never makes. A range due by its count of pieces is left
     /// as it was. `Options::merge_chains` off leaves what it left.
     pub(super) fn settle_merges(&mut self) -> Result<()> {
-        self.join_round()?;
+        self.join_compact()?;
         let waits = self.joins_waiting();
         if !self.failing.is_empty() && self.opts.compact() {
             self.settle_failed()?;
@@ -2839,21 +2843,7 @@ impl Maint {
                 self.start_compact(Some(due), false)?;
             }
         }
-        self.join_round()
-    }
-
-    /// The merges of one of a settle's rounds landed, and what they replaced
-    /// let go before the next round writes: this operation's pin given up and
-    /// taken again, as `collect` takes it past each seal it lands for the
-    /// readers. Held from the settle's start, it would keep the inputs of
-    /// every round, and the blocks of their files with them, until the settle
-    /// answered. The caller keeps nothing of the state across it, and the
-    /// writer, which waits for the answer, is in no operation
-    /// (`Db::settle_work`).
-    fn join_round(&mut self) -> Result<()> {
-        self.join_compact()?;
-        self.r.unpinned(|| ());
-        Ok(())
+        self.join_compact()
     }
 
     /// The rounds of `settle_merges`. No seal lands under a settle, so each
@@ -2869,7 +2859,7 @@ impl Maint {
         while self.range_behind(usize::MAX) {
             let held = self.l0_len();
             self.plan_merges(usize::MAX)?;
-            self.join_round()?;
+            self.join_compact()?;
             let left = self.l0_len();
             debug_assert!(left <= held, "a settle's merge left more pieces");
             // None taken: no merge of what is due was started, or none may
@@ -2890,7 +2880,7 @@ impl Maint {
     fn join_emptied(&mut self) -> Result<()> {
         let mut parts = usize::MAX;
         while self.join_ranges(false)? {
-            self.join_round()?;
+            self.join_compact()?;
             let now = self.segs().iter().filter(|s| s.level > 0).count();
             if now >= parts {
                 break;

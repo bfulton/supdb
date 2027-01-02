@@ -1513,6 +1513,9 @@ impl Reader {
                 // gone.
                 self.depth.set(by);
                 self.leave_by(by, census, true);
+                if depth & ENDED != 0 {
+                    self.long_read_gone();
+                }
             }
             return;
         }
@@ -1623,6 +1626,35 @@ impl Reader {
             self.cursor_upto.set(false);
             self.upto.set(u64::MAX);
         }
+    }
+
+    /// Whether the store has closed, or dropped (`Shared::ended`), or is about
+    /// to. Read behind an unpin with no fence between them: the last sweep of
+    /// the store's own comes its threads' joins after it says so.
+    #[inline]
+    pub(super) fn store_ended(&self) -> bool {
+        self.shared.ended.load(AtomicOrdering::Relaxed)
+    }
+
+    /// Behind the end of a read that may have stood over its store's close, a
+    /// cursor's or a long scan's. A live store's segment work looks again at what
+    /// such a read held (`sweep_quiet_lists`); a store that has ended has no
+    /// thread left to, and what the read held went with the last handle.
+    #[inline]
+    pub(super) fn long_read_gone(&self) {
+        if self.depth.get() == 0 && self.store_ended() {
+            self.sweep_behind();
+        }
+    }
+
+    /// What waits swept behind this handle's own unpin, as a snapshot's release
+    /// sweeps it (`release_and_sweep`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn sweep_behind(&self) {
+        self.shared.readers.fence_unpin();
+        sweep_waiting(&self.shared.readers, &self.shared.quiet_lists());
+        self.shared.trim_swept();
     }
 
     /// A long scan that is its handle's one operation in progress stands for

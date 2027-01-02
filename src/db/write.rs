@@ -15,8 +15,10 @@ pub(super) enum Refused {
     /// Nothing: what waits, where anything does, is a failure.
     #[default]
     Nothing,
-    /// A write's refusal is what waits.
-    Waits,
+    /// A write's refusal is what waits. `close` where the close of the run it
+    /// was behind has been refused since the last commit, for it or for a write
+    /// after it (`Db::refuse_for_close`).
+    Waits { close: bool },
     /// A write was refused behind the failure that waits, for this: the answer
     /// of a conditional write, which answers its own (`Db::cond_answer`). A
     /// plain one's is told to nobody, its batch dropped with the failure.
@@ -123,7 +125,7 @@ impl Db {
     #[cold]
     #[inline(never)]
     pub(super) fn refuse_write(&mut self, e: std::io::Error) {
-        let first = !matches!(self.refused, Refused::Waits);
+        let first = !matches!(self.refused, Refused::Waits { .. });
         if first && self.goes_past() {
             if let Some(waits) = self.pending_err.take() {
                 self.owe(waits);
@@ -131,10 +133,34 @@ impl Db {
         }
         if self.pending_err.is_none() {
             self.pending_err = Some(e);
-            self.refused = Refused::Waits;
+            self.refused = Refused::Waits { close: false };
         } else if first {
             self.refused = Refused::Behind(e);
         }
+    }
+
+    /// A write refused for `e`, which the close of its run met: the close is
+    /// asked for no more until the next commit (`close_refused`).
+    #[cold]
+    #[inline(never)]
+    fn refuse_for_close(&mut self, e: &std::io::Error) {
+        self.refuse_write(Db::not_taken(e));
+        if let Refused::Waits { close } = &mut self.refused {
+            *close = true;
+        }
+    }
+
+    /// Whether a write that a run is to be closed for is refused with no try at
+    /// the close, which asks the device for its room each time: where the device
+    /// has refused it since the last commit, and where the commit drops the batch
+    /// for what waits. Not behind another refusal in a store that takes each write
+    /// by itself (`Atomicity::Write`), a write too long for instance: that is
+    /// answered once, and of the writes behind it alone by an answer of their own.
+    #[cold]
+    #[inline(never)]
+    fn close_refused(&self) -> bool {
+        self.pending_err.is_some()
+            && (matches!(self.refused, Refused::Waits { close: true }) || !self.goes_past())
     }
 
     /// `e`, the device's refusal of what had to be on it ahead of a write, as
@@ -1961,7 +1987,10 @@ impl Db {
     /// seal (`Shared::seal_wedged`) -- leaves the run open and its batch staged, and the write that ended
     /// it is dropped and the refusal kept (`Db::lost`), so no call answers
     /// `Ok` after a write the store did not take; returns false then, and
-    /// the caller writes nothing. The first version took the run, dropped
+    /// the caller writes nothing. So it does where the store keeps what the
+    /// close met once the run was taken, the batch moved all the same: a
+    /// conditional write answers that failure, and an `Err` of one is of a write
+    /// not made. The first version took the run, dropped
     /// its writer and went on with the ordered table live, and the write
     /// that ended the run panicked in the table's order check. Any other
     /// error the wait for room meets -- the segment work's, a merge's say,
@@ -1981,6 +2010,9 @@ impl Db {
             self.refuse_write(forked::refusal());
             return false;
         }
+        if self.run_was_refused() && self.close_refused() {
+            return false;
+        }
         let fresh = match self.fresh_table() {
             Ok(t) => std::sync::Arc::new(t),
             Err(e) => {
@@ -1991,7 +2023,7 @@ impl Db {
         // And what the run's commits left in the table for a whole piece, by
         // the same rule.
         if let Err(e) = self.run_tail_out() {
-            self.refuse_write(Db::not_taken(&e));
+            self.refuse_for_close(&e);
             return false;
         }
         let mut given = None;
@@ -2002,7 +2034,7 @@ impl Db {
                     if self.lost.is_some() {
                         Db::drop_kept(e);
                     } else {
-                        self.refuse_write(Db::not_taken(&e));
+                        self.refuse_for_close(&e);
                     }
                     return false;
                 }
@@ -2067,7 +2099,7 @@ impl Db {
             self.wal.append(k, v);
         }
         self.mem_bytes += moved;
-        true
+        self.lost.is_none()
     }
 
     /// The greatest key any segment holds: the partitions' and pieces'
@@ -2335,9 +2367,7 @@ impl Db {
     /// it refused there -- and no later call answers it; the failure the store
     /// keeps, as its commits answer it; or a copy of one that waits for the
     /// next commit, which will drop the batch this write would be part of. Such
-    /// a failure stops no write of a store that takes each by itself. Where this
-    /// call is the one that meets the failure the store keeps, this writer may
-    /// read the write, which no other handle does and no commit takes.
+    /// a failure stops no write of a store that takes each by itself.
     ///
     /// A failure met on the way of a write that was made is the next commit's
     /// to answer, as one of a `put`'s is, and the answer here is `Ok(true)`.
@@ -2450,7 +2480,7 @@ impl Db {
         }
         match std::mem::take(&mut self.refused) {
             Refused::Nothing => Ok(true),
-            Refused::Waits => {
+            Refused::Waits { .. } => {
                 let refusal = self.pending_err.take();
                 Err(refusal.unwrap_or_else(|| internal("no refusal waits")))
             }
@@ -2463,9 +2493,11 @@ impl Db {
     /// whose writes are in no store an open will find, or one behind which the
     /// commit drops the batch, this write with it. One of the segment work's is
     /// taken from where it waits, to be copied and for the commit to find all
-    /// the same. Where each write stands by itself (`Atomicity::Write`) the
-    /// write is made whatever waits, and that is put back for the commit it is
-    /// for.
+    /// the same; and a stop of its queue that nobody has heard of
+    /// (`Shared::wedge`) is kept here, and answered ahead of a refusal that
+    /// waits, which stays for its commit. Where each write stands by itself
+    /// (`Atomicity::Write`) the write is made whatever waits, and that is put
+    /// back for the commit it is for.
     #[cold]
     #[inline(never)]
     fn write_if_behind(
@@ -2480,6 +2512,8 @@ impl Db {
                     let e = self.heard(e);
                     self.pending_err.get_or_insert(e);
                 }
+            } else if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
+                Db::drop_kept(self.keep_wedged());
             }
             return Err(self.waits_copy());
         }
@@ -3413,20 +3447,18 @@ impl Db {
     /// The start of a write over a run that is to be closed first, its table
     /// cut at its last commit (`cut_run_stays`) or at the size a seal takes it
     /// at (`hold_run_writes`): the run closed. What refuses the close refuses
-    /// the write, as a commit's answer (`refuse_write`), and those after it
-    /// until that commit without asking again. A failure that waits refuses it
-    /// too where the commit drops the batch for it.
+    /// the write, as a commit's answer (`refuse_for_close`), and those after it
+    /// until that commit without asking again (`close_refused`).
     #[cold]
     #[inline(never)]
     fn leave_cut_run(&mut self) -> bool {
-        let refused = matches!(self.refused, Refused::Waits);
-        if self.pending_err.is_some() && (refused || !self.goes_past()) {
+        if self.close_refused() {
             return false;
         }
         match self.close_cut_run(None) {
             Ok(()) => true,
             Err(e) => {
-                self.refuse_write(Db::not_taken(&e));
+                self.refuse_for_close(&e);
                 false
             }
         }
@@ -3515,7 +3547,7 @@ impl Db {
         {
             self.shared.no_links.store(true, AtomicOrdering::Relaxed);
         }
-        vault::room_for(&self.dir, self.run_close_writes())
+        vault::room_for(&self.dir, self.run_close_writes()?)
     }
 
     /// Room in the frozen list for the open run's table, waited for; behind a
@@ -3565,31 +3597,38 @@ impl Db {
     }
 
     /// The bytes the close of the open run writes past its records, at the
-    /// most: the index behind them, or all of the segment where that is a
-    /// file of its own, under a cipher's envelope or where the filesystem
-    /// has no links; the ordered index, whose keys are eight bytes each and
-    /// whose Bloom under two; and what the manifest's slot and the log's
-    /// header take. A store of one file lays each file it makes on a boundary.
-    pub(super) fn run_close_writes(&self) -> u64 {
+    /// most: the index behind them, and where the filesystem has no links a
+    /// copy of the whole beside it (`copy_run`); under a cipher the envelope
+    /// alone, the run's own file being one of memory; the ordered index, whose
+    /// keys are eight bytes each and whose Bloom under two; and what the
+    /// manifest's slot and the log's header take. A store of one file lays each
+    /// file it makes on a boundary.
+    ///
+    /// Of the run's commits, whatever is staged in its table behind them. One
+    /// whose first commit was refused (`run_batch_stays`) has no index to write.
+    pub(super) fn run_close_writes(&self) -> Result<u64> {
         let d = self.direct.as_ref().expect("a run is open");
         let mem = self.r.mem();
         let on_file = d.w.file_written();
-        let whole =
-            d.w.finished_len_bound(Some(&StreamKeys(mem)))
-                .unwrap_or(on_file);
-        let apart =
-            mem.after & RUN_LOGGED != 0 || self.shared.no_links.load(AtomicOrdering::Relaxed);
+        let whole = match d.w.finished_len_bound(Some(&StreamKeys(mem))) {
+            Some(whole) => whole,
+            None if d.committed == 0 => on_file,
+            None => return Err(internal("a run's writer cannot say what its close writes")),
+        };
         let file = |len| match self.opts.one_file {
             true => onefile::laid(len),
             false => len,
         };
-        let segment = if apart {
-            // Its tags are a byte to every 256 under a cipher.
+        let index = whole.saturating_sub(on_file);
+        let segment = if mem.after & RUN_LOGGED != 0 {
+            // Its tags are a byte to every 256.
             file(whole + whole / 128)
+        } else if self.shared.no_links.load(AtomicOrdering::Relaxed) {
+            index + file(whole)
         } else {
-            whole.saturating_sub(on_file)
+            index
         };
-        segment + file(16 * mem.len() as u64) + (64 << 10)
+        Ok(segment + file(16 * mem.len() as u64) + (64 << 10))
     }
 
     /// The open run's writer made again over its file, whose records are then
@@ -3634,22 +3673,21 @@ impl Db {
     pub fn rollback(&mut self) -> crate::Result<()> {
         let _op = self.op();
         let pending = self.pending_err.take();
-        let refusal = matches!(std::mem::take(&mut self.refused), Refused::Waits);
+        let refusal = matches!(std::mem::take(&mut self.refused), Refused::Waits { .. });
         let dropped = self.drop_staged();
         if pending.is_some() {
             self.answer_unsaid();
         }
+        // What waited is told before a failure the store keeps, which the next
+        // call answers, as a commit tells them (`refuse_commit`): this one has
+        // taken it from where any other would find it.
+        let told = pending.filter(|_| !refusal || self.opts.atomicity == Atomicity::Write);
         if let Some(l) = &self.lost {
-            let e = kept_copy(l);
+            let e = told.unwrap_or_else(|| kept_copy(l));
             self.pending_err = Some(kept_copy(l));
             return Err(crate::Error::from(e));
         }
-        match pending {
-            Some(e) if !refusal || self.opts.atomicity == Atomicity::Write => {
-                Err(crate::Error::from(e))
-            }
-            _ => dropped.map_err(crate::Error::from),
-        }
+        told.map_or(dropped, Err).map_err(crate::Error::from)
     }
 
     /// What is staged, dropped: the log's staging emptied

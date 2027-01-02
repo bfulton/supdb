@@ -945,10 +945,19 @@ impl Maint {
     /// Every merge in flight collected, oldest first, and the merges what
     /// a drain owed starts at the last landing (`pay_owed`) collected in
     /// turn.
+    ///
+    /// What each replaced is let go before the next is waited for, or begun:
+    /// this operation's pin given up and taken again, as `collect` takes it past
+    /// each seal it lands for the readers. Held from the start of a flush or a
+    /// settle, it would keep the inputs of every merge, and the blocks of their
+    /// files with them, until the call answered. The caller keeps nothing of the
+    /// state across it, and the writer, which waits for the answer, is in no
+    /// operation (`Db::settle_work`, `Db::flush_drain`).
     pub(super) fn join_compact(&mut self) -> Result<()> {
         loop {
             while !self.compacting.is_empty() {
                 self.join_merge(0).inspect_err(|_| self.owed_lost())?;
+                self.r.unpinned(|| ());
             }
             if !self.flush_owed {
                 return Ok(());

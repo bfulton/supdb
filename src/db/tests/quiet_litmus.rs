@@ -28,7 +28,9 @@ struct Round {
 /// the code's own orderings and nothing between: a handle's leave (a
 /// release, then a relaxed read) against a retirement's push and its
 /// sweep's read of the pins, or a snapshot's release
-/// (`Readers::unpin_snapshot`, then `RetireList::len_quiet`) against the
+/// (`Readers::unpin_snapshot`, then `RetireList::len_quiet`), or the sweep a
+/// handle makes behind another unpin (`Readers::fence_unpin` between the two,
+/// `Reader::sweep_behind`), against the
 /// push and the quiet sweep's look (`Readers::read_in_flight`).
 ///
 /// Under fenced pins (`Readers::asym`), a read's pin against the quiet
@@ -40,6 +42,7 @@ struct Round {
 enum Pair {
     Leave,
     Release,
+    Behind,
     Asym,
     AsymBare,
 }
@@ -97,15 +100,23 @@ fn rounds(n: u64, pair: Pair) -> u64 {
             r.read_done.store(i, Release);
             wait(&r.go, i);
             delay(jitter(i, 1));
-            let len = if pair == Pair::Leave {
+            let len = match pair {
                 // The leave: the unpin, and the gate after it.
-                r.rd.unpin(slot);
-                r.list.len()
-            } else {
+                Pair::Leave => {
+                    r.rd.unpin(slot);
+                    r.list.len()
+                }
+                Pair::Behind => {
+                    r.rd.unpin(slot);
+                    r.rd.fence_unpin();
+                    r.list.len_quiet()
+                }
                 // The release (`release_and_sweep`): the unpin, and the
                 // lengths read.
-                r.rd.unpin_snapshot(&r.rd.slots[slot]);
-                r.list.len_quiet()
+                _ => {
+                    r.rd.unpin_snapshot(&r.rd.slots[slot]);
+                    r.list.len_quiet()
+                }
             };
             r.saw_len.store(len as u64, Relaxed);
             r.read_done.store(i + n, Release);
@@ -271,11 +282,21 @@ fn a_fenced_reads_pin_and_a_look_without_its_barrier_can_miss_each_other() {
 /// (`the_writers_own_write_and_a_snapshots_close_never_miss_each_other`).
 #[test]
 fn a_snapshots_release_and_the_quiet_sweeps_look_never_miss_each_other() {
+    never_missed(Pair::Release, "release");
+}
+
+/// The same of the sweep a handle makes behind an unpin that is no snapshot's.
+#[test]
+fn a_sweep_behind_an_unpin_and_the_quiet_sweeps_look_never_miss_each_other() {
+    never_missed(Pair::Behind, "behind");
+}
+
+fn never_missed(pair: Pair, name: &str) {
     let _alone = litmus::alone();
-    let missed = rounds(ROUNDS, Pair::Release);
-    litmus::line(&format!("quiet release: {ROUNDS} rounds, {missed} missed"));
+    let missed = rounds(ROUNDS, pair);
+    litmus::line(&format!("quiet {name}: {ROUNDS} rounds, {missed} missed"));
     if !cfg!(supdb_emulated) {
-        assert_eq!(missed, 0, "a release and a look that missed each other");
+        assert_eq!(missed, 0, "an unpin and a look that missed each other");
     }
 }
 

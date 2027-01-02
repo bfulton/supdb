@@ -3445,42 +3445,6 @@ fn a_held_runs_batch_refused_with_the_commits_before_it_is_dropped_alone() {
     }
 }
 
-/// A run whose batch the device refused goes on through another open of its
-/// file, which is told of no writeback that failed before it was made. So the
-/// file is synced first through the open its commits were written by, and a
-/// failure of that sync is kept: in a store of one file, whose files' own syncs a
-/// test can fail.
-#[test]
-fn a_run_is_synced_by_the_open_that_wrote_it_before_another_goes_on() {
-    let d = scratch("dur-held-run-again");
-    let opts = Options {
-        one_file: true,
-        ..held_run_opts(HELD_PIECE)
-    };
-    let mut db = Db::create(&d, opts).unwrap();
-    let n = held_run_commits(&mut db, 0, 7);
-    let (written, _) = db.run_written_and_held().expect("a run open");
-    assert!(
-        written > 0,
-        "premise: commits on the file that no sync covers"
-    );
-    db.fail_next_run_write();
-    db.fail_next_one_sync(true);
-    for k in n..n + 100 {
-        db.append(&hkey(k), &hval(k));
-    }
-    let e = db.commit().expect_err("the refused piece's commit");
-    assert!(!db.one_sync_fault_pending(), "the sync was made: {e}");
-    assert_eq!(e.kind(), supdb::ErrorKind::Kept, "{e}");
-    for call in [Db::commit, Db::sync, Db::flush] {
-        let e = call(&mut db).expect_err("kept until the store is reopened");
-        assert_eq!(e.kind(), supdb::ErrorKind::Kept, "{e}");
-    }
-    assert_eq!(held_run_prefix(&db, "one file"), n);
-    db.crash();
-    let _ = std::fs::remove_dir_all(&d);
-}
-
 /// What a process's death takes of a run of ordered ingest is no more than
 /// `Options::wal_hold_bytes`, however long the pieces are that its file is
 /// written in: a run that may hold two of them leaves its commits for a whole

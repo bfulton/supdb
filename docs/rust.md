@@ -429,10 +429,10 @@ answers is `Io`, with `raw_os_error()` 28 (`ENOSPC`), or `Kept`:
   order, the next write needs room for the index of those already committed too,
   and for the whole segment of them under a cipher, or where the filesystem has
   no hard links. Under `Atomicity::Write`, which has no batch, the writes stand,
-  and the next call that finds room writes them. Where such writes come to
-  `Options::seal_bytes`, or a write ends the ordered load they are of, no write
-  is taken until there is room, and the next call says so: `a write was not
-  taken`, and then the device's error.
+  and the next call that finds room writes them. Until there is room, a write
+  that would end the ordered load they are of is not taken, while one that goes
+  on with it is; and once they have come to `Options::seal_bytes` none is. The
+  next call says so: `a write was not taken`, and then the device's error.
 - **A seal's segment, or a manifest slot.** The store keeps the failure. Every
   commit, `sync`, `flush`, `settle` and `close` after it answers `Kept`, and
   freeing space changes nothing until the store is dropped and opened again.
@@ -467,7 +467,7 @@ One read is older. A read made inside another read's callback, or through a
 handle while one of its cursors stands, is part of that read or cursor and sees
 the state it began with, unless the callback has changed the handle's isolation
 since or taken a snapshot. Under `Atomicity::Write` the live table of that state
-goes on taking writes, which such a read sees, and a write through the handle
+goes on taking writes, which such a read may see, and a write through the handle
 itself moves its reads to the store as it is. A thread that keeps a cursor and
 wants the latest state reads through a second handle (`Db::reader`).
 
