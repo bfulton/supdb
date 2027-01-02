@@ -1,5 +1,6 @@
 use super::{
-    close_to_writes, own_write_begins, write_is_out, write_reads_closed, Readers, RetireList,
+    close_to_writes, fence_and_sweep, own_write_begins, write_is_out, write_reads_closed, Readers,
+    RetireList,
 };
 use crate::litmus;
 use crate::sync::AtomicBool;
@@ -29,9 +30,9 @@ struct Round {
 /// release, then a relaxed read) against a retirement's push and its
 /// sweep's read of the pins, or a snapshot's release
 /// (`Readers::unpin_snapshot`, then `RetireList::len_quiet`), or the sweep a
-/// handle makes behind another unpin (`Readers::fence_unpin` between the two,
-/// `Reader::sweep_behind`), against the
-/// push and the quiet sweep's look (`Readers::read_in_flight`).
+/// handle makes behind another unpin, by the function the engine makes it with
+/// (`fence_and_sweep`), against the push and the quiet sweep's look
+/// (`Readers::read_in_flight`).
 ///
 /// Under fenced pins (`Readers::asym`), a read's pin against the quiet
 /// sweep's look (`sweep_quiet_lists`): the pin, a plain store, and then
@@ -106,10 +107,13 @@ fn rounds(n: u64, pair: Pair) -> u64 {
                     r.rd.unpin(slot);
                     r.list.len()
                 }
+                // The unpin, and the handle's own sweep: how many were
+                // taken out of the list is read on the other side, where
+                // the round's item is left.
                 Pair::Behind => {
                     r.rd.unpin(slot);
-                    r.rd.fence_unpin();
-                    r.list.len_quiet()
+                    fence_and_sweep(&r.rd, &[&r.list]);
+                    0
                 }
                 // The release (`release_and_sweep`): the unpin, and the
                 // lengths read.
@@ -148,6 +152,10 @@ fn rounds(n: u64, pair: Pair) -> u64 {
                 // The look read no pin while the read read the list
                 // empty: the loop sleeps on what the read holds.
                 !pinned && t.saw_len.load(Relaxed) == 0
+            } else if pair == Pair::Behind {
+                // The look left the item to the handle's sweep, which left
+                // it too.
+                pinned && t.list.len() > 0
             } else {
                 pinned && t.saw_len.load(Relaxed) == 0
             };

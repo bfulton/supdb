@@ -581,11 +581,13 @@ fn a_long_scan_alone(name: &str, opts: Options) {
 #[test]
 fn a_scan_of_no_limit_ends_its_pin_whatever_it_reads() {
     use ReadAdvice::{Adaptive, Normal, Prefetch, Random};
-    for read_advice in [Adaptive, Normal, Random, Prefetch] {
+    let advised = [Adaptive, Normal, Random, Prefetch];
+    let stores = advised.map(|a| batch_stores().into_iter().map(move |s| (a, s)));
+    for (read_advice, (store, base)) in stores.into_iter().flatten() {
         for sealed in [true, false] {
             let opts = Options {
                 read_advice,
-                ..inline()
+                ..base.clone()
             };
             let (d, mut db) = fixture("scan-advised", opts);
             for i in 0..4000u32 {
@@ -596,7 +598,7 @@ fn a_scan_of_no_limit_ends_its_pin_whatever_it_reads() {
                 db.flush().unwrap();
                 db.shared.await_owed_landing();
             }
-            let what = format!("{read_advice:?}, sealed {sealed}");
+            let what = format!("{store}, {read_advice:?}, sealed {sealed}");
             let r = db.reader().unwrap();
             {
                 let _op = r.entered();
@@ -2186,6 +2188,64 @@ fn a_dropped_store_leaves_nothing_behind_the_read_that_kept_it() {
             drop(r);
         }
         assert_eq!(waits_now(), [0; 5], "{reads}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Nor behind a long scan that moved its handle, which took the end its pin had
+/// away, whichever move it was; nor behind one begun under `Isolation::Dirty`,
+/// whose pin has none.
+#[test]
+fn a_dropped_store_leaves_nothing_behind_a_long_scan_that_moved_its_handle() {
+    for by in [
+        "dirty",
+        "a snapshot let go",
+        "a snapshot",
+        "a write",
+        "none",
+    ] {
+        let opts = match by {
+            "a write" => each_write(),
+            _ => inline(),
+        };
+        let (dir, mut db) = fixture("ends-dropped-moved", opts);
+        let sh = db.shared.clone();
+        fill(&mut db, 1);
+        let r = db.reader().unwrap();
+        if by == "none" {
+            r.set_isolation(Isolation::Dirty);
+        }
+        let db = std::cell::RefCell::new(Some(db));
+        r.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {
+            let Some(mut db) = db.borrow_mut().take() else {
+                return;
+            };
+            let ended = r.upto.get() != u64::MAX;
+            assert_eq!(ended, by != "none", "{by}: premise: a long scan's end");
+            match by {
+                "dirty" => r.set_isolation(Isolation::Dirty),
+                "a snapshot" => r.snapshot(),
+                "a snapshot let go" => {
+                    r.snapshot();
+                    r.release();
+                }
+                "a write" => {
+                    let _ = r.put(b"k", b"v").unwrap();
+                }
+                _ => {}
+            }
+            fill(&mut db, 2);
+            assert!(waits(&sh)[0] > 0, "{by}: premise: a state waits");
+            drop(db);
+        })
+        .unwrap();
+        // Its own state is the snapshot's to keep, and no other.
+        let left = sh.quiet_lists().map(|l| l.len_quiet());
+        assert_eq!(left[0], usize::from(by == "a snapshot"), "{by}: {left:?}");
+        r.release();
+        let left = sh.quiet_lists().map(|l| l.len_quiet());
+        assert_eq!(left, [0; 5], "{by}");
+        drop(r);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

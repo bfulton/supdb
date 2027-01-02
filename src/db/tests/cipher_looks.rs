@@ -2979,6 +2979,11 @@ struct CountsWalk<'a, 'w> {
     steps: u64,
     /// The looks made with the handle's pin ended by a long scan's.
     ended: std::cell::Cell<u64>,
+    /// Whether the last call begun on the handle at rest, with no cursor of it
+    /// standing either, began under `Isolation::Dirty`, where a long scan gives
+    /// its pin no end; and the looks made with such a scan in progress.
+    dirty: bool,
+    dirty_scans: std::cell::Cell<u64>,
 }
 
 impl CountsWalk<'_, '_> {
@@ -3007,8 +3012,16 @@ impl CountsWalk<'_, '_> {
         }
         let ended = r.depth.get() & ENDED != 0;
         let a_scans = (IN_PLACE..u64::MAX).contains(&r.upto.get());
-        assert_eq!(ended, a_scans, "{at}: a long scan's end and its mark");
-        self.ended.set(self.ended.get() + u64::from(ended));
+        let dirty = ended && self.dirty && r.slot.is_some();
+        assert_eq!(
+            ended,
+            a_scans || dirty,
+            "{at}: a long scan's end and its mark"
+        );
+        assert!(!(a_scans && dirty), "{at}: an end under `Isolation::Dirty`");
+        self.ended.set(self.ended.get() + u64::from(a_scans));
+        self.dirty_scans
+            .set(self.dirty_scans.get() + u64::from(dirty));
         if r.depth_plain() == 0 {
             assert_eq!(r.depth.get(), 0, "{at}: a mark left");
             assert!(
@@ -3082,6 +3095,9 @@ impl CountsWalk<'_, '_> {
     /// `f`, a call whose callback may end in the walk's own panic.
     fn caught(&mut self, f: impl FnOnce(&mut Self)) {
         let calls = self.lent.len();
+        if self.r.depth_plain() == 0 {
+            self.dirty = self.r.isolation_now() == Isolation::Dirty;
+        }
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
         if let Err(e) = ran {
             if !e.is::<u8>() {
@@ -3204,7 +3220,7 @@ fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
             .unwrap_or(d)
     };
     let (from, to) = (env("WALK_FROM", 0), env("WALK_TO", 40));
-    let (mut steps, mut ended) = (0, 0);
+    let (mut steps, mut ended, mut dirty) = (0, 0, 0);
     for seed in from..to {
         let mut db = store_of_keys(&format!("walk-{seed}"), 3000);
         db.commit().unwrap();
@@ -3228,6 +3244,8 @@ fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
             snap: None,
             steps: 0,
             ended: std::cell::Cell::new(0),
+            dirty: false,
+            dirty_scans: std::cell::Cell::new(0),
         };
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             for _ in 0..400 {
@@ -3243,9 +3261,11 @@ fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
         }
         steps += w.steps;
         ended += w.ended.get();
+        dirty += w.dirty_scans.get();
     }
     assert!(steps > 400 * (to - from), "premise: steps inside callbacks");
     assert!(ended > 0, "premise: a step under a long scan's end");
+    assert!(dirty > 0, "premise: a step in a long scan that began dirty");
 }
 
 /// A block's state asked while a cursor of the handle is at rest is a read

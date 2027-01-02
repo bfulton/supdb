@@ -2530,12 +2530,13 @@ pub(super) const MOVED: u32 = 1 << 30;
 /// (`Reader::enter_marked`, `Reader::leave_marked`).
 pub(super) const RESTED: u32 = 1 << 29;
 
-/// The bit `Reader::depth` carries while the handle's pin has the end a
-/// long scan gave it (`Reader::scan_ends`): as `MOVED`, so that the
+/// The bit `Reader::depth` carries while a long scan of a caller's handle is
+/// in progress (`Reader::scan_ends`), whose pin has the end the scan gave it
+/// but under `Isolation::Dirty`, where it has none: as `MOVED`, so that the
 /// outermost operation's end, however it comes, finds the end to take away
-/// (`Reader::leave_marked`), and a scan that gives none pays nothing for
-/// it. Below the other marks: a nested start has nothing to look at under
-/// this one alone (`Reader::enter_by`).
+/// and a closed store's lists to sweep (`Reader::leave_marked`), and a scan
+/// of a few keys pays nothing for it. Below the other marks: a nested start
+/// has nothing to look at under this one alone (`Reader::enter_by`).
 pub(super) const ENDED: u32 = 1 << 28;
 
 /// The bits `Reader::depth` carries beside the depth.

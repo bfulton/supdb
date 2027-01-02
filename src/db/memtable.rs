@@ -5987,9 +5987,10 @@ impl Readers {
     }
 
     /// Between an unpin that is no snapshot's (`unpin_at`) and a look at the
-    /// lists' lengths by whoever gave the pin up (`Reader::sweep_behind`): the
+    /// lists' lengths by whoever gave the pin up (`fence_and_sweep`): the
     /// fence that makes of the two the half of a pair that `unpin_snapshot` and
-    /// that look are. Held by `quiet_litmus` as that is.
+    /// that look are. Held by `quiet_litmus`, which runs the two as the engine
+    /// does.
     pub(super) fn fence_unpin(&self) {
         crate::sync::fence(AtomicOrdering::SeqCst);
     }
@@ -9098,8 +9099,9 @@ impl MemTable {
         let done = self
             .chain_write_locked(st, l, rd, &c, v, w)
             .unwrap_or(false);
-        // A write as long as the compare gives the turn up itself.
-        if compared > LEAN_COPY && shared_chunk_len(w) <= LEAN_COPY {
+        // A write as long as the compare gives the turn up itself, where it
+        // is made.
+        if compared > LEAN_COPY && !(done && shared_chunk_len(w) > LEAN_COPY) {
             self.give_way_asked(c.lock);
         }
         match done {

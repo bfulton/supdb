@@ -1556,7 +1556,8 @@ impl Reader {
         // As it stood before this end, less the bit.
         self.depth.set(by);
         let Some(to) = self.moved.take() else {
-            return self.leave_by(by, census, true);
+            self.leave_by(by, census, true);
+            return self.long_read_gone();
         };
         // The move taken: what was asked is the handle's own until the
         // arms below make the move so.
@@ -1585,6 +1586,10 @@ impl Reader {
                 self.leave_by(by, census, true);
             }
         }
+        // The move took the end of a long scan away, or of a cursor whose
+        // call this was, and left the pin holding all that was replaced from
+        // there on.
+        self.long_read_gone();
     }
 
     /// A cursor made (`cursor`): one more of the operations in progress
@@ -1665,8 +1670,7 @@ impl Reader {
     #[cold]
     #[inline(never)]
     pub(super) fn sweep_behind(&self) {
-        self.shared.readers.fence_unpin();
-        sweep_waiting(&self.shared.readers, &self.shared.quiet_lists());
+        fence_and_sweep(&self.shared.readers, &self.shared.quiet_lists());
         self.shared.trim_swept();
     }
 
@@ -1674,10 +1678,13 @@ impl Reader {
     /// as long as its keys and its caller's callback take, over the state it
     /// began at, as a cursor does: the handle's pin is given an end as a
     /// cursor's is (`cursor_ends`), and where a cursor's is given none
-    /// neither is a scan's. Nor is the store's own, which reads under
-    /// `Isolation::Dirty`. `depth` says so from here (`ENDED`), and the end
-    /// goes with the handle's last operation, a cursor the callback made
-    /// and kept among them (`leave_marked`).
+    /// neither is a scan's. `depth` says from here that a long scan is in
+    /// progress (`ENDED`), and the end goes with the handle's last operation, a
+    /// cursor the callback made and kept among them (`leave_marked`). Under
+    /// `Isolation::Dirty` it says so with no end to take away, for what the
+    /// scan's own end does over a store that has closed (`long_read_gone`);
+    /// of the store's own handle, whose sweeps are the store's, it says
+    /// nothing.
     ///
     /// The scan walks the published forms where they lie, and its caller's
     /// callback runs with one in hand, so its end holds the forms beside what
@@ -1697,13 +1704,15 @@ impl Reader {
     pub(super) fn scan_ends(&self) {
         // The depth with its marks, so of a handle nobody has moved; and a
         // call's, not a cursor's at its next page.
-        if self.depth.get() == 1
+        if self.slot.is_some()
+            && self.depth.get() == 1
             && self.cursors.get() == 0
             && self.upto.get() == u64::MAX
-            && self.isolation_now() != Isolation::Dirty
         {
-            let rd = &self.shared.readers;
-            self.upto.set(rd.close_holding(self.own(), IN_PLACE));
+            if self.isolation_now() != Isolation::Dirty {
+                let rd = &self.shared.readers;
+                self.upto.set(rd.close_holding(self.own(), IN_PLACE));
+            }
             self.depth.set(self.depth.get() | ENDED);
         }
     }

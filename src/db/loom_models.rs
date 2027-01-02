@@ -819,39 +819,42 @@ fn a_stripe_reader_past_its_tries_copies_under_a_hold() {
     assert!(held > 0, "premise: an order in which the reader held it");
 }
 
-/// A reader's hold of a stripe against a second reader, beside a writer: the
+/// A reader's hold of a stripe between two writes, beside a second reader: the
 /// second keeps a copy begun and ended beside that hold, under which nothing is
-/// written, and throws away one the writer came into once the hold was given
-/// back.
+/// written, whole as the write before the hold left it; and throws away one the
+/// write behind the hold came into. One thread writes and holds: two that wait
+/// for a third's hold can wait by turns for as long as the model looks.
 #[test]
 fn a_stripe_reader_keeps_a_copy_made_beside_another_readers_hold() {
     use std::sync::atomic::AtomicUsize;
     static KEPT: AtomicUsize = AtomicUsize::new(0);
     static CAME: AtomicUsize = AtomicUsize::new(0);
-    model(2, || {
+    model(3, || {
         let s = stripe();
-        let (a, b) = (s.clone(), s.clone());
-        let holder = loom::thread::spawn(move || a.copy_again(&a.lock, 0));
+        let r = s.clone();
         let second = loom::thread::spawn(move || {
             let looked = Looked {
-                lock: &b.lock,
+                lock: &r.lock,
                 begun: Default::default(),
                 ended: Default::default(),
             };
-            let (pair, made) = b.copy_again(&looked, 1);
+            let (pair, made) = r.copy_again(&looked, 1);
             (pair, made, looked.begun.get(), looked.ended.get())
         });
         s.rewrite(1);
-        let (held, _) = holder.join().unwrap();
+        let (held, _) = s.copy_again(&s.lock, 0);
+        s.rewrite(2);
         let (pair, made, begun, ended) = second.join().unwrap();
         for (lo, hi) in [held, pair] {
             assert_eq!(lo, hi, "a kept copy that a write overlapped");
         }
-        assert_eq!(s.lock.load(Acquire), LOCK_STEP, "the one write's word");
+        assert_eq!(s.lock.load(Acquire), 2 * LOCK_STEP, "each write's word");
         let counted = |n: &AtomicUsize, met: bool| {
             n.fetch_add(usize::from(met), std::sync::atomic::Ordering::Relaxed)
         };
-        counted(&KEPT, made == 1 && begun && ended);
+        let kept = made == 1 && begun && ended;
+        assert!(!kept || pair == (1, 1), "a copy short of the last write");
+        counted(&KEPT, kept);
         counted(&CAME, made == 2 && begun);
     });
     let count = |n: &AtomicUsize| n.load(std::sync::atomic::Ordering::Relaxed);

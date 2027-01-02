@@ -2447,6 +2447,15 @@ pub(super) fn release_and_sweep(rd: &Readers, s: &Slot, lists: &[&dyn QuietList]
     sweep_waiting(rd, lists);
 }
 
+/// What waits swept by a handle behind an unpin of its own that is no
+/// snapshot's, and so no more than a release store (`Reader::sweep_behind`):
+/// the fence that makes of the two the half of a pair a snapshot's release is,
+/// and the look.
+pub(super) fn fence_and_sweep(rd: &Readers, lists: &[&dyn QuietList]) {
+    rd.fence_unpin();
+    sweep_waiting(rd, lists);
+}
+
 /// A snapshot taken inside an operation, at that operation's end
 /// (`Reader::snapshot_ends`): its slot moved to what the snapshot holds
 /// alone, and what waited for the operation's pin past that swept, as a
