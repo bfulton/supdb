@@ -15,15 +15,15 @@ PLAN = {
  '03': (A, 'limit-1gib-3m-durable limit-1gib-3m-others limit-1.25gib-3m-durable limit-1.25gib-3m-others '
            'limit-1gib-3m-durable-ids limit-1gib-3m-others-ids limit-1.25gib-3m-durable-ids limit-1.25gib-3m-others-ids long-mix100s-A'),
  '01': (A, 'memory-to-1m-durable memory-to-1m-others'),
- '02': (A, 'memory-to-1m-durable-ids memory-to-1m-others-ids'),
+ '12': (A, 'memory-to-1m-durable-ids memory-to-1m-others-ids'),
+ '15': (A, 'long-moves'),
  '13': (C, 'memory-3m-durable'),
  '14': (C, 'memory-3m-durable-ids'),
  '09': (C, 'memory-3m-others long-mix100s-A-quarter'),
- '12': (C, 'memory-3m-others-ids long-mix100s-E-quarter'),
- '15': (D, 'held-out long-mix100s-E long-ycsb1-A-quarter'),
- '16': (D, 'long-moves'),
+ '02': (C, 'memory-3m-others-ids long-mix100s-E-quarter'),
+ '05': (C, 'long-updates-uniform long-updates-uniform-quarter'),
+ '16': (D, 'held-out long-mix100s-E long-ycsb1-A-quarter'),
  '07': (E, 'first-version long-ycsb1-A'),
- '05': (E, 'long-updates-uniform long-updates-uniform-quarter'),
 }
 if len(sys.argv) == 3:
     nn, sha = sys.argv[1:]

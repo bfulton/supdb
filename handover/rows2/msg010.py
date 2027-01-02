@@ -48,11 +48,10 @@ print(f"""{nn}: the release's engine beside {name}, the part "{part}", about two
    /tmp/last/multi.py  {h(multi)}
    /tmp/last/run.sh    {h(run)}
 3. Then, and stop and tell me if a step fails:
-   cd /home/user/supdb && git fetch origin claude/clever-euler-xj90tz claude/final2-row-16 tag v0.1.0 15b5e3a3991de59cc7c42262ead0d9e74b1e9f5c && git switch --detach {sha}
+   cd /home/user/supdb && git fetch origin claude/clever-euler-xj90tz tag v0.1.0 15b5e3a3991de59cc7c42262ead0d9e74b1e9f5c && git switch --detach {sha}
    sh scripts/deps.sh     (ends with "all deps ready")
    git worktree add --detach /tmp/last/tree {sha}
-   git show origin/claude/final2-row-16:handover-010/pair010.patch > /tmp/last/pair010.patch
-   cd /tmp/last/tree && git apply /tmp/last/pair010.patch && python3 /tmp/last/multi.py{" " + MAIN if main else ""}
+   cd /tmp/last/tree && git apply /home/user/supdb/handover/patches/pair010.patch && python3 /tmp/last/multi.py{" " + MAIN if main else ""}
    cp -rn /home/user/supdb/bench/vendor/faster/. bench/vendor/faster/ ; cp -rn /home/user/supdb/bench/vendor/v0-engine/. bench/vendor/v0-engine/ ; mkdir -p bench/vendor/v0 && cp -rn /home/user/supdb/bench/vendor/v0/. bench/vendor/v0/
    cd bench && CARGO_TARGET_DIR=/home/user/supdb/bench/target cargo build --release --bin bench     (in the background, up to half an hour)
    cp /home/user/supdb/bench/target/release/bench /tmp/last/bench
