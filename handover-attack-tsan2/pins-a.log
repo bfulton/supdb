@@ -1,0 +1,11 @@
+
+running 1 test
+test a_walk_goes_on_past_what_the_writer_replaces ... plain: 96 long scans, 12915 takes of published forms, 258000 keys by cursors kept, 10239 commits, 2040 flushes
+budget: 102 long scans, 6036 takes of published forms, 276000 keys by cursors kept, 10634 commits, 2118 flushes
+stride: 54 long scans, 7498 takes of published forms, 114000 keys by cursors kept, 7748 commits, 1534 flushes
+cipher: 42 long scans, 4224 takes of published forms, 84000 keys by cursors kept, 5791 commits, 1163 flushes
+write: 120 long scans, 0 takes of published forms, 312000 keys by cursors kept, 11854 commits, 2371 flushes
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 1888.88s
+
