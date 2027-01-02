@@ -1597,10 +1597,14 @@ scan_at_probe::scans
 +commit_durable: supdb::db::AlignedWriter::stream_hash 0.0324 adds
 +merge: supdb::db::AlignedWriter::stream_hash 0.0152
 # A commit counts what it wrote toward the point reads that came before it
-# (`PointsNear`), sixteen instructions, and holds a run's bytes for whole pieces
-# where the policy lets it (`Options::held_runs_whole`), eight to eleven.
-+load_durable,load_buffered,commit_durable,commit_buffered: supdb::db::Db::note_read_mode 0.0161
+# (`PointsNear`), the writer's own apart from the handles', seventeen
+# instructions, and holds a run's bytes for whole pieces where the policy lets it
+# (`Options::held_runs_whole`), eight to eleven. It asks for a run that a refused
+# commit held (`Db::held_run_closed`), one.
++load_durable,load_buffered,commit_durable,commit_buffered: supdb::db::Db::note_read_mode 0.0171
 +land: supdb::db::Db::note_read_mode 0.0013
++land_many: supdb::db::Db::note_read_mode 0.0028
++commit_durable: supdb::db::Db::commit 0.0011 adds
 +load_durable,commit_durable: supdb::db::Db::commit_direct 0.0114 adds
 +load_buffered,commit_buffered: supdb::db::Db::commit_direct 0.011 adds
 +commit_durable: supdb::db::AlignedWriter::landed 0.0058 adds
@@ -1611,14 +1615,14 @@ scan_at_probe::scans
 # system answers that the thread has more than one processor: one ask a table.
 +land: supdb::bytes::processors 0.0047
 +land: supdb::db::Db::fresh_table 0.0009 adds
-+land: supdb::db::Db::commit 0.001 adds
++land: supdb::db::Db::commit 0.0021 adds
 +land: supdb::db::MemTable::index_ahead 0.0063
 # A table whose index filled is given the next one by a walk of the old one's
 # slots in their order (`Index::fill_from`): more instructions than a probe a
 # record, and a third of the time, since each slot is written beside the last.
 # The words of an index and the marks beside them are one allocation (`Slots`).
 +work: supdb::db::MemTable::rebuild_index 1.37
-+land_many: supdb::db::MemTable::rebuild_index 3.88
++land_many: supdb::db::MemTable::rebuild_index 4.05
 +land: supdb::db::Slots::new 0.0135
 +land_many: supdb::db::Slots::new 0.0385
 +land: supdb::db::MemTable::new_with 0.0009 adds
@@ -1628,9 +1632,13 @@ scan_at_probe::scans
 # read that has no run.
 +work: supdb::db::Reader::read_placed 1.334 adds
 # The compiler's layout of functions whose source is as it was: two moves of a
-# register a scan, seven instructions a landing and three of the allocator's.
+# register a scan, seven instructions a landing, three of the allocator's, 1.8% of
+# the blocks an overlay asks for ahead and five a memory table's stream.
 +scan_z,scan_long_z,scan_s,scan_long_s: supdb_bench::engines::supdb_range 2.01
 +land_many: supdb::db::Maint::promote_ranges 0.128
++land: supdb::db::BuildCtx::prefetch_overlay 0.125
++land_many: supdb::db::BuildCtx::prefetch_overlay 0.249
++load_durable,commit_durable: supdb::db::MemTable::recycle_stream 0.0264
 +land_many: alloc::raw_vec::RawVecInner::finish_grow 0.062 adds
 # A read that shows writes as they are made begins in a function of its own
 # (`Reader::enter_dirty`), so that `Reader::enter` counts 26 fewer: with the
@@ -1639,13 +1647,62 @@ scan_at_probe::scans
 +shared_read,shared_read_mixed,shared_update,shared_update_mixed,shared_rmw,shared_rmw_resized,shared_rmw_appended,shared_read_scanned: supdb::db::Reader::enter_dirty 31.01
 +shared_read,shared_read_mixed: shared_copy::reads 1.01
 +shared_read_scanned: shared_copy::reads_scanned 1.01
-# A handle's rewrite asks the arena for its block where it stands, so that
+# A handle's write asks the arena for its block where it stands, so that
 # `ByteArena::chunk` counts 58 fewer, and 21 where the key's chain was appended
-# to: a rewrite counts 21 fewer in all, and 21 more over an appended chain, whose
-# records carry the word the marks are asked by (`HeadWord`).
-+shared_rmw_resized: supdb::db::Reader::rmw 20.14 adds
+# to. A rewrite asks the marks of the table's index before it reads the table, and
+# one the table refuses says that it asks for another. In all a put counts 50
+# fewer and a rewrite 46, 20 where the value's length changes, and 23 more over an
+# appended chain, whose records carry the word the marks are asked by
+# (`HeadWord`). These stand on what the bounds above give `write_shared` and
+# `rmw`.
++shared_update_mixed: supdb::db::Reader::write_shared 0.59
++shared_rmw: supdb::db::Reader::rmw 0.99 adds
++shared_rmw_resized: supdb::db::Reader::rmw 20.16 adds
 +shared_rmw_resized: supdb::db::MemTable::rec_entry 4.01
-+shared_rmw_resized: supdb::db::TableLocal::retire 0.08
-+shared_rmw_appended: supdb::db::Reader::rmw 16.34
++shared_rmw_resized: supdb::db::TableLocal::retire 2.13
++shared_rmw_resized: supdb::db::ByteArena::block 0.664
++shared_rmw_resized,shared_rmw_appended: supdb::db::ByteArena::claim_stride 0.104
++shared_rmw_appended: supdb::db::Reader::rmw 19.6
 +shared_rmw_appended: supdb::db::MemTable::rec_entry 2.54
 +shared_rmw_appended: supdb::db::ByteArena::block 8.83
+# A read by a handle that has scanned asks for the block by a call, and counts 12
+# more in all: in line there it stood in every read's way.
++shared_read_scanned: supdb::db::ByteArena::block 23.99
+# A long scan asks whether its pin is to end where it began, so that nothing
+# published behind it is kept for it.
++scan_long,scan_long_z,scan_long_s: supdb::db::Reader::scan_ends 7.01
++scan_long,scan_long_z,scan_long_s: supdb::db::Reader::advise_scan 6.01 adds
+# The length a segment will have is known where the source holds as many keys as
+# the writer was told of or more.
++load_buffered: supdb::db::SegmentWriter::finished_len_bound 0.0185
+# What a seal or a merge replaced is let go of as it lands, in place of at the
+# next commit: the writer's operation ended and begun again about it, with the
+# walk of the pins and the sweep that come with an end.
++land: supdb::db::Maint::join_compact 0.0021
++land: supdb::db::Maint::join_seal 0.0025 adds
++land: supdb::db::Db::op_begin 0.0019 adds
++land: supdb::db::WriterOp::drop 0.0027
++land: supdb::db::Readers::pins_walk 0.0012 adds
++land: supdb::db::Readers::walk_pins_at 0.0758 adds
++land: supdb::db::RetireList::sweep_taking 0.0082 adds
++land_many: supdb::db::Maint::join_compact 0.0044
++land_many: supdb::db::Maint::join_seal 0.0049 adds
++land_many: supdb::db::Db::op_begin 0.0043 adds
++land_many: supdb::db::WriterOp::drop 0.0059
++land_many: supdb::db::Readers::walk_pins_at 0.152 adds
++land_many: supdb::db::RetireList::sweep_taking 0.0163 adds
+# A landing asks ahead of each walk of its pieces' bounds whether anyone is left
+# to read them (`Maint::bounds_unread`), and tells what a walk waited for the
+# device in the records it read (`RecordWaits`). What `Reader::make_table` held in
+# line stands by itself, and it counts five fewer. A landing counts 31 fewer in
+# all, and three more over many partitions, 0.03%.
++land: supdb::db::BuildCtx::table_bounds 0.0235 adds
++land: supdb::db::RecordWaits::over 0.0017
++land: core::iter::adapters::filter::Filter::next (over the engine) 0.0013
++land_many: supdb::db::BuildCtx::table_bounds 4.29 adds
++land_many: supdb::db::RecordWaits::over 1.26
++land_many: supdb::db::Maint::rank_before_publish 1.04 adds
++land_many: supdb::db::Reader::layout_of_seg 0.821
++land_many: supdb::db::Reader::make_table_kept_up 0.345
++land_many: alloc::vec::Vec::from_iter (over the engine) 1.49
++land_many: core::iter::adapters::filter::Filter::next (over the engine) 0.079
