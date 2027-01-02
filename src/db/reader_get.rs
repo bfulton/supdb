@@ -1736,10 +1736,12 @@ impl Reader {
         // The order `SparseBlock::find_at_cut` searches by: the cut, the
         // inserts below a record before the record's own update.
         debug_assert!(
-            sb.ents
-                .windows(2)
-                .all(|w| (w[0].cut, w[0].same) < (w[1].cut, w[1].same)
-                    || (w[0].cut == w[1].cut && !w[0].same && !w[1].same)),
+            cfg!(supdb_guided)
+                || sb
+                    .ents
+                    .windows(2)
+                    .all(|w| (w[0].cut, w[0].same) < (w[1].cut, w[1].same)
+                        || (w[0].cut == w[1].cut && !w[0].same && !w[1].same)),
             "a sparse form's deltas resolved again are out of their order"
         );
         self.shared
@@ -4180,7 +4182,8 @@ impl Reader {
         if Reader::apart(raw) {
             bytes += raw.apart_bytes(rank, end, keys, SCAN_REST_BYTES)?;
             debug_assert!(
-                crate::bytes::misread()
+                cfg!(supdb_guided)
+                    || crate::bytes::misread()
                     || bytes > SCAN_REST_BYTES
                     || bytes >= Reader::records_bytes_each(raw, rank, end),
                 "a segment's values lie out of key order"

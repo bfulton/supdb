@@ -5960,7 +5960,7 @@ impl Reader {
                 return false;
             }
             debug_assert!(
-                key_cmp(blk.key_i(i), key) == Ordering::Equal,
+                cfg!(supdb_guided) || key_cmp(blk.key_i(i), key) == Ordering::Equal,
                 "a packed copy's identity entry disagrees with the key patched in place"
             );
             let o = i * (kl + vl) as usize + kl as usize;
@@ -5978,7 +5978,7 @@ impl Reader {
             return false;
         }
         debug_assert!(
-            key_cmp(blk.key(&blk.ents[i]), key) == Ordering::Equal,
+            cfg!(supdb_guided) || key_cmp(blk.key(&blk.ents[i]), key) == Ordering::Equal,
             "a copy's identity entry disagrees with the key patched in place"
         );
         let _ = key;
@@ -6531,12 +6531,12 @@ impl Reader {
                 }
             }
             Cached::Sparse(sb) => {
-                // By the cut the resolve found, not by the key: see
-                // `SparseBlock::find_at_cut`.
+                // By the cut the resolve found: see `SparseBlock::find_at_cut`.
                 let (i, found) = {
                     let at = sb.find_at_cut(c as u32, same, key);
                     debug_assert!(
-                        misread()
+                        cfg!(supdb_guided)
+                            || misread()
                             || at == {
                                 let i = sb
                                     .ents

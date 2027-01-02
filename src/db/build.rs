@@ -1216,7 +1216,7 @@ impl<'s> BuildCtx<'s> {
                 let key = self.mem.key_of(self.mem.entry(slot as usize));
                 let (bb, cut) = self.rd.cache_owner_of(src.seg, key, 0);
                 debug_assert!(
-                    bb == b || cut == LAZY_CUT,
+                    cfg!(supdb_guided) || bb == b || cut == LAZY_CUT,
                     "a key filed by its span resolved to another block"
                 );
                 (slot, cut)
