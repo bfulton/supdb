@@ -1,0 +1,46 @@
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded cfg-if v1.0.5
+  Downloaded find-msvc-tools v0.1.15
+  Downloaded cc v1.11.2
+   Compiling libc v0.2.189
+   Compiling shlex v2.0.1
+   Compiling find-msvc-tools v0.1.15
+   Compiling cfg-if v1.0.5
+   Compiling untrusted v0.9.0
+   Compiling cc v1.11.2
+   Compiling lz4_flex v0.11.7
+   Compiling ring v0.17.14
+   Compiling getrandom v0.2.17
+   Compiling memmap2 v0.9.11
+   Compiling supdb v0.2.0 (/tmp/faults/tree)
+warning: for loop over an `Option`. This is more readably written as an `if let` statement
+    --> src/db/db_seams.rs:3228:22
+     |
+3228 |             for e in shared.take_maint_err() {
+     |                      ^^^^^^^^^^^^^^^^^^^^^^^
+     |
+     = note: `#[warn(for_loops_over_fallibles)]` on by default
+help: to check pattern in a loop use `while let`
+     |
+3228 -             for e in shared.take_maint_err() {
+3228 +             while let Some(e) = shared.take_maint_err() {
+     |
+help: consider using `if let` to clear intent
+     |
+3228 -             for e in shared.take_maint_err() {
+3228 +             if let Some(e) = shared.take_maint_err() {
+     |
+
+warning: `supdb` (lib) generated 1 warning
+warning: `supdb` (lib test) generated 1 warning (1 duplicate)
+    Finished `checked` profile [optimized + debuginfo] target(s) in 13m 11s
+  Executable unittests src/lib.rs (target/checked/build/supdb/683426cb38dc8c97/out/supdb-683426cb38dc8c97)
+  Executable tests/db.rs (target/checked/build/supdb/e2f140a8975e9cc1/out/db-e2f140a8975e9cc1)
+  Executable tests/durable.rs (target/checked/build/supdb/c812dde13608e193/out/durable-c812dde13608e193)
+  Executable tests/lock.rs (target/checked/build/supdb/8843a53b85580328/out/lock-8843a53b85580328)
+  Executable tests/maps.rs (target/checked/build/supdb/ac6d7bcabb02269f/out/maps-ac6d7bcabb02269f)
+  Executable tests/ords_behind.rs (target/checked/build/supdb/08fe36e67bb12721/out/ords_behind-08fe36e67bb12721)
+  Executable tests/power.rs (target/checked/build/supdb/ddfe13984239c0fc/out/power-ddfe13984239c0fc)
+  Executable tests/share.rs (target/checked/build/supdb/91f4a7f42e1868b7/out/share-91f4a7f42e1868b7)
+  Executable tests/zpages.rs (target/checked/build/supdb/8e8471e2d8ae8b3e/out/zpages-8e8471e2d8ae8b3e)
