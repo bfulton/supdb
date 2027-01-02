@@ -8,8 +8,8 @@ on section 4.
 1. START
 
 - The branch stands on main at 15b5e3a3991de59cc7c42262ead0d9e74b1e9f5c, which is green (run 52420158440, 70 of 70
-  jobs), with about a hundred signed commits of its own. It has no open request. Nothing is uncommitted and nothing
-  is running.
+  jobs), with about a hundred signed commits of its own. It has no open request. Nothing is uncommitted, and nothing
+  is running but the hosted run of section 4, item 1.
 - In a fresh container: git fetch --tags origin, with --unshallow where git rev-parse --is-shallow-repository says true,
   since older commits and the tag v0.1.0 are needed. Then sh scripts/deps.sh, and wait for "all deps ready".
 - handover/ on the branch holds this note, the scripts, the reviewers' answers and programs, and the draft of the
@@ -72,7 +72,9 @@ rows; lists (cited); and one unit test, forms_carried_to_the_next_state_wait_wit
 
 4. LEFT, IN ORDER
 
-1.  A hosted full run over the branch, which runs everything listed above as not checked:
+1.  A hosted full run over the branch, which runs everything listed above as not checked. One is going, 53246865330,
+    started on January 1 at 11:15 PM US Eastern at d193a1438; the commits after that change this folder alone. Read it
+    before starting another, which is:
       gh api -X POST repos/bfulton/supdb/actions/workflows/main.yml/dispatches -f ref=claude/determined-curie-j7q6l7
     Expect red: suite on its three machines (nine tests of bench/src/readme.rs wait for the new rows) and lists (cited).
     perf goes red for one bad machine in about two of five whole runs. Do not run it again until it passes: give the
