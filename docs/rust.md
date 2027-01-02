@@ -69,7 +69,8 @@ were appended in.
 
 Under `Atomicity::Batch`, the default, a write is staged until the next commit.
 `sync`, `flush`, `seal`, `close` and `checkpoint` each commit what is staged
-before they do anything else. `rollback` drops it, and so do a `commit` that
+before they do anything else, but for a `checkpoint` refused for its path or for
+the store's encryption. `rollback` drops it, and so do a `commit` that
 answers `Err`, a transaction refused for a size, a `Db` dropped without `close`,
 and a crash. `settle` leaves it staged.
 
@@ -141,8 +142,9 @@ These are the promises of `Atomicity::Batch`, the default. Under
   cannot be put back are kept: from then on every commit, `sync`, `flush`,
   `settle` and `close` answers `ErrorKind::Kept`, with the failure's own words
   in it, until the store is reopened, a commit before anything of its batch
-  reaches the log. Reads go on, and the reopen replays every log no manifest
-  covers. The first open once a failing device is well may answer the device's
+  reaches the log. A write refused before the failure and not told of yet is
+  told of first, by the next commit, `sync` or `flush`, once. Reads go on, and
+  the reopen replays every log no manifest covers. The first open once a failing device is well may answer the device's
   error once more, which the system tells late; the open after it goes on.
 - `Options::sync` says when a commit is durable. `Always`, the default, has
   synced it when the call returns. `EveryN(n)` syncs once in `n` commits, so
@@ -280,10 +282,10 @@ is to be called there: it may wait for a thread the child does not have, and
 under a cipher every read through an inherited handle is refused
 (`ErrorKind::Refused`), since the memory the plaintext is in is the parent's
 too. The child ends with `exec` or `_exit`. To open a store in the child,
-close every store the parent has open before the fork: a store's own threads
-may otherwise hold a lock as the process forks, and the child waits for it. A
-child made by the `clone` system call directly, past the C library, is not
-seen, and is not to touch the store at all.
+close every store the parent has open, and drop its handles, before the fork: a
+store's own threads may otherwise hold a lock as the process forks, and the
+child waits for it. A child made by the `clone` system call directly, past the C
+library, is not seen, and is not to touch the store at all.
 
 ### Who can read a store's files
 
@@ -431,11 +433,14 @@ answers is `Io`, with `raw_os_error()` 28 (`ENOSPC`), or `Kept`:
   no hard links. Under `Atomicity::Write`, which has no batch, the writes stand,
   and the next call that finds room writes them. Until there is room, a write
   that would end the ordered load they are of is not taken, while one that goes
-  on with it is; and once they have come to `Options::seal_bytes` none is. The
-  next call says so: `a write was not taken`, and then the device's error.
+  on with it is; and once they have come to the size a table is sealed at
+  (`Options::seal_bytes`, or a tenth of the store) none is. The next call says
+  so, `a write was not taken` and then the device's error, and until one has, no
+  such write is tried again.
 - **A seal's segment, or a manifest slot.** The store keeps the failure. Every
-  commit, `sync`, `flush`, `settle` and `close` after it answers `Kept`, and
-  freeing space changes nothing until the store is dropped and opened again.
+  commit, `sync`, `flush`, `settle` and `close` after it answers `Kept`, once a
+  write refused before it has been told of, and freeing space changes nothing
+  until the store is dropped and opened again.
   Reads go on. The open replays the log, so every commit that was durable is
   there.
 - **A merge's output.** No commit fails, and the merge is made again later. A
@@ -445,8 +450,8 @@ A commit can also answer a failure that came before it: any other failure of
 the store's own thread, such as a damaged segment met by a merge, is answered
 once by the next commit, which commits nothing. Stage its batch again, but not
 under `Atomicity::Write`, where its writes stand and an `append` made again is a
-second value. A `close` that meets one goes on, and answers it once every commit
-is durable. A second one, met by the same step of the close, ends it. Where it met
+second value. A `close` that meets one goes on, commits what is staged, and
+answers it once every commit is durable. A second one, met by the same step of the close, ends it. Where it met
 several its answer tells of each.
 
 ## Readers on other threads
@@ -517,8 +522,8 @@ answer for their own. A `put`, an `append` or a `delete` of the `Db`'s that the
 store did not take, for its size, for want of memory or [for want of room on the
 device](#when-the-disk-is-full), is told once, by the next `commit`, `rollback`,
 `sync`, `flush` or `close`, which tells of the first alone where there were more.
-An `Err` of one of those drops no write the store took, and a failure that waits
-to be told stops no write made after it.
+An `Err` of one of those drops no write the store took, and while a failure waits
+to be told the writes after it are made, where nothing refuses them too.
 
 A scan or a cursor there reads each key as it was at a moment of its own, and
 the moments of two keys may come in either order. What a scan has handed over, a

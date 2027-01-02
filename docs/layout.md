@@ -123,7 +123,7 @@ A number in a name of a log, a spare, a run or a `cov-` range is zero-padded as 
 | `direct-<id>.tmp` | `direct-{id:08}.tmp` | A run of ordered ingest (section 7). An empty file of this name is the next run's spare. | directory |
 | `cov-<a>-<b>` | `cov-{a:016}-{b:016}` | A run that an open took holds the sequences `[a, b)`. Its bytes are in section 7.7. | directory |
 | `seal-<id>.tmp`, `compact-<id>.tmp` | `{id:08}` | A segment before its rename, or an open's copy of a run whose file has another name (section 7.6). The open removes it. | extent |
-| `seal-held.tmp`, `x-held.tmp` | literal | An open's copy of a file whose pages the kernel keeps, before its rename, or the zeros a store asks the device for room with, removed again; the second under a cipher. The open removes it. | directory |
+| `seal-held.tmp`, `x-held.tmp` | literal | An open's copy of a file whose pages the kernel keeps, before its rename, or the filler a store asks the device for room with, bytes that do not compress, removed again; the second under a cipher. The open removes it. | directory |
 | `<name>.tmp` | any name above | A file before its rename. The open removes it. | as the name |
 | `zpg-dead-<n>.zpg` | `zpg-dead-{n:08}.zpg` | A retired form file awaiting removal. | extent |
 | `dir-lost` | literal | Marks a failed directory sync. Empty, and in the clear under a cipher too. | directory |

@@ -223,7 +223,7 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   scans run at three quarters of their rate while the records are read back.
   Done when scans count toward it, and that pass reads level, with the point
   reads after it no slower.
-- **A rewrite with no read before it keeps the scans' copies.** Without a sync a
+- **A rewrite in memory with no read before it keeps the scans' copies.** Without a sync a
   full rewrite of three million keys takes 4.3 to 4.5 s while the copies scans
   read are kept current, and 1.1 to 1.3 s where the store gives them up, as it
   does once point reads came first (`Db::unscanned_look`). Made again, they
@@ -292,10 +292,11 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   10000000 --bound 1073741824 --keys ids --ops-div 11 --reps 1` at `6755bf0a7`).
   The forms a scan reads are given up during the rewrite, where its writes
   outrun the thread that keeps them current (`Db::ask_abandon`) or where waiting
-  for them has cost the writer and the point reads more than making them again
-  would (`Db::unscanned_look`), and the scans after it make them again. At ten
-  million the merges the rewrite left are read beside it as well. Done when it
-  is ahead of LMDB in every round of three under both, at both sizes.
+  for them has cost the writer, the point reads and the landings more than making
+  them again would (`Db::unscanned_look`), and the scans after it make them
+  again. At ten million the merges the rewrite left are read beside it as well.
+  Done when it is ahead of LMDB in every round of three under both, at both
+  sizes.
 - **Keys of several values, and keys with gaps.** Keys of eight values (`multi`)
   read at 1.4x to 2.1x of `lmdb-nordahead` at ten million keys under both
   bounds, in one sitting of single reps (`bench ab --arms supdb,lmdb-nordahead
@@ -659,7 +660,7 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   `SyncPolicy::Explicit`, read by a probe in one sitting. The first commit after nearly every such scan
   waits for the upkeep thread's pass to end so as to take the upkeep back
   (`Upkeep::wait_ns`), and no balance is charged with that wait: `Unscanned`
-  counts the commits' holds and the reads' faults. Charged with it, the
+  counts the commits' holds, and the reads' and the landings' faults. Charged with it, the
   store under `Explicit` regained a part of it and the one under
   `EveryN` that scans itself lost more, since the forms stood down were
   built again for the next scan. Done when the suite has the shape as a
@@ -713,6 +714,15 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   bound.** The writer waits in one `fdatasync` for a seal's writeback in some
   passes of a store of ten million keys. Done when its rate is resolved and
   the change that brought it named, or it is shown to be the host's.
+- **A landing's boundary keys read from the raw file.** A landing reads the key
+  a block begins at from its partition's raw file (`raw_key_into`), though the
+  compact form serves that partition's reads and the store has dropped the raw
+  file's pages from memory: a read of the device for a key it may hold in the
+  form. The scans' copies are given up for those waits (`Db::unscanned_look`),
+  which cures the merges' delay and not the reads, and not under
+  `Upkeep::Inline`, where nobody looks at what the landings waited. Done when a
+  landing over a partition its form serves reads no page of the raw file
+  (`Reader::raw_touches`).
 - **A burst of one percent under a bound.** At three million consecutive numbers
   under 1 GiB a synced rewrite of one percent of the keys takes about a third
   longer than it did in 0.1.0, and over random ids about an eighth. The commit

@@ -1024,6 +1024,43 @@ is near (`Options::scan_cache_copies_fit`).
   supdb --bottom 3000000 --top 3000000 --reps 1 --passes load,lag,beside`, at
   `2e3f4535d` and `15b5e3a39` by turns, medians of seven each.
 
+### Copies a rewrite keeps
+
+The copies of the blocks scans walked are kept current while the store is
+written over, and under a memory limit they have the records' place. A landing
+then waits for the device on their account: it places each block's bounds in the
+piece that lands by the keys' heads, and where the key a block begins at was
+written again the heads tie and the key is read from its record (*Block
+boundaries placed by the ordered index's heads*). A full rewrite of three million
+random ids read some fifty thousand of them, on the one thread every landing goes
+through. The merges fell behind, and the scans after the rewrite read the pieces
+they had not come to. What the landings wait for those records now counts against
+the copies as what the reads wait for theirs does, and the store gives the copies
+up once the two come to what making every copy again would take
+(`Db::unscanned_look`).
+
+| Keys | Limit, GiB | Counted | Stores | Kept the copies | Slow scans | Full rewrite, s | 3,000 scans after, s |
+|---|---|---|---|---|---|---|---|
+| random ids | 1 | yes | 192 | 7 | 0 | 3.85 | 0.163 |
+| random ids | 1 | no | 192 | 101 | 60 | 4.46 | 0.368 |
+| random ids | 1.25 | yes | 40 | 8 | 0 | 3.81 | 0.155 |
+| random ids | 1.25 | no | 40 | 7 | 0 | 3.71 | 0.161 |
+| consecutive numbers | 1 | yes | 180 | 178 | 1 | 4.97 | 0.102 |
+| consecutive numbers | 1 | no | 180 | 177 | 0 | 4.99 | 0.101 |
+| consecutive numbers | 1.25 | yes | 40 | 38 | 0 | 4.58 | 0.103 |
+| consecutive numbers | 1.25 | no | 40 | 38 | 0 | 4.57 | 0.103 |
+
+Means. Scans are slow where each reads three pages or more from the device. The
+bursts of one and ten percent before the rewrite, and the scans after them, are
+level. `bench ab --arms supdb,supdb --size 3000000 --keys ids --bound 1073741824
+--ops-div 10 --reps 1 --passes lag`, without `--keys ids` for the consecutive
+numbers, at `9b51af65`, the two by turns in one program
+(`handover/look/look3.patch`, `look.sh`, at `28e3aca5`): on six machines for
+random ids under 1 GiB, on two for consecutive numbers there, and on one under
+1.25. At ten million keys, five runs of each, the copies go as the rewrite
+begins, by the writer's lead (*The upkeep pass gives up its forms when asked*),
+counted or not, and the two are level.
+
 ### Heads held in memory for partitions left raw
 
 A partition left to the raw form has its ordered index's heads copied into the

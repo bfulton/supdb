@@ -74,8 +74,8 @@ the open, and refuses a newer one by its version.
   was in the store.
 - Once a seal, a write of the manifest or a sync of the store's files has
   failed, as on a full disk, every later `commit`, `sync`, `flush`, `settle` and
-  `close` answers `ErrorKind::Kept` until the store is opened again; reads go
-  on. After a seal that failed, 0.1.0 answered one `commit` and every `flush`
+  `close` answers `ErrorKind::Kept` until the store is opened again, but for one
+  that first tells of a write refused before; reads go on. After a seal that failed, 0.1.0 answered one `commit` and every `flush`
   and `settle` with the failure, and took the other commits into its log.
 - Where a `commit` syncs, no other handle, but one under `Isolation::Dirty`,
   reads its batch until the sync has returned. 0.1.0 showed it before, and went
@@ -141,7 +141,10 @@ the open, and refuses a newer one by its version.
   records are read back from disk. Where memory holds both nothing changes.
 - A store that is read by key and then written over with no scan between gives
   up the copies of its records that scans read, once keeping them current has
-  cost more than making them again would. Without a sync, where 0.1.0 kept them, a
+  cost more than making them again would. Under a memory limit the cost takes in
+  what the merges behind the writes wait for records the copies keep out of
+  memory, and the copies can go there with no read by key before the writes, and
+  beside scans. Without a sync, where 0.1.0 kept them, a
   rewrite of millions of keys is several times faster for it, and the first
   scans after it are slower, as they make the copies again; the two together
   take less time. A store of a hundred thousand keys does both as fast as it
@@ -371,6 +374,9 @@ the open, and refuses a newer one by its version.
   zeroes.
 - A `flush` that fails leaves `SyncPolicy::EveryN(n)`'s count of unsynced commits as
   it stood. It began the count anew, so a power cut could take nearly twice `n`.
+- A `Db::checkpoint` that was made answers `Ok`. Where a background merge failed
+  meanwhile, 0.1.0 answered that failure with the checkpoint standing; the next
+  `commit` tells it.
 - `Db::close` past a failure that is answered once, such as a write refused for its
   size or a merge that met damage, flushes the store all the same and answers the
   failure at its end. It returned at once, and under `SyncPolicy::EveryN` and

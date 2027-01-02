@@ -486,11 +486,11 @@ compare-and-swap.
 Memory is reclaimed by epochs. A reader pins before each operation, recording
 the epoch in its own slot. A publisher bumps the epoch, and frees what it
 replaced once no reader pinned before the bump reaches it. Neither waits for the
-other: a pin holds memory alone. Outside `Isolation::Dirty`, a snapshot's, a
-cursor's and a long scan's hold nothing published after them, but for a bounded
-part of the block cache the scan walks, until their own handle writes or changes
-its isolation. Only a cipher's cache waits for readers, before freeing plaintext
-it lent.
+other: a pin holds memory alone. Outside `Isolation::Dirty` and another call of
+their handle's, a snapshot's, a cursor's and a long scan's hold nothing published
+after them but a bounded part of the block cache, until that handle writes or
+changes its isolation. Only a cipher's cache waits for readers, before freeing
+plaintext it lent.
 
 The pin and the publisher's sweep are each a store and then a load of the other
 side's word, the store-buffering shape, ordered by sequentially consistent
@@ -505,8 +505,8 @@ check segments at an open. Under a cipher one more evicts plaintext.
 
 The writer lends the block cache's upkeep: one atomic word says who holds it,
 and the writer takes no lock that thread holds. Its forms go to handles that
-scan, given up where writer, point reads and landings waited for them longer,
-less what scans used, than a rebuild takes.
+scan, given up once the waits for them, less what scans used, pass a rebuild's
+price.
 
 ## Crashes
 
@@ -541,12 +541,12 @@ once, so a second would answer `Ok` over bytes the device never took. A
 failed sync, a seal that fails, and a write that cannot be put back are kept
 (`Db::lost`), never retried: no manifest is written after them, and every later
 commit, `sync`, `flush`, `settle` and `close` answers the first failure until a
-reopen. Reads go on.
+reopen, past one word of a write refused before. Reads go on.
 
-Two things are still synced after it, neither resting on the sync that failed:
-the directory, once a file whose name that sync may have lost has a second name
+Two things are still synced after it, neither resting on that sync: the
+directory, once a file whose name it may have lost has a second name
 (a [guard](glossary.md#tables-and-seals)); and a manifest slot written before,
-whose segments were all durable by then.
+whose segments were all durable.
 
 One case is given up for speed: damage among the last sync's commits before a
 crash reads as a torn tail, since nothing durable names them
