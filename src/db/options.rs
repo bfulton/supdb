@@ -1761,8 +1761,8 @@ pub struct Options {
     /// is close enough (`Options::upkeep_pace_syncs_bp`). One that does not
     /// sync files its writes itself where a scan came since
     /// the last commit, and a batch of 256 writes or more whenever scans are
-    /// near, except under `SyncPolicy::Explicit`, whose large batches the
-    /// thread files.
+    /// near, except under `SyncPolicy::Explicit` and `SyncPolicy::Unlogged`,
+    /// whose large batches the thread files.
     pub upkeep: Upkeep,
     /// The upkeep thread stays alert after work: for `UPKEEP_ALERT` after
     /// its last pass or hand-over it parks for at most `UPKEEP_ALERT_POLL_US`
@@ -1806,7 +1806,7 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub upkeep_inline_bursts: bool,
-    /// Under the held log (`SyncPolicy::Explicit`), a burst's batches --
+    /// Under `SyncPolicy::Explicit` and `SyncPolicy::Unlogged`, a burst's batches --
     /// the commits `upkeep_inline_bursts` would file themselves -- are
     /// lent to the upkeep thread and never filed by the commit or waited
     /// for: the writer runs at its own rate, the thread files behind it
@@ -1827,24 +1827,27 @@ pub struct Options {
     /// the arm.
     #[doc(hidden)]
     pub held_bursts_lend: bool,
-    /// Under the held log (`SyncPolicy::Explicit`), and under no log
-    /// (`SyncPolicy::Unlogged`), a run of ordered ingest
-    /// writes its file in whole pieces of `HELD_RUN_PIECE`: a commit's
+    /// Under `SyncPolicy::Explicit` and `SyncPolicy::Unlogged`, a run of
+    /// ordered ingest writes its file in whole pieces of `HELD_RUN_PIECE`, or
+    /// of what `SegmentOptions::write_piece` asks for: a commit's
     /// records stay in the run's table until their piece is whole, as its
     /// frames would stay in the log, and what is left of a piece goes to the
     /// file at a `sync`, where the run closes and where the store is dropped.
     /// The run's helper writes the pieces, so no commit waits for one, unless
-    /// `wal_hold_bytes` of them wait for it; one it is refused the writer
-    /// makes. The page cache keeps a file in pages the size of the writes that made
+    /// more than `wal_hold_bytes` would be left to it; one it is refused the
+    /// writer makes. What the device refuses the writer stays in the table, for
+    /// the next call that needs it on the file to write (`Db::run_tail_out`).
+    /// The page cache keeps a file in pages the size of the writes that made
     /// it, so a run written a commit at a time is read through pages of 4 KiB
     /// and one written so through pages of 2 MiB, a table entry each, which a
     /// point read of a store larger than the processor's own tables pays for
-    /// twice (`docs/measurements.md`, "Beside FASTER in memory"). Not a run
-    /// under a cipher, whose file is one of memory until it closes, nor one
-    /// in a store of one file, nor where the process has one processor or the
-    /// options ask for no helper (`SegmentOptions::sync_ahead`). Off:
-    /// every commit written as it returns, as under `EveryN`;
-    /// `supdb-heldrunout` is the arm.
+    /// twice (`docs/measurements.md`, "Beside FASTER in memory"). A store of
+    /// one file writes its runs so too, each a file of the directory's
+    /// (`one_file`). Not a run under a cipher, whose file is one of memory
+    /// until it closes, nor one where the process has one processor, the
+    /// options ask for no helper (`SegmentOptions::sync_ahead`) or
+    /// `wal_hold_bytes` is less than two of its pieces. Off: every commit
+    /// written as it returns, as under `EveryN`; `supdb-heldrunout` is the arm.
     #[doc(hidden)]
     pub held_runs_whole: bool,
     /// A syncing commit's batch of a burst lent and paced, within this
@@ -2307,8 +2310,9 @@ pub struct Options {
     /// are written composes the index again at its next open, and a segment
     /// merged away before has none written. A failed write, sync or rename
     /// is kept as a seal's is (`SyncPolicy`); of a merge's index and one an
-    /// open composed a failed sync alone, any other leaving it in memory
-    /// for the segment's life and the next open to compose it.
+    /// open composed a failed sync alone. Any other leaves it in memory for
+    /// the segment's life and the next open to compose it, and so does a
+    /// write there is no room for, whoever made the index.
     ///
     /// Up to 16 MiB of them stand in memory, less where the store is near
     /// its memory's limit; one past that is written at its landing. So is
@@ -2789,11 +2793,16 @@ pub struct Options {
     /// are dropped first and never written, so a store whose seals keep
     /// up with its writes reaches the cap in a burst alone.
     ///
-    /// There and under `SyncPolicy::Unlogged`, the most bytes of a run of
-    /// ordered ingest that its commits leave waiting for the thread that
-    /// writes its file, two mebibytes at a time; a commit past them waits for
-    /// that thread. At less than four mebibytes, and on one processor, each
-    /// commit writes its own. Nothing under the other policies.
+    /// Under it and `SyncPolicy::Unlogged` a run of ordered ingest keeps its
+    /// commits in memory until a piece of them is whole
+    /// (`SegmentOptions::write_piece`), and this is the most of them that wait
+    /// to be written: a commit past it waits for the thread that writes them.
+    /// At less than two pieces, or than 4 MiB where a piece is shorter than
+    /// two, a run keeps none, and writes each commit as it returns. It is no
+    /// bound on what a process's death takes, which is at most every commit
+    /// since the last `sync`: a run that began behind frames the log still
+    /// holds goes with them, and what it had written too. Nothing under the
+    /// other policies.
     pub wal_hold_bytes: usize,
     /// How many of the controller's builds ahead run at once
     /// (`zpages_land_pct`): the second in a slot of its own beside the

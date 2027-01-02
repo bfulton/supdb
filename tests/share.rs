@@ -793,14 +793,15 @@ fn a_run_of_ordered_ingest_closes_for_a_handle_that_asks() {
 }
 
 /// A handle asks, and the run's file refuses the write made since the last
-/// commit as the look closes the run: the call that looked -- a commit, or a
-/// claim of a handle that writes -- answers it, every commit after it answers
-/// the failure as it is kept, and the write, which was seen as it was made,
-/// stays seen. With a commit in the run before it and with none, where the
-/// run's first write is the one that fails. Each commit on its file as it
-/// returns (`Options::held_runs_whole` off).
+/// commit as the look closes the run: nothing is taken back, since the write
+/// was seen as it was made. The commit that looked, a claim's too, goes on with
+/// it in the run and answers `Ok`, and the next one the refusal, once. Then the
+/// run closes for the handle, and the store reopens with every write.
+/// With a commit in the run before it and with none, where the run's first
+/// write is the one that fails. Each commit on its file as it returns
+/// (`Options::held_runs_whole` off).
 #[test]
-fn a_write_the_run_refuses_at_the_look_is_that_commits_error_and_stays() {
+fn a_write_the_run_refuses_at_the_look_is_the_next_commits_error_and_stays() {
     let _w = Watchdog::arm("the refused write's test waited a minute");
     for (before, claim) in [(true, false), (false, false), (true, true)] {
         let what = format!("a commit before: {before}, a claim: {claim}");
@@ -822,17 +823,26 @@ fn a_write_the_run_refuses_at_the_look_is_that_commits_error_and_stays() {
             db.commit()
         };
         assert!(!db.fail_no_run_write(), "{what}: the write was failed");
-        assert!(got.is_err(), "{what}: Ok over a write it could not lay");
+        got.unwrap_or_else(|e| panic!("{what}: the commit that looked: {e}"));
         let first: &[Vec<u8>] = if before { &[b"a".to_vec()] } else { &[] };
-        for _ in 0..2 {
-            // Seen as they were made, and dropped by nothing.
-            assert_eq!(db.seal_waits().batches_dropped, was, "{what}");
-            assert_eq!(values(&db, &key(0)), first, "{what}");
-            assert_eq!(values(&db, &key(1)), [b"x".to_vec()], "{what}");
-            assert_eq!(handle_values(&r, &key(1)), [b"x".to_vec()], "{what}");
-            db.commit().expect_err("the kept failure");
-        }
+        let holds = |db: &Db, at: &str| {
+            assert_eq!(values(db, &key(0)), first, "{what}, {at}");
+            assert_eq!(values(db, &key(1)), [b"x".to_vec()], "{what}, {at}");
+        };
+        holds(&db, "refused");
+        assert_eq!(handle_values(&r, &key(1)), [b"x".to_vec()], "{what}");
+        let e = db.commit().expect_err("the refused write");
+        assert_ne!(e.kind(), supdb::ErrorKind::Kept, "{what}: {e}");
+        assert_eq!(db.seal_waits().batches_dropped, was, "{what}");
+        write(&mut db, || r.put(b"handle", b"v"));
+        assert!(db.live_shared(), "{what}: a later look closed it");
+        holds(&db, "written beside");
         drop(r);
+        db.sync().unwrap();
+        db.crash();
+        let db = Db::open(&d, each_written()).unwrap();
+        holds(&db, "reopened");
+        assert_eq!(values(&db, b"handle"), [b"v".to_vec()], "{what}");
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -887,52 +897,40 @@ fn a_held_runs_tail_refused_at_the_look_is_the_next_commits_error() {
 }
 
 /// A handle asks, and the look's close of the run meets a failure the store
-/// keeps, once the batch written behind it is in the run and once not: the
-/// batch it committed is committed, which the commit answers, and the one
-/// whose write was refused is answered as refused, seen all the same. The
-/// calls after it answer what is kept.
+/// keeps, once the batch written behind it is in the run: the batch it
+/// committed is committed, which the commit answers, and the calls after it
+/// answer what is kept.
 #[test]
 fn a_batch_the_look_commits_is_answered_ok_beside_a_failure_the_store_keeps() {
     let _w = Watchdog::arm("the committed batch's test waited a minute");
-    for committed in [true, false] {
-        let d = common::scratch("look-commits");
-        let mut db = Db::create(&d, each_written()).unwrap();
-        db.append(&key(0), b"a");
-        db.commit().unwrap();
-        assert!(db.run_attends().is_some(), "premise: a run is open");
-        let r = db.reader().unwrap();
-        assert!(!r.put(b"handle", b"v").unwrap(), "premise: refused");
-        db.append(&key(1), b"x");
-        let was = db.seal_waits().batches_dropped;
-        // The run's file gone from its name: its close is lost, and so is
-        // the cut that takes a refused batch out of it.
-        for e in std::fs::read_dir(&d).unwrap() {
-            let p = e.unwrap().path();
-            if p.to_string_lossy().contains("direct") {
-                std::fs::remove_file(p).unwrap();
-            }
+    let d = common::scratch("look-commits");
+    let mut db = Db::create(&d, each_written()).unwrap();
+    db.append(&key(0), b"a");
+    db.commit().unwrap();
+    assert!(db.run_attends().is_some(), "premise: a run is open");
+    let r = db.reader().unwrap();
+    assert!(!r.put(b"handle", b"v").unwrap(), "premise: refused");
+    db.append(&key(1), b"x");
+    let was = db.seal_waits().batches_dropped;
+    // The run's file gone from its name: its close is lost.
+    for e in std::fs::read_dir(&d).unwrap() {
+        let p = e.unwrap().path();
+        if p.to_string_lossy().contains("direct") {
+            std::fs::remove_file(p).unwrap();
         }
-        if !committed {
-            db.fail_next_run_write();
-        }
-        let got = db.commit();
-        assert_eq!(got.is_ok(), committed, "{got:?}");
-        assert_eq!(db.seal_waits().batches_dropped, was, "{committed}");
-        assert_eq!(
-            values(&db, &key(1)),
-            [b"x".to_vec()],
-            "committed {committed}"
-        );
-        for _ in 0..2 {
-            db.append(&key(2), b"y");
-            db.commit().expect_err("the kept failure");
-        }
-        // Seen as they were made, for all that no commit answers them.
-        assert_eq!(values(&db, &key(2)), [b"y".to_vec(), b"y".to_vec()]);
-        drop(r);
-        drop(db);
-        let _ = std::fs::remove_dir_all(&d);
     }
+    db.commit().expect("the batch is committed in the run");
+    assert_eq!(db.seal_waits().batches_dropped, was);
+    assert_eq!(values(&db, &key(1)), [b"x".to_vec()]);
+    for _ in 0..2 {
+        db.append(&key(2), b"y");
+        db.commit().expect_err("the kept failure");
+    }
+    // Seen as they were made, for all that no commit answers them.
+    assert_eq!(values(&db, &key(2)), [b"y".to_vec(), b"y".to_vec()]);
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A store that commits batches (`Atomicity::Batch`, the default) refuses a

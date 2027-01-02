@@ -58,7 +58,8 @@ pub(super) struct AlignedWriter {
     pub(super) ahead: u64,
     /// Bytes the thread waits for the writeback of at a time, for a run
     /// whose table gives its blocks up behind them (`RUN_BACK`): its thread
-    /// starts at two of these, and is handed the hashing at `ahead` as any is.
+    /// starts at two of these, or where it writes the run's pieces (`behind`)
+    /// for the first of them, and is handed the hashing at `ahead` as any is.
     /// Zero for no such waits, as from the finish on (`end_waits`).
     pub(super) back: u64,
     /// The pool the run's table takes its blocks from, for a run that gives
@@ -304,9 +305,10 @@ impl AlignedWriter {
     /// short of a whole piece all the same now under every policy that
     /// promises anything of it (`SegmentWriter::write_out`,
     /// `Db::commit_direct`): held for the piece, up to a megabyte of
-    /// acknowledged commits went with a killed process. Under the held log,
-    /// which promises nothing of a commit until a sync, it is held for the
-    /// piece (`Options::held_runs_whole`).
+    /// acknowledged commits went with a killed process. Under those that
+    /// promise nothing of a commit until a sync (`SyncPolicy::Explicit`,
+    /// `SyncPolicy::Unlogged`) it is held for the piece
+    /// (`Options::held_runs_whole`).
     pub(super) fn stream_hash(&mut self, from: usize, to: usize) -> std::io::Result<u32> {
         if !self.buf.is_empty() {
             // The file's head, ahead of the stream's first byte.
@@ -429,7 +431,7 @@ impl AlignedWriter {
     #[inline(never)]
     fn left_behind(&mut self, all: bool) -> bool {
         let end = self.written + self.stream_held() as u64;
-        let whole = end / self.piece * self.piece;
+        let whole = self.whole_to();
         let alone = all || self.fault & !RUN_FAULT_WB >= RUN_FAULT_WRITE;
         if self.helper.is_none() && !alone && whole > self.written {
             // The first piece: the thread that writes it. What it cannot be
@@ -454,6 +456,12 @@ impl AlignedWriter {
         };
         self.take_in(least);
         !alone && self.behind > 0
+    }
+
+    /// Where the last write piece the stream completes ends in the file, or the
+    /// boundary before `written` where it holds no whole one.
+    fn whole_to(&self) -> u64 {
+        (self.written + self.stream_held() as u64) / self.piece * self.piece
     }
 
     /// What the helper wrote is the file's, and no longer held: `least` of the
@@ -649,8 +657,8 @@ impl AlignedWriter {
 
     /// The device started on `len` bytes just written at `at`, for the sync
     /// that follows to be shorter. By the writer of a run whose commits wait
-    /// for no sync only ahead of its helper's start (`landed`), which starts
-    /// what it waits for: a commit would wait here wherever the device has
+    /// for no sync only ahead of its helper's first wait (`helped_from`), which
+    /// starts what it waits for: a commit would wait here wherever the device has
     /// much to write already, since the kernel holds up who asks for more
     /// (its queue's `wbt_lat_usec`), and on one of Intel's processors that
     /// was the longest commit of half the loads (`PERF_BASE=eee5b8bca sh
@@ -668,7 +676,8 @@ impl AlignedWriter {
 
     /// Where the helper starts: at an `ahead` of the file, its first sync, or
     /// for a run that gives its blocks up (`set_gives_up`) at two `back`, its
-    /// first wait.
+    /// first wait. One that writes its run's pieces starts for the first of
+    /// them instead (`left_behind`).
     fn helped_from(&self) -> u64 {
         match self.back {
             0 => self.ahead,
@@ -677,11 +686,24 @@ impl AlignedWriter {
     }
 
     /// A piece landed on the file: the helper, started where the first of
-    /// its work falls due (`helped_from`), is told how far the file goes.
+    /// its work falls due, is told how far the file goes. That is at
+    /// `helped_from`, or, for one that writes its run's pieces (`behind`),
+    /// where the first whole one is held for it (`left_behind`): it is told as
+    /// it starts where their stream lies, which the file's head, written
+    /// first, leaves unknown however short `helped_from` is. A run that never
+    /// holds a whole piece starts none, since a flush of everything, at a
+    /// sync, a close or a drop, leaves nothing held.
     pub(super) fn landed(&mut self) -> std::io::Result<()> {
         if self.helper.is_none() {
-            let writes = self.behind > 0 && self.stream_base.is_some();
-            if self.helper_done || (self.written < self.helped_from() && !writes) {
+            if self.helper_done {
+                return Ok(());
+            }
+            let starts = if self.behind > 0 {
+                self.whole_to() > self.written
+            } else {
+                self.written >= self.helped_from()
+            };
+            if !starts {
                 return Ok(());
             }
             // The helper's own open file description of the file, so that a
@@ -706,7 +728,7 @@ impl AlignedWriter {
             }
             let section = if hashes { self.section } else { None };
             let (flushes, hashed) = (self.flushes.clone(), self.hashed.clone());
-            let writes = writes.then(|| Writes {
+            let writes = (self.behind > 0).then(|| Writes {
                 table: self.stream_src.clone().expect("a stream has its table"),
                 base: self.stream_base.expect("a stream was hashed"),
                 piece: self.piece,
@@ -1241,10 +1263,12 @@ pub(super) const RUN_BACK: u64 = 1 << STREAM_SHIFT;
 /// How long the file of a run that syncs no commit is when its helper begins
 /// to make the blocks its table takes next (`HelperShared::stock`): two of
 /// them, which is where the thread starts for its waits by default. A shorter
-/// run starts no thread, and its writer makes the second block, on a huge page
-/// where this processor is quick about one (`blocks::BlockPool::large`) and a
-/// step at a time where not (`ByteArena::pages_to`). Each of the other ways
-/// was slower than eee5b8bca on some processor (`PERF_BASE=eee5b8bca sh
+/// run starts no thread, or one that is left its first whole piece to write
+/// (`AlignedWriter::left_behind`), and either way its writer makes the second
+/// block, on a huge page where this processor is quick about one
+/// (`blocks::BlockPool::large`) and a step at a time where not
+/// (`ByteArena::pages_to`). Each of the other ways was slower than eee5b8bca
+/// on some processor (`PERF_BASE=eee5b8bca sh
 /// bench/scripts/duet.sh all TEST`). With a thread started within the first
 /// block to make the second, a load of thirty thousand keys ran 6 to 8%
 /// slower on two of AMD's (`supdb-ingest:load-put:30000` at d01e6fa34). With
@@ -1297,6 +1321,10 @@ pub(super) struct WriterHelper {
 /// The bytes of a section the helper hashes at a time, and is woken for.
 const HELPER_HASHES: usize = 1 << 20;
 
+/// What the thread and its writer say to each other. It holds nothing of the
+/// run's table, which the thread has to itself (`Writes`): a run that closed
+/// unsynced keeps this for the thread's word past the landing that lets the
+/// table go (`LooseRun::helper`).
 pub(super) struct HelperShared {
     /// How far behind its writer the thread works (`Behind`); `back` zero
     /// from where the thread finds that no range is waited for here, or the
@@ -1307,9 +1335,8 @@ pub(super) struct HelperShared {
     /// from it (`AlignedWriter::end_waits`).
     pub(super) stock: Option<std::sync::Arc<blocks::BlockPool>>,
     pub(super) stocks: std::sync::atomic::AtomicBool,
-    /// The run's pieces the thread writes, where it does
-    /// (`AlignedWriter::behind`), and how far of the file it is asked to.
-    pub(super) writes: Option<Writes>,
+    /// How far of the file the thread is asked to write, where it writes the
+    /// run's pieces (`AlignedWriter::behind`).
     pub(super) asked: AtomicU64,
     /// Whether it writes none, for a write the device refused or its end;
     /// and who waits for one (`wrote`).
@@ -1430,8 +1457,7 @@ impl HelperShared {
     /// in one page (`HELD_RUN_PIECE`), and the device started on each. One it
     /// is refused is the last it tries, and the writer's to write from there,
     /// whose failure is answered.
-    fn write(&self, file: &vault::File, seams: Option<&HelperSeams>) {
-        let Some(w) = &self.writes else { return };
+    fn write(&self, w: &Writes, file: &vault::File, seams: Option<&HelperSeams>) {
         while self.owes_write() {
             let to = self.asked.load(AtomicOrdering::Acquire);
             let at = self.landed.load(AtomicOrdering::Relaxed);
@@ -1572,7 +1598,8 @@ pub(super) struct Behind {
 }
 
 /// The record stream a helper writes: the table that holds it, where in the
-/// file its first byte lies, and the pieces it goes in.
+/// file its first byte lies, and the pieces it goes in. The thread's own, and
+/// gone with it: a join of the thread leaves no hold of its on the table.
 pub(super) struct Writes {
     pub(super) table: std::sync::Arc<MemTable>,
     pub(super) base: u64,
@@ -1629,7 +1656,6 @@ impl WriterHelper {
             back: AtomicU64::new(behind.back),
             stock: behind.stock,
             stocks: std::sync::atomic::AtomicBool::new(true),
-            writes: behind.writes,
             asked: AtomicU64::new(0),
             refused: std::sync::Mutex::new(false),
             wrote: std::sync::Condvar::new(),
@@ -1648,7 +1674,7 @@ impl WriterHelper {
         if let Some(at) = section {
             shared.set_section(at);
         }
-        let s = shared.clone();
+        let (s, writes) = (shared.clone(), behind.writes);
         let helps = move || {
             if SEAMED {
                 if let Some(m) = &seams {
@@ -1659,7 +1685,7 @@ impl WriterHelper {
             // its writer is on a seal's or a merge's thread, which a
             // crash waits for.
             let _covered = vault::counted("joined by its writer's finish, on a counted thread");
-            WriterHelper::run::<SEAMED>(&s, &dup, seams.as_ref())
+            WriterHelper::run::<SEAMED>(&s, writes.as_ref(), &dup, seams.as_ref())
         };
         let thread = thread_named("supdb-helper").spawn(helps)?;
         Ok(WriterHelper {
@@ -1673,6 +1699,7 @@ impl WriterHelper {
 
     pub(super) fn run<const SEAMED: bool>(
         s: &HelperShared,
+        writes: Option<&Writes>,
         dup: &vault::File,
         seams: Option<&HelperSeams>,
     ) {
@@ -1680,7 +1707,9 @@ impl WriterHelper {
         let mut buf = vec![0u8; HELPER_HASHES];
         let _ended = Ended(s);
         loop {
-            s.write(dup, seams);
+            if let Some(w) = writes {
+                s.write(w, dup, seams);
+            }
             let landed = s.landed.load(AtomicOrdering::Acquire);
             // Before the thread waits for the device or a landing.
             s.stock(landed);
@@ -3090,6 +3119,13 @@ impl SegmentWriter {
         self.mark_start = self.recs_len;
     }
 
+    /// Whether the caller's stream is hashed to its offset `to`, where the
+    /// last marker ends: what a commit refused there lacks is a write alone,
+    /// of what the stream holds (`mark_stream`).
+    pub(super) fn marked_to(&self, to: usize) -> bool {
+        self.mark_start == self.recs_len && self.out.held_to == to
+    }
+
     /// `put_one` for a record already laid out in a stream the caller keeps
     /// as the file's record section: `rec_len`
     /// bytes, its value `value_len` of them. The
@@ -3765,9 +3801,9 @@ impl SegmentWriter {
     }
 
     /// The run's file made to say a sync of it returned (`RUN_SYNCED_OFF`),
-    /// by the caller whose sync did, once a run. A write that fails here is
-    /// kept as a failed sync is: the commits the sync covered are on the
-    /// device, and what the file now holds is not known.
+    /// by the caller whose sync did, once a run. A write refused here is the
+    /// caller's to make again: until one returns, the file says nothing of a
+    /// sync to an open, or what is true, as half a word reads as none.
     #[cold]
     #[inline(never)]
     pub(crate) fn say_synced(&mut self) -> Result<()> {
@@ -3775,9 +3811,7 @@ impl SegmentWriter {
             .run_start
             .ok_or_else(|| internal("segment writer: a file that is no run's says no sync"))?;
         let said = head_note(RUN_SYNCED_MAGIC, start);
-        self.out
-            .patch_head(RUN_SYNCED_OFF, &said[..24])
-            .map_err(|e| self.out.lose(e))?;
+        self.out.patch_head(RUN_SYNCED_OFF, &said[..24])?;
         self.said_synced = true;
         Ok(())
     }
@@ -5450,8 +5484,9 @@ pub struct SegmentOptions {
     /// that makes it, so this is the folio's size too: at 2 MiB a mapping
     /// takes a folio with one page-table entry, and the kernel needs a whole
     /// free block of 2 MiB for each. A mebibyte by default. From 4 KiB to
-    /// 64 MiB; an open refuses any other. A run of ordered ingest under
-    /// `SyncPolicy::Explicit` is written in pieces of 2 MiB unless this asks
+    /// 64 MiB; an open refuses any other. A run of ordered ingest whose
+    /// commits wait in memory for a whole piece (`SyncPolicy::Explicit`,
+    /// `SyncPolicy::Unlogged`) is written in pieces of 2 MiB unless this asks
     /// for less than the default or for more than that.
     pub write_piece: usize,
     /// A thread behind the writer, started once the file is this long: it
@@ -5465,7 +5500,10 @@ pub struct SegmentOptions {
     /// On Linux a run of ordered ingest whose commits are not synced starts
     /// the thread at four mebibytes, or half of this where that is less, and
     /// syncs and hashes no sooner: the thread waits for writebacks there,
-    /// which give the memory of the run's table back.
+    /// which give the memory of the run's table back. One whose commits wait
+    /// in memory for a whole piece (`write_piece`) starts it for the first
+    /// piece, which the thread writes, and none where it ends before; with
+    /// this at zero its commits do not wait.
     pub sync_ahead: u64,
     /// A test's: every fdatasync the helper thread of a writer made with
     /// these options would issue is skipped and reported as `EIO`, as a
@@ -6224,12 +6262,15 @@ impl PieceWriter {
 
     /// A run whose whole pieces its helper writes, `most` bytes of them
     /// waiting for it at the most (`AlignedWriter::behind`). Answers whether
-    /// it does: not where the options ask for no helper. Its file is one of the
+    /// it does: not where the options ask for no helper, or for one from so
+    /// early in the file that it was up before this. Its file is one of the
     /// directory's, whose pages are its own, in a store of one file too.
     pub(super) fn set_behind(&mut self, most: u64) -> bool {
         let out = &mut self.0.out;
         debug_assert!(!out.file.is_placed(), "a run in the store's data file");
-        if out.ahead > 0 {
+        // A thread that is up has no word of the stream it is to write
+        // (`Writes`), which is handed over as it starts.
+        if out.ahead > 0 && out.helper.is_none() {
             out.behind = most;
         }
         out.behind > 0

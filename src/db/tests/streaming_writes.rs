@@ -397,12 +397,39 @@ fn behind_opts(fault: &std::sync::Arc<HelperFault>, most: usize) -> Options {
 /// from `n`, until its writer has `to` bytes for the file in all.
 fn behind_commits(db: &mut Db, n: &mut u64, to: u64) {
     while db.run_written_and_held().is_none_or(|(w, h)| w + h < to) {
-        for _ in 0..500 {
-            db.put(&n.to_be_bytes(), &[*n as u8; 100]);
-            *n += 1;
-        }
-        db.commit().unwrap();
+        behind_commit(db, n);
     }
+}
+
+fn behind_commit(db: &mut Db, n: &mut u64) {
+    for _ in 0..500 {
+        db.put(&n.to_be_bytes(), &[*n as u8; 100]);
+        *n += 1;
+    }
+    db.commit().unwrap();
+}
+
+/// `behind_commits` until a run has closed with commits no sync covered, and
+/// its segment landed: the run is noted still, for the next sync
+/// (`Db::loose_runs`). Answers what its table held.
+pub(super) fn landed_loose_run(db: &mut Db, n: &mut u64) -> usize {
+    db.hold_seal_landing(true);
+    while db.loose_runs.is_empty() {
+        behind_commit(db, n);
+    }
+    let run = {
+        let _e = db.entered();
+        db.state().frozen[0].charge.bytes()
+    };
+    db.hold_seal_landing(false);
+    db.settle().unwrap();
+    assert!(
+        db.loose_runs[0].helper.is_some(),
+        "premise: noted, with what its helper says"
+    );
+    let _e = db.entered();
+    assert!(db.state().frozen.is_empty(), "premise: landed");
+    run
 }
 
 /// How many of `behind_commits`'s records the store holds, the first so many
@@ -588,6 +615,211 @@ fn a_held_run_writes_each_commit_where_no_helper_runs_beside_it() {
         behind_commits(&mut db, &mut n, 256 << 10);
         let (_, held) = db.run_written_and_held().unwrap();
         assert_eq!(held > 0, why == "held", "{why}: {held} bytes held");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A commit the device refuses in a store that takes each write by itself is
+/// committed all the same (`Db::run_batch_stays`), and written by the next
+/// commit with its own where a commit writes itself out: the store counts its
+/// writes as any commit's, whether a write piece of them is refused or what is
+/// short of one, those made after it stand past them, and the run's segment
+/// covers every one.
+#[test]
+fn a_commit_that_stays_in_its_run_is_counted_as_any_is() {
+    // The records a refused commit leaves are short of a piece, or are more.
+    for (piece, batch) in [(1 << 20, 50), (4096, 500)] {
+        let dir = fresh("run-stays-counted");
+        let mut opts = Options {
+            sync: SyncPolicy::Unlogged,
+            atomicity: super::Atomicity::Write,
+            direct_puts: true,
+            // Each commit writes itself out.
+            wal_hold_bytes: 1 << 20,
+            ..Options::default()
+        };
+        opts.segment.write_piece = piece;
+        let mut db = Db::create(&dir, opts.clone()).unwrap();
+        let (from, mut made) = (db.wal.seq, 0);
+        for refused in [false, true, false, true, false] {
+            if refused {
+                db.fail_next_run_write();
+            }
+            for _ in 0..batch {
+                db.put(format!("k{made:06}").as_bytes(), b"v");
+                made += 1;
+            }
+            let r = db.commit();
+            assert_eq!(r.is_err(), refused, "premise: {r:?}");
+            let what = format!("pieces of {piece}, past a refused {refused}");
+            let (_, held) = db.run_written_and_held().expect("premise: a run");
+            assert_eq!(held > 0, refused, "{what}: {held} held");
+            assert_eq!(held > piece as u64, refused && batch > 50, "{what}: {held} held");
+            let run = db.direct.as_ref().expect("a run");
+            assert_eq!(run.committed as u64, made, "{what}");
+            assert_eq!(db.wal.seq - from, made, "{what}");
+        }
+        db.close().unwrap();
+        let db = Db::open(&dir, opts).unwrap();
+        let mut n = 0;
+        db.scan(b"", usize::MAX, |k, v| {
+            assert_eq!((k, v), (format!("k{n:06}").as_bytes(), &b"v"[..]));
+            n += 1;
+        })
+        .unwrap();
+        assert_eq!((n, db.wal.seq - from), (made, made), "reopened");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A held run starts its helper for the first whole piece its commits leave to
+/// it, and for nothing else. A `sync`, a flush, a close and a drop of a shorter
+/// run write what there is, the index of a run that closes past the end of a
+/// piece among it, and ask for no thread, however long the file is; nor does the
+/// file's head, ahead of the stream the thread is to write, however early in the
+/// file the thread is asked for and however short the pieces are; and a `sync`
+/// leaves a thread that runs its work.
+#[test]
+fn a_held_run_starts_its_helper_for_the_first_whole_piece_left_to_it() {
+    const PIECE: u64 = HELD_RUN_PIECE as u64;
+    assert!(
+        crate::bytes::processors() > 1,
+        "premise: a processor for each"
+    );
+    let fault = std::sync::Arc::new(HelperFault::default());
+    let opts = behind_opts(&fault, 64 << 20);
+    for end in ["sync", "flush", "close", "drop"] {
+        let dir = fresh(&format!("run-short-{end}"));
+        // Counted, each asked for (`HelperFault::refused`).
+        fault.refuse_thread(true);
+        let mut db = Db::create(&dir, opts.clone()).unwrap();
+        let mut n = 0;
+        behind_commits(&mut db, &mut n, PIECE - PIECE / 16);
+        let (_, held) = db.run_written_and_held().unwrap();
+        assert!(held > PIECE / 2, "{end}: premise: {held} bytes wait");
+        match end {
+            "sync" => {
+                db.sync().unwrap();
+                let (written, held) = db.run_written_and_held().unwrap();
+                assert!(written > PIECE / 2 && held == 0, "premise: on the file");
+                db.crash();
+            }
+            "flush" => {
+                db.flush().unwrap();
+                db.crash();
+            }
+            "close" => db.close().unwrap(),
+            _ => drop(db),
+        }
+        assert_eq!(fault.refused(), 0, "{end}: a thread for a short run");
+        fault.refuse_thread(false);
+        let past = std::fs::read_dir(&dir).unwrap().any(|f| {
+            let f = f.unwrap();
+            let segment = f.path().extension().is_some_and(|e| e == "sup");
+            segment && f.metadata().unwrap().len() > PIECE
+        });
+        let closes = matches!(end, "flush" | "close");
+        assert_eq!(past, closes, "{end}: premise: an index past a piece's end");
+        let db = Db::open(&dir, opts.clone()).unwrap();
+        assert_eq!(behind_held(&db, end), n, "{end}: reopened");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    let helper = |db: &Db| {
+        let out = &db.direct.as_ref().expect("a run is open").w.0.out;
+        out.helper.as_ref().map(|h| h.shared.clone())
+    };
+    let dir = fresh("run-first-piece");
+    let mut db = Db::create(&dir, opts.clone()).unwrap();
+    let mut n = 0;
+    behind_commits(&mut db, &mut n, PIECE - PIECE / 8);
+    db.sync().unwrap();
+    assert!(helper(&db).is_none(), "ahead of a whole piece");
+    behind_commits(&mut db, &mut n, PIECE + PIECE / 8);
+    let started = helper(&db).expect("a whole piece, and no thread for it");
+    db.sync().unwrap();
+    let after = helper(&db).expect("the thread gone with a sync");
+    assert!(std::sync::Arc::ptr_eq(&started, &after), "another thread");
+    behind_commits(&mut db, &mut n, 2 * PIECE + PIECE / 8);
+    let (written, _) = db.run_pieces_written().unwrap();
+    assert_eq!((written, fault.pieces()), (2 * PIECE, 2), "its pieces");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Pieces longer than any run's file is at its helper's start.
+    let dir = fresh("run-long-piece");
+    let ahead = opts.segment.sync_ahead;
+    let mut long = opts.clone();
+    long.segment.write_piece = 2 * ahead as usize;
+    let mut db = Db::create(&dir, long).unwrap();
+    let mut n = 0;
+    behind_commits(&mut db, &mut n, ahead + ahead / 4);
+    db.sync().unwrap();
+    let (written, _) = db.run_written_and_held().unwrap();
+    let past = written > ahead && written < 2 * ahead;
+    assert!(past, "premise: {written} bytes, and no whole piece");
+    assert!(helper(&db).is_none(), "a thread with no piece to write");
+    behind_commits(&mut db, &mut n, 2 * ahead + ahead / 8);
+    assert!(helper(&db).is_some(), "a whole piece, and no thread for it");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A first sync that is due at the file's head, and, of pieces as short as
+    // that, before the run says what its thread is to write.
+    for piece in [None, Some(4 << 10)] {
+        let dir = fresh("run-short-ahead");
+        let mut short = opts.clone();
+        short.segment.sync_ahead = 4 << 10;
+        if let Some(bytes) = piece {
+            short.segment.write_piece = bytes;
+        }
+        fault.refuse_thread(true);
+        let asked = fault.refused();
+        let mut db = Db::create(&dir, short.clone()).unwrap();
+        let mut n = 0;
+        behind_commit(&mut db, &mut n);
+        let out = &db.direct.as_ref().expect("a run is open").w.0.out;
+        assert!(out.written >= out.ahead, "premise: a sync is due");
+        let before = fault.refused() > asked;
+        assert_eq!(before, piece.is_some(), "pieces of {piece:?}");
+        fault.refuse_thread(false);
+        behind_commits(&mut db, &mut n, PIECE + PIECE / 8);
+        db.sync().unwrap();
+        db.crash();
+        let db = Db::open(&dir, short).unwrap();
+        assert_eq!(behind_held(&db, "a short first sync"), n);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// The table of an ordered run goes where its segment's landing lets it go,
+/// the run closed with commits no sync covered and noted for the next one
+/// (`LooseRun`): what the store counts of its tables then is what its state
+/// names.
+#[test]
+fn a_landed_runs_table_goes_while_the_run_is_noted_for_the_next_sync() {
+    for sync in [SyncPolicy::Explicit, SyncPolicy::Unlogged] {
+        let dir = fresh("run-loose-landed");
+        let opts = Options {
+            sync,
+            seal_bytes: 4 << 20,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        let mut n = 0;
+        let run = landed_loose_run(&mut db, &mut n);
+        assert!(run > HELD_RUN_PIECE, "premise: {run} bytes of a run");
+        {
+            let _e = db.entered();
+            let tables = db.shared.own().tables.load(AtomicOrdering::Relaxed);
+            let (named, _) = Shared::named(db.state());
+            assert_eq!(tables, named, "{sync:?}: counted, and the state's");
+        }
+        assert_eq!(behind_held(&db, "landed"), n);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
     }

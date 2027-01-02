@@ -3340,44 +3340,213 @@ fn a_held_runs_commits_refused_by_the_device_are_put_back() {
 }
 
 /// A commit whose piece the device refuses, and then the commits before it as
-/// they are written for the batch to be taken back: the failure is kept. The
-/// batch is read by nobody and the commits before it are read on, and the
-/// store dropped, whose device takes writes again, leaves them on the run's
-/// file and nothing of the batch.
+/// they are written for the run to be closed: its batch alone is dropped, and
+/// the failure is that commit's answer and no other call's. The commits before
+/// it are read on, by the writer, by a handle under each isolation and by a
+/// snapshot, and whichever call comes next finds them: a batch in order, whose
+/// run is another, a write below the run's keys, a `sync`, a `flush`, a `seal`,
+/// the close and the store's drop. A kill there takes of them what the run's file
+/// has not, in whole commits.
 #[test]
-fn a_held_runs_batch_whose_commits_before_it_cannot_be_written_is_kept() {
-    let d = scratch("dur-held-run-twice");
-    let opts = held_run_opts(HELD_PIECE);
-    let mut db = Db::create(&d, opts.clone()).unwrap();
-    let n = held_run_commits(&mut db, 0, 7);
-    let (written, held) = db.run_written_and_held().expect("a run open");
-    assert!(
-        written > 0 && held > 0,
-        "premise: some of the commits on the file and some held: {written}, {held}"
-    );
-    let h = db.reader().unwrap();
-    db.fail_next_two_run_writes();
-    for k in n..n + 100 {
-        db.append(&hkey(k), &hval(k));
+fn a_held_runs_batch_refused_with_the_commits_before_it_is_dropped_alone() {
+    for sync in [SyncPolicy::Explicit, SyncPolicy::Unlogged] {
+        for next in [
+            "in order", "below", "sync", "flush", "seal", "close", "drop", "kill",
+        ] {
+            let what = format!("{sync:?}, then {next}");
+            let d = scratch("dur-held-run-twice");
+            let opts = Options {
+                sync,
+                ..held_run_opts(HELD_PIECE)
+            };
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            let mut n = held_run_commits(&mut db, 0, 7);
+            let (written, held) = db.run_written_and_held().expect("a run open");
+            assert!(
+                written > 0 && held > 0,
+                "{what}: premise: some of the commits on the file and some held: {written}, {held}"
+            );
+            let handles = [(); 3].map(|()| db.reader().unwrap());
+            let [latest, dirty, snapshot] = &handles;
+            dirty.set_isolation(supdb::Isolation::Dirty);
+            snapshot.snapshot();
+            let (stood, dropped) = (n, db.seal_waits().batches_dropped);
+            db.fail_next_two_run_writes();
+            for k in n..n + 100 {
+                db.append(&hkey(k), &hval(k));
+            }
+            let e = db.commit().expect_err("the refused piece's commit");
+            assert!(e.to_string().contains("injected"), "{what}: {e}");
+            assert_ne!(e.kind(), supdb::ErrorKind::Kept, "{what}: {e}");
+            assert!(
+                !db.fail_no_run_write(),
+                "{what}: premise: both were refused"
+            );
+            let (_, held) = db.run_written_and_held().expect("the run stands");
+            assert!(held > 0, "{what}: premise: with what its commits left");
+            assert_eq!(db.seal_waits().batches_dropped, dropped + 1, "{what}");
+            let read = |db: &Db, n: u32, at: &str| {
+                for (r, n, who) in [
+                    (&**db, n, "the writer"),
+                    (latest, n, "a handle"),
+                    (dirty, n, "a dirty handle"),
+                    (snapshot, stood, "a snapshot"),
+                ] {
+                    assert_eq!(held_run_prefix(r, &what), n, "{what}, {at}: {who}");
+                }
+            };
+            read(&db, n, "refused");
+            let ok = |r: supdb::Result<()>| r.unwrap_or_else(|e| panic!("{what}: {e}"));
+            ok(db.commit());
+            match next {
+                "in order" => {
+                    n = held_run_commits(&mut db, n, 1);
+                    assert!(db.run_written_and_held().is_some(), "{what}: a run");
+                }
+                "below" => {
+                    db.put(b"a", b"below");
+                    ok(db.commit());
+                }
+                "sync" => ok(db.sync()),
+                "flush" => ok(db.flush()),
+                "seal" => ok(db.seal()),
+                _ => {}
+            }
+            read(&db, n, "behind it");
+            if matches!(next, "in order" | "below") {
+                ok(db.sync());
+            }
+            drop(handles);
+            let least = match next {
+                "close" => {
+                    ok(db.close());
+                    n
+                }
+                "drop" => {
+                    drop(db);
+                    n
+                }
+                _ => {
+                    db.crash();
+                    if next == "kill" {
+                        10
+                    } else {
+                        n
+                    }
+                }
+            };
+            let db = Db::open(&d, opts).unwrap_or_else(|e| panic!("{what}: reopened: {e}"));
+            let got = held_run_prefix(&db, &what);
+            assert!((least..=n).contains(&got), "{what}: reopened: {got} of {n}");
+            assert_eq!(read_vec(&db, b"a").len(), usize::from(next == "below"));
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
-    let e = db
-        .commit()
-        .expect_err("the refused piece's commit")
-        .to_string();
-    assert!(e.contains("injected") && e.contains(KEPT), "{e}");
-    assert!(!db.fail_no_run_write(), "premise: both writes were refused");
-    for (r, who) in [(&*db, "the writer"), (&h, "a handle")] {
-        assert_eq!(held_run_prefix(r, who), n, "{who}");
+}
+
+/// What a process's death takes of a run of ordered ingest is no more than
+/// `Options::wal_hold_bytes`, however long the pieces are that its file is
+/// written in: a run that may hold two of them leaves its commits for a whole
+/// one, and never more of them than that, and one that may not has every commit
+/// on its file as it returns.
+#[test]
+fn a_kill_takes_no_more_of_a_run_than_wal_hold_bytes() {
+    const MIB: usize = 1 << 20;
+    for sync in [SyncPolicy::Explicit, SyncPolicy::Unlogged] {
+        for (hold, piece, holds) in [
+            (4 * MIB, MIB, true),
+            (4 * MIB - 1, MIB, false),
+            (6 * MIB, 3 * MIB, true),
+            (6 * MIB - 1, 3 * MIB, false),
+            (4 * MIB, 64 * MIB, false),
+        ] {
+            let what = format!("{sync:?}, {hold} held, pieces of {piece}");
+            let d = scratch("dur-held-run-hold");
+            let opts = Options {
+                sync,
+                wal_hold_bytes: hold,
+                ..held_run_opts(piece)
+            };
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            let key = |k: u32| format!("key-{k:08}").into_bytes();
+            let (mut n, mut most) = (0, 0);
+            while n < 45_000 {
+                for k in n..n + 50 {
+                    db.append(&key(k), &[k as u8; 200]);
+                }
+                db.commit().unwrap();
+                n += 50;
+                let (_, held) = db.run_written_and_held().expect("a run open");
+                most = most.max(held);
+            }
+            assert_eq!(most > 0, holds, "{what}: {most} bytes held");
+            assert!(most <= hold as u64, "{what}: {most} bytes held");
+            db.crash();
+            let db = Db::open(&d, opts).unwrap();
+            let mut got = 0;
+            let mut each = |k: &[u8], v: &[u8]| {
+                let want = (&key(got)[..], &[got as u8; 200][..]);
+                assert_eq!((k, v), want, "{what}");
+                got += 1;
+            };
+            db.scan(b"", usize::MAX, common::kv(&mut each)).unwrap();
+            let lost = (n - got) as usize * 200;
+            let most = if holds { hold } else { 0 };
+            assert!(lost <= most, "{what}: a kill took {lost} bytes");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
-    kept(db.commit(), "a commit after");
-    kept(db.sync(), "a sync after");
-    kept(db.flush(), "a flush after");
-    drop(h);
-    drop(db);
-    let db = Db::open(&d, opts).unwrap();
-    assert_eq!(held_run_prefix(&db, "reopened"), n);
-    drop(db);
-    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// An ordered load ends, whatever `SegmentOptions::sync_ahead` asks its file's
+/// thread to be started at and however short its write pieces are: each call
+/// that waits for what the run's commits left finds who writes it.
+#[test]
+fn a_short_ordered_load_ends_whatever_its_files_thread_is_asked_for() {
+    let w = common::Watchdog::arm("a short ordered load waited a minute to end");
+    for ahead in [1, 4096, 8579, 8580, 8 << 20] {
+        for piece in [4096, 64 << 10, SegmentOptions::default().write_piece] {
+            for (sync, atomicity) in [
+                (SyncPolicy::Explicit, supdb::Atomicity::Batch),
+                (SyncPolicy::Unlogged, supdb::Atomicity::Batch),
+                (SyncPolicy::Unlogged, supdb::Atomicity::Write),
+            ] {
+                for end in ["sync", "flush", "close", "drop"] {
+                    w.beat();
+                    let what = format!("{sync:?}, {atomicity:?}, {ahead}, {piece}, {end}");
+                    let d = scratch("dur-short-load");
+                    let mut opts = Options {
+                        sync,
+                        atomicity,
+                        ..held_run_opts(piece)
+                    };
+                    opts.segment.sync_ahead = ahead;
+                    let mut db = Db::create(&d, opts.clone()).unwrap();
+                    let n = held_run_commits(&mut db, 0, 3);
+                    assert!(db.run_written_and_held().is_some(), "{what}: a run");
+                    let ok = |r: supdb::Result<()>| r.unwrap_or_else(|e| panic!("{what}: {e}"));
+                    match end {
+                        "sync" => {
+                            ok(db.sync());
+                            db.crash();
+                        }
+                        "flush" => {
+                            ok(db.flush());
+                            db.crash();
+                        }
+                        "close" => ok(db.close()),
+                        _ => drop(db),
+                    }
+                    let db = Db::open(&d, opts).unwrap();
+                    assert_eq!(held_run_prefix(&db, &what), n, "{what}: reopened");
+                    drop(db);
+                    let _ = std::fs::remove_dir_all(&d);
+                }
+            }
+        }
+    }
 }
 
 /// A commit of a held run that fails behind its write, once its batch and the

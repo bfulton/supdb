@@ -749,6 +749,8 @@ pub(super) enum MaintAsk {
     /// may be answered once its seal's segments are in place
     /// (`Options::drain_answers_readable`, `Maint::drain_early`).
     Drain { early: bool },
+    /// Every seal in flight landed (`Db::close_cut_run`).
+    Seals,
     /// A settle's: the seal and every merge in flight landed.
     Settle,
     /// A settle of the second form's (`Db::zpages_settle`): every live

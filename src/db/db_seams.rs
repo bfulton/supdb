@@ -1454,8 +1454,9 @@ impl Db {
         )
     }
 
-    /// A test's: whether the live table is one a `sync` handed to a seal
-    /// without a freeze, not yet replaced (`Db::mem_handed`).
+    /// A test's: whether the live table takes no more writes: one a `sync`
+    /// handed to a seal without a freeze and not yet replaced, or an open
+    /// run's, cut at its last commit and not yet closed (`Db::mem_handed`).
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn table_handed(&self) -> bool {

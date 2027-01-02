@@ -4409,13 +4409,20 @@ pub(super) struct Direct {
     /// run, whose file is a memory file and never loose.
     pub(super) watch: Option<vault::Watch>,
     /// Whether a commit leaves its records in the table until their write
-    /// piece is whole (`Options::held_runs_whole`): what stands between the
-    /// file's end and the last commit's marker is written by `Db::run_tail_out`.
+    /// piece is whole (`Options::held_runs_whole`).
     pub(super) whole: bool,
-    /// Of such a run, where the last commit that answered `Ok` ends in the
-    /// table's record stream: what of a batch whose commit failed the writer
-    /// holds is past it (`Db::run_commit_failed`).
+    /// Where in the table's record stream the last commit ends that left its
+    /// records for a later call to write, or zero with none: of such a run each
+    /// that answered `Ok`, and of any run one the device refused that stays
+    /// (`Db::run_batch_stays`). What the file lacks up to there is written by
+    /// `Db::run_tail_out`, and what the writer holds past it is of a batch
+    /// whose commit failed (`Db::run_commit_failed`).
     pub(super) kept_to: usize,
+    /// Whether the writer has hashed a batch that was dropped
+    /// (`Db::unwrite_run_batch`): it writes and syncs what it holds of the
+    /// commits before that batch, and nothing after them, and is made again
+    /// over the run's file before the run closes (`Db::close_cut_run`).
+    pub(super) remake: bool,
 }
 
 /// The least write piece of a run whose commits wait for one

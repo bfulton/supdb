@@ -263,6 +263,7 @@ impl Maint {
                 self.shared.drain_steps.stamp(12);
                 out
             }
+            MaintAsk::Seals => self.join_seal(false),
             MaintAsk::Settle => {
                 self.join_seal(false)?;
                 self.waited_for = true;

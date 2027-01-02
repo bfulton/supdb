@@ -1877,3 +1877,51 @@ fn a_freeze_waits_for_a_landed_table_the_memory_does_not_hold_beside_it() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// A freeze waits for nothing of an ordered run that has landed, which its
+/// writer notes for the next sync (`Db::loose_runs`) and holds no table by:
+/// under a memory stated that holds no such table beside the live one's copy
+/// and the next.
+#[test]
+fn a_freeze_waits_for_nothing_of_a_landed_run_noted_for_the_next_sync() {
+    let stated = 16 << 20;
+    for sync in [SyncPolicy::Explicit, SyncPolicy::Unlogged] {
+        let dir = fresh("let-go-loose");
+        let opts = Options {
+            memory_budget: Some(stated),
+            seal_bytes: 4 << 20,
+            sync,
+            ..Options::default()
+        };
+        let mut db = Db::create(&dir, opts).unwrap();
+        let mut keys = 0;
+        let run = super::streaming_writes::landed_loose_run(&mut db, &mut keys) as u64;
+        let lives = |db: &Db| {
+            let _e = db.entered();
+            db.state().lives
+        };
+        let (first, mut at, mut short) = (lives(&db), 1u64, false);
+        while lives(&db) == first {
+            for _ in 0..500 {
+                at = at.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                db.put(&((at >> 33) % keys).to_be_bytes(), &[1; 100]);
+            }
+            let table = {
+                let _e = db.entered();
+                db.state().mem.charge.bytes()
+            };
+            let next = (table + 2 * db.mem_bytes) as u64;
+            short = db.shared.own().total() + next + run > stated;
+            db.commit().unwrap();
+        }
+        assert!(
+            short,
+            "{sync:?}: premise: no room for the run's beside them"
+        );
+        assert!(!db.loose_runs.is_empty(), "{sync:?}: premise: noted still");
+        let waits = &db.shared.seal_counts.frozen_byte_waits;
+        assert_eq!(waits.load(AtomicOrdering::Relaxed), 0, "{sync:?}");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

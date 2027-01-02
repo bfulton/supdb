@@ -49,6 +49,75 @@ fn a_forked_childs_drop_waits_for_no_lock_held_at_the_fork() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The same of a store that notes an ordered run for the next sync, closed with
+/// commits none has covered and landed since (`Db::loose_runs`): what it keeps
+/// of the run has none of the memory that goes back through those locks.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_childs_drop_waits_for_no_lock_over_a_landed_run() {
+    let d = crate::scratch::path("fork-loose");
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = super::Options {
+        sync: super::SyncPolicy::Explicit,
+        seal_bytes: 4 << 20,
+        ..super::Options::default()
+    };
+    let mut db = super::Db::create(&d, opts).unwrap();
+    super::streaming_writes::landed_loose_run(&mut db, &mut 0);
+    let word = db.loose_runs[0].helper.clone().expect("noted with it");
+    let holds = std::sync::Arc::strong_count(&word);
+    forked_beside_held_locks(&db, |db| {
+        drop(db);
+        // The word its helper left, which holds the pool of blocks.
+        child_holds(std::sync::Arc::strong_count(&word) == holds);
+    });
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A run whose batch was dropped and which cannot be closed yet
+/// (`Db::close_cut_run`), in a child its process forked: a write there is
+/// refused, waits for nothing of the parent's and leaves the run's file as it
+/// stood. The parent's next write closes the run.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_childs_write_closes_no_run_of_its_parents() {
+    for sync in [super::SyncPolicy::Always, super::SyncPolicy::Explicit] {
+        let d = crate::scratch::path("fork-cut-run");
+        let _ = std::fs::remove_dir_all(&d);
+        let opts = super::Options {
+            sync,
+            ..super::Options::default()
+        };
+        let mut db = super::Db::create(&d, opts).unwrap();
+        db.put(b"k1", b"v");
+        db.commit().unwrap();
+        db.put(b"k2", b"dropped");
+        db.refuse_blocks(super::BlockSite::Any, 0, u64::MAX);
+        db.rollback().unwrap();
+        db.refuse_blocks(super::BlockSite::Any, 0, 0);
+        assert!(db.table_handed(), "{sync:?}: premise: a run to be closed");
+        let run = db.direct.as_ref().expect("premise: a run").tmp.clone();
+        let was = std::fs::read(&run).unwrap();
+        forked_beside_held_locks(&db, |mut db| {
+            db.put(b"k3", b"v");
+            let e = db.pending_err.as_ref().map(|e| e.to_string());
+            std::mem::forget(db);
+            child_holds(e == Some(super::forked::refusal().to_string()));
+        });
+        assert!(std::fs::read(&run).unwrap() == was, "{sync:?}: its file");
+        db.put(b"k3", b"v");
+        db.commit().unwrap();
+        db.close().unwrap();
+        let db = super::Db::open(&d, super::Options::default()).unwrap();
+        for (k, n) in [(b"k1", 1), (b"k2", 0), (b"k3", 1)] {
+            assert_eq!(db.count(k).unwrap(), n, "{sync:?}: {k:?}");
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// The same of the memory a scan of the writer's left with it, the last
 /// holder of a frozen table's snapshot, and of what the parent had replaced
 /// and a handle still held: a commit refused in the child sweeps, with that
@@ -302,6 +371,15 @@ fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
     );
 }
 
+/// The child's end, with nothing run on the way, where `so` is not.
+#[cfg(target_os = "linux")]
+fn child_holds(so: bool) {
+    if !so {
+        // SAFETY: a call that ends the process and takes no pointer.
+        unsafe { libc::_exit(1) };
+    }
+}
+
 /// What `forked_beside_held_locks` copies: a store, or one with a handle.
 #[cfg(target_os = "linux")]
 trait HasStore {
@@ -381,7 +459,10 @@ fn a_forked_childs_segment_writer_waits_for_no_helper() {
 
 /// A store whose run's helper has pieces to write (`Options::held_runs_whole`),
 /// in a child its process forked: each call that would wait for one is refused,
-/// and the drop waits for none. The parent's goes on, and holds every commit.
+/// a write that ends the run among them, and the drop waits for none. Nor does
+/// a write that ends it put on the parent's file what its commits left in
+/// memory, with no piece to wait for, or wait for a lock held at the fork. The
+/// parent's goes on, and holds every commit.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_forked_childs_store_waits_for_no_piece_of_a_run() {
@@ -416,7 +497,14 @@ fn a_forked_childs_store_waits_for_no_piece_of_a_run() {
             > shared.landed.load(super::AtomicOrdering::Relaxed),
         "premise: pieces it has not written"
     );
-    for end in ["a commit", "a sync", "a flush", "a drop"] {
+    // Whether a write below the run's keys, which it cannot take, is refused
+    // in the words of the module that answers a child.
+    let ends = |db: &mut super::Db| {
+        db.put(b"\0", b"below");
+        let e = db.pending_err.as_ref().map(|e| e.to_string());
+        e.is_some_and(|e| e == super::forked::refusal().to_string())
+    };
+    for end in ["a commit", "a sync", "a flush", "a write", "a drop"] {
         // Held at the fork, as the thread holds it at each piece.
         let refused = shared.refused.lock().unwrap();
         // SAFETY: the child ends its copy of the store and itself, or its
@@ -432,6 +520,7 @@ fn a_forked_childs_store_waits_for_no_piece_of_a_run() {
                     "a commit" => (0..100).all(|_| commit(&mut db).is_ok()),
                     "a sync" => db.sync().is_ok(),
                     "a flush" => db.flush().is_ok(),
+                    "a write" => !ends(&mut db),
                     _ => {
                         std::mem::ManuallyDrop::drop(&mut db);
                         false
@@ -447,6 +536,17 @@ fn a_forked_childs_store_waits_for_no_piece_of_a_run() {
         assert_eq!(status, 0, "{end}: 14 is the child's alarm");
     }
     fault.hold_writes(false);
+    let (written, held) = db.run_pieces_written().unwrap();
+    assert!(held > 0, "premise: commits short of a piece");
+    let run = db.direct.as_ref().unwrap().tmp.clone();
+    let long = || std::fs::metadata(&run).unwrap().len();
+    assert_eq!(long(), written, "premise: and none of them on the file");
+    forked_beside_held_locks(&db, |mut db| {
+        let refused = ends(&mut db);
+        std::mem::forget(db);
+        child_holds(refused);
+    });
+    assert_eq!(long(), written, "the child's write reached the file");
     db.close().unwrap();
     let db = super::Db::open(&d, super::Options::default()).unwrap();
     let mut held = 0u64;

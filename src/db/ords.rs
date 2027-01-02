@@ -28,8 +28,9 @@ struct OrdOwed {
     ord: String,
     seg: String,
     map: std::sync::Arc<MmapBytes>,
-    /// Whether the store goes on where there is no room for it: one an open
-    /// composed, and a merge's, whose landing no commit waits on.
+    /// Whether the store goes on whatever refuses it but a sync, where one
+    /// that is not it goes on for want of room alone: one an open composed,
+    /// and a merge's, whose landing no commit waits on.
     spare: bool,
     /// When it was owed, and whether it still is: one there was no room to
     /// write stands here for whoever opens its segment again.
@@ -362,11 +363,11 @@ impl Maint {
     ///
     /// A failure is kept as a failed step of a seal's landing is, nothing is
     /// written after it, and what is owed stays in memory, which its readers
-    /// go on reading. So for every step of a seal's index and a run's. Of one
-    /// an open composed or a merge made (`OrdOwed::spare`), whose segment is
-    /// landed and whole, a failed sync alone is kept: refused any other step,
-    /// it is let go (`Seg::ord_written`), the memory stands for the segment's
-    /// life, and the next open composes the index again.
+    /// go on reading. So for every step of a seal's index and a run's. One
+    /// there is no room for (`no_room`) is let go (`Seg::ord_written`): its
+    /// segment is landed and whole, the memory stands for the segment's life,
+    /// and the next open composes the index again. So is one an open composed
+    /// or a merge made (`OrdOwed::spare`), refused any step but a sync.
     #[cold]
     #[inline(never)]
     fn pay_ord(&mut self, o: &OrdOwed) -> Result<()> {
@@ -384,13 +385,11 @@ impl Maint {
         }
         let written = {
             let _io = self.r.unlend();
-            match o.spare {
-                true => {
-                    let let_go = |e: &std::io::Error| !vault::is_sync_failure(e);
-                    Seg::ord_written(&self.dir, &o.seg, o.map.whole(), let_go)
-                }
-                false => write_ord(&self.dir, &o.seg, o.map.whole()).map(|()| true),
-            }
+            let let_go = |e: &std::io::Error| match o.spare {
+                true => !vault::is_sync_failure(e),
+                false => no_room(e).is_some(),
+            };
+            Seg::ord_written(&self.dir, &o.seg, o.map.whole(), let_go)
         };
         match written {
             Ok(true) => {

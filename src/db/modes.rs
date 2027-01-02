@@ -89,22 +89,30 @@ use super::*;
 // reader sees no batch of a run whose commit failed. A write of the run's
 // file the device refuses fails the commit it is made in, under every policy,
 // and that commit drops its batch as a refused write of the log drops one:
-// the file, which holds every commit before it, is cut back to the run's last
-// commit, behind a sync where anything was cut, the run is closed there, the
-// batch is read by no handle and written by no later call, and the next
-// commit commits (`Db::unwrite_run_batch`). Under a cipher the same holds of
-// a write of the log that was to carry the run's batch. Nothing of a refused
-// write is held for a later commit or sync, but under `Explicit`, whose run
-// holds its commits for a whole write: a call that finds the device refusing
-// them, a commit's own batch aside, puts them back for the next to write, and
-// what the run's helper is refused is the writer's to write
-// (`Options::held_runs_whole`). A step of the cut that fails is
-// kept as a failed sync is. A failed fdatasync of the run's file, the
-// commit's own or the one a thread makes behind the writer, or a writeback
-// that thread waited for and the device refused, is kept as the log's is, and
-// the run is never closed into a segment over it. The batch of the commit
-// that answers it is cut out of the run's table at the table's mark
-// (`Db::cut_run_at_mark`), which stands until the store is reopened: no
+// the file is cut back to the run's last commit, behind a sync where anything
+// was cut, and the run is closed there; the batch is read by no handle and
+// written by no later call, and the next commit commits
+// (`Db::unwrite_run_batch`). Under a cipher the same holds of a write of the
+// log that was to carry the run's batch. The close writes too, an index of
+// the run's keys above all, so the device is asked for the room first.
+// Refused, as by a full disk, the run stays open, its table cut at its last
+// commit and written no more, and the next call that needs the run closed --
+// a write, a `flush`, a seal, the close -- asks again and answers the
+// device's error for as long as it is refused (`Db::close_cut_run`). Nothing
+// of a refused write is held for a later commit or sync, but under `Explicit`
+// and `Unlogged`, whose run holds its commits for a whole write
+// (`Options::held_runs_whole`). There the device may refuse the commits before
+// the batch as well: of a commit that fails, of a rollback, of a write that
+// ends the run, of a seal and of a `sync`. They stay in the run's table,
+// committed and read, and the next call that needs them on the file writes
+// them first, as the store's drop does where the device takes them by then.
+// What the run's helper is refused is the writer's to write. A step of the cut
+// that fails is kept as a failed sync is. A failed fdatasync of the run's
+// file, the commit's own or the one a thread makes behind the writer, or a
+// writeback that thread waited for and the device refused, is kept as the
+// log's is, and the run is never closed into a segment over it. The batch of
+// the commit that answers it is cut out of the run's table at the table's
+// mark (`Db::cut_run_at_mark`), which stands until the store is reopened: no
 // handle reads the batch, a handle that reads what is staged included, nor
 // the writer, while the run stands or once a write has left it. What a
 // reopened store holds of it is the device's to say.
@@ -121,10 +129,12 @@ use super::*;
 // the open. An ordered index written behind its segment's landing
 // (`Options::ords_behind`) that fails is kept too, its segment landed and
 // readable: at any step where a seal or a run made it, and of a merge's or
-// one an open composed at a failed sync alone. From the failure on, every
-// commit, `sync`, `flush` and `settle` (and so `Db::zpages_settle` under
-// `ZPages::Always`, which settles first) answers it, of its kind and in its
-// own words after words that say the store refuses them until it is reopened.
+// one an open composed at a failed sync alone. One there is no room to write
+// is not: it stays in memory, whoever made it, and the next open composes it
+// again. From the failure on, every commit, `sync`, `flush` and `settle` (and
+// so `Db::zpages_settle` under `ZPages::Always`, which settles first) answers
+// it, of its kind and in its own words after words that say the store refuses
+// them until it is reopened.
 // A commit is refused before anything of its batch reaches the log, and its
 // batch is dropped. A commit made before the failure stays as its policy made
 // it: one whose sync returned is durable in the log, which the open replays.
@@ -192,8 +202,9 @@ pub enum SyncPolicy {
     /// there to be written at once (`SegmentOptions::write_piece`), and
     /// writes the rest to its own file at a `sync`, where the run ends and
     /// where the store is dropped; it stands or falls with the frames before
-    /// it. Where the process has one processor it writes each commit as it
-    /// does under `EveryN`, unsynced.
+    /// it, so a process's death may take more of it than
+    /// `Options::wal_hold_bytes`. Where the process has one processor it
+    /// writes each commit as it does under `EveryN`, unsynced.
     ///
     /// Its failures are the other policies' wherever the log is written.
     /// A write of the held batches the device refuses is put back: every
@@ -216,6 +227,13 @@ pub enum SyncPolicy {
     /// segments, so its batches stay held, and are written to the log's
     /// file where the store is dropped; a `sync` after the failure answers
     /// it and promises nothing.
+    ///
+    /// A commit of an ordered run that the device refuses a write, as a full
+    /// disk does, answers the error and commits nothing, its own batch alone
+    /// dropped. The commits held before it stay held and are read; the next
+    /// write, `sync`, `flush` or close writes them first, and answers the error
+    /// while the device refuses it. Once there is room the store goes on
+    /// without being reopened.
     Explicit,
     /// Nothing at a commit, as under `Explicit`, and no log of it either: a
     /// commit costs what its writes to memory do. A `sync` is a `flush`,
@@ -228,9 +246,12 @@ pub enum SyncPolicy {
     /// store sealed of its own accord meanwhile: what reopens is a prefix of
     /// what was committed, each commit whole. Nothing is held for a log; what
     /// is not yet durable stands in the live table, whose size the seal's
-    /// threshold bounds (`Options::seal_bytes`). A run of ordered ingest writes
-    /// its file as it does under `Explicit`, `Options::wal_hold_bytes` of what
-    /// it committed waiting for that at the most.
+    /// threshold bounds (`Options::seal_bytes`), and `Options::wal_hold_bytes`
+    /// bounds only what of a run of ordered ingest waits for its file. Such a
+    /// run is held and written as under `Explicit`, and a commit of it that the
+    /// device refuses a write answers as there; under [`Atomicity::Write`],
+    /// which takes no write back, its batch is held on with the commits before
+    /// it.
     ///
     /// Choose it over `Explicit` where syncs are rare, or never made: a `sync`
     /// here writes segments, where that one writes a log. It is the one policy

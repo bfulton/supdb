@@ -184,8 +184,14 @@ impl Db {
             }
         }
         // A table a sync handed to a seal is already going: what is live
-        // after this is a fresh table, and empty.
-        self.take_fresh_mem()?;
+        // after this is a fresh table, and empty. An open run's, cut at its
+        // last commit, goes here.
+        if self.mem_handed.is_some() {
+            if self.direct.is_some() {
+                return self.close_cut_run(None);
+            }
+            self.take_fresh_mem()?;
+        }
         if self.mem().ordered {
             // The ordered memtable is the direct segment: committing what
             // is staged and closing it is the seal.

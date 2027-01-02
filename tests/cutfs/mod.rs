@@ -413,6 +413,20 @@ static GATE: RwLock<()> = RwLock::new(());
 
 thread_local! {
     static INSIDE: Cell<bool> = const { Cell::new(false) };
+    /// The write this thread is making, or the room it asks for its file
+    /// (`fallocate`): the descriptor, the offset where one is named, and the
+    /// length.
+    static WRITE: Cell<Option<(c_int, Option<i64>, usize)>> = const { Cell::new(None) };
+}
+
+/// The bytes the write, or the `fallocate`, a fault (`Session::fault`) is asked
+/// about would add to its file's length: nothing for any other call.
+pub fn grows() -> u64 {
+    let Some((fd, at, n)) = WRITE.get() else {
+        return 0;
+    };
+    let len = std::fs::metadata(format!("/proc/self/fd/{fd}")).map_or(0, |m| m.len());
+    (write_at(fd, at, len) + n as u64).saturating_sub(len)
 }
 
 const TRAIL: usize = 4000;
@@ -818,7 +832,12 @@ fn on_fd_over(
     let watched = enter(|| {
         let p = fd_path(fd)?;
         let sid = find(&p)?;
-        Some(step(sid, what, &p))
+        if let Some((at, n)) = span {
+            WRITE.set(Some((fd, at, n)));
+        }
+        let fault = step(sid, what, &p);
+        WRITE.set(None);
+        Some(fault)
     })
     .flatten();
     match watched {
@@ -847,6 +866,18 @@ fn on_fd_over(
     }
 }
 
+/// Where a write at `at`, or where the descriptor stands, begins in its file
+/// of `len` bytes.
+fn write_at(fd: c_int, at: Option<i64>, len: u64) -> u64 {
+    match at {
+        Some(at) => at as u64,
+        // SAFETY: two calls that move nothing and take no pointer.
+        None if unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_APPEND != 0 => len,
+        // SAFETY: as above.
+        None => unsafe { libc::syscall(libc::SYS_lseek, fd, 0, libc::SEEK_CUR) }.max(0) as u64,
+    }
+}
+
 /// The sectors a write of `n` bytes is about to go over, kept as they
 /// stand where the file's last sync did not leave them so.
 fn keep_over(fd: c_int, at: Option<i64>, n: usize) {
@@ -856,13 +887,7 @@ fn keep_over(fd: c_int, at: Option<i64>, n: usize) {
         return;
     };
     let len = f.metadata().map_or(0, |m| m.len());
-    let at = match at {
-        Some(at) => at as u64,
-        // SAFETY: two calls that move nothing and take no pointer.
-        None if unsafe { libc::fcntl(fd, libc::F_GETFL) } & libc::O_APPEND != 0 => len,
-        // SAFETY: as above.
-        None => unsafe { libc::syscall(libc::SYS_lseek, fd, 0, libc::SEEK_CUR) }.max(0) as u64,
-    };
+    let at = write_at(fd, at, len);
     let from = at / SECTOR as u64 * SECTOR as u64;
     let to = (at + n as u64).div_ceil(SECTOR as u64) * SECTOR as u64;
     let to = to.min(len);
@@ -2140,10 +2165,14 @@ pub unsafe extern "C" fn ftruncate64(fd: c_int, len: i64) -> c_int {
 pub unsafe extern "C" fn fallocate(fd: c_int, mode: c_int, at: i64, len: i64) -> c_int {
     let zeroes = mode & libc::FALLOC_FL_ZERO_RANGE != 0;
     let what = if zeroes { "zero_range" } else { "fallocate" };
+    if mode & libc::FALLOC_FL_KEEP_SIZE == 0 {
+        WRITE.set(Some((fd, Some(at), len as usize)));
+    }
     // SAFETY: as `fsync`.
     let r = ret_int(on_fd(fd, what, || unsafe {
         libc::syscall(libc::SYS_fallocate, fd, mode, at, len)
     }));
+    WRITE.set(None);
     if r == 0 && zeroes && ACTIVE.load(Ordering::Acquire) != 0 {
         enter(|| {
             let id = id_of_fd(fd)?;

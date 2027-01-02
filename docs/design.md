@@ -240,10 +240,11 @@ Under `SyncPolicy::Explicit` a commit's frames are held in the process until
 a `sync`, a rotation or a size cap writes them. A held batch that a durable
 manifest comes to cover is never written to the log.
 
-There a run of ordered ingest holds its commits too, until the thread behind it
-can write 2 MiB of its records at once: the page cache keeps a file in pages the
-size of the writes that made them, and a point read of a large store costs less
-from large ones. On one processor each commit writes its own.
+There, and under `Unlogged`, a run of ordered ingest holds its commits too,
+until the thread behind it can write 2 MiB of them at once: the page cache keeps
+a file in pages the size of the writes that made them, and a point read of a
+large store costs less from large ones. On one processor, or with
+`Options::wal_hold_bytes` under two pieces, each commit writes its own.
 
 ## Compaction and routing
 

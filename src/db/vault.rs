@@ -7734,8 +7734,9 @@ pub(crate) fn data_file(path: &Path) -> Result<File> {
     ))
 }
 
-/// The temp names a held file is copied under (`copied_anew`): of a seal's
-/// form, and of an envelope's under a cipher, which an open sweeps.
+/// The temp names a held file is copied under (`copied_anew`), and room is
+/// asked for under (`room_for`): of a seal's form, and of an envelope's under a
+/// cipher, which an open sweeps.
 pub(crate) const HELD: &str = "seal-held.tmp";
 #[cfg(feature = "cipher")]
 const HELD_ENVELOPE: &str = "x-held.tmp";
@@ -7769,6 +7770,28 @@ fn copy_bytes(f: &File, to: &File) -> Result<()> {
 
 /// What `copy_bytes` reads and writes at once.
 const COPY_STEP: usize = 1 << 20;
+
+/// Whether the device has room for `len` bytes more beside the store in
+/// `dir`, asked by writing them: zeros, in a file of the directory's own that
+/// is gone again as this returns, whatever form the store is kept in. The
+/// write's refusal is the answer where it has not. For a step that is made
+/// whole once it is begun (`Db::close_cut_run`).
+#[cold]
+#[inline(never)]
+pub(crate) fn room_for(dir: &Path, len: u64) -> Result<()> {
+    #[cfg(feature = "cipher")]
+    let at = under(dir).map_or_else(|| dir.join(HELD), |v| v.real().join(HELD_ENVELOPE));
+    #[cfg(not(feature = "cipher"))]
+    let at = dir.join(HELD);
+    let f = create_plain(&at).map(File::os)?;
+    let zeros = vec![0; len.min(COPY_STEP as u64) as usize];
+    let asked = (0..len).step_by(COPY_STEP).try_for_each(|o| {
+        let n = (len - o).min(COPY_STEP as u64) as usize;
+        f.write_all_at(&zeros[..n], o)
+    });
+    let _ = std::fs::remove_file(&at);
+    asked
+}
 
 /// A manifest slot's bytes made durable as the page cache holds them: an
 /// fdatasync of `f`, the file at `path` as the open read it, recorded once

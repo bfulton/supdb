@@ -1274,7 +1274,11 @@ pub struct Db {
     /// hand-off on. It is replaced by whichever side publishes first --
     /// the landing, with an empty table, or the writer at its next write
     /// (`take_fresh_mem`), which freezes it under a fresh one -- and this
-    /// is cleared once the writer has seen it replaced.
+    /// is cleared once the writer has seen it replaced. With a run open
+    /// (`direct`), which a hand-off closes, it is that run's table, cut at the
+    /// run's last commit (`cut_run_stays`): nothing is written into it either,
+    /// and the next call that needs it closed closes the run
+    /// (`close_cut_run`).
     pub(super) mem_handed: Option<std::sync::Arc<MemTable>>,
     /// When the writer last came out of its look for room before a freeze:
     /// what the time a seal's pieces take the merges is counted from

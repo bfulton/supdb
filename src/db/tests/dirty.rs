@@ -909,6 +909,161 @@ fn cut_to_nothing(deleted: bool) {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A batch dropped from a run that cannot be closed yet, the device refusing
+/// what the run's commits left for a whole write piece or the kernel a block of
+/// the next table, is dropped all the same, and the run is left to be read and
+/// written no more: a read under `Isolation::Dirty` keeps every record it began
+/// with whatever is put after, none begun after it reads the batch, nor does the
+/// writer or any other handle, and a write refused while the run cannot be closed
+/// is its commit's answer and no failure the store keeps. Then the run closes
+/// before the next write, whose batch begins a run of its own, and a reopen holds
+/// the commits. By `rollback`, which answers `Ok`, and by a commit that answers a
+/// write refused for its size, whose batch goes the same way.
+#[test]
+fn a_staged_batch_goes_from_a_run_that_cannot_be_closed_yet() {
+    const COMMITTED: usize = 100;
+    const STAGED: usize = 300;
+    const AFTER: usize = 1_000;
+    assert!(
+        crate::bytes::processors() > 1,
+        "premise: a commit waits for a piece"
+    );
+    // The commits, and the first `after` records of the batch behind them.
+    let holds = |r: &Reader, after: usize, tag: &str| {
+        let mut want = (0..COMMITTED).chain(AFTER..AFTER + after);
+        r.scan(b"", usize::MAX, |k, v| {
+            let n = want.next().unwrap_or_else(|| panic!("{tag}: {k:?}"));
+            is_the_nth(n, k, v);
+        })
+        .unwrap();
+        assert_eq!(want.next(), None, "{tag}");
+    };
+    for (sync, device) in [
+        (SyncPolicy::Explicit, true),
+        (SyncPolicy::Unlogged, true),
+        (SyncPolicy::Explicit, false),
+        (SyncPolicy::EveryN(1_000), false),
+        (SyncPolicy::Always, false),
+    ] {
+        for by_commit in [false, true] {
+            let tag = format!("{sync:?}, the device {device}, by a commit {by_commit}");
+            let dir = crate::scratch::path("dirty-close-refused");
+            let _ = std::fs::remove_dir_all(&dir);
+            let opts = Options { sync, ..run_opts() };
+            let mut db = Db::create(&dir, opts).unwrap();
+            for i in 0..COMMITTED {
+                db.put(&run_key(i), &run_value(i));
+            }
+            db.commit().unwrap();
+            let (_, held) = db.run_written_and_held().expect("premise: a run");
+            assert_eq!(held > 0, sync.by_hand(), "{tag}: premise: its commit waits");
+            let snapshot = db.reader().unwrap();
+            snapshot.snapshot();
+            for i in COMMITTED..COMMITTED + STAGED {
+                db.put(&run_key(i), &run_value(i));
+            }
+            // Filed in the writer's own forms, the batch with the rest.
+            assert_eq!(held_by(&db), COMMITTED + STAGED, "{tag}: premise");
+            let filed = |db: &Db| db.fs().scan_keys.borrow().is_some();
+            assert!(filed(&db), "{tag}: premise: the writer's snapshot");
+            let latest = db.reader().unwrap();
+            let r = db.reader().unwrap();
+            r.set_isolation(Isolation::Dirty);
+            let dropped = db.seal_waits().batches_dropped;
+            let mut n = 0;
+            r.scan(b"", usize::MAX, |k, v| {
+                // At the first record of the batch, which a write would be over.
+                if n == COMMITTED {
+                    if device {
+                        db.fail_next_two_run_writes();
+                    } else {
+                        // The next table's index, which no read asks for.
+                        db.refuse_blocks(BlockSite::IndexDoubling, 0, u64::MAX);
+                    }
+                    if by_commit {
+                        db.put(&vec![b'z'; MAX_KEY_LEN + 1], b"too long");
+                        let e = db.commit().unwrap_err();
+                        assert_ne!(e.kind(), crate::ErrorKind::Kept, "{tag}: {e}");
+                    } else {
+                        db.rollback().unwrap_or_else(|e| panic!("{tag}: {e}"));
+                    }
+                    assert!(db.direct.is_some(), "{tag}: premise: the run stands");
+                    assert!(db.table_handed(), "{tag}: to be written no more");
+                    let now = db.seal_waits().batches_dropped;
+                    assert_eq!(now, dropped + 1, "{tag}: dropped");
+                    assert!(!filed(&db), "{tag}: with the forms that held it");
+                    holds(&db, 0, &format!("{tag}: the writer"));
+                    db.put(&run_key(AFTER), b"refused with the run's close");
+                    let e = db.commit().unwrap_err();
+                    assert_ne!(e.kind(), crate::ErrorKind::Kept, "{tag}: {e}");
+                    db.refuse_blocks(BlockSite::IndexDoubling, 0, 0);
+                    assert!(!db.fail_no_run_write(), "{tag}: premise: refused twice");
+                    for i in AFTER..AFTER + STAGED {
+                        db.put(&run_key(i), &run_value(i));
+                    }
+                    assert!(!db.table_handed(), "{tag}: the run closed for a write");
+                    holds(&latest, 0, &format!("{tag}: a handle"));
+                }
+                is_the_nth(n, k, v);
+                n += 1;
+            })
+            .unwrap();
+            assert_eq!(n, COMMITTED + STAGED, "{tag}: the scan begun before it");
+            db.commit().unwrap_or_else(|e| panic!("{tag}: after: {e}"));
+            for (h, who) in [(&*db, "the writer"), (&latest, "a handle"), (&r, "dirty")] {
+                holds(h, STAGED, &format!("{tag}: {who}, behind a commit"));
+            }
+            holds(&snapshot, 0, &format!("{tag}: a snapshot"));
+            assert!(db.direct.is_some(), "{tag}: a run of its own");
+            db.sync().unwrap();
+            drop((snapshot, latest, r));
+            db.crash();
+            let db = Db::open(&dir, Options::default()).unwrap();
+            holds(&db, STAGED, &format!("{tag}: reopened"));
+            drop(db);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+/// A run's first batch, dropped where the next table is refused a block: there
+/// is no file yet and no commit for the run to stand on, so the batch cannot be
+/// dropped, and the store keeps that (`Db::rollback`).
+#[test]
+fn a_runs_first_batch_whose_drop_is_refused_memory_is_kept() {
+    let dir = crate::scratch::path("dirty-first-refused");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Db::create(&dir, run_opts()).unwrap();
+    db.put(&run_key(0), &run_value(0));
+    assert!(live(&db).ordered, "premise: the table of a run");
+    assert!(db.direct.is_none(), "premise: with nothing committed");
+    db.refuse_blocks(BlockSite::IndexDoubling, 0, u64::MAX);
+    for what in ["the rollback", "the one after"] {
+        let e = db.rollback().expect_err(what);
+        assert_eq!(e.kind(), crate::ErrorKind::Kept, "{what}: {e}");
+    }
+    assert!(db.blocks_refused() > 0, "premise: a block refused");
+    db.refuse_blocks(BlockSite::IndexDoubling, 0, 0);
+    let e = db.commit().expect_err("a commit");
+    assert_eq!(e.kind(), crate::ErrorKind::Kept, "{e}");
+    drop(db);
+    let db = Db::open(&dir, Options::default()).unwrap();
+    assert_eq!(held_by(&db), 0, "reopened");
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// How many records `r` holds, the first so many of a run's.
+fn held_by(r: &Reader) -> usize {
+    let mut n = 0;
+    r.scan(b"", usize::MAX, |k, v| {
+        is_the_nth(n, k, v);
+        n += 1;
+    })
+    .unwrap();
+    n
+}
+
 /// A record laid in a run after its cut would go over one a read may be at:
 /// a checked build refuses it before a byte is laid.
 #[cfg(debug_assertions)]

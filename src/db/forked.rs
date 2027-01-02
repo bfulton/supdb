@@ -8,7 +8,9 @@
 //! in the child as one that keeps a failure (`Shared::wedge`): every call
 //! that promises anything answers it, by the tests those calls make already
 //! and at no cost to any of them, and nothing of the store reaches its files
-//! from there.
+//! from there. A write that ends an ordered run whose commits wait in memory,
+//! which would put them on its file first, is refused as well
+//! (`Db::run_tail_out`).
 //!
 //! A child the C library makes runs the handlers here (`pthread_atfork`:
 //! `fork`, the Python `multiprocessing` default). One made by the `clone`
@@ -190,8 +192,10 @@ impl Db {
     /// which a C library answers in a child as it likes; and their memory
     /// goes back through locks another thread may have held at the fork, as
     /// the shared state's would, which the segment work holds a share of, the
-    /// writer's forms' and snapshot's, and a handed table's, whose last holder
-    /// this may be. A mapped block of a size no pool keeps, as the writer's
+    /// writer's forms' and snapshot's, a handed table's, whose last holder
+    /// this may be, and that of the word a closed run's helper left, which
+    /// holds the pool of blocks (`LooseRun::helper`). A mapped block of a size
+    /// no pool keeps, as the writer's
     /// memo of decoded groups may have, goes back as in the parent: the list
     /// it is on is held across the fork.
     /// The trim of a store that closes, whose look takes one of those locks,
@@ -201,6 +205,7 @@ impl Db {
     pub(super) fn drop_in_child(&mut self) {
         self.wal.stray = true;
         std::mem::forget(self.direct.take());
+        std::mem::forget(std::mem::take(&mut self.loose_runs));
         #[cfg(feature = "cipher")]
         std::mem::forget(self.vault.take());
         let gone = MaintHome::Away(MaintAway {

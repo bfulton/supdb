@@ -425,7 +425,10 @@ answers is `Io`, with `raw_os_error()` 28 (`ENOSPC`), or `Kept`:
 
 - **A commit's own write.** The commit answers `Io` and none of its batch is in
   the store. Once there is room, stage the batch again and commit it: the store
-  goes on without being reopened.
+  goes on without being reopened. After a refused commit of keys that arrive in
+  order, the next write needs room for the index of those already committed too.
+  Under `Atomicity::Write`, which has no batch, the writes stand, and the next
+  call that finds room writes them.
 - **A seal's segment, or a manifest slot.** The store keeps the failure. Every
   commit, `sync`, `flush`, `settle` and `close` after it answers `Kept`, and
   freeing space changes nothing until the store is dropped and opened again.
