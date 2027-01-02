@@ -1,0 +1,19 @@
+rv_c2_rounds exit 0 ok. 1 passed; 0 failed reports 0 12:34:42
+rv_c2_public exit 0 ok. 1 passed; 0 failed reports 0 12:34:42
+rv_c1_public exit 0 ok. 1 passed; 0 failed reports 0 12:34:42
+cx exit 0 ok. 1 passed; 0 failed reports 0 12:40:09
+rv_scan_as_it_comes exit 101 FAILED. 0 passed; 1 failed reports 0 12:40:09
+beside exit 0 ok. 1 passed; 0 failed reports 0 12:42:15
+cw exit 0 ok. 1 passed; 0 failed reports 0 12:46:36
+rv_drain exit 0 ok. 1 passed; 0 failed reports 0 12:53:39
+rv_scan_then_read exit 0 ok. 1 passed; 0 failed reports 0 13:00:41
+tables exit 0 ok. 9 passed; 0 failed reports 0 13:07:04
+faulty exit 0 ok. 1 passed; 0 failed reports 0 13:11:27
+pins-readers exit 0 ok. 1 passed; 0 failed reports 0 13:17:21
+pins-a exit 124  reports 0 13:17:42
+pins-scan exit 0 ok. 1 passed; 0 failed reports 0 13:18:07
+wide exit 0 ok. 1 passed; 0 failed reports 0 13:18:31
+refused exit 0 ok. 1 passed; 0 failed reports 0 13:24:25
+rv_kill exit 0 ok. 1 passed; 0 failed reports 0 13:25:08
+hop exit 0 ok. 1 passed; 0 failed reports 0 13:25:33
+ALLDONE 13:25:33
