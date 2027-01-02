@@ -1,0 +1,3 @@
+guided: the red input of each target crashes it: store
+guided: store: 648 runs, coverage 36626 to 40268
+guided: ok (store 648 runs, coverage 36626 to 40268)

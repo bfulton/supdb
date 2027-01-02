@@ -1,0 +1,46 @@
+INFO: Running with entropic power schedule (0xFF, 100).
+INFO: Seed: 3932207116
+INFO: Loaded 1 modules   (858389 inline 8-bit counters): 858389 [0x55ed63f59f90, 0x55ed6402b8a5), 
+INFO: Loaded 1 PC tables (858389 PCs): 858389 [0x55ed6402b8a8,0x55ed64d449f8), 
+INFO:     4189 files found in /tmp/guided4/1/corpus
+INFO:       43 files found in fuzz/corpus/store
+INFO: seed corpus: files: 4232 min: 1b max: 397b total: 287588b rss: 115Mb
+#64	pulse  cov: 35263 ft: 77968 corp: 58/97b exec/s: 21 rss: 182Mb
+#128	pulse  cov: 36056 ft: 83716 corp: 113/235b exec/s: 21 rss: 183Mb
+#256	pulse  cov: 38851 ft: 97766 corp: 209/579b exec/s: 21 rss: 187Mb
+#512	pulse  cov: 42470 ft: 122034 corp: 392/1625b exec/s: 16 rss: 190Mb
+#1024	pulse  cov: 43729 ft: 133968 corp: 708/4820b exec/s: 14 rss: 194Mb
+#2048	pulse  cov: 46586 ft: 151135 corp: 1256/17Kb exec/s: 15 rss: 205Mb
+#4096	pulse  cov: 48527 ft: 162778 corp: 2046/78Kb exec/s: 16 rss: 217Mb
+#4616	INITED cov: 48812 ft: 164303 corp: 2190/108Kb exec/s: 17 rss: 217Mb
+#4655	REDUCE cov: 48812 ft: 164303 corp: 2190/108Kb lim: 400 exec/s: 17 rss: 217Mb L: 130/394 MS: 2 ShuffleBytes-EraseBytes-
+#4678	RELOAD cov: 48812 ft: 164307 corp: 2191/108Kb lim: 400 exec/s: 17 rss: 217Mb
+#4706	NEW    cov: 48812 ft: 164308 corp: 2192/108Kb lim: 400 exec/s: 17 rss: 225Mb L: 214/394 MS: 1 ChangeBit-
+#4707	NEW    cov: 48812 ft: 164544 corp: 2193/108Kb lim: 400 exec/s: 17 rss: 225Mb L: 194/394 MS: 1 ShuffleBytes-
+#4711	NEW    cov: 48812 ft: 164546 corp: 2194/108Kb lim: 400 exec/s: 17 rss: 225Mb L: 97/394 MS: 4 CrossOver-ChangeBit-InsertByte-ShuffleBytes-
+#4754	NEW    cov: 48812 ft: 164549 corp: 2195/109Kb lim: 400 exec/s: 17 rss: 225Mb L: 149/394 MS: 2 InsertByte-ChangeBinInt-
+#4765	NEW    cov: 48812 ft: 164552 corp: 2196/109Kb lim: 400 exec/s: 17 rss: 225Mb L: 127/394 MS: 1 ChangeBinInt-
+#4776	REDUCE cov: 48812 ft: 164552 corp: 2196/109Kb lim: 400 exec/s: 17 rss: 225Mb L: 32/394 MS: 1 EraseBytes-
+#4818	NEW    cov: 48812 ft: 164557 corp: 2197/109Kb lim: 400 exec/s: 17 rss: 225Mb L: 16/394 MS: 1 CopyPart-
+#4838	NEW    cov: 48812 ft: 164558 corp: 2198/109Kb lim: 400 exec/s: 17 rss: 225Mb L: 200/394 MS: 4 CopyPart-CMP-ShuffleBytes-ShuffleBytes- DE: "\377\001"-
+#4897	NEW    cov: 48812 ft: 164577 corp: 2199/109Kb lim: 400 exec/s: 17 rss: 225Mb L: 47/394 MS: 1 ChangeBit-
+#4910	NEW    cov: 48819 ft: 164585 corp: 2200/109Kb lim: 400 exec/s: 17 rss: 225Mb L: 113/394 MS: 1 ChangeBit-
+#4931	NEW    cov: 48819 ft: 164586 corp: 2201/109Kb lim: 400 exec/s: 17 rss: 225Mb L: 144/394 MS: 5 InsertRepeatedBytes-ShuffleBytes-CMP-CMP-InsertRepeatedBytes- DE: "k00252"-"\377\377(\255"-
+#4978	NEW    cov: 48820 ft: 164587 corp: 2202/109Kb lim: 400 exec/s: 17 rss: 225Mb L: 136/394 MS: 1 CopyPart-
+#5018	NEW    cov: 48820 ft: 164591 corp: 2203/109Kb lim: 400 exec/s: 17 rss: 225Mb L: 23/394 MS: 2 InsertByte-CrossOver-
+#5020	NEW    cov: 48820 ft: 164594 corp: 2204/109Kb lim: 400 exec/s: 17 rss: 225Mb L: 92/394 MS: 2 ChangeByte-CMP- DE: "\001\000\000\000\000\000\000\004"-
+#5036	NEW    cov: 48820 ft: 164595 corp: 2205/109Kb lim: 400 exec/s: 17 rss: 232Mb L: 40/394 MS: 5 ChangeBinInt-ChangeByte-ChangeBinInt-ChangeBinInt-InsertByte-
+#5053	NEW    cov: 48820 ft: 164608 corp: 2206/110Kb lim: 400 exec/s: 17 rss: 232Mb L: 258/394 MS: 5 InsertRepeatedBytes-ChangeBinInt-CopyPart-InsertByte-CrossOver-
+#5090	DONE   cov: 48820 ft: 164608 corp: 2206/110Kb lim: 400 exec/s: 17 rss: 232Mb
+###### Recommended dictionary. ######
+"\377\001" # Uses: 14
+"k00252" # Uses: 4
+"\377\377(\255" # Uses: 8
+"\001\000\000\000\000\000\000\004" # Uses: 1
+###### End of recommended dictionary. ######
+Done 5090 runs in 287 second(s)
+stat::number_of_executed_units: 5090
+stat::average_exec_per_sec:     17
+stat::new_units_added:          17
+stat::slowest_unit_time_sec:    0
+stat::peak_rss_mb:              232

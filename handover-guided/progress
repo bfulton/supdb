@@ -1,0 +1,5 @@
+first exit 0
+worker 1 exit 0 rounds 20 kept 4205 cov cov: 48820
+worker 3 exit 0 rounds 20 kept 4387 cov cov: 48992
+worker 2 exit 0 rounds 20 kept 4344 cov cov: 48679
+ALLDONE
