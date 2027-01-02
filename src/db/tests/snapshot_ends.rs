@@ -159,6 +159,26 @@ fn sees(r: &Reader, round: u8) {
     assert_eq!(n, 4000);
 }
 
+/// That `v` is of `round`, as read in an operation begun before the next
+/// round was written: or of that next one where the store takes each write by
+/// itself, whose live table in the operation's state went on taking writes.
+fn of_its_state(r: &Reader, round: u8, v: &[u8], what: &str) {
+    let since = r.opts.atomicity == Atomicity::Write && v == [round + 1; 100];
+    assert!(v == [round; 100] || since, "{what}: {} of {round}", v[0]);
+}
+
+/// `sees` from inside an operation begun before the next round was written
+/// (`of_its_state`).
+fn sees_its_state(r: &Reader, round: u8, what: &str) {
+    let mut n = 0;
+    r.scan(b"", usize::MAX, |_: &[u8], v: &[u8]| {
+        of_its_state(r, round, v, what);
+        n += 1;
+    })
+    .unwrap();
+    assert_eq!(n, 4000, "{what}");
+}
+
 /// What is replaced in a segment's own words -- its form file, its copy of
 /// the heads -- waits for a snapshot that holds the segment, and not for
 /// one taken before the segment was.
@@ -277,6 +297,12 @@ fn a_move_inside_a_snapshots_scan_holds_what_it_moves_to() {
         } else {
             assert!(first < r.upto.get() && r.upto.get() < u64::MAX);
             assert!(r.state().born <= r.upto.get(), "short of its own state");
+            let since = {
+                let db = db.borrow();
+                let _op = db.op();
+                db.state().born
+            };
+            assert!(r.upto.get() < since, "past what came after its taking");
             sees(&r, 2);
         }
         drop(r);
@@ -289,8 +315,10 @@ fn a_move_inside_a_snapshots_scan_holds_what_it_moves_to() {
 /// handle's pin has an end from the cursor's making, and none once the last
 /// cursor is gone, in whichever order they go and whether each is dropped or
 /// read out. Every read begun beside them reads their state, and a state
-/// published since is held by none of them. In the clear and under a cipher,
-/// whose cursors mark their handle's depth (`RESTED`).
+/// published since is held by none of them. In the clear, under a cipher,
+/// whose cursors mark their handle's depth (`RESTED`), and in a store that
+/// takes each write by itself, whose handles are held as under
+/// `Isolation::Dirty` and asked for the latest commit (`Reader::held_as`).
 #[test]
 fn a_standing_cursors_pin_ends_until_the_last_cursor_goes() {
     for (name, opts) in each_store() {
@@ -307,6 +335,7 @@ fn a_cursors_end(name: &str, opts: Options) {
         for order in [[0usize, 1, 2], [2, 1, 0], [1, 0, 2], [1, 2, 0]] {
             let what = format!("{name}, {order:?}, read out {read_out}");
             let r = db.reader().unwrap();
+            asks_for_the_latest(&r, &what);
             let mut stand = [Some(r.cursor(b"", usize::MAX)), None, None];
             let end = r.upto.get();
             assert!(r.state().born <= end && end < u64::MAX, "{what}");
@@ -318,17 +347,17 @@ fn a_cursors_end(name: &str, opts: Options) {
             assert!(end < now, "{what}: the premise, a state past the end");
             let held = db.shared.readers.oldest_reaching(now);
             assert_eq!(held, u64::MAX, "{what}: nothing past it is held");
-            sees(&r, round);
+            sees_its_state(&r, round, &what);
             for c in &mut stand[1..] {
                 *c = Some(r.cursor(b"", usize::MAX));
             }
             for (gone, &i) in order.iter().enumerate() {
                 assert_eq!((r.upto.get(), slot(&r)), (end, end), "{what}, {gone} gone");
-                sees(&r, round);
+                sees_its_state(&r, round, &what);
                 let mut c = stand[i].take().unwrap();
                 if read_out {
                     while let Some((_, v)) = c.next_value().unwrap() {
-                        assert_eq!(v[0], round, "{what}");
+                        of_its_state(&r, round, v, &what);
                     }
                 }
             }
@@ -342,9 +371,10 @@ fn a_cursors_end(name: &str, opts: Options) {
 }
 
 /// A cursor beside anything else its handle holds or does: under a
-/// snapshot the end is the snapshot's and outlives it, inside a read none is
-/// given, and a move of the handle beside one takes the end away before the
-/// state it moves to is loaded, until the cursor's end.
+/// snapshot the end is the snapshot's and outlives it, inside a read and
+/// under `Isolation::Dirty` none is given, and a move of the handle beside
+/// one takes the end away before the state it moves to is loaded, until the
+/// cursor's end.
 #[test]
 fn a_cursor_beside_a_snapshot_a_read_or_a_move_leaves_the_ends_they_have() {
     for (name, opts) in each_store() {
@@ -404,7 +434,10 @@ fn a_cursor_beside(name: &str, opts: Options) {
         r.set_isolation(Isolation::Latest);
         assert_eq!((r.upto.get(), slot(&r)), (u64::MAX, u64::MAX));
     }
-    drop(c);
+    r.set_isolation(Isolation::Dirty);
+    let dirty = r.cursor(b"", usize::MAX);
+    assert_eq!(ends_of(&r), ENDLESS, "{name}: a dirty one's");
+    drop((dirty, c));
     drop((r, db));
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -460,6 +493,7 @@ fn a_long_scan_alone(name: &str, opts: Options) {
     let (d, mut db) = fixture(&format!("scan-alone-{name}"), opts);
     fill(&mut db, 1);
     let r = db.reader().unwrap();
+    asks_for_the_latest(&r, name);
     let all: Scan = &|r, f| r.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| f());
     let few: Scan = &|r, f| r.scan(b"", 20, |_: &[u8], _: &[u8]| f());
     let past = [0xff; 5];
@@ -654,7 +688,7 @@ fn a_long_scans_end_goes(name: &str, opts: Options) {
         let what = format!("{name}, to {to:?}");
         let mut moved = false;
         r.scan(b"", usize::MAX, |_: &[u8], v: &[u8]| {
-            assert_eq!(v, [round; 100], "{what}: its own state to its end");
+            of_its_state(&r, round, v, &what);
             if moved {
                 return;
             }
@@ -993,9 +1027,32 @@ fn a_snapshots_release_asks_for_what_it_freed_to_be_given_back() {
     }
 }
 
-/// `inline` for a store in the clear and, where the build has the cipher,
-/// for one whose files are sealed, each by name.
+/// `inline` for a store in the clear, where the build has the cipher for
+/// one whose files are sealed, and for one that takes each write by itself,
+/// each by name.
 fn each_store() -> Vec<(&'static str, Options)> {
+    let mut stores = batch_stores();
+    stores.push(("each-write", each_write()));
+    stores
+}
+
+/// That `r` asked for the latest commit and is held to it, or in a store that
+/// takes each write by itself to every write made, as a handle under
+/// `Isolation::Dirty` is: what was asked alone tells the two apart there
+/// (`Reader::isolation_now`).
+fn asks_for_the_latest(r: &Reader, what: &str) {
+    let held = match r.opts.atomicity {
+        Atomicity::Write => Isolation::Dirty,
+        Atomicity::Batch => Isolation::Latest,
+    };
+    let of = (r.isolation(), r.isolation.get());
+    assert_eq!(of, (Isolation::Latest, held), "premise: {what}");
+}
+
+/// The stores of batches among them: for the forms the scans publish, which
+/// are none while the live table is one every handle writes
+/// (`Reader::cache_on`), and for the closes, which are no handle's.
+fn batch_stores() -> Vec<(&'static str, Options)> {
     vec![
         ("clear", inline()),
         #[cfg(all(target_os = "linux", feature = "cipher"))]
@@ -1135,6 +1192,80 @@ fn a_state_published_as_a_snapshot_is_taken_inside_a_read_is_held() {
     }
 }
 
+/// And of one taken where the handle's pin has an end, a cursor's here, which
+/// the state it looks at first is past: the end is out of the slot before that
+/// look, so that the state and its live table stand though the store is
+/// rewritten and swept before the look is over.
+#[test]
+fn a_state_replaced_as_a_cursors_handle_takes_a_snapshot_is_held() {
+    use super::reader_enter::BEFORE_LOAD;
+    for (what, opts) in [("batches", inline()), ("each write", each_write())] {
+        let (dir, mut db) = fixture("ends-past-a-cursor", opts);
+        fill(&mut db, 1);
+        let r = db.reader().unwrap();
+        let c = r.cursor(b"", usize::MAX);
+        let end = r.upto.get();
+        assert!(end < u64::MAX, "{what}: premise: an end to take away");
+        fill(&mut db, 2);
+        let db = std::rc::Rc::new(std::cell::RefCell::new(db));
+        let d = db.clone();
+        let rewrite = move || {
+            let mut db = d.borrow_mut();
+            let looked_at = {
+                let _op = db.op();
+                assert!(db.state().born > end, "{what}: premise: past the end");
+                std::sync::Arc::downgrade(db.mem())
+            };
+            fill(&mut db, 3);
+            waits(&db.shared);
+            assert!(looked_at.upgrade().is_some(), "{what}: freed in the look");
+        };
+        BEFORE_LOAD.with(|b| *b.borrow_mut() = Some(Box::new(rewrite)));
+        r.snapshot();
+        let ran = BEFORE_LOAD.with(|b| b.borrow().is_none());
+        assert!(ran, "{what}: premise: rewritten as it was taken");
+        drop(c);
+        ends_past_what_it_loads(&r, what);
+        sees(&r, 3);
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// And of what a builder ahead holds (`Reader::pin_at`), its state published
+/// right before it loads it by a segment's return to the plain mapping, which
+/// leaves what a form is made of.
+#[test]
+fn a_state_published_as_a_builder_takes_it_is_held() {
+    let opts = Options {
+        key_check: crate::KeyCheck::AtFirstRead,
+        ..inline()
+    };
+    let (dir, mut db) = fixture("ends-a-builders", opts.clone());
+    fill(&mut db, 1);
+    db.close().unwrap();
+    let db = Db::open(&dir, opts).unwrap();
+    let r = db.reader().unwrap();
+    let (at, was) = {
+        let _op = db.op();
+        let (log, len, wm) = db.commit_at();
+        let gen = db.state().forms_gen;
+        (AtCommit { gen, wm, log, len }, db.state().born)
+    };
+    let db = std::rc::Rc::new(std::cell::RefCell::new(db));
+    let d = db.clone();
+    super::reader_enter::BEFORE_LOAD
+        .with(|b| *b.borrow_mut() = Some(Box::new(move || d.borrow_mut().settle().unwrap())));
+    assert!(r.pin_at(&at), "premise: a return leaves the forms' mark");
+    assert!(r.state().born > was, "premise: published as it was taken");
+    ends_past_what_it_loads(&r, "a builder's");
+    sees(&r, 1);
+    drop(r);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// And of one taken beside a cursor of its handle as the writer leaves a run
 /// of ordered ingest: the snapshot waits for the table past the run
 /// (`Reader::dirty_at`), which is published after its first look, and holds
@@ -1198,6 +1329,38 @@ fn a_snapshot_that_waits_out_a_run_beside_a_cursor_holds_what_it_loads() {
     reader.join().unwrap();
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A snapshot let go inside a read of its handle, one taken there or one the
+/// read began under, leaves the handle's next no pin and no end of a move's:
+/// that one has its own, past what it loads.
+#[test]
+fn a_snapshot_let_go_inside_a_read_leaves_the_next_its_own_end() {
+    for taken_before in [false, true] {
+        let what = format!("taken before the read: {taken_before}");
+        let (dir, mut db) = fixture("ends-let-go", inline());
+        fill(&mut db, 1);
+        let r = db.reader().unwrap();
+        if taken_before {
+            r.snapshot();
+        }
+        let mut first = true;
+        r.scan(b"", 10, |_: &[u8], _: &[u8]| {
+            if std::mem::take(&mut first) {
+                r.snapshot();
+                r.release();
+            }
+        })
+        .unwrap();
+        assert_eq!(ends_of(&r), ENDLESS, "{what}: premise: let go");
+        fill(&mut db, 2);
+        r.snapshot();
+        ends_past_what_it_loads(&r, &what);
+        sees(&r, 2);
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// An item a snapshot holds, in a list with one a read holds: the sweep
@@ -1454,7 +1617,7 @@ fn by_the_end(w: [usize; 5]) -> [usize; 4] {
 /// all until it ends.
 #[test]
 fn a_long_scan_keeps_no_more_than_a_cursor_over_its_walk() {
-    for (name, opts) in each_store() {
+    for (name, opts) in batch_stores() {
         let hows = [
             ("a cursor", 0),
             ("a scan", 10),
@@ -1542,7 +1705,7 @@ fn a_long_scan_keeps_no_more_than_a_cursor_over_its_walk() {
 /// not yet sealed, one a commit where a new handle scans after each.
 #[test]
 fn a_long_scan_holds_the_forms_it_walks_and_no_scan_snapshot() {
-    for (name, opts) in each_store() {
+    for (name, opts) in batch_stores() {
         let (dir, db) = published(&format!("scan-in-place-{name}"), opts);
         let sh = db.shared.clone();
         let r = db.reader().unwrap();
@@ -1694,7 +1857,7 @@ fn a_range_found_long_keeps_nothing_made_since() {
         };
         let (mut n, mut kept) = (0, Vec::new());
         r.scan_range(b"", &[0xff; 5], usize::MAX, |_: &[u8], v: &[u8]| {
-            assert_eq!(v, [1; 100], "{name}: key {n}");
+            of_its_state(&r, 1, v, name);
             n += 1;
             match n {
                 10 => {
@@ -2257,7 +2420,7 @@ fn what_is_replaced_beside_a_standing_cursor_goes_whatever_its_files_are() {
 /// among it, and the forms it makes once it goes on are of its own state.
 #[test]
 fn a_builder_ahead_keeps_its_own_state_and_nothing_since() {
-    for (name, opts) in each_store() {
+    for (name, opts) in batch_stores() {
         a_builder_keeps(name, opts);
     }
 }
@@ -4363,7 +4526,7 @@ fn a_sweep_waits_for_no_start_of_the_trim_thread() {
 #[test]
 fn a_close_that_joins_the_trim_thread_holds_nothing_of_the_cache() {
     // In the clear there is no cache to hold.
-    for (name, opts) in each_store().into_iter().skip(1) {
+    for (name, opts) in batch_stores().into_iter().skip(1) {
         let opts = Options {
             forms_to_fit: true,
             publish_in_background: true,
@@ -4406,7 +4569,7 @@ fn a_close_that_joins_the_trim_thread_holds_nothing_of_the_cache() {
 /// written back, which a checked build refuses over anything lent.
 #[test]
 fn a_close_frees_what_waits_for_the_device_with_nothing_lent() {
-    for (name, opts) in each_store() {
+    for (name, opts) in batch_stores() {
         let opts = Options {
             one_file: true,
             publish_in_background: true,

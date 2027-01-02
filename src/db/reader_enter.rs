@@ -33,9 +33,10 @@ thread_local! {
     /// anything else its publisher does (`Db::swap_state`).
     pub(super) static AFTER_PUBLISH: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
-    /// A test's turn, once, right before a snapshot this thread takes
-    /// loads its state (`Reader::snapshot`), or, in one taken inside an
-    /// operation, right after its first look at the store's
+    /// A test's turn, once, right before a snapshot this thread takes, or a
+    /// builder ahead's hold of a commit, loads its state
+    /// (`Reader::snapshot`, `Reader::pin_at`), or, in a snapshot taken inside
+    /// an operation, right after its first look at the store's
     /// (`Reader::move_to`).
     pub(super) static BEFORE_LOAD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
@@ -1974,6 +1975,8 @@ impl Reader {
             self.release();
         }
         self.pin_own();
+        #[cfg(test)]
+        before_snapshots_load();
         let p = self.shared.state.load(AtomicOrdering::Acquire);
         // SAFETY: pinned above, so not freed under this handle.
         if unsafe { &*p }.forms_gen != gen {

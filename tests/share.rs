@@ -3702,11 +3702,12 @@ fn every_read(r: &supdb::Reader, keys: &[Vec<u8>]) -> Vec<Vec<Vec<u8>>> {
 
 /// A snapshot taken before any write has come to the table every handle
 /// writes leaves that table open: the next write lands in it with no commit
-/// asked, however many snapshots are taken first, and the snapshots see none
-/// of the writes by any read -- while the table is written, once a snapshot
-/// after the writes has closed it, once it is frozen and past the merge of
-/// what it held. One that closed it had handles that take one after another
-/// close every table before a write reached it, and the writes wait on.
+/// asked, however many snapshots are taken first and whatever they scan, and
+/// the snapshots see none of the writes by any read -- while the table is
+/// written, once a snapshot after the writes has closed it, once it is frozen
+/// and past the merge of what it held. One that closed it had handles that
+/// take one after another close every table before a write reached it, and the
+/// writes wait on.
 #[test]
 fn a_snapshot_before_a_tables_first_write_leaves_it_open_and_unread() {
     let d = common::scratch("snapshot-unwritten");
@@ -3746,9 +3747,14 @@ fn a_snapshot_before_a_tables_first_write_leaves_it_open_and_unread() {
     for write in kinds {
         assert!(write().unwrap(), "a write waited for a commit");
     }
+    hold("written");
+    assert!(
+        w.put(&key(5), b"put").unwrap(),
+        "closed by scans that read nothing of it"
+    );
     let after = every_read(&w, &keys);
     assert!(after != before, "the premise: the writes are there to see");
-    hold("written");
+    hold("read by the handle that wrote");
     let late = db.reader().unwrap();
     late.snapshot();
     assert!(
