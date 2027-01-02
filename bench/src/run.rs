@@ -11883,7 +11883,7 @@ mod tests {
         one.bound_start_bytes = Some(1 << 20);
         one.start_process_bytes = Some(12 << 20);
         one.bound_room_above = Some(13 << 30);
-        one.malloc_heaps = malloc_heaps();
+        one.malloc_heaps = Some(2);
         let ms = pass_measurements(5_000, "supdb", Guarantee::Durable, &one);
         for q in [
             "group_bytes",
