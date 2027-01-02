@@ -24,6 +24,9 @@ def sub(path, old, new):
     s = open(path).read()
     assert s.count(old) == 1, (path, old, s.count(old))
     open(path, "w").write(s.replace(old, new))
+if names:
+    # Two engines are two packages of one name, which a workspace does not take as members.
+    sub("bench/Cargo.toml", "\n[workspace]\n", '\n[workspace]\nexclude = ["vendor"]\n')
 dep = 'supdb010 = { package = "supdb", path = "vendor/v010-engine" }\n'
 sub("bench/Cargo.toml", dep, dep + "".join(f'e{x} = {{ package = "supdb", path = "vendor/{x}-engine" }}\n' for x in names))
 sub("bench/src/pair010.rs", "adapter!(new, supdb);\n", "adapter!(new, supdb);\n" + "".join(f"adapter!(m{x}, e{x});\n" for x in names))
