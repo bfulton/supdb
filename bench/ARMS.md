@@ -52,6 +52,18 @@ process's death alone, or neither until the arm's `sync`.
 | LMDB, encrypted build | 0.9.90, its development branch `mdb.master3`, whose header is dated May 2017 | the `lmdb-master3-sys` crate |
 | FASTER | its C++ store at [332ea7d](https://github.com/microsoft/FASTER/commit/332ea7d), the last commit of the repository | `scripts/faster.sh` |
 
+RocksDB's latest release is 11.14.0 (November 2026), and the latest the `rocksdb`
+crate carries is 11.8.1. Over the 10.4.2 the arms run, 11.8.1 is no faster: at a
+hundred thousand and a million keys, durable and buffered, no rate of the five
+arms paired is higher in every round, and at a million 32 of their 58 are lower in
+every round, the median of an arm's rates 0.85x to 0.93x (`python3
+scripts/pair_builds.py BENCH BENCH_OF_11_8_1 SIZE --passes
+load,read,read-threaded,scan,mixes --arms
+rocksdb-tuned,rocksdb-tuned-nosync,rocksdb-tuned-memtable,rocksdb-tuned-nosync-memtable,rocksdb-plain`,
+`ROUNDS=6` at the first and `4` at the second, over the suite of `234f019b4`, the
+second build with that commit's `handover/patches/rocks11.patch` laid in). So the
+arms stay with 10.4.2.
+
 LMDB's latest release is 1.0.2 (September 2026). Over the 0.9.70 the arms run it
 loads, reads, scans and runs the mixes no faster: at a hundred thousand and a
 million keys, durable and buffered, no rate of either is higher in every round.

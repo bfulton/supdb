@@ -148,4 +148,5 @@ SAME = {
  1202: 'the sync of a store that takes each write by itself is a flush, which hands no table to a seal and marks it',
  1219: 'an end handed on while other cursors stand is taken away with the last of them, as theirs is',
  1232: 'a writer that has given its forms up holds no table, which the count of the tables says too',
+ 1155: 'the store reads through its own handle inside an operation of its own (WRITER_OP), so no scan of it is at the depth of one call, which is asked first',
 }
