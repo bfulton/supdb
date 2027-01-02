@@ -1,0 +1,85 @@
+diff --git a/src/db/tests/snapshot_ends.rs b/src/db/tests/snapshot_ends.rs
+index 9bb523f5..a9b84218 100644
+--- a/src/db/tests/snapshot_ends.rs
++++ b/src/db/tests/snapshot_ends.rs
+@@ -635,6 +635,43 @@ fn a_scan_of_no_limit_ends_its_pin_whatever_it_reads() {
+     }
+ }
+ 
++/// Where something is sealed a range is long by its bytes, as a scan of a
++/// limit is: one of many pages of keys that stops short of them gives its
++/// handle's pin no end.
++#[test]
++fn a_range_over_sealed_records_is_long_by_its_bytes() {
++    const LONG: usize = 1 << 30;
++    for (store, base) in batch_stores() {
++        let opts = Options {
++            scan_readahead_bytes: LONG,
++            ..base
++        };
++        let (d, mut db) = fixture("range-by-bytes", opts);
++        fill(&mut db, 1);
++        let r = db.reader().unwrap();
++        {
++            let _op = r.entered();
++            let mean = r.state().mean_key_bytes;
++            assert!(mean > 0, "premise: {store}: something sealed");
++            assert!(mean * 8000 < LONG, "premise: {store}: {mean} a key");
++        }
++        let past = [0xff; 5];
++        let range: Scan = &|r, f| {
++            let n = r.scan_range(b"", &past, usize::MAX, |_: &[u8], _: &[u8]| f());
++            assert!(
++                matches!(n, Ok(4000)),
++                "premise: pages up to their most: {n:?}"
++            );
++            n
++        };
++        assert_eq!(ends_over(&r, store, range), [ENDLESS; 2], "{store}");
++        let all: Scan = &|r, f| r.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| f());
++        assert!(a_scans(ends_over(&r, store, all)[0]), "premise: {store}");
++        drop((r, db));
++        let _ = std::fs::remove_dir_all(&d);
++    }
++}
++
+ /// The end a long scan gives its handle's pin stands for every operation
+ /// begun inside the scan, a cursor kept past it included, and goes with the
+ /// last of them however that ends: by its keys, by a panic of the callback, or
+diff --git a/tests/share.rs b/tests/share.rs
+index ea537c84..3a96b8e1 100644
+--- a/tests/share.rs
++++ b/tests/share.rs
+@@ -4418,15 +4418,17 @@ fn a_write_that_cannot_end_a_run_is_told_as_one_not_taken() {
+ /// after as many writes as there were of them, the writes over keys its
+ /// shared table holds already among them, whoever makes them: the table's
+ /// length counts its keys and none of those, so a store written over a few of
+-/// its keys read as near one point read for good.
++/// its keys read as near one point read for good. And each write counts once,
++/// one that gives the shared table a key it lacks like any other.
+ #[cfg(feature = "testing")]
+ #[test]
+ fn writes_over_a_shared_tables_keys_count_toward_the_stretch_after_a_point_read() {
+     const KEYS: usize = 4_000;
+     const HOT: usize = 40;
+-    for handle_writes in [false, true] {
++    for (handle_writes, fresh) in [(false, false), (false, true), (true, false), (true, true)] {
+         for handle_reads in [false, true] {
+-            let what = format!("a handle writes {handle_writes}, reads {handle_reads}");
++            let what =
++                format!("a handle writes {handle_writes}, reads {handle_reads}, new keys {fresh}");
+             let d = common::scratch("share-near");
+             let mut db = Db::create(&d, options()).unwrap();
+             for i in 0..KEYS {
+@@ -4450,7 +4452,10 @@ fn writes_over_a_shared_tables_keys_count_toward_the_stretch_after_a_point_read(
+             while !db.points_far() {
+                 assert!(wrote <= near + 2 * HOT, "{what}: near past {wrote}");
+                 for i in 0..HOT {
+-                    let k = key(i * 97);
++                    let k = match fresh {
++                        false => key(i * 97),
++                        true => key(KEYS + wrote + i),
++                    };
+                     if handle_writes {
+                         while !h.put(&k, b"again").unwrap() {
+                             db.commit().unwrap();
