@@ -264,6 +264,82 @@ fn opened(
     same(&db, &model, "after a reopen")
 }
 
+/// What a slot has for the files a segment is given once it stands, in each kind
+/// of store: the place of each in a store of one file, half of `SLOT_ROW` at the
+/// most, and nothing in any other, whose slot names the segments alone. That is
+/// what a run's close asks the device for beside what the slot written last says
+/// (`Db::run_close_writes`).
+#[test]
+fn a_slot_of_one_file_has_a_row_for_each_file_a_segment_is_given_later() {
+    for (sealed, one_file) in [(false, false), (false, true), (true, false), (true, true)] {
+        if sealed && !cfg!(feature = "cipher") {
+            continue;
+        }
+        let what = format!("sealed {sealed}, one file {one_file}");
+        let dir = crate::scratch::path(&format!("slot-rows-{sealed}-{one_file}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        store(&dir, slot_opts(sealed, one_file));
+        let mut db = Db::open(&dir, slot_opts(sealed, one_file)).unwrap();
+        db.settle().unwrap();
+        let names: Vec<String> = {
+            let _op = db.op();
+            db.segs().iter().map(|s| s.name.clone()).collect()
+        };
+        let covered = db.wal.seq;
+        let image = || manifest_image(&db.dir, 1 << 40, covered, 0, 0, &names).unwrap();
+        let with = image().len();
+        let given: Vec<_> = names
+            .iter()
+            .flat_map(|n| [Db::ord_name_for(n), zfile::zpg_name_for(n)])
+            .flatten()
+            .map(|n| db.dir.join(n))
+            .filter(|p| vault::is_file(p))
+            .collect();
+        assert!(given.len() >= names.len(), "{what}: premise: {given:?}");
+        for p in &given {
+            vault::remove_file(p).unwrap();
+        }
+        let rows = with - image().len();
+        assert_eq!(rows > 0, one_file, "{what}: {rows} bytes");
+        assert!(
+            rows as u64 <= write::SLOT_ROW / 2 * given.len() as u64,
+            "{what}: {rows} bytes for {} files",
+            given.len()
+        );
+        drop(db);
+        // And beside what the slot lacks of the other one, and the 64 KiB of the
+        // rest, a run's close asks for those rows.
+        let _ = std::fs::remove_dir_all(&dir);
+        store(&dir, slot_opts(sealed, one_file));
+        let mut db = Db::open(
+            &dir,
+            Options {
+                direct_ingest: true,
+                ..slot_opts(sealed, one_file)
+            },
+        )
+        .unwrap();
+        // With nothing of the log's left in the live table, where no run begins.
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.append(b"z", b"a run's");
+        db.commit().unwrap();
+        assert!(db.direct.is_some(), "{what}: premise: a run");
+        let lacks = {
+            let len = |n| std::fs::metadata(dir.join(n)).unwrap().len();
+            len(MANIFEST_SLOTS[0]).abs_diff(len(MANIFEST_SLOTS[1]))
+        };
+        let least = lacks + rows as u64 + (64 << 10);
+        let asks = {
+            let _op = db.op();
+            db.run_close_writes().unwrap()
+        };
+        assert!(asks >= least, "{what}: {asks} asked, {least} at the least");
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// Every word of a slot of a store of `slot_opts(sealed, one_file)` changed,
 /// one at a time, under the checksums and the seal made for what it then
 /// says, and no other slot beside it: the open refuses it with every file as

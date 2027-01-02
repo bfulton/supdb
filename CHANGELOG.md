@@ -482,9 +482,9 @@ the open, and refuses a newer one by its version.
   were right. The store now answers the failure and takes no further commit until
   it is reopened. Where the device has no room for an index that is written
   behind its seal, as most are, the store goes on and keeps it in memory, and the
-  next open makes it again. One that a merge or an open makes stops nothing where
-  it cannot be written, but for a failed sync. The first open by this release
-  makes every such index again.
+  next open makes it again. So it does where one written behind a merge or an
+  open is refused, whatever refused it but a failed sync. The first open by this
+  release makes every such index again.
 
 ## 0.1.0 (2026-12-03)
 

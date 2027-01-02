@@ -1854,6 +1854,101 @@ fn a_failure_that_waits_stops_no_look_at_the_handles() {
     }
 }
 
+/// A commit that answers a failure of the segment work's holds the live table,
+/// a run's or one of keys in no order, to a seal's size as any other commit does
+/// where it drops none of the writes (`Db::look_behind_answer`): behind one in
+/// every commit the table stood unsealed. What that look is refused itself is the
+/// next commit's to answer, which looks again.
+#[test]
+fn a_commit_that_answers_a_failure_seals_a_table_that_is_due() {
+    const SEAL: usize = 64 << 10;
+    for run in [true, false] {
+        let what = if run { "a run" } else { "keys in no order" };
+        let dir = crate::scratch::path(&format!("answer-seals-{run}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut db = crate::db::Db::create(
+            &dir,
+            crate::Options {
+                atomicity: crate::Atomicity::Write,
+                sync: crate::SyncPolicy::Unlogged,
+                direct_ingest: run,
+                seal_bytes: SEAL,
+                compact: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut n = 0u32;
+        let key = |n: u32| match run {
+            true => format!("k{n:08}"),
+            false => format!("{:08x}", n.wrapping_mul(0x9e37_79b1)),
+        };
+        let mut batch = |db: &mut crate::db::Db| {
+            for _ in 0..100 {
+                db.append(key(n).as_bytes(), &[7; 100]);
+                n += 1;
+            }
+        };
+        batch(&mut db);
+        db.commit().unwrap();
+        assert_eq!(db.direct.is_some(), run, "{what}: premise");
+        let one = db.live_table_bytes();
+        let fails = |db: &crate::db::Db| {
+            db.shared.put_maint_err(std::io::Error::other("a merge's"));
+        };
+        let mut most = 0;
+        for _ in 0..40 {
+            fails(&db);
+            batch(&mut db);
+            let e = db.commit().expect_err("a failure in every batch");
+            assert!(e.to_string().contains("a merge's"), "{what}: {e}");
+            most = most.max(db.live_table_bytes());
+        }
+        assert!(most < SEAL + 2 * one, "{what}: {most} bytes in the table");
+        // A seal for each time it came due, and one for the rest.
+        db.flush().unwrap();
+        let pieces = db.levels().1;
+        assert!((5..=8).contains(&pieces), "{what}: {pieces} seals");
+        if !run {
+            while db.live_table_bytes() < SEAL - one {
+                batch(&mut db);
+                db.commit().unwrap();
+            }
+            fails(&db);
+            batch(&mut db);
+            batch(&mut db);
+            // The table behind the one the look seals.
+            db.refuse_blocks(crate::db::BlockSite::IndexDoubling, 0, 1);
+            let e = db.commit().expect_err("what waits");
+            assert!(e.to_string().contains("a merge's"), "{e}");
+            assert_eq!(db.blocks_refused(), 1, "premise: the look refused");
+            assert!(db.live_table_bytes() >= SEAL, "premise: not sealed");
+            let e = db.commit().expect_err("what the look met");
+            assert!(!e.to_string().contains("a merge's"), "{e}");
+            assert!(db.live_table_bytes() < SEAL, "sealed by that commit's look");
+            db.commit().unwrap();
+            // And the same of the table a handle waits for.
+            let r = db.reader().unwrap();
+            assert!(!r.put(b"a handle's", b"1").unwrap(), "premise: none yet");
+            fails(&db);
+            db.refuse_blocks(crate::db::BlockSite::Any, 0, u64::MAX);
+            let e = db.commit().expect_err("what waits");
+            assert!(e.to_string().contains("a merge's"), "{e}");
+            assert!(db.blocks_refused() > 0, "premise: the look refused");
+            db.refuse_blocks(crate::db::BlockSite::Any, 0, 0);
+            assert!(!r.put(b"a handle's", b"1").unwrap(), "premise: none made");
+            let e = db.commit().expect_err("what the look met");
+            assert!(!e.to_string().contains("a merge's"), "{e}");
+            assert!(r.put(b"a handle's", b"1").unwrap(), "that commit's look");
+            db.commit().unwrap();
+        }
+        assert_eq!(db.count(key(0).as_bytes()).unwrap(), 1, "{what}");
+        assert_eq!(db.count(key(4_000).as_bytes()).unwrap(), 1, "{what}");
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// The same of a failure the store keeps, the seal queue's stop: the batch
 /// its look dropped, of a run or of the log, is that commit's to answer,
 /// and with nothing staged the commit has nothing to answer and is over.

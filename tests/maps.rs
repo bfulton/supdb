@@ -263,6 +263,43 @@ fn a_refused_block_as_a_run_is_left_refuses_the_batch() {
     );
 }
 
+/// A batch that a run's end is refused the memory to move is refused once: no
+/// write of it behind the first tries the move again, which copies everything
+/// staged in the run. The commit that drops it starts the next one afresh.
+#[test]
+fn a_batch_a_run_cannot_be_left_with_is_moved_once() {
+    let d = common::scratch("leave-once");
+    let mut db = Db::create(&d, opts()).unwrap();
+    for i in 0..10 {
+        db.append(format!("run-{i:04}").as_bytes(), b"v");
+    }
+    db.commit().unwrap();
+    assert!(run_open(&d), "the premise, a run");
+    for i in 10..15 {
+        db.append(format!("run-{i:04}").as_bytes(), b"v");
+    }
+    db.refuse_blocks(BlockSite::ArenaTail, 0, u64::MAX);
+    db.delete(b"a0");
+    let once = db.blocks_refused();
+    assert!(once > 0, "the premise, a move refused");
+    for i in 1..10 {
+        db.delete(format!("a{i}").as_bytes());
+    }
+    assert_eq!(db.blocks_refused(), once, "the move tried again");
+    db.refuse_blocks(BlockSite::ArenaTail, 0, 0);
+    let e = db.commit().expect_err("the refusal is the commit's answer");
+    assert_eq!(e.kind(), supdb::ErrorKind::Io, "the kernel's kind: {e}");
+    assert!(read_vec(&db, b"run-0010").is_empty(), "the batch dropped");
+    db.append(b"run-0010", b"again");
+    db.delete(b"run-0000");
+    db.commit().unwrap();
+    assert!(!run_open(&d) || read_vec(&db, b"run-0000").is_empty());
+    assert_eq!(read_vec(&db, b"run-0010"), [b"again".to_vec()]);
+    assert_eq!(read_vec(&db, b"run-0009"), [b"v".to_vec()]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A run left for a put, the hashed table it moves to refused its index
 /// (`Db::leave_direct`, the fresh table made before anything of the run
 /// is taken): the put is refused, the run as it stood.

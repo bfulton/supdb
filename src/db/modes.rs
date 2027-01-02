@@ -143,18 +143,17 @@ use super::*;
 // party that syncs the store's directory -- the writer, the segment work,
 // each merge -- does so through a handle of its own held from before the
 // names it covers, so a failure one reports is reported to each other's next
-// fsync, and kept by whichever hears it. Reads go on. A write the store takes
-// before the commit that refuses it is dropped where it needs room in the
-// frozen tables and the stopped queue leaves none: a write that ends an
-// ordered run, whose close freezes the run's table, and the first write after
-// a `sync` handed the live table to a seal (`Options::adaptive_shape`, with
-// the segment work on a thread of its own), which freezes the handed table. A
-// failed write that is put back -- the log's, a run's, a merge's whose output
-// is dropped with its inputs standing -- is answered once, by the call that
-// met it or by the next commit. So is a rotation of the log that is refused,
-// and the step that says in the log that a run of ordered ingest closed with
-// commits no sync covered: the call that answers it makes the step again,
-// before anything is logged past the run.
+// fsync, and kept by whichever hears it. Reads go on. Of the writes made
+// before the commit that refuses them the store takes all but two: one that
+// ends an ordered run is dropped, and so is the first after a `sync` handed the
+// live table to a seal (`Options::adaptive_shape`, with the segment work on a
+// thread of its own), which freezes that table, where the stopped queue leaves
+// no room for it among the frozen ones. A failed write that is put back -- the
+// log's, a run's, a merge's whose output is dropped with its inputs standing --
+// is answered once, by the call that met it or by the next commit. So is a
+// rotation of the log that is refused, and the step that says in the log that a
+// run of ordered ingest closed with commits no sync covered: the call that
+// answers it makes the step again, before anything is logged past the run.
 
 /// When a commit is durable: at every commit (`Always`), at every `n`th
 /// (`EveryN`), or where the program says, with the commits since then kept in

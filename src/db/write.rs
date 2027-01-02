@@ -61,6 +61,11 @@ impl Drop for Leaving {
 /// it held any.
 const HEARD_MAX: usize = 16;
 
+/// The most a manifest's slot holds, in a store of one file, for what a segment
+/// is given once it stands, its ordered index and its form file: the name and the
+/// place of each there, sixty bytes at the most.
+pub(super) const SLOT_ROW: u64 = 128;
+
 /// The pieces an open renamed to their runs' temp names (`Db::take_back`),
 /// each with that name: named as they were found where the open refuses the
 /// store, which drops this.
@@ -140,7 +145,7 @@ impl Db {
     }
 
     /// A write refused for `e`, which the close of its run met: the close is
-    /// asked for no more until the next commit (`close_refused`).
+    /// asked for no more until the next commit (`close_was_refused`).
     #[cold]
     #[inline(never)]
     fn refuse_for_close(&mut self, e: &std::io::Error) {
@@ -150,20 +155,28 @@ impl Db {
         }
     }
 
-    /// Whether a write that a run is to be closed for is refused with no try at
-    /// the close, which asks the device for its room each time: where the device
-    /// has refused it since the last commit, and where the commit drops the batch
-    /// for what waits. Not behind another refusal in a store that takes each write
-    /// by itself (`Atomicity::Write`), a write too long for instance: that is
-    /// answered once, and of the writes behind it alone by an answer of their own.
-    /// Nor under a kept failure (`Db::lost`), which waits for every call: the
-    /// close asks for nothing there (`run_close_asks`), and is made.
+    /// Whether a run's close was tried since the last commit for a write of this
+    /// batch, and refused: its room on the device, or the memory its staged
+    /// writes move to.
+    #[inline]
+    fn close_was_refused(&self) -> bool {
+        self.lost.is_none() && matches!(self.refused, Refused::Waits { close: true })
+    }
+
+    /// Whether a write that a refused run is to be closed for is refused with no
+    /// try at the close, which asks the device for its room each time: where one
+    /// was made since the last commit (`close_was_refused`), and where the commit
+    /// drops the batch for what waits. Not behind another refusal in a store that
+    /// takes each write by itself (`Atomicity::Write`), a write too long for
+    /// instance: that is answered once, and of the writes behind it alone by an
+    /// answer of their own. Nor under a kept failure (`Db::lost`), which waits for
+    /// every call: the close asks for nothing there (`run_close_asks`), and is
+    /// made.
     #[cold]
     #[inline(never)]
     fn close_refused(&self) -> bool {
-        self.lost.is_none()
-            && self.pending_err.is_some()
-            && (matches!(self.refused, Refused::Waits { close: true }) || !self.goes_past())
+        self.close_was_refused()
+            || (self.lost.is_none() && self.pending_err.is_some() && !self.goes_past())
     }
 
     /// `e`, the device's refusal of what had to be on it ahead of a write, as
@@ -2013,7 +2026,7 @@ impl Db {
             self.refuse_write(forked::refusal());
             return false;
         }
-        if self.run_was_refused() && self.close_refused() {
+        if self.close_was_refused() || (self.run_was_refused() && self.close_refused()) {
             return false;
         }
         let fresh = match self.fresh_table() {
@@ -2071,7 +2084,8 @@ impl Db {
                 MemTable::append_bytes(v),
                 &self.r.shared.readers,
             ) {
-                self.refuse_write(e);
+                // Which copied every write staged in the run so far.
+                self.refuse_for_close(&e);
                 return false;
             }
             fresh.append(
@@ -3070,7 +3084,32 @@ impl Db {
         self.refused = Refused::Nothing;
         let e = self.fail_staged(e);
         self.answer_unsaid();
+        self.look_behind_answer();
         e
+    }
+
+    /// What a commit that answers a failure does all the same in a store that
+    /// takes each write by itself (`Atomicity::Write`), where it drops none: the
+    /// look at the handles, one of which may wait for a table (`share_look`), and
+    /// the live table held to the size a seal takes it at. A program with a write
+    /// refused in every batch wrote one table without end. What either meets is
+    /// the next commit's (`owe`).
+    #[cold]
+    #[inline(never)]
+    fn look_behind_answer(&mut self) {
+        if !self.shared.puts_share || !self.goes_past() || self.mem_handed.is_some() {
+            return;
+        }
+        if let Err(e) = self.share_look() {
+            self.owe(e);
+        }
+        self.hold_run_writes();
+        let threshold = self.threshold_for(self.opts.seal_idle && self.read_mode.2);
+        if !self.run_waits() && self.seal_is_due(threshold) {
+            if let Err(e) = self.seal_live(false) {
+                self.owe(e);
+            }
+        }
     }
 
     /// A commit refused by a failure of the store's segment work that no
@@ -3083,7 +3122,9 @@ impl Db {
     #[inline(never)]
     pub(super) fn refuse_for_maint(&mut self, e: std::io::Error) -> std::io::Error {
         let e = self.heard(e);
-        self.fail_staged(e)
+        let e = self.fail_staged(e);
+        self.look_behind_answer();
+        e
     }
 
     /// A failure of what a commit did after its batch was committed
@@ -3476,9 +3517,9 @@ impl Db {
     /// What a seal is refused is kept (`Db::lost`), so the device is asked for
     /// the whole of what the close writes first (`run_close_writes`). Where it
     /// is room that the device lacks, as where an earlier call was refused the
-    /// close, nothing of the store's but a merge writes into what it has
-    /// meanwhile: the seals in flight land before (`seals_land`), and the
-    /// run's own behind it is waited for.
+    /// close, nothing of the store's but a merge, or the build of a form file,
+    /// writes into what it has meanwhile: the seals in flight land before
+    /// (`seals_land`), and the run's own behind it is waited for.
     ///
     /// What is refused, of this or of the writes before it, is the answer, and
     /// leaves the run to be closed by the next call; a failed sync, or a writer
@@ -3616,8 +3657,10 @@ impl Db {
     /// copy of the whole beside it (`copy_run`); under a cipher the envelope
     /// alone, the run's own file being one of memory; the ordered index, whose
     /// keys are eight bytes each and whose Bloom under two; and what the
-    /// manifest's slot and the log's header take. A store of one file lays each
-    /// file it makes on a boundary.
+    /// manifest's slot and the log's header take, the slot what it lacks of the
+    /// one written last, neither being ever cut (`manifest_write_slot`). A store
+    /// of one file lays each file it makes on a boundary, and its slot has a row
+    /// for each a segment may have been given since (`SLOT_ROW`).
     ///
     /// Of the run's commits, whatever is staged in its table behind them. One
     /// whose first commit was refused (`run_batch_stays`) has no index to write.
@@ -3643,7 +3686,14 @@ impl Db {
         } else {
             index
         };
-        Ok(segment + file(16 * mem.len() as u64) + (64 << 10))
+        let slot = |name: &str| vault::len(self.dir.join(name)).unwrap_or(0);
+        let slots = MANIFEST_SLOTS.map(slot);
+        let rows = match self.opts.one_file {
+            true => SLOT_ROW * self.segs().len() as u64,
+            false => 0,
+        };
+        let landing = slots[0].abs_diff(slots[1]) + rows + (64 << 10);
+        Ok(segment + file(16 * d.committed as u64) + landing)
     }
 
     /// The open run's writer made again over its file, whose records are then
@@ -3936,10 +3986,9 @@ impl Db {
     /// into a run under an inline bound of nothing (`goes_direct`, on the
     /// test every write of a run already makes), so the next write leaves
     /// the run as a write below its greatest does (`leave_direct`), which
-    /// freezes the table where the frozen list has room and drops the
-    /// write where it has none. For a store that has kept a failure
-    /// (`Db::lost`), which opens no run again: a store's bound is its
-    /// options', read where it opens.
+    /// freezes the table where the frozen list has room, and drops the
+    /// write. For a store that has kept a failure (`Db::lost`), which opens no
+    /// run again: a store's bound is its options', read where it opens.
     #[cold]
     #[inline(never)]
     pub(super) fn run_takes_no_write(&mut self) {

@@ -34,7 +34,9 @@ type Life = (
 type Kept = (usize, usize, usize);
 
 /// `room`: the room the store reads through the seam (limit, others,
-/// kernel), or the memory stated (`common::ROOM`) where none is given.
+/// kernel), or the memory stated (`common::ROOM`) where none is given. Under
+/// one a snapshot keeps the table of the updates, which a landing lets go of
+/// otherwise: the merge behind it then starts out of reach of the room.
 /// `sizes`: a value's bytes as it is loaded and as it is written over.
 fn life(name: &str, room: Option<(u64, u64, u64)>, sizes: (usize, usize)) -> Life {
     let d = common::scratch(&format!("jobsmapped-{name}"));
@@ -80,6 +82,11 @@ fn life(name: &str, room: Option<(u64, u64, u64)>, sizes: (usize, usize)) -> Lif
         }
     }
     db.commit().unwrap();
+    let keeps = room.map(|_| {
+        let r = db.reader().unwrap();
+        r.snapshot();
+        r
+    });
     db.flush().unwrap();
     db.settle().unwrap();
     let mut read: Vec<(Vec<u8>, usize)> = Vec::new();
@@ -90,6 +97,7 @@ fn life(name: &str, room: Option<(u64, u64, u64)>, sizes: (usize, usize)) -> Lif
     )
     .unwrap();
     let kept = db.piece_pool_counts();
+    drop(keeps);
     db.close().unwrap();
     let made: Vec<(&'static str, usize)> = Db::job_buffers_mapped()
         .into_iter()
