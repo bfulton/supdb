@@ -1,0 +1,468 @@
+diff --git a/tests/power.rs b/tests/power.rs
+index c7e8471a..34c134b5 100644
+--- a/tests/power.rs
++++ b/tests/power.rs
+@@ -4058,9 +4058,18 @@ fn a_refused_runs_close_asks_for_the_slot_of_a_store_of_many_ranges() {
+     let s = cutfs::watch(&[&d]);
+     let room = std::sync::Arc::new(AtomicU64::new(u64::MAX));
+     let (of, has) = (d.clone(), room.clone());
+-    s.fault(Box::new(move |w, _| {
+-        let full = || bytes_under(&of) + cutfs::grows() > has.load(SeqCst);
+-        (asks_room(w) && full()).then_some(libc::ENOSPC)
++    // The bytes of the last ask for a close's room that was given all of it.
++    let given = std::sync::Arc::new(AtomicU64::new(0));
++    let of_ask = given.clone();
++    s.fault(Box::new(move |w, p| {
++        if !asks_room(w) {
++            return None;
++        }
++        let full = bytes_under(&of) + cutfs::grows() > has.load(SeqCst);
++        if !full && named(p, "seal-held") {
++            of_ask.store(cutfs::grows(), SeqCst);
++        }
++        full.then_some(libc::ENOSPC)
+     }));
+     let mut opts = at(false);
+     opts.segment.write_piece = 4 << 10;
+@@ -4087,12 +4096,22 @@ fn a_refused_runs_close_asks_for_the_slot_of_a_store_of_many_ranges() {
+     assert!(db.run_written_and_held().is_some(), "premise: a run");
+     room.store(bytes_under(&d), SeqCst);
+     assert!(!kept_by_nothing(db.sync(), "premise"), "premise: refused");
++    // The slot its landing writes has the name of every segment the other
++    // has, and may be given a row for each since (`Db::run_close_writes`).
++    let (parts, pieces) = db.levels();
++    let rows = 128 * (parts + pieces) as u64;
++    assert!(rows > 32 << 10, "premise: rows of {rows} bytes");
+     let mut turns = 0;
+     while !kept_by_nothing(db.flush(), "given a little more") {
+         room.fetch_add(2_000, SeqCst);
+         turns += 1;
+         assert!(turns < 1_000, "refused with {} more", turns * 2_000);
+     }
++    let (ask, least) = (given.load(SeqCst), lacks + rows + (64 << 10));
++    assert!(
++        ask >= least,
++        "the close asked for {ask} bytes: the slot alone may take {least}"
++    );
+     let asked = turns * 2_000;
+     assert!(
+         asked as u64 > lacks,
+@@ -16431,3 +16450,418 @@ fn a_held_run_its_device_refuses_beside_handles_reopens_to_one_moment_of_them_al
+     let all = [met.pieces, met.beside, met.failures, met.kept, met.short];
+     assert!(!all.contains(&0), "premise: {met:?}");
+ }
++
++/// A store of one file a segment in the clear whose run holds its commits.
++fn holding(d: &Path) -> (Db, Load, Options) {
++    let mut opts = Options {
++        sync: SyncPolicy::Unlogged,
++        direct_puts: true,
++        compact: false,
++        adaptive_shape: false,
++        ..common::files(common::options())
++    };
++    opts.segment.write_piece = 4 << 10;
++    let db = Db::create(d, opts.clone()).unwrap();
++    (db, Load::of(20), opts)
++}
++
++/// `db` given a run that its thread was refused a write of, which no call was
++/// told of since the writer then made it. `also` is asked of every call of the
++/// session's from here, ahead of that.
++fn refused_by_its_thread(
++    db: &mut Db,
++    s: &cutfs::Session,
++    load: &mut Load,
++    opts: &Options,
++    mut also: impl FnMut(&str, &Path) -> Option<i32> + Send + 'static,
++) {
++    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
++    let refused = std::sync::Arc::new(AtomicBool::new(false));
++    let once = refused.clone();
++    s.fault(Box::new(move |w, p| {
++        if let Some(e) = also(w, p) {
++            return Some(e);
++        }
++        let helps = common::panics::on().as_deref() == Some("supdb-helper");
++        (asks_room(w) && helps && !once.swap(true, SeqCst)).then_some(libc::ENOSPC)
++    }));
++    while !refused.load(SeqCst) {
++        load.commit(db, s, opts.sync).unwrap();
++        assert!(load.next < 1_000, "premise: a thread refused");
++    }
++    load.commit(db, s, opts.sync).unwrap();
++    assert!(db.run_written_and_held().is_some(), "premise: a run");
++}
++
++/// A write that ends a refused run has the seals in flight and what is owed of
++/// those that landed written before it asks the disk for the room of the close
++/// (`Db::seals_land`), so that none of it goes into that room.
++#[cfg(target_os = "linux")]
++#[test]
++fn a_write_that_ends_a_refused_run_asks_for_room_behind_what_is_owed() {
++    let d = scratch("full-ends-owed");
++    let s = cutfs::watch(&[&d]);
++    let (mut db, mut load, opts) = holding(&d);
++    load.commit(&mut db, &s, opts.sync).unwrap();
++    db.hold_ords_behind(true);
++    db.seal().unwrap();
++    wait_for_with(
++        || db.in_flight() == (false, false),
++        || "the seal landed".to_string(),
++    );
++    assert_eq!(db.seal_waits().ords_owed, 1, "premise: an index owed");
++    refused_by_its_thread(&mut db, &s, &mut load, &opts, |_, _| None);
++    assert_eq!(db.seal_waits().ords_owed, 1, "premise: owed still");
++    db.hold_ords_behind(false);
++    let from = s.trail().len();
++    db.delete(b"a");
++    db.commit().unwrap();
++    assert!(
++        db.run_written_and_held().is_none(),
++        "premise: the run ended"
++    );
++    let trail = s.trail().split_off(from);
++    let first = |name: &str| {
++        let of = |l: &String| l.contains(" create") && l.contains(name);
++        trail.iter().position(of)
++    };
++    let asked = first("held.tmp").expect("premise: room asked");
++    let index = first("ord-").expect("premise: the owed index written");
++    assert!(
++        index < asked,
++        "the index owed is written ahead of the ask: at {index}, the ask at {asked}"
++    );
++    drop(db);
++    drop(s);
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// A store of one file a segment in the clear, each commit synced, its runs'
++/// commits of twenty keys, with `sealed` runs handed to seals that wait at their
++/// landing until five seconds from now at the most, and a run open behind them.
++fn behind_held_seals(d: &Path, s: &cutfs::Session, sealed: usize) -> (Db, Load, Options) {
++    let opts = Options {
++        direct_puts: true,
++        compact: false,
++        adaptive_shape: false,
++        ..common::files(common::options())
++    };
++    let mut db = Db::create(d, opts.clone()).unwrap();
++    let mut load = Load::of(20);
++    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
++    db.hold_seal_landing_until(until);
++    for _ in 0..sealed {
++        load.commit(&mut db, s, opts.sync).unwrap();
++        db.seal().unwrap();
++    }
++    assert_eq!(db.frozen_tables(), sealed, "premise: tables not landed");
++    load.commit(&mut db, s, opts.sync).unwrap();
++    assert!(db.run_written_and_held().is_some(), "premise: a run");
++    (db, load, opts)
++}
++
++/// The next write to a run's file refused with `EIO`, an error that is not for
++/// want of room.
++fn fail_a_run_write(s: &cutfs::Session) {
++    let mut armed = true;
++    s.fault(Box::new(move |w, p| {
++        let now = armed && writes_to(w) && named(p, "direct-");
++        armed &= !now;
++        now.then_some(libc::EIO)
++    }));
++}
++
++/// A commit refused by an error that is not for want of room closes its run at
++/// the last commit without waiting for the seals in flight, which take nothing
++/// it lacks (`Db::close_cut_run`); behind a full frozen list it waits for the
++/// room its table needs there, and no more (`Db::run_has_room`).
++#[test]
++fn a_commit_refused_for_other_than_room_waits_for_no_seal_it_need_not() {
++    for sealed in [1, 3] {
++        let tag = format!("{sealed} seals held");
++        let d = scratch("full-eio-held");
++        let s = cutfs::watch(&[&d]);
++        let (mut db, mut load, opts) = behind_held_seals(&d, &s, sealed);
++        fail_a_run_write(&s);
++        let e = load.commit(&mut db, &s, opts.sync).expect_err("refused");
++        assert_eq!(e.raw_os_error(), Some(libc::EIO), "{tag}: {e}");
++        assert!(db.run_written_and_held().is_none(), "{tag}: closed");
++        if sealed == 1 {
++            let waited = db.seal_landing_hold_expired();
++            assert!(!waited, "{tag}: the commit waited for the seal held");
++        }
++        db.hold_seal_landing(false);
++        load.commit(&mut db, &s, opts.sync).unwrap();
++        db.settle().unwrap();
++        assert_eq!(load.held_by(&db, &tag), load.made.len(), "{tag}");
++        drop(db);
++        drop(s);
++        let _ = std::fs::remove_dir_all(&d);
++    }
++}
++
++/// A failure of the segment work's met while a refused run's close waits for the
++/// seals in flight is the next commit's answer, and is not lost (`Db::owe`).
++#[test]
++fn a_close_of_a_refused_run_owes_the_segment_works_error_it_meets() {
++    let d = scratch("full-owes");
++    let s = cutfs::watch(&[&d]);
++    let (mut db, mut load, opts) = holding(&d);
++    refused_by_its_thread(&mut db, &s, &mut load, &opts, |_, _| None);
++    let cause = "a test's error of the segment work";
++    db.put_segment_work_err(cause);
++    db.delete(b"a");
++    assert!(
++        db.run_written_and_held().is_none(),
++        "premise: the run ended"
++    );
++    let e = db
++        .commit()
++        .expect_err("the commit answers the segment work's error");
++    assert!(e.to_string().contains(cause), "{e}");
++    drop(db);
++    drop(s);
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// A call that closes a refused run with a batch staged, a rollback that drops
++/// the batch or a write that ends the run with it, returns once the run's seal
++/// has landed (`Db::seals_land`): nothing of the store's writes into the room
++/// the close asked for ahead of that seal.
++#[test]
++fn a_call_that_closes_a_refused_run_waits_for_its_seal() {
++    type Call = fn(&mut Db) -> supdb::Result<()>;
++    let calls: [(&str, Call); 2] = [
++        ("a rollback", |db| {
++            db.put(b"z", b"dropped");
++            db.rollback()
++        }),
++        ("a write below the run", |db| {
++            db.delete(b"a");
++            Ok(())
++        }),
++    ];
++    for (what, call) in calls {
++        let d = scratch("full-seal-waited");
++        let s = cutfs::watch(&[&d]);
++        let (mut db, mut load, opts) = holding(&d);
++        refused_by_its_thread(&mut db, &s, &mut load, &opts, |_, _| None);
++        // The seal waits at its landing, until half a second from now.
++        let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
++        db.hold_seal_landing_until(until);
++        call(&mut db).unwrap();
++        assert!(
++            db.run_written_and_held().is_none(),
++            "{what}: premise: closed"
++        );
++        let flying = db.in_flight().0;
++        assert!(!flying, "{what}: returned with the run's seal in flight");
++        db.hold_seal_landing(false);
++        db.commit().unwrap();
++        drop(db);
++        drop(s);
++        let _ = std::fs::remove_dir_all(&d);
++    }
++}
++
++/// A write that ends a run behind a full frozen list, with the seal queue
++/// stopped so that no room is to come, is answered by the failure the store
++/// keeps (`Db::run_has_room`).
++#[test]
++fn a_write_that_ends_a_run_behind_a_stopped_full_queue_answers() {
++    let d = scratch("full-stopped");
++    let s = cutfs::watch(&[&d]);
++    let (mut db, _, _) = behind_held_seals(&d, &s, 3);
++    db.fail_next_landing();
++    db.hold_seal_landing(false);
++    wait_for_with(|| db.seals_wedged(), || "the failed landing".to_string());
++    assert_eq!(db.frozen_tables(), 3, "premise: the list full");
++    // On a thread of its own, which a call that never answers keeps.
++    let (done, answered) = std::sync::mpsc::channel();
++    let writer = std::thread::spawn(move || {
++        db.delete(b"a");
++        let _ = done.send(db.commit().map_err(|e| e.kind()));
++        drop(db);
++    });
++    let answer = answered
++        .recv_timeout(std::time::Duration::from_secs(20))
++        .expect("the write that ends the run, and its commit, answer");
++    assert_eq!(answer, Err(supdb::ErrorKind::Kept));
++    writer.join().unwrap();
++    drop(s);
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// A seal that fails while a refused run's close waits for it is the answer of
++/// the call that closes the run (`Db::seals_land`), a `seal` and a `flush`
++/// alike.
++#[test]
++fn a_seal_that_fails_under_a_refused_runs_close_is_the_calls_answer() {
++    type Call = fn(&mut Db) -> supdb::Result<()>;
++    let calls: [(&str, Call); 2] = [("a seal", Db::seal), ("a flush", Db::flush)];
++    for (what, call) in calls {
++        let d = scratch("full-seal-fails");
++        let s = cutfs::watch(&[&d]);
++        let (mut db, mut load, opts) = holding(&d);
++        // A seal that waits ahead of its syncs, and will fail one.
++        load.commit(&mut db, &s, opts.sync).unwrap();
++        db.hold_seal_sync(true);
++        db.seal().unwrap();
++        db.fail_next_seal_sync();
++        refused_by_its_thread(&mut db, &s, &mut load, &opts, |_, _| None);
++        assert!(db.in_flight().0, "{what}: premise: the seal in flight");
++        // Let go once the call is waiting for it.
++        let release = db.release_seal_after(std::time::Duration::from_millis(300));
++        let answer = call(&mut db);
++        release.join().unwrap();
++        let e = answer.expect_err("the call whose wait met the failed seal");
++        assert_eq!(e.kind(), supdb::ErrorKind::Kept, "{what}: {e}");
++        drop(db);
++        drop(s);
++        let _ = std::fs::remove_dir_all(&d);
++    }
++}
++
++/// Asking whether the filesystem links a run's file to its segment leaves no
++/// name behind, and a link refused for a reason of the moment is not taken to
++/// say that the filesystem has none (`vault::takes_links`): the run is linked.
++#[test]
++fn asking_for_a_link_leaves_no_name_and_one_refusal_costs_no_links() {
++    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
++    for refuse in [false, true] {
++        let tag = format!("the first link refused: {refuse}");
++        let d = scratch("full-probe");
++        let s = cutfs::watch(&[&d]);
++        let (mut db, mut load, opts) = holding(&d);
++        let links = std::sync::Arc::new(AtomicUsize::new(0));
++        let linked = links.clone();
++        refused_by_its_thread(&mut db, &s, &mut load, &opts, move |w, _| {
++            let first = w == "link" && linked.fetch_add(1, SeqCst) == 0;
++            (first && refuse).then_some(libc::EIO)
++        });
++        assert_eq!(links.load(SeqCst), 0, "{tag}: premise: nothing linked yet");
++        db.seal().unwrap();
++        db.settle().unwrap();
++        let left: Vec<String> = names(&d)
++            .into_iter()
++            .filter(|n| n.starts_with("compact-"))
++            .collect();
++        assert!(
++            left.is_empty(),
++            "{tag}: a name left by the asking: {left:?}"
++        );
++        let asked = links.load(SeqCst);
++        assert!(
++            asked >= 2,
++            "{tag}: the run is linked to its segment, not copied: {asked} links asked"
++        );
++        drop(db);
++        drop(s);
++        let _ = std::fs::remove_dir_all(&d);
++    }
++}
++
++/// The room a refused run's close asks for is asked for with bytes that do not
++/// fold to nothing (`vault::room_for`): a filesystem that compresses gives a
++/// file of zeros no room of the kind the close will take.
++#[test]
++fn the_room_a_close_asks_for_is_asked_with_bytes_that_do_not_compress() {
++    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
++    let d = scratch("full-bytes");
++    let s = cutfs::watch(&[&d]);
++    let (mut db, mut load, opts) = holding(&d);
++    // Of the file the room was asked with, as it is removed: its length and
++    // how many of its bytes are zero.
++    let (len, zeros) = (
++        std::sync::Arc::new(AtomicUsize::new(0)),
++        std::sync::Arc::new(AtomicUsize::new(0)),
++    );
++    let (seen_len, seen_zeros) = (len.clone(), zeros.clone());
++    refused_by_its_thread(&mut db, &s, &mut load, &opts, move |w, p| {
++        if w.starts_with("unlink") && named(p, "seal-held") {
++            let bytes = std::fs::read(p).unwrap();
++            seen_len.fetch_add(bytes.len(), SeqCst);
++            seen_zeros.fetch_add(bytes.iter().filter(|&&b| b == 0).count(), SeqCst);
++        }
++        None
++    });
++    db.seal().unwrap();
++    let (len, zeros) = (len.load(SeqCst), zeros.load(SeqCst));
++    assert!(len > 32 << 10, "premise: room asked with {len} bytes");
++    assert!(
++        zeros < len / 16,
++        "{zeros} zero bytes of the {len} asked with"
++    );
++    db.settle().unwrap();
++    drop(db);
++    drop(s);
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// The same of a long run under a cipher, whose file is one of memory and whose
++/// segment is its envelope: the ask has the envelope's tags, and in a store of
++/// one file the boundary the envelope is laid on (`Db::run_close_writes`). On a
++/// disk with just what was asked the seal is made and nothing is kept.
++#[cfg(all(feature = "cipher", target_os = "linux"))]
++#[test]
++fn a_run_under_a_cipher_takes_no_more_than_its_close_asked_for() {
++    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
++    // Values of 16,000 bytes: tags enough to tell of in 65 MB, and a boundary
++    // in a megabyte.
++    for (one_file, commits, keys) in [(false, 64, 64), (true, 8, 8)] {
++        let tag = format!("one file: {one_file}");
++        let d = scratch("full-asked-cipher");
++        let s = cutfs::watch(&[&d]);
++        let mut opts = cipher(Options {
++            direct_puts: true,
++            compact: false,
++            adaptive_shape: false,
++            inline_bytes: 32 << 10,
++            seal_bytes: 1 << 30,
++            ..common::files(common::options())
++        });
++        opts.segment.write_piece = 4 << 20;
++        opts.one_file = one_file;
++        let armed = std::sync::Arc::new(AtomicBool::new(false));
++        let (on, of) = (armed.clone(), d.clone());
++        let (mut left, mut asked, mut has) = (1, 0, None);
++        s.fault(Box::new(move |w, p| {
++            if !asks_room(w) || !on.load(SeqCst) {
++                return None;
++            }
++            let refuses = left > 0 && !named(p, "ord-");
++            left -= i32::from(refuses);
++            let grows = cutfs::grows();
++            if !refuses && p.to_string_lossy().ends_with("held.tmp") {
++                asked += grows;
++            } else if !refuses && asked > 0 {
++                let now = bytes_under(&of);
++                let has = *has.get_or_insert(now + asked);
++                return (now + grows > has).then_some(libc::ENOSPC);
++            }
++            refuses.then_some(libc::ENOSPC)
++        }));
++        let mut db = Db::create(&d, opts).unwrap();
++        let mut n = 0;
++        let mut batch = |db: &mut Db| {
++            for _ in 0..keys {
++                n += 1;
++                db.put(format!("k{n:012}").as_bytes(), &vec![7; 16_000]);
++            }
++            db.commit()
++        };
++        for _ in 0..commits {
++            batch(&mut db).unwrap();
++        }
++        armed.store(true, SeqCst);
++        assert!(!kept_by_nothing(batch(&mut db), &tag), "{tag}: refused");
++        assert!(db.run_written_and_held().is_none(), "{tag}: closed");
++        db.settle()
++            .unwrap_or_else(|e| panic!("{tag}: the seal, in what was asked: {e}"));
++        armed.store(false, SeqCst);
++        batch(&mut db).unwrap_or_else(|e| panic!("{tag}: with room: {e}"));
++        drop(db);
++        drop(s);
++        let _ = std::fs::remove_dir_all(&d);
++    }
++}
