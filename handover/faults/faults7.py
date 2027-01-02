@@ -68,12 +68,12 @@ FAILS.update({
  897: ['both_tries_of_a_closes_step_are_told_where_they_differ'],
  1149: ['a_closes_end_tells_of_what_waits_and_of_what_the_drop_meets'],
  1150: ['a_closes_end_tells_of_what_waits_and_of_what_the_drop_meets'],
- 1155: ['a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right'],
+ 1155: ['a_long_scan_alone_on_its_handle_ends_its_pin'],
  1175: ['a_pin_holds_what_it_stood_between_the_ends_of'],
  1176: ['a_pin_holds_what_it_stood_between_the_ends_of'],
 })
 FAILS.update({
- 1163: ['a_landings_waits_are_told_a_stretch_of_records_at_a_time'],
+ 1163: ['a_landing_that_waits_for_the_records_of_its_bounds_gives_the_forms_up'],
  1165: ['a_landings_waits_are_told_a_stretch_of_records_at_a_time'],
 })
 SAME = {

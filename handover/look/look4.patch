@@ -1,0 +1,77 @@
+diff --git a/bench/src/run.rs b/bench/src/run.rs
+index 26f9e9d2..db260239 100644
+--- a/bench/src/run.rs
++++ b/bench/src/run.rs
+@@ -1277,6 +1277,13 @@ fn counters_line(
+ ) {
+     let get = |c: &[(&str, f64)], n: &str| c.iter().find(|(k, _)| *k == n).map_or(0.0, |(_, v)| *v);
+     let d = |n: &str| get(c1, n) - get(c0, n);
++    let all: Vec<String> = c1
++        .iter()
++        .map(|(n, v)| (n, v - get(c0, n)))
++        .filter(|(_, v)| *v != 0.0)
++        .map(|(n, v)| format!("{n}={v:.0}"))
++        .collect();
++    eprintln!("{tag}delta {arm} {point} {}", all.join(" "));
+     eprintln!(
+         "{tag} {arm} {point} flt up {flt_up} main {flt_main} memfree_mb {} burst_ms {burst_ms:.1} pass_ms {pass_ms:.1} | ph take {:.2} sync {:.2} settle {:.2} snap {:.2} ahead {:.2} install {:.2} | thread {:.1}ms/{:.0}p holds {:.0}/{:.1}ms maint {:.1}ms | built up {:.0} eng {:.0} rd {:.0} cloned {:.0} | snaps {:.0} refr {:.0} stood {:.0} | walks {:.0}/{:.0}/{:.0} starts {:.0}/{:.0} | pieces {:.0} unsealed {:.0} handles-scans {:.0} | z reads {:.0} dec {:.0} scans {:.0} groups {:.0} memo {:.0}/{:.0} pf {:.0} | steps settle {:.1} snap {:.1} fillwalk {:.1} fillbuild {:.1} ms fills {:.0} cuts {:.0} left {:.0} owed {:.0} | zs reads {:.0} checks {:.0} cursor {:.0} builds {:.0} files {:.0} | gets lone {:.0} layers {:.0} placed {:.0} live {:.0} | merges {:.0} keyseqs {:.0} patches {:.0}/{:.0} packs {:.0}/{:.0} heads {:.0}/{:.0}",
+         mem_free_mb(),
+diff --git a/src/db/build.rs b/src/db/build.rs
+index 7f58c8b4..dd56c85c 100644
+--- a/src/db/build.rs
++++ b/src/db/build.rs
+@@ -336,7 +336,7 @@ impl<'a> RecordWaits<'a> {
+             return;
+         };
+         let (cpu, wall, after) = self.rd.zcensus_since(c0, t0);
+-        if after.is_some_and(|after| before < after) {
++        if after.is_some_and(|after| before < after) && !super::upkeep::zz_has(b'o') {
+             let wall = wall.as_nanos().min(u64::MAX as u128) as u64;
+             self.rd
+                 .shared
+@@ -384,7 +384,10 @@ pub(super) fn bound_pieces_of(
+             let (lost, waits) = (Cell::new(None), RecordWaits::new(rd));
+             let record = |r: usize, out: &mut Vec<u8>| {
+                 waits.reading();
+-                raw_key_into(seg, r, out)
++                match super::upkeep::zz_has(b'f') {
++                    true => rd.cache_key_at(seg, r, out),
++                    false => raw_key_into(seg, r, out),
++                }
+             };
+             let at = if rd.shared.pager.is_some() {
+                 piece_bounds_rested(seg, p, by_heads, rd, &record)
+diff --git a/src/db/upkeep.rs b/src/db/upkeep.rs
+index 0c71a7db..f75f4102 100644
+--- a/src/db/upkeep.rs
++++ b/src/db/upkeep.rs
+@@ -1850,6 +1850,17 @@ pub(super) struct Unscanned {
+     begun: bool,
+ }
+ 
++/// An experiment's: whether the program's extension holds `letter`.
++pub(super) fn zz_has(letter: u8) -> bool {
++    static R: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
++    R.get_or_init(|| {
++        let exe = std::env::current_exe().unwrap_or_default();
++        let ext = exe.extension().and_then(|e| e.to_str()).unwrap_or("");
++        ext.as_bytes().to_vec()
++    })
++    .contains(&letter)
++}
++
+ impl Unscanned {
+     /// The counts read, and what they moved by owed or paid back.
+     /// What was waited since the last look.
+@@ -1929,6 +1940,11 @@ pub(super) fn unscanned_costs(
+     read: bool,
+ ) -> bool {
+     let building = blocks.saturating_mul(FORM_BUILD_NS);
++    if zz_has(b'o') {
++        return read
++            && held.saturating_add(faulted) >= building
++            && (lately.0 >= lately.1 / UNSCANNED_SHARE || faulted >= building);
++    }
+     faulted >= building
+         || read
+             && held.saturating_add(faulted) >= building

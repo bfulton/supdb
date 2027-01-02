@@ -128,7 +128,7 @@ FAILS.update({
  1234: ['db:a_landing_leaves_its_pieces_bounds_where_no_table_stands_to_read_them', 'zpages:the_default_is_the_controller_and_an_off_store_makes_nothing'],
 })
 FAILS.update({
- 1206: ['a_kept_failure_lets_a_write_end_a_run_refused_its_close'],
+ 1206: ['a_run_held_before_a_kept_failure_is_closed_by_the_next_write'],
  1214: ['a_closing_store_is_left_every_failure'],
  1222: ['a_long_scan_alone_on_its_handle_ends_its_pin'],
  1235: ['power:a_write_that_ends_a_run_under_a_kept_failure_waits_for_no_seal'],
@@ -140,10 +140,11 @@ FAILS.update({
  1216: ['a_forked_childs_close_waits_for_no_lock_over_its_failures'],
  1217: ['a_closing_store_is_left_every_failure'],
  1220: ['a_cursor_beside_a_snapshot_a_read_or_a_move_leaves_the_ends_they_have', 'a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right'],
- 1221: ['a_cursor_beside_a_snapshot_a_read_or_a_move_leaves_the_ends_they_have', 'a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right'],
+ 1221: ['a_long_scans_end_goes_with_its_handles_last_operation'],
  1224: ['a_range_over_sealed_records_is_long_by_its_bytes'],
 })
 SAME = {
+ 1204: 'under a failure the store keeps, which waits for every call, the refusal is put behind it, where no call reads one',
  1202: 'the sync of a store that takes each write by itself is a flush, which hands no table to a seal and marks it',
  1219: 'an end handed on while other cursors stand is taken away with the last of them, as theirs is',
  1232: 'a writer that has given its forms up holds no table, which the count of the tables says too',

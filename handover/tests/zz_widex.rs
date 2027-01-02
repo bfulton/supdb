@@ -705,6 +705,7 @@ fn run(
         let cut = end > 2 || rng.one_in(2);
         // What is staged and not committed: a close commits it.
         let rest = std::mem::take(&mut staged);
+        let uncommitted = !rest.is_empty();
         match end {
             0 => {
                 let r = db.close();
@@ -756,7 +757,11 @@ fn run(
             let got =
                 contents(r).map_err(|e| format!("life {life}: a handle past the end: {e}"))?;
             let want = snap.as_ref().unwrap_or(&cur);
-            if &got != want && (r.isolation() != supdb::Isolation::Dirty || got != live) {
+            // As in the steps: a write of a batch no call committed that the
+            // store did not take would have been told at the commit.
+            let dirty = r.isolation() == supdb::Isolation::Dirty;
+            let pending = told_odd_or(faulty && uncommitted && dirty);
+            if &got != want && !(dirty && got == live) && !pending {
                 return Err(format!(
                     "life {life}: a handle under {:?} past the end reads another store; {}",
                     r.isolation(),
