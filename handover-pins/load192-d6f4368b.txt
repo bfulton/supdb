@@ -1,0 +1,36 @@
+## load192 d6f4368b 09:11:03
+3000 commits, 77246 scans, 0 gets in 7.1 s, peak 162 MiB, longest 0.175 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2775 commits, 77242 scans, 0 gets in 6.0 s, peak 162 MiB
+## load192 d6f4368b 09:11:18
+3000 commits, 40952 scans, 0 gets in 6.3 s, peak 148 MiB, longest 0.150 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2490 commits, 40946 scans, 0 gets in 5.0 s, peak 148 MiB
+## load192 d6f4368b 09:11:31
+3000 commits, 17213 scans, 0 gets in 7.1 s, peak 148 MiB, longest 0.122 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 3000 commits, 17211 scans, 0 gets in 7.0 s, peak 148 MiB
+## load192 d6f4368b 09:11:45
+3000 commits, 17566 scans, 0 gets in 6.7 s, peak 156 MiB, longest 0.237 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2914 commits, 17562 scans, 0 gets in 6.0 s, peak 152 MiB
+## load192 d6f4368b 09:11:59
+3000 commits, 18020 scans, 0 gets in 6.3 s, peak 142 MiB, longest 0.154 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2939 commits, 18017 scans, 0 gets in 6.0 s, peak 142 MiB
+## load192 d6f4368b 09:12:13
+3000 commits, 11442 scans, 0 gets in 7.0 s, peak 166 MiB, longest 0.196 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2742 commits, 11428 scans, 0 gets in 6.0 s, peak 166 MiB
+## load192 d6f4368b 09:12:27
+3000 commits, 14839 scans, 0 gets in 7.0 s, peak 148 MiB, longest 0.155 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 3000 commits, 14837 scans, 0 gets in 7.0 s, peak 148 MiB
+## load192 d6f4368b 09:12:41
+3000 commits, 25531 scans, 0 gets in 6.2 s, peak 167 MiB, longest 0.093 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2955 commits, 25527 scans, 0 gets in 6.0 s, peak 167 MiB
+## load192 d6f4368b 09:12:54
+3000 commits, 13425 scans, 0 gets in 6.3 s, peak 156 MiB, longest 0.122 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2946 commits, 13423 scans, 0 gets in 6.0 s, peak 156 MiB
+## load192 d6f4368b 09:13:07
+3000 commits, 21348 scans, 0 gets in 6.7 s, peak 150 MiB, longest 0.118 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2734 commits, 21334 scans, 0 gets in 6.0 s, peak 150 MiB
+## load192 d6f4368b 09:13:21
+3000 commits, 19603 scans, 0 gets in 6.3 s, peak 170 MiB, longest 0.126 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2831 commits, 19601 scans, 0 gets in 6.0 s, peak 170 MiB
+## load192 d6f4368b 09:13:34
+3000 commits, 21899 scans, 0 gets in 6.5 s, peak 146 MiB, longest 0.160 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2829 commits, 21897 scans, 0 gets in 6.0 s, peak 146 MiB

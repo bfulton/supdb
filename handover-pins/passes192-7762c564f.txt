@@ -1,0 +1,30 @@
+## passes192 7762c564f 09:07:53
+3000 commits, 23404 scans, 0 gets in 7.9 s, peak 151 MiB, longest 0.150 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2683 commits, 23169 scans, 0 gets in 7.0 s, peak 151 MiB
+## passes192 7762c564f 09:08:20
+exit 137 peak 192 oom_kill 1 last: so far 1327 commits, 69730 scans, 0 gets in 5.0 s, peak 170 MiB
+## passes192 7762c564f 09:08:26
+exit 137 peak 192 oom_kill 1 last: so far 894 commits, 32495 scans, 0 gets in 3.0 s, peak 188 MiB
+## passes192 7762c564f 09:08:51
+exit 137 peak 192 oom_kill 1 last: so far 1155 commits, 67328 scans, 0 gets in 3.0 s, peak 156 MiB
+## passes192 7762c564f 09:08:56
+exit 137 peak 192 oom_kill 1 last: so far 1842 commits, 38415 scans, 0 gets in 5.0 s, peak 144 MiB
+## passes192 7762c564f 09:09:18
+3000 commits, 30971 scans, 0 gets in 8.9 s, peak 157 MiB, longest 0.126 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2748 commits, 30514 scans, 0 gets in 8.0 s, peak 157 MiB
+## passes192 7762c564f 09:09:27
+exit 137 peak 192 oom_kill 1 last: so far 1361 commits, 115501 scans, 0 gets in 4.0 s, peak 168 MiB
+## passes192 7762c564f 09:09:49
+3000 commits, 54974 scans, 0 gets in 8.3 s, peak 145 MiB, longest 0.090 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2927 commits, 54724 scans, 0 gets in 8.0 s, peak 145 MiB
+## passes192 7762c564f 09:09:58
+3000 commits, 31649 scans, 0 gets in 7.7 s, peak 177 MiB, longest 0.107 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2755 commits, 31510 scans, 0 gets in 7.0 s, peak 177 MiB
+## passes192 7762c564f 09:10:23
+3000 commits, 39670 scans, 0 gets in 7.7 s, peak 154 MiB, longest 0.103 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2749 commits, 38201 scans, 0 gets in 7.0 s, peak 154 MiB
+## passes192 7762c564f 09:10:31
+3000 commits, 24086 scans, 0 gets in 7.5 s, peak 146 MiB, longest 0.128 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2830 commits, 22705 scans, 0 gets in 7.0 s, peak 146 MiB
+## passes192 7762c564f 09:10:56
+exit 137 peak 192 oom_kill 1 last: so far 2450 commits, 27584 scans, 0 gets in 6.0 s, peak 157 MiB

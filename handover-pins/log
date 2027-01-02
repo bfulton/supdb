@@ -1,0 +1,14 @@
+5ad3103fde5cbe76601eeb7cf715c7372e1723bff35de8ad32f9ccfb56443bd9  /tmp/pins/bs-7762c564f
+dd6fcc12c24691413870f26d348aed36b77f236883c46231af4cc122bbd3e74c  /tmp/pins/bs-d6f4368b
+model name	: Intel(R) Xeon(R) Processor @ 2.10GHz
+/dev/vda / ext4 rw,relatime,discard,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534 0 0
+/tmp/pins/pins.sh: line 16: 28318 Killed                  bash -c 'echo $$ > "$0/cgroup.procs" && exec timeout 600 "$@"' $G "$W/bs-$c" "$@" >> $f.txt 2> $W/err
+/tmp/pins/pins.sh: line 16: 28467 Killed                  bash -c 'echo $$ > "$0/cgroup.procs" && exec timeout 600 "$@"' $G "$W/bs-$c" "$@" >> $f.txt 2> $W/err
+/tmp/pins/pins.sh: line 16: 29320 Killed                  bash -c 'echo $$ > "$0/cgroup.procs" && exec timeout 600 "$@"' $G "$W/bs-$c" "$@" >> $f.txt 2> $W/err
+/tmp/pins/pins.sh: line 16: 29482 Killed                  bash -c 'echo $$ > "$0/cgroup.procs" && exec timeout 600 "$@"' $G "$W/bs-$c" "$@" >> $f.txt 2> $W/err
+/tmp/pins/pins.sh: line 16: 31059 Killed                  bash -c 'echo $$ > "$0/cgroup.procs" && exec timeout 600 "$@"' $G "$W/bs-$c" "$@" >> $f.txt 2> $W/err
+/tmp/pins/pins.sh: line 16:  3169 Killed                  bash -c 'echo $$ > "$0/cgroup.procs" && exec timeout 600 "$@"' $G "$W/bs-$c" "$@" >> $f.txt 2> $W/err
+passes192 done 09:11:03
+load done 09:13:49
+stated128 done 09:18:18
+ALLDONE

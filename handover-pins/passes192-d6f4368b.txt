@@ -1,0 +1,36 @@
+## passes192 d6f4368b 09:08:02
+3000 commits, 56032 scans, 0 gets in 8.9 s, peak 155 MiB, longest 0.119 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2704 commits, 52093 scans, 0 gets in 8.0 s, peak 155 MiB
+## passes192 d6f4368b 09:08:12
+3000 commits, 36255 scans, 0 gets in 7.4 s, peak 149 MiB, longest 0.104 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2906 commits, 36195 scans, 0 gets in 7.0 s, peak 149 MiB
+## passes192 d6f4368b 09:08:30
+3000 commits, 67749 scans, 0 gets in 11.4 s, peak 145 MiB, longest 0.117 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2867 commits, 65868 scans, 0 gets in 11.0 s, peak 145 MiB
+## passes192 d6f4368b 09:08:42
+3000 commits, 61328 scans, 0 gets in 9.3 s, peak 141 MiB, longest 0.081 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2904 commits, 59654 scans, 0 gets in 9.0 s, peak 141 MiB
+## passes192 d6f4368b 09:09:02
+3000 commits, 26205 scans, 0 gets in 7.0 s, peak 143 MiB, longest 0.118 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2991 commits, 26200 scans, 0 gets in 7.0 s, peak 143 MiB
+## passes192 d6f4368b 09:09:10
+3000 commits, 45940 scans, 0 gets in 7.5 s, peak 151 MiB, longest 0.083 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2802 commits, 45681 scans, 0 gets in 7.0 s, peak 151 MiB
+## passes192 d6f4368b 09:09:33
+3000 commits, 49159 scans, 0 gets in 7.1 s, peak 138 MiB, longest 0.124 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2980 commits, 49152 scans, 0 gets in 7.0 s, peak 138 MiB
+## passes192 d6f4368b 09:09:40
+3000 commits, 59339 scans, 0 gets in 8.0 s, peak 156 MiB, longest 0.125 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2481 commits, 58007 scans, 0 gets in 7.0 s, peak 156 MiB
+## passes192 d6f4368b 09:10:06
+3000 commits, 134887 scans, 0 gets in 7.0 s, peak 136 MiB, longest 0.069 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2508 commits, 134531 scans, 0 gets in 6.0 s, peak 136 MiB
+## passes192 d6f4368b 09:10:14
+3000 commits, 18391 scans, 0 gets in 8.0 s, peak 146 MiB, longest 0.148 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2994 commits, 18383 scans, 0 gets in 8.0 s, peak 146 MiB
+## passes192 d6f4368b 09:10:39
+3000 commits, 28878 scans, 0 gets in 8.5 s, peak 161 MiB, longest 0.118 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2842 commits, 27926 scans, 0 gets in 8.0 s, peak 161 MiB
+## passes192 d6f4368b 09:10:48
+3000 commits, 33783 scans, 0 gets in 7.1 s, peak 148 MiB, longest 0.107 s, past 1 s 0, past 3 s 0
+exit 0 peak 192 oom_kill 0 last: so far 2928 commits, 33767 scans, 0 gets in 7.0 s, peak 148 MiB
