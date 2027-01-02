@@ -7803,9 +7803,12 @@ const COPY_STEP: usize = 1 << 20;
 /// form the store is kept in: a filesystem keeps some of what it counts for
 /// itself or for root, and one under a quota may count what the store is not
 /// to have. Bytes that do not compress, as zeros do to nothing.
+///
+/// While the answer stands a store of one file makes its data file longer by
+/// what its files ask for and no more.
 #[cold]
 #[inline(never)]
-pub(crate) fn room_for(dir: &Path, len: u64) -> Result<()> {
+pub(crate) fn room_for(dir: &Path, len: u64) -> Result<Given> {
     #[cfg(feature = "cipher")]
     let at = under(dir).map_or_else(|| dir.join(HELD), |v| v.real().join(HELD_ENVELOPE));
     #[cfg(not(feature = "cipher"))]
@@ -7826,8 +7829,11 @@ pub(crate) fn room_for(dir: &Path, len: u64) -> Result<()> {
         })
     };
     let _ = std::fs::remove_file(&at);
-    asked
+    asked.map(|()| one_of(dir).map(|o| o.exactly()))
 }
+
+/// Room the device was asked for and has (`room_for`).
+pub(crate) type Given = Option<onefile::Exactly>;
 
 /// Whether the filesystem gives `file` a second name, asked by giving it
 /// `probe`, gone again as this returns, for a step that writes more where it

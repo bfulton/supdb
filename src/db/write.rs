@@ -1994,15 +1994,18 @@ impl Db {
             self.refuse_write(Db::not_taken(&e));
             return false;
         }
-        let asked = self.run_was_refused();
-        if asked {
-            if let Err(e) = self.run_close_asks(true) {
-                if self.lost.is_some() {
-                    Db::drop_kept(e);
-                } else {
-                    self.refuse_write(Db::not_taken(&e));
+        let mut given = None;
+        if self.run_was_refused() {
+            match self.run_close_asks(true) {
+                Ok(room) => given = Some(room),
+                Err(e) => {
+                    if self.lost.is_some() {
+                        Db::drop_kept(e);
+                    } else {
+                        self.refuse_write(Db::not_taken(&e));
+                    }
+                    return false;
                 }
-                return false;
             }
         } else if self.direct.is_some() {
             if let Err(e) = self.run_has_room() {
@@ -2053,7 +2056,7 @@ impl Db {
         }
         #[cfg(test)]
         super::dirty::look(super::dirty::At::LeftRun);
-        if asked {
+        if let Some(_room) = given {
             // Ahead of anything else the store writes into the room asked for.
             // What stops the queue is every later call's answer.
             if let Err(e) = self.seals_land() {
@@ -3466,7 +3469,7 @@ impl Db {
             }
         }
         let lacks_room = why.is_none_or(|e| no_room(e).is_some());
-        self.run_close_asks(lacks_room)?;
+        let _room = self.run_close_asks(lacks_room)?;
         let closed = self.close_direct_with_room();
         if self.direct.is_some() {
             return closed;
@@ -3496,7 +3499,7 @@ impl Db {
     /// flight have landed out of first where they are to (`land`).
     #[cold]
     #[inline(never)]
-    fn run_close_asks(&mut self, land: bool) -> Result<()> {
+    fn run_close_asks(&mut self, land: bool) -> Result<vault::Given> {
         self.run_has_room()?;
         if land {
             self.seals_land()?;
@@ -3565,9 +3568,8 @@ impl Db {
     /// most: the index behind them, or all of the segment where that is a
     /// file of its own, under a cipher's envelope or where the filesystem
     /// has no links; the ordered index, whose keys are eight bytes each and
-    /// whose Bloom under two, and which a store of one file lays at a boundary
-    /// of up to twice its length; and what the manifest's slot and the log's
-    /// header take.
+    /// whose Bloom under two; and what the manifest's slot and the log's
+    /// header take. A store of one file lays each file it makes on a boundary.
     pub(super) fn run_close_writes(&self) -> u64 {
         let d = self.direct.as_ref().expect("a run is open");
         let mem = self.r.mem();
@@ -3577,14 +3579,17 @@ impl Db {
                 .unwrap_or(on_file);
         let apart =
             mem.after & RUN_LOGGED != 0 || self.shared.no_links.load(AtomicOrdering::Relaxed);
+        let file = |len| match self.opts.one_file {
+            true => onefile::laid(len),
+            false => len,
+        };
         let segment = if apart {
             // Its tags are a byte to every 256 under a cipher.
-            whole + whole / 128
+            file(whole + whole / 128)
         } else {
             whole.saturating_sub(on_file)
         };
-        let each = if self.opts.one_file { 32 } else { 16 };
-        segment + each * mem.len() as u64 + (64 << 10)
+        segment + file(16 * mem.len() as u64) + (64 << 10)
     }
 
     /// The open run's writer made again over its file, whose records are then
@@ -3932,15 +3937,14 @@ impl Db {
             self.run_has_room()?;
         }
         self.lock.ask_dir();
-        let mut asked = false;
+        let mut given = None;
         let fresh = self
             .run_tail_out()
             .and_then(|()| {
-                asked = self.run_was_refused();
-                match asked {
-                    true => self.run_close_asks(true),
-                    false => Ok(()),
+                if self.run_was_refused() {
+                    given = Some(self.run_close_asks(true)?);
                 }
+                Ok(())
             })
             .and_then(|()| self.fresh_table());
         let fresh = match fresh {
@@ -3959,7 +3963,7 @@ impl Db {
             return Err(self.keep_lost(e));
         }
         self.max_key = greatest;
-        if asked {
+        if let Some(_room) = given {
             self.seals_land()?;
         }
         Ok(())

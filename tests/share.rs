@@ -4215,6 +4215,9 @@ fn a_refusal_behind_a_failure_is_no_later_writes_answer() {
             db.commit()
                 .unwrap_or_else(|e| panic!("{what}: told again: {e}"));
             assert_eq!(values(&db, &key(0)), [b"a".to_vec()], "{what}: dropped");
+            // A frame in the log, whose next file says nothing of a run yet.
+            db.put(&key(0), b"a");
+            db.commit().unwrap();
             db.flush().unwrap();
         }
         drop(db);

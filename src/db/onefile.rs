@@ -177,6 +177,13 @@ fn align_for(bytes: u64) -> u64 {
     bytes.next_power_of_two().clamp(GRAIN, BIG)
 }
 
+/// The most a file of `len` bytes makes the data file longer by where no step
+/// ahead is asked for (`One::exactly`): its pages, past the boundary it is laid
+/// on.
+pub(crate) fn laid(len: u64) -> u64 {
+    up(len, GRAIN) + align_for(len)
+}
+
 // ------------------------------------------------------------ the space --
 
 /// The free ranges of the data file past its head, by offset, none
@@ -688,6 +695,8 @@ pub(crate) struct One {
     /// The store this table was of is gone, as a process's death takes it
     /// (`kill`): nothing more is written through it.
     dead: AtomicBool,
+    /// The data file is made longer by what is asked for alone (`exactly`).
+    exact: AtomicBool,
     /// A test's (`Db::fail_next_one_sync`): the next sync of the data
     /// file through a file's own handle (`ExtFile::sync`, `FAIL_OWN`) or
     /// through the table's (`One::sync`, `FAIL_TABLE`) fails as a
@@ -741,6 +750,16 @@ pub(crate) struct One {
     /// so a hook that waits holds no other file's sync behind it.
     #[cfg(test)]
     mid_sync: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+/// A store's data file made longer by what its files ask for alone, until this
+/// is dropped (`One::exactly`).
+pub(crate) struct Exactly(Arc<One>);
+
+impl Drop for Exactly {
+    fn drop(&mut self) {
+        self.0.exact.store(false, Ordering::Release);
+    }
 }
 
 /// The table's `flock` given up by an unlock, from the process that took
@@ -903,6 +922,7 @@ impl One {
             head_reads: AtomicU64::new(0),
             refused: AtomicBool::new(false),
             dead: AtomicBool::new(false),
+            exact: AtomicBool::new(false),
             fail_sync: std::sync::atomic::AtomicU8::new(0),
             marks: AtomicU64::new(0),
             #[cfg(test)]
@@ -1023,6 +1043,15 @@ impl One {
 
     // ------------------------------------------------------ the space --
 
+    /// No step ahead asked for (`room`, `ExtFile::grow`) until the answer is
+    /// dropped: for a step whose files go into room that the device was asked
+    /// for, and that a step ahead of the first would take from the next
+    /// (`vault::room_for`).
+    pub(crate) fn exactly(self: &Arc<One>) -> Exactly {
+        self.exact.store(true, Ordering::Release);
+        Exactly(self.clone())
+    }
+
     /// `len` bytes at `align`, from the free ranges or, where none holds
     /// them, from the data file made longer: by what is asked for and an
     /// eighth of the file besides, so a store that is growing asks the
@@ -1081,6 +1110,9 @@ impl One {
             None => ahead(s.end),
         };
         let mut end = up(at + len + more, if more < BIG { STEP } else { BIG });
+        if self.exact.load(Ordering::Acquire) {
+            end = up(at + len, GRAIN);
+        }
         if let Err(e) = self.reserve(s.end, end) {
             // No room for the step ahead is not no room for the file.
             if !no_room_for(&e) {
@@ -2494,9 +2526,13 @@ impl ExtFile {
         // growing asks a few times a doubling. A device with no room for
         // that may have it for what the write asks.
         let need = up(end, GRAIN);
-        let mut want = up(end.max(loc.cap + (loc.cap / 2).max(STEP)), GRAIN);
+        let ahead = !one.exact.load(Ordering::Acquire);
+        let mut want = match ahead {
+            true => up(end.max(loc.cap + (loc.cap / 2).max(STEP)), GRAIN),
+            false => need,
+        };
         let mut full = None;
-        match one.widen(&mut s, *loc, want, true) {
+        match one.widen(&mut s, *loc, want, ahead) {
             Err(e) if no_room_for(&e) => {
                 full = Some(e);
                 want = need;
@@ -3644,6 +3680,38 @@ mod tests {
         one.expect("seal-3.tmp", 1 << 20);
         h.write_all_at(&bytes(4096, 3), 0).unwrap();
         assert_eq!(one.counts().growths, c.growths);
+    }
+
+    /// While no step ahead is asked for (`One::exactly`) the data file is longer
+    /// by a file's pages past the boundary it is laid on, of one placed and of
+    /// one that grows, which is `laid` of it at the most. After, by the step
+    /// again.
+    #[test]
+    fn a_data_file_is_made_longer_by_what_is_asked_for_while_that_is_said() {
+        for len in [1u64, 4096, 70_000, (64 << 10) + 1, (1 << 20) + 1] {
+            let d = scratch("exactly");
+            let one = One::create(&d).unwrap();
+            put(&one, "seal-1.tmp", &bytes(5 << 20, 1));
+            // What its step ahead left, taken.
+            let rest = one.counts().free;
+            put(&one, "ord-1.oidx", &bytes(rest as usize, 2));
+            let before = one.counts();
+            assert_eq!(before.free, 0, "{len}: premise");
+            let exact = one.exactly();
+            let f = one.make("seal-2.tmp").unwrap();
+            // Its first write's room, and then the second's, where it stands.
+            f.write_all_at(&bytes(len as usize, 3), 0).unwrap();
+            let at = one.place("seal-2.tmp").unwrap().0;
+            assert_eq!(one.counts().end, at + up(len, GRAIN), "{len}");
+            assert!(one.counts().end - before.end <= laid(len), "{len}");
+            f.write_all_at(&bytes(len as usize, 4), len).unwrap();
+            assert_eq!(one.place("seal-2.tmp").unwrap().0, at, "{len}: moved");
+            let end = at + up(2 * len, GRAIN);
+            assert_eq!(one.counts().end, end, "{len}");
+            drop(exact);
+            f.write_all_at(&bytes(1, 5), up(2 * len, GRAIN)).unwrap();
+            assert!(one.counts().end >= end + STEP, "{len}: by the step again");
+        }
     }
 
     /// The data file's length on the filesystem.

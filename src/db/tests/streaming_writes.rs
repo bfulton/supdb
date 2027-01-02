@@ -1389,6 +1389,43 @@ fn a_marker_names_the_markers_a_sync_covered_and_no_record_past_them() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A run's file that holds fewer records than the run's commits made lacks one
+/// a commit answered for: cut to them it is refused, with nothing taken off it,
+/// where one that holds as many or more is cut to them.
+#[test]
+fn a_runs_file_short_of_its_commits_is_refused_and_cut_nowhere() {
+    let dir = fresh("run-short-of-commits");
+    let path = dir.join("direct-00000001.tmp");
+    let mut w = SegmentWriter::create(&path, &SegmentOptions::default()).unwrap();
+    w.set_inline_max(256);
+    w.set_run_start(1, true, Some(5)).unwrap();
+    w.set_marks(true);
+    for i in 0..3 {
+        w.begin(format!("key-{i:08}").as_bytes()).unwrap();
+        w.value(b"v");
+        w.end_with(false).unwrap();
+    }
+    w.mark().unwrap();
+    w.write_out().unwrap();
+    drop(w);
+    let file = std::fs::read(&path).unwrap();
+    let e = SegmentWriter::cut_run(&path, 4).map(|run| run.len());
+    let e = e.expect_err("a record short").to_string();
+    assert!(e.contains("fewer records than its commits made"), "{e}");
+    assert!(std::fs::read(&path).unwrap() == file, "the file it was");
+    assert_eq!(SegmentWriter::cut_run(&path, 3).unwrap().len(), 3);
+    assert!(
+        std::fs::read(&path).unwrap() == file,
+        "what its commits made"
+    );
+    assert_eq!(SegmentWriter::cut_run(&path, 2).unwrap().len(), 2);
+    assert!(
+        std::fs::metadata(&path).unwrap().len() < file.len() as u64,
+        "cut"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A run says where what no sync covered begins by its last marker, found
 /// from the file's end past room made ahead: a value that reads as a marker
 /// and names the whole file is not taken for one, however many a value

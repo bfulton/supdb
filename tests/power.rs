@@ -3371,7 +3371,9 @@ enum Before {
 ///
 /// What the store owes of an earlier run it writes before it asks, and not into
 /// the room asked for. And it asks for the whole segment where the filesystem has
-/// no hard links, in the store's first run too, whose file it copies.
+/// no hard links, in the store's first run too, whose file it copies: a store of
+/// one file into its data file, on a boundary too, which is made longer by that
+/// and no step ahead, and by the step again once the run has landed.
 #[test]
 fn a_run_closed_for_want_of_room_takes_no_more_than_it_asked_for() {
     for (arm, opts) in loaded(4 << 10) {
@@ -3448,10 +3450,29 @@ fn a_run_closed_for_want_of_room_takes_no_more_than_it_asked_for() {
                 assert!(before, "{tag}: the index at {index:?}, the ask at {asked}");
                 assert_eq!(db.seal_waits().ords_owed, 0, "{tag}: and the run's own");
             }
+            // How far the data file goes past the last of its files.
+            let ahead = |db: &Db| {
+                let past = |n: &String| Db::one_place(&d, n).map(|(at, len)| at + len);
+                let last = Db::one_names(&d).iter().filter_map(past).max();
+                let end = db.stats().one.expect("a store of one file").end;
+                end - last.expect("premise: files in it").next_multiple_of(4096)
+            };
+            let copies = opts.one_file && !links;
+            if copies {
+                assert_eq!(ahead(&db), 0, "{tag}: a step ahead, into the room asked");
+            }
             kept_by_nothing(db.settle(), &tag);
             s.fault(Box::new(|_, _| None));
             load.commit(&mut db, &s, opts.sync)
                 .unwrap_or_else(|e| panic!("{tag}: with room: {e}"));
+            if copies {
+                for _ in 0..16 {
+                    load.commit(&mut db, &s, opts.sync).unwrap();
+                }
+                db.seal().unwrap();
+                db.settle().unwrap();
+                assert!(ahead(&db) >= 64 << 10, "{tag}: no step ahead after");
+            }
             assert_eq!(load.held_by(&db, &tag), load.made.len(), "{tag}");
             drop(db);
             drop(s);
@@ -14788,6 +14809,10 @@ fn a_refused_step_of_an_owed_index_is_told_by_every_call_after_it() {
                 assert_eq!(s.faults(), 1, "{tag}: premise: one refused, once");
                 assert!(!db.seals_wedged(), "{tag}: kept");
                 assert_eq!(db.stats().merges_put_off, 0, "{tag}: put off");
+                // The room part of one took is the store's again.
+                let part = |n: &String| n.starts_with("ord-") && n.ends_with(".tmp");
+                let left: Vec<String> = names(&d).into_iter().filter(part).collect();
+                assert!(left.is_empty(), "{tag}: {left:?} left of it");
                 s.fault(Box::new(|_, _| None));
                 reads(&db);
                 ordered_commits(&mut db, RUN + 1, RUN + 2).unwrap();
@@ -14919,6 +14944,39 @@ fn a_cut_at_each_step_of_a_checkpoint_over_owed_indexes_loses_nothing() {
             }
         }
         assert!(composed > 0, "{tag}: premise: an index a cut came before");
+        drop(s);
+        for d in [&d, &to] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
+/// A checkpoint of a store that let an index go, with no room to write it, is
+/// made without it, and its own open composes it.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_checkpoint_goes_without_an_index_that_was_let_go() {
+    for owes in OWES {
+        let tag = format!("{owes:?}");
+        let opts = owes.opts(SyncPolicy::Always);
+        let d = scratch("ords-let-go-ckpt");
+        let to = common::scratch_name("ords-let-go-ckpt-to");
+        let s = cutfs::watch(&[&d]);
+        let mut db = owes.store(&d, &opts, |db| {
+            db.hold_ords_behind(true);
+            s.fault(Box::new(|w, p| {
+                (writes_to(w) && named(p, "ord-")).then_some(libc::ENOSPC)
+            }));
+        });
+        db.hold_ords_behind(false);
+        common::wait_for("the index let go", || {
+            s.faults() > 0 && db.seal_waits().ords_owed == 0
+        });
+        s.fault(Box::new(|_, _| None));
+        db.checkpoint(&to).unwrap_or_else(|e| panic!("{tag}: {e}"));
+        db.close().unwrap_or_else(|e| panic!("{tag}: {e}"));
+        let (held, rebuilt) = owed_and_reopened(&to, &opts, RUN, &tag);
+        assert_eq!((held, rebuilt), (RUN, 1), "{tag}: the checkpoint");
         drop(s);
         for d in [&d, &to] {
             let _ = std::fs::remove_dir_all(d);

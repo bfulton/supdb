@@ -838,7 +838,8 @@ fn a_commit_refused_its_marker_or_its_first_bytes_is_made_by_the_next() {
                 db.append(&key(i), b"v");
             }
             db.commit().unwrap();
-            assert_eq!(run_open(&d), before > 0, "premise: a run");
+            let open = db.run_attends().is_some();
+            assert_eq!(open, before > 0, "premise: a run");
             db.append(&key(before), b"first");
             db.refuse_blocks(BlockSite::ArenaTail, 0, u64::MAX);
             (d, db)
@@ -882,7 +883,7 @@ fn a_commit_refused_its_marker_or_its_first_bytes_is_made_by_the_next() {
             db.refuse_blocks(BlockSite::ArenaTail, 0, 0);
             db.commit()
                 .unwrap_or_else(|e| panic!("{what}: with the memory there: {e}"));
-            assert!(run_open(&d), "{what}: its run goes on");
+            assert!(db.run_attends().is_some(), "{what}: its run goes on");
             let last = before + 1 + lens.len();
             db.append(&key(last), b"last");
             want.push((key(last), 4));
