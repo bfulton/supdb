@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""boxmsg.py NN OLD NEW CASE...: the message that has idle machine NN run container.sh over two commits (full SHAs)."""
+"""boxmsg.py NN OLD NEW CASE...: the message that has machine NN run container.sh over two commits (full SHAs)."""
 import hashlib, os, sys
 nn, old, new, *cases = sys.argv[1:]
 assert len(old) == 40 and len(new) == 40 and cases

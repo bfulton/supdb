@@ -3,7 +3,7 @@ import sys
 nn,sha,model,rows=sys.argv[1],sys.argv[2],sys.argv[3],sys.argv[4:]
 assert len(sha)==40 and rows
 first,rest=rows[0],rows[1:]
-print(f"""{nn}: the release's own rows, at commit {sha}. They take the place of every row before them. The rules are as before: one detached run, the same call again and again, exit 75 runs / 0 stands / 1 red, kept and not retaken / 2 refused.
+print(f"""{nn}: the release's own rows, at commit {sha}. They take the place of every row before them. The rules: one detached run, the same call again and again, exit 75 runs / 0 stands / 1 red, kept and not retaken / 2 refused.
 
 1. If a row or a measurement of an older commit still runs on this machine, stop it: end only the processes of it you started (its parent first, then its bench children), check with ps that none is left, and leave its folders where they are. Cancel any check-in of your own for it.
 2. As root: mount -o remount,barrier=1 /   Then `grep ' / ' /proc/mounts` must show no nobarrier and no barrier=0. Do this again after every restart of this machine, before the call: a row on a disk whose syncs flush nothing is refused, and one taken so does not stand.

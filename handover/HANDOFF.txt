@@ -97,16 +97,16 @@ rows; lists (cited); and one unit test, forms_carried_to_the_next_state_wait_wit
     shown to be a machine's loss and not the engine's.
 7.  The 35 rows at that commit (section 7), then the pages and the tests made from them.
 8.  The comparison with 0.1.0 and main again at that commit, before any of its figures is quoted:
-    handover/rows2/msg010.py, three idle machines (synced, unsynced, bounded). It compares with 0.1.0 alone. For main,
+    handover/rows2/msg010.py, on three machines (synced, unsynced, bounded). It compares with 0.1.0 alone. For main,
     have its message call multi.py with 15b5e3a39 and add the same passes over the arms supdb-15b5e3a39 and supdb-020
     (and their -nosync). Then refill the passages of appendix A, and have the documents read once more by someone
     hostile to them. The day of the tag goes into CHANGELOG.md and CITATION.cff.
 9.  Copy handover/rows2/pr.md and sections 5 and 9 of this note out, git rm -r handover, then the one request into main.
     Its ci green, merged, main green.
 10. Ask the owner for the word on version and commit, then push the tag v0.2.0, which starts main.yml once more. Write
-    the final report (section 9) and archive the sessions. Requests 140, 156, 173, 174 and 175 are still open, all
-    into claude/serene-keller-l3bc4p. main holds their work (every function they add and 99 to 100% of their lines),
-    so they can be closed.
+    the final report (section 9) and archive the machines you started. Requests 140, 156, 173, 174 and 175 are still
+    open, all into claude/serene-keller-l3bc4p. main holds their work (every function they add and 99 to 100% of their
+    lines), so they can be closed.
 
 
 5. THE BUGS FOUND, ALL REPAIRED ON THE BRANCH, NONE IN MAIN YET
@@ -190,14 +190,15 @@ after the rewrite take 15 to 28 s, against 29 of 340 of main. Both rewrite in ab
   numbers it is the kept copies that make the scans after a rewrite fast, tens of times main's rate: watch those.
 - Not known: which reader of PointsNear::step (from 656a1aa23) makes slow scans more frequent than in main:
   Reader::grant_copies, Maint::place_beside or Maint::forms_uncovered.
-- The experiment that settles both is in handover/look/ and was NOT run: 45 to 90 minutes on each of eleven machines.
-  look.patch applies at 5356d7e75 and look.sh runs it. The variants are letters in the program's name: x as it is; p
-  gives the copies up where the last reads were by key; m takes main's rule for how long point reads count in all three
-  places, and g, h, c in one place each.
-    Machine 13 first, with the files (the cases are one quoted argument and the variants one):
-      FIRST=1 python3 handover/look/msg.py 13 90 "i100=16" "x p m c g h pm pc pg"
-    04 14 07 09 11: the same without FIRST. 01 06: 45 "n100=10" "x p m c g h pm". 03: 45 "i125=8 n125=8" "x p m pm".
-    10: 45 "n000=5 i000=5" "x p m pm". 08: as 10 with one more argument at the end, ARM=supdb-nosync.
+- The experiment that settles both is in handover/look/ and was NOT run: 45 to 90 minutes on each of eleven machines
+  once they have built it. look.patch applies at 5356d7e75 and look.sh runs it. The variants are letters in the
+  program's name: x as it is; p gives the copies up where the last reads were by key; m takes main's rule for how long
+  point reads count in all three places, and g, h, c in one place each.
+    New machines (section 7), 17 to 27, started at 5356d7e75b497ca945c64d12b1d0907e62cf3bac. Number 17 first, with the
+    files (the cases are one quoted argument and the variants one):
+      FIRST=1 python3 handover/look/msg.py 17 90 "i100=16" "x p m c g h pm pc pg"
+    18 to 22: the same without FIRST. 23 24: 45 "n100=10" "x p m c g h pm". 25: 45 "i125=8 n125=8" "x p m pm".
+    26: 45 "n000=5 i000=5" "x p m pm". 27: as 26 with one more argument at the end, ARM=supdb-nosync.
   Each run is two stores, so the six machines of i100=16 make 192 a variant. Bring each in with handover/hand/folder.sh
   NN handover-look, unpack its out.tgz, and give all the out folders to one call of handover/look/look.py.
 - Judge by no fewer than 180 stores a variant: 14 of 20 was chance. Then reword CHANGELOG.md, which states the loss as
@@ -225,11 +226,16 @@ on clean trees, with nothing else on the machine.
 - handover/rows2/rowmsg.py prints the message that gives a machine its rows. When they are in:
   handover/rows2/take.sh COMMIT; python3 handover/rows2/name.py COMMIT; in bench, bench readme --write ../README.md; sh
   bench/scripts/figures.sh. The nine waiting tests go green with that. Until then README.md shows December's rows.
-- The 16 machines are the owner's sessions titled "supdb: handoff: final row 01" to "16", idle, each pushing to
-  claude/final2-row-NN. They open no request: a row is brought in by take.sh. send_message finds them by title, and a
-  message starts one anew. Last known models: 2.30 GHz 01 04 06 12 13 14; 2.10 GHz 02 03 07 09 10 11; 2.60 GHz 08 15
-  16; 2.80 GHz 05. New ones start in the owner's environment "supdb", which is approved for it. Start only what a step
-  needs.
+- No machine is up. The sixteen of January 1, the owner's sessions "supdb: handoff: final row 01" to "16", are
+  archived. What they measured is on their branches, claude/final2-row-NN, and their disks are gone.
+- A new machine is a new session in the owner's environment "supdb", which is approved for it. Start only what a step
+  needs, numbered from 17 on. create_session takes source_url https://github.com/bfulton/supdb, the commit's 40 digits
+  as source_revision, claude/final2-row-NN as outcome_branch (take.sh and hand/folder.sh look there), and as prompt
+  what python3 handover/rows2/start.py NN COMMIT SESSION prints, SESSION being the id of the session that starts it.
+  It answers with its processor; then it is sent the message of its work. It opens no request: a row is brought in by
+  take.sh. Archive it when its work is in.
+- The processor is chance: of the sixteen, nine came with 2.10 GHz, six with 2.30 and one with 2.60, and restarts
+  changed some. An empty machine took 9 to 12 minutes to install and build before its first measurement.
 - The rows at 6bee8d8 and 2a8b72d are superseded. Four of the seven at 2a8b72d stand on the branches of 03, 10, 11 and
   13 alone and need not be brought in. Five bounded ones at 6bee8d8 (bench/runs/ooc/20270101T033918Z, T033952Z,
   T033953Z, T033957Z and T034009Z) had Supdb's own arm beside FASTER, supdb-heldpartinplace, ignoring the limit
@@ -257,9 +263,9 @@ message for another machine is printed by its maker and names commits by their f
 - kill/       run.sh WORK: a killed process and a full disk under an ordered load, 0.1.0 beside this tree. Two minutes;
               the full disk needs root.
 - look/, storm/   the experiment of section 6, and the one before it.
-- rows2/      the rows: rowmsg.py, take.sh, name.py (section 7). fastertab.py, longtab.py, items.py, lost.py, q.py,
-              turned.py, floors.py and longcmp.py compute the figures the documents quote. msg010.py: the comparison
-              with 0.1.0. pairmsg.py and boxmsg.py pair two commits in memory and in small memory groups
+- rows2/      the rows: start.py, rowmsg.py, take.sh, name.py (section 7). fastertab.py, longtab.py, items.py, lost.py,
+              q.py, turned.py, floors.py and longcmp.py compute the figures the documents quote. msg010.py: the
+              comparison with 0.1.0. pairmsg.py and boxmsg.py pair two commits in memory and in small memory groups
               (after/container.sh). pr.md: the draft of the request; its <...> places are filled from the final commit's
               own results.
 - hand/       brings a machine's folder in (folder.sh NN FOLDER) and reads medians and ratios out of rows.

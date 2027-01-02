@@ -1,12 +1,12 @@
-"""The message that has an idle row machine compare two commits' engines: pairmsg.py NN OLD NEW numbered|ids FOLDER [ROUNDS]"""
+"""The message that has a row machine compare two commits' engines: pairmsg.py NN OLD NEW numbered|ids FOLDER [ROUNDS]"""
 import sys
 nn,old,new,keys,folder=sys.argv[1:6]; rounds=int(sys.argv[6]) if len(sys.argv)>6 else 4
 assert len(old)==40 and len(new)==40 and keys in('numbered','ids')
 seq=' '.join(str(i) for i in range(1,rounds+1))
-print(f"""One more comparison to run on this machine before its last rows: two commits of the engine against each other. Nothing of it is a row, and nothing goes to any branch but your own. Work in /home/user/supdb.
+print(f"""A comparison to run on this machine: two commits of the engine against each other. Nothing of it is a row, and nothing goes to any branch but your own. Work in /home/user/supdb.
 
 1. Check that no bench process of yours runs and that 8 GB of disk are free (if not, say so and stop). As root: mount -o remount,barrier=1 / (needed again after any restart). Tell me the model name of the processor.
-2. git fetch origin claude/determined-curie-j7q6l7. git status must show a clean tree (untracked target folders aside).
+2. git fetch origin claude/determined-curie-j7q6l7. git status must show a clean tree (untracked target folders aside). Then sh scripts/deps.sh, which ends with "all deps ready".
 3. mkdir -p /tmp/engpair. Then for each of the two commits, one after the other:
    git switch --detach {old} && (cd bench && cargo build --release --bin bench) && cp bench/target/release/bench /tmp/engpair/bench-old
    git switch --detach {new} && (cd bench && cargo build --release --bin bench) && cp bench/target/release/bench /tmp/engpair/bench-new
