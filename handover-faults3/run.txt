@@ -1,0 +1,21 @@
+833 same: a refused run lands its close before anything else asks what is unsynced, and its store syncs by a flush
+834 same: no read of a store that takes each write by itself is bounded by a commit mark
+842 same: a marked table of a store that takes each write by itself has a run that waits
+883 same: the tail that failed has marked the run refused already
+893 same: no table is marked with no run waiting where the segment work has no thread
+895 same: behind a kept failure nobody reads what the answer leaves
+1003 same: behind a kept failure every reader of what the write left answers alike
+1005 same: the writer there has no writing helper
+1006 same: a wait that gives its turn to nobody waits for the same word
+1130 same: memory no pin holds goes at an inner cursor's end over a closed store, and not at the last end
+1157 same: the mark of a moved pin stands only while the moved pin is kept
+1202 same: the sync of a store that takes each write by itself is a flush, which hands no table to a seal and marks it
+1204 same: under a failure the store keeps, which waits for every call, the refusal is put behind it, where no call reads one
+1219 same: an end handed on while other cursors stand is taken away with the last of them, as theirs is
+1232 same: a writer that has given its forms up holds no table, which the count of the tables says too
+control: 30 tests, 0 not passed
+1163 killed supdb db::forms_room::a_landing_that_waits_for_the_records_of_its_bounds_gives_the_forms_up 0s [101] thread 'db::forms_room::a_landing_that_waits_for_the_records_of_its_bounds_gives_the_forms_up' (26127) panicked at src/db/tests/forms_room.rs:271:9: assertion `left == right` failed: Waits
+1221 killed supdb db::snapshot_ends::a_long_scans_end_goes_with_its_handles_last_operation 0s [101] thread 'db::snapshot_ends::a_long_scans_end_goes_with_its_handles_last_operation' (26144) panicked at src/db/tests/snapshot_ends.rs:797:13: assertion `left == right` failed: clear: to Snapshot, key 1009
+1155 LIVES 1 tests
+1206 LIVES 27 tests
+end: 2 LIVES, 2 killed | live or hung: [1155, 1206]
