@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """msg010.py NN SHA PART: the message that has machine NN compare the commit SHA with 0.1.0 and then with main as it stood (15b5e3a39),
 both in one program, one part of three, each pass alone in its process: `synced`, `unsynced`, or `bounded` (3M keys under 1 and 1.25 GiB
-in a limited row's shape)."""
-import hashlib, os, sys
-nn, sha, part = sys.argv[1:4]
+in a limited row's shape). msg010.py --run PART prints the script the machine runs."""
+import sys
 MAIN = '15b5e3a39'
-assert len(sha) == 40 and len(sys.argv) == 4
-S = os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/'
-multi = open(S + 'bis/multi.py').read()
+if sys.argv[1] == '--run':
+    nn, sha, part = None, None, sys.argv[2]
+else:
+    nn, sha, part = sys.argv[1:4]
+    assert len(sha) == 40 and len(sys.argv) == 4
 P = "load read read-absent read-threaded scan mixes mixes-scrambled ycsb lag beside"
 def go(was):
     return {
@@ -42,27 +43,20 @@ export OUT=/tmp/last/out-main
 {go('supdb-' + MAIN)}
 echo ALLDONE >> /tmp/last/progress
 '''
-h = lambda s: hashlib.sha256(s.encode()).hexdigest()
+if nn is None:
+    sys.exit(print(run, end=''))
 print(f"""{nn}: the release's engine beside 0.1.0 and then beside main as it stood, the part "{part}", two or three hours for each of the two. Nothing else beside it on the machine. No change to the code, no pull request, no analysis. Start at once, no questions back unless something fails.
 
 1. As root: mount -o remount,barrier=1 /   Then `grep ' / ' /proc/mounts` must show neither nobarrier nor barrier=0. Do this again after every restart of the machine. At least 12 GB of disk free (df -h /). Note the processor's model name (lscpu) and the number of processors, which must be 4.
-2. Write the two files below byte for byte (each ends with a newline after its last line) and check their sha256:
-   /tmp/last/multi.py  {h(multi)}
-   /tmp/last/run.sh    {h(run)}
-3. Then, and stop and tell me if a step fails:
+2. Then, and stop and tell me if a step fails:
    cd /home/user/supdb && git fetch origin claude/clever-euler-xj90tz tag v0.1.0 15b5e3a3991de59cc7c42262ead0d9e74b1e9f5c && git switch --detach {sha}
    sh scripts/deps.sh     (some minutes, in the background; it ends with "all deps ready")
    git worktree add --detach /tmp/last/tree {sha}
-   cd /tmp/last/tree && git apply /home/user/supdb/handover/patches/pair010.patch && python3 /tmp/last/multi.py {MAIN}
+   cd /tmp/last/tree && git apply /home/user/supdb/handover/patches/pair010.patch && python3 /home/user/supdb/handover/bis/multi.py {MAIN}
    cp -r --update=none /home/user/supdb/bench/vendor/faster/. bench/vendor/faster/ ; cp -r --update=none /home/user/supdb/bench/vendor/v0-engine/. bench/vendor/v0-engine/ ; mkdir -p bench/vendor/v0 && cp -r --update=none /home/user/supdb/bench/vendor/v0/. bench/vendor/v0/
    cd bench && CARGO_TARGET_DIR=/home/user/supdb/bench/target cargo build --release --bin bench     (in the background, up to half an hour)
    cp /home/user/supdb/bench/target/release/bench /tmp/last/bench
-4. rm -f /tmp/last/progress; setsid nohup bash /tmp/last/run.sh > /tmp/last/err 2>&1 &     Then look at /tmp/last/progress every ten minutes or so and do nothing else on the machine in between: no build, no test.
-5. When FIRSTDONE stands in it: in a worktree of its own (git worktree add -B claude/final2-row-{nn} ../handin {sha}, once) make handover-last/ with out.tgz (tar czf handover-last/out.tgz -C /tmp/last out), progress, pair.err, err and model.txt (the model and the line of / in /proc/mounts); commit, git push origin claude/final2-row-{nn}, and tell session_01YFNoe1uFkw725kjpcxuR2F with send_message: "last {nn} {part} FIRSTDONE: commit ..., lines not exit 0: ...". The run goes on by itself meanwhile.
-6. When ALLDONE stands in it: the same with handover-last-main/ (out-main in place of out), and "last {nn} {part} ALLDONE: commit ..., lines not exit 0: ...". An exit other than 0 is a result, not a fault: repeat nothing. Push to no other branch, never by force.
-
-===== multi.py =====
-{multi}===== end =====
-
-===== run.sh =====
-{run}===== end =====""")
+   python3 /home/user/supdb/handover/rows2/msg010.py --run {part} > /tmp/last/run.sh
+3. rm -f /tmp/last/progress; setsid nohup bash /tmp/last/run.sh > /tmp/last/err 2>&1 &     Then look at /tmp/last/progress every ten minutes or so and do nothing else on the machine in between: no build, no test.
+4. When FIRSTDONE stands in it: in a worktree of its own (git worktree add -B claude/final2-row-{nn} ../handin {sha}, once) make handover-last/ with out.tgz (tar czf handover-last/out.tgz -C /tmp/last out), progress, pair.err, err and model.txt (the model and the line of / in /proc/mounts); commit, git push origin claude/final2-row-{nn}, and tell session_01YFNoe1uFkw725kjpcxuR2F with send_message: "last {nn} {part} FIRSTDONE: commit ..., lines not exit 0: ...". The run goes on by itself meanwhile.
+5. When ALLDONE stands in it: the same with handover-last-main/ (out-main in place of out), and "last {nn} {part} ALLDONE: commit ..., lines not exit 0: ...". An exit other than 0 is a result, not a fault: repeat nothing. Push to no other branch, never by force.""")
