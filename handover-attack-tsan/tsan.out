@@ -1,0 +1,19 @@
+built: 10 programs 12:26:52
+stress-clear exit 0 ok. 1 passed; 0 failed reports 0 12:33:52
+stress-onefile exit 0 ok. 1 passed; 0 failed reports 0 12:33:53
+model-clear exit 0 ok. 1 passed; 0 failed reports 0 12:33:57
+moments-both exit 0 ok. 1 passed; 0 failed reports 0 12:40:55
+moments-clear exit 0 ok. 1 passed; 0 failed reports 0 12:41:01
+moments-cipher exit 0 ok. 1 passed; 0 failed reports 0 12:41:31
+stress-ownif exit 0 ok. 1 passed; 0 failed reports 0 12:47:57
+large-cipher exit 0 ok. 1 passed; 0 failed reports 0 12:48:02
+stress-cipher exit 0 ok. 1 passed; 0 failed reports 0 12:48:32
+moments-onefile exit 0 ok. 1 passed; 0 failed reports 0 12:55:11
+large-onefile exit 0 ok. 1 passed; 0 failed reports 0 12:55:32
+model-cipher exit 0 ok. 1 passed; 0 failed reports 0 12:55:59
+large-both exit 0 ok. 1 passed; 0 failed reports 0 13:02:11
+model-onefile exit 0 ok. 1 passed; 0 failed reports 0 13:02:37
+stress-both exit 0 ok. 1 passed; 0 failed reports 0 13:03:00
+model-both exit 0 ok. 1 passed; 0 failed reports 0 13:09:36
+large-clear exit 0 ok. 1 passed; 0 failed reports 0 13:09:37
+ALLDONE 13:09:37
