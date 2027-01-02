@@ -137,10 +137,8 @@ the open, and refuses a newer one by its version.
   `Db` made before them and come to a sixteenth of the store's keys. 0.1.0
   waited for twice as many writes as the store has keys, which is still the most
   a store waits for, and what it waits for after a point read through a handle.
-  Over keys that are consecutive numbers a full rewrite and the scans after it
-  are faster for it, and point reads after those scans slower until the records
-  are read back from disk. Over random ids none of the three moved, and where
-  memory holds both nothing changes.
+  Point reads after scans that found the copies there are slower until the
+  records are read back from disk. Where memory holds both nothing changes.
 - A store that is read by key and then written over with no scan between gives
   up the copies of its records that scans read, once keeping them current has
   cost more than making them again would. Without a sync, where 0.1.0 kept them, a
@@ -154,10 +152,15 @@ the open, and refuses a newer one by its version.
   since more changes under them; beside a writer at a set rate they are as fast
   as they were. A rewrite of millions of keys under a policy that syncs writes
   somewhat more to the device than it did.
-- A burst that rewrites one key in a hundred, under a policy that syncs and a
-  memory limit near what the store takes, lasts longer than it did: about a
-  third longer at three million consecutive numbers under a gibibyte, and less
-  over random ids. The scans after it are as fast as they were.
+- Under a policy that syncs and a memory limit near what the store takes, a
+  burst that rewrites one key in a hundred lasts longer than it did: at three
+  million keys by a tenth to a half, the more the more point reads came before
+  it. The scans after it are as fast as they were. A rewrite of every key takes,
+  at three million consecutive numbers, a fifth less time under a gibibyte and a
+  twelfth more under a gibibyte and a quarter, with the scans after it as fast
+  as they were. At three million random ids under a gibibyte it takes a fifth of
+  the time it did, and the first scans after it run at a seventh of their rate,
+  the two together in less than half the time.
 - The block cache's budget (`Options::scan_cache_bytes`, or the store's own
   where none is given) bounds the writer's blocks, and again those of all the
   handles together, which may come to twice it while some handles sit idle. In

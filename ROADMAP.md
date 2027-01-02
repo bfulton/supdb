@@ -177,7 +177,12 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   smaller burst takes about a third of a millisecond, the kernel gives the new
   table's index its pages and takes the last table's back. Candidate: the index
   of the table that goes is zeroed by the thread that writes it out and kept for
-  the next. Done when each burst reads level in both orders at every size.
+  the next. Done when each burst reads level in both orders at every size. And
+  a handle's first write behind a scan has the handles' next table made whole,
+  every page of it touched (`MemTable::populate_shared`), so one put between two
+  scans takes the longer the larger `Options::shared_table_bytes` is. Candidate:
+  after a scan's close the handles' table starts small and grows as it fills, as
+  the `Db`'s does.
 - **The sync that ends a scattered load.** `sync` under `SyncPolicy::Unlogged`,
   which is a `flush`, after 100,000 scattered keys takes 28 ms, twice FASTER's:
   4 to sort the table, 9 to copy it for the readers of a flush answered early,
@@ -323,6 +328,13 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   with nothing held. What is kept is the store as the snapshot sees it: its pin
   holds nothing published after it (`Pins::holds`). Done when the cell is level
   at every size, or the hold is stated as a price.
+- **A snapshot's second walk of a whole store.** A handle that holds a snapshot
+  and walks a million keys twice takes about a third longer for the second walk
+  than a handle that holds none: it makes blocks of its own, where the other
+  reads the published ones, which are copies. No pass of the suite times it.
+  Candidate: the end a long scan has, which holds the published blocks
+  (`Reader::scan_ends`), for a snapshot and a lone cursor too. Done when a pass
+  times it and the two read level.
 
 ### Evidence
 
