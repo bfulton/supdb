@@ -1393,7 +1393,11 @@ fn lives(seed: u64, calls: usize, met: &mut Met) {
                     db.append(&k, &v);
                     lists.insert(k.clone(), vec![v]);
                     met.runs += usize::from(db.run_attends().is_some());
-                    if g.next() % 8 == 0 {
+                    // A run is open from its first commit on.
+                    if g.next().is_multiple_of(4) {
+                        db.commit().unwrap();
+                    }
+                    if g.next().is_multiple_of(8) {
                         reads(&db, &lists, &k, what);
                     }
                 }
@@ -1476,7 +1480,7 @@ fn lives(seed: u64, calls: usize, met: &mut Met) {
             // Scans with no write between them, which close a table no handle
             // writes.
             37 => (0..4).for_each(|_| walks(&hs[h], &lists, g, what)),
-            38 if g.next() % 6 == 0 => {
+            38 if g.next().is_multiple_of(6) => {
                 hs.clear();
                 held.clear();
                 met.shared += db.share_counts()[0] as usize;
@@ -4142,8 +4146,8 @@ fn a_failure_a_conditional_write_is_made_past_is_the_commits() {
 
 /// Behind a failure the store keeps, a conditional write of a store that takes
 /// each write by itself answers that and is not made, whatever the key holds:
-/// here the disk's refusal of a run's writes, which cannot be taken back. Every
-/// commit after answers it too.
+/// here a failed sync of the segment a run closed as. Every commit after answers
+/// it too.
 #[test]
 fn a_conditional_write_behind_a_kept_failure_answers_it() {
     let kept = |e: supdb::Error, what: &str| {
@@ -4154,9 +4158,8 @@ fn a_conditional_write_behind_a_kept_failure_answers_it() {
     db.append(&key(0), b"a");
     db.commit().unwrap();
     assert!(db.run_attends().is_some(), "premise: a run");
-    db.append(&key(1), b"b");
-    db.fail_next_two_run_writes();
-    let e = db.commit().expect_err("the run's file refused");
+    db.fail_next_seal_sync();
+    let e = db.flush().expect_err("the run's segment did not sync");
     kept(e, "premise");
     for (k, expect) in [(key(0), Some(&b"a"[..])), (key(9), None)] {
         kept(db.put_if(&k, expect, b"new").expect_err("kept"), "a put");

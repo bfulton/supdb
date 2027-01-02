@@ -10816,36 +10816,36 @@ pub(crate) mod tests {
         let held = Vault::create(&real, &cipher(4)).unwrap();
         held.vault().keep_in(One::create(&real).unwrap());
         let (d, v) = (held.dir(), held.vault());
-        let (seg, ord) = ("par-1.sup", "par-1.ord");
+        let (whole, index) = ("par-1.sup", "par-1.oidx");
         let bytes = b"a file's bytes ".repeat(100_000);
-        put(&d.join(seg), &bytes);
-        v.persist(&pair(seg, None), false).unwrap();
+        put(&d.join(whole), &bytes);
+        v.persist(&pair(whole, None), false).unwrap();
         // An index composed after its segment had its envelope, as an open
         // that found none composes one: its own rides a sync to come.
-        put(&d.join(ord), &bytes);
+        put(&d.join(index), &bytes);
         let one = v.one().unwrap();
         let names = one.names();
-        v.persist(&pair(seg, Some(ord)), false).unwrap();
+        v.persist(&pair(whole, Some(index)), false).unwrap();
         let env = one.names().into_iter().find(|n| !names.contains(n));
         assert!(one.unsynced(&env.unwrap()), "premise: no sync covers it");
         let all_read = |p: &Paged| {
             let _hold = v.pager.hold();
             assert!(p.ensure(0, bytes.len()));
         };
-        let view = v.page_of(ord).unwrap();
+        let view = v.page_of(index).unwrap();
         all_read(&view);
         // A reader the evictor's pass waits out, with the view's units marked.
         let reader = v.pager.hold();
         view.forget(0, bytes.len());
         let holders = || Arc::strong_count(&view);
         crate::bytes::wait_for("the pass holds the view", || holders() > 2);
-        remove_file(d.join(ord)).unwrap();
+        remove_file(d.join(index)).unwrap();
         let last = Arc::downgrade(&view);
         drop(view);
         assert!(last.strong_count() > 0, "premise: the pass holds it alone");
         drop(reader);
         crate::bytes::wait_for("the view gone", || last.strong_count() == 0);
-        let view = v.page_of(seg).unwrap();
+        let view = v.page_of(whole).unwrap();
         all_read(&view);
         view.forget(0, bytes.len());
         crate::bytes::wait_for("the next given back", || view.present_chunks() == 0);

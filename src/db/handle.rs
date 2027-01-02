@@ -1034,6 +1034,10 @@ pub(super) struct FormsState {
 /// `FormsState::pending_frozen`.
 pub(super) type PendingFrozen = Vec<(std::sync::Arc<MemTable>, Vec<(u32, u32, bool, u32)>)>;
 
+/// The values a handle's put replaced (`Reader::rmw_spread`): the older ones,
+/// oldest first, and the live table's where they lie, newest first.
+pub(super) type LaidOver<'t> = (ChainCopy, Vec<&'t [u8]>);
+
 /// The live and the frozen memtables a handle's upkeep was last current
 /// over; see `FormsState::over`.
 pub(super) struct SyncedOver {
@@ -2883,11 +2887,10 @@ impl Reader {
     /// again. So no write of the key made meanwhile has a value read twice, and
     /// however many come the call ends.
     ///
-    /// The values the put replaced, for the caller to hand on once the write
-    /// is in flight no longer: the older ones, oldest first, and the table's
-    /// where they lie, newest first. Where a tombstone ends what it was laid
-    /// over, as every put and delete leaves one, no older value was the
-    /// key's any more. None where the table is full.
+    /// The values the put replaced (`LaidOver`), for the caller to hand on
+    /// once the write is in flight no longer. Where a tombstone ends what it
+    /// was laid over, as every put and delete leaves one, no older value was
+    /// the key's any more. None where the table is full.
     pub(super) fn rmw_spread<'t>(
         &self,
         st: &'t State,
@@ -2895,7 +2898,7 @@ impl Reader {
         value: &[u8],
         lacks: bool,
         pre: Option<Fell>,
-    ) -> Result<Option<(ChainCopy, Vec<&'t [u8]>)>> {
+    ) -> Result<Option<LaidOver<'t>>> {
         let mem = &*st.mem;
         let hash = mem.hash(key);
         let w = SharedWrite::Put(value);

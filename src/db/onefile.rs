@@ -1392,7 +1392,7 @@ impl One {
 
     /// A test's: whether no sync is known to cover the file's last write
     /// (`unsure`).
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(all(test, feature = "cipher", target_os = "linux"))]
     pub(crate) fn unsynced(&self, name: &str) -> bool {
         self.s().names.get(name).is_some_and(|e| self.unsure(e))
     }

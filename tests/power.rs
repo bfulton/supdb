@@ -2860,13 +2860,18 @@ fn load_over_a_full_disk(
     }
     // What a run holds for a whole piece is refused before room is asked for.
     let holds = matches!(sync, SyncPolicy::Explicit | SyncPolicy::Unlogged);
-    assert!(asks() > 0 || holds || s.taken(), "{tag}: premise: room asked");
+    assert!(
+        asks() > 0 || holds || s.taken(),
+        "{tag}: premise: room asked"
+    );
     assert!(db.run_written_and_held().is_some(), "{tag}: its run stands");
     kept_by_nothing(db.sync(), tag);
     assert!(!kept_by_nothing(db.flush(), tag), "{tag}: a flush, no room");
-    db.commit().unwrap_or_else(|e| panic!("{tag}: of nothing: {e}"));
+    db.commit()
+        .unwrap_or_else(|e| panic!("{tag}: of nothing: {e}"));
     // What the segment work had in hand has met the full disk by here.
-    db.settle().unwrap_or_else(|e| panic!("{tag}: settled: {e}"));
+    db.settle()
+        .unwrap_or_else(|e| panic!("{tag}: settled: {e}"));
     read(db, load, "on the full disk");
     full.store(false, SeqCst);
     let with_room = |r: supdb::Result<()>, what: &str| {
@@ -2911,7 +2916,8 @@ fn an_ordered_load_over_a_full_disk_goes_on_once_there_is_room() {
                 assert_eq!(asked, None, "{tag}: what asked for room is gone");
                 // A store of no log, dropped, promises what a sync covered.
                 let least = if closes {
-                    db.close().unwrap_or_else(|e| panic!("{tag}: the close: {e}"));
+                    db.close()
+                        .unwrap_or_else(|e| panic!("{tag}: the close: {e}"));
                     load.made.len()
                 } else {
                     drop(db);
@@ -2997,7 +3003,10 @@ fn single_writes(load: &mut Load, db: &mut Db, h: Option<&Reader>, tag: &str) ->
     load.next += 1;
     let took = kept_by_nothing(db.commit(), tag);
     db.run_pieces_written();
-    for (r, who) in h.iter().flat_map(|h| [(&**db, "the writer"), (*h, "a handle")]) {
+    for (r, who) in h
+        .iter()
+        .flat_map(|h| [(&**db, "the writer"), (*h, "a handle")])
+    {
         assert_eq!(load.held_by(r, tag), load.made.len(), "{tag}: {who}");
     }
     took
@@ -3013,7 +3022,11 @@ fn single_writes(load: &mut Load, db: &mut Db, h: Option<&Reader>, tag: &str) ->
 fn a_load_of_single_writes_over_a_full_disk_takes_none_back() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     // A run that holds its commits, and one that writes each out.
-    for (piece, hold) in [(4 << 10, 64 << 20), (1 << 20, 64 << 20), (64 << 10, 1 << 20)] {
+    for (piece, hold) in [
+        (4 << 10, 64 << 20),
+        (1 << 20, 64 << 20),
+        (64 << 10, 1 << 20),
+    ] {
         for before in [0, 3] {
             let tag = format!("pieces of {piece}, {hold} held, {before} commits before");
             let d = scratch("full-single");
@@ -3124,7 +3137,8 @@ fn an_ordered_load_given_room_a_little_at_a_time_never_keeps_a_refusal() {
         load.commit(&mut db, &s, opts.sync)
             .unwrap_or_else(|e| panic!("{arm}: with room: {e}"));
         assert_eq!(load.held_by(&db, &arm), load.made.len(), "{arm}");
-        db.close().unwrap_or_else(|e| panic!("{arm}: the close: {e}"));
+        db.close()
+            .unwrap_or_else(|e| panic!("{arm}: the close: {e}"));
         let db = Db::open(&d, opts.clone()).unwrap();
         assert_eq!(load.held_by(&db, &arm), load.made.len(), "{arm}: reopened");
         drop(db);
@@ -3202,7 +3216,8 @@ fn a_run_closed_for_want_of_room_takes_no_more_than_it_asked_for() {
 fn a_refused_commit_answers_behind_the_landing_of_its_run() {
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
     let arms = loaded(4 << 10).into_iter();
-    for ((arm, opts), errno) in arms.flat_map(|a| [libc::ENOSPC, libc::EIO].map(|e| (a.clone(), e))) {
+    for ((arm, opts), errno) in arms.flat_map(|a| [libc::ENOSPC, libc::EIO].map(|e| (a.clone(), e)))
+    {
         if opts.one_file {
             // Which writes a slot of its own accord a while after a landing.
             continue;
@@ -14997,7 +15012,8 @@ fn lives_on_a_disk_that_fills(seed: u64, met: &mut Met) {
         let full = disk.load(SeqCst) && !closed && g.below(2) == 0;
         disk.store(full, SeqCst);
         if closed {
-            db.close().unwrap_or_else(|e| panic!("{tag}: the close: {e}"));
+            db.close()
+                .unwrap_or_else(|e| panic!("{tag}: the close: {e}"));
         } else {
             drop(db);
         }

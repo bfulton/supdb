@@ -655,7 +655,11 @@ fn a_commit_that_stays_in_its_run_is_counted_as_any_is() {
             let what = format!("pieces of {piece}, past a refused {refused}");
             let (_, held) = db.run_written_and_held().expect("premise: a run");
             assert_eq!(held > 0, refused, "{what}: {held} held");
-            assert_eq!(held > piece as u64, refused && batch > 50, "{what}: {held} held");
+            assert_eq!(
+                held > piece as u64,
+                refused && batch > 50,
+                "{what}: {held} held"
+            );
             let run = db.direct.as_ref().expect("a run");
             assert_eq!(run.committed as u64, made, "{what}");
             assert_eq!(db.wal.seq - from, made, "{what}");

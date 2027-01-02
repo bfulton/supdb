@@ -367,12 +367,12 @@ merges that keep up: each takes four pieces beside a partition and writes both.
 ```
 
 This leaves out the format's overhead and forms rebuilt: at three million keys
-it gives 5.6, and the table above measures 5.4.
+the table above measures 5.4 and the model gives 5.6.
 [Pairings](measurements.md#bytes-the-device-writes-beside-rocksdb) count the
 device's bytes to three million keys: 1.4 to 2.9 times RocksDB's for a shuffled
 load or random updates, two thirds of them for an ordered load. A leveled
 LSM-tree bounds the factor by adding levels; this one grows the memtable, and so
-keeps the one level a read has to probe.
+keeps the one level a read probes.
 **Past about 9 GiB the table stands still and the factor grows with the
 store:** in the suite's shape, 16-byte keys and 100-byte values, the model
 gives 6 at 10 GiB, 35 at 100 GiB and 330 at 1 TiB. Under a memory limit the

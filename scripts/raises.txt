@@ -904,3 +904,5 @@ tests/data/couplings.txt	src/db.rs vault::check code	4	5	a merge's failed input 
 tests/data/hidden.txt	Options::held_runs_whole	0	1	an arm: a run of ordered ingest under the held log written in whole pieces of 2 MiB, against one written at every commit (supdb-heldrunout)
 tests/data/hidden.txt	Options::shared_marks	0	1	an arm: the marks of a shared table's index, which say at once that it lacks a key, against none (supdb-heldsharedbignomarks)
 tests/data/sleeps.txt	tests/everysync.rs names_ahead	0	1	a seam hold in the file layer's hook ahead of a sync, on a thread of the store's: bounded, and silent if the names are never synced
+tests/data/couplings.txt	src/db.rs run logged code	20	22	a refused commit of a run is answered and the run goes on, which two functions ask the kind of run for: whose file holds a batch that stays (run_batch_stays), and what the close of the run writes past its records (run_close_writes)
+tests/data/couplings.txt	src/db/vault.rs file name prefix/suffix test	242	246	the_evictor_lets_go_of_a_file_no_sync_covered_and_goes_on: the evictor the last to hold a file of a store kept in one, which it opens by the name the file is stored under

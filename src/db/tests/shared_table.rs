@@ -4458,7 +4458,7 @@ fn a_long_key_of_a_short_records_tag_is_asked_for_at_a_blocks_end() {
     let block = r.mem().vals.block_len();
     let left = || {
         let s = r.shared_local.borrow().vals;
-        (s.end % block == 0).then(|| s.end - s.at)
+        s.end.is_multiple_of(block).then(|| s.end - s.at)
     };
     for n in 0.. {
         assert!(r

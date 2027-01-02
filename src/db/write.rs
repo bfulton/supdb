@@ -3382,12 +3382,11 @@ impl Db {
         let d = self.direct.as_ref().expect("a run is open");
         let mem = self.r.mem();
         let on_file = d.w.file_written();
-        let whole = d
-            .w
-            .finished_len_bound(Some(&StreamKeys(mem)))
-            .unwrap_or(on_file);
-        let apart = mem.after & RUN_LOGGED != 0
-            || self.shared.no_links.load(AtomicOrdering::Relaxed);
+        let whole =
+            d.w.finished_len_bound(Some(&StreamKeys(mem)))
+                .unwrap_or(on_file);
+        let apart =
+            mem.after & RUN_LOGGED != 0 || self.shared.no_links.load(AtomicOrdering::Relaxed);
         let segment = if apart {
             // Its tags are a byte to every 256 under a cipher.
             whole + whole / 128

@@ -183,6 +183,8 @@ src/db.rs	PageHold::of	paged	code	1	stays	a cursor's page in a store under a cip
 src/db.rs	PageHold::of	pager	code	1	stays	a cursor's page in a store under a cipher begins as an operation does: it waits a little for a cache far past its budget, as a scan does between two walks
 src/db.rs	Db::settle	pager	code	1	stays	a settle answers the failure a read under a cipher met, as every operation after it does (Pager::check)
 src/db.rs	Db::unwrite_run_batch	run logged	code	1	S4 (conditional; else stays)	RUN_LOGGED: a logged run's records take their sequence numbers as frames, which Wal::unstage gives back
+src/db.rs	Db::run_batch_stays	run logged	code	1	S4 (conditional; else stays)	RUN_LOGGED: a refused commit's batch stays in the run of a store that takes each write by itself where the run's own file is what holds its commits; a logged run's are the log's
+src/db.rs	Db::run_close_writes	run logged	code	1	S4 (conditional; else stays)	RUN_LOGGED: what a run's close writes past its records, asked of the directory before the close: a logged run's segment is written whole, behind an envelope, where any other's is its file with an index behind it
 src/db.rs	Db::seal_table	vault::expect	code	1	stays	a seal's piece said to a store kept in one file where it is opened, so the piece is given the room it will fill; asked only of such a store (vault::one_under), nothing under a cipher
 src/db.rs	Db::seal_table	vault::persist	code	1	S6	vault::persist
 src/db.rs	Db::rotation_barrier	unlent/unlend	code	1	S1	a wait under no pin: pin::idle (R6)
@@ -722,6 +724,7 @@ src/db.rs	<item:unlinks>	item used from an encryption module	test	3	stays	the se
 src/db.rs	<item:unlinks>	use of an encryption module	test	1	stays	the same
 src/db.rs	<item:unlinks>	vault::tests	test	1	stays	the same
 src/db/vault.rs	a_removal_that_cannot_unlink_an_envelope_keeps_the_name	file name prefix/suffix	test	4	S6	vault unit tests by stored name; rewritten or die with the envelope arm
+src/db/vault.rs	the_evictor_lets_go_of_a_file_no_sync_covered_and_goes_on	file name prefix/suffix	test	4	S6	vault unit tests by stored name; rewritten or die with the envelope arm
 src/db/vault.rs	a_cold_forms_view_holds_nothing_once_it_has_its_envelope	file name prefix/suffix	test	4	stays	a form file built cold, beside its segment, by the names the vault knows the two by
 src/db/vault.rs	Vault::back_of	kind of form file	code	1	stays	whether an envelope is a form file's, which the store can make again, told to the cache at its view
 src/db/vault.rs	a_cold_forms_view_holds_nothing_once_it_has_its_envelope	seg/ord/form ident	test	9	stays	a form file built cold, beside its segment, by the names the vault knows the two by

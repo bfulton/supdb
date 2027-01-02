@@ -158,7 +158,8 @@ const FORM: &[&str] = &[
 
 /// The vault's functions that are the door every file operation of the
 /// engine goes through, a plain store's included, and so name no cipher:
-/// the words a failure's error is made with, the plain I/O verbs, the
+/// the words a failure's error is made with, the plain I/O verbs, the ask
+/// whether the device has room for more beside a store (`room_for`), the
 /// directory's guards and fsync counters, a party's held handle on a directory or a
 /// file for its syncs (`HeldDir`, `Watch`) and a test's mark of a failed
 /// sync on one, the table of a store kept in one file by
@@ -197,6 +198,7 @@ const DOOR: &[&str] = &[
     "remove_temps",
     "remove_emptied",
     "remove_dir",
+    "room_for",
     "names",
     "len",
     "exists",
