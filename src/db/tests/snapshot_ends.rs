@@ -954,7 +954,10 @@ fn a_snapshots_release_asks_for_what_it_freed_to_be_given_back() {
             "ends-trim",
             Options {
                 forms_trim_bytes: stride,
-                // No segment work's thread, whose own look would ask.
+                // The release alone asks: no segment work's thread, whose
+                // own look would, and no reading of the tables' room, which
+                // does where other programs have taken memory since the last.
+                seal_room: false,
                 ..inline()
             },
         );
@@ -3629,9 +3632,20 @@ pub(super) fn threaded() -> Options {
 }
 
 /// The trim thread held at the head of its turn, before it frees or takes an
-/// ask, and standing there once this returns where one runs; or let go.
+/// ask, and standing there once this returns where one runs; or let go. Where it
+/// was not held already, what it was handed before is freed first, so that what
+/// waits for it while it stands was handed over since.
 pub(super) fn hold_frees(sh: &Shared, on: bool) {
     let [hold, stands, _] = &sh.free_hold;
+    if on && !hold.load(AtomicOrdering::Acquire) {
+        let freer = &sh.readers.freer;
+        let states: &dyn QuietList = &freer.states;
+        crate::bytes::wait_for("the frees before the hold", || {
+            let lists = sh.quiet_lists();
+            !freer.open.load(AtomicOrdering::Acquire)
+                || lists.iter().chain([&states]).all(|l| l.given_gone())
+        });
+    }
     hold.store(on, AtomicOrdering::Release);
     if let Some(t) = sh.trim_thread.get() {
         t.unpark();
@@ -5113,6 +5127,8 @@ fn states_free_their_own_past_what_waits_for_the_thread() {
 fn what_waiting_states_share_is_counted_once() {
     let (dir, mut db) = all_replaced("aside-states-once", false);
     let sh = db.shared.clone();
+    // None of the states that the store was made with is among those counted.
+    swept(&sh, &sh.retired);
     hold_frees(&sh, true);
     let slot = sh.readers.claim().unwrap();
     sh.readers.pin(slot);
@@ -5181,6 +5197,8 @@ fn forms_carried_to_the_next_state_wait_with_it() {
     };
     let (dir, mut db) = wide_forms("aside-states-forms", opts);
     let sh = db.shared.clone();
+    // None of the states that the store was made with is among those counted.
+    swept(&sh, &sh.retired);
     hold_frees(&sh, true);
     let slot = sh.readers.claim().unwrap();
     sh.readers.pin(slot);
@@ -5293,6 +5311,8 @@ fn forms_a_lost_landing_carried_are_counted_where_they_stay() {
     };
     let (dir, mut db) = wide_forms("aside-states-lost", opts);
     let sh = db.shared.clone();
+    // None of the states that the store was made with is among those counted.
+    swept(&sh, &sh.retired);
     hold_frees(&sh, true);
     let slot = sh.readers.claim().unwrap();
     sh.readers.pin(slot);

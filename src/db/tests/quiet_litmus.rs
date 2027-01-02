@@ -378,3 +378,35 @@ fn the_writers_own_write_and_a_close_without_its_barrier_can_miss_each_other() {
     #[cfg(all(not(any(supdb_emulated, supdb_cover)), target_arch = "x86_64"))]
     assert!(missed > 0, "the processors never showed the pair's outcome");
 }
+
+/// A store opened fences for its pins as the one made did, by what its
+/// options ask (`Options::sweep_fences`): an open that made its reader table
+/// for the replay alone left every pin of a reopened store its own fence.
+#[test]
+fn a_store_opened_fences_as_the_one_made_did() {
+    use super::super::{Atomicity, Db, Options, SyncPolicy};
+    let there = super::register_membarrier();
+    for (atomicity, asym_pins) in [
+        (Atomicity::Write, false),
+        (Atomicity::Batch, true),
+        (Atomicity::Batch, false),
+    ] {
+        let asks = atomicity == Atomicity::Write || asym_pins;
+        let opts = || Options {
+            atomicity,
+            asym_pins,
+            sync: SyncPolicy::Unlogged,
+            ..Options::default()
+        };
+        let d = crate::scratch::path("fences-reopened");
+        let _ = std::fs::remove_dir_all(&d);
+        let mut db = Db::create(&d, opts()).unwrap();
+        assert_eq!(db.r.shared.readers.asym, asks && there, "made");
+        db.put(b"k", b"v");
+        db.close().unwrap();
+        let db = Db::open(&d, opts()).unwrap();
+        assert_eq!(db.r.shared.readers.asym, asks && there, "opened");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

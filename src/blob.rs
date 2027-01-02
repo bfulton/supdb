@@ -2131,9 +2131,9 @@ impl<B: Bytes> Blob<B> {
     }
 
     /// The key and value bytes the segment's writer recorded
-    /// (`SuperExt::payload`), or `None` for a file that records none: a
-    /// store's, or a segment from before the word. One read of the
-    /// superblock page, so asked once per open rather than per read.
+    /// (`SuperExt::payload`), or `None` for a file from before the word. One
+    /// read of the superblock page, so asked once per open rather than per
+    /// read.
     pub fn payload_bytes(&self) -> Option<u64> {
         let mut page = vec![0u8; SUPER as usize];
         self.src.read_at(0, &mut page).ok()?;
@@ -3512,9 +3512,10 @@ impl<B: Bytes> Blob<B> {
         .unwrap_or(Ok(0))
     }
 
-    /// `read_all` for a key whose index hash (`Blob::key_hash`) the
-    /// caller has taken: a point read over a partition and its pieces
-    /// hashes the key once for all of them.
+    /// `read_all` for a key whose index hash the caller has taken under this
+    /// file's seed (`Blob::key_hash`), once for the several calls it makes
+    /// here. A hash taken under another seed finds nothing, and a store's
+    /// segments do not share one.
     pub fn read_all_hashed<F: FnMut(&[u8])>(
         &self,
         key: &[u8],

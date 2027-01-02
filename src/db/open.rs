@@ -2432,9 +2432,10 @@ impl Db {
         // (`Db::seal_replayed`).
         let mut filled: Vec<(MemTable, u64)> = Vec::new();
         let batch_bytes = std::cell::Cell::new(0usize);
-        // Replay's own table, for the index resizes a replayed delete
-        // frees through; nothing reads beside it.
-        let readers = Readers::new(false);
+        // The store's from here on (`Shared::readers`), and the replay's
+        // before it, for the index resizes a replayed delete frees through;
+        // nothing reads beside those.
+        let readers = Readers::new(opts.sweep_fences());
         // The keys' and values' bytes: the table's the replay is in, and
         // the filled ones'.
         let (mut mem_bytes, mut filled_bytes) = (0usize, 0usize);

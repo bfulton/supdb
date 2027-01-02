@@ -2761,9 +2761,8 @@ impl SegmentWriter {
         reserve: usize,
     ) -> crate::Result<SegmentWriter> {
         let mut w = SegmentWriter::create(path, opts)?;
-        // Every field of `SegmentWrite`, and the reserve. If a setter is
-        // added to this writer without a field beside it here, this stops
-        // compiling, which is the point of the struct.
+        // Every field of `SegmentWrite`, and the reserve: a field added
+        // there and not applied here does not compile.
         let SegmentWrite {
             inline_max,
             compress,
@@ -2833,9 +2832,8 @@ impl SegmentWriter {
         Ok(reserve)
     }
 
-    /// Open `path` for a fresh segment. `opts` supplies the block size, the
-    /// checksum switch and whether the index build may use threads; the
-    /// rest of `SegmentOptions` describes machinery this writer does not have.
+    /// Open `path` for a fresh segment, written as `opts` says
+    /// (`SegmentOptions`).
     pub fn create(path: impl AsRef<Path>, opts: &SegmentOptions) -> crate::Result<SegmentWriter> {
         SegmentWriter::create_at(path.as_ref(), opts)
     }
@@ -5371,23 +5369,19 @@ impl SegmentWriter {
     }
 }
 
-/// The per-file settings a segment is written with: one field for every one
-/// of `SegmentWriter`'s setters, and nothing else.
+/// The per-file settings [`SegmentWriter::create_with`] applies, all of them.
 ///
-/// That invariant is the point. Every setter here must be called before the
-/// first key, and forgetting one is silent -- so
-/// [`SegmentWriter::create_with`] takes this struct and applies all of it,
-/// and a new setter that does not appear here is a compile error there rather
-/// than a quiet default. Nothing lives in this struct that `create_with` does
-/// not apply, which is why the choice of what the head reserve holds is not
-/// here: `create_with` is given the reserve as a number.
+/// Each is a setter of `SegmentWriter`'s that must be called before the first
+/// key, and forgetting one is silent, so `create_with` takes this struct and a
+/// field it does not apply does not compile. It is given the head's reserve as
+/// a number, and `SegmentWriter::set_marks` is set by itself.
 ///
 /// These are separate from [`SegmentOptions`] on purpose, and the separation
 /// is the same one that struct's own note draws: `SegmentOptions` is the
 /// engine's configuration, carried to the writer for every piece it seals,
 /// while these describe one file. A term index built to be downloaded wants
-/// compression and inline runs; the segments the seal writes and its own
-/// merge reads back want neither.
+/// compression and inline runs; a store writes inline runs of a length of its
+/// own (`Options::inline_bytes`) and compresses nothing.
 #[derive(Clone, Debug, Default)]
 pub struct SegmentWrite {
     /// Runs up to this many bytes go inline in the index record, and the
@@ -5536,9 +5530,9 @@ pub struct SegmentOptions {
     #[doc(hidden)]
     pub max_recs: usize,
     /// The seed the segment's key index is keyed by (`flatindex::Seed`),
-    /// written in its header; `None` draws one where the writer is made.
-    /// A store hands its seals and merges the one its open drew, so a read
-    /// over its pieces hashes a key once.
+    /// written in its header; `None` draws one where the writer is made. A
+    /// store draws one for each seal, merge and run of its own, and does not
+    /// read this field of `Options::segment`.
     pub seed: Option<flatindex::Seed>,
 }
 

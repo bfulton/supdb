@@ -10804,6 +10804,55 @@ pub(crate) mod tests {
         }
     }
 
+    /// The evictor is the last to hold a file the store lets go of while a
+    /// pass waits for its readers, and in a store kept in one file it looks
+    /// at the room that leaves where no sync covered it (`One::looked`). It
+    /// says to the door what covers it, and goes on giving back: the thread
+    /// gone, the cache was held to no budget.
+    #[test]
+    #[cfg(all(feature = "cipher", target_os = "linux"))]
+    fn the_evictor_lets_go_of_a_file_no_sync_covered_and_goes_on() {
+        let real = dir("evictorlast");
+        let held = Vault::create(&real, &cipher(4)).unwrap();
+        held.vault().keep_in(One::create(&real).unwrap());
+        let (d, v) = (held.dir(), held.vault());
+        let (seg, ord) = ("par-1.sup", "par-1.ord");
+        let bytes = b"a file's bytes ".repeat(100_000);
+        put(&d.join(seg), &bytes);
+        v.persist(&pair(seg, None), false).unwrap();
+        // An index composed after its segment had its envelope, as an open
+        // that found none composes one: its own rides a sync to come.
+        put(&d.join(ord), &bytes);
+        let one = v.one().unwrap();
+        let names = one.names();
+        v.persist(&pair(seg, Some(ord)), false).unwrap();
+        let env = one.names().into_iter().find(|n| !names.contains(n));
+        assert!(one.unsynced(&env.unwrap()), "premise: no sync covers it");
+        let all_read = |p: &Paged| {
+            let _hold = v.pager.hold();
+            assert!(p.ensure(0, bytes.len()));
+        };
+        let view = v.page_of(ord).unwrap();
+        all_read(&view);
+        // A reader the evictor's pass waits out, with the view's units marked.
+        let reader = v.pager.hold();
+        view.forget(0, bytes.len());
+        let holders = || Arc::strong_count(&view);
+        crate::bytes::wait_for("the pass holds the view", || holders() > 2);
+        remove_file(d.join(ord)).unwrap();
+        let last = Arc::downgrade(&view);
+        drop(view);
+        assert!(last.strong_count() > 0, "premise: the pass holds it alone");
+        drop(reader);
+        crate::bytes::wait_for("the view gone", || last.strong_count() == 0);
+        let view = v.page_of(seg).unwrap();
+        all_read(&view);
+        view.forget(0, bytes.len());
+        crate::bytes::wait_for("the next given back", || view.present_chunks() == 0);
+        drop((view, held));
+        let _ = std::fs::remove_dir_all(&real);
+    }
+
     /// An envelope whose write fails, a segment's, its index's or a form
     /// file's, leaves no file of it and none of the one written ahead of
     /// it, in a store of files and in one kept in one, and the write tried

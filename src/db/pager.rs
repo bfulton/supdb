@@ -1789,6 +1789,11 @@ impl Pager {
 
     #[cfg(feature = "cipher")]
     fn run(me: Weak<Pager>) {
+        // The last mapping of a file the store let go of while a pass waited
+        // for its readers goes here, and in a store of one file that looks at
+        // the room it leaves in the data file (`onefile::One::looked`).
+        let _covered =
+            super::vault::counted("stopped and joined by a crash, and by the last to read");
         #[cfg(target_os = "linux")]
         if let Some(p) = me.upgrade() {
             // By its number: a glibc before 2.30 has no `gettid`.

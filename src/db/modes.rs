@@ -59,7 +59,8 @@ use super::*;
 // failed sync of the log is.
 //
 // An ordered run's file is its own log in the clear, and the same rules hold
-// of it. A run's commit writes its batch to the file whatever the policy; a
+// of it. A run's commit writes its batch to the file whatever the policy, or
+// under `Explicit` and `Unlogged` leaves it for a whole write; a
 // commit the policy syncs -- every one under `Always`, the due one under
 // `EveryN` -- syncs whatever was written before the run and left unsynced
 // first (frames of tables frozen before it, a file a rotation left loose, a
@@ -167,7 +168,8 @@ use super::*;
 ///   `close`.
 /// - What is lost is lost whole and from the end: an open finds the commits
 ///   up to one of them and none after it, and what it finds is durable once
-///   it returns.
+///   it returns. Under [`Atomicity::Write`] that is of each write and not of
+///   each commit.
 /// - A commit that answers `Err` leaves none of its batch staged, and the
 ///   next commit starts a batch of its own. After a sync that failed, every
 ///   `commit`, `sync`, `flush`, `settle` and `close` answers
@@ -272,10 +274,11 @@ pub enum Atomicity {
     #[default]
     Batch,
     /// Each write: every read sees it from when the call that made it returns,
-    /// through whichever handle, and a value a put replaces is written over
-    /// where it lies. Any `Reader` writes as well, from its own thread
-    /// (`Reader::put`, `append`, `delete`, `rmw`, `put_if`, `delete_if`), with
-    /// no lock between them. What FASTER promises of its records.
+    /// through whichever handle, and a put over a value of the same length is
+    /// written where that one lies, while its key is in the live table. Any
+    /// `Reader` writes as well, from its own thread (`Reader::put`, `append`,
+    /// `delete`, `rmw`, `put_if`, `delete_if`), with no lock of the program's
+    /// between them. What FASTER promises of its records.
     ///
     /// Nothing is staged. A commit shows nothing that was not seen, and is
     /// upkeep: it makes room where the live table is full, for the handles
@@ -449,16 +452,16 @@ pub(super) fn io_priority_class() -> (u64, u64) {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Upkeep {
     /// The writer, on its own thread: a commit files its writes when a
-    /// scan preceded it or the backlog passes `forms_settle_backlog_pct`,
-    /// and the first read after a burst files what the last commits left.
+    /// scan preceded it or enough of them wait, and the first read after a
+    /// burst files what the last commits left.
     Inline,
     /// A thread of the store's own, while the writer is elsewhere. A
     /// commit hands the upkeep over, before its barrier so the work runs
     /// while the device syncs, and the writer takes it back at the next
     /// thing that needs it -- a scan through the writer, a publish, a
     /// handle -- waiting only for a pass in flight. Puts, point reads and
-    /// commits do not take it back, so the thread works beside the next
-    /// batch. The level is how eagerly it files:
+    /// commits that file nothing themselves do not take it back, so the thread
+    /// works beside the next batch. The level is how eagerly it files:
     ///
     /// - 1: what a commit would have filed, by the same rules: the default.
     ///   With no scan near no commit waits for it. Beside scans a commit
@@ -505,8 +508,8 @@ impl Default for Upkeep {
 /// the pages a point read does not and pays 2.3x to 2.5x for losing them.
 ///
 /// A mapping's advice applies to the reader that set it and not to the file,
-/// so a compaction streams its inputs under the kernel's default however
-/// this is set: `compact` opens them through its own `MmapBytes`.
+/// so a merge streams its inputs under the kernel's default however this is
+/// set: it maps them for itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ReadAdvice {
     /// The kernel's own readahead, for every access -- `MADV_NORMAL`, and
@@ -535,7 +538,8 @@ pub enum ReadAdvice {
     ///
     /// The store does not have to infer which it is doing -- `read_all` and
     /// `scan` are different calls -- so the phase signal is free and exact.
-    /// There is no threshold to tune: a sweep of one found that waiting for
+    /// How long a scan must be is `Options::scan_readahead_bytes`. There is no
+    /// count of scans to tune: a sweep of one found that waiting for
     /// a second consecutive scan before switching falls to 33.2% and 30.8% of
     /// the better fixed advice on a workload with no phases, where switching
     /// on the first is 1.5x it. A switch is a `madvise` for each segment the
@@ -600,18 +604,18 @@ pub enum ZPages {
     /// controller was its default; `supdb-nozpages` is its arm.
     Off,
     /// Every partition has a form file, and every read, count and scan of a
-    /// partition is answered from it. Built on demand by
-    /// `Db::zpages_settle` and attached at open. A partition that has none -- being
-    /// built, declined, damaged -- is read from the raw form and counted.
+    /// partition is answered from it. A thread of the store's builds each as
+    /// its partition lands, and an open attaches them. A partition that has
+    /// none -- being built, declined, damaged -- is read from the raw form and
+    /// counted.
     /// This is the arm that prices the form: it is built and read whether
     /// or not the store needs it.
     Always,
     /// The controller (`zselect`): the form is entered when the store's
     /// reads block past the cache and left when they do not, the gate word
-    /// saying which form a read takes. Inert where it cannot run -- the
-    /// segment work without a thread of its own, an unpinned writer, a
-    /// platform that is not Linux -- behaving as `Off` there, counted
-    /// (`ZCounts::auto_inert`) and never refusing the open. It reads the
+    /// saying which form a read takes. Inert on a platform that is not Linux,
+    /// behaving as `Off` there, counted (`ZCounts::auto_inert`) and never
+    /// refusing the open. It reads the
     /// model (the cache budget against the partitions' footprint) once a
     /// second, moves between FITS and SUSPECT on it, samples the partitions
     /// and buys the form by the ski rental or on the model's prediction,

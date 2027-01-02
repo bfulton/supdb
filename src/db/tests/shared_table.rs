@@ -4436,6 +4436,8 @@ fn a_long_key_of_a_short_records_tag_is_asked_for_at_a_blocks_end() {
             scan_block_cache: false,
             direct_ingest: false,
             upkeep: Upkeep::Inline,
+            // A machine short of memory cuts no table under the puts.
+            seal_room: false,
             ..Options::default()
         },
     )

@@ -1390,6 +1390,13 @@ impl One {
         self.s().names.keys().cloned().collect()
     }
 
+    /// A test's: whether no sync is known to cover the file's last write
+    /// (`unsure`).
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn unsynced(&self, name: &str) -> bool {
+        self.s().names.get(name).is_some_and(|e| self.unsure(e))
+    }
+
     /// A file's length, where the table has it.
     pub(crate) fn len(&self, name: &str) -> Option<u64> {
         self.s().names.get(name).map(|e| e.len())

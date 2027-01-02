@@ -2842,9 +2842,9 @@ pub struct FlatIndex {
 
 /// The secret a keyed hash is taken under (`Seed::hash`): two words drawn
 /// where it is made, and two more spread from them. A segment carries the
-/// two it was written under in its key section's header (`W_SEED`), and a
-/// store's tables the ones its open drew, so a key whose slot an outsider
-/// could compute is one nobody outside can.
+/// two it was written under in its key section's header (`W_SEED`), and each
+/// of a store's live tables has two of its own, so nobody outside can compute
+/// the slot a key takes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Seed {
     /// The two words drawn, as a header holds them.
@@ -2890,9 +2890,8 @@ impl Seed {
     }
 
     /// A seed nobody can predict: two words of the standard library's
-    /// keyed hasher, whose keys it draws from the operating system. A
-    /// store's seed is pinned by its options instead (`Options::hash_seed`,
-    /// `SegmentOptions::seed`).
+    /// keyed hasher, whose keys it draws from the operating system. A store
+    /// whose seed is pinned takes that one instead (`Options::hash_seed`).
     pub fn draw() -> Seed {
         use std::hash::{BuildHasher, Hasher};
         let word = |i: u64| {
@@ -3385,8 +3384,8 @@ impl FlatIndex {
         let _ = (recs, off, self.ask_span);
     }
 
-    /// `with_lookup` for a key whose hash the caller has already taken, as
-    /// a point read over several sources takes it once for all of them.
+    /// `with_lookup` for a key whose hash the caller has already taken, by
+    /// this section's own `key_hash`.
     #[inline]
     pub fn with_lookup_hashed<'a, R, S: Sect<'a>>(
         &self,

@@ -48,7 +48,8 @@ pub enum ErrorKind {
     Locked,
     /// The call is refused as asked: a key or a value longer than a store
     /// holds, an argument of a call out of its range, a write through a
-    /// handle that holds the stripe it would wait for.
+    /// handle that holds a snapshot or in a store not opened with
+    /// `Atomicity::Write`.
     Refused,
     /// A store, a file or a mode this release does not read or make: a
     /// newer release's, an option out of its bounds, or a combination of

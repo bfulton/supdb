@@ -655,8 +655,9 @@ pub struct Stats {
     /// over the store's life. Nothing is lost by one: a `flush` or a
     /// `settle` makes it again, and so, once a while has passed, does the
     /// next plan its range is due in, at a seal's or a merge's landing or a
-    /// scan. It is told to a `flush` or a `settle` that waited for it and
-    /// to no other call; a join of small partitions, which is optional, is
+    /// scan. It is told to a `flush`, `settle`, `checkpoint` or `close` that
+    /// waited for it and to no other call; a join of small partitions, which
+    /// is optional, is
     /// counted here and told to none. A failed sync is none of these: the
     /// store keeps it. A program that calls neither learns of a full device
     /// from this count, or from the next seal or sync the device refuses,

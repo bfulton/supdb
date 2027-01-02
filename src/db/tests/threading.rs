@@ -643,6 +643,14 @@ fn a_reader_takes_a_commit_whole() {
         tables: None,
     })
     .unwrap();
+    // Dropped where the writer is done, and where it panicked: the scope
+    // waits for the reader, which reads until it is stopped.
+    struct Stops<'a>(&'a AtomicBool);
+    impl Drop for Stops<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Relaxed);
+        }
+    }
     let stop = AtomicBool::new(false);
     // The reader's reads, counted where the writer sees them.
     let reads = std::sync::atomic::AtomicU64::new(0);
@@ -667,6 +675,7 @@ fn a_reader_takes_a_commit_whole() {
         // thread had not started when the writer was done read nothing
         // beside it, and the test held nothing. The wait ends where the
         // reader has, by a failure of its own, which the join answers.
+        let stops = Stops(&stop);
         let mut seen = 0u64;
         let another = |seen: &mut u64| {
             while reads.load(Relaxed) == *seen && !reader.is_finished() {
@@ -685,7 +694,7 @@ fn a_reader_takes_a_commit_whole() {
                 }
             }),
         );
-        stop.store(true, Relaxed);
+        drop(stops);
         reader.join().unwrap();
         let reads = reads.load(Relaxed);
         assert!(reads > 1000, "the reader read beside the writer: {reads}");

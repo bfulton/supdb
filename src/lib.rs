@@ -1,7 +1,7 @@
 //! Supdb is an embedded key-multivalue store: a key holds an ordered list of
-//! values. It is a log-structured merge-tree with one writer and any number
-//! of reader threads, read through `mmap`, that picks the layout of its data
-//! at run time from what it measures of the workload.
+//! values. It is a log-structured merge-tree with any number of reader
+//! threads beside one writer, read through `mmap`, that picks the layout of
+//! its data at run time from what it measures of the workload.
 //!
 //! ```no_run
 //! # fn main() -> supdb::Result<()> {
@@ -29,7 +29,8 @@
 //!   `append`, `delete`, `commit`, and [`Txn`] for a batch built apart.
 //! - [`Reader`] is a handle for another thread (`Db::reader`), and has the
 //!   reads: `read_all`, `count`, `scan`, `scan_range`, `scan_prefix` and
-//!   `cursor`. A `Db` dereferences to one. [`Isolation`] says what it sees.
+//!   `cursor`. Under [`Atomicity::Write`] it writes too. A `Db` dereferences
+//!   to one. [`Isolation`] says what it sees.
 //! - [`Options`] configures a store. The defaults are the ones to start
 //!   with: a commit is durable when it returns ([`SyncPolicy::Always`]), and
 //!   the layout is the store's to pick.

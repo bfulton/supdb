@@ -2663,9 +2663,9 @@ impl Drop for Reader {
 
 impl Reader {
     /// `value` put to `key` from this handle's thread, beside the writer and
-    /// every other handle that writes, with no lock between them: for a store
-    /// opened with [`Atomicity::Write`], and refused (`ErrorKind::Refused`) in
-    /// any other, whose one writer is the `Db`.
+    /// every other handle that writes, with no lock but the key's own: for a
+    /// store opened with [`Atomicity::Write`], and refused
+    /// (`ErrorKind::Refused`) in any other, whose one writer is the `Db`.
     ///
     /// Every read takes the write as it lands, and nothing of it is promised
     /// until the store's `sync`, `flush` or close, each of which covers every

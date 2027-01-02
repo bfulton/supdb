@@ -1005,12 +1005,18 @@ impl Db {
     /// `handles` the commits a handle has said one at; the commit's writes
     /// are the live table's log since the last look, by the table
     /// (`State::lives`), since a landing moves the generation over the same
-    /// table.
+    /// table. A shared table keeps no log, and its length counts its keys and
+    /// no write over one: its writes are counted where the commit begins
+    /// (`Db::share_look`).
     pub(super) fn points_far_now(&mut self, mine: u64, handles: u64) -> bool {
         let (lives, log, keys) = {
             let st = self.state();
             let keys: usize = st.part_totals.keys;
-            (st.lives, st.mem.committed_at().0, keys)
+            let log = match st.mem.shared {
+                Some(_) if self.shared.shares => 0,
+                _ => st.mem.committed_at().0,
+            };
+            (st.lives, log, keys)
         };
         let batch = if self.points_log.0 == lives {
             log.saturating_sub(self.points_log.1)
@@ -1049,6 +1055,11 @@ pub(super) struct PointsNear {
 const POINTS_NEAR_SHARE: u64 = 16;
 
 impl PointsNear {
+    /// `n` writes more, counted apart from a commit's own (`step`).
+    pub(super) fn wrote(&mut self, n: u64) {
+        self.left = self.left.saturating_sub(n);
+    }
+
     /// A commit's look, after `batch` writes to a store of `keys` keys: whether
     /// the store reads as near point reads. A handle says that it made some and
     /// not how many (`Reader::note_read`), which is read as many.
@@ -1097,6 +1108,10 @@ mod points_near_tests {
         assert_eq!(writes(&mut n, at + 5_000, 0), 4_500);
         assert!(n.step(at + 5_000, 1, 0, KEYS));
         assert_eq!(writes(&mut n, at + 5_000, 1), 2 * KEYS);
+        // Those counted apart from a commit's own are writes as they are.
+        assert!(n.step(at + 9_000, 1, 0, KEYS));
+        n.wrote(3_000);
+        assert_eq!(writes(&mut n, at + 9_000, 1), 1_000);
     }
 
     /// A store with nothing in its partitions is near only at the commit

@@ -4216,3 +4216,59 @@ fn a_conditional_write_that_cannot_end_a_run_answers_it_alone() {
         }
     }
 }
+
+/// A store that takes each write by itself reads as far from its point reads
+/// after as many writes as there were of them, the writes over keys its
+/// shared table holds already among them, whoever makes them: the table's
+/// length counts its keys and none of those, so a store written over a few of
+/// its keys read as near one point read for good.
+#[cfg(feature = "testing")]
+#[test]
+fn writes_over_a_shared_tables_keys_count_toward_the_stretch_after_a_point_read() {
+    const KEYS: usize = 4_000;
+    const HOT: usize = 40;
+    for handle_writes in [false, true] {
+        for handle_reads in [false, true] {
+            let what = format!("a handle writes {handle_writes}, reads {handle_reads}");
+            let d = common::scratch("share-near");
+            let mut db = Db::create(&d, options()).unwrap();
+            for i in 0..KEYS {
+                db.put(&key(i), b"value");
+            }
+            db.commit().unwrap();
+            db.flush().unwrap();
+            db.settle().unwrap();
+            let (r, h) = (db.reader().unwrap(), db.writer().unwrap());
+            assert!(db.points_far(), "{what}: premise: no point read yet");
+            let n = match handle_reads {
+                true => r.count(&key(3)).unwrap(),
+                false => db.count(&key(3)).unwrap(),
+            };
+            assert_eq!(n, 1);
+            assert!(!db.points_far(), "{what}: premise: one is near");
+            // A handle says that it read and not how often: two stores'
+            // writes, where the writer's own one read is a sixteenth's.
+            let near = if handle_reads { 2 * KEYS } else { KEYS / 16 };
+            let mut wrote = 0;
+            while !db.points_far() {
+                assert!(wrote <= near + 2 * HOT, "{what}: near past {wrote}");
+                for i in 0..HOT {
+                    let k = key(i * 97);
+                    if handle_writes {
+                        while !h.put(&k, b"again").unwrap() {
+                            db.commit().unwrap();
+                        }
+                    } else {
+                        db.put(&k, b"again");
+                    }
+                }
+                db.commit().unwrap();
+                wrote += HOT;
+            }
+            assert!(wrote + HOT >= near, "{what}: far after {wrote}");
+            assert!(db.live_shared(), "{what}: premise: into a shared table");
+            drop((r, h, db));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}

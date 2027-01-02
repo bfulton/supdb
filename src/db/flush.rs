@@ -408,7 +408,8 @@ impl Db {
     #[inline(never)]
     fn share_looked(&mut self) -> Result<()> {
         // A scan of everything asks for more entries than a count holds.
-        let work = std::mem::take(&mut self.share_own)
+        let own_writes = std::mem::take(&mut self.share_own);
+        let work = own_writes
             .saturating_add(self.r.share_scanned.take())
             .saturating_add(self.r.share_passed.take());
         // A handle that writes: one alive that has written since the last
@@ -421,7 +422,12 @@ impl Db {
         // And the writer's own puts, where they go to the shared table.
         let own = std::mem::take(&mut self.share_puts[0]);
         self.share_puts[1] = own;
-        let handles = total != std::mem::replace(&mut self.share_seen, total);
+        let seen = std::mem::replace(&mut self.share_seen, total);
+        let handles = total != seen;
+        // A shared table keeps no log to count its writes by, so those since
+        // the last look are counted here (`Db::points_far_now`).
+        self.points_near
+            .wrote(own_writes.saturating_add(total.wrapping_sub(seen)));
         let moved = handles || own;
         let wrote = (handles && alive) || own;
         self.share_wrote = wrote;
@@ -1825,8 +1831,10 @@ impl Db {
     /// seal or a merge, and is answered once the sync and that are done.
     /// After the early answer, for as long as the device takes over that
     /// sync and, under a cipher, the store over encrypting the segment,
-    /// the table answers every read, a scan several times slower than the
-    /// segment will. A call that reports the
+    /// the table answers every read, a scan slower than the segment will. On
+    /// Linux, in the clear, the reads of one handle that goes on reading have
+    /// it answered from memory meanwhile, where there is room for the segment
+    /// and it holds no more than `Options::seal_bytes`. A call that reports the
     /// store's segments (`Db::stats`, `Reader::levels`) waits for that
     /// moment, except inside a read of its own handle's, whose state the
     /// landing does not change. A caller that flushes to read fast makes

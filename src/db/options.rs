@@ -218,11 +218,11 @@ pub(super) const ZPAGES_RETRY_MS: u64 = 60_000;
 /// the field, under `testing`.
 pub(super) const ZPAGES_MIN_BYTES: usize = zfile::ZMIN_RECS;
 
-/// What a store is made or opened with. `Options::default()` is the shape every
-/// figure of the README's is of, and a program sets what it needs beside it:
-/// `sync`, when a commit is durable, and `memory_budget`, what the store may
-/// hold in memory, are the two most programs look at. A value out of its
-/// bounds, or a combination no store can be opened in, is refused where the
+/// What a store is made or opened with. `Options::default()` is the shape the
+/// README's figures of synced commits are of, and a program sets what it needs
+/// beside it: `sync`, when a commit is durable, and `memory_budget`, what the
+/// store may hold in memory, are the two most programs look at. A value out of
+/// its bounds, or a combination no store can be opened in, is refused where the
 /// store opens (`ErrorKind::Unsupported`).
 #[derive(Clone, Debug)]
 pub struct Options {
@@ -252,9 +252,8 @@ pub struct Options {
     /// least) is less than that, it seals there: a store of less than about
     /// seven times this many bytes of keys and values seals sooner, and
     /// raising this changes nothing there. Under a bound on memory a table
-    /// is sealed once its blocks reach the top its room gives it
-    /// (`Options::room_top`), with `SEAL_CAP_FLOOR` of records in it or
-    /// more. Whatever is asked, a table is full with a gibibyte of records, a
+    /// is sealed once its blocks fill the room the bound leaves it, with a
+    /// mebibyte of records in it or more. Whatever is asked, a table is full with a gibibyte of records, a
     /// quarter of what one segment's may take; but the one a handle's writes go
     /// to, under `Atomicity::Write`, is as large as `shared_table_bytes` asks.
     pub seal_bytes: usize,
@@ -309,8 +308,8 @@ pub struct Options {
     pub direct_puts: bool,
     /// How the store writes its segments (`SegmentOptions`): the block size,
     /// the checksums and the write piece a seal's and a merge's writers use.
-    /// Its `seed` is the store's to draw, each file its own as it is
-    /// written, and is not read here.
+    /// Its `seed` is the store's to draw, one for each seal, merge and run,
+    /// and is not read here.
     pub segment: SegmentOptions,
     /// When each segment's key section is held to its checksum row
     /// (`KeyCheck`): the CRC-32C of every 16 KiB piece of the section,
@@ -424,7 +423,8 @@ pub struct Options {
     /// by link and leaves the rest to a merge in the background, which it
     /// starts, or which starts when the one already running lands. A merge
     /// that fails for want of room is made again, and told to no call but a
-    /// `settle` that waits for it (`Stats::merges_put_off` counts it).
+    /// `settle` or a `close` that waits for it (`Stats::merges_put_off` counts
+    /// it).
     pub partition_on_flush: bool,
     /// The store's open fixes glibc's mmap threshold for the process at
     /// this many bytes (`mallopt(M_MMAP_THRESHOLD)`), where zero leaves the
@@ -1369,10 +1369,10 @@ pub struct Options {
     /// to twice the budget between them. A handle that holds its part builds
     /// one block in eight of those its scans come to past it, in place of
     /// one it held, and merges the rest as with the cache off; one left
-    /// room for fewer than four blocks merges them all. Zero, the
-    /// default, takes a budget from the memory the store may use: an eighth of
-    /// the cgroup's bound or of the machine's memory, none where neither can
-    /// be read, which the cache keeps to once it first passes it. A block
+    /// room for fewer than four blocks merges them all. Zero, the default,
+    /// starts from an eighth of the memory the store may use
+    /// (`Options::memory_budget`), with no bound where that cannot be read, and
+    /// grows past it into what the store's files leave free. A block
     /// that collected far more keys than its records is copied where the copy
     /// stays within an eighth of the budget and its build, whose memory is
     /// given back, takes no more than is free of the budget or than the
@@ -1758,11 +1758,14 @@ pub struct Options {
     /// quarter of a percent of the store's keys, or by its own batch where
     /// that is more, and by nothing where a scan has usually come next.
     /// Past fifty milliseconds of waiting, four times the share or the batch
-    /// is close enough (`Options::upkeep_pace_syncs_bp`). One that does not
+    /// is close enough, and in all the commits wait for it no longer than one
+    /// second and a quarter of the time. One that does not
     /// sync files its writes itself where a scan came since
     /// the last commit, and a batch of 256 writes or more whenever scans are
     /// near, except under `SyncPolicy::Explicit` and `SyncPolicy::Unlogged`,
-    /// whose large batches the thread files.
+    /// whose large batches the thread files. None of it is filed while the
+    /// store has given the scans' copies up, as it does where keeping them
+    /// costs more than scans save.
     pub upkeep: Upkeep,
     /// The upkeep thread stays alert after work: for `UPKEEP_ALERT` after
     /// its last pass or hand-over it parks for at most `UPKEEP_ALERT_POLL_US`
@@ -2101,7 +2104,7 @@ pub struct Options {
     #[doc(hidden)]
     pub held_frames: bool,
     /// The live table takes writes from handles on any thread
-    /// at once, beside the writer's and with no lock between them
+    /// at once, beside the writer's and with no lock but the key's own
     /// (`Reader::put`, `Reader::append`, `Reader::delete`; `SharedTable`).
     /// A write lays its chunks down where nothing reads them and swaps them
     /// in at the head of its key's chain, and a new key's entry is
