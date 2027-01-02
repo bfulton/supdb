@@ -9,6 +9,7 @@ Release 0.2.0: the notes, the result pages of its commit, two durability and iso
 - An ordered load under `SyncPolicy::Explicit` is written in pieces of 2 MiB by a thread behind the writer, where there is a second processor.
 - The block cache of scans takes the records' place once the writes since the last point reads outnumber them.
 - Under a log a full table's successor begins with half its index where there is a second processor.
+- <REPAIRS: one line for each engine change after `5356d7e75`, in the words of its commit: pins that end, a shared table's writes and refusals, an ordered load's commit on a full disk, writes of a shared table counted toward the point reads>
 - A close lands no flush that was answered once the seal queue has stopped. A shared table begins with the upkeep home, whoever installs it.
 
 **Two trades**, each in the release notes
