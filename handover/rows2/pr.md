@@ -11,10 +11,14 @@ Release 0.2.0: the notes, the result pages of its commit, two durability and iso
 - Under a log a full table's successor begins with half its index where there is a second processor.
 - A close lands no flush that was answered once the seal queue has stopped. A shared table begins with the upkeep home, whoever installs it.
 
-**Fixed**
-- In 0.1.0 too: `Db::close` behind a failure that waited to be answered did nothing else, so under `EveryN` and `Explicit` a power cut after it could take commits that had answered `Ok`.
-- In `main` too: a commit of an ordered load that a full disk refused locked the store until it was reopened. `Db::put_if` and `Db::delete_if` answered `Ok(true)` for a write refused its memory. A long scan, the builder ahead and an upkeep pass kept every table replaced while they ran, which could get a small container killed.
-- In `main` too, under options it hides: a read by key could miss what a scan had just handed over, a read or a `Reader::rmw` beside writers of its key had no end, and neither had a put whose next table was refused its memory.
+**Fixed** (all in `main`; those with an asterisk in 0.1.0 too)
+- Commits answered `Ok` could be lost: by a power cut after a `Db::close` behind a failure that waited, under `EveryN` and `Explicit`\*; by a kill after a forked child wrote to its copy of a `Db` in the middle of an ordered load\*; and under a cipher, by an open that took a copy's segment for the store's own and removed the store's\*.
+- A full disk that refused a commit of an ordered load locked the store until it was reopened\*. Under a cipher, a log file of another history, or a refused log write that could not be cut back, led to a store the next open refused.
+- A commit near the memory limit waited without end for merges that a full disk refused.
+- `Db::put_if` and `Db::delete_if` answered `Ok(true)` for a write that had been refused its memory, and one that answered `Err` could have been made\*.
+- A `close`, a `flush` or a `settle` that met several failures told of one\*, and a `checkpoint` that was made answered another call's failure\*.
+- A long scan, a `flush`, a `settle` and an upkeep pass kept every table and file replaced while they ran\*, which could get a small container killed. What a handle held over its store's close stayed until the handle was dropped\*.
+- Under options `main` hides: a read by key could miss what a scan had just handed over, and a read or a `Reader::rmw` beside writers of its key, or a put whose next table was refused its memory, had no end.
 
 **Two trades**, each in the release notes
 - A process killed under `Explicit` on more than one processor can lose its last writes in order that no `sync` covered: whole commits from the end, at most `Options::wal_hold_bytes` of them where no earlier write was still held in memory as they began.
