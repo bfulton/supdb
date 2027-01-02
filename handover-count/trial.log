@@ -1,0 +1,1408 @@
+cost: the page cache is dropped before each probe's run
+cost: the base side's probes built
+cost: the head side's probes built
+== read (toggle): total 87,277,075 -> 87,277,075 (+0.00 an op over 200,000)
+  0 functions moved
+  declared gain spent, the base has it: supdb::blob::Blob::read_all_fixed_hashed 0.00402
+  declared gain spent, the base has it: supdb::blob::Blob::read_all_fixed_hashed 0.00564
+  declared gain spent, the base has it: supdb::blob::Blob::read_all_fixed_hashed 0.996
+  7 hot functions ran (3 on no line), 0 of them moved, +0.000 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+== read_z (toggle): total 808,674,348 -> 807,674,601 (-5.00 an op over 200,000)
+  3 functions moved
+     -3.000 an op     -600,000       8,400,000 ->      7,800,000  supdb::db::Reader::read_placed
+     -2.000 an op     -400,000      21,200,006 ->     20,800,006  supdb_bench::engines::supdb_get
+     +0.001 an op         +253       1,937,525 ->      1,937,778  read_only::heap::own_aligned
+  declared gain spent, the base has it: supdb::db::Reader::read_sources 7.01
+  declared gain spent, the base has it: supdb::blob::Blob::read_exts 2
+  declared gain spent, the base has it: supdb::blob::Blob::read_exts 2.01
+  declared gain spent, the base has it: supdb::db::Reader::part_read_z 1.02
+  declared gain spent, the base has it: supdb::db::Reader::part_read_z 2.25
+  declared gain spent, the base has it: supdb::db::zfile::KeyAt::from_elem 0.919
+  declared gain spent, the base has it: supdb::db::zfile::Memo::takes 6.4
+  declared gain spent, the base has it: supdb::db::zfile::Memo::within 3.7
+  declared gain spent, the base has it: supdb::db::zfile::Opened::bytes 0.516
+  declared gain spent, the base has it: supdb::db::zfile::ZFile::locate 0.477
+  declared gain spent, the base has it: supdb::db::zfile::ZFile::open_group_with 1.64
+  declared gain spent, the base has it: supdb::db::zfile::ZFile::open_group_with 2.7
+  declared gain spent, the base has it: supdb::db::zfile::ZMemo::key_put 1.55
+  declared gain spent, the base has it: supdb::db::zpages::GroupBuf::bytes_with_slack 0.412
+  declared gain spent, the base has it: supdb::db::zpages::ZFence::at_or_below 0.975
+  declared gain spent, the base has it: supdb::db::zpages::ZFence::tied_at_or_below 0.582
+  declared gain spent, the base has it: supdb::db::zpages::walk_group 1.86
+  declared gain spent, the base has it: supdb_bench::engines::supdb_get 1.01
+  67 hot functions ran (16 on no line), 2 of them moved, -5.000 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+== read_s (toggle): total 195,359,899 -> 194,359,899 (-5.00 an op over 200,000)
+  2 functions moved
+     -3.000 an op     -600,000       8,400,000 ->      7,800,000  supdb::db::Reader::read_placed
+     -2.000 an op     -400,000      21,200,006 ->     20,800,006  supdb_bench::engines::supdb_get
+  declared gain spent, the base has it: supdb::db::Reader::read_sources 7.01
+  declared gain spent, the base has it: supdb_bench::engines::supdb_get 1.01
+  16 hot functions ran (4 on no line), 2 of them moved, -5.000 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+== scan (toggle): total 6,906,909 -> 6,904,164 (-2.75 an op over 1,000)
+  6 functions moved
+     -3.000 an op       -3,000         222,140 ->        219,140  supdb_bench::engines::supdb_range
+     +0.184 an op         +184             879 ->          1,063  lag0_probe::heap::own_aligned
+     +0.045 an op          +45               0 ->             45  supdb::db::Reader::layout_of_seg
+     +0.043 an op          +43               0 ->             43  core::iter::adapters::filter::Filter::next (over the engine)
+     -0.033 an op          -33           4,382 ->          4,349  supdb::db::Reader::make_table
+     +0.016 an op          +16             101 ->            117  supdb::db::Reader::drop_blocks
+  declared gain spent, the base has it: supdb::db::Reader::make_table 0.113
+  declared gain spent, the base has it: supdb::db::Reader::say_walked 0.311
+  declared gain spent, the base has it: supdb::db::Reader::scan 7.12
+  declared gain spent, the base has it: supdb::db::part_at 0.0825
+  declared gain spent, the base has it: supdb_bench::engines::supdb_range 14.2
+  declared gain spent, the base has it: supdb::db::Reader::bring_fs_home 0.075
+  declared gain spent, the base has it: supdb::db::Reader::build_ctx 5.06
+  declared gain spent, the base has it: supdb::db::Reader::drop_blocks 0.08
+  declared gain spent, the base has it: supdb::db::Reader::scan 1.01
+  declared gain spent, the base has it: supdb::db::Reader::scan 3.01
+  declared gain spent, the base has it: supdb::db::Reader::scan 7.01
+  declared gain spent, the base has it: supdb::db::Reader::scan_blocks 1
+  declared gain spent, the base has it: supdb::db::Reader::scan_blocks 7.4
+  declared gain spent, the base has it: supdb::db::Reader::scan_blocks 9.01
+  declared gain spent, the base has it: supdb::db::Reader::scan_seek 1.01
+  declared gain spent, the base has it: supdb::db::Reader::settle_moved 0.0115
+  declared gain spent, the base has it: supdb::db::Reader::settle_pending 0.0723
+  declared gain spent, the base has it: supdb::db::Reader::spend_ahead 0.152
+  declared gain spent, the base has it: supdb::db::Reader::drop_blocks 0.0145
+  declared gain spent, the base has it: supdb::db::Reader::log_moved 0.165
+  declared gain spent, the base has it: supdb::db::Reader::refresh_snapshot_to 2.01
+  declared gain spent, the base has it: supdb::db::Reader::sync_log 4.01
+  38 hot functions ran (26 on no line), 5 of them moved, -2.929 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+== scan_long (toggle): total 106,943,580 -> 106,947,697 (+4.12 an op over 1,000)
+  8 functions moved
+     +6.000 an op       +6,000          30,011 ->         36,011  supdb::db::Reader::advise_scan
+     -5.000 an op       -5,000         229,984 ->        224,984  supdb_bench::engines::supdb_range
+     +3.000 an op       +3,000               0 ->          3,000  supdb::db::Reader::scan_ends
+     +0.046 an op          +46           1,039 ->          1,085  lag0_probe::heap::own_aligned
+     +0.045 an op          +45               0 ->             45  supdb::db::Reader::layout_of_seg
+     +0.043 an op          +43               0 ->             43  core::iter::adapters::filter::Filter::next (over the engine)
+     -0.033 an op          -33           4,382 ->          4,349  supdb::db::Reader::make_table
+     +0.016 an op          +16             101 ->            117  supdb::db::Reader::drop_blocks
+  declared gain spent, the base has it: supdb::db::Reader::bring_fs_home 0.075
+  declared gain spent, the base has it: supdb::db::Reader::build_ctx 5.06
+  declared gain spent, the base has it: supdb::db::Reader::drop_blocks 0.08
+  declared gain spent, the base has it: supdb::db::Reader::scan 1.01
+  declared gain spent, the base has it: supdb::db::Reader::scan 3.01
+  declared gain spent, the base has it: supdb::db::Reader::scan 7.01
+  declared gain spent, the base has it: supdb::db::Reader::scan_blocks 1
+  declared gain spent, the base has it: supdb::db::Reader::scan_blocks 7.4
+  declared gain spent, the base has it: supdb::db::Reader::scan_blocks 9.01
+  declared gain spent, the base has it: supdb::db::Reader::scan_seek 1.01
+  declared gain spent, the base has it: supdb::db::Reader::settle_moved 0.0115
+  declared gain spent, the base has it: supdb::db::Reader::settle_pending 0.0723
+  declared gain spent, the base has it: supdb::db::Reader::spend_ahead 0.152
+  declared gain spent, the base has it: supdb::db::Reader::drop_blocks 0.0145
+  declared gain spent, the base has it: supdb::db::Reader::log_moved 0.165
+  declared gain spent, the base has it: supdb::db::Reader::refresh_snapshot_to 2.01
+  declared gain spent, the base has it: supdb::db::Reader::sync_log 4.01
+  declared gain spent, the base has it: supdb::db::Reader::make_table 0.113
+  declared gain spent, the base has it: supdb::db::Reader::say_walked 4.93
+  declared gain spent, the base has it: supdb::db::Reader::scan 15
+  declared gain spent, the base has it: supdb::db::part_at 0.0825
+  declared gain spent, the base has it: supdb_bench::engines::supdb_range 22.1
+  declared gain spent, the base has it: supdb::db::list_seg 0.0435
+  declared gain spent, the base has it: supdb::db::Reader::advise_scan 31.2
+  declared gain spent, the base has it: supdb::db::Reader::first_reaching 60.1
+  declared gain spent, the base has it: supdb::db::Reader::scan_enters 54.2
+  declared gain spent, the base has it: supdb::db::State::pieces_over 20.1
+  46 hot functions ran (33 on no line), 7 of them moved, +4.071 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+  HOT GAINED: supdb::db::Reader::advise_scan +6.000 an op, +6,000 over the run
+  HOT GAINED: supdb::db::Reader::scan_ends +3.000 an op, +3,000 over the run
+== scan_z (toggle): total 76,382,307 -> 76,380,737 (-1.57 an op over 1,000)
+  3 functions moved
+     -2.000 an op       -2,000         453,985 ->        451,985  supdb_bench::engines::supdb_range
+     +0.414 an op         +414         125,493 ->        125,907  lag0_probe::heap::own_aligned
+     +0.016 an op          +16             101 ->            117  supdb::db::Reader::drop_blocks
+  declared gain spent, the base has it: supdb::db::Reader::drop_blocks 0.0145
+  declared gain spent, the base has it: supdb::db::Reader::log_moved 0.165
+  declared gain spent, the base has it: supdb::db::Reader::refresh_snapshot_to 2.01
+  declared gain spent, the base has it: supdb::db::Reader::sync_log 4.01
+  declared gain spent, the base has it: supdb::db::Reader::pwalk_seek 3.01
+  declared gain spent, the base has it: supdb::db::blocks::Refusal::ask 0.0305
+  declared gain spent, the base has it: supdb::db::blocks::Slab::new 0.0535
+  declared gain spent, the base has it: supdb::db::blocks::alloc 0.0615
+  declared gain spent, the base has it: supdb::db::zfile::Memo::takes 66.7
+  declared gain spent, the base has it: supdb::db::zfile::Memo::within 35.3
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::group 9.24
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::load_in 9.04
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::next_group 38
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::next_group 94
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::walk_impl 13.5
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::walk_impl 16.4
+  declared gain spent, the base has it: supdb::db::zfile::ZFile::open_group_with 7.7
+  declared gain spent, the base has it: supdb::db::zfile::ZFile::open_group_with 69
+  declared gain spent, the base has it: supdb::db::zpages::GroupBuf::bytes_with_slack 3.91
+  declared gain spent, the base has it: supdb::db::zpages::view_with 15.9
+  declared gain spent, the base has it: supdb::db::zpages::walk_group 297.8
+  declared gain spent, the base has it: supdb::db::zpages::ZFence::at_or_below 1.41
+  declared gain spent, the base has it: supdb::db::zpages::ZFence::tied_at_or_below 0.841
+  80 hot functions ran (23 on no line), 2 of them moved, -1.984 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+  declared gain of 2.01 an op: supdb_bench::engines::supdb_range -2.000 an op
+== scan_long_z (toggle): total 609,473,103 -> 609,478,487 (+5.38 an op over 1,000)
+  5 functions moved
+     +6.000 an op       +6,000          30,011 ->         36,011  supdb::db::Reader::advise_scan
+     -4.000 an op       -4,000         460,835 ->        456,835  supdb_bench::engines::supdb_range
+     +3.000 an op       +3,000               0 ->          3,000  supdb::db::Reader::scan_ends
+     +0.368 an op         +368       1,596,213 ->      1,596,581  lag0_probe::heap::own_aligned
+     +0.016 an op          +16             101 ->            117  supdb::db::Reader::drop_blocks
+  declared gain spent, the base has it: supdb::db::Reader::drop_blocks 0.0145
+  declared gain spent, the base has it: supdb::db::Reader::log_moved 0.165
+  declared gain spent, the base has it: supdb::db::Reader::refresh_snapshot_to 2.01
+  declared gain spent, the base has it: supdb::db::Reader::sync_log 4.01
+  declared gain spent, the base has it: supdb::db::list_seg 0.0435
+  declared gain spent, the base has it: supdb::db::Reader::advise_scan 31.2
+  declared gain spent, the base has it: supdb::db::Reader::first_reaching 60.1
+  declared gain spent, the base has it: supdb::db::Reader::scan_enters 54.2
+  declared gain spent, the base has it: supdb::db::State::pieces_over 20.1
+  declared gain spent, the base has it: supdb::db::zfile::Memo::takes 1045
+  declared gain spent, the base has it: supdb::db::zfile::Memo::within 603
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::group 310
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::load_in 180
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::next_group 756
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::next_group 1549
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::walk_impl 288
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::walk_impl 290
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::walk_off_block 0.0853
+  declared gain spent, the base has it: supdb::db::zfile::ZFile::open_group_with 306
+  declared gain spent, the base has it: supdb::db::zfile::ZFile::open_group_with 356
+  declared gain spent, the base has it: supdb::db::zpages::GroupBuf::bytes_with_slack 67
+  declared gain spent, the base has it: supdb::db::zpages::walk_group 371.6
+  declared gain spent, the base has it: supdb::db::Reader::pwalk_seek 3.01
+  declared gain spent, the base has it: supdb::db::blocks::Refusal::ask 0.0305
+  declared gain spent, the base has it: supdb::db::blocks::Slab::new 0.0535
+  declared gain spent, the base has it: supdb::db::blocks::alloc 0.0615
+  declared gain spent, the base has it: supdb::db::zpages::ZFence::at_or_below 1.41
+  declared gain spent, the base has it: supdb::db::zpages::ZFence::tied_at_or_below 0.841
+  88 hot functions ran (29 on no line), 4 of them moved, +5.016 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+  declared gain of 2.01 an op: supdb_bench::engines::supdb_range -4.000 an op
+  HOT GAINED: supdb::db::Reader::advise_scan +6.000 an op, +6,000 over the run
+  HOT GAINED: supdb::db::Reader::scan_ends +3.000 an op, +3,000 over the run
+== scan_s (toggle): total 17,884,150 -> 17,882,166 (-1.98 an op over 1,000)
+  2 functions moved
+     -2.000 an op       -2,000         453,985 ->        451,985  supdb_bench::engines::supdb_range
+     +0.016 an op          +16             101 ->            117  supdb::db::Reader::drop_blocks
+  declared gain spent, the base has it: supdb::db::Reader::drop_blocks 0.0145
+  declared gain spent, the base has it: supdb::db::Reader::log_moved 0.165
+  declared gain spent, the base has it: supdb::db::Reader::refresh_snapshot_to 2.01
+  declared gain spent, the base has it: supdb::db::Reader::sync_log 4.01
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::walk_impl 1.01
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::walk_off_block 3
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::walk_off_block 3.01
+  39 hot functions ran (13 on no line), 2 of them moved, -1.984 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+  declared gain of 2.01 an op: supdb_bench::engines::supdb_range -2.000 an op
+== scan_long_s (toggle): total 292,991,448 -> 292,996,464 (+5.02 an op over 1,000)
+  4 functions moved
+     +6.000 an op       +6,000          30,011 ->         36,011  supdb::db::Reader::advise_scan
+     -4.000 an op       -4,000         460,835 ->        456,835  supdb_bench::engines::supdb_range
+     +3.000 an op       +3,000               0 ->          3,000  supdb::db::Reader::scan_ends
+     +0.016 an op          +16             101 ->            117  supdb::db::Reader::drop_blocks
+  declared gain spent, the base has it: supdb::db::Reader::drop_blocks 0.0145
+  declared gain spent, the base has it: supdb::db::Reader::log_moved 0.165
+  declared gain spent, the base has it: supdb::db::Reader::refresh_snapshot_to 2.01
+  declared gain spent, the base has it: supdb::db::Reader::sync_log 4.01
+  declared gain spent, the base has it: supdb::db::list_seg 0.0435
+  declared gain spent, the base has it: supdb::db::Reader::advise_scan 31.2
+  declared gain spent, the base has it: supdb::db::Reader::first_reaching 60.1
+  declared gain spent, the base has it: supdb::db::Reader::scan_enters 54.2
+  declared gain spent, the base has it: supdb::db::State::pieces_over 20.1
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::walk_impl 1.01
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::walk_off_block 3
+  declared gain spent, the base has it: supdb::db::zfile::ZCursor::walk_off_block 3.01
+  49 hot functions ran (21 on no line), 4 of them moved, +5.016 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+  declared gain of 2.01 an op: supdb_bench::engines::supdb_range -4.000 an op
+  HOT GAINED: supdb::db::Reader::advise_scan +6.000 an op, +6,000 over the run
+  HOT GAINED: supdb::db::Reader::scan_ends +3.000 an op, +3,000 over the run
+== load_durable (whole): total 267,422,626 -> 267,456,469 (+0.34 an op over 100,000)
+  125 functions moved
+     +0.128 an op      +12,794       2,217,110 ->      2,229,904  __memcmp_avx2_movbe
+     +0.046 an op       +4,563          28,999 ->         33,562  supdb::db::Maint::z_tick
+     +0.038 an op       +3,784           7,579 ->         11,363  supdb::db::Readers::walk_pins_at
+     +0.026 an op       +2,630          14,492 ->         17,122  supdb::db::MemTable::recycle_stream
+     +0.018 an op       +1,751          11,256 ->         13,007  supdb::bytes::start_thread::{closure#0}::call_once::{shim:vtable#0}
+     +0.017 an op       +1,700           7,997 ->          9,697  supdb::db::Db::note_read_mode
+     +0.008 an op         +834          21,081 ->         21,915  supdb::db::AlignedWriter::stream_flush
+     +0.008 an op         +767           5,250 ->          6,017  std::thread::functions::park_timeout
+     +0.008 an op         +756          11,988 ->         12,744  std::sys::pal::unix::time::Timespec::sub_timespec
+     +0.005 an op         +512          10,048 ->         10,560  std::sys::pal::unix::time::Timespec::now
+     +0.004 an op         +440           7,469 ->          7,909  clock_gettime@@GLIBC_2.17
+     +0.004 an op         +400           2,395 ->          2,795  std::sync::mpmc::Receiver::try_recv
+     +0.004 an op         +371           1,009 ->          1,380  supdb::db::RetireList::sweep_taking
+     +0.004 an op         +350           1,826 ->          2,176  supdb::db::Maint::collect
+     +0.003 an op         +320           1,720 ->          2,040  supdb::db::Maint::z_step
+     +0.003 an op         +296           1,628 ->          1,924  supdb::db::Maint::sweep_spares
+     +0.003 an op         +260           4,211 ->          4,471  supdb::db::AlignedWriter::landed
+     +0.002 an op         +246       5,451,506 ->      5,451,752  __memcpy_avx_unaligned_erms
+     +0.002 an op         +228           2,104 ->          2,332  syscall
+     -0.002 an op         -225             225 ->              0  supdb::db::Db::close_run::{closure#2}
+     +0.002 an op         +200               0 ->            200  supdb::db::SegmentWriter::finished_len_bound
+     +0.001 an op         +144             792 ->            936  supdb::db::Maint::one_look
+     +0.001 an op         +143          83,129 ->         83,272  _dl_relocate_object
+     -0.001 an op         -140           1,064 ->            924  _int_memalign
+     +0.001 an op         +136           4,370 ->          4,506  malloc_consolidate
+  declared gain spent, the base has it: supdb::blob::open_head 0.0131
+  declared gain spent, the base has it: supdb::db::Db::commit_direct 0.0119
+  declared gain spent, the base has it: supdb::db::Db::create::{closure#6} 0.0149
+  declared gain spent, the base has it: supdb::db::Db::create_in::{closure#6} 0.0152
+  declared gain spent, the base has it: supdb::db::Db::name_field 0.0133
+  declared gain spent, the base has it: supdb::db::Readers::a_caller_holds 0.0185
+  declared gain spent, the base has it: supdb::db::Readers::new 0.0485
+  declared gain spent, the base has it: supdb::db::ByteArena::contig_past 0.027
+  declared gain spent, the base has it: supdb::db::ByteArena::make 0.0241
+  declared gain spent, the base has it: supdb::db::ByteArena::pages_to 0.0504
+  declared gain spent, the base has it: supdb::db::Db::commit_direct 0.016
+  declared gain spent, the base has it: supdb::db::AlignedWriter::stream_hash 0.0324
+  declared gain spent, the base has it: supdb::db::Db::append_pinned 1.01
+  declared gain spent, the base has it: supdb::db::Db::append_pinned 1.01
+  385 hot functions ran (320 on no line), 54 of them moved, +0.060 an op between them; slack 1,000 instructions a function over the run, 0 functions held to a bound of their own
+  declared gain of 0.0114 an op: supdb::db::Db::commit_direct -0.000 an op
+  declared gain of 0.0161 an op: supdb::db::Db::note_read_mode +0.017 an op
+  HOT GAINED: supdb::db::MemTable::recycle_stream +0.026 an op, +2,630 over the run
+== load_buffered (whole): total 235,812,902 -> 235,641,534 (-2.86 an op over 60,000)
+  131 functions moved
+     -2.731 an op     -163,832       7,025,160 ->      6,861,328  __memset_avx2_unaligned_erms
+     -0.107 an op       -6,444         235,877 ->        229,433  _int_malloc
+     -0.042 an op       -2,531          32,583 ->         30,052  unlink_chunk.isra.0
+     -0.030 an op       -1,829       1,332,866 ->      1,331,037  __memcmp_avx2_movbe
+     -0.021 an op       -1,263          28,374 ->         27,111  malloc_consolidate
+     -0.021 an op       -1,254           1,254 ->              0  supdb::db::Db::close_run::{closure#2}
+     +0.020 an op       +1,215       4,321,625 ->      4,322,840  __memcpy_avx_unaligned_erms
+     +0.018 an op       +1,104               0 ->          1,104  supdb::db::SegmentWriter::finished_len_bound
+     -0.017 an op       -1,033           9,603 ->          8,570  supdb::db::RetireList::sweep_taking
+     +0.017 an op       +1,020           4,782 ->          5,802  supdb::db::Db::note_read_mode
+     +0.014 an op         +856         145,612 ->        146,468  _int_free
+     -0.012 an op         -705           4,544 ->          3,839  std::thread::functions::park_timeout
+     -0.011 an op         -644          11,478 ->         10,834  supdb::bytes::start_thread::{closure#0}::call_once::{shim:vtable#0}
+     +0.010 an op         +611          18,175 ->         18,786  __malloc_arena_thread_freeres
+     +0.010 an op         +576               0 ->            576  supdb::db::Slots::new
+     +0.009 an op         +540             255 ->            795  sbrk
+     +0.009 an op         +519               0 ->            519  supdb::db::Reader::sweep_behind
+     +0.008 an op         +504          12,462 ->         12,966  supdb::db::AlignedWriter::stream_flush
+     -0.007 an op         -432          79,694 ->         79,262  malloc
+     +0.007 an op         +418          64,147 ->         64,565  free
+     -0.006 an op         -367           1,899 ->          1,532  supdb::db::Reader::sweep_retired_states
+     -0.006 an op         -360             360 ->              0  supdb::db::Index::with_slots
+     +0.006 an op         +342             437 ->            779  supdb::db::Shared::trim_swept
+     +0.005 an op         +324          31,871 ->         32,195  realloc
+     +0.005 an op         +324          10,022 ->         10,346  supdb::db::Db::create_in::{closure#6}
+  declared gain spent, the base has it: supdb::blob::open_head 0.131
+  declared gain spent, the base has it: supdb::bytes::MmapBytes::store_map 0.014
+  declared gain spent, the base has it: supdb::bytes::ThreadHandle::join 0.0187
+  declared gain spent, the base has it: supdb::bytes::ThreadWaker::stands 0.016
+  declared gain spent, the base has it: supdb::bytes::spare_for_a_thread 0.0101
+  declared gain spent, the base has it: supdb::bytes::start_boxed 0.016
+  declared gain spent, the base has it: supdb::bytes::start_boxed::run 0.0162
+  declared gain spent, the base has it: supdb::bytes::store_open 0.0561
+  declared gain spent, the base has it: supdb::db::Db::close_run::{closure#2} 0.0111
+  declared gain spent, the base has it: supdb::db::Db::create 0.163
+  declared gain spent, the base has it: supdb::db::Db::create::{closure#6} 0.0195
+  declared gain spent, the base has it: supdb::db::Db::create_in 0.0259
+  declared gain spent, the base has it: supdb::db::Db::create_in::{closure#6} 0.147
+  declared gain spent, the base has it: supdb::db::Db::flush_as 0.0133
+  declared gain spent, the base has it: supdb::db::Db::maint_request 0.0109
+  declared gain spent, the base has it: supdb::db::Db::name_field 0.133
+  declared gain spent, the base has it: supdb::db::Db::name_takes 0.036
+  declared gain spent, the base has it: supdb::db::Maint::collect_seal 0.0249
+  declared gain spent, the base has it: supdb::db::Maint::join_ranges 0.0179
+  declared gain spent, the base has it: supdb::db::Maint::land_front_whole 0.0332
+  declared gain spent, the base has it: supdb::db::Maint::new 0.025
+  declared gain spent, the base has it: supdb::db::Maint::open_placed 0.0162
+  declared gain spent, the base has it: supdb::db::Maint::ords_live 0.037
+  declared gain spent, the base has it: supdb::db::Maint::ords_look_owed 0.0136
+  declared gain spent, the base has it: supdb::db::Maint::pay_ord 0.0125
+  declared gain spent, the base has it: supdb::db::Maint::publish 0.0105
+  declared gain spent, the base has it: supdb::db::Maint::seal_placed_wait 0.0121
+  declared gain spent, the base has it: supdb::db::Maint::step_front 0.0362
+  declared gain spent, the base has it: supdb::db::Maint::z_model 0.0125
+  declared gain spent, the base has it: supdb::db::MaintAway::hand 0.023
+  declared gain spent, the base has it: supdb::db::Options::handle_memo 0.0175
+  declared gain spent, the base has it: supdb::db::Options::room_top 0.0165
+  declared gain spent, the base has it: supdb::db::Options::table_of 0.0215
+  declared gain spent, the base has it: supdb::db::OrdsOwed::forget 0.0102
+  declared gain spent, the base has it: supdb::db::OrdsOwed::owe 0.0328
+  declared gain spent, the base has it: supdb::db::PieceWriter::create 0.0111
+  declared gain spent, the base has it: supdb::db::Reader::merge_due_in 0.0119
+  declared gain spent, the base has it: supdb::db::Readers::a_caller_holds 0.185
+  declared gain spent, the base has it: supdb::db::Readers::new 0.486
+  declared gain spent, the base has it: supdb::db::RetireList::free 0.0107
+  declared gain spent, the base has it: supdb::db::RetireList::see_off 0.0146
+  declared gain spent, the base has it: supdb::db::Seg::open_ord 0.0123
+  declared gain spent, the base has it: supdb::db::Seg::open_ord::{closure#0} 0.017
+  declared gain spent, the base has it: supdb::db::Seg::open_ord::{closure#2} 0.00191
+  declared gain spent, the base has it: supdb::db::Shared::budget_of 0.0145
+  declared gain spent, the base has it: supdb::db::StoreBytes::budget 0.0295
+  declared gain spent, the base has it: supdb::db::StoreBytes::default 0.0117
+  declared gain spent, the base has it: supdb::db::StoreBytes::grant 0.0115
+  declared gain spent, the base has it: supdb::db::blocks::Held::give 0.0125
+  declared gain spent, the base has it: supdb::db::check_options 0.0565
+  declared gain spent, the base has it: supdb::db::fenced_fields 0.0387
+  declared gain spent, the base has it: supdb::db::seal_placed 0.0122
+  declared gain spent, the base has it: supdb::db::vault::rename_only 0.0161
+  declared gain spent, the base has it: supdb::db::vault::sync_dir_alone 0.0199
+  declared gain spent, the base has it: supdb::db::zselect::ZSelect::theta_enter 0.0155
+  declared gain spent, the base has it: supdb::db::zselect::ZSelect::theta_sus 0.0155
+  declared gain spent, the base has it: supdb::db::ByteArena::contig_past 0.12
+  declared gain spent, the base has it: supdb::db::ByteArena::make 0.0684
+  declared gain spent, the base has it: supdb::db::ByteArena::pages_to 0.1406
+  declared gain spent, the base has it: supdb::db::Db::begin_run 0.0246
+  declared gain spent, the base has it: supdb::db::Db::commit_direct 0.0407
+  declared gain spent, the base has it: supdb::db::blocks::BlockPool::take 0.0123
+  declared gain spent, the base has it: supdb::db::AlignedWriter::stream_hash 0.0324
+  declared gain spent, the base has it: supdb::db::Db::append_pinned 1.01
+  declared gain spent, the base has it: supdb::db::Db::append_pinned 1.01
+  374 hot functions ran (317 on no line), 57 of them moved, +0.072 an op between them; slack 600 instructions a function over the run, 0 functions held to a bound of their own
+  declared gain of 0.011 an op: supdb::db::Db::commit_direct -0.000 an op
+  declared gain of 0.0161 an op: supdb::db::Db::note_read_mode +0.017 an op
+  HOT GAINED: supdb::db::SegmentWriter::finished_len_bound +0.018 an op, +1,104 over the run
+== commit_durable (toggle): total 44,732,510 -> 44,751,374 (+0.19 an op over 100,000)
+  19 functions moved
+     +0.128 an op      +12,794       2,216,792 ->      2,229,586  __memcmp_avx2_movbe
+     +0.026 an op       +2,630          14,492 ->         17,122  supdb::db::MemTable::recycle_stream
+     +0.017 an op       +1,700           7,997 ->          9,697  supdb::db::Db::note_read_mode
+     +0.008 an op         +834          21,081 ->         21,915  supdb::db::AlignedWriter::stream_flush
+     +0.005 an op         +498           9,479 ->          9,977  _int_malloc
+     +0.002 an op         +245           4,058 ->          4,303  supdb::db::AlignedWriter::landed
+     +0.001 an op         +100          12,000 ->         12,100  supdb::db::Db::commit
+     +0.000 an op          +42             984 ->          1,026  unlink_chunk.isra.0
+     -0.000 an op          -39          39,410 ->         39,371  supdb::db::Db::commit_direct
+     +0.000 an op          +32           6,930 ->          6,962  malloc
+     -0.000 an op          -16         259,451 ->        259,435  __memset_avx2_unaligned_erms
+     +0.000 an op          +15             113 ->            128  supdb::db::Db::open_direct_table
+     +0.000 an op          +11       4,417,008 ->      4,417,019  __memcpy_avx_unaligned_erms
+     +0.000 an op           +8              64 ->             72  alloc_perturb
+     +0.000 an op           +4             448 ->            452  supdb::db::RetireList::sweep_taking
+     +0.000 an op           +4              79 ->             83  supdb::db::StoreThread::spawn
+     +0.000 an op           +3             476 ->            479  supdb::db::Db::hand_over_upkeep
+     -0.000 an op           -2             294 ->            292  mempcpy
+     +0.000 an op           +1         148,110 ->        148,111  core::ptr::drop_glue (over the engine)
+  declared gain spent, the base has it: supdb::db::Reader::threshold_for 0.0041
+  declared gain spent, the base has it: std::sys::fs::unix::try_statx 0.00337
+  declared gain spent, the base has it: supdb::bytes::spare_for_a_thread 0.00067
+  declared gain spent, the base has it: supdb::bytes::start_boxed 0.00107
+  declared gain spent, the base has it: supdb::db::AlignedWriter::landed 0.00145
+  declared gain spent, the base has it: supdb::db::AlignedWriter::landed 0.00765
+  declared gain spent, the base has it: supdb::db::AlignedWriter::stream_flush 0.0034
+  declared gain spent, the base has it: supdb::db::AlignedWriter::stream_hash 0.00629
+  declared gain spent, the base has it: supdb::db::AlignedWriter::stream_hash 0.0324
+  declared gain spent, the base has it: supdb::db::ByteArena::contig_blocks 0.0031
+  declared gain spent, the base has it: supdb::db::Db::append_pinned 1.01
+  declared gain spent, the base has it: supdb::db::Db::begin_run 0.00223
+  declared gain spent, the base has it: supdb::db::Db::commit 0.0015
+  declared gain spent, the base has it: supdb::db::Db::commit_direct 0.0011
+  declared gain spent, the base has it: supdb::db::Db::commit_direct 0.0107
+  declared gain spent, the base has it: supdb::db::Db::finish_hand 0.0015
+  declared gain spent, the base has it: supdb::db::Db::finish_hand 0.00448
+  declared gain spent, the base has it: supdb::db::Db::sync_run 0.0031
+  declared gain spent, the base has it: supdb::db::Options::handle_memo 0.0015
+  declared gain spent, the base has it: supdb::db::RetireList::free 0.000693
+  declared gain spent, the base has it: supdb::db::RetireList::sweep_taking 0.000983
+  declared gain spent, the base has it: supdb::db::RetireList::sweep_taking 0.0035
+  declared gain spent, the base has it: supdb::db::SegmentWriter::sync 0.00234
+  declared gain spent, the base has it: supdb::db::SegmentWriter::sync 0.007
+  declared gain spent, the base has it: supdb::db::StoreThread::spawn 0.0008
+  declared gain spent, the base has it: supdb::db::blocks::BlockPool::take 0.0043
+  declared gain spent, the base has it: supdb::db::pwritev_all 0.0045
+  declared gain spent, the base has it: supdb::db::AlignedWriter::stream_flush 0.0012
+  declared gain spent, the base has it: supdb::db::Db::op_begin 0.0421
+  declared gain spent, the base has it: supdb::db::PieceWriter::create 0.0011
+  declared gain spent, the base has it: supdb::bytes::store_open 0.001
+  declared gain spent, the base has it: supdb::db::ByteArena::contig_past 0.027
+  declared gain spent, the base has it: supdb::db::ByteArena::make 0.0241
+  declared gain spent, the base has it: supdb::db::ByteArena::pages_to 0.0504
+  declared gain spent, the base has it: supdb::db::Db::commit_direct 0.016
+  declared gain spent, the base has it: supdb::db::Db::append_pinned 1.01
+  122 hot functions ran (78 on no line), 11 of them moved, +0.055 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+  declared gain of 0.0058 an op: supdb::db::AlignedWriter::landed +0.002 an op
+  declared gain of 0.0084 an op: supdb::db::AlignedWriter::stream_flush +0.008 an op
+  declared gain of 0.0114 an op: supdb::db::Db::commit_direct -0.000 an op
+  declared gain of 0.0161 an op: supdb::db::Db::note_read_mode +0.017 an op
+  HOT GAINED: supdb::db::Db::commit +0.001 an op, +100 over the run
+  HOT GAINED: supdb::db::Db::note_read_mode +0.017 an op, +1,700 over the run (declared 0.0161 an op)
+  HOT GAINED: supdb::db::MemTable::recycle_stream +0.026 an op, +2,630 over the run
+== commit_buffered (toggle): total 4,964,760 -> 4,966,605 (+0.18 an op over 10,000)
+  16 functions moved
+     +0.128 an op       +1,279         221,654 ->        222,933  __memcmp_avx2_movbe
+     +0.021 an op         +212           5,862 ->          6,074  _int_malloc
+     +0.017 an op         +170             797 ->            967  supdb::db::Db::note_read_mode
+     +0.008 an op          +84           2,077 ->          2,161  supdb::db::AlignedWriter::stream_flush
+     +0.004 an op          +42             702 ->            744  unlink_chunk.isra.0
+     +0.004 an op          +36             396 ->            432  supdb::db::AlignedWriter::landed
+     -0.002 an op          -16         259,125 ->        259,109  __memset_avx2_unaligned_erms
+     +0.002 an op          +15             113 ->            128  supdb::db::Db::open_direct_table
+     +0.001 an op          +11         454,314 ->        454,325  __memcpy_avx_unaligned_erms
+     +0.001 an op          +10           1,200 ->          1,210  supdb::db::Db::commit
+     -0.000 an op           -4              60 ->             56  alloc_perturb
+     +0.000 an op           +4             448 ->            452  supdb::db::RetireList::sweep_taking
+     +0.000 an op           +3             476 ->            479  supdb::db::Db::hand_over_upkeep
+     -0.000 an op           -1             147 ->            146  mempcpy
+     +0.000 an op           +1         148,101 ->        148,102  core::ptr::drop_glue (over the engine)
+     -0.000 an op           -1           4,308 ->          4,307  supdb::db::Db::commit_direct
+  declared gain spent, the base has it: std::sys::fs::unix::try_statx 0.0337
+  declared gain spent, the base has it: supdb::bytes::store_open 0.0103
+  declared gain spent, the base has it: supdb::db::AlignedWriter::landed 0.00728
+  declared gain spent, the base has it: supdb::db::AlignedWriter::landed 0.0075
+  declared gain spent, the base has it: supdb::db::ByteArena::block_at 0.0008
+  declared gain spent, the base has it: supdb::db::ByteArena::contig_blocks 0.0072
+  declared gain spent, the base has it: supdb::db::Db::commit_direct 0.00798
+  declared gain spent, the base has it: supdb::db::Db::finish_hand 0.0015
+  declared gain spent, the base has it: supdb::db::Options::handle_memo 0.0075
+  declared gain spent, the base has it: supdb::db::PieceWriter::create 0.00993
+  declared gain spent, the base has it: supdb::db::RetireList::free 0.00693
+  declared gain spent, the base has it: supdb::db::RetireList::sweep_taking 0.0124
+  declared gain spent, the base has it: supdb::db::RetireList::sweep_taking 0.0325
+  declared gain spent, the base has it: supdb::db::blocks::Refusal::ask 0.0021
+  declared gain spent, the base has it: supdb::db::blocks::Source::alloc 0.0074
+  declared gain spent, the base has it: supdb::db::blocks::alloc 0.0043
+  declared gain spent, the base has it: supdb::db::Reader::threshold_for 0.0041
+  declared gain spent, the base has it: supdb::db::AlignedWriter::stream_flush 0.0012
+  declared gain spent, the base has it: supdb::db::Db::op_begin 0.0421
+  declared gain spent, the base has it: supdb::db::PieceWriter::create 0.0011
+  declared gain spent, the base has it: supdb::bytes::store_open 0.001
+  declared gain spent, the base has it: supdb::db::ByteArena::contig_past 0.12
+  declared gain spent, the base has it: supdb::db::ByteArena::make 0.0684
+  declared gain spent, the base has it: supdb::db::ByteArena::pages_to 0.1406
+  declared gain spent, the base has it: supdb::db::Db::begin_run 0.0246
+  declared gain spent, the base has it: supdb::db::Db::commit_direct 0.0407
+  declared gain spent, the base has it: supdb::db::blocks::BlockPool::take 0.0123
+  declared gain spent, the base has it: supdb::db::AlignedWriter::stream_hash 0.0324
+  declared gain spent, the base has it: supdb::db::Db::append_pinned 1.01
+  declared gain spent, the base has it: supdb::db::Db::append_pinned 1.01
+  112 hot functions ran (74 on no line), 9 of them moved, +0.032 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+  declared gain of 0.0085 an op: supdb::db::AlignedWriter::landed +0.004 an op
+  declared gain of 0.0084 an op: supdb::db::AlignedWriter::stream_flush +0.008 an op
+  declared gain of 0.011 an op: supdb::db::Db::commit_direct -0.000 an op
+  declared gain of 0.0161 an op: supdb::db::Db::note_read_mode +0.017 an op
+== work (whole): total 609,405,624 -> 609,120,952 (-0.95 an op over 300,000)
+  118 functions moved
+     -3.665 an op   -1,099,451      29,058,146 ->     27,958,695  supdb::db::Db::put_pinned
+     +1.374 an op     +412,284       3,947,510 ->      4,359,794  supdb::db::MemTable::rebuild_index
+     +1.333 an op     +400,000       2,600,000 ->      3,000,000  supdb::db::Reader::read_placed
+     +0.015 an op       +4,380          57,192 ->         61,572  supdb::db::Maint::z_tick
+     -0.009 an op       -2,661          93,643 ->         90,982  supdb::bytes::start_thread::{closure#0}::call_once::{shim:vtable#0}
+     -0.009 an op       -2,658          88,482 ->         85,824  _int_malloc
+     +0.009 an op       +2,576          12,084 ->         14,660  supdb::db::Db::note_read_mode
+     -0.007 an op       -2,070          35,258 ->         33,188  std::thread::functions::park_timeout
+     -0.004 an op       -1,215          57,459 ->         56,244  __vfscanf_internal
+     +0.004 an op       +1,134       4,282,015 ->      4,283,149  __memcmp_avx2_movbe
+     +0.003 an op         +984       3,587,211 ->      3,588,195  __memset_avx2_unaligned_erms
+     +0.003 an op         +903          34,062 ->         34,965  supdb::db::Db::hand_over_upkeep
+     +0.002 an op         +604          22,952 ->         23,556  supdb::db::Db::commit
+     -0.002 an op         -582          26,934 ->         26,352  ____strtoul_l_internal
+     -0.002 an op         -576          22,062 ->         21,486  unlink_chunk.isra.0
+     -0.002 an op         -572          42,392 ->         41,820  _int_free_merge_chunk
+     +0.002 an op         +480               0 ->            480  supdb::db::Slots::new
+     -0.002 an op         -452           9,760 ->          9,308  syscall
+     +0.001 an op         +432          17,424 ->         17,856  std::sys::pal::unix::time::Timespec::sub_timespec
+     +0.001 an op         +382      24,351,699 ->     24,352,081  _int_free
+     -0.001 an op         -304          23,072 ->         22,768  std::sys::pal::unix::time::Timespec::now
+     +0.001 an op         +302             604 ->            906  supdb::db::Db::rotate_wal_by_size
+     -0.001 an op         -300             300 ->              0  supdb::db::Index::with_slots
+     +0.001 an op         +273      15,721,926 ->     15,722,199  __memcpy_avx_unaligned_erms
+     +0.001 an op         +250           4,493 ->          4,743  std::sync::mpmc::Receiver::try_recv
+  declared gain spent, the base has it: supdb::db::KeyWord::of 3.03
+  declared gain spent, the base has it: supdb::db::Reader::count 2.84
+  declared gain spent, the base has it: supdb::db::Reader::emit_unsealed 1.69
+  declared gain spent, the base has it: supdb::db::Reader::emit_unsealed 5.05
+  declared gain spent, the base has it: supdb::db::Reader::file_log 4.44
+  declared gain spent, the base has it: supdb::db::Reader::hold_budget_look 0.0105
+  declared gain spent, the base has it: supdb::db::Reader::read_layers 1.01
+  declared gain spent, the base has it: supdb::db::Reader::read_placed 0.337
+  declared gain spent, the base has it: supdb::db::Reader::read_sources 0.34
+  declared gain spent, the base has it: supdb::db::Reader::read_sources 1.34
+  declared gain spent, the base has it: supdb::db::Reader::refresh_snapshot_to 0.0255
+  declared gain spent, the base has it: supdb::db::Reader::scan 0.174
+  declared gain spent, the base has it: supdb::db::Reader::scan 0.243
+  declared gain spent, the base has it: supdb::db::Reader::scan 0.295
+  declared gain spent, the base has it: supdb::db::Reader::scan 0.669
+  declared gain spent, the base has it: supdb::db::Reader::scan 0.8425
+  declared gain spent, the base has it: supdb::db::Reader::scan 0.844
+  declared gain spent, the base has it: supdb::db::Reader::scan 2.41
+  declared gain spent, the base has it: supdb::db::Reader::tomb_pass 2.51
+  declared gain spent, the base has it: supdb::db::Reader::tomb_pass 9.51
+  declared gain spent, the base has it: supdb::db::Readers::new 0.0165
+  declared gain spent, the base has it: supdb::db::State::pieces_over 3.35
+  declared gain spent, the base has it: work_probe::reads::{closure#0} 94.51
+  declared gain spent, the base has it: work_probe::round 2.5
+  declared gain spent, the base has it: work_probe::round 15.8
+  280 hot functions ran (224 on no line), 45 of them moved, -0.939 an op between them; slack 3,000 instructions a function over the run, 0 functions held to a bound of their own
+  declared gain of 1.37 an op: supdb::db::MemTable::rebuild_index +1.374 an op
+  declared gain of 1.334 an op: supdb::db::Reader::read_placed +1.333 an op
+== merge (whole): total 1,354,298,700 -> 1,352,304,423 (-9.97 an op over 200,000)
+  162 functions moved
+     -5.984 an op   -1,196,885       3,918,785 ->      2,721,900  supdb::db::MemTable::rebuild_index
+     -3.679 an op     -735,888      39,258,884 ->     38,522,996  __memset_avx2_unaligned_erms
+     -1.025 an op     -205,036       4,863,264 ->      4,658,228  supdb::db::MemTable::probe_entry
+     +0.992 an op     +198,428       6,714,670 ->      6,913,098  free
+     +0.596 an op     +119,227      85,981,789 ->     86,101,016  __memcpy_avx_unaligned_erms
+     -0.552 an op     -110,404       2,818,637 ->      2,708,233  supdb::db::MemTable::index_insert
+     -0.118 an op      -23,596         440,161 ->        416,565  _int_malloc
+     -0.100 an op      -19,978      54,138,385 ->     54,118,407  __memcmp_avx2_movbe
+     -0.046 an op       -9,171          80,909 ->         71,738  _int_free_merge_chunk
+     -0.038 an op       -7,668          64,448 ->         56,780  unlink_chunk.isra.0
+     +0.038 an op       +7,573          64,414 ->         71,987  supdb::db::Readers::walk_pins_at
+     -0.024 an op       -4,766      11,087,531 ->     11,082,765  _int_free
+     -0.020 an op       -3,999       4,739,366 ->      4,735,367  supdb::bytes::start_thread::{closure#0}::call_once::{shim:vtable#0}
+     +0.019 an op       +3,875          53,436 ->         57,311  malloc_consolidate
+     -0.010 an op       -2,094          34,133 ->         32,039  _int_free_maybe_consolidate
+     -0.007 an op       -1,392           6,628 ->          5,236  _int_memalign
+     +0.006 an op       +1,104               0 ->          1,104  supdb::db::Slots::new
+     -0.005 an op       -1,020           1,020 ->              0  supdb::db::Index::with_slots
+     -0.005 an op       -1,014          84,080 ->         83,066  _int_realloc
+     -0.004 an op         -731       8,514,132 ->      8,513,401  realloc
+     +0.003 an op         +600           2,696 ->          3,296  alloc_perturb
+     -0.003 an op         -599           3,383 ->          2,784  supdb::db::blocks::Source::alloc
+     -0.003 an op         -568       2,226,949 ->      2,226,381  core::ptr::drop_glue
+     -0.003 an op         -522           4,835 ->          4,313  _mid_memalign.isra.0
+     +0.003 an op         +515           8,265 ->          8,780  supdb::db::RetireList::sweep_taking
+  declared gain spent, the base has it: supdb::db::blocks::Held::give 0.0165
+  declared gain spent, the base has it: merge_walk::main 0.51
+  declared gain spent, the base has it: supdb::blob::Blob::check_as_read 0.0146
+  declared gain spent, the base has it: supdb::blob::Blob::exts_at_full 244.5
+  declared gain spent, the base has it: supdb::blob::Blob::open_with 0.088
+  declared gain spent, the base has it: supdb::blob::Blob::open_with 4.87
+  declared gain spent, the base has it: supdb::blob::Blob::values_at_pieces::{closure#0} 4.01
+  declared gain spent, the base has it: supdb::blob::Blob::values_at_pieces::{closure#0} 10.1
+  declared gain spent, the base has it: supdb::blob::KeyPieces::source 0.0234
+  declared gain spent, the base has it: supdb::blob::ReaderId::drop 0.0113
+  declared gain spent, the base has it: supdb::blob::Super::decode 0.0586
+  declared gain spent, the base has it: supdb::blob::ext_holds 0.0172
+  declared gain spent, the base has it: supdb::blob::ext_in_place 0.0234
+  declared gain spent, the base has it: supdb::blob::open_head 0.416
+  declared gain spent, the base has it: supdb::bytes::MmapBytes::open_store 0.02
+  declared gain spent, the base has it: supdb::bytes::MmapBytes::resident_share 0.0145
+  declared gain spent, the base has it: supdb::bytes::MmapBytes::store_map 0.0137
+  declared gain spent, the base has it: supdb::bytes::start_boxed::run 0.0107
+  declared gain spent, the base has it: supdb::bytes::store_open 0.031
+  declared gain spent, the base has it: supdb::db::AlignedWriter::stream_hash 0.0152
+  declared gain spent, the base has it: supdb::db::ByteArena::contig_past 0.06
+  declared gain spent, the base has it: supdb::db::ByteArena::make 0.0363
+  declared gain spent, the base has it: supdb::db::ByteArena::pages_to 0.0721
+  declared gain spent, the base has it: supdb::db::Db::drop_pages 0.0116
+  declared gain spent, the base has it: supdb::db::Db::id_named 0.0991
+  declared gain spent, the base has it: supdb::db::Db::name_field 0.0325
+  declared gain spent, the base has it: supdb::db::Db::name_field 0.0834
+  declared gain spent, the base has it: supdb::db::Db::name_takes 0.0238
+  declared gain spent, the base has it: supdb::db::Db::op_begin 21.01
+  declared gain spent, the base has it: supdb::db::Db::open::{closure#20} 0.0102
+  declared gain spent, the base has it: supdb::db::Db::open_in 0.0505
+  declared gain spent, the base has it: supdb::db::Db::seal_table::{closure#4} 1.01
+  declared gain spent, the base has it: supdb::db::Maint::land_front_whole 0.0119
+  declared gain spent, the base has it: supdb::db::Maint::ords_live 0.0125
+  declared gain spent, the base has it: supdb::db::OrdsOwed::owe 0.0115
+  declared gain spent, the base has it: supdb::db::Reader::range_behind 0.0102
+  declared gain spent, the base has it: supdb::db::Readers::a_caller_holds 0.0655
+  declared gain spent, the base has it: supdb::db::Readers::new 0.0735
+  declared gain spent, the base has it: supdb::db::Seg::open_ord 0.0108
+  declared gain spent, the base has it: supdb::db::Seg::open_ord::{closure#0} 0.016
+  declared gain spent, the base has it: supdb::db::SegmentWriter::end_with 4.09
+  declared gain spent, the base has it: supdb::db::SegmentWriter::finish_unsynced_with 84.8
+  declared gain spent, the base has it: supdb::db::SegmentWriter::put_one 12.01
+  declared gain spent, the base has it: supdb::db::Shared::budget_of 0.0101
+  declared gain spent, the base has it: supdb::db::StoreBytes::budget 0.0142
+  declared gain spent, the base has it: supdb::db::WriterOp::drop 0.0871
+  declared gain spent, the base has it: supdb::db::blocks::BlockPool::take 0.0131
+  declared gain spent, the base has it: supdb::db::blocks::Held::give 0.0112
+  declared gain spent, the base has it: supdb::db::compact_run 1.01
+  declared gain spent, the base has it: supdb::db::compact_run 9
+  declared gain spent, the base has it: supdb::db::compact_run 67.2
+  declared gain spent, the base has it: supdb::db::compact_run 88.01
+  declared gain spent, the base has it: supdb::db::compact_run::{closure#8} 381
+  declared gain spent, the base has it: supdb::db::fenced_fields 0.0231
+  declared gain spent, the base has it: supdb::db::manifest_parse_with 0.0139
+  declared gain spent, the base has it: supdb::db::merge_keys::{closure#1} 8.02
+  declared gain spent, the base has it: supdb::db::name_kind 0.2895
+  declared gain spent, the base has it: supdb::db::numbered 0.0251
+  declared gain spent, the base has it: supdb::db::part_at 0.013
+  declared gain spent, the base has it: supdb::db::vault::File::cached_pages 0.088
+  declared gain spent, the base has it: supdb::db::vault::File::cached_pages 0.335
+  declared gain spent, the base has it: supdb::db::vault::File::in_memory 0.0145
+  declared gain spent, the base has it: supdb::db::vault::File::written_back 0.0315
+  declared gain spent, the base has it: supdb::db::vault::drop_pages_but 0.0114
+  declared gain spent, the base has it: supdb::db::vault::names 0.0238
+  declared gain spent, the base has it: supdb::db::vault::rename_only 0.013
+  declared gain spent, the base has it: supdb::db::vault::taken 0.0765
+  declared gain spent, the base has it: supdb::flatindex::FlatIndex::parse_head::{closure#1} 0.026
+  declared gain spent, the base has it: supdb::flatindex::Header::parse 0.0213
+  declared gain spent, the base has it: supdb::flatindex::PieceChecks::verify 0.584
+  declared gain spent, the base has it: supdb::flatindex::key_hash_of 0.0129
+  declared gain spent, the base has it: supdb::flatindex::regions_apart 0.012
+  declared gain spent, the base has it: supdb::flatindex::regions_apart 0.018
+  declared gain spent, the base has it: supdb::ordindex::OrdIndex::in_order 8.6
+  declared gain spent, the base has it: supdb::db::Db::append_pinned 1.01
+  549 hot functions ran (436 on no line), 78 of them moved, -7.557 an op between them; slack 2,000 instructions a function over the run, 1 functions held to a bound of their own
+  bound 0.004 an op: supdb::db::blocks::Source::alloc -0.003 an op
+== land (toggle): total 352,874,772 -> 349,747,332 (-31.27 an op over 100,000)
+  77 functions moved
+    -14.205 an op   -1,420,476       3,876,214 ->      2,455,738  supdb::db::MemTable::rebuild_index
+     -9.243 an op     -924,349      27,044,181 ->     26,119,832  supdb::db::Db::put_pinned
+     -8.014 an op     -801,413       6,719,498 ->      5,918,085  __memset_avx2_unaligned_erms
+     +0.125 an op      +12,456         707,472 ->        719,928  supdb::db::BuildCtx::prefetch_overlay
+     +0.076 an op       +7,570          73,841 ->         81,411  supdb::db::Readers::walk_pins_at
+     +0.023 an op       +2,343         189,196 ->        191,539  supdb::db::BuildCtx::table_bounds::{closure#2}
+     -0.020 an op       -1,965         821,313 ->        819,348  land_probe::heap::own_aligned
+     -0.014 an op       -1,440           1,440 ->              0  supdb::db::Index::with_slots
+     +0.013 an op       +1,344               0 ->          1,344  supdb::db::Slots::new
+     -0.011 an op       -1,108       1,336,282 ->      1,335,174  core::ptr::drop_glue (over the engine)
+     -0.011 an op       -1,058           4,664 ->          3,606  supdb::db::blocks::Source::alloc
+     +0.009 an op         +878       6,870,620 ->      6,871,498  __memcmp_avx2_movbe
+     -0.008 an op         -840           1,440 ->            600  supdb::db::MemTable::doubling_passes_top
+     -0.008 an op         -818           2,048 ->          1,230  supdb::db::blocks::alloc
+     +0.008 an op         +818          11,575 ->         12,393  supdb::db::RetireList::sweep_taking
+     +0.006 an op         +624               0 ->            624  supdb::db::MemTable::index_ahead
+     -0.006 an op         -600           2,610 ->          2,010  supdb::db::blocks::Refusal::ask
+     -0.005 an op         -520         193,653 ->        193,133  land_probe::heap::free
+     +0.005 an op         +464               0 ->            464  supdb::bytes::processors
+     +0.004 an op         +390      20,918,499 ->     20,918,889  __memcpy_avx_unaligned_erms
+     -0.003 an op         -336           2,604 ->          2,268  supdb::db::blocks::free
+     -0.003 an op         -336             336 ->              0  supdb::db::Db::take_fresh_mem
+     -0.003 an op         -273             520 ->            247  land_probe::heap::posix_memalign
+     +0.003 an op         +263             847 ->          1,110  supdb::db::WriterOp::drop
+     +0.002 an op         +240             791 ->          1,031  supdb::db::Maint::join_seal
+  declared gain spent, the base has it: <<supdb::db::RetireList>::new::{closure#1} as core::ops::function::FnOnce>::call_once (over the engine) 0.0015
+  declared gain spent, the base has it: <<supdb::db::RetireList>::new::{closure#2} as core::ops::function::FnOnce>::call_once (over the engine) 0.0011
+  declared gain spent, the base has it: <<supdb::db::RetireList>::new::{closure#3} as core::ops::function::FnOnce>::call_once (over the engine) 0.00147
+  declared gain spent, the base has it: <[(u32, u32, u32)]>::partition_point (over the engine) 0.0071
+  declared gain spent, the base has it: [supdb::db::reader_forms::Stood]::binary_search_by_key (over the engine) 0.0015
+  declared gain spent, the base has it: alloc::boxed::box_new_uninit 0.001
+  declared gain spent, the base has it: alloc::raw_vec::RawVec::grow_one 0.0175
+  declared gain spent, the base has it: alloc::raw_vec::RawVecInner::finish_grow 0.0325
+  declared gain spent, the base has it: alloc::raw_vec::RawVecInner::try_allocate_in 0.0035
+  declared gain spent, the base has it: alloc::sync::Arc::drop_slow 0.00145
+  declared gain spent, the base has it: alloc::sync::Arc::drop_slow (over the engine) 0.0022
+  declared gain spent, the base has it: alloc::sync::Arc::drop_slow (over the engine) 0.0035
+  declared gain spent, the base has it: alloc::vec::Vec::extend_desugared (over the engine) 0.932
+  declared gain spent, the base has it: alloc::vec::Vec::extend_trusted 0.0045
+  declared gain spent, the base has it: alloc::vec::Vec::retain::{closure#0} (over the engine) 0.0019
+  declared gain spent, the base has it: core::cell::RefCell::replace (over the engine) 0.0015
+  declared gain spent, the base has it: core::iter::adapters::chain::Chain::nth (over the engine) 0.0025
+  declared gain spent, the base has it: core::iter::adapters::cloned::Cloned::next (over the engine) 0.01
+  declared gain spent, the base has it: core::iter::adapters::zip::Zip::next (over the engine) 0.0025
+  declared gain spent, the base has it: core::ptr::drop_glue (over the engine) 0.002
+  declared gain spent, the base has it: core::ptr::drop_glue (over the engine) 0.004
+  declared gain spent, the base has it: core::ptr::drop_glue (over the engine) 0.1435
+  declared gain spent, the base has it: core::slice::sort::shared::smallsort::insertion_sort_shift_left 0.005
+  declared gain spent, the base has it: core::slice::sort::shared::smallsort::insertion_sort_shift_left (over the engine) 0.0015
+  declared gain spent, the base has it: core::slice::sort::unstable::ipnsort 0.82
+  declared gain spent, the base has it: core::str::iter::Split::try_fold 0.0655
+  declared gain spent, the base has it: core::str::iter::Split::try_fold 0.0782
+  declared gain spent, the base has it: land_probe::rounds 0.0152
+  declared gain spent, the base has it: memmap2::Mmap::advise 0.00293
+  declared gain spent, the base has it: std::sys::fs::symlink_metadata 0.0345
+  declared gain spent, the base has it: std::sys::fs::unix::try_statx 0.0337
+  declared gain spent, the base has it: supdb::blob::Blob::blocks_apart 0.002
+  declared gain spent, the base has it: supdb::blob::Blob::exts_at 3.63
+  declared gain spent, the base has it: supdb::blob::Blob::key_at 0.0055
+  declared gain spent, the base has it: supdb::blob::Blob::key_at 0.0066
+  declared gain spent, the base has it: supdb::blob::Blob::key_hash 0.0027
+  declared gain spent, the base has it: supdb::blob::Blob::open_with 0.0201
+  declared gain spent, the base has it: supdb::blob::Blob::open_with 0.98
+  declared gain spent, the base has it: supdb::blob::Blob::scan_at_in 0.273
+  declared gain spent, the base has it: supdb::blob::Blob::slot_table 0.0025
+  declared gain spent, the base has it: supdb::blob::Blob::values_at::{closure#0} 13.1
+  declared gain spent, the base has it: supdb::blob::Blob::values_at_pieces::{closure#0} 0.2505
+  declared gain spent, the base has it: supdb::blob::ReaderId::drop 0.0045
+  declared gain spent, the base has it: supdb::blob::ext_holds 0.00235
+  declared gain spent, the base has it: supdb::blob::ext_in_place 0.001
+  declared gain spent, the base has it: supdb::blob::ext_in_place 0.00275
+  declared gain spent, the base has it: supdb::blob::open_head 0.137
+  declared gain spent, the base has it: supdb::bytes::MmapBytes::advise_file 0.00683
+  declared gain spent, the base has it: supdb::bytes::MmapBytes::open_store 0.0035
+  declared gain spent, the base has it: supdb::bytes::MmapBytes::open_store 0.0105
+  declared gain spent, the base has it: supdb::bytes::MmapBytes::store_map 0.00923
+  declared gain spent, the base has it: supdb::bytes::ThreadHandle::join 0.0065
+  declared gain spent, the base has it: supdb::bytes::spare_for_a_thread 0.0034
+  declared gain spent, the base has it: supdb::bytes::start_boxed 0.0054
+  declared gain spent, the base has it: supdb::bytes::store_open 0.0112
+  declared gain spent, the base has it: supdb::bytes::zeroes 0.00152
+  declared gain spent, the base has it: supdb::db::Among::of 0.005
+  declared gain spent, the base has it: supdb::db::BlockTable::snap_at 0.0015
+  declared gain spent, the base has it: supdb::db::BuildCtx::built 0.0471
+  declared gain spent, the base has it: supdb::db::BuildCtx::built 0.5
+  declared gain spent, the base has it: supdb::db::BuildCtx::copy_block 0.367
+  declared gain spent, the base has it: supdb::db::BuildCtx::copy_block 0.625
+  declared gain spent, the base has it: supdb::db::BuildCtx::copy_block 1.42
+  declared gain spent, the base has it: supdb::db::BuildCtx::copy_block 70.7
+  declared gain spent, the base has it: supdb::db::BuildCtx::copy_from_deltas 0.00121
+  declared gain spent, the base has it: supdb::db::BuildCtx::copy_from_deltas 0.003
+  declared gain spent, the base has it: supdb::db::BuildCtx::deltas_for 0.006
+  declared gain spent, the base has it: supdb::db::BuildCtx::deltas_for 0.031
+  declared gain spent, the base has it: supdb::db::BuildCtx::give_offs 0.214
+  declared gain spent, the base has it: supdb::db::BuildCtx::materialize 0.024
+  declared gain spent, the base has it: supdb::db::BuildCtx::materialize 0.032
+  declared gain spent, the base has it: supdb::db::BuildCtx::materialize 0.08
+  declared gain spent, the base has it: supdb::db::BuildCtx::materialize 0.134
+  declared gain spent, the base has it: supdb::db::BuildCtx::materialize 2.85
+  declared gain spent, the base has it: supdb::db::BuildCtx::materialize_with 1.28
+  declared gain spent, the base has it: supdb::db::BuildCtx::materialize_with 3.88
+  declared gain spent, the base has it: supdb::db::BuildCtx::materialize_with 73.15
+  declared gain spent, the base has it: supdb::db::BuildCtx::overlay_runs 0.00617
+  declared gain spent, the base has it: supdb::db::BuildCtx::overlay_runs 6.85
+  declared gain spent, the base has it: supdb::db::BuildCtx::snap_bounds 0.056
+  declared gain spent, the base has it: supdb::db::BuildCtx::snap_bounds 0.142
+  declared gain spent, the base has it: supdb::db::BuildCtx::table_bounds 0.00785
+  declared gain spent, the base has it: supdb::db::BuildCtx::table_bounds 0.0313
+  declared gain spent, the base has it: supdb::db::BuildCtx::table_bounds 13
+  declared gain spent, the base has it: supdb::db::ByteArena::grow_tail 0.0013
+  declared gain spent, the base has it: supdb::db::ByteArena::with_shift 0.0008
+  declared gain spent, the base has it: supdb::db::CachedBlock::walk 0.0491
+  declared gain spent, the base has it: supdb::db::CopyBuild::new 0.08
+  declared gain spent, the base has it: supdb::db::CopyBuild::push 1.01
+  declared gain spent, the base has it: supdb::db::Db::commit 0.0015
+  declared gain spent, the base has it: supdb::db::Db::freeze_table_under 0.0015
+  declared gain spent, the base has it: supdb::db::Db::fresh_table 0.0015
+  declared gain spent, the base has it: supdb::db::Db::frozen_over 0.0015
+  declared gain spent, the base has it: supdb::db::Db::landed_let_go 0.0075
+  declared gain spent, the base has it: supdb::db::Db::name_field 0.0055
+  declared gain spent, the base has it: supdb::db::Db::name_fits 0.00419
+  declared gain spent, the base has it: supdb::db::Db::name_takes 0.0129
+  declared gain spent, the base has it: supdb::db::Db::op_begin 21.01
+  declared gain spent, the base has it: supdb::db::Db::seal_live 0.00137
+  declared gain spent, the base has it: supdb::db::Db::settle 0.0111
+  declared gain spent, the base has it: supdb::db::FormsState::new 0.000963
+  declared gain spent, the base has it: supdb::db::Maint::answer 0.000793
+  declared gain spent, the base has it: supdb::db::Maint::answer 0.0009
+  declared gain spent, the base has it: supdb::db::Maint::answer 0.00308
+  declared gain spent, the base has it: supdb::db::Maint::cover_inputs 0.00839
+  declared gain spent, the base has it: supdb::db::Maint::dir_sync 0.00129
+  declared gain spent, the base has it: supdb::db::Maint::dir_sync 0.00235
+  declared gain spent, the base has it: supdb::db::Maint::fold_ranges 0.0102
+  declared gain spent, the base has it: supdb::db::Maint::join_merge 0.00249
+  declared gain spent, the base has it: supdb::db::Maint::join_ranges 0.0118
+  declared gain spent, the base has it: supdb::db::Maint::join_seal 0.003
+  declared gain spent, the base has it: supdb::db::Maint::join_z_finishes 0.002
+  declared gain spent, the base has it: supdb::db::Maint::join_z_finishes 0.0025
+  declared gain spent, the base has it: supdb::db::Maint::land_front 0.0012
+  declared gain spent, the base has it: supdb::db::Maint::land_front_whole 0.0282
+  declared gain spent, the base has it: supdb::db::Maint::land_readable 0.0015
+  declared gain spent, the base has it: supdb::db::Maint::landed_decisions 0.00378
+  declared gain spent, the base has it: supdb::db::Maint::maybe_compact_at 0.004
+  declared gain spent, the base has it: supdb::db::Maint::merge_opts 0.0016
+  declared gain spent, the base has it: supdb::db::Maint::open_placed 0.017
+  declared gain spent, the base has it: supdb::db::Maint::pay_ords 0.0019
+  declared gain spent, the base has it: supdb::db::Maint::promote_ranges 0.000728
+  declared gain spent, the base has it: supdb::db::Maint::promote_ranges 0.0029
+  declared gain spent, the base has it: supdb::db::Maint::publish_segs_with 0.0085
+  declared gain spent, the base has it: supdb::db::Maint::rank_before_publish 0.0035
+  declared gain spent, the base has it: supdb::db::Maint::rank_before_publish 0.056
+  declared gain spent, the base has it: supdb::db::Maint::rank_before_publish 0.166
+  declared gain spent, the base has it: supdb::db::Maint::raw_rewarm_room 0.0025
+  declared gain spent, the base has it: supdb::db::Maint::retire_segs 0.0009
+  declared gain spent, the base has it: supdb::db::Maint::retire_segs 0.014
+  declared gain spent, the base has it: supdb::db::Maint::run_spare_synced 0.00121
+  declared gain spent, the base has it: supdb::db::Maint::start_compact 0.0078
+  declared gain spent, the base has it: supdb::db::Maint::unlink_retired 0.006
+  declared gain spent, the base has it: supdb::db::Maint::write_slot 0.000707
+  declared gain spent, the base has it: supdb::db::Maint::z_give_way 0.0015
+  declared gain spent, the base has it: supdb::db::Maint::z_raw_settle 0.0025
+  declared gain spent, the base has it: supdb::db::MemTable::doubling_passes_top 0.0145
+  declared gain spent, the base has it: supdb::db::MemTable::new_with 0.00194
+  declared gain spent, the base has it: supdb::db::MemTable::note_doubling 0.0035
+  declared gain spent, the base has it: supdb::db::Options::handle_memo 0.0065
+  declared gain spent, the base has it: supdb::db::Options::table_of 0.0095
+  declared gain spent, the base has it: supdb::db::OrdsOwed::forget 0.00221
+  declared gain spent, the base has it: supdb::db::OrdsOwed::of 0.00201
+  declared gain spent, the base has it: supdb::db::Reader::abandon_forms 0.0009
+  declared gain spent, the base has it: supdb::db::Reader::adopt_snapshot 0.0036
+  declared gain spent, the base has it: supdb::db::Reader::cache_budget 0.0025
+  declared gain spent, the base has it: supdb::db::Reader::cache_over_binds 0.056
+  declared gain spent, the base has it: supdb::db::Reader::cache_page_budget 0.0045
+  declared gain spent, the base has it: supdb::db::Reader::cache_scan 0.000863
+  declared gain spent, the base has it: supdb::db::Reader::cache_scan 0.255
+  declared gain spent, the base has it: supdb::db::Reader::complete_forms 0.0547
+  declared gain spent, the base has it: supdb::db::Reader::complete_forms 0.333
+  declared gain spent, the base has it: supdb::db::Reader::convert_settled 0.0026
+  declared gain spent, the base has it: supdb::db::Reader::drop_blocks 0.000798
+  declared gain spent, the base has it: supdb::db::Reader::file_log 65.7
+  declared gain spent, the base has it: supdb::db::Reader::granted 0.0015
+  declared gain spent, the base has it: supdb::db::Reader::held_bytes 0.000657
+  declared gain spent, the base has it: supdb::db::Reader::held_bytes 0.0025
+  declared gain spent, the base has it: supdb::db::Reader::hold_budget_look 0.0025
+  declared gain spent, the base has it: supdb::db::Reader::keep_unwalked 2.14
+  declared gain spent, the base has it: supdb::db::Reader::list_built_bytes 0.035
+  declared gain spent, the base has it: supdb::db::Reader::log_moved 0.000673
+  declared gain spent, the base has it: supdb::db::Reader::log_moved 0.0035
+  declared gain spent, the base has it: supdb::db::Reader::make_table 0.00785
+  declared gain spent, the base has it: supdb::db::Reader::make_table 0.207
+  declared gain spent, the base has it: supdb::db::Reader::mark_dirty 0.299
+  declared gain spent, the base has it: supdb::db::Reader::merge_due_in 0.0064
+  declared gain spent, the base has it: supdb::db::Reader::merge_due_in 0.0149
+  declared gain spent, the base has it: supdb::db::Reader::promotion_chain 0.0065
+  declared gain spent, the base has it: supdb::db::Reader::publish_snapshot 0.0025
+  declared gain spent, the base has it: supdb::db::Reader::range_behind 0.0163
+  declared gain spent, the base has it: supdb::db::Reader::rebase_tables 0.054
+  declared gain spent, the base has it: supdb::db::Reader::rebase_tables 0.0705
+  declared gain spent, the base has it: supdb::db::Reader::rebase_tables 0.415
+  declared gain spent, the base has it: supdb::db::Reader::refresh_snapshot_to 0.0015
+  declared gain spent, the base has it: supdb::db::Reader::scan 0.0015
+  declared gain spent, the base has it: supdb::db::Reader::scan_blocks 0.001
+  declared gain spent, the base has it: supdb::db::Reader::set_cache_bytes 0.0875
+  declared gain spent, the base has it: supdb::db::Reader::set_cache_bytes 0.13
+  declared gain spent, the base has it: supdb::db::Reader::settle_due 0.00107
+  declared gain spent, the base has it: supdb::db::Reader::settle_each 1.76
+  declared gain spent, the base has it: supdb::db::Reader::settle_each 2.75
+  declared gain spent, the base has it: supdb::db::Reader::settle_each 5.4
+  declared gain spent, the base has it: supdb::db::Reader::settle_moved 0.0015
+  declared gain spent, the base has it: supdb::db::Reader::settle_pending 0.0123
+  declared gain spent, the base has it: supdb::db::Reader::settle_room 0.000728
+  declared gain spent, the base has it: supdb::db::Reader::settle_room_bytes 0.00122
+  declared gain spent, the base has it: supdb::db::Reader::shed 0.009
+  declared gain spent, the base has it: supdb::db::Reader::shed 0.063
+  declared gain spent, the base has it: supdb::db::Reader::shed 0.268
+  declared gain spent, the base has it: supdb::db::Reader::splice_run 0.002
+  declared gain spent, the base has it: supdb::db::Reader::start_ahead 0.00092
+  declared gain spent, the base has it: supdb::db::Reader::sweep_retired_snaps 0.00084
+  declared gain spent, the base has it: supdb::db::Reader::sweep_retired_snaps 0.0015
+  declared gain spent, the base has it: supdb::db::Reader::threshold_for 0.0045
+  declared gain spent, the base has it: supdb::db::Reader::whole_dead 0.0028
+  declared gain spent, the base has it: supdb::db::Readers::a_caller_holds 0.148
+  declared gain spent, the base has it: supdb::db::Readers::engine_in_flight 0.0112
+  declared gain spent, the base has it: supdb::db::Readers::pins_walk 0.0115
+  declared gain spent, the base has it: supdb::db::Readers::walk_pins_at 0.739
+  declared gain spent, the base has it: supdb::db::RetireList::free 0.00108
+  declared gain spent, the base has it: supdb::db::RetireList::free 0.0103
+  declared gain spent, the base has it: supdb::db::RetireList::see_off 0.00623
+  declared gain spent, the base has it: supdb::db::RetireList::sweep_taking 0.0025
+  declared gain spent, the base has it: supdb::db::RetireList::sweep_taking 0.0095
+  declared gain spent, the base has it: supdb::db::RetireList::sweep_taking 0.0184
+  declared gain spent, the base has it: supdb::db::RetireList::sweep_taking 0.0855
+  declared gain spent, the base has it: supdb::db::Seg::open_full 0.0035
+  declared gain spent, the base has it: supdb::db::Seg::open_full 0.0037
+  declared gain spent, the base has it: supdb::db::Seg::open_full 0.0065
+  declared gain spent, the base has it: supdb::db::Seg::open_landed 0.0013
+  declared gain spent, the base has it: supdb::db::Seg::open_ord 0.00161
+  declared gain spent, the base has it: supdb::db::Seg::open_ord 0.01
+  declared gain spent, the base has it: supdb::db::Seg::open_ord::{closure#0} 0.017
+  declared gain spent, the base has it: supdb::db::Seg::open_ord::{closure#1} 0.0015
+  declared gain spent, the base has it: supdb::db::Shared::budget_of 0.0045
+  declared gain spent, the base has it: supdb::db::Shared::budget_of 0.0135
+  declared gain spent, the base has it: supdb::db::Shared::standing 0.0025
+  declared gain spent, the base has it: supdb::db::Shared::trim_swept 0.0055
+  declared gain spent, the base has it: supdb::db::SnapBounds::cuts_of 0.00455
+  declared gain spent, the base has it: supdb::db::SnapBounds::cuts_of 0.04
+  declared gain spent, the base has it: supdb::db::SnapBounds::cuts_of 0.126
+  declared gain spent, the base has it: supdb::db::SnapBounds::cuts_of 0.39
+  declared gain spent, the base has it: supdb::db::State::aligned_run 0.004
+  declared gain spent, the base has it: supdb::db::State::carry_published 0.0019
+  declared gain spent, the base has it: supdb::db::StoreBytes::budget 0.00273
+  declared gain spent, the base has it: supdb::db::StoreBytes::budget 0.0205
+  declared gain spent, the base has it: supdb::db::StoreBytes::promised 0.002
+  declared gain spent, the base has it: supdb::db::StoreBytes::promised 0.0035
+  declared gain spent, the base has it: supdb::db::blocks::BlockPool::take 0.03
+  declared gain spent, the base has it: supdb::db::blocks::Held::give 0.0173
+  declared gain spent, the base has it: supdb::db::blocks::free 0.004
+  declared gain spent, the base has it: supdb::db::bound_pieces_of 0.055
+  declared gain spent, the base has it: supdb::db::bound_pieces_of 0.219
+  declared gain spent, the base has it: supdb::db::fences_met 0.0125
+  declared gain spent, the base has it: supdb::db::fences_met 0.0132
+  declared gain spent, the base has it: supdb::db::manifest_encode_body 0.000909
+  declared gain spent, the base has it: supdb::db::part_at 0.0015
+  declared gain spent, the base has it: supdb::db::part_at 0.025
+  declared gain spent, the base has it: supdb::db::pieces_met 0.0355
+  declared gain spent, the base has it: supdb::db::retire_state 0.0009
+  declared gain spent, the base has it: supdb::db::retire_state 0.001
+  declared gain spent, the base has it: supdb::db::unhex 0.00106
+  declared gain spent, the base has it: supdb::db::vault::HeldDir::sync 0.00233
+  declared gain spent, the base has it: supdb::db::vault::len 0.00112
+  declared gain spent, the base has it: supdb::db::vault::map 0.0013
+  declared gain spent, the base has it: supdb::db::vault::map 0.00293
+  declared gain spent, the base has it: supdb::flatindex::FlatIndex::parse_head::{closure#1} 0.011
+  declared gain spent, the base has it: supdb::flatindex::Header::parse 0.00251
+  declared gain spent, the base has it: supdb::flatindex::key_hash_of 0.00095
+  declared gain spent, the base has it: supdb::flatindex::regions_apart 0.004
+  declared gain spent, the base has it: supdb::flatindex::regions_apart 0.0078
+  declared gain spent, the base has it: supdb::ordindex::OrdIndex::open_bound 0.00482
+  declared gain spent, the base has it: supdb::db::Db::put_pinned 3.03
+  declared gain spent, the base has it: supdb::db::Reader::cache_over_binds 0.165
+  declared gain spent, the base has it: supdb::db::Reader::cache_over_binds 1.87
+  declared gain spent, the base has it: supdb::db::Reader::settle_each 0.88
+  declared gain spent, the base has it: supdb::db::blocks::Held::give 0.0165
+  354 hot functions ran (303 on no line), 55 of them moved, -23.244 an op between them; slack 64 instructions a function over the run, 1 functions held to a bound of their own
+  declared gain of 0.0047 an op: supdb::bytes::processors +0.005 an op
+  declared gain of 0.001 an op: supdb::db::Db::commit +0.002 an op
+  declared gain of 0.0009 an op: supdb::db::Db::fresh_table +0.001 an op
+  declared gain of 0.0013 an op: supdb::db::Db::note_read_mode +0.001 an op
+  declared gain of 0.0063 an op: supdb::db::MemTable::index_ahead +0.006 an op
+  declared gain of 0.0009 an op: supdb::db::MemTable::new_with +0.001 an op
+  declared gain of 0.0023 an op: supdb::db::Options::table_of -0.000 an op
+  declared gain of 0.0135 an op: supdb::db::Slots::new +0.013 an op
+  HOT GAINED: core::iter::adapters::filter::Filter::next (over the engine) +0.001 an op, +127 over the run
+  HOT GAINED: supdb::db::BuildCtx::prefetch_overlay +0.125 an op, +12,456 over the run
+  HOT GAINED: supdb::db::BuildCtx::table_bounds::{closure#2} +0.023 an op, +2,343 over the run
+  HOT GAINED: supdb::db::Db::commit +0.002 an op, +200 over the run (declared 0.001 an op)
+  HOT GAINED: supdb::db::Db::op_begin +0.002 an op, +189 over the run
+  HOT GAINED: supdb::db::Maint::join_compact +0.002 an op, +202 over the run
+  HOT GAINED: supdb::db::Maint::join_seal +0.002 an op, +240 over the run
+  HOT GAINED: supdb::db::Maint::rank_before_publish +0.001 an op, +70 over the run
+  HOT GAINED: supdb::db::Readers::pins_walk +0.001 an op, +116 over the run
+  HOT GAINED: supdb::db::Readers::walk_pins_at +0.076 an op, +7,570 over the run
+  HOT GAINED: supdb::db::RetireList::sweep_taking +0.008 an op, +818 over the run
+  HOT GAINED: supdb::db::WriterOp::drop +0.003 an op, +263 over the run
+== land_many (toggle): total 245,197,011 -> 245,217,911 (+0.84 an op over 25,000)
+  59 functions moved
+     -6.999 an op     -174,984       6,762,749 ->      6,587,765  supdb::db::Db::put_pinned
+     -5.053 an op     -126,328         311,226 ->        184,898  supdb::db::Reader::make_table
+     +4.287 an op     +107,187         212,762 ->        319,949  supdb::db::BuildCtx::table_bounds
+     +4.040 an op     +101,000         944,933 ->      1,045,933  supdb::db::MemTable::rebuild_index
+     +1.484 an op      +37,105         132,008 ->        169,113  alloc::vec::Vec::from_iter (over the engine)
+     +0.821 an op      +20,520               0 ->         20,520  supdb::db::Reader::layout_of_seg
+     +0.819 an op      +20,467      18,578,854 ->     18,599,321  __memcmp_avx2_movbe
+     +0.546 an op      +13,662         309,177 ->        322,839  supdb::db::Maint::rank_before_publish
+     +0.344 an op       +8,607               0 ->          8,607  supdb::db::Reader::make_table_kept_up
+     +0.248 an op       +6,210         355,804 ->        362,014  supdb::db::BuildCtx::prefetch_overlay
+     +0.151 an op       +3,785          41,658 ->         45,443  supdb::db::Readers::walk_pins_at
+     +0.127 an op       +3,180         426,613 ->        429,793  supdb::db::Maint::promote_ranges
+     -0.094 an op       -2,342         417,177 ->        414,835  supdb::db::Maint::publish_segs_with
+     +0.081 an op       +2,032      21,047,420 ->     21,049,452  __memset_avx2_unaligned_erms
+     +0.079 an op       +1,972               0 ->          1,972  core::iter::adapters::filter::Filter::next (over the engine)
+     -0.068 an op       -1,699       6,360,565 ->      6,358,866  supdb::db::fences_met
+     +0.062 an op       +1,540       1,796,087 ->      1,797,627  alloc::raw_vec::RawVecInner::finish_grow
+     +0.038 an op         +960               0 ->            960  supdb::db::Slots::new
+     -0.035 an op         -867           5,967 ->          5,100  clock_nanosleep@@GLIBC_2.17
+     -0.024 an op         -600             600 ->              0  supdb::db::Index::with_slots
+     -0.016 an op         -408           2,808 ->          2,400  usleep
+     +0.016 an op         +407           5,341 ->          5,748  supdb::db::RetireList::sweep_taking
+     -0.013 an op         -323           2,359 ->          2,036  land_probe::alone
+     -0.012 an op         -306         166,572 ->        166,266  __pthread_enable_asynccancel
+     -0.010 an op         -255         138,810 ->        138,555  __pthread_disable_asynccancel
+  declared gain spent, the base has it: supdb::db::Db::put_pinned 3.03
+  declared gain spent, the base has it: supdb::db::Reader::cache_over_binds 0.165
+  declared gain spent, the base has it: supdb::db::Reader::cache_over_binds 1.87
+  declared gain spent, the base has it: supdb::db::Reader::settle_each 0.88
+  declared gain spent, the base has it: <<supdb::db::RetireList>::new::{closure#3} as core::ops::function::FnOnce>::call_once (over the engine) 0.00281
+  declared gain spent, the base has it: <[(u32, u32, u32)]>::partition_point (over the engine) 0.348
+  declared gain spent, the base has it: [supdb::db::reader_forms::Stood]::binary_search_by_key (over the engine) 6.19
+  declared gain spent, the base has it: __memcpy_avx_unaligned_erms 29.2
+  declared gain spent, the base has it: _int_free_maybe_consolidate 2.21
+  declared gain spent, the base has it: alloc::raw_vec::RawVec::grow_one 0.0315
+  declared gain spent, the base has it: alloc::raw_vec::RawVecInner::finish_grow 0.0565
+  declared gain spent, the base has it: alloc::raw_vec::RawVecInner::try_allocate_in 0.0055
+  declared gain spent, the base has it: alloc::sync::Arc::drop_slow 0.00289
+  declared gain spent, the base has it: alloc::sync::Arc::drop_slow (over the engine) 0.0044
+  declared gain spent, the base has it: alloc::sync::Arc::drop_slow (over the engine) 2.74
+  declared gain spent, the base has it: alloc::vec::Vec::extend_desugared (over the engine) 1.25
+  declared gain spent, the base has it: alloc::vec::Vec::extend_trusted 3.23
+  declared gain spent, the base has it: core::cell::RefCell::replace (over the engine) 1.1
+  declared gain spent, the base has it: core::iter::adapters::chain::Chain::nth (over the engine) 0.0045
+  declared gain spent, the base has it: core::iter::adapters::cloned::Cloned::next (over the engine) 1.01
+  declared gain spent, the base has it: core::iter::adapters::zip::Zip::next (over the engine) 1.32
+  declared gain spent, the base has it: core::ptr::drop_glue (over the engine) 0.092
+  declared gain spent, the base has it: core::ptr::drop_glue (over the engine) 0.79
+  declared gain spent, the base has it: core::slice::memchr::memchr_aligned 26.1
+  declared gain spent, the base has it: core::slice::sort::shared::pivot::median3_rec 1.4
+  declared gain spent, the base has it: core::slice::sort::shared::smallsort::bidirectional_merge 11
+  declared gain spent, the base has it: core::slice::sort::shared::smallsort::insertion_sort_shift_left (over the engine) 1.03
+  declared gain spent, the base has it: core::slice::sort::shared::smallsort::sort4_stable 3.8
+  declared gain spent, the base has it: core::slice::sort::shared::smallsort::sort8_stable 0.49
+  declared gain spent, the base has it: core::slice::sort::unstable::ipnsort 0.93
+  declared gain spent, the base has it: core::slice::sort::unstable::ipnsort 1
+  declared gain spent, the base has it: core::slice::sort::unstable::quicksort::quicksort 26
+  declared gain spent, the base has it: core::str::iter::Split::try_fold 59.1
+  declared gain spent, the base has it: core::str::iter::Split::try_fold 149
+  declared gain spent, the base has it: land_probe::rounds 0.0304
+  declared gain spent, the base has it: malloc_consolidate 15.4
+  declared gain spent, the base has it: memmap2::Mmap::advise 2.67
+  declared gain spent, the base has it: statx 2.03
+  declared gain spent, the base has it: std::sys::fs::symlink_metadata 46.94
+  declared gain spent, the base has it: std::sys::fs::unix::try_statx 20.44
+  declared gain spent, the base has it: supdb::blob::Blob::blocks_apart 0.574
+  declared gain spent, the base has it: supdb::blob::Blob::blocks_apart 1.34
+  declared gain spent, the base has it: supdb::blob::Blob::exts_at 7.08
+  declared gain spent, the base has it: supdb::blob::Blob::key_at 2.57
+  declared gain spent, the base has it: supdb::blob::Blob::key_at 6.07
+  declared gain spent, the base has it: supdb::blob::Blob::open_with 0.899
+  declared gain spent, the base has it: supdb::blob::Blob::open_with 3.87
+  declared gain spent, the base has it: supdb::blob::Blob::open_with 18.3
+  declared gain spent, the base has it: supdb::blob::Blob::scan_at_in 0.481
+  declared gain spent, the base has it: supdb::blob::Blob::values_at::{closure#0} 26.1
+  declared gain spent, the base has it: supdb::blob::Blob::values_at_pieces::{closure#0} 0.504
+  declared gain spent, the base has it: supdb::blob::ReaderId::drop 3.92
+  declared gain spent, the base has it: supdb::blob::Sec::get 0.295
+  declared gain spent, the base has it: supdb::blob::Sec::read 0.55
+  declared gain spent, the base has it: supdb::blob::ext_holds 2.14
+  declared gain spent, the base has it: supdb::blob::ext_in_place 0.74
+  declared gain spent, the base has it: supdb::blob::ext_in_place 2.5
+  declared gain spent, the base has it: supdb::blob::open_head 124
+  declared gain spent, the base has it: supdb::bytes::MmapBytes::advise_file 6.21
+  declared gain spent, the base has it: supdb::bytes::MmapBytes::open_store 2.55
+  declared gain spent, the base has it: supdb::bytes::MmapBytes::store_map 8.41
+  declared gain spent, the base has it: supdb::bytes::ThreadHandle::join 0.0129
+  declared gain spent, the base has it: supdb::bytes::spare_for_a_thread 0.0067
+  declared gain spent, the base has it: supdb::bytes::start_boxed 0.0107
+  declared gain spent, the base has it: supdb::bytes::store_open 6.82
+  declared gain spent, the base has it: supdb::bytes::zeroes 1.38
+  declared gain spent, the base has it: supdb::db::Among::of 0.58
+  declared gain spent, the base has it: supdb::db::BlockTable::snap_at 0.22
+  declared gain spent, the base has it: supdb::db::BlockTable::snap_at 0.997
+  declared gain spent, the base has it: supdb::db::BuildCtx::built 0.11
+  declared gain spent, the base has it: supdb::db::BuildCtx::built 1.16
+  declared gain spent, the base has it: supdb::db::BuildCtx::copy_block 0.746
+  declared gain spent, the base has it: supdb::db::BuildCtx::copy_block 1.24
+  declared gain spent, the base has it: supdb::db::BuildCtx::copy_block 2.2
+  declared gain spent, the base has it: supdb::db::BuildCtx::copy_block 142
+  declared gain spent, the base has it: supdb::db::BuildCtx::copy_from_deltas 0.25048
+  declared gain spent, the base has it: supdb::db::BuildCtx::deltas_for 0.0078
+  declared gain spent, the base has it: supdb::db::BuildCtx::deltas_for 0.515
+  declared gain spent, the base has it: supdb::db::BuildCtx::give_offs 0.498
+  declared gain spent, the base has it: supdb::db::BuildCtx::materialize 0.074
+  declared gain spent, the base has it: supdb::db::BuildCtx::materialize 0.2
+  declared gain spent, the base has it: supdb::db::BuildCtx::materialize 7.03
+  declared gain spent, the base has it: supdb::db::BuildCtx::materialize_with 7.47
+  declared gain spent, the base has it: supdb::db::BuildCtx::materialize_with 149.18
+  declared gain spent, the base has it: supdb::db::BuildCtx::overlay_runs 0.0323
+  declared gain spent, the base has it: supdb::db::BuildCtx::overlay_runs 13.72
+  declared gain spent, the base has it: supdb::db::BuildCtx::snap_bounds 0.165
+  declared gain spent, the base has it: supdb::db::BuildCtx::snap_bounds 0.22
+  declared gain spent, the base has it: supdb::db::BuildCtx::snap_bounds 0.44
+  declared gain spent, the base has it: supdb::db::BuildCtx::table_bounds 0.0365
+  declared gain spent, the base has it: supdb::db::BuildCtx::table_bounds 0.11
+  declared gain spent, the base has it: supdb::db::BuildCtx::table_bounds 19.1
+  declared gain spent, the base has it: supdb::db::BuildCtx::walk_deltas 0.0287
+  declared gain spent, the base has it: supdb::db::CachedBlock::walk 0.0824
+  declared gain spent, the base has it: supdb::db::CopyBuild::new 0.184
+  declared gain spent, the base has it: supdb::db::CopyBuild::push 2.02
+  declared gain spent, the base has it: supdb::db::Db::frozen_over 0.00402
+  declared gain spent, the base has it: supdb::db::Db::landed_let_go 0.015
+  declared gain spent, the base has it: supdb::db::Db::name_field 7.05
+  declared gain spent, the base has it: supdb::db::Db::name_fits 23.4
+  declared gain spent, the base has it: supdb::db::Db::name_reached 71.4
+  declared gain spent, the base has it: supdb::db::Db::name_takes 59.6
+  declared gain spent, the base has it: supdb::db::Db::name_takes 197
+  declared gain spent, the base has it: supdb::db::Db::op_begin 21.01
+  declared gain spent, the base has it: supdb::db::Db::seal_table 0.00679
+  declared gain spent, the base has it: supdb::db::Db::settle 0.0245
+  declared gain spent, the base has it: supdb::db::Maint::answer 0.0089
+  declared gain spent, the base has it: supdb::db::Maint::cover_inputs 5.46
+  declared gain spent, the base has it: supdb::db::Maint::dir_sync 0.00469
+  declared gain spent, the base has it: supdb::db::Maint::fold_ranges 1.37
+  declared gain spent, the base has it: supdb::db::Maint::join_ranges 1.44
+  declared gain spent, the base has it: supdb::db::Maint::join_seal 0.0052
+  declared gain spent, the base has it: supdb::db::Maint::join_z_finishes 0.00445
+  declared gain spent, the base has it: supdb::db::Maint::join_z_finishes 0.0045
+  declared gain spent, the base has it: supdb::db::Maint::land_front 0.0036
+  declared gain spent, the base has it: supdb::db::Maint::land_front_whole 0.64
+  declared gain spent, the base has it: supdb::db::Maint::land_readable 0.949
+  declared gain spent, the base has it: supdb::db::Maint::landed_decisions 0.00755
+  declared gain spent, the base has it: supdb::db::Maint::may_join 0.00376
+  declared gain spent, the base has it: supdb::db::Maint::maybe_compact_at 0.646
+  declared gain spent, the base has it: supdb::db::Maint::merge_opts 0.0032
+  declared gain spent, the base has it: supdb::db::Maint::open_placed 0.0553
+  declared gain spent, the base has it: supdb::db::Maint::open_placed 0.0728
+  declared gain spent, the base has it: supdb::db::Maint::open_placed 8.77
+  declared gain spent, the base has it: supdb::db::Maint::pay_ords 0.00422
+  declared gain spent, the base has it: supdb::db::Maint::publish_segs_with 0.278
+  declared gain spent, the base has it: supdb::db::Maint::publish_segs_with 1.75
+  declared gain spent, the base has it: supdb::db::Maint::rank_before_publish 0.893
+  declared gain spent, the base has it: supdb::db::Maint::raw_rewarm_room 0.0045
+  declared gain spent, the base has it: supdb::db::Maint::retire_segs 0.453
+  declared gain spent, the base has it: supdb::db::Maint::retire_segs 0.75
+  declared gain spent, the base has it: supdb::db::Maint::retire_segs 27
+  declared gain spent, the base has it: supdb::db::Maint::start_compact 0.0911
+  declared gain spent, the base has it: supdb::db::Maint::step_front 1.19
+  declared gain spent, the base has it: supdb::db::Maint::unlink_retired 5.3
+  declared gain spent, the base has it: supdb::db::Maint::z_raw_settle 0.0045
+  declared gain spent, the base has it: supdb::db::Maint::z_take_finish_codings 0.0235
+  declared gain spent, the base has it: supdb::db::MemTable::doubling_passes_top 0.0245
+  declared gain spent, the base has it: supdb::db::MemTable::new_with 0.00388
+  declared gain spent, the base has it: supdb::db::MemTable::note_doubling 0.0065
+  declared gain spent, the base has it: supdb::db::Options::handle_memo 0.0115
+  declared gain spent, the base has it: supdb::db::Options::table_of 0.0175
+  declared gain spent, the base has it: supdb::db::OrdsOwed::forget 2.01
+  declared gain spent, the base has it: supdb::db::OrdsOwed::of 1.83
+  declared gain spent, the base has it: supdb::db::Reader::adopt_snapshot 0.00666
+  declared gain spent, the base has it: supdb::db::Reader::build_ctx 0.0735
+  declared gain spent, the base has it: supdb::db::Reader::build_settled 0.00784
+  declared gain spent, the base has it: supdb::db::Reader::cache_key_at 0.0185
+  declared gain spent, the base has it: supdb::db::Reader::cache_over_binds 0.0554
+  declared gain spent, the base has it: supdb::db::Reader::cache_page_budget 0.0065
+  declared gain spent, the base has it: supdb::db::Reader::cache_scan 0.0449
+  declared gain spent, the base has it: supdb::db::Reader::cache_scan 0.504
+  declared gain spent, the base has it: supdb::db::Reader::complete_forms 0.1094
+  declared gain spent, the base has it: supdb::db::Reader::complete_forms 0.128
+  declared gain spent, the base has it: supdb::db::Reader::complete_forms 0.422
+  declared gain spent, the base has it: supdb::db::Reader::convert_settled 0.0411
+  declared gain spent, the base has it: supdb::db::Reader::drop_blocks 0.0032
+  declared gain spent, the base has it: supdb::db::Reader::file_log 56.3
+  declared gain spent, the base has it: supdb::db::Reader::fill_left 0.418
+  declared gain spent, the base has it: supdb::db::Reader::held_bytes 0.00566
+  declared gain spent, the base has it: supdb::db::Reader::hold_budget_look 0.0035
+  declared gain spent, the base has it: supdb::db::Reader::keep_unwalked 0.0059
+  declared gain spent, the base has it: supdb::db::Reader::list_built_bytes 0.0557
+  declared gain spent, the base has it: supdb::db::Reader::log_moved 0.103
+  declared gain spent, the base has it: supdb::db::Reader::make_table 0.037
+  declared gain spent, the base has it: supdb::db::Reader::make_table 0.11
+  declared gain spent, the base has it: supdb::db::Reader::make_table 0.166
+  declared gain spent, the base has it: supdb::db::Reader::make_table 0.311
+  declared gain spent, the base has it: supdb::db::Reader::mark_dirty 0.697
+  declared gain spent, the base has it: supdb::db::Reader::merge_due_in 0.111
+  declared gain spent, the base has it: supdb::db::Reader::merge_due_in 1.59
+  declared gain spent, the base has it: supdb::db::Reader::merge_due_in 4.66
+  declared gain spent, the base has it: supdb::db::Reader::promotion_chain 5.68
+  declared gain spent, the base has it: supdb::db::Reader::publish_snapshot 0.0045
+  declared gain spent, the base has it: supdb::db::Reader::range_behind 35.8
+  declared gain spent, the base has it: supdb::db::Reader::rebase_tables 0.128
+  declared gain spent, the base has it: supdb::db::Reader::rebase_tables 0.971
+  declared gain spent, the base has it: supdb::db::Reader::rebase_tables 6.05
+  declared gain spent, the base has it: supdb::db::Reader::refresh_snapshot_to 0.0914
+  declared gain spent, the base has it: supdb::db::Reader::refresh_snapshot_to 0.128
+  declared gain spent, the base has it: supdb::db::Reader::set_cache_bytes 0.205
+  declared gain spent, the base has it: supdb::db::Reader::set_cache_bytes 0.245
+  declared gain spent, the base has it: supdb::db::Reader::settle_each 1.51
+  declared gain spent, the base has it: supdb::db::Reader::settle_each 2.12
+  declared gain spent, the base has it: supdb::db::Reader::settle_each 5.5
+  declared gain spent, the base has it: supdb::db::Reader::settle_pending 0.0227
+  declared gain spent, the base has it: supdb::db::Reader::shed 0.0055
+  declared gain spent, the base has it: supdb::db::Reader::threshold_for 0.0085
+  declared gain spent, the base has it: supdb::db::Reader::uncount 0.0041
+  declared gain spent, the base has it: supdb::db::Reader::whole_dead 0.00687
+  declared gain spent, the base has it: supdb::db::Readers::a_caller_holds 0.296
+  declared gain spent, the base has it: supdb::db::Readers::engine_in_flight 0.0247
+  declared gain spent, the base has it: supdb::db::Readers::pins_walk 0.0265
+  declared gain spent, the base has it: supdb::db::Readers::walk_pins_at 1.67
+  declared gain spent, the base has it: supdb::db::RetireList::free 0.0196
+  declared gain spent, the base has it: supdb::db::RetireList::see_off 0.012
+  declared gain spent, the base has it: supdb::db::RetireList::sweep_taking 0.0044
+  declared gain spent, the base has it: supdb::db::RetireList::sweep_taking 0.017
+  declared gain spent, the base has it: supdb::db::RetireList::sweep_taking 0.0324
+  declared gain spent, the base has it: supdb::db::RetireList::sweep_taking 0.16
+  declared gain spent, the base has it: supdb::db::Seg::open_full 0.21
+  declared gain spent, the base has it: supdb::db::Seg::open_full 2.88
+  declared gain spent, the base has it: supdb::db::Seg::open_full 4.03
+  declared gain spent, the base has it: supdb::db::Seg::open_full 6.66
+  declared gain spent, the base has it: supdb::db::Seg::open_full::{closure#6} 0.729
+  declared gain spent, the base has it: supdb::db::Seg::open_landed 1.18
+  declared gain spent, the base has it: supdb::db::Seg::open_ord 1.46
+  declared gain spent, the base has it: supdb::db::Seg::open_ord 9.11
+  declared gain spent, the base has it: supdb::db::Seg::open_ord::{closure#0} 18.08
+  declared gain spent, the base has it: supdb::db::Seg::open_ord::{closure#1} 2.73
+  declared gain spent, the base has it: supdb::db::Shared::budget_of 0.00592
+  declared gain spent, the base has it: supdb::db::Shared::budget_of 0.0098
+  declared gain spent, the base has it: supdb::db::Shared::budget_of 0.0245
+  declared gain spent, the base has it: supdb::db::Shared::standing 0.0045
+  declared gain spent, the base has it: supdb::db::Shared::trim_swept 0.0105
+  declared gain spent, the base has it: supdb::db::SnapBounds::cuts_of 0.016
+  declared gain spent, the base has it: supdb::db::SnapBounds::cuts_of 0.0915
+  declared gain spent, the base has it: supdb::db::SnapBounds::cuts_of 0.249
+  declared gain spent, the base has it: supdb::db::SnapBounds::cuts_of 0.782
+  declared gain spent, the base has it: supdb::db::State::aligned_run 21
+  declared gain spent, the base has it: supdb::db::State::carry_published 0.456
+  declared gain spent, the base has it: supdb::db::StoreBytes::budget 0.0132
+  declared gain spent, the base has it: supdb::db::StoreBytes::budget 0.0385
+  declared gain spent, the base has it: supdb::db::StoreBytes::promised 0.003
+  declared gain spent, the base has it: supdb::db::StoreBytes::promised 0.0055
+  declared gain spent, the base has it: supdb::db::blocks::BlockPool::take 0.0503
+  declared gain spent, the base has it: supdb::db::blocks::Held::give 0.027
+  declared gain spent, the base has it: supdb::db::blocks::Held::give 0.0294
+  declared gain spent, the base has it: supdb::db::blocks::free 0.0075
+  declared gain spent, the base has it: supdb::db::bound_pieces_of 0.11
+  declared gain spent, the base has it: supdb::db::fences_met 147
+  declared gain spent, the base has it: supdb::db::fences_met 169
+  declared gain spent, the base has it: supdb::db::manifest_encode_body 1.94
+  declared gain spent, the base has it: supdb::db::part_at 11.2
+  declared gain spent, the base has it: supdb::db::part_at 170
+  declared gain spent, the base has it: supdb::db::pieces_met 17.2
+  declared gain spent, the base has it: supdb::db::unhex 384
+  declared gain spent, the base has it: supdb::db::vault::HeldDir::sync 0.00466
+  declared gain spent, the base has it: supdb::db::vault::len 0.51
+  declared gain spent, the base has it: supdb::db::vault::len 1.11
+  declared gain spent, the base has it: supdb::db::vault::map 1.19
+  declared gain spent, the base has it: supdb::db::vault::map 2.67
+  declared gain spent, the base has it: supdb::flatindex::FlatIndex::parse_head::{closure#1} 8.94
+  declared gain spent, the base has it: supdb::flatindex::Header::parse 2.28
+  declared gain spent, the base has it: supdb::flatindex::MappedBlocks::parse 0.092
+  declared gain spent, the base has it: supdb::flatindex::key_hash_of 0.864
+  declared gain spent, the base has it: supdb::flatindex::regions_apart 3.38
+  declared gain spent, the base has it: supdb::flatindex::regions_apart 7.02
+  declared gain spent, the base has it: supdb::ordindex::OrdIndex::advise_random 0.0915
+  declared gain spent, the base has it: supdb::ordindex::OrdIndex::open_bound 4.39
+  declared gain spent, the base has it: supdb::ordindex::OrdIndex::over 0.274
+  declared gain spent, the base has it: supdb::ordindex::OrdIndex::over 0.37
+  declared gain spent, the base has it: unlink_chunk.isra.0 7.37
+  357 hot functions ran (306 on no line), 48 of them moved, +0.033 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+  declared gain of 0.062 an op: alloc::raw_vec::RawVecInner::finish_grow +0.062 an op
+  declared gain of 0.128 an op: supdb::db::Maint::promote_ranges +0.127 an op
+  declared gain of 3.88 an op: supdb::db::MemTable::rebuild_index +4.040 an op
+  declared gain of 0.0045 an op: supdb::db::Options::table_of -0.000 an op
+  declared gain of 0.0385 an op: supdb::db::Slots::new +0.038 an op
+  HOT GAINED: alloc::vec::Vec::from_iter (over the engine) +1.484 an op, +37,105 over the run
+  HOT GAINED: core::iter::adapters::filter::Filter::next (over the engine) +0.079 an op, +1,972 over the run
+  HOT GAINED: supdb::db::BuildCtx::prefetch_overlay +0.248 an op, +6,210 over the run
+  HOT GAINED: supdb::db::BuildCtx::table_bounds +4.287 an op, +107,187 over the run
+  HOT GAINED: supdb::db::Db::note_read_mode +0.003 an op, +68 over the run
+  HOT GAINED: supdb::db::Db::op_begin +0.004 an op, +105 over the run
+  HOT GAINED: supdb::db::Maint::join_compact +0.004 an op, +108 over the run
+  HOT GAINED: supdb::db::Maint::join_seal +0.005 an op, +120 over the run
+  HOT GAINED: supdb::db::Maint::rank_before_publish +0.546 an op, +13,662 over the run
+  HOT GAINED: supdb::db::MemTable::rebuild_index +4.040 an op, +101,000 over the run (declared 3.88 an op)
+  HOT GAINED: supdb::db::Reader::layout_of_seg +0.821 an op, +20,520 over the run
+  HOT GAINED: supdb::db::Reader::make_table_kept_up +0.344 an op, +8,607 over the run
+  HOT GAINED: supdb::db::Readers::walk_pins_at +0.151 an op, +3,785 over the run
+  HOT GAINED: supdb::db::RetireList::sweep_taking +0.016 an op, +407 over the run
+  HOT GAINED: supdb::db::WriterOp::drop +0.006 an op, +147 over the run
+== seal (toggle): total 90,770,177 -> 90,770,225 (+0.00 an op over 100,000)
+  1 functions moved
+     +0.000 an op          +48           1,196 ->          1,244  supdb::db::AlignedWriter::write_buf_with
+  declared gain spent, the base has it: supdb::bytes::store_open 0.001
+  declared gain spent, the base has it: core::ptr::drop_glue (over the engine) 0.00285
+  declared gain spent, the base has it: seal_probe::seal 3.01
+  declared gain spent, the base has it: std::sys::fs::unix::try_statx 0.00449
+  declared gain spent, the base has it: supdb::db::AlignedWriter::hashed_so_far 0.003
+  declared gain spent, the base has it: supdb::db::AlignedWriter::landed 0.0038
+  declared gain spent, the base has it: supdb::db::AlignedWriter::write_buf_with 0.00088
+  declared gain spent, the base has it: supdb::db::AlignedWriter::write_buf_with 0.001
+  declared gain spent, the base has it: supdb::db::SegmentWriter::create 0.0013
+  declared gain spent, the base has it: supdb::db::SegmentWriter::create 0.0015
+  declared gain spent, the base has it: supdb::db::SegmentWriter::create 0.00152
+  declared gain spent, the base has it: supdb::db::SegmentWriter::create_at 0.0141
+  declared gain spent, the base has it: supdb::db::SegmentWriter::finish 0.0012
+  declared gain spent, the base has it: supdb::db::SegmentWriter::finish 0.0015
+  declared gain spent, the base has it: supdb::db::SegmentWriter::finish_unsynced_with 54.8
+  declared gain spent, the base has it: supdb::db::vault::File::sync_all 0.0012
+  declared gain spent, the base has it: supdb::db::vault::File::write_all_at 0.0016
+  declared gain spent, the base has it: supdb::db::vault::make_rw 0.00116
+  46 hot functions ran (27 on no line), 1 of them moved, +0.000 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+  declared gain of 0.001 an op: supdb::db::AlignedWriter::write_buf_with +0.000 an op
+== scan_at (toggle): total 6,226,572 -> 6,226,572 (+0.00 an op over 1,000)
+  0 functions moved
+  2 hot functions ran (0 on no line), 0 of them moved, +0.000 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+== shared_read (toggle): total 8,090,231 -> 7,690,083 (-20.01 an op over 20,000)
+  4 functions moved
+    +31.000 an op     +620,000               0 ->        620,000  supdb::db::Reader::enter_dirty
+    -26.007 an op     -520,148       4,830,162 ->      4,310,014  supdb::db::Reader::read_shared_records
+    -26.000 an op     -520,000         800,000 ->        280,000  supdb::db::Reader::enter
+     +1.000 an op      +20,000       1,420,069 ->      1,440,069  shared_copy::reads
+  6 hot functions ran (3 on no line), 4 of them moved, -20.007 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+  declared gain of 1.01 an op: shared_copy::reads +1.000 an op
+  declared gain of 31.01 an op: supdb::db::Reader::enter_dirty +31.000 an op
+== shared_read_mixed (toggle): total 9,022,489 -> 8,780,928 (-12.08 an op over 20,000)
+  5 functions moved
+    +31.000 an op     +620,000               0 ->        620,000  supdb::db::Reader::enter_dirty
+    -26.000 an op     -520,000         800,000 ->        280,000  supdb::db::Reader::enter
+    -18.079 an op     -361,579       5,380,341 ->      5,018,762  supdb::db::Reader::read_shared_records
+     +1.000 an op      +20,000       1,420,069 ->      1,440,069  shared_copy::reads
+     +0.001 an op          +18         350,426 ->        350,444  __memcmp_avx2_movbe
+  6 hot functions ran (3 on no line), 4 of them moved, -12.079 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+  declared gain of 1.01 an op: shared_copy::reads +1.000 an op
+  declared gain of 31.01 an op: supdb::db::Reader::enter_dirty +31.000 an op
+== shared_update (toggle): total 8,750,228 -> 7,770,080 (-49.01 an op over 20,000)
+  4 functions moved
+    -58.000 an op   -1,160,000       1,160,000 ->              0  supdb::db::ByteArena::chunk
+    +31.000 an op     +620,000               0 ->        620,000  supdb::db::Reader::enter_dirty
+    -26.000 an op     -520,000         800,000 ->        280,000  supdb::db::Reader::enter
+     +3.993 an op      +79,852       5,290,162 ->      5,370,014  supdb::db::Reader::write_shared
+  7 hot functions ran (2 on no line), 4 of them moved, -49.007 an op between them; slack 64 instructions a function over the run, 1 functions held to a bound of their own
+  bound 2.010 an op: supdb::db::Reader::write_shared +3.993 an op
+  declared gain of 31.01 an op: supdb::db::Reader::enter_dirty +31.000 an op
+  HOT GAINED: supdb::db::Reader::write_shared +3.993 an op, +79,852 over the run (its bound 2.010 an op)
+== shared_update_mixed (toggle): total 9,627,784 -> 8,679,523 (-47.41 an op over 20,000)
+  5 functions moved
+    -58.000 an op   -1,160,000       1,160,000 ->              0  supdb::db::ByteArena::chunk
+    +31.000 an op     +620,000               0 ->        620,000  supdb::db::Reader::enter_dirty
+    -26.000 an op     -520,000         800,000 ->        280,000  supdb::db::Reader::enter
+     +5.586 an op     +111,721       5,817,292 ->      5,929,013  supdb::db::Reader::write_shared
+     +0.001 an op          +18         350,426 ->        350,444  __memcmp_avx2_movbe
+  7 hot functions ran (2 on no line), 4 of them moved, -47.414 an op between them; slack 64 instructions a function over the run, 1 functions held to a bound of their own
+  bound 2.010 an op: supdb::db::Reader::write_shared +5.586 an op
+  declared gain of 31.01 an op: supdb::db::Reader::enter_dirty +31.000 an op
+  HOT GAINED: supdb::db::Reader::write_shared +5.586 an op, +111,721 over the run (its bound 2.010 an op)
+== shared_rmw (toggle): total 10,030,250 -> 9,170,108 (-43.01 an op over 20,000)
+  4 functions moved
+    -58.000 an op   -1,160,000       1,160,000 ->              0  supdb::db::ByteArena::chunk
+    +31.000 an op     +620,000               0 ->        620,000  supdb::db::Reader::enter_dirty
+    -26.000 an op     -520,000         800,000 ->        280,000  supdb::db::Reader::enter
+     +9.993 an op     +199,858       5,630,162 ->      5,830,020  supdb::db::Reader::rmw
+  declared gain spent, the base has it: __memcpy_avx_unaligned_erms 22.22
+  declared gain spent, the base has it: supdb::db::Reader::rmw 5
+  8 hot functions ran (3 on no line), 4 of them moved, -43.007 an op between them; slack 64 instructions a function over the run, 1 functions held to a bound of their own
+  bound 6.010 an op: supdb::db::Reader::rmw +9.993 an op
+  declared gain of 31.01 an op: supdb::db::Reader::enter_dirty +31.000 an op
+  HOT GAINED: supdb::db::Reader::rmw +9.993 an op, +199,858 over the run (its bound 6.010 an op)
+== shared_rmw_resized (toggle): total 27,637,719 -> 27,299,695 (-16.90 an op over 20,000)
+  13 functions moved
+    -58.000 an op   -1,160,000       1,160,000 ->              0  supdb::db::ByteArena::chunk
+    +31.000 an op     +620,000               0 ->        620,000  supdb::db::Reader::enter_dirty
+    +30.712 an op     +614,236       7,930,162 ->      8,544,398  supdb::db::Reader::rmw
+    -26.000 an op     -520,000         800,000 ->        280,000  supdb::db::Reader::enter
+     +4.000 an op      +80,000       2,920,000 ->      3,000,000  supdb::db::MemTable::rec_entry
+     +2.129 an op      +42,588       1,478,631 ->      1,521,219  supdb::db::TableLocal::retire
+     -0.910 an op      -18,191       1,790,806 ->      1,772,615  supdb::db::MemTable::chunks_shared
+     +0.094 an op       +1,872               0 ->          1,872  syscall
+     +0.073 an op       +1,462               0 ->          1,462  supdb::db::ByteArena::claim_stride
+     +0.001 an op          +21             357 ->            378  supdb::db::ByteArena::install_shared
+     -0.001 an op          -16       1,082,747 ->      1,082,731  __memcpy_avx_unaligned_erms
+     +0.000 an op           +3              74 ->             77  supdb::db::blocks::alloc_huge
+     +0.000 an op           +1              53 ->             54  supdb::db::blocks::Source::alloc
+  declared gain spent, the base has it: supdb::db::Reader::rmw 34
+  declared gain spent, the base has it: supdb::db::blocks::alloc_huge 0.0038
+  29 hot functions ran (13 on no line), 11 of them moved, -16.994 an op between them; slack 64 instructions a function over the run, 6 functions held to a bound of their own
+  bound 0.540 an op: supdb::db::MemTable::chunks_shared -0.910 an op
+  bound 7.010 an op: supdb::db::Reader::rmw +30.712 an op
+  declared gain of 4.01 an op: supdb::db::MemTable::rec_entry +4.000 an op
+  declared gain of 31.01 an op: supdb::db::Reader::enter_dirty +31.000 an op
+  declared gain of 20.14 an op: supdb::db::Reader::rmw +30.712 an op
+  declared gain of 0.08 an op: supdb::db::TableLocal::retire +2.129 an op
+  one gone, one new: supdb::db::ByteArena::chunk, supdb::db::ByteArena::claim_stride, held to the difference, -57.927 an op
+  HOT GAINED: supdb::db::Reader::rmw +30.712 an op, +614,236 over the run (its bound 7.010 an op) (declared 20.14 an op)
+  HOT GAINED: supdb::db::TableLocal::retire +2.129 an op, +42,588 over the run (declared 0.08 an op)
+== shared_rmw_appended (toggle): total 19,536,719 -> 20,006,405 (+23.48 an op over 20,000)
+  7 functions moved
+    +38.512 an op     +770,232       6,426,419 ->      7,196,651  supdb::db::Reader::rmw
+    +31.000 an op     +620,000               0 ->        620,000  supdb::db::Reader::enter_dirty
+    -26.000 an op     -520,000         800,000 ->        280,000  supdb::db::Reader::enter
+    -21.347 an op     -426,938       1,160,000 ->        733,062  supdb::db::ByteArena::chunk
+     +2.528 an op      +50,556       1,845,294 ->      1,895,850  supdb::db::MemTable::rec_entry
+     -1.311 an op      -26,228         911,393 ->        885,165  supdb::db::MemTable::chunks_shared
+     +0.103 an op       +2,064               0 ->          2,064  supdb::db::ByteArena::claim_stride
+  declared gain spent, the base has it: __memcpy_avx_unaligned_erms 8.18
+  declared gain spent, the base has it: supdb::db::MemTable::chunks_shared 0.0125
+  declared gain spent, the base has it: supdb::db::MemTable::chunks_shared 0.64
+  19 hot functions ran (3 on no line), 7 of them moved, +23.484 an op between them; slack 64 instructions a function over the run, 1 functions held to a bound of their own
+  bound 9.200 an op: supdb::db::Reader::rmw +38.512 an op
+  declared gain of 2.54 an op: supdb::db::MemTable::rec_entry +2.528 an op
+  declared gain of 31.01 an op: supdb::db::Reader::enter_dirty +31.000 an op
+  declared gain of 16.34 an op: supdb::db::Reader::rmw +38.512 an op
+  HOT GAINED: supdb::db::ByteArena::claim_stride +0.103 an op, +2,064 over the run
+  HOT GAINED: supdb::db::Reader::rmw +38.512 an op, +770,232 over the run (its bound 9.200 an op) (declared 16.34 an op)
+== shared_read_scanned (toggle): total 8,150,236 -> 8,109,872 (-2.02 an op over 20,000)
+  4 functions moved
+    +31.000 an op     +620,000               0 ->        620,000  supdb::db::Reader::enter_dirty
+    -26.000 an op     -520,000         800,000 ->        280,000  supdb::db::Reader::enter
+     -8.018 an op     -160,364       4,830,162 ->      4,669,798  supdb::db::Reader::read_shared_records
+     +1.000 an op      +20,000       1,400,074 ->      1,420,074  shared_copy::reads_scanned
+  declared gain spent, the base has it: supdb::db::Reader::leave 5
+  6 hot functions ran (3 on no line), 4 of them moved, -2.018 an op between them; slack 64 instructions a function over the run, 0 functions held to a bound of their own
+  declared gain of 1.01 an op: shared_copy::reads_scanned +1.000 an op
+  declared gain of 1.01 an op: shared_copy::reads_scanned::{closure#0} +0.000 an op
+  declared gain of 31.01 an op: supdb::db::Reader::enter_dirty +31.000 an op
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::Reader::read_all
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::Reader::read_all_in
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::Reader::advise
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::Seg::may_hold_lazy
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::PieceWords::held
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::flatindex::Seed::hash
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::blob::Blob::read_exts_inline
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::index::each_value
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::flatindex::lookup
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::flatindex::parse_record
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::Reader::scan
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::blob::Blob::scan_at
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::blob::Blob::scan_whole
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::blob::Blob::seek
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::flatindex::FlatIndex::search
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::Reader::put
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::mem_hash
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::MemTable::lean_read
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::MemTable::lean_overwrite
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::MemTable::write_shared
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::MemTable::rewrite_in_place
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::MemTable::copy_chain
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::Db::append
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::Db::put
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::Db::op
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::Wal::write
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::Wal::frame
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::BloomFill::
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::block::crc32c_hw
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::db::merge_ranks
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::blob::Blob::values_at
+== hot line under its own name in no probe of this run, inlined into its callers or gone: supdb::blob::Blob::values_at_pieces
+cost: RED
