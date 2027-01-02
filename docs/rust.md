@@ -446,7 +446,8 @@ the store's own thread, such as a damaged segment met by a merge, is answered
 once by the next commit, which commits nothing. Stage its batch again, but not
 under `Atomicity::Write`, where its writes stand and an `append` made again is a
 second value. A `close` that meets one goes on, and answers it once every commit
-is durable. A second one, met by the same step of the close, ends it.
+is durable. A second one, met by the same step of the close, ends it. Where it met
+several its answer tells of each.
 
 ## Readers on other threads
 

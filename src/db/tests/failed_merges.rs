@@ -422,7 +422,7 @@ fn a_close_answers_a_merge_that_fails_past_its_settle() {
         })
         .unwrap();
         // The close from its settle's answer on.
-        let closed = db.close_ended();
+        let closed = db.close_ended(Met::default());
         if damaged {
             let e = closed.expect_err("the merge's failure").to_string();
             assert!(e.contains(&bad), "{e}");
@@ -432,6 +432,70 @@ fn a_close_answers_a_merge_that_fails_past_its_settle() {
             holds(&db, &model, "reopened");
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A close is the last call that can tell of a failure, and tells of each that
+/// waited as it began: the write refused, which is its answer, and the segment
+/// work's beside it, whichever of its steps would have answered that one, and
+/// where none would.
+#[test]
+fn a_close_tells_of_every_failure_that_waited() {
+    for by_write in [false, true] {
+        for publish_in_background in [false, true] {
+            let what = format!("by write {by_write}, a thread {publish_in_background}");
+            let d = scratch("close-tells-both");
+            let o = Options {
+                publish_in_background,
+                ..taking(by_write)
+            };
+            let mut db = Db::create(&d, o).unwrap();
+            db.append(&key(0), b"v");
+            db.append(&vec![b'k'; crate::db::MAX_KEY_LEN + 1], b"v");
+            db.put_segment_work_err("a merge that failed before it");
+            let e = db.close().expect_err("two failures waited");
+            assert_eq!(e.kind(), crate::ErrorKind::Refused, "{what}: {e}");
+            let words = e.to_string();
+            for told in ["a key of", "a merge that failed before it"] {
+                assert_eq!(words.matches(told).count(), 1, "{what}: {words}");
+            }
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// What a close has met is answered whole, each failure once: the one the store
+/// keeps first, or else the one that ended the close, or else the first met, and
+/// every other beside it in the order they were met.
+#[test]
+fn a_closes_answer_is_of_the_failure_that_matters_most() {
+    use std::io::Error;
+    let io = |words: &str| Error::other(words.to_string());
+    let kept = || crate::error::marked(crate::ErrorKind::Kept, io("kept"));
+    assert!(Met::default().answer().is_ok());
+    for (ended, keeps, want) in [
+        (None, false, ["first", "second", "third"]),
+        (Some(1), false, ["second", "first", "third"]),
+        (None, true, ["kept", "first", "second"]),
+        (Some(1), true, ["kept", "first", "second"]),
+    ] {
+        let mut met = Met::default();
+        for (i, words) in ["first", "second", "first"].into_iter().enumerate() {
+            let at = met.add(io(words).into());
+            assert_eq!(at, i % 2, "one told already has its place");
+            if Some(i) == ended {
+                met.ended = Some(at);
+            }
+        }
+        let last = if keeps { kept() } else { io("third") };
+        assert_eq!(met.add(last.into()), 2);
+        let e = met.answer().expect_err("three failures");
+        assert_eq!(e.kind() == crate::ErrorKind::Kept, keeps, "{e}");
+        let words = e.to_string();
+        let at = want.map(|w| words.find(w).unwrap_or(usize::MAX));
+        let in_order = at.windows(2).all(|two| two[0] < two[1]);
+        assert!(at[0] == 0 && in_order, "{words}");
+        assert_eq!(words.matches("a failure that waited").count(), 2, "{words}");
     }
 }
 

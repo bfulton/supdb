@@ -3199,62 +3199,75 @@ impl Db {
     /// a merge is work the next open does again. A failure the store keeps
     /// (`ErrorKind::Kept`), or a second one of the commit, the flush or the
     /// settle, is the answer and ends the close there, and leaves the commits
-    /// as that failure leaves them (`SyncPolicy`): its words tell of the one
-    /// that had waited as well, since no call is left that would.
+    /// as that failure leaves them (`SyncPolicy`). Of several failures, one the
+    /// store keeps is the answer before any other, and its words tell of them
+    /// all, since no call is left that would.
     ///
     /// A handle's read goes on past the close, over the store as it ended.
     /// Its write (`Reader::put`) is refused once the store has closed or
     /// dropped, and from inside the close.
     pub fn close(mut self) -> crate::Result<()> {
-        let mut met = None;
+        let mut met = Met::default();
         if let Err(e) = self.close_inner(&mut met) {
-            // One the store keeps is the first try's answer too
-            // (`close_step`), and is told once.
-            let e = match met.filter(|m| m.to_string() != e.to_string()) {
-                Some(waited) => told_beside(e, &waited),
-                None => e,
-            };
-            return Err(e.into());
+            met.ended = Some(met.add(e));
         }
-        let ended = self.close_ended();
-        match met {
-            Some(e) => Err(e.into()),
-            None => ended,
-        }
+        self.close_ended(met)
     }
 
-    /// The close past its settle: the store dropped, which joins every
-    /// thread of it, and then the failure the segment work left for a call
-    /// after its last one (`Shared::maint_err`), which no call would hear.
-    pub(super) fn close_ended(self) -> crate::Result<()> {
+    /// The close past its settle, or past the failure that ended it: what waits
+    /// for a call still, which a step that ended short of it or went past it
+    /// left there, and then the store dropped, which joins every thread of it,
+    /// and the failure the segment work left for a call after its last one
+    /// (`Shared::maint_err`).
+    pub(super) fn close_ended(mut self, mut met: Met) -> crate::Result<()> {
         let shared = self.shared.clone();
-        drop(self);
-        match shared.take_maint_err() {
-            Some(e) => Err(e.into()),
-            None => Ok(()),
+        let waits = self.pending_err.take().into_iter();
+        for e in waits.chain(shared.take_maint_err()) {
+            met.add(e.into());
         }
+        drop(self);
+        if let Some(e) = shared.take_maint_err() {
+            met.add(e.into());
+        }
+        met.answer()
     }
 
     /// A step of the close, made again once where it fails: a failure that
     /// waited for a commit is the first try's answer, which does nothing past
-    /// it, and is not the second's. The first such failure is `met`'s, the
-    /// close's answer once it is over. One the store keeps is every try's, and
-    /// ends the close, as any the second try meets does.
+    /// it, and is not the second's. Each is `met`'s. One the store keeps is
+    /// every try's, and ends the close, as any the second try meets does; and a
+    /// failure the step met by itself and meets again, of one kind and one code
+    /// of the system's, is told by the second try alone, whose words may name
+    /// another file.
     fn close_step(
         &mut self,
-        met: &mut Option<std::io::Error>,
+        met: &mut Met,
         step: fn(&mut Db) -> crate::Result<()>,
-    ) -> Result<()> {
-        let Err(e) = step(self) else {
+    ) -> crate::Result<()> {
+        let waited = self.failure_waits();
+        let Err(first) = step(self) else {
             return Ok(());
         };
-        met.get_or_insert(e.into());
-        step(self).map_err(std::io::Error::from)
+        // Where one waits still, the first try's is not that one.
+        let own = !waited || self.failure_waits();
+        let of = |e: &crate::Error| (e.kind(), e.raw_os_error());
+        let again = step(self);
+        let met_again = |e: &crate::Error| own && of(e) == of(&first) && of(e).1.is_some();
+        if !again.as_ref().is_err_and(met_again) {
+            met.add(first);
+        }
+        again
     }
 
-    /// The close up to its settle: `met` the first failure answered once that
-    /// it went past (`close_step`), and the answer the one that ended it.
-    pub(super) fn close_inner(&mut self, met: &mut Option<std::io::Error>) -> Result<()> {
+    /// Whether a failure waits for a commit (`pending_err`,
+    /// `Shared::maint_err`).
+    fn failure_waits(&self) -> bool {
+        self.pending_err.is_some() || self.shared.maint_err_waits()
+    }
+
+    /// The close up to its settle: `met` every failure that it went past
+    /// (`close_step`), and the answer the one that ended it.
+    fn close_inner(&mut self, met: &mut Met) -> crate::Result<()> {
         {
             // What is staged first: the tables made past it take no write,
             // the writer's own included.

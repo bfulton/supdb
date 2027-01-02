@@ -471,11 +471,13 @@ fn a_checkpoint_that_was_made_leaves_anothers_failure_to_the_next_commit() {
     let root = scratch("ords-ckpt-told");
     std::fs::create_dir_all(&root).unwrap();
     let (d, c) = (root.join("store"), root.join("copy"));
+    // Before the store is made: it goes on making files beside its commits.
+    let s = cutfs::watch(&[&root]);
     let mut db = Db::create(&d, opts()).unwrap();
     load(&mut db, 0, b"one");
     let (h, why) = (db.reader().unwrap(), "a merge met a damaged segment");
     let posted = std::sync::Arc::new(AtomicBool::new(false));
-    let (once, s) = (posted.clone(), cutfs::watch(&[&root]));
+    let once = posted.clone();
     s.fault(Box::new(move |_, p| {
         let copying = p.to_string_lossy().contains("checkpoint-tmp");
         if copying && !once.swap(true, SeqCst) {

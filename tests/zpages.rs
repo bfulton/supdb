@@ -10205,28 +10205,35 @@ fn a_form_file_in_one_file_whose_sync_fails_serves_nothing() {
 /// A form file's build in flight as the store closes, past its last look at
 /// the cancel, syncs its file once the close lets it go, and that sync's
 /// failure is the close's answer: the segment work joins the build as it
-/// stops, with no call after it to hear.
+/// stops, with no call after it to hear. So it is where a write refused
+/// waited for the close to tell it, which is told beside it.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_close_answers_the_failed_sync_of_a_build_it_joins() {
-    let dir = scratch("close-build-sync");
-    let opts = || forced(|o| o.one_file = true);
-    let mut db = Db::create(&dir, opts()).unwrap();
-    db.hold_zpage_rename(true);
-    let model = ordered_load(&mut db, 3000, 0xC4A6);
-    common::wait_for("the build at its rename", || db.zpage_build_waiting());
-    db.settle().unwrap();
-    db.fail_next_one_sync(true);
-    let closed = db.close();
-    assert!(
-        matches!(&closed, Err(e) if e.kind() == supdb::ErrorKind::Kept),
-        "{closed:?}"
-    );
-    let db = Db::open(&dir, opts()).unwrap();
-    let keys: Vec<Vec<u8>> = model.keys().step_by(53).cloned().collect();
-    check(&db, &model, &keys, "reopened");
-    db.close().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    for refused in [false, true] {
+        let dir = scratch("close-build-sync");
+        let opts = || forced(|o| o.one_file = true);
+        let mut db = Db::create(&dir, opts()).unwrap();
+        db.hold_zpage_rename(true);
+        let model = ordered_load(&mut db, 3000, 0xC4A6);
+        common::wait_for("the build at its rename", || db.zpage_build_waiting());
+        db.settle().unwrap();
+        db.fail_next_one_sync(true);
+        if refused {
+            db.flush().unwrap();
+            db.settle().unwrap();
+            assert!(db.one_sync_fault_pending(), "premise: the build's is next");
+            db.append(&vec![b'k'; supdb::MAX_KEY_LEN + 1], b"v");
+        }
+        let e = db.close().expect_err("a sync failed as the store stopped");
+        assert_eq!(e.kind(), supdb::ErrorKind::Kept, "{e}");
+        assert_eq!(e.to_string().contains("a key of"), refused, "{e}");
+        let db = Db::open(&dir, opts()).unwrap();
+        let keys: Vec<Vec<u8>> = model.keys().step_by(53).cloned().collect();
+        check(&db, &model, &keys, "reopened");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The store's ordered indexes at `dir` written back through descriptors of

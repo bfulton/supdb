@@ -319,6 +319,41 @@ fn told_beside(e: std::io::Error, waited: &std::io::Error) -> std::io::Error {
     }
 }
 
+/// The failures a close has met (`Db::close`), in the order it met them, each
+/// once whatever answered it again: no call is left that would tell of one.
+#[derive(Default)]
+struct Met {
+    all: Vec<crate::Error>,
+    /// Which of them ended the close.
+    ended: Option<usize>,
+}
+
+impl Met {
+    /// `e` met: where it stands among them.
+    fn add(&mut self, e: crate::Error) -> usize {
+        let words = e.to_string();
+        let met = self.all.iter().position(|m| m.to_string() == words);
+        met.unwrap_or_else(|| {
+            self.all.push(e);
+            self.all.len() - 1
+        })
+    }
+
+    /// The close's answer: the failure the store keeps, or else the one that
+    /// ended the close, or else the first, and every other told beside it.
+    fn answer(mut self) -> crate::Result<()> {
+        let kept = |e: &crate::Error| e.kind() == crate::ErrorKind::Kept;
+        let at = self.all.iter().position(kept).or(self.ended);
+        let at = at.unwrap_or(0);
+        if at >= self.all.len() {
+            return Ok(());
+        }
+        let first = self.all.remove(at).into_io();
+        let others = self.all.iter().map(crate::Error::as_io);
+        Err(others.fold(first, told_beside).into())
+    }
+}
+
 /// Options this release does not make a store under
 /// (`ErrorKind::Unsupported`).
 #[cold]

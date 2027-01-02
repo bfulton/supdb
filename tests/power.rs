@@ -3318,19 +3318,31 @@ fn a_write_too_long_stops_no_write_behind_it_over_a_run_to_close() {
 }
 
 /// A close that the full disk ends tells, beside the failure that ended it, of
-/// the write before it that the store did not take: it is the last call that can.
+/// the write before it that the store did not take, and of what the segment
+/// work left to be told, which no step of the close came to: it is the last
+/// call that can.
 #[test]
 fn a_close_that_fails_tells_of_a_write_that_was_not_taken() {
-    let tag = "a close on a full disk";
-    let d = scratch("full-close-tells");
-    let s = cutfs::watch(&[&d]);
-    let (mut db, load, _full) = run_to_close(&d, &s, tag);
-    db.put(&Load::key(load.next, 0), b"v");
-    let e = db.close().expect_err("no room").to_string();
-    let at = e.find(NOT_TAKEN);
-    assert!(at.is_some_and(|at| at > 0), "{tag}: {e}");
-    drop(s);
-    let _ = std::fs::remove_dir_all(&d);
+    for left in [None, Some("a merge that failed before it")] {
+        let tag = format!("a close on a full disk, {left:?}");
+        let d = scratch("full-close-tells");
+        let s = cutfs::watch(&[&d]);
+        let (mut db, load, _full) = run_to_close(&d, &s, &tag);
+        db.put(&Load::key(load.next, 0), b"v");
+        if let Some(why) = left {
+            db.put_segment_work_err(why);
+        }
+        let e = db.close().expect_err("no room");
+        assert_eq!(e.raw_os_error(), Some(libc::ENOSPC), "{tag}: {e}");
+        let e = e.to_string();
+        for told in left.into_iter().chain([NOT_TAKEN]) {
+            let at = e.find(told);
+            assert!(at.is_some_and(|at| at > 0), "{tag}: {e}");
+            assert_eq!(e.matches(told).count(), 1, "{tag}: {e}");
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// A conditional write over a run that waits to be closed
@@ -7473,6 +7485,45 @@ fn a_settle_answers_the_merge_it_waits_for_that_found_no_room() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A close that finds no room for a merge makes it again, under another name,
+/// and tells of the one failure once: no other had waited for it. So where its
+/// flush waits for the merge, and where its settle does.
+#[test]
+fn a_close_on_a_full_disk_tells_of_it_once() {
+    for by_its_flush in [true, false] {
+        let tag = format!("its flush waits for the merge: {by_its_flush}");
+        let d = scratch("full-close-once");
+        let s = cutfs::watch(&[&d]);
+        let (db, told) = if by_its_flush {
+            let mut db = Db::create(&d, common::files(base())).unwrap();
+            s.fault(Box::new(|w, p| {
+                (on_a_merge() && an_output(w, p)).then_some(libc::ENOSPC)
+            }));
+            let told = (0..40).find_map(|c| {
+                write(&mut db, c);
+                db.commit().err()
+            });
+            (db, told)
+        } else {
+            let (db, told, _, _) = refused_for_long(&d, &s, libc::ENOSPC, an_output, true);
+            (db, told)
+        };
+        assert!(told.is_none(), "{tag}: a commit answered {told:?}");
+        let before = s.faults();
+        let e = db.close().expect_err("no room for its merge");
+        let met = s.faults() - before;
+        assert!(
+            met > 1,
+            "{tag}: premise: made again and refused again: {met}"
+        );
+        assert_eq!(e.raw_os_error(), Some(libc::ENOSPC), "{tag}: {e}");
+        let told = e.to_string().matches("os error 28").count();
+        assert_eq!(told, 1, "{tag}: {e}");
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A settle makes again a merge that was put off, though nobody waited for
 /// it and no delete makes its range due, and answers it while there is no
 /// room.
@@ -10198,9 +10249,9 @@ fn a_close_past_a_waiting_failure_keeps_every_commit_at_a_power_cut() {
             let e = db.close().expect_err("the failure is the close's answer");
             if refused {
                 assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}: {e}");
-            } else {
-                assert!(e.to_string().contains(why), "{what}: {e}");
             }
+            let told = e.to_string().matches(why).count();
+            assert_eq!(told, usize::from(merge), "{what}: {e}");
             s.restore(Mode::Drop);
             let db = Db::open(&d, opts.clone()).unwrap();
             let mut want = vec![b"flushed".to_vec(), b"committed".to_vec()];
