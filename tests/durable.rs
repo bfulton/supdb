@@ -22544,14 +22544,16 @@ fn a_drain_after_a_dropped_batch_leaves_an_empty_table() {
             }
         };
         // Where `inside`, all of it as another handle's scan of the store
-        // from before the drops is at its first key.
+        // from before the drops is at its first key: one of a few keys, whose
+        // pin keeps what is replaced, as a longer one's does not
+        // (`Reader::scan`).
         match inside {
             false => tries(&mut db),
             true => {
                 let (held, mut n) = (db.reader().unwrap(), 0);
                 held.scan(
                     b"",
-                    usize::MAX,
+                    want.len(),
                     kv(&mut |_, _| {
                         if n == 0 {
                             tries(&mut db);
