@@ -8708,6 +8708,73 @@ fn an_open_after_a_close_syncs_nothing_of_the_log() {
     assert!(long > 0, "premise: a close left a log longer than a page");
 }
 
+/// A close with a failure waiting for the next commit answers it once its
+/// flush and its settle are over: a write refused for its length, or a
+/// merge's, and the two together. The power cut as it returns takes none of the
+/// commits that answered `Ok`, under every policy, nor a write of a store that
+/// takes each by itself. What was staged beside the refused write is dropped
+/// with it, as the commit that answered it would have dropped it.
+#[test]
+fn a_close_past_a_waiting_failure_keeps_every_commit_at_a_power_cut() {
+    let why = "a merge met a damaged segment";
+    for (name, opts) in [
+        ("always", base()),
+        ("every", every(1000)),
+        ("held", held()),
+        (
+            "unlogged",
+            Options {
+                sync: SyncPolicy::Unlogged,
+                ..base()
+            },
+        ),
+        (
+            "by write",
+            Options {
+                sync: SyncPolicy::Unlogged,
+                atomicity: supdb::Atomicity::Write,
+                ..base()
+            },
+        ),
+    ] {
+        for (refused, merge) in [(true, false), (false, true), (true, true)] {
+            let what = format!("{name}, a write refused: {refused}, a merge's: {merge}");
+            let d = scratch("cut-close-waiting");
+            let s = cutfs::watch(&[&d]);
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            db.append(b"k", b"flushed");
+            db.append(b"z", b"z");
+            db.commit().unwrap();
+            db.flush().unwrap();
+            db.append(b"k", b"committed");
+            db.commit().unwrap();
+            db.append(b"k", b"staged");
+            if merge {
+                db.put_segment_work_err(why);
+            }
+            if refused {
+                db.append(&vec![b'k'; supdb::MAX_KEY_LEN + 1], b"v");
+            }
+            let e = db.close().expect_err("the failure is the close's answer");
+            if refused {
+                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}: {e}");
+            } else {
+                assert!(e.to_string().contains(why), "{what}: {e}");
+            }
+            s.restore(Mode::Drop);
+            let db = Db::open(&d, opts.clone()).unwrap();
+            let mut want = vec![b"flushed".to_vec(), b"committed".to_vec()];
+            if !refused || opts.atomicity == supdb::Atomicity::Write {
+                want.push(b"staged".to_vec());
+            }
+            assert_eq!(read_vec(&db, b"k"), want, "{what}");
+            drop(db);
+            drop(s);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
 /// An open that refuses the log once it has begun to sync it returns with
 /// that sync over: nothing of a refused open runs in the directory.
 #[test]

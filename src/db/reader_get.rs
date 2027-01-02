@@ -3400,9 +3400,13 @@ impl Reader {
     /// order, and how many keys were handed over. A `to` at or below `from`
     /// holds no key.
     ///
-    /// The whole call reads one state of the store, however long it is. It
-    /// keeps what `scan` says, and is long once the keys it has walked make
-    /// it so, the limit saying nothing of where a range ends.
+    /// The whole call reads one state of the store, however long it is, but in
+    /// a store that takes each write by itself ([`Atomicity::Write`]): there it
+    /// reads each key as it was at a moment of its own within the call, the
+    /// moments of two keys in either order, and under [`Isolation::Snapshot`]
+    /// every key at one. It keeps what `scan` says, and is long once the keys
+    /// it has walked make it so, the limit saying nothing of where a range
+    /// ends.
     pub fn scan_range<F: FnMut(&[u8], &[u8])>(
         &self,
         from: &[u8],
@@ -3603,6 +3607,12 @@ impl Reader {
     /// scan's callback does. The cursor copies each value it hands over,
     /// where `scan` lends its callback each value in place: a caller who
     /// can take a scan's values in a callback takes them with no copy.
+    ///
+    /// In a store that takes each write by itself ([`Atomicity::Write`]) the
+    /// live table of that state goes on taking writes while the cursor
+    /// stands, and each key is handed over as it was at a moment of its own, as
+    /// `scan_range` reads it; one made under [`Isolation::Snapshot`] is of one
+    /// moment there too.
     ///
     /// A cursor left standing keeps in memory and on disk what it reads, as
     /// a snapshot does (`snapshot`), the store's replacements of it beside
@@ -4649,7 +4659,7 @@ impl Reader {
             moved = true;
         }
         let mem = &st.mem;
-        let n = mem.log_end(self.log_bound.get());
+        let n = mem.log_end(self.log_bound.get(), || self.live_left_out());
         let seen = self.fs().log_seen.get();
         if seen == n {
             debug_assert!(

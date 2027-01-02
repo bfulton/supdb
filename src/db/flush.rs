@@ -20,6 +20,24 @@ fn piece_room(share: u64, keys: u64) -> u64 {
 /// the index had.
 pub(super) const OWN_PUTS_SEALS: usize = 4;
 
+/// Why the table a `sync` handed to a seal has no fresh one in its place
+/// (`Db::take_fresh_mem`).
+pub(super) enum NotFresh {
+    /// A failure the wait for it met: one the store keeps, or the segment
+    /// work's, which is answered once.
+    Met(std::io::Error),
+    /// The fresh table's memory, refused.
+    Refused(std::io::Error),
+}
+
+impl From<NotFresh> for std::io::Error {
+    fn from(e: NotFresh) -> std::io::Error {
+        match e {
+            NotFresh::Met(e) | NotFresh::Refused(e) => e,
+        }
+    }
+}
+
 /// `cut_ranges` over a seal's table: `mem` in `order`, or `stream`, the
 /// copy of it the seal writes from. A function of its own, handed what the
 /// seal's walk of the keys reads: a closure over it in the seal's body kept
@@ -131,15 +149,8 @@ impl Db {
     /// (`unfreeze`), no seal handed for it.
     pub(super) fn seal_live(&mut self, force: bool) -> Result<()> {
         let _op = self.op();
-        if let Some(e) = self.pending_err.take() {
-            return Err(self.refuse_commit(e));
-        }
-        // The segment work's answer, as a commit looks for it
-        // (`Db::commit`): a seal commits what is staged, and behind a
-        // failure nobody has heard it logged the batch and marked it
-        // before its wait for the landing answered the failure.
-        if let Some(e) = self.shared.take_maint_err() {
-            return Err(self.refuse_for_maint(e));
+        if self.pending_err.is_some() || self.shared.maint_err_waits() {
+            self.seal_answers()?;
         }
         // And the stop's flag, which is raised before its answer is left
         // (`Shared::wedge`), as a `sync` and a `flush` read it
@@ -271,6 +282,53 @@ impl Db {
             self.unframed_to = self.wal.seq;
         }
         self.seal_table(frozen, self.wal.seq)
+    }
+
+    /// Whether the writer's seals, and its waits for a landing, go past a
+    /// failure that waits for a commit (`pending_err`, `Shared::maint_err`):
+    /// in a store that takes each write by itself (`Atomicity::Write`), where
+    /// nothing is staged that the failure would drop. The write a seal is for
+    /// stands or fails by itself there, and the failure stays where it waits.
+    /// One the store keeps is every call's answer, the writer's (`Db::lost`)
+    /// and the segment work's (`Shared::wedge`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn goes_past(&self) -> bool {
+        self.opts.atomicity == Atomicity::Write
+            && self.lost.is_none()
+            && !self.shared.seal_wedged.load(AtomicOrdering::Acquire)
+    }
+
+    /// What a seal answers before it takes anything: a failure that waits,
+    /// as a commit answers it. The segment work's is looked for as a commit
+    /// looks for it (`Db::commit`): a seal commits what is staged, and behind
+    /// a failure nobody has heard it logged the batch and marked it before its
+    /// wait for the landing answered the failure.
+    #[cold]
+    #[inline(never)]
+    fn seal_answers(&mut self) -> Result<()> {
+        if self.goes_past() {
+            return Ok(());
+        }
+        if let Some(e) = self.pending_err.take() {
+            return Err(self.refuse_commit(e));
+        }
+        match self.shared.take_maint_err() {
+            Some(e) => Err(self.refuse_for_maint(e)),
+            None => Ok(()),
+        }
+    }
+
+    /// The segment work's failure a wait for a landing met, where the wait
+    /// answers it (`goes_past`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn wait_answers(&mut self) -> Option<std::io::Error> {
+        if self.goes_past() {
+            return None;
+        }
+        let e = self.shared.take_maint_err()?;
+        Some(self.heard(e))
     }
 
     /// Whether a handle alive has written since the store last found the
@@ -1508,7 +1566,9 @@ impl Db {
     /// file synced, whichever table is live; the memtable left where it
     /// is. What a caller wants when it has stopped writing for now and will
     /// read the tail out of memory; `flush` is the other answer, and the
-    /// difference was priced at 11% of a canonical load window.
+    /// difference was priced at 11% of a canonical load window. Under
+    /// `SyncPolicy::Unlogged`, where no log holds a commit, this is a
+    /// `flush`.
     ///
     /// An `Ok` is durability for every commit before it, and for whatever
     /// the open replayed from the log: the commits of an ordered run in the
@@ -1651,13 +1711,14 @@ impl Db {
     /// Nothing writes into the handed table between the hand-off and this,
     /// so the writer's own caches, keyed to the live table's slots, stay
     /// right until the publish here resets them as a freeze's does.
-    pub(super) fn take_fresh_mem(&mut self) -> Result<()> {
+    pub(super) fn take_fresh_mem(&mut self) -> std::result::Result<(), NotFresh> {
         let Some(handed) = self.mem_handed.clone() else {
             return Ok(());
         };
         if matches!(self.maint, MaintHome::Here(_)) {
             // Inline, nothing lands without the writer.
-            self.with_maint(|m| m.join_seal(false))?;
+            self.with_maint(|m| m.join_seal(false))
+                .map_err(NotFresh::Met)?;
         }
         let t = std::time::Instant::now();
         let mut waited = false;
@@ -1689,14 +1750,14 @@ impl Db {
             // there is room as any table is, so the writes after it go to
             // the log as every commit's after the failure does.
             if let Some(e) = self.shared.take_maint_err() {
-                return Err(self.heard(e));
+                return Err(NotFresh::Met(self.heard(e)));
             }
             let wedged = self.shared.seal_wedged.load(AtomicOrdering::Acquire);
             if wedged && !room {
-                return Err(self.keep_wedged());
+                return Err(NotFresh::Met(self.keep_wedged()));
             }
             if room {
-                if self.freeze_table(&handed)? {
+                if self.freeze_table(&handed).map_err(NotFresh::Refused)? {
                     SealCounts::add(&self.shared.seal_counts.tail_by_writer, 1);
                     break;
                 }
@@ -2889,8 +2950,9 @@ impl Db {
 
     /// A handle that writes: `reader`'s, counted among the handles that
     /// write from here and not from its first write (`Reader::put`,
-    /// `append`, `delete`, `rmw`). Refused where no handle may write, which
-    /// is every store the documented options open (`Reader::put`).
+    /// `append`, `delete`, `rmw`). For a store opened with
+    /// [`Atomicity::Write`], and refused (`ErrorKind::Refused`) in any other,
+    /// where no handle may write.
     ///
     /// The claim commits, as `commit` does, what the writer has staged.
     /// In a store that shares on demand that commit finds the handle and
@@ -2898,7 +2960,8 @@ impl Db {
     /// handle's first write
     /// lands, where a handle from `reader` has its first write answered
     /// `false` until the writer's next commit, and what installing a
-    /// table costs is paid here, where a thread is given its handle, and
+    /// table costs, its memory with it (`Options::shared_table_bytes`), is
+    /// paid here, where a thread is given its handle, and
     /// not inside its first operation.
     pub fn writer(&mut self) -> crate::Result<Reader> {
         let r = self.reader()?;

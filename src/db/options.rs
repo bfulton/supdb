@@ -255,7 +255,8 @@ pub struct Options {
     /// is sealed once its blocks reach the top its room gives it
     /// (`Options::room_top`), with `SEAL_CAP_FLOOR` of records in it or
     /// more. Whatever is asked, a table is full with a gibibyte of records, a
-    /// quarter of what one segment's may take.
+    /// quarter of what one segment's may take; but the one a handle's writes go
+    /// to, under `Atomicity::Write`, is as large as `shared_table_bytes` asks.
     pub seal_bytes: usize,
     /// The share of the store's bytes the memtable may reach
     /// before a commit seals, as a cap on `seal_threshold` rather than a
@@ -1826,7 +1827,8 @@ pub struct Options {
     /// the arm.
     #[doc(hidden)]
     pub held_bursts_lend: bool,
-    /// Under the held log (`SyncPolicy::Explicit`), a run of ordered ingest
+    /// Under the held log (`SyncPolicy::Explicit`), and under no log
+    /// (`SyncPolicy::Unlogged`), a run of ordered ingest
     /// writes its file in whole pieces of `HELD_RUN_PIECE`: a commit's
     /// records stay in the run's table until their piece is whole, as its
     /// frames would stay in the log, and what is left of a piece goes to the
@@ -2118,43 +2120,61 @@ pub struct Options {
     /// handle that writes is refused.
     #[doc(hidden)]
     pub shared_writers: bool,
-    /// Under `Atomicity::Write`, the bytes of values the live table takes
-    /// before it is full and is written out as a segment. Zero, the default,
-    /// takes what `seal_bytes` comes to in a store of its size.
+    /// Under `Atomicity::Write`, the bytes of keys and values, with some fifty
+    /// beside each key, the live table takes before it is full and is written
+    /// out as a segment. Zero, the default, takes what `seal_bytes` comes to in
+    /// a store of its size. Each handle claims its part ahead of its writes, as
+    /// many bytes again as it has claimed and 64 KiB at the most, so a table
+    /// that many handles each write a little of may be full with about half of
+    /// it used.
     ///
     /// A value put over one of the same length is written where that one
     /// stands while its key is in the table, and takes no more room. A key
     /// whose table was written out is looked for in the table and then in the
     /// segments, and its next value is written anew. So a program that writes
     /// the same keys over and over is faster with a table that holds them all,
-    /// and pays for it in memory: these bytes as they are written, and an
-    /// index of a sixteenth to a half of them, taken as the table is made.
+    /// and pays for it in memory. A table made for handles that ask to write
+    /// takes that memory whole as it is made, by the first `Db::writer` or the
+    /// commit that makes it, and before anything is written: these bytes, an
+    /// index of a sixteenth to a half of them (`shared_index_slots`), and the
+    /// entries of its keys, three eighths of them at the most, in blocks of a
+    /// few mebibytes. One that follows a table the handles filled takes its
+    /// index so and the rest as it is written, and so does one made for the
+    /// `Db`'s own puts.
+    ///
     /// Under a bound on memory a table is written out sooner, once it has the
-    /// room the bound leaves it, as `seal_bytes` says; and by a `sync` or a
-    /// `flush`, whatever it holds.
+    /// room the bound leaves it, as `seal_bytes` says; and where that room does
+    /// not hold it whole, no more than half the room is taken before a write
+    /// needs it. A `sync` or a `flush` writes the table out, whatever it holds.
     ///
     /// It is the size of the table a handle's writes go to, and the `Db`'s puts.
     /// What the `Db` appends, or puts above every key of the store, as a load
     /// does, goes to one that `seal_bytes` fills, until a write of the other
     /// kind. The first table the `Db`'s own puts ask for, and one after the
     /// scans of a store no handle writes had the table before it written out,
-    /// has an index for four times what `seal_bytes` comes to, and is written
-    /// out once that is full.
+    /// has an index for no more than four times what `seal_bytes` comes to,
+    /// and where this asks for more is written out once that is full.
     /// No more than 4,294,967,294, since the table's records are named by
     /// thirty-two-bit offsets.
     pub shared_table_bytes: usize,
     /// Under `Atomicity::Write`, the slots of the index of the table that
     /// `shared_table_bytes` sizes, eight bytes each and rounded up to a power of
     /// two. Zero, the default, takes two for each record that table holds, at the
-    /// mean size of the store's own.
+    /// mean size of the store's own, held between 64 and 256 bytes: at 64 in a
+    /// store with none.
     ///
     /// A table whose keys pass half its slots is written out as one whose bytes
     /// are full is. So a program that knows how many keys it writes over and over
     /// gives it three slots a key or more, and a put or a read of one of them then
-    /// looks at fewer slots. The index is zeroed whole as the table is made, by
-    /// the write that asks for the table. Under a bound on memory it is no larger
-    /// than one for the records that half of the room the bound leaves the table
-    /// would hold, whatever is asked for here.
+    /// looks at fewer slots. The index is zeroed whole as the table is made.
+    /// Under a bound on memory it is no larger than one for the records that half
+    /// of the room the bound leaves the table would hold, whatever is asked for
+    /// here.
+    ///
+    /// Beside its index a table keeps an entry of 24 bytes for each key. One
+    /// made for handles that ask to write has them from the start, for half of
+    /// its slots, but for no more keys than its bytes hold at 64 each; any other
+    /// has them made as its keys come.
     pub shared_index_slots: usize,
     /// Whether a shared table's index keeps two bits a slot beside its
     /// slots, a mark by each key's hash, and a read asks the mark before it
@@ -2767,8 +2787,13 @@ pub struct Options {
     /// holds for its log, and the size of the one write that then stands
     /// in for a write a commit. The frames a durable segment has covered
     /// are dropped first and never written, so a store whose seals keep
-    /// up with its writes reaches the cap in a burst alone. Nothing under
-    /// the other policies.
+    /// up with its writes reaches the cap in a burst alone.
+    ///
+    /// There and under `SyncPolicy::Unlogged`, the most bytes of a run of
+    /// ordered ingest that its commits leave waiting for the thread that
+    /// writes its file, two mebibytes at a time; a commit past them waits for
+    /// that thread. At less than four mebibytes, and on one processor, each
+    /// commit writes its own. Nothing under the other policies.
     pub wal_hold_bytes: usize,
     /// How many of the controller's builds ahead run at once
     /// (`zpages_land_pct`): the second in a slot of its own beside the

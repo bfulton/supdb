@@ -226,10 +226,11 @@ pub enum SyncPolicy {
     /// A process's death, like a machine's, and a store dropped without its
     /// `close`, take the commits since the last of those but for what the
     /// store sealed of its own accord meanwhile: what reopens is a prefix of
-    /// what was committed, each commit whole. `Options::wal_hold_bytes` bounds
-    /// nothing here, for nothing is held for a log; what is not yet durable
-    /// stands in the live table, whose size the seal's threshold bounds
-    /// (`Options::seal_bytes`).
+    /// what was committed, each commit whole. Nothing is held for a log; what
+    /// is not yet durable stands in the live table, whose size the seal's
+    /// threshold bounds (`Options::seal_bytes`). A run of ordered ingest writes
+    /// its file as it does under `Explicit`, `Options::wal_hold_bytes` of what
+    /// it committed waiting for that at the most.
     ///
     /// Choose it over `Explicit` where syncs are rare, or never made: a `sync`
     /// here writes segments, where that one writes a log. It is the one policy
@@ -258,9 +259,19 @@ pub enum Atomicity {
     /// Nothing is staged. A commit shows nothing that was not seen, and is
     /// upkeep: it makes room where the live table is full, for the handles
     /// that write too, so a store whose handles write is committed to now and
-    /// then by whoever holds the `Db`. `Db::rollback` drops nothing, a commit
-    /// that answers `Err` drops no write the store took, and a `Txn` applies
-    /// its writes one by one.
+    /// then by whoever holds the `Db`. `Db::rollback` drops nothing, and a
+    /// `Txn` applies its writes one by one.
+    ///
+    /// Each write stands or fails by itself. A conditional write and a handle's
+    /// answer for their own: an `Err` is of a write not made. A `put`, an
+    /// `append` or a `delete` of the `Db`'s answers nothing, and where the
+    /// store did not take one, a key or a value past its limits or its memory
+    /// refused, the next `commit`, `rollback`, `sync`, `flush` or `close` says
+    /// so, once, of the first of them. Any other `Err` of those is of the
+    /// store's work behind the writes. Neither drops a write the store took,
+    /// and while either waits to be answered the writes after it are made.
+    /// Behind a failure the store keeps (`ErrorKind::Kept`) nothing more is
+    /// promised until it is reopened.
     ///
     /// A read sees each key as it was at one moment, and a scan sees each key
     /// so, at moments of its own. A snapshot is of one moment

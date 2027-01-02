@@ -4076,7 +4076,7 @@ impl Shared {
                 if spins == 64 {
                     waits();
                 }
-                std::thread::yield_now();
+                give_turn();
             }
         }
     }
@@ -4470,6 +4470,12 @@ impl Shared {
     pub(super) fn put_off(&self, code: i32) {
         self.merges_put_off.fetch_add(1, AtomicOrdering::Relaxed);
         self.merge_put_off_for.store(code, AtomicOrdering::Relaxed);
+    }
+
+    /// Whether an error of the segment work's waits (`take_maint_err`).
+    #[inline(always)]
+    pub(super) fn maint_err_waits(&self) -> bool {
+        !self.maint_err.load(AtomicOrdering::Acquire).is_null()
     }
 
     /// The segment work's error, if one is waiting.

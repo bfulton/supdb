@@ -9208,21 +9208,22 @@ fn a_maps_reader_or_a_backtrace_in_the_library_fails() {
 }
 
 // The shared table's sequence lock (`release/findings/unsafe.md` at `07dec03b`, US-1):
-// the four places a value is copied beside the writers that overwrite it
-// in place copy it by relaxed atomics, the readers' two by atomic loads
+// the five places a value is copied beside the writers that overwrite it
+// in place copy it by relaxed atomics, the readers' three by atomic loads
 // and the writers' two by atomic stores, each through the function that
 // does so. A plain copy at any of them races the other side's accesses,
 // which the memory model makes undefined however the lock's fences order
 // them, and passes every test: a torn copy is thrown away. So each body is
 // held here to naming its atomic copy and no plain one. The `tsan` group
-// reports a plain copy at each of the four, and runs on main alone: this is
+// reports a plain copy at each of them, and runs on main alone: this is
 // what a request has.
 
 /// Each site, the scope the lexer keys it by in `src/db.rs`, and the
 /// atomic copy it makes.
 const RACY_SITES: &[(&str, &str)] = &[
     ("MemTable::lean_read", "racy_copy_out"),
-    ("MemTable::copy_chain", "copy_racy_into"),
+    ("MemTable::lean_read_again", "racy_copy_out"),
+    ("MemTable::chain_copied", "copy_racy_into"),
     ("MemTable::lean_overwrite", "racy_copy_in"),
     ("MemTable::rewrite_at", "overwrite_racy"),
 ];
@@ -9293,8 +9294,7 @@ const SB_RELEASE_SITES: &[&str] = &[
     "Readers::bump",
     "Readers::close_holding",
     "Readers::reopen_at",
-    "Readers::pin_ahead",
-    "Readers::pin_past",
+    "Readers::pin_over",
     "Readers::move_up_at",
 ];
 
@@ -9454,6 +9454,11 @@ fn a_plain_copy_at_a_sequence_locks_site_fails() {
             "MemTable::lean_read",
         ),
         (
+            "unsafe { racy_copy_out(src, to, len) }",
+            "unsafe { std::ptr::copy_nonoverlapping(src, to, len) }",
+            "MemTable::lean_read_again",
+        ),
+        (
             "unsafe { racy_copy_in(value.as_ptr(), at as *mut u8, len) }",
             "unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), at as *mut u8, len) }",
             "MemTable::lean_overwrite",
@@ -9461,7 +9466,7 @@ fn a_plain_copy_at_a_sequence_locks_site_fails() {
         (
             "c.copy_racy_into(&mut out.bytes);",
             "out.bytes.extend_from_slice(c.value());",
-            "MemTable::copy_chain",
+            "MemTable::chain_copied",
         ),
         (
             "self.vals.overwrite_racy(head as usize, value);",

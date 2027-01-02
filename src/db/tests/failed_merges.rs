@@ -289,6 +289,106 @@ fn a_store_of_no_partitions_over_a_damaged_piece_goes_on_committing() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// `opts` in a store that takes each write by itself, or in one that commits
+/// batches.
+fn taking(by_write: bool) -> Options {
+    match by_write {
+        true => Options {
+            sync: SyncPolicy::Unlogged,
+            atomicity: Atomicity::Write,
+            ..opts()
+        },
+        false => opts(),
+    }
+}
+
+/// A seal that cannot make its segment durable stops the seals, in a store that
+/// takes each write by itself as in one that commits batches: the next seal
+/// answers it, and every one after, and none of them freezes a table.
+#[test]
+fn a_seal_behind_one_that_failed_answers_the_kept_failure() {
+    for by_write in [true, false] {
+        let d = scratch(&format!("seal-kept-{by_write}"));
+        let mut db = Db::create(&d, taking(by_write)).unwrap();
+        db.append(&key(0), b"v");
+        db.fail_next_seal_sync();
+        db.seal().unwrap();
+        for i in 1..4 {
+            db.append(&key(i), b"v");
+            db.seal().expect_err("the failure is kept");
+            let _op = db.op();
+            assert_eq!(db.frozen().len(), 1, "by write: {by_write}, seal {i}");
+        }
+        assert!(db.lost.is_some(), "premise: kept");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A seal in a store that takes each write by itself, its segment work on the
+/// writer's thread, goes past what the landing it waits for tells of a damaged
+/// piece: the failure is the next commit's answer, every write stands, and the
+/// seal after it is made. One that commits batches answers the seal with it, as
+/// its commit does.
+#[test]
+fn a_seal_that_waits_for_a_landing_over_a_damaged_piece_is_made_where_writes_stand() {
+    for by_write in [true, false] {
+        let d = scratch(&format!("landing-told-{by_write}"));
+        let mut model = Model::new();
+        let laying = Options {
+            l0_trigger: 100,
+            ..taking(by_write)
+        };
+        let mut db = Db::create(&d, laying).unwrap();
+        for round in 0..2 {
+            write(&mut db, &mut model, 0..600, round);
+            landed(&mut db);
+        }
+        assert_eq!(db.levels(), (0, 2), "premise: two pieces");
+        let bad = live(&db).pop().unwrap();
+        drop(db);
+        damage(&d, &bad);
+        let mut db = Db::open(&d, taking(by_write)).unwrap();
+        db.scan(b"", 1, |_, _| ()).unwrap();
+        db.with_maint(|m| {
+            // Joined here, and landed by no second look of the plan's.
+            hold_starts(m, true);
+            m.idle_plan();
+            hold_starts(m, false);
+            while !m.compacting.is_empty() {
+                m.join_merge(0)?;
+            }
+            Ok(())
+        })
+        .expect_err("the merge's failure");
+        // Each seal waits for the landing of the one before.
+        let (mut told, mut after) = (0, Model::new());
+        for i in 0..4 {
+            db.append(&key(9000 + i), b"after");
+            after.insert(key(9000 + i), vec![b"after".to_vec()]);
+            match db.seal() {
+                // One with no seal before it in flight waits for none.
+                Ok(()) => {}
+                Err(e) => {
+                    assert!(!by_write, "seal {i}: {e}");
+                    assert!(e.to_string().contains(&bad), "seal {i}: {e}");
+                    told += 1;
+                }
+            }
+        }
+        if by_write {
+            assert!(db.shared.maint_err_waits(), "premise: a landing told");
+            let e = db.commit().expect_err("the failure is a commit's");
+            assert!(e.to_string().contains(&bad), "{e}");
+            told += 1;
+            holds(&db, &after, "written past the failure");
+        }
+        assert!(told > 0, "premise: a landing told");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A merge in flight past the close's settle, which the segment work joins
 /// as it stops, that fails is the close's answer: no call comes after it.
 /// Every commit stays, and one that ends whole is no answer.

@@ -34,7 +34,9 @@ thread_local! {
     pub(super) static AFTER_PUBLISH: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
         const { std::cell::RefCell::new(None) };
     /// A test's turn, once, right before a snapshot this thread takes
-    /// loads its state (`Reader::snapshot`).
+    /// loads its state (`Reader::snapshot`), or, in one taken inside an
+    /// operation, right after its first look at the store's
+    /// (`Reader::move_to`).
     pub(super) static BEFORE_LOAD: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -1298,20 +1300,23 @@ impl Reader {
         if self.moved.get().is_none() && self.upto.get() != u64::MAX {
             rd.reopen_at(self.own());
         }
-        let pin = rd.pin_ahead();
-        let p = self.shared.state.load(AtomicOrdering::Acquire);
-        self.moved_pin
-            .set((isolation == Isolation::Snapshot).then(|| rd.pin_past(pin)));
         let held = self.held_as(isolation);
-        let (p, (log, len, wm)) = match held {
-            Isolation::Dirty => self.dirty_at(),
-            // SAFETY: inside an operation of this handle's its slot is pinned
-            // from the operation's start, or from the snapshot it began
-            // under, before this state was published: not freed under this
-            // handle.
-            Isolation::Latest => (p, unsafe { &*p }.mem.committed_at()),
-            Isolation::Snapshot => self.snapshot_at(p),
-        };
+        let ((p, (log, len, wm)), pin) = rd.pin_over(|| {
+            let p = self.shared.state.load(AtomicOrdering::Acquire);
+            #[cfg(test)]
+            before_snapshots_load();
+            match held {
+                Isolation::Dirty => self.dirty_at(),
+                // SAFETY: inside an operation of this handle's its slot is
+                // pinned from the operation's start, or from the snapshot it
+                // began under, before this state was published: not freed
+                // under this handle.
+                Isolation::Latest => (p, unsafe { &*p }.mem.committed_at()),
+                Isolation::Snapshot => self.snapshot_at(p),
+            }
+        });
+        self.moved_pin
+            .set((isolation == Isolation::Snapshot).then_some(pin));
         self.moved.set(Some(View {
             isolation: held,
             held: p,
@@ -1714,6 +1719,13 @@ impl Reader {
     /// inside goes on as it began, and until it ends the handle keeps what
     /// the operation walks and what was made since beside the snapshot;
     /// from there the snapshot alone.
+    ///
+    /// In a store that takes each write by itself ([`Atomicity::Write`]) the
+    /// snapshot is of every write that had returned when it was taken and of
+    /// none begun after. The table the handles write is closed for it where
+    /// anything was written to it, which costs the store a seal of that table,
+    /// and a handle's write is answered `Ok(false)` from there until the
+    /// writer's next `commit`.
     pub fn snapshot(&self) {
         let Some(slot) = self.slot else { return };
         if self.isolation_now() == Isolation::Snapshot {

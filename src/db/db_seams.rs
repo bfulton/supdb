@@ -933,7 +933,8 @@ impl Db {
     pub(super) fn land_seal(&mut self) -> Result<()> {
         let draining = self.draining;
         if matches!(self.maint, MaintHome::Here(_)) {
-            return self.with_maint(|m| m.join_seal(draining));
+            let joined = self.with_maint(|m| m.join_seal(draining));
+            return joined.or_else(|e| self.joined_past(e));
         }
         let t = std::time::Instant::now();
         let mut waited = false;
@@ -968,8 +969,10 @@ impl Db {
             };
             by_pieces |= short == Short::Pieces;
             by_bytes |= short == Short::Bytes;
-            if let Some(e) = self.shared.take_maint_err() {
-                return Err(self.heard(e));
+            if self.shared.maint_err_waits() {
+                if let Some(e) = self.wait_answers() {
+                    return Err(e);
+                }
             }
             if self.shared.seal_wedged.load(AtomicOrdering::Acquire) {
                 return Err(self.keep_wedged());
@@ -986,8 +989,10 @@ impl Db {
         drop(waiting);
         drop(live);
         self.seal_handed = Some(std::time::Instant::now());
-        if let Some(e) = self.shared.take_maint_err() {
-            return Err(self.heard(e));
+        if self.shared.maint_err_waits() {
+            if let Some(e) = self.wait_answers() {
+                return Err(e);
+            }
         }
         if waited {
             let c = &self.shared.seal_counts;
@@ -1010,6 +1015,20 @@ impl Db {
             }
         }
         self.rehold();
+        Ok(())
+    }
+
+    /// `land_seal` inline where the join met a failure, `e`. What a landing
+    /// decides stops no seal (`Maint::join_seal`), so there is room, and in a
+    /// store that goes past such a failure (`goes_past`) it waits for the
+    /// next commit.
+    #[cold]
+    #[inline(never)]
+    fn joined_past(&mut self, e: std::io::Error) -> Result<()> {
+        if !self.goes_past() {
+            return Err(e);
+        }
+        self.shared.put_maint_err(e);
         Ok(())
     }
 
@@ -3160,19 +3179,27 @@ impl Db {
     /// it gives pages back, another thread's `malloc` or `free` may wait.
     ///
     /// Close is the store's last call, and answers what a call after it
-    /// would have: a failure of the segment work's, a merge's or a kept one
-    /// (`ErrorKind::Kept`), met before the flush and the settle or after
-    /// them, while that work stops. An error from the flush or the settle
-    /// leaves the commits as that failure leaves them (`SyncPolicy`); past
-    /// them every commit is durable whatever close answers, and what failed
-    /// is work the next open does again.
+    /// would have: a failure that waited for the next commit, a write
+    /// refused or the segment work's, or one that work meets while it stops.
+    /// Such a failure ends nothing: the flush and the settle go on past it,
+    /// and behind them every commit is durable whatever close answers.
+    /// Writes staged and not committed are committed here, or dropped with a
+    /// refused write of their batch as a commit drops them, and what failed of
+    /// a merge is work the next open does again. A failure the store keeps
+    /// (`ErrorKind::Kept`), or a second one of the flush or the settle, ends
+    /// the close there, and leaves the commits as that failure leaves them
+    /// (`SyncPolicy`).
     ///
     /// A handle's read goes on past the close, over the store as it ended.
     /// Its write (`Reader::put`) is refused once the store has closed or
     /// dropped, and from inside the close.
     pub fn close(mut self) -> crate::Result<()> {
-        self.close_inner()?;
-        self.close_ended()
+        let met = self.close_inner()?;
+        let ended = self.close_ended();
+        match met {
+            Some(e) => Err(e.into()),
+            None => ended,
+        }
     }
 
     /// The close past its settle: the store dropped, which joins every
@@ -3187,24 +3214,44 @@ impl Db {
         }
     }
 
-    pub(super) fn close_inner(&mut self) -> Result<()> {
+    /// A step of the close, made again once where it fails: a failure that
+    /// waited for a commit is the first try's answer, which does nothing past
+    /// it, and is not the second's. The first such failure is `met`'s, the
+    /// close's answer once it is over. One the store keeps is every try's, and
+    /// ends the close, as any the second try meets does.
+    fn close_step(
+        &mut self,
+        met: &mut Option<std::io::Error>,
+        step: fn(&mut Db) -> crate::Result<()>,
+    ) -> Result<()> {
+        let Err(e) = step(self) else {
+            return Ok(());
+        };
+        met.get_or_insert(e.into());
+        step(self).map_err(std::io::Error::from)
+    }
+
+    /// The close up to its settle, and the first failure answered once that
+    /// it went past (`close_step`).
+    pub(super) fn close_inner(&mut self) -> Result<Option<std::io::Error>> {
+        let mut met = None;
         {
             // What is staged first: the tables made past it take no write,
             // the writer's own included.
             let _op = self.op();
-            self.commit_staged()?;
+            self.close_step(&mut met, |db| Ok(db.commit_staged()?))?;
             // The live table closed, the flush freezes it whatever it holds
             // (`seal_live`), and the freeze waits out the handles' writes in
             // flight: what one answered is in what the flush seals.
             self.end_writes();
         }
-        self.flush()?;
+        self.close_step(&mut met, Db::flush)?;
         // A flush is answered before the slot's fdatasync and the WAL's
         // retirement, which follow on the segment work's thread and are
         // what offers the spare (`Maint::retire_covered`): wait for them,
         // or the spare is offered after it was taken here and outlives
         // the close.
-        self.settle_work()?;
+        self.close_step(&mut met, Db::settle_work)?;
         // Nothing will rotate into a spare again.
         if let Some(spare) = self.shared.take_spare() {
             let _ = vault::remove_file(spare);
@@ -3217,7 +3264,7 @@ impl Db {
         self.shared
             .spare_run_off
             .store(true, AtomicOrdering::Release);
-        Ok(())
+        Ok(met)
     }
 }
 

@@ -16,7 +16,8 @@ use super::*;
 ///
 /// In a store that takes each write by itself (`Atomicity::Write`) `commit`
 /// applies the writes one by one: a read may see some of them, and a crash or a
-/// commit that fails may keep some (`Db::begin`).
+/// commit that fails may keep some (`Db::begin`). The transaction's own reads
+/// see what handles have written since `begin` there.
 ///
 /// The plain `append` + `commit` path stays for callers that do not need
 /// rollback; it is atomic too, by the same commit frame.

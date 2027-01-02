@@ -2,8 +2,9 @@
 //! refused with memory free (`vm.max_map_count`, `RLIMIT_AS`, the
 //! overcommit policy), or an allocator's null -- is an error and never a
 //! panic: the writer's batch is refused whole by its commit, a handle's
-//! write answers it, and the store reads before and after a reopen as it
-//! did before the batch. Each site is met through the store's own refusal
+//! write answers it and so does a conditional write of the writer's, and the
+//! store reads before and after a reopen as it did before the batch, or the
+//! write. Each site is met through the store's own refusal
 //! (`Db::refuse_blocks`), so no other store of the binary meets it; each
 //! test holds the refusal to having fired (`Db::blocks_refused`) before it
 //! reads a verdict.
@@ -574,12 +575,13 @@ fn a_refused_shared_write(tag: &str, site: BlockSite) {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A block refused to a shared live table is answered by the commit of the
-/// batch that met it, or by its rollback, and by no batch after it: the next
-/// write goes into a table of its own, with the memory there. In a store whose
-/// table is shared for its writer alone, and in one a handle writes.
+/// A block refused to a shared live table refuses the one write that met it,
+/// which the next commit answers, or the next rollback, and no call after: the
+/// write beside it and those after go into a table of their own, with the
+/// memory there. In a store whose table is shared for its writer alone, and in
+/// one a handle writes.
 #[test]
-fn a_refusal_a_commit_answered_refuses_no_batch_after_it() {
+fn a_refusal_in_a_shared_table_is_answered_once_and_of_one_write() {
     for (tag, handle) in [("own", false), ("handle", true)] {
         for rolled in [false, true] {
             let what = format!("{tag}, rolled back {rolled}");
@@ -593,23 +595,19 @@ fn a_refusal_a_commit_answered_refuses_no_batch_after_it() {
             db.refuse_blocks(BlockSite::Huge, 0, 1);
             db.put(b"refused", b"v");
             assert_eq!(db.blocks_refused(), 1, "{what}, premise: refused");
-            // One more of the same batch, which goes with it.
             db.put(b"beside", b"v");
-            if rolled {
-                db.rollback().unwrap();
-            } else {
-                let e = db.commit().expect_err("the refusal is the answer");
-                assert_eq!(e.kind(), supdb::ErrorKind::Io, "{what}: {e}");
-            }
+            assert_eq!(read_vec(&db, b"beside"), [b"v".to_vec()], "{what}");
+            let e = commit_or_roll(&mut db, rolled).expect_err("the refusal is the answer");
+            assert_eq!(e.kind(), supdb::ErrorKind::Io, "{what}: {e}");
             for i in 0..20 {
                 db.put(format!("after{i:02}").as_bytes(), b"v");
                 db.commit()
                     .unwrap_or_else(|e| panic!("{what}, batch {i} after: {e}"));
             }
             let got = all(&db);
-            assert_eq!(got.len(), 20 + usize::from(handle), "{what}: {got:?}");
+            assert_eq!(got.len(), 21 + usize::from(handle), "{what}: {got:?}");
             assert!(!got.contains_key(b"refused".as_slice()), "{what}");
-            // A second refusal is a batch's own to answer.
+            // A second refusal is the next commit's to answer.
             db.flush().unwrap();
             db.refuse_blocks(BlockSite::Huge, 0, 1);
             db.put(b"again", b"v");
@@ -624,6 +622,15 @@ fn a_refusal_a_commit_answered_refuses_no_batch_after_it() {
     }
 }
 
+/// The next commit, or a rollback in its place.
+fn commit_or_roll(db: &mut Db, rolled: bool) -> supdb::Result<()> {
+    if rolled {
+        db.rollback()
+    } else {
+        db.commit()
+    }
+}
+
 /// A store of a shared live table whose next block is refused, with nothing
 /// yet written to the table.
 fn block_refused_next(name: &str) -> (std::path::PathBuf, Db) {
@@ -635,8 +642,8 @@ fn block_refused_next(name: &str) -> (std::path::PathBuf, Db) {
 }
 
 /// A conditional write of the store's own keeps the rule of a put
-/// (`a_refusal_a_commit_answered_refuses_no_batch_after_it`): a refusal a
-/// commit has answered is not answered again by it.
+/// (`a_refusal_in_a_shared_table_is_answered_once_and_of_one_write`): a refusal
+/// a commit has answered is not answered again by it.
 #[test]
 fn a_conditional_write_answers_no_refusal_a_commit_answered() {
     let (d, mut db) = block_refused_next("shared-if-after");
@@ -667,10 +674,12 @@ fn a_refusal_a_conditional_write_answered_refuses_no_put_after_it() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-/// A batch refused for a write past its limit stays refused for that alone
-/// when a write after it, `conditional` or a put, finds the shared table full:
-/// its rollback forgets the refusal, and its commit answers it.
-fn a_refused_batch_meets_a_full_table(conditional: bool, rolled: bool) {
+/// A write refused for its length is that write's alone in a store that takes
+/// each write by itself: a write after it, `conditional` or a put, that finds
+/// the shared table full is made in the table after, and the refusal is told
+/// once, by the next commit, or by the next rollback, as the write is in
+/// neither.
+fn a_write_past_a_refusal_meets_a_full_table(conditional: bool, rolled: bool) {
     let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
     let (d, mut db) = block_refused_next(&format!("shared-long-{conditional}-{rolled}"));
     db.put(b"refused", b"v");
@@ -679,51 +688,45 @@ fn a_refused_batch_meets_a_full_table(conditional: bool, rolled: bool) {
     db.commit().expect_err("the block's refusal is the answer");
     db.put(&long, b"v");
     if conditional {
-        let e = db
-            .put_if(b"beside", None, b"v")
-            .expect_err("a write of a refused batch into a full table");
-        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
+        assert!(db.put_if(b"beside", None, b"v").unwrap());
     } else {
         db.put(b"beside", b"v");
     }
-    if rolled {
-        db.rollback()
-            .expect("the refusal goes with the batch it was of");
-    } else {
-        let e = db.commit().expect_err("the batch is short of a write");
-        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
-    }
-    assert!(all(&db).is_empty());
+    assert_eq!(read_vec(&db, b"beside"), [b"v".to_vec()], "as made");
+    let e = commit_or_roll(&mut db, rolled).expect_err("the refusal is told");
+    assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
+    commit_or_roll(&mut db, rolled).expect("and told once");
     db.put(b"after", b"v");
     db.commit().unwrap();
-    assert_eq!(all(&db).len(), 1);
+    let keys: Vec<_> = all(&db).into_keys().collect();
+    assert_eq!(keys, [b"after".to_vec(), b"beside".to_vec()]);
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
-fn a_rollback_forgets_a_refusal_past_a_put_into_a_full_table() {
-    a_refused_batch_meets_a_full_table(false, true);
+fn a_rollback_answers_a_refusal_past_a_put_into_a_full_table() {
+    a_write_past_a_refusal_meets_a_full_table(false, true);
 }
 
 #[test]
 fn a_commit_answers_a_refusal_past_a_put_into_a_full_table() {
-    a_refused_batch_meets_a_full_table(false, false);
+    a_write_past_a_refusal_meets_a_full_table(false, false);
 }
 
 #[test]
-fn a_rollback_forgets_a_refusal_past_a_conditional_write_into_a_full_table() {
-    a_refused_batch_meets_a_full_table(true, true);
+fn a_rollback_answers_a_refusal_past_a_conditional_write_into_a_full_table() {
+    a_write_past_a_refusal_meets_a_full_table(true, true);
 }
 
 #[test]
 fn a_commit_answers_a_refusal_past_a_conditional_write_into_a_full_table() {
-    a_refused_batch_meets_a_full_table(true, false);
+    a_write_past_a_refusal_meets_a_full_table(true, false);
 }
 
-/// As `a_refused_batch_meets_a_full_table`, of a table its writes filled to
-/// its cap, which a write that finds it full would seal.
-fn a_refused_batch_fills_a_table(conditional: bool, rolled: bool) {
+/// As `a_write_past_a_refusal_meets_a_full_table`, of tables the writes after
+/// the refusal fill to their cap, each sealed by the write that finds it full.
+fn writes_past_a_refusal_fill_tables(conditional: bool, rolled: bool) {
     let d = common::scratch(&format!("shared-cap-{conditional}-{rolled}"));
     let mut db = Db::create(
         &d,
@@ -751,43 +754,148 @@ fn a_refused_batch_fills_a_table(conditional: bool, rolled: bool) {
     db.commit().unwrap();
     assert!(db.levels().0 + db.levels().1 > 0, "premise: writes seal");
     db.flush().unwrap();
-    let sealed = db.levels();
+    let sealed = db.seal_waits().joins;
     db.put(&vec![b'k'; supdb::MAX_KEY_LEN + 1], b"v");
-    let refused = (N..2 * N).filter_map(|i| write(&mut db, i).err()).count();
-    assert_eq!(db.levels(), sealed, "a refused batch seals nothing");
-    assert_eq!(refused > 0, conditional, "{refused} refused");
-    if rolled {
-        db.rollback()
-            .expect("the refusal goes with the batch it was of");
-    } else {
-        let e = db.commit().expect_err("the batch is short of a write");
-        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
+    for i in N..2 * N {
+        assert!(write(&mut db, i).unwrap(), "write {i} past the refusal");
     }
+    assert!(
+        db.seal_waits().joins > sealed + 1,
+        "premise: writes past the refusal seal"
+    );
+    let e = commit_or_roll(&mut db, rolled).expect_err("the refusal is told");
+    assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
+    commit_or_roll(&mut db, rolled).expect("and told once");
     db.put(b"last", b"v");
     db.commit().unwrap();
-    assert!(all(&db).contains_key(b"last".as_slice()));
+    let got = all(&db);
+    assert_eq!(got.len(), 2 * N + 1, "every write but the one refused");
+    assert!(got.contains_key(b"last".as_slice()));
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
-fn a_rollback_forgets_a_refusal_past_puts_that_fill_a_table() {
-    a_refused_batch_fills_a_table(false, true);
+fn a_rollback_answers_a_refusal_past_puts_that_fill_tables() {
+    writes_past_a_refusal_fill_tables(false, true);
 }
 
 #[test]
-fn a_commit_answers_a_refusal_past_puts_that_fill_a_table() {
-    a_refused_batch_fills_a_table(false, false);
+fn a_commit_answers_a_refusal_past_puts_that_fill_tables() {
+    writes_past_a_refusal_fill_tables(false, false);
 }
 
 #[test]
-fn a_rollback_forgets_a_refusal_past_conditional_writes_that_fill_a_table() {
-    a_refused_batch_fills_a_table(true, true);
+fn a_rollback_answers_a_refusal_past_conditional_writes_that_fill_tables() {
+    writes_past_a_refusal_fill_tables(true, true);
 }
 
 #[test]
-fn a_commit_answers_a_refusal_past_conditional_writes_that_fill_a_table() {
-    a_refused_batch_fills_a_table(true, false);
+fn a_commit_answers_a_refusal_past_conditional_writes_that_fill_tables() {
+    writes_past_a_refusal_fill_tables(true, false);
+}
+
+/// A store that takes each write by itself (`Atomicity::Write`), by the
+/// documented options alone.
+fn by_write() -> Options {
+    Options {
+        sync: supdb::SyncPolicy::Unlogged,
+        atomicity: supdb::Atomicity::Write,
+        ..opts()
+    }
+}
+
+/// A conditional write of the store's own that is refused its memory answers
+/// the refusal itself and leaves the store and the staged batch as they were:
+/// no later call answers it, the batch beside it commits, and the same write is
+/// made once the memory is there. In a store that commits batches and in one
+/// that takes each write by itself; of a put into a table with no block yet,
+/// of a put whose value takes a block of its own, and of a delete.
+#[test]
+fn a_conditional_write_refused_its_memory_is_answered_by_its_call_alone() {
+    for (mode, o) in [("batches", opts()), ("by write", by_write())] {
+        for (i, len) in [Some(3000), Some(40 << 20), None].into_iter().enumerate() {
+            let what = format!("{mode}, of {len:?}");
+            let d = common::scratch(&format!("cond-refused-{}-{i}", mode.len()));
+            let mut db = Db::create(&d, o.clone()).unwrap();
+            db.append(b"k", b"old");
+            db.append(b"z", b"z");
+            db.commit().unwrap();
+            db.flush().unwrap();
+            let value = len.map(|n| vec![b'n'; n]);
+            let write = |db: &mut Db| match &value {
+                Some(v) => db.put_if(b"k", Some(b"old"), v),
+                None => db.delete_if(b"k", Some(b"old")),
+            };
+            // A batch beside the write whose value needs a block whatever
+            // the table holds.
+            let beside = len.is_some_and(|n| n > 1 << 20);
+            if beside {
+                db.append(b"beside", b"v");
+            }
+            db.refuse_blocks(BlockSite::Any, 0, u64::MAX);
+            let e = write(&mut db).expect_err("the refusal is the write's answer");
+            assert_eq!(e.kind(), supdb::ErrorKind::Io, "{what}: {e}");
+            assert!(db.blocks_refused() > 0, "{what}, premise: a block refused");
+            db.refuse_blocks(BlockSite::Any, 0, 0);
+            assert_eq!(read_vec(&db, b"k"), [b"old".to_vec()], "{what}");
+            db.commit()
+                .unwrap_or_else(|e| panic!("{what}: a later call answers it: {e}"));
+            let want = if beside { vec![b"v".to_vec()] } else { vec![] };
+            assert_eq!(read_vec(&db, b"beside"), want, "{what}: the batch");
+            assert!(write(&mut db).unwrap(), "{what}: with the memory there");
+            db.commit().unwrap();
+            let want: Vec<Vec<u8>> = value.clone().into_iter().collect();
+            assert!(read_vec(&db, b"k") == want, "{what}: made");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// A write after a `sync` that handed the live table to a seal, where the
+/// fresh table in its place is refused its memory: the write is refused with
+/// its batch, which the commit answers once, and the call returns, with the
+/// seal still in flight. The batch after it is made into a fresh table, and the
+/// store reopened reads every batch but the one refused.
+#[test]
+fn a_write_after_a_sync_is_refused_with_its_batch_where_no_table_can_be_made() {
+    let _w = common::Watchdog::arm("a write after a sync waited a minute");
+    let d = common::scratch("handed-refused");
+    let o = Options {
+        adaptive_shape: true,
+        ..opts()
+    };
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    db.hold_seal_landing(true);
+    puts(&mut db, 50);
+    db.commit().unwrap();
+    db.sync().unwrap();
+    assert!(db.table_handed(), "premise: the sync handed the live table");
+    let before = all(&db);
+    db.refuse_blocks(BlockSite::Any, 0, u64::MAX);
+    db.put(b"refused", b"v");
+    db.append(b"refused-too", b"v");
+    assert!(db.blocks_refused() > 0, "premise: a block refused");
+    assert!(db.table_handed(), "premise: no fresh table");
+    assert!(db.put_if(b"refused", None, b"v").is_err());
+    let e = db.commit().expect_err("the batch is short of its writes");
+    assert_eq!(e.kind(), supdb::ErrorKind::Io, "{e}");
+    assert_eq!(all(&db), before, "the store as before the batch");
+    db.refuse_blocks(BlockSite::Any, 0, 0);
+    db.commit().expect("answered once");
+    db.put(b"after", b"v");
+    db.commit().unwrap();
+    assert!(!db.table_handed(), "a fresh table in its place");
+    db.hold_seal_landing(false);
+    let mut want = before.clone();
+    want.insert(b"after".to_vec(), vec![b"v".to_vec()]);
+    assert_eq!(all(&db), want);
+    db.close().unwrap();
+    let db = Db::open(&d, o).unwrap();
+    assert_eq!(all(&db), want, "reopened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The shared table's value arena block, mapped on huge pages.

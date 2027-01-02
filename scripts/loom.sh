@@ -36,8 +36,10 @@
 #                     (`Readers::reopen_at`): the operation loads what a
 #                     sweep that read the end still there frees;
 #   a move            the pin read after the state it is for
-#                     (`Readers::pin_past`): a retirement between the two
+#                     (`Readers::pin_over`): a retirement between the two
 #                     is tagged at the pin, and the sweep frees the state;
+#                     its end read before that state: one published between
+#                     the two is past the end, and freed the same;
 #                     and the sweep after the move gone
 #                     (`move_and_sweep`): what the operation held beside
 #                     its snapshot stands with the snapshot;
@@ -51,8 +53,10 @@
 #                     sweep, which found the end, freed;
 #   a stripe's hold   the reader's second reading of the lock gone
 #                     (`seq_kept`), and the writer's test for a hold taken
-#                     gone (`shared_lock`): a torn copy kept, two holds at
-#                     once.
+#                     gone (`shared_try`): a torn copy kept, two holds at
+#                     once;
+#   a reader's hold   the stripe not taken for the copy past the tries
+#                     (`read_again`): a torn copy kept.
 #   given back        a stripe given back unchanged with a relaxed store
 #                     (`shared_unlock`): the next hold writes beside what
 #                     this one read, and a reader that takes the change's
@@ -230,6 +234,7 @@ db::loom_models::a_pin_holds_what_it_read_beside_another_reader
 db::loom_models::two_publishers_retire_each_replaced_state_once
 db::loom_models::two_publishers_that_find_the_gate_shut_leave_nothing_behind
 db::loom_models::a_stripe_reader_never_keeps_a_torn_copy
+db::loom_models::a_stripe_reader_past_its_tries_copies_under_a_hold
 db::loom_models::a_stripe_hold_excludes_another
 db::loom_models::a_stripe_given_back_unchanged_has_read_before_the_next_hold_writes
 db::loom_models::a_stripe_given_back_unchanged_still_says_what_changed_before_it
@@ -432,15 +437,28 @@ fn seq_kept<W: crate::sync::LockWord>(lock: &W, v: u32) -> bool {
 }
 EOF
 
+red stripe-tries src/db/memtable.rs \
+  db::loom_models::a_stripe_reader_past_its_tries_copies_under_a_hold \
+  "a copy under the reader's hold that a write overlapped" <<'EOF'
+    let v = take();
+    let (read, _) = copy();
+    shared_unlock(lock, v);
+    read
+=>
+    let _ = take;
+    let (read, _) = copy();
+    read
+EOF
+
 red stripe-hold src/db.rs db::loom_models::a_stripe_hold_excludes_another \
   "Causality violation" <<'EOF'
-        if v & 1 == 0
-            && lock
-                .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
+    if v & 1 == 0
+        && lock
+            .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
 =>
-        if (v & 1 == 0 || v & 1 == 1)
-            && lock
-                .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
+    if (v & 1 == 0 || v & 1 == 1)
+        && lock
+            .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
 EOF
 
 red unchanged-hold src/db/memtable.rs \
@@ -534,10 +552,21 @@ EOF
 
 red move-pin src/db.rs db::loom_models::a_snapshot_taken_inside_an_operation_holds_its_own_state_alone \
   "a pinned reader read a freed state" <<'EOF'
-        (pin, self.epoch.load(AtomicOrdering::SeqCst))
+        let taken = take();
+        (taken, (pin, self.epoch.load(AtomicOrdering::SeqCst)))
 =>
+        let taken = take();
         let e = self.epoch.load(AtomicOrdering::SeqCst);
-        (e.max(pin), e)
+        (taken, (e.max(pin), e))
+EOF
+
+red move-end src/db.rs db::loom_models::a_snapshot_taken_inside_an_operation_holds_its_own_state_alone \
+  "a pinned reader read a freed state" <<'EOF'
+        let taken = take();
+        (taken, (pin, self.epoch.load(AtomicOrdering::SeqCst)))
+=>
+        let end = self.epoch.load(AtomicOrdering::SeqCst);
+        (take(), (pin, end))
 EOF
 
 red move-sweep src/db.rs db::loom_models::a_snapshot_taken_inside_an_operation_holds_its_own_state_alone \

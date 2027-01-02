@@ -1,6 +1,7 @@
 //! Writes: appends, puts and deletes, the batches they commit in, and the runs
 //! of ordered ingest.
 
+use super::flush::NotFresh;
 use super::*;
 
 /// The magic a range's note begins with (`Db::write_cov`), the CRC of the
@@ -100,13 +101,36 @@ impl Db {
     /// commits nothing, as it answers every error a write cannot return
     /// (`pending_err`), so a batch with a write the store did not take is
     /// never committed short of it.
+    ///
+    /// Where each write stands by itself (`Atomicity::Write`) the commit
+    /// says so of the first write refused, ahead of a failure that dropped
+    /// none, which waits for the commit after (`Db::owe`).
     #[cold]
     #[inline(never)]
     pub(super) fn refuse_write(&mut self, e: std::io::Error) {
+        if !self.pending_refusal && self.goes_past() {
+            if let Some(waits) = self.pending_err.take() {
+                self.owe(waits);
+            }
+        }
         if self.pending_err.is_none() {
             self.pending_err = Some(e);
             self.pending_refusal = true;
         }
+    }
+
+    /// A write refused for `e`, the failure of the seal, or of the table, that
+    /// was to make its room. Where each write stands by itself a seal answers
+    /// its own failures alone (`goes_past`), and this one is the write's
+    /// (`refuse_write`). Elsewhere it may be one that waited, which the commit
+    /// answers and drops the batch with.
+    #[cold]
+    #[inline(never)]
+    fn refuse_for_room(&mut self, e: std::io::Error) {
+        if self.goes_past() {
+            return self.refuse_write(e);
+        }
+        self.pending_err.get_or_insert(e);
     }
 
     /// A batch `batch_fits` refused, answered as `refuse_write` answers a
@@ -2127,14 +2151,8 @@ impl Db {
         if !self.shared.puts_share {
             return false;
         }
-        self.share_puts[0] = true;
-        if !self.mem().is_empty() {
-            return false;
-        }
-        if let Err(e) = self.share_look() {
-            // As a write that seals to make room keeps the seal's failure
-            // (`write_shared_own`): the commit answers it.
-            self.pending_err.get_or_insert(e);
+        if let Err(e) = self.put_asks_table() {
+            self.refuse_for_room(e);
             return true;
         }
         if self.mem().shared.is_none() {
@@ -2142,6 +2160,32 @@ impl Db {
         }
         self.write_shared_own(key, SharedWrite::Put(value));
         true
+    }
+
+    /// A put of the writer's own asks for the shared table, which is
+    /// installed now over a table that holds nothing (`put_asked`).
+    fn put_asks_table(&mut self) -> Result<()> {
+        self.share_puts[0] = true;
+        if self.mem().is_empty() {
+            self.share_look()?;
+        }
+        Ok(())
+    }
+
+    /// The shared table asked for by a conditional put of `key`, as
+    /// `put_asked` asks for a put's. A put above every key is an append and
+    /// asks for none (`put_above`). `Err` where the run it is to leave cannot
+    /// be left, or the table cannot be made.
+    #[cold]
+    #[inline(never)]
+    fn cond_put_asks(&mut self, key: &[u8]) -> Result<()> {
+        if self.opts.direct_puts && self.nothing_at(key) {
+            return Ok(());
+        }
+        if self.mem().ordered && !self.leave_direct() {
+            return self.cond_answer().map(|_| ());
+        }
+        self.put_asks_table()
     }
 
     pub(super) fn put_pinned(&mut self, key: &[u8], value: &[u8]) {
@@ -2240,12 +2284,19 @@ impl Db {
 
     /// `put` on condition: `value` put over `key` only where the key's newest
     /// value, as this writer reads it -- its staged writes with it -- is
-    /// `expect` (`None` where it reads no value), and whether it was. A
-    /// refused write leaves the store and the staged batch as they were. A
-    /// store that keeps a failure answers it here, as its commits do. In
-    /// a store whose handles write a shared live table
-    /// (`Options::shared_writers`) the check and the write are made in one
-    /// hold of the key, as a handle's `put_if` makes them.
+    /// `expect` (`None` where it reads no value), and whether it was: staged
+    /// as a `put` is, for the next `commit`. In a store that takes each write
+    /// by itself ([`Atomicity::Write`]) it is made when this returns, and
+    /// the check and the write are in one hold of the key wherever handles
+    /// write beside the writer, as a handle's `put_if` makes them.
+    ///
+    /// `Ok(false)` and `Err` leave the store and the staged batch as they
+    /// were. An `Err` is this write's own, a key or a value past the limits
+    /// `append` names or memory refused, and no later call answers it; the
+    /// failure the store keeps, as its commits answer it; or a copy of one
+    /// that waits for the next commit, which will drop the batch this write
+    /// would be part of. Such a failure stops no write of a store that takes
+    /// each by itself.
     pub fn put_if(
         &mut self,
         key: &[u8],
@@ -2278,32 +2329,119 @@ impl Db {
                 SharedWrite::Delete => &[],
             },
         )?;
-        // A failure the store keeps is this call's answer as it is a
-        // commit's (`Db::lost`), with nothing read or staged: `true` said
-        // of a write the store had dropped, or would never make durable.
-        if let Some(l) = &self.lost {
-            return Err(kept_copy(l));
+        if self.pending_err.is_some() {
+            return self.write_if_behind(key, expect, w);
         }
         let _op = self.op();
-        if self.mem().shared.is_some() {
-            return self.write_shared_own_if(key, expect, w);
+        if self.opts.shared_writers || self.shared.shares {
+            return self.write_if_beside(key, expect, w);
         }
-        // The one writer's: nothing else writes the store between this
-        // read, which sees the staged writes, and the stage below.
         if !self.holds_newest(key, expect)? {
             return Ok(false);
         }
+        self.write_checked(key, w)
+    }
+
+    /// `write_if`'s write into the one writer's table, its check passed: no
+    /// handle writes that table, and the write does not make it one they do,
+    /// so nothing else wrote the store since the check, which read the staged
+    /// writes.
+    #[inline(always)]
+    fn write_checked(&mut self, key: &[u8], w: SharedWrite<'_>) -> Result<bool> {
         match w {
             SharedWrite::Put(v) => self.put_pinned(key, v),
             SharedWrite::Delete => self.delete(key),
             SharedWrite::Append(v) => self.append_pinned(key, v),
         }
-        // A write the stage dropped behind a seal queue that stopped keeps
-        // its refusal (`writes_go`, `leave_direct`), which is the answer.
-        if let Some(l) = &self.lost {
-            return Err(kept_copy(l));
+        if self.pending_err.is_some() {
+            return self.cond_answer();
         }
         Ok(true)
+    }
+
+    /// `write_if` in a store whose handles may write (`Reader::put`). In a
+    /// table they write the check and the write are in one hold of the key. A
+    /// put into the writer's own, its check passed, asks for theirs as `put`
+    /// does, and ahead of the write: a table installed within it would take
+    /// a handle's write of the key that the check did not see, where in one
+    /// installed here the key is checked again.
+    #[inline(never)]
+    fn write_if_beside(
+        &mut self,
+        key: &[u8],
+        expect: Option<&[u8]>,
+        w: SharedWrite<'_>,
+    ) -> Result<bool> {
+        if self.mem().shared.is_none() {
+            if !self.holds_newest(key, expect)? {
+                return Ok(false);
+            }
+            if self.shared.puts_share && matches!(w, SharedWrite::Put(_)) {
+                self.cond_put_asks(key)?;
+            }
+            if self.mem().shared.is_none() {
+                return self.write_checked(key, w);
+            }
+        }
+        self.write_shared_own_if(key, expect, w)
+    }
+
+    /// A conditional write's answer where its own write left something for a
+    /// commit: a write refused, which the store did not take, answered here and
+    /// by no commit (`refuse_write`); a write dropped behind a failure the
+    /// store keeps (`writes_go`, `leave_direct`), answered by every call; or a
+    /// failure met on the way of a write that was taken, which is the
+    /// commit's.
+    #[cold]
+    #[inline(never)]
+    fn cond_answer(&mut self) -> Result<bool> {
+        if self.lost.is_some() {
+            return Err(self.waits_copy());
+        }
+        if !std::mem::take(&mut self.pending_refusal) {
+            return Ok(true);
+        }
+        let refusal = self.pending_err.take();
+        Err(refusal.unwrap_or_else(|| internal("no refusal waits")))
+    }
+
+    /// `write_if` while something waits for the next commit. A copy of it is
+    /// the answer, with nothing read or staged: a failure the store keeps,
+    /// whose writes are in no store an open will find, or one behind which the
+    /// commit drops the batch, this write with it. Where each write stands by
+    /// itself (`Atomicity::Write`) the write is made whatever waits, and that is
+    /// put back for the commit it is for.
+    #[cold]
+    #[inline(never)]
+    fn write_if_behind(
+        &mut self,
+        key: &[u8],
+        expect: Option<&[u8]>,
+        w: SharedWrite<'_>,
+    ) -> Result<bool> {
+        if !self.goes_past() {
+            return Err(self.waits_copy());
+        }
+        let waits = self.pending_err.take();
+        let refusal = std::mem::take(&mut self.pending_refusal);
+        let done = self.write_if(key, expect, w);
+        let left = std::mem::replace(&mut self.pending_err, waits);
+        self.pending_refusal = refusal;
+        if let Some(e) = left {
+            self.owe(e);
+        }
+        done
+    }
+
+    /// A copy of what waits for the next commit, which stays for it.
+    #[cold]
+    #[inline(never)]
+    fn waits_copy(&self) -> std::io::Error {
+        match (&self.lost, &self.pending_err) {
+            (Some(l), _) => kept_copy(l),
+            (None, Some(e)) => vault::copied(e),
+            (None, None) => internal("nothing waits"),
+        }
     }
 
     /// `write_if` into a shared live table, as `write_shared_own` writes:
@@ -2334,12 +2472,8 @@ impl Db {
                 Err(e) => Some(e),
             };
             // Asked again of a fresh table where `write_shared_own` asks: a
-            // refusal already told is no answer of this write's, and a batch
-            // refused stays so, its error the commit's to answer.
+            // refusal already told is no answer of this write's.
             let told = self.table_told();
-            if let Some(e) = &self.pending_err {
-                return Err(vault::copied(e));
-            }
             if let (Some(e), false) = (failed, told) {
                 return Err(e);
             }
@@ -2403,9 +2537,8 @@ impl Db {
         if let (true, SharedWrite::Put(_)) = (self.shared.puts_share, &w) {
             self.share_puts[0] = true;
         }
-        // A fresh table takes any write a full one refused: a table takes a
-        // write of any length while its values stand below its cap
-        // (`ByteArena::reserve_shared`), so a write is refused only by a
+        // A fresh table takes any write a full one refused, whatever its
+        // length (`ByteArena::reserve_shared`), so a write is refused only by a
         // table other writes filled, and is asked again of the next as often
         // as the handles' writes fill it first.
         loop {
@@ -2457,16 +2590,16 @@ impl Db {
             let told = self.table_told();
             // A batch refused already is left as it is: a seal would answer
             // for its commit, and the error put back would no longer say
-            // that it goes with the batch (`pending_refusal`).
-            if self.pending_err.is_some() {
+            // that it goes with the batch (`pending_refusal`). Where each
+            // write stands by itself the seal goes past what waits.
+            if self.pending_err.is_some() && !self.goes_past() {
                 return;
             }
             if let (Some(e), false) = (self.mem().shared_refusal(), told) {
                 return self.refuse_write(e);
             }
             if let Err(e) = self.seal() {
-                self.pending_err.get_or_insert(std::io::Error::from(e));
-                return;
+                return self.refuse_for_room(e.into());
             }
             self.own_seal_hold();
         }
@@ -2477,12 +2610,12 @@ impl Db {
     /// A write cannot fail, so when the replacement cannot be made -- no
     /// room in the frozen list and none to come, the seal queue stopped --
     /// the write is dropped and the refusal kept
-    /// (`Db::lost`), as `leave_direct` leaves a close that cannot be made;
-    /// any other error, the segment work's, is the next commit's, and the
-    /// replacement is tried again. The first version dropped the write on
-    /// any error and left it to the next commit to answer once, so the
-    /// commits after that answered `Ok` beside a write the store had not
-    /// taken.
+    /// (`Db::lost`), as `leave_direct` leaves a close that cannot be made.
+    /// One whose memory is refused refuses the write with its batch
+    /// (`refuse_write`), and the write after that batch asks for it again.
+    /// Any other error, the segment work's, is the next commit's, and the
+    /// replacement is tried again. So no commit answers `Ok` for a batch
+    /// with a write the store has not taken.
     pub(super) fn writes_go(&mut self) -> bool {
         if self.mem_handed.is_none() {
             return true;
@@ -2494,7 +2627,11 @@ impl Db {
             // a stopped queue's.
             match self.take_fresh_mem() {
                 Ok(()) => return true,
-                Err(e) => {
+                Err(NotFresh::Refused(e)) => {
+                    self.refuse_write(e);
+                    return false;
+                }
+                Err(NotFresh::Met(e)) => {
                     // Kept where the wait met the stopped queue
                     // (`Db::heard`); taken before the stop, it goes round.
                     if self.lost.is_some() {
@@ -2592,9 +2729,10 @@ impl Db {
     ///
     /// A store that takes each write by itself (`Atomicity::Write`) stages
     /// nothing, and a commit there is upkeep: it shows nothing that was not
-    /// seen, and its `Err` drops no write. That is of a write the store did
-    /// not take, or of an earlier failure answered once, behind which every
-    /// write the store took stands.
+    /// seen, and its `Err` drops no write. That is of the first write since the
+    /// last commit that the store did not take, its size refused or its memory,
+    /// or of a failure answered once, as above: either way every write the
+    /// store took stands, those made since the failure among them.
     pub fn commit(&mut self) -> crate::Result<()> {
         let _op = self.op();
         if let Some(e) = self.pending_err.take() {
@@ -3109,8 +3247,8 @@ impl Db {
     /// Drop what is staged: every write since the last commit, as if none
     /// had been made. The store reads as that commit left it, to this
     /// writer as to every handle, and the next commit carries nothing of
-    /// the dropped batch. A write refused for its size in the dropped
-    /// batch (`append`) is forgotten with it.
+    /// the dropped batch. A write refused in the dropped batch, for its size
+    /// (`append`) or for want of memory, is forgotten with it.
     ///
     /// `Err` is a failure the store had kept for its next call, which
     /// this call answers as a commit would have; the batch is dropped all
@@ -3122,7 +3260,9 @@ impl Db {
     /// but one under `Isolation::Dirty` sees it.
     ///
     /// A store that takes each write by itself (`Atomicity::Write`) stages
-    /// nothing, and this drops nothing there.
+    /// nothing, and this drops nothing there. Its `Err` is a commit's: of a
+    /// write the store did not take, which is told here and not forgotten, or
+    /// of a failure the store had kept.
     pub fn rollback(&mut self) -> crate::Result<()> {
         let _op = self.op();
         let pending = self.pending_err.take();
@@ -3137,7 +3277,9 @@ impl Db {
             return Err(crate::Error::from(e));
         }
         match pending {
-            Some(e) if !refusal => Err(crate::Error::from(e)),
+            Some(e) if !refusal || self.opts.atomicity == Atomicity::Write => {
+                Err(crate::Error::from(e))
+            }
             _ => dropped.map_err(crate::Error::from),
         }
     }

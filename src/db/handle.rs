@@ -15,7 +15,7 @@ pub enum Isolation {
     #[default]
     Latest,
     /// Each read sees the store as it was at `Reader::snapshot`, whatever
-    /// the writer commits, seals or merges after, until `Reader::release`.
+    /// is written, sealed or merged after, until `Reader::release`.
     Snapshot,
     /// Each read sees the writer's staged batch too: what the store's own
     /// reads see, the read-your-writes contract `Db::read_all` set. Each
@@ -175,12 +175,14 @@ pub struct Reader {
     /// watermark, leaving the value out as it must, and when the commit
     /// landed the log had not moved, so the block kept the old run for
     /// as long as it was cached; the point read beside it, through the
-    /// memtable, answered the new value.
+    /// memtable, answered the new value. It bounds no read of a shared table,
+    /// whose log is read to every entry claimed (`MemTable::log_end`).
     pub(super) log_bound: std::cell::Cell<usize>,
     /// How many of the live memtable's entries this handle's upkeep may
     /// take: unbounded, except on the upkeep thread, which brings the
     /// writer's upkeep to a commit named by the writer while the writer
-    /// goes on appending past it.
+    /// goes on appending past it; and nothing of a shared table for a
+    /// snapshot that leaves it out, whose mark it is (`live_left_out`).
     pub(super) len_bound: std::cell::Cell<usize>,
     /// The upkeep thread's pass files everything whatever the commit's
     /// own rules say; see `Upkeep::Background`.
@@ -1364,9 +1366,11 @@ pub struct Db {
     /// comes after its commit's batch is written and must not be read as
     /// that batch failing.
     pub(super) pending_err: Option<std::io::Error>,
-    /// `pending_err` is a write's refusal for its size (`refuse_write`),
-    /// which goes with the batch it was part of where that batch is
-    /// dropped (`rollback`); any other error kept there is answered.
+    /// `pending_err` is a write's refusal, for its size or its memory
+    /// (`refuse_write`): a conditional write answers its own
+    /// (`cond_answer`), and a plain one's goes with the batch it was part of
+    /// where that batch is dropped (`rollback`). Any other error kept there is
+    /// answered.
     pub(super) pending_refusal: bool,
     /// The shared table, by its number (`SharedTable::uid`), whose refused
     /// block a batch of the writer's has been refused for
@@ -1935,7 +1939,9 @@ pub(super) enum Hand {
 /// A scan held as a cursor (`Reader::cursor`): it holds the handle's pin
 /// and the one state it took at its making until it is dropped or has
 /// answered that it has nothing left, and walks that state a page of keys
-/// at a time, each page by the scan's own walk, copied into the cursor.
+/// at a time, each page by the scan's own walk, copied into the cursor. In a
+/// store that takes each write by itself (`Atomicity::Write`) that state goes
+/// on taking writes (`Reader::cursor`).
 ///
 /// It is not an `Iterator`, since an item borrows the cursor: the key and
 /// value `next_value` hands over are the cursor's copies, valid until the next
@@ -2663,7 +2669,8 @@ impl Reader {
     ///
     /// `Ok(false)`, with nothing written, where the live table takes no
     /// handle's write until the `Db`'s next `commit`, which makes room: the
-    /// table is full, a reader holds a snapshot of it, or the writer has been
+    /// table is full; a snapshot has closed it, or scans that asked for as
+    /// many entries as it holds while no handle wrote; or the writer has been
     /// the only one to write. The caller has the writer commit, on whichever
     /// thread holds it, and makes the write again.
     ///
@@ -2863,60 +2870,66 @@ impl Reader {
     }
 
     /// `Reader::rmw` where the live table does not hold the key's whole
-    /// read: what the table holds of it copied, unless `lacks` says the
-    /// table has no record of it, and its older values read in this pin
-    /// (`read_values`, `pre` as there); and `value` put on condition that the
-    /// table still holds of the key just what was copied, under the key's
-    /// stripe (`MemTable::write_shared_if`), or still nothing, at the slot
-    /// the key would take (`cond_insert`). The sources below the table
-    /// change in no pin, so the condition is of every value read. Read and put
-    /// again where another writer's write of the key came between. The
-    /// values of the read the put was made over, the older ones and then the
-    /// table's, for the caller to hand on once the write is in flight no
-    /// longer; none where the table is full.
-    pub(super) fn rmw_spread(
+    /// read: the key's older values read once, in this pin (`read_values`,
+    /// `pre` as there), in which the sources below the table do not change;
+    /// and then `value` laid over what the table holds of the key by then, in
+    /// one hold of its lock (`Expect::Any`), or, where the table has no
+    /// record of it, at the slot the key would take (`cond_insert`), which
+    /// another writer's insert of the key may take first, the probe made
+    /// again. So no write of the key made meanwhile has a value read twice, and
+    /// however many come the call ends.
+    ///
+    /// The values the put replaced, for the caller to hand on once the write
+    /// is in flight no longer: the older ones, oldest first, and the table's
+    /// where they lie, newest first. Where a tombstone ends what it was laid
+    /// over, as every put and delete leaves one, no older value was the
+    /// key's any more. None where the table is full.
+    pub(super) fn rmw_spread<'t>(
         &self,
-        st: &State,
+        st: &'t State,
         key: &[u8],
         value: &[u8],
-        mut lacks: bool,
-        mut pre: Option<Fell>,
-    ) -> Result<Option<(ChainCopy, ChainCopy)>> {
-        let mem = &st.mem;
+        lacks: bool,
+        pre: Option<Fell>,
+    ) -> Result<Option<(ChainCopy, Vec<&'t [u8]>)>> {
+        let mem = &*st.mem;
         let hash = mem.hash(key);
         let w = SharedWrite::Put(value);
         let rd = Some(&self.shared.readers);
-        let (mut below, mut live) = (ChainCopy::default(), ChainCopy::default());
+        // A tombstone among what the table holds of the key is there to
+        // stay: a later write is laid over it, or lays one of its own.
+        let ended = !lacks
+            && mem
+                .probe_entry(hash, key)
+                .is_some_and(|(_, e)| mem.has_tomb(e, SEE_ALL));
+        let mut below = ChainCopy::default();
+        if !ended {
+            self.read_values(st, key, pre, &mut below.bytes, &mut below.ends)?;
+        }
+        if self.shared.cond_hold.load(AtomicOrdering::Relaxed) & HOLD_RMW_READ != 0 {
+            self.hold_cond(HOLD_RMW_READ);
+        }
+        let over = std::cell::Cell::new(NO_CHUNK);
+        let mut l = self.shared_local.borrow_mut();
         loop {
-            let held = if std::mem::take(&mut lacks) {
-                None
-            } else {
-                mem.probe_entry(hash, key)
-                    .map(|(_, e)| mem.copy_chain(e, &mut live))
+            let done = match mem.write_shared_if(&mut l, rd, hash, key, w, Expect::Any(&over)) {
+                SharedIf::Done(done) => done,
+                SharedIf::Vacant(i) => match self.cond_insert(&mut l, mem, i, hash, key, w) {
+                    Some(done) => done,
+                    None => continue,
+                },
             };
-            if held == Some(true) {
-                below.bytes.clear();
-                below.ends.clear();
-            } else {
-                self.read_values(st, key, pre.take(), &mut below.bytes, &mut below.ends)?;
+            if mem.refused_or(done)? == CondWrite::Full {
+                return Ok(None);
             }
-            if self.shared.cond_hold.load(AtomicOrdering::Relaxed) & HOLD_RMW_READ != 0 {
-                self.hold_cond(HOLD_RMW_READ);
-            }
-            let mut l = self.shared_local.borrow_mut();
-            let expect = Expect::Live(held.map(|tomb| (&live, tomb)));
-            let done = match mem.write_shared_if(&mut l, rd, hash, key, w, expect) {
-                SharedIf::Done(done) => Some(done),
-                SharedIf::Vacant(i) => self.cond_insert(&mut l, mem, i, hash, key, w),
-            };
-            drop(l);
-            match done {
-                Some(CondWrite::Applied) => break,
-                Some(CondWrite::Full) => return mem.refused_or(CondWrite::Full).map(|_| None),
-                Some(CondWrite::Refused) => self.cond_again.set(self.cond_again.get() + 1),
-                // Counted where the slot was lost.
-                None => {}
-            }
+            break;
+        }
+        drop(l);
+        let mut live = Vec::new();
+        let tomb = mem.laid_over(over.get(), &mut live);
+        debug_assert!(tomb || !ended, "a tombstone gone from under the key");
+        if tomb {
+            below = ChainCopy::default();
         }
         Ok(Some((below, live)))
     }
@@ -3207,18 +3220,19 @@ impl Reader {
         Ok(done)
     }
 
-    /// Under `Options::shared_writers`: `key`'s values given to `f`,
-    /// oldest first, as `read_all` gives them, and `value` put over them,
-    /// with no write of the key between the read and the put. Where the
+    /// `key`'s values given to `f`, oldest first, as `read_all` gives them,
+    /// and `value` put over them, with no write of the key between the read
+    /// and the put: for a store opened with [`Atomicity::Write`], and refused
+    /// (`ErrorKind::Refused`) in any other, as `put` is. Where the
     /// live table holds the whole of what the key reads -- an entry whose
     /// chain a tombstone ends, which every put leaves -- the two are one
     /// probe and one hold of the key's stripe (`MemTable::rmw_shared`), as
-    /// FASTER's `Rmw` is one operation. Otherwise the read is made and then
-    /// the put on condition that the key still holds every value read, both
-    /// again where another writer's write of the key came between: the
-    /// values given to `f` are the ones the put replaced, all of them, and
-    /// no two calls are given one value. `false` where the live
-    /// table is full, as `put` answers, nothing written and `f` not called.
+    /// FASTER's `Rmw` is one operation. Otherwise the older values are read
+    /// first, once, and the put then takes what the table holds of the key by
+    /// then in one hold, so that the call ends however often other threads
+    /// write the key. The values given to `f` are the ones the put replaced,
+    /// all of them, and no two calls are given one value. `Ok(false)` where
+    /// `put` answers it, nothing written and `f` not called.
     ///
     /// `f` is called once the put is made, with nothing held, as a read's
     /// callback is: it may read and write the store, the key's own included,
@@ -3300,7 +3314,7 @@ impl Reader {
             return Ok(false);
         };
         drop(w);
-        below.values().chain(live.values()).for_each(f);
+        below.values().chain(live.iter().rev().copied()).for_each(f);
         Ok(true)
     }
 
@@ -3612,7 +3626,8 @@ impl Reader {
     /// before the call.
     #[inline(always)]
     pub(super) fn log_end(&self) -> usize {
-        self.mem().log_end(self.log_bound.get())
+        self.mem()
+            .log_end(self.log_bound.get(), || self.live_left_out())
     }
 
     /// The live memtable's entries as far as this handle's upkeep may

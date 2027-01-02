@@ -124,11 +124,15 @@ These are the promises of `Atomicity::Batch`, the default. Under
 - Beside scans, a commit may also wait for the store's own thread to file recent
   writes for them (`Options::upkeep`).
 - A commit that returns `Err` has committed none of its batch and left none
-  of it staged, so no later commit carries it: a write refused for its size
-  fails the commit that would have carried it. `rollback` drops what is
-  staged. A failed sync is the exception: no read returns that batch again
-  until the store is reopened, and only then is it known whether the device
-  holds it.
+  of it staged, so no later commit carries it: a write refused for its size, or
+  for want of memory, fails the commit that would have carried it. `rollback`
+  drops what is staged. A failed sync is the exception: no read returns that
+  batch again until the store is reopened, and only then is it known whether the
+  device holds it.
+- `put_if` and `delete_if` answer for their own write: an `Err` leaves the batch
+  as it was, without that write, and no commit answers it again. Where an earlier
+  failure waits for the next commit, which will drop the batch, they answer a
+  copy of it and stage nothing.
 - An `Err` of `sync` or `flush` does not say whether the staged batch was
   committed before it or dropped. A caller that must know calls `commit` before
   either: an `Err` of that is the batch's, and after its `Ok` an `Err` of the
@@ -191,7 +195,7 @@ policy is refused (`ErrorKind::Unsupported`).
 
 | `Isolation` | under `Batch` | under `Write` |
 |---|---|---|
-| `Latest`, the default | every commit before the read, and none of a batch in the making | every write before the read; a scan reads each key as it comes to it |
+| `Latest`, the default | every commit before the read, and none of a batch in the making | every write before the read; a scan or a cursor reads each key as it was at a moment of its own |
 | `Snapshot` | the last commit before `Reader::snapshot`, until `release` | every write before `Reader::snapshot`, until `release` |
 | `Dirty` | the writer's staged batch too | as `Latest` |
 
@@ -434,7 +438,8 @@ A commit can also answer a failure that came before it: any other failure of
 the store's own thread, such as a damaged segment met by a merge, is answered
 once by the next commit, which commits nothing. Stage its batch again, but not
 under `Atomicity::Write`, where its writes stand and an `append` made again is a
-second value.
+second value. A `close` that meets one goes on, and answers it once every commit
+is durable.
 
 ## Readers on other threads
 
@@ -447,7 +452,9 @@ Beside the one writer, reads under `Isolation::Latest`, the default, are
 linearizable. A read sees every commit that had returned when it began, and
 never an older state than one a read that had ended by then saw, through
 whichever handle. A read or a scan is of one state, and the next may be of a
-newer one. A snapshot is taken as a read is made, and stays there.
+newer one. A snapshot is taken as a read is made, and stays there. Where handles
+write too (`Atomicity::Write`) a read of one key is of one moment and a scan is
+not: see [Writers on other threads](#writers-on-other-threads).
 
 One read is older. A read made inside another read's callback, or through a
 handle while one of its cursors stands, is part of that read or cursor and sees
@@ -494,6 +501,18 @@ The `Db` is still held by one thread at a time, and does what no handle can:
 makes room, and a handle's write that waits for that answers `Ok(false)`, a
 conditional one `Ok(CondWrite::Full)`, with nothing written: the table is full,
 a snapshot or a scan has closed it, or no handle has written yet or for a while.
+
+Each write stands or fails by itself. A conditional write and a handle's write
+answer for their own. A `put`, an `append` or a `delete` of the `Db`'s that the
+store did not take, for its size or for want of memory, is told once, by the next
+`commit`, `rollback`, `sync`, `flush` or `close`. An `Err` of one of those drops
+no write the store took, and a failure that waits to be told stops no write made
+after it.
+
+A scan or a cursor there reads each key as it was at a moment of its own, and
+the moments of two keys may come in either order. What a scan has handed over, a
+read by key finds. For every key at one moment, hold a snapshot
+(`Isolation::Snapshot`).
 
 ```rust,no_run
 use std::sync::Mutex;

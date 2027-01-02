@@ -67,6 +67,8 @@ the open, and refuses a newer one by its version.
   batch again first, or it commits an empty batch and is answered `Ok`.
 - A transaction refused because a key or a value is too long also drops what was
   staged before `begin`, as any commit that fails does.
+- `Db::put_if` and `Db::delete_if` behind a failure that waits for the next commit
+  answer a copy of it and stage nothing, since that commit drops the batch.
 - A failure of what a `commit` does once its batch is committed, a seal for one,
   is answered by a later call. 0.1.0's `commit` answered it, over a batch that
   was in the store.
@@ -366,6 +368,10 @@ the open, and refuses a newer one by its version.
   zeroes.
 - A `flush` that fails leaves `SyncPolicy::EveryN(n)`'s count of unsynced commits as
   it stood. It began the count anew, so a power cut could take nearly twice `n`.
+- `Db::close` past a failure that is answered once, such as a write refused for its
+  size or a merge that met damage, flushes the store all the same and answers the
+  failure at its end. It returned at once, and under `SyncPolicy::EveryN` and
+  `Explicit` a power cut after it could take commits no sync had covered.
 - A committed empty value may stand anywhere in the live table. At the end of one of
   its 4 MiB blocks, a read, a scan and the seal panicked.
 - A store whose log file a power cut left short of its first page's header takes

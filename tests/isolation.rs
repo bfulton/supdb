@@ -352,6 +352,9 @@ struct Life<'a> {
     /// The states since the last sync, those of earlier lives too.
     left: Vec<Left>,
     armed: Armed,
+    /// A write on a condition was answered a copy of a failure that waits for
+    /// the call that ends the batch, which is to answer it still.
+    waits: bool,
     /// A sync of the log failed: every call after it answers so.
     kept: bool,
     /// The keys left of an ordered stretch, and the last of them.
@@ -472,6 +475,10 @@ impl Life<'_> {
                     self.trail
                         .wrong(&format!("{what} answered Ok over a key too long"));
                 }
+                if self.waits {
+                    self.trail
+                        .wrong(&format!("{what} answered Ok over a failure that waited"));
+                }
                 if durable {
                     self.left.clear();
                 }
@@ -515,6 +522,7 @@ impl Life<'_> {
         self.staged = self.committed.clone();
         self.n = 0;
         self.too_long = false;
+        self.waits = false;
         self.answered(what);
         self.reads(what);
     }
@@ -707,6 +715,18 @@ impl Life<'_> {
                 self.n += 1;
             }
             Ok(false) => {}
+            // What an earlier write of the batch met, and the batch's end
+            // answers.
+            Err(e) if self.armed == Armed::Write => {
+                if self.db.fail_no_wal_write() {
+                    self.trail.wrong(&format!(
+                        "a write on a condition failed before any write did: {e}"
+                    ));
+                }
+                self.trail
+                    .say(format!("a write on a condition behind a failure: {e}"));
+                self.waits = true;
+            }
             Err(e) => self.refused("a write on a condition", &e),
         }
         let after = "after a write on a condition";
@@ -723,9 +743,14 @@ impl Life<'_> {
         self.staged = self.committed.clone();
         self.n = 0;
         self.answered("a rollback");
-        if let Err(e) = e {
-            self.refused("a rollback", &e);
+        match e {
+            Err(e) => self.refused("a rollback", &e),
+            Ok(()) if self.waits => self
+                .trail
+                .wrong("a rollback answered Ok over a failure that waited"),
+            Ok(()) => {}
         }
+        self.waits = false;
         self.reads("a rollback");
     }
 
@@ -1037,6 +1062,7 @@ fn live(
         too_long: false,
         left: was.left.clone(),
         armed: Armed::Nothing,
+        waits: false,
         kept: false,
         ordered: 0,
         high: was.high,
@@ -1092,6 +1118,7 @@ fn live(
         too_long,
         mut left,
         armed,
+        waits,
         kept,
         high,
         id,
@@ -1108,6 +1135,7 @@ fn live(
         End::Close => match db.close() {
             Ok(()) if kept => trail.wrong("a close answered Ok behind a failed sync"),
             Ok(()) if too_long => trail.wrong("a close answered Ok over a key too long"),
+            Ok(()) if waits => trail.wrong("a close answered Ok over a failure that waited"),
             Ok(()) => closed = true,
             Err(e) if !kept && !too_long && armed == Armed::Nothing => {
                 trail.wrong(&format!("a close failed with nothing the matter: {e}"))

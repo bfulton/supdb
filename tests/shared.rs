@@ -1359,7 +1359,7 @@ fn rmws_on_threads_each_replace_the_value_they_read() {
 /// key and its first write of it is a read below the table and an insert
 /// the threads race for. Of each key, every value but the last is read by
 /// exactly one of them and the last by none. The race is made wide by a
-/// hold in `a_handles_rmw_that_another_write_comes_between_reads_again`;
+/// hold in `a_handles_rmw_another_write_comes_into_replaces_that_write`;
 /// here it is run as it comes, the reads below counted.
 #[test]
 fn rmws_on_threads_over_keys_a_fresh_table_lacks_each_replace_the_value_they_read() {
@@ -1463,29 +1463,37 @@ fn rmws_on_threads_over_keys_a_fresh_table_lacks_each_replace_the_value_they_rea
 
 /// A handle's read-modify-write of a key the live table lacks, held past
 /// its read of the key below the table (`Reader::hold_rmw_reads`), while
-/// another handle puts the key: the held one finds the key in the table
-/// with a newer value than it read, reads again, and replaces the other's
-/// value, handed that value and not the one below. And held past its probe
-/// instead (`Reader::hold_cond_inserts`), over a key that is nowhere: the
-/// other's insert takes the slot, and the held one reads again the same.
+/// another handle writes the key: the held one is put over what the key holds by
+/// then, with nothing read again. Past the other's put it is handed that
+/// value, and not the older one the put ended; past the other's append the
+/// older one and the appended. And held past its probe instead
+/// (`Reader::hold_cond_inserts`), over a key that is nowhere: the other's
+/// insert takes the slot, and the held one probes again, once.
 #[test]
-fn a_handles_rmw_that_another_write_comes_between_reads_again() {
+fn a_handles_rmw_another_write_comes_into_replaces_that_write() {
     let _w = Watchdog::arm("the held rmw test waited a minute");
     let d = scratch("rmwagain");
     let mut db = Db::create(&d, options(64 << 20)).unwrap();
     db.put(b"seen", b"below");
+    db.put(b"list", b"below");
     db.commit().unwrap();
     db.flush().unwrap();
     let (mut a, b) = (db.reader().unwrap(), db.reader().unwrap());
-    for (n, (what, key)) in [("read", b"seen".as_slice()), ("insert", b"fresh")]
-        .into_iter()
-        .enumerate()
-    {
+    for (what, key, want, again) in [
+        ("read", b"seen".as_slice(), vec![b"from b".to_vec()], 0),
+        (
+            "append",
+            b"list",
+            vec![b"below".to_vec(), b"from b".to_vec()],
+            0,
+        ),
+        ("insert", b"fresh", vec![b"from b".to_vec()], 1),
+    ] {
         let hold = |on: bool| {
-            if what == "read" {
-                b.hold_rmw_reads(on)
-            } else {
+            if what == "insert" {
                 b.hold_cond_inserts(on)
+            } else {
+                b.hold_rmw_reads(on)
             }
         };
         hold(true);
@@ -1498,20 +1506,20 @@ fn a_handles_rmw_that_another_write_comes_between_reads_again() {
                 (got, a)
             });
             wait_for("the first's insert held", || b.cond_insert_held());
-            assert!(b.put(key, b"from b").unwrap(), "{what}: the other's put");
+            let other = match what {
+                "append" => b.append(key, b"from b"),
+                _ => b.put(key, b"from b"),
+            };
+            assert!(other.unwrap(), "{what}: the other's write");
             hold(false);
             h.join().unwrap()
         });
         a = back;
+        assert_eq!(got, want, "{what}: the values the put replaced");
         assert_eq!(
-            got,
-            vec![b"from b".to_vec()],
-            "{what}: the value the put replaced"
-        );
-        assert_eq!(
-            a.stats().cond_again as usize,
-            n + 1,
-            "{what}: read again once"
+            a.stats().cond_again,
+            again,
+            "{what}: the inserts that lost their slot"
         );
         assert_eq!(
             handle_values(&a, key),
@@ -1521,9 +1529,164 @@ fn a_handles_rmw_that_another_write_comes_between_reads_again() {
     }
     drop((a, b));
     db.flush().unwrap();
-    assert_eq!(values(&db, b"seen"), vec![b"from a".to_vec()]);
-    assert_eq!(values(&db, b"fresh"), vec![b"from a".to_vec()]);
+    for key in [&b"seen"[..], b"list", b"fresh"] {
+        assert_eq!(values(&db, key), vec![b"from a".to_vec()]);
+    }
     drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A list one handle appends to as fast as it can while another takes what is
+/// in it by read-modify-writes: every one of them ends, none going round for an
+/// append that came between, and each value is taken once and in order, by
+/// one of them or by the last, made with the appends over.
+#[test]
+fn a_list_taken_beside_the_handle_that_appends_to_it_is_taken_whole() {
+    const VALUES: u64 = 100_000;
+    let _w = Watchdog::arm("the taken list's test waited a minute");
+    let d = scratch("takenlist");
+    let mut db = Db::create(&d, options(256 << 20)).unwrap();
+    db.append(b"list", &0u64.to_le_bytes());
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let (a, b) = (db.reader().unwrap(), db.reader().unwrap());
+    let over = &std::sync::atomic::AtomicBool::new(false);
+    let (taken, takes, again) = std::thread::scope(|s| {
+        s.spawn(move || {
+            for i in 1..VALUES {
+                assert!(a.append(b"list", &i.to_le_bytes()).unwrap(), "room");
+            }
+            over.store(true, std::sync::atomic::Ordering::Release);
+        });
+        let (mut taken, mut takes) = (Vec::new(), 0);
+        loop {
+            let last = over.load(std::sync::atomic::Ordering::Acquire);
+            let mut take = |v: &[u8]| {
+                if !v.is_empty() {
+                    taken.push(u64::from_le_bytes(v.try_into().unwrap()));
+                }
+            };
+            assert!(b.rmw(b"list", b"", vf(&mut take)).unwrap(), "room");
+            takes += 1;
+            if last {
+                break (taken, takes, b.stats().cond_again);
+            }
+        }
+    });
+    eprintln!(
+        "{} values in {takes} takes, {again} slots lost",
+        taken.len()
+    );
+    assert!(
+        taken.iter().copied().eq(0..VALUES),
+        "each once and in order: {} taken",
+        taken.len()
+    );
+    // The key's one insert, which either may lose the slot to the other.
+    assert!(again <= 1, "{again} takes made again");
+    assert_eq!(handle_values(&b, b"list"), vec![b"".to_vec()]);
+    drop((b, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Four handles write one key at once, each by a call of its own -- an append,
+/// a put, a put on condition of the value below the table and a read-modify-write
+/// -- over keys the live table lacks: what each call answered and what the
+/// key holds after them are those of the four made one after another in one
+/// order, for every key.
+#[test]
+fn writes_of_one_key_by_four_handles_are_of_one_order() {
+    use std::sync::atomic::{AtomicUsize, Ordering::AcqRel, Ordering::Acquire};
+    const KEYS: usize = 20_000;
+    /// The keys the four write between two meetings, each from another of them.
+    const MET: usize = 4;
+    /// What the read-modify-write replaced, whether the put on condition was
+    /// made, and what the key holds.
+    type Said = (Vec<Vec<u8>>, bool, Vec<Vec<u8>>);
+    let _w = Watchdog::arm("the four handles' test waited a minute");
+    let d = scratch("oneorder");
+    let mut db = Db::create(&d, options(256 << 20)).unwrap();
+    let k = |i: usize| format!("key-{i:06}").into_bytes();
+    for i in 0..KEYS {
+        db.append(&k(i), b"below");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    let handles = [(); 4].map(|()| db.reader().unwrap());
+    let met = AtomicUsize::new(0);
+    let mut of: Vec<Vec<(Vec<Vec<u8>>, bool)>> = std::thread::scope(|s| {
+        let threads: Vec<_> = handles
+            .into_iter()
+            .enumerate()
+            .map(|(t, r)| {
+                let met = &met;
+                s.spawn(move || {
+                    let mut said = vec![(Vec::new(), false); KEYS];
+                    for first in (0..KEYS).step_by(MET) {
+                        met.fetch_add(1, AcqRel);
+                        while met.load(Acquire) < 4 * (first / MET + 1) {
+                            std::thread::yield_now();
+                        }
+                        for j in 0..MET {
+                            let i = first + (j + t) % MET;
+                            let (k, said) = (k(i), &mut said[i]);
+                            match t {
+                                0 => assert!(r.append(&k, b"appended").unwrap()),
+                                1 => assert!(r.put(&k, b"put").unwrap()),
+                                2 => {
+                                    let done = r.put_if(&k, Some(b"below"), b"on condition");
+                                    let done = done.unwrap();
+                                    assert_ne!(done, supdb::CondWrite::Full, "room");
+                                    said.1 = done == supdb::CondWrite::Applied;
+                                }
+                                _ => {
+                                    let mut keep = |v: &[u8]| said.0.push(v.to_vec());
+                                    assert!(r.rmw(&k, b"over it", vf(&mut keep)).unwrap());
+                                }
+                            }
+                        }
+                    }
+                    said
+                })
+            })
+            .collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+    // The four in each of their orders, each call's effect as it is documented.
+    let mut orders: Vec<Said> = Vec::new();
+    for order in 0..4usize.pow(4) {
+        let calls = [0, 1, 2, 3].map(|at| order / 4usize.pow(at) % 4);
+        if (0..4).any(|c| !calls.contains(&c)) {
+            continue;
+        }
+        let (mut old, mut made, mut holds) = (Vec::new(), false, vec![b"below".to_vec()]);
+        for call in calls {
+            match call {
+                0 => holds.push(b"appended".to_vec()),
+                1 => holds = vec![b"put".to_vec()],
+                2 => {
+                    made = holds.last().is_some_and(|v| v == b"below");
+                    if made {
+                        holds = vec![b"on condition".to_vec()];
+                    }
+                }
+                _ => old = std::mem::replace(&mut holds, vec![b"over it".to_vec()]),
+            }
+        }
+        orders.push((old, made, holds));
+    }
+    assert_eq!(orders.len(), 24);
+    let (rmws, conds) = (of.pop().unwrap(), of.pop().unwrap());
+    let r = db.reader().unwrap();
+    let mut came = std::collections::BTreeSet::new();
+    for (i, (rmw, cond)) in rmws.into_iter().zip(conds).enumerate() {
+        let said: Said = (rmw.0, cond.1, handle_values(&r, &k(i)));
+        assert!(orders.contains(&said), "key {i}: {said:?} is of no order");
+        came.insert(said);
+    }
+    eprintln!("the four came in {} orders told apart", came.len());
+    assert!(came.len() > 1, "premise: more than one order came");
+    drop((r, db));
     let _ = std::fs::remove_dir_all(&d);
 }
 

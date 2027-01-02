@@ -1152,6 +1152,372 @@ fn handles_share_the_table_and_the_writer_takes_it_back_round_after_round() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A store's keys, each with its values, oldest first.
+type Lists = BTreeMap<Vec<u8>, Vec<Vec<u8>>>;
+
+/// A life's choices, from its seed.
+struct Draw(u64);
+
+impl Draw {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn of<T: Copy>(&mut self, these: &[T]) -> T {
+        these[self.next() as usize % these.len()]
+    }
+
+    /// The empty key, one at either end of the order, a long one, or one of
+    /// ninety.
+    fn key(&mut self) -> Vec<u8> {
+        let n = self.next() as usize;
+        match self.next() % 16 {
+            0 => Vec::new(),
+            1 => vec![0xff; 1 + n % 4],
+            2 => vec![0; 1 + n % 4],
+            3 => [&[b'L'; 3000][..], &[n as u8 % 4]].concat(),
+            4..=7 => format!("u{}", n % 40).into_bytes(),
+            _ => (n as u32 % 50).to_be_bytes().to_vec(),
+        }
+    }
+
+    /// The empty value, one about a length a record or a table turns on, or
+    /// a plain one.
+    fn value(&mut self) -> Vec<u8> {
+        let len = self.of(&[0, 1, 7, 8, 9, 127, 128, 1000, 5000, 92, 92, 92, 92, 92]);
+        let with = self.next().to_le_bytes();
+        (0..len).map(|i| with[i % 8] ^ (i / 8) as u8).collect()
+    }
+}
+
+/// How often the lives of a test met what it is for.
+#[derive(Debug, Default)]
+struct Met {
+    /// Handles' writes made, and the times one waited for room.
+    writes: usize,
+    refused: usize,
+    /// Of those made, the ones inside a scan's callback and beside a cursor.
+    inside: usize,
+    beside: usize,
+    /// Snapshots taken inside a scan's callback or beside a cursor.
+    snapshots: usize,
+    /// The writer's appends with a run of ordered ingest open.
+    runs: usize,
+    /// Tables installed for the handles, and the stores opened again.
+    shared: usize,
+    reopened: usize,
+}
+
+/// `k` read by `r`, held to `lists`: its values, and their count.
+fn reads(r: &supdb::Reader, lists: &Lists, k: &[u8], what: &str) {
+    let want = lists.get(k).map_or(&[][..], Vec::as_slice);
+    let got = handle_values(r, k);
+    assert_eq!(got.len(), want.len(), "{what}: the values of {k:?}");
+    assert!(got == want, "{what}: {k:?} holds other values");
+    assert_eq!(r.count(k).unwrap(), want.len() as u64, "{what}: {k:?}");
+}
+
+/// A walk `g` draws by `r`, held to `lists`: a scan, a range, its pages or a
+/// cursor.
+fn walks(r: &supdb::Reader, lists: &Lists, g: &mut Draw, what: &str) {
+    let from = if g.of(&[true, false]) {
+        Vec::new()
+    } else {
+        g.key()
+    };
+    let mut limit = g.of(&[usize::MAX, 20, 60]);
+    let mut to = None;
+    let mut got = Vec::new();
+    let mut take = |k: &[u8], v: &[u8]| got.push((k.to_vec(), v.to_vec()));
+    let how = g.of(&["a scan", "a range", "pages", "a cursor"]);
+    match how {
+        "a scan" => r.scan(&from, limit, kv(&mut take)).map(|_| ()).unwrap(),
+        "a range" => {
+            let end = g.key();
+            r.scan_range(&from, &end, limit, kv(&mut take)).unwrap();
+            to = Some(end);
+        }
+        "pages" => {
+            limit = usize::MAX;
+            let mut next = Some(from.clone());
+            while let Some(at) = next {
+                next = r.scan_page(&at, 7, kv(&mut take)).unwrap().next;
+            }
+        }
+        _ => {
+            let mut c = r.cursor(&from, limit);
+            while let Some((k, v)) = c.next_value().unwrap() {
+                take(k, v);
+            }
+        }
+    }
+    let want: Vec<_> = lists
+        .range(from.clone()..)
+        .take_while(|(k, _)| to.as_ref().is_none_or(|to| *k < to))
+        .take(limit)
+        .flat_map(|(k, vs)| vs.iter().map(move |v| (k.clone(), v.clone())))
+        .collect();
+    assert_eq!(got.len(), want.len(), "{what}: {how} from {from:?}");
+    assert!(got == want, "{what}: {how} from {from:?} met other values");
+}
+
+/// One write `g` draws, by the handle `r` and into `lists`, made again for as
+/// long as `room` makes some: its key, or none where it was not made.
+fn writes(
+    r: &supdb::Reader,
+    lists: &mut Lists,
+    g: &mut Draw,
+    mut room: impl FnMut() -> bool,
+) -> Option<Vec<u8>> {
+    use supdb::CondWrite::{Applied, Full, Refused};
+    let (k, v, how) = (g.key(), g.value(), g.next() % 12);
+    let was = lists.get(&k).cloned().unwrap_or_default();
+    let newest = was.last().map(Vec::as_slice);
+    let not_it = [newest.unwrap_or_default(), b"+"].concat();
+    loop {
+        let made = match how {
+            0..=3 => r.put(&k, &v).unwrap(),
+            4 | 5 => r.append(&k, &v).unwrap(),
+            6 => r.delete(&k).unwrap(),
+            7 | 8 => {
+                let mut old = Vec::new();
+                let mut keep = |o: &[u8]| old.push(o.to_vec());
+                let made = r.rmw(&k, &v, vf(&mut keep)).unwrap();
+                let want = if made { &was[..] } else { &[] };
+                assert!(old == want, "what an rmw of {k:?} replaced");
+                made
+            }
+            9 | 10 => {
+                let refused = r.put_if(&k, Some(&not_it), &v).unwrap();
+                assert_ne!(refused, Applied, "{k:?} does not hold it");
+                let made = r.put_if(&k, newest, &v).unwrap();
+                assert_ne!(made, Refused, "{k:?} holds it");
+                made != Full
+            }
+            _ => {
+                let made = r.delete_if(&k, newest).unwrap();
+                assert_ne!(made, Refused, "{k:?} holds it");
+                made != Full
+            }
+        };
+        if made {
+            match how {
+                4 | 5 => lists.entry(k.clone()).or_default().push(v),
+                6 | 11 => drop(lists.remove(&k)),
+                _ => drop(lists.insert(k.clone(), vec![v])),
+            }
+            return Some(k);
+        }
+        if !room() {
+            return None;
+        }
+    }
+}
+
+/// `calls` calls of a store and of two handles of it, drawn by `seed`.
+fn lives(seed: u64, calls: usize, met: &mut Met) {
+    use supdb::{Upkeep, ZPages};
+    let g = &mut Draw(seed);
+    let d = common::scratch("lives");
+    let o = Options {
+        seal_bytes: g.of(&[64 << 10, 256 << 10, 2 << 20]),
+        shared_table_bytes: g.of(&[0, 64 << 10, 1 << 20]),
+        shared_index_slots: g.of(&[0, 16, 256]),
+        inline_bytes: g.of(&[256, 0, 8, 4096]),
+        l0_trigger: g.of(&[4, 1, 2, 8]),
+        partition_bytes: g.of(&[None, Some(4 << 10), Some(64 << 10)]),
+        upkeep: g.of(&[Upkeep::Inline, Upkeep::Background(1)]),
+        zpages: g.of(&[ZPages::Auto, ZPages::Always, ZPages::Off]),
+        ..options()
+    };
+    let hands = |db: &mut Db| vec![db.writer().unwrap(), db.reader().unwrap()];
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    let mut hs = hands(&mut db);
+    let mut lists = Lists::new();
+    let mut held: Vec<(supdb::Reader, Lists)> = Vec::new();
+    let mut top = 0u32;
+    for call in 0..calls {
+        let what = &format!("seed {seed}, call {call}");
+        let (h, other) = g.of(&[(0, 1), (1, 0)]);
+        match g.next() % 40 {
+            // A handle's write, the writer's commits making its room.
+            0..=13 => {
+                let made = writes(&hs[h], &mut lists, g, || {
+                    met.refused += 1;
+                    db.commit().is_ok()
+                });
+                let k = made.expect("the writer's commits make room");
+                met.writes += 1;
+                for r in [&hs[h], &hs[other], &*db] {
+                    reads(r, &lists, &k, what);
+                }
+            }
+            // The writer's own.
+            14..=18 => {
+                let (k, v) = (g.key(), g.value());
+                let list = lists.entry(k.clone()).or_default();
+                let newest = list.last().map(Vec::as_slice);
+                let how = g.next() % 6;
+                match how {
+                    0 | 1 => db.put(&k, &v),
+                    2 => db.append(&k, &v),
+                    3 => db.delete(&k),
+                    4 => assert!(db.put_if(&k, newest, &v).unwrap(), "{what}"),
+                    _ => assert!(db.delete_if(&k, newest).unwrap(), "{what}"),
+                }
+                if how != 2 {
+                    list.clear();
+                }
+                if how == 3 || how == 5 {
+                    lists.remove(&k);
+                } else {
+                    list.push(v);
+                }
+                reads(&db, &lists, &k, what);
+                reads(&hs[h], &lists, &k, what);
+            }
+            // A load in key order over every other key, which is a run of
+            // ordered ingest where no handle writes beside it.
+            19..=21 => {
+                let alone = g.of(&[true, false]);
+                if alone {
+                    hs.clear();
+                    db.flush().unwrap();
+                }
+                for _ in 0..g.next() % 30 {
+                    top += 1;
+                    let k = [&[0xff; 5][..], &top.to_be_bytes()].concat();
+                    let v = g.value();
+                    db.append(&k, &v);
+                    lists.insert(k.clone(), vec![v]);
+                    met.runs += usize::from(db.run_attends().is_some());
+                    if g.next() % 8 == 0 {
+                        reads(&db, &lists, &k, what);
+                    }
+                }
+                if alone {
+                    hs = hands(&mut db);
+                }
+                walks(&hs[h], &lists, g, what);
+            }
+            // Writes inside the handle's own scan.
+            22..=24 => {
+                let (r, from) = (&hs[h], g.key());
+                let mut left = 3;
+                let mut write = |_: &[u8], _: &[u8]| {
+                    if left == 0 {
+                        return;
+                    }
+                    left -= 1;
+                    if let Some(k) = writes(r, &mut lists, g, || false) {
+                        met.inside += 1;
+                        reads(r, &lists, &k, what);
+                        walks(r, &lists, g, what);
+                    }
+                };
+                r.scan(&from, 3, kv(&mut write)).unwrap();
+            }
+            // Writes beside a cursor of the handle's own, whose every value is
+            // one its key held since the cursor was made.
+            25..=27 => {
+                let (r, from) = (&hs[h], g.key());
+                let mut was = vec![lists.clone()];
+                let mut c = r.cursor(&from, 20);
+                for _ in 0..3 {
+                    let made = writes(r, &mut lists, g, || db.commit().is_ok());
+                    met.beside += usize::from(made.is_some());
+                    walks(r, &lists, g, what);
+                    was.push(lists.clone());
+                    if let Some((k, v)) = c.next_value().unwrap() {
+                        let then = |l: &Lists| l.get(k).is_some_and(|vs| vs.iter().any(|x| x == v));
+                        assert!(was.iter().any(then), "{what}: a cursor's value of {k:?}");
+                    }
+                }
+            }
+            // A snapshot of another handle's: inside its own scan, beside its
+            // own cursor, or with no read under way.
+            28..=30 if held.len() < 3 => {
+                let r = db.reader().unwrap();
+                match g.next() % 3 {
+                    0 if !lists.is_empty() => {
+                        r.scan(b"", 1, kv(&mut |_, _| r.snapshot())).unwrap();
+                        met.snapshots += 1;
+                    }
+                    1 => {
+                        let c = r.cursor(b"", 10);
+                        r.snapshot();
+                        drop(c);
+                        met.snapshots += 1;
+                    }
+                    _ => r.snapshot(),
+                }
+                held.push((r, lists.clone()));
+            }
+            31..=33 if !held.is_empty() => {
+                let i = g.next() as usize % held.len();
+                let (r, then) = &held[i];
+                reads(r, then, &g.key(), what);
+                walks(r, then, g, what);
+                if g.of(&[true, false]) {
+                    let (r, _) = held.swap_remove(i);
+                    r.release();
+                    walks(&r, &lists, g, what);
+                }
+            }
+            34 => db.commit().unwrap(),
+            35 => db.seal().unwrap(),
+            36 => match g.next() % 3 {
+                0 => db.flush().unwrap(),
+                1 => db.sync().unwrap(),
+                _ => db.settle().unwrap(),
+            },
+            // Scans with no write between them, which close a table no handle
+            // writes.
+            37 => (0..4).for_each(|_| walks(&hs[h], &lists, g, what)),
+            38 if g.next() % 6 == 0 => {
+                hs.clear();
+                held.clear();
+                met.shared += db.share_counts()[0] as usize;
+                db.close().unwrap();
+                db = Db::open(&d, o.clone()).unwrap();
+                hs = hands(&mut db);
+                lists.keys().for_each(|k| reads(&db, &lists, k, what));
+                met.reopened += 1;
+            }
+            _ => walks(&db, &lists, g, what),
+        }
+    }
+    met.shared += db.share_counts()[0] as usize;
+    drop((held, hs, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Lives of a store that takes each write by itself, each drawn by its seed:
+/// the store's options, then the calls of its writer and of two handles --
+/// writes of every kind, by themselves, inside a scan's callback and beside a
+/// cursor, a run of ordered ingest, snapshots, reads by key, scans, ranges, pages
+/// and cursors, commits, seals, flushes and reopenings. Every answer is the
+/// model's, which takes each write as it is made.
+#[test]
+fn every_call_beside_two_handles_that_write_answers_the_model() {
+    let _w = Watchdog::arm("the modelled lives waited a minute");
+    let mut met = Met::default();
+    for seed in 0..10 {
+        lives(seed, 250, &mut met);
+    }
+    eprintln!("{met:?}");
+    let writes = [met.writes, met.refused, met.inside, met.beside];
+    let rest = [met.snapshots, met.runs, met.shared, met.reopened];
+    assert!(
+        writes.iter().chain(&rest).all(|&n| n > 0),
+        "premise: {met:?}"
+    );
+}
+
 struct StopOnDrop<'a>(&'a AtomicBool);
 
 impl Drop for StopOnDrop<'_> {
@@ -2071,7 +2437,7 @@ fn the_table_installed_for_the_handles_fits_a_room_under_its_cap() {
     }
 }
 
-/// A table of the least cap, four strides, takes the entries that fill it:
+/// A table of the least cap, four whole strides, takes the entries that fill it:
 /// its index is sized for the cap it has, whatever less the seal's bytes ask.
 #[test]
 fn a_table_of_the_least_cap_is_full_by_its_bytes() {
@@ -2092,6 +2458,51 @@ fn a_table_of_the_least_cap_is_full_by_its_bytes() {
     db.commit().unwrap();
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A table takes what its handles put until about half of it at the least is
+/// laid down, however many they are and however little each of them puts: one
+/// handle, more than the table has whole strides, and one a put. A put is
+/// answered `false`, for the commit that makes room, no oftener than that.
+#[test]
+fn a_table_is_filled_by_the_bytes_put_however_many_handles_put_them() {
+    const CAP: usize = 256 << 10;
+    const PUTS: usize = 5_000;
+    // What a record of these keys and values lays down.
+    const LAID: usize = PUTS * 160;
+    for handles in [1, 5, 17, 64, PUTS] {
+        let (d, mut db, _) = loaded(
+            &format!("share-filled-{handles}"),
+            Options {
+                seal_bytes: 32 << 10,
+                ..options()
+            },
+        );
+        let mut hs: Vec<_> = (0..handles.min(64)).map(|_| db.writer().unwrap()).collect();
+        let fill = |i: usize| format!("fill-{i:06}").into_bytes();
+        let mut refused = 0;
+        for i in 0..PUTS {
+            let at = i % hs.len();
+            if handles == PUTS {
+                hs[at] = db.writer().unwrap();
+            }
+            while !hs[at].put(&fill(i), &[7; 100]).unwrap() {
+                refused += 1;
+                db.commit().unwrap();
+            }
+        }
+        assert!(refused > 0, "premise: a table filled, {handles} handles");
+        assert!(
+            refused * CAP * 2 <= LAID * 5,
+            "{handles} handles: {refused} tables filled by {LAID} bytes"
+        );
+        for i in (0..PUTS).step_by(97) {
+            assert_eq!(values(&db, &fill(i)), [[7; 100]], "{handles} handles: {i}");
+        }
+        drop(hs);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }
 
 /// The table the writer installs for its handles is made whole before it
@@ -3393,4 +3804,417 @@ fn a_write_by_itself_is_seen_as_it_is_made_and_dropped_by_nothing() {
     }
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A write of the `Db`'s own in a store that takes each write by itself is
+/// made whatever failure waits for a commit: a write refused for its length, or
+/// a merge's. Each of the five writes, over a live table with nothing in it,
+/// one the handles write, one a snapshot has closed to writes, and a run of
+/// ordered ingest: it is read as its call returns, and a conditional one
+/// answers that it was made. The next commit answers the failure, the one
+/// after it is `Ok`, and the store reopened after a flush holds the write.
+#[test]
+fn a_write_behind_a_waiting_failure_is_made_and_the_failure_told_once() {
+    let _w = Watchdog::arm("a write behind a failure waited a minute");
+    let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
+    let why = "a merge met a damaged segment";
+    let calls = ["put", "append", "delete", "put_if", "delete_if"];
+    for (merge, table) in [false, true]
+        .into_iter()
+        .flat_map(|m| ["empty", "the handles'", "closed", "a run"].map(|t| (m, t)))
+    {
+        for call in calls {
+            let what = format!("{call} over {table}, behind a merge's: {merge}");
+            let d = common::scratch("behind-failure");
+            let mut db = Db::create(&d, by_write()).unwrap();
+            db.append(b"k", b"old");
+            db.append(b"z", b"z");
+            db.commit().unwrap();
+            db.flush().unwrap();
+            let shared = table == "the handles'" || table == "closed";
+            let r = if shared {
+                db.writer().unwrap()
+            } else {
+                db.reader().unwrap()
+            };
+            if shared {
+                assert!(r.put(b"other", b"v").unwrap(), "{what}, premise: shared");
+            }
+            if table == "closed" {
+                r.snapshot();
+                r.release();
+                assert!(!r.put(b"other", b"v").unwrap(), "{what}, premise: closed");
+            }
+            if table == "a run" {
+                db.append(b"zz", b"z");
+                db.commit().unwrap();
+                assert!(db.run_attends().is_some(), "{what}, premise: a run");
+            }
+            if merge {
+                db.put_segment_work_err(why);
+            } else {
+                db.append(&long, b"v");
+            }
+            let made = match call {
+                "put" => {
+                    db.put(b"k", b"new");
+                    true
+                }
+                "append" => {
+                    db.append(b"k", b"new");
+                    true
+                }
+                "delete" => {
+                    db.delete(b"k");
+                    true
+                }
+                "put_if" => db.put_if(b"k", Some(b"old"), b"new").unwrap(),
+                _ => db.delete_if(b"k", Some(b"old")).unwrap(),
+            };
+            assert!(made, "{what}: on the key's value");
+            let want: &[&[u8]] = match call {
+                "append" => &[b"old", b"new"],
+                "put" | "put_if" => &[b"new"],
+                _ => &[],
+            };
+            assert_eq!(values(&db, b"k"), want, "{what}: as made");
+            assert_eq!(handle_values(&r, b"k"), want, "{what}: by a handle");
+            let e = db.commit().expect_err("the failure is told");
+            if merge {
+                assert!(e.to_string().contains(why), "{what}: {e}");
+            } else {
+                assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}: {e}");
+            }
+            db.commit()
+                .unwrap_or_else(|e| panic!("{what}: told again: {e}"));
+            db.flush().unwrap();
+            drop((r, db));
+            let db = Db::open(&d, by_write()).unwrap();
+            assert_eq!(values(&db, b"k"), want, "{what}: reopened");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// A handle's scan holds the handle's own write made before it, with a cursor
+/// of the handle's standing since before the write, which keeps the one
+/// operation open over both: in a store that takes each write by itself, and in
+/// one that commits batches and whose handles alone write by themselves
+/// (`Options::held_frames` off).
+#[test]
+fn a_scan_beside_a_cursor_holds_the_handles_own_write() {
+    let handles_alone = Options {
+        sync: SyncPolicy::Explicit,
+        held_frames: false,
+        ..Options::default()
+    };
+    for (mode, o) in [("by write", by_write()), ("handles alone", handles_alone)] {
+        let d = common::scratch("cursor-own-write");
+        let mut db = Db::create(&d, o).unwrap();
+        for i in 0..100 {
+            lay(&mut db, &key(i), b"v");
+        }
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let w = db.writer().unwrap();
+        assert!(db.live_shared(), "{mode}, premise: the handles' table");
+        let keys = |r: &supdb::Reader, from: &[u8]| {
+            let mut got = Vec::new();
+            r.scan(from, usize::MAX, kv(&mut |k, _| got.push(k.to_vec())))
+                .unwrap();
+            got
+        };
+        let c = w.cursor(b"", 10);
+        assert_eq!(keys(&w, &key(98)), [key(98), key(99)], "{mode}");
+        for i in 100..103 {
+            assert!(w.put(&key(i), b"own").unwrap(), "{mode}, premise: taken");
+            let want: Vec<_> = (98..=i).map(key).collect();
+            assert_eq!(keys(&w, &key(98)), want, "{mode}: the handle's own put");
+            assert_eq!(handle_values(&w, &key(i)), [b"own".to_vec()], "{mode}");
+        }
+        drop(c);
+        drop((w, db));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Of what waits in a store that takes each write by itself, the next commit,
+/// or the next rollback, tells of the first write that was not taken, for its
+/// length or for the memory of the table it was to go to, and of no other. A
+/// failure that dropped none, a merge's, or the log's, which could not be told of
+/// the run a conditional put ended, is the commit's after that one, whichever
+/// of the two was met first. Each is told once, and every other write stands.
+#[test]
+fn a_write_not_taken_is_told_ahead_of_a_failure_that_dropped_none() {
+    let long = |n: usize| vec![b'k'; supdb::MAX_KEY_LEN + n];
+    let first_long = format!("a key of {} bytes", supdb::MAX_KEY_LEN + 1);
+    let merge = "a merge met a damaged segment";
+    let log = "the log's write failed";
+    for (waits, behind) in [("", false), (merge, false), (log, false), (log, true)] {
+        for (memory, rolled) in [(false, false), (false, true), (true, false), (true, true)] {
+            let what = format!(
+                "waits: {waits:?}, met behind: {behind}, memory: {memory}, rolled back: {rolled}"
+            );
+            let d = common::scratch("first-not-taken");
+            let mut db = Db::create(&d, by_write()).unwrap();
+            db.append(b"k", b"old");
+            db.append(b"z", b"z");
+            db.commit().unwrap();
+            db.flush().unwrap();
+            let mut model = Model::from([(b"k".to_vec(), b"old".to_vec())]);
+            model.insert(b"z".to_vec(), b"z".to_vec());
+            if waits == merge {
+                db.put_segment_work_err(merge);
+            }
+            if waits == log {
+                db.append(b"zz", b"z");
+                db.commit().unwrap();
+                assert!(db.run_attends().is_some(), "{what}, premise: a run");
+                model.insert(b"zz".to_vec(), b"z".to_vec());
+                model.insert(b"k".to_vec(), b"new".to_vec());
+            }
+            let end_run = |db: &mut Db| {
+                db.fail_next_wal_write(0);
+                assert!(db.put_if(b"k", Some(b"old"), b"new").unwrap(), "{what}");
+                assert!(!db.fail_no_wal_write(), "{what}, premise: refused");
+            };
+            if waits == log && !behind {
+                end_run(&mut db);
+            }
+            if memory {
+                // The table the put finds takes none, the writer's own or one
+                // the snapshot has closed, and no other can be made.
+                let r = db.reader().unwrap();
+                r.snapshot();
+                db.refuse_blocks(BlockSite::Any, 0, u64::MAX);
+                db.put(b"k", b"not taken");
+                assert!(db.blocks_refused() > 0, "{what}, premise: no memory");
+                db.refuse_blocks(BlockSite::Any, 0, 0);
+            }
+            db.append(&long(1), b"v");
+            if behind {
+                end_run(&mut db);
+            }
+            db.put(b"y", b"taken");
+            model.insert(b"y".to_vec(), b"taken".to_vec());
+            db.append(&long(2), b"v");
+            let first = if rolled { db.rollback() } else { db.commit() };
+            let e = first.expect_err("a write was not taken").to_string();
+            let said = if memory {
+                "a mapping refused"
+            } else {
+                &first_long
+            };
+            assert!(e.contains(said), "{what}: {e}");
+            if !waits.is_empty() {
+                let e = db.commit().expect_err("and the failure that dropped none");
+                assert!(e.to_string().contains(waits), "{what}: {e}");
+            }
+            db.commit()
+                .unwrap_or_else(|e| panic!("{what}: told again: {e}"));
+            db.rollback()
+                .unwrap_or_else(|e| panic!("{what}: told again: {e}"));
+            hold(&db, &model, &what);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// In a store that commits batches and whose handles alone write by themselves
+/// (`Options::held_frames` off), a put of the writer's into a table the handles
+/// have filled goes with its batch where a failure waits. Behind a refused write
+/// it is not made, and a rollback, which drops the two, answers nothing. A
+/// merge's failure the put meets itself, sealing that table, and the rollback
+/// answers it.
+#[test]
+fn a_put_over_a_full_table_behind_a_failure_goes_with_its_batch() {
+    let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
+    let why = "a merge met a damaged segment";
+    for merge in [false, true] {
+        let what = format!("behind a merge's: {merge}");
+        let d = common::scratch("full-batch");
+        let handles_alone = Options {
+            sync: SyncPolicy::Explicit,
+            held_frames: false,
+            seal_bytes: 64 << 10,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, handles_alone).unwrap();
+        db.append(b"k", b"old");
+        db.append(b"z", b"z");
+        db.commit().unwrap();
+        db.flush().unwrap();
+        let w = db.writer().unwrap();
+        assert!(db.live_shared(), "{what}, premise: the handles' table");
+        let full = (0..1 << 20).any(|i| !w.put(&key(i), &[7; 200]).unwrap());
+        assert!(full, "{what}, premise: full");
+        if merge {
+            db.put_segment_work_err(why);
+        } else {
+            db.append(&long, b"v");
+        }
+        db.put(b"k", b"not made");
+        assert_eq!(values(&db, b"k"), [b"old".to_vec()], "{what}");
+        match db.rollback() {
+            Ok(()) => assert!(!merge, "{what}: nothing told"),
+            Err(e) => assert!(merge && e.to_string().contains(why), "{what}: {e}"),
+        }
+        db.commit()
+            .unwrap_or_else(|e| panic!("{what}: told again: {e}"));
+        db.put(b"k", b"new");
+        db.commit().unwrap();
+        assert_eq!(values(&db, b"k"), [b"new".to_vec()], "{what}");
+        drop((w, db));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A conditional put of a key above every other is an append, as a put is: it
+/// stays in the run of ordered ingest and has the store share nothing. One of a
+/// key the run holds ends the run, and the handles' table takes it.
+#[test]
+fn a_conditional_put_above_every_key_stays_in_the_run() {
+    let d = common::scratch("cond-above");
+    let mut db = Db::create(&d, options()).unwrap();
+    for i in 0..50 {
+        assert!(db.put_if(&key(i), None, b"v").unwrap());
+        assert!(!db.put_if(&key(i), None, b"again").unwrap());
+        db.commit().unwrap();
+        assert!(db.run_attends().is_some(), "{i}: in the run");
+    }
+    assert_eq!(db.share_counts(), [0; 3], "nothing shared");
+    assert!(db.put_if(&key(7), Some(b"v"), b"new").unwrap());
+    assert!(db.run_attends().is_none(), "the run ended");
+    assert!(db.live_shared(), "the handles' table");
+    db.commit().unwrap();
+    let mut model: Model = (0..50).map(|i| (key(i), b"v".to_vec())).collect();
+    model.insert(key(7), b"new".to_vec());
+    hold(&db, &model, "after");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A failure a conditional write meets on its way and is made past is not its
+/// answer: the log, which cannot be told of the run the write ended, is the
+/// next commit's to answer, once. Where the store takes each write by itself the
+/// write stands, and so does one behind it. Where it does not, the commit drops
+/// the write with its batch, and one behind it is not made: it answers a copy of
+/// what waits.
+#[test]
+fn a_failure_a_conditional_write_is_made_past_is_the_commits() {
+    let batches = Options {
+        sync: SyncPolicy::EveryN(1000),
+        ..Options::default()
+    };
+    let log = "the log's write failed";
+    for (mode, o) in [("by write", by_write()), ("batches", batches)] {
+        let d = common::scratch("cond-past");
+        let mut db = Db::create(&d, o).unwrap();
+        db.append(&key(0), b"a");
+        db.append(&key(1), b"b");
+        db.commit().unwrap();
+        assert!(db.run_attends().is_some(), "{mode}, premise: a run");
+        db.fail_next_wal_write(0);
+        assert!(db.delete_if(&key(0), Some(b"a")).unwrap(), "{mode}: made");
+        assert!(!db.fail_no_wal_write(), "{mode}, premise: the log refused");
+        assert!(values(&db, &key(0)).is_empty(), "{mode}");
+        match db.put_if(&key(2), None, b"c") {
+            Ok(made) => assert!(made && mode == "by write", "{mode}: {made}"),
+            Err(e) => assert!(
+                mode == "batches" && e.to_string().contains(log),
+                "{mode}: {e}"
+            ),
+        }
+        let e = db.commit().expect_err("the log's failure").to_string();
+        assert!(e.contains(log), "{mode}: {e}");
+        db.commit()
+            .unwrap_or_else(|e| panic!("{mode}: told again: {e}"));
+        let (first, last): (&[&[u8]], &[&[u8]]) = match mode {
+            "batches" => (&[b"a"], &[]),
+            _ => (&[], &[b"c"]),
+        };
+        assert_eq!(values(&db, &key(0)), first, "{mode}");
+        assert_eq!(values(&db, &key(2)), last, "{mode}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Behind a failure the store keeps, a conditional write of a store that takes
+/// each write by itself answers that and is not made, whatever the key holds:
+/// here the disk's refusal of a run's writes, which cannot be taken back. Every
+/// commit after answers it too.
+#[test]
+fn a_conditional_write_behind_a_kept_failure_answers_it() {
+    let kept = |e: supdb::Error, what: &str| {
+        assert_eq!(e.kind(), supdb::ErrorKind::Kept, "{what}: {e}");
+    };
+    let d = common::scratch("cond-kept");
+    let mut db = Db::create(&d, each_written()).unwrap();
+    db.append(&key(0), b"a");
+    db.commit().unwrap();
+    assert!(db.run_attends().is_some(), "premise: a run");
+    db.append(&key(1), b"b");
+    db.fail_next_two_run_writes();
+    let e = db.commit().expect_err("the run's file refused");
+    kept(e, "premise");
+    for (k, expect) in [(key(0), Some(&b"a"[..])), (key(9), None)] {
+        kept(db.put_if(&k, expect, b"new").expect_err("kept"), "a put");
+        kept(db.delete_if(&k, expect).expect_err("kept"), "a delete");
+    }
+    assert_eq!(values(&db, &key(0)), [b"a".to_vec()]);
+    assert!(values(&db, &key(9)).is_empty());
+    kept(db.commit().expect_err("kept"), "a commit");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A conditional write that ends a run of ordered ingest, where the disk
+/// refuses what the run's commits left for a whole piece, answers that itself:
+/// the run stays open with every commit of it, no later call answers the
+/// refusal, and the same write is made once the disk takes it. In a store that
+/// takes each write by itself and in one that commits batches.
+#[test]
+fn a_conditional_write_that_cannot_end_a_run_answers_it_alone() {
+    let batches = Options {
+        sync: SyncPolicy::Explicit,
+        ..Options::default()
+    };
+    for (mode, o) in [("by write", by_write()), ("batches", batches)] {
+        for put in [true, false] {
+            let what = format!("{mode}, a put: {put}");
+            let d = common::scratch("cond-tail");
+            let mut db = Db::create(&d, o.clone()).unwrap();
+            db.append(&key(0), b"a");
+            db.append(&key(1), b"b");
+            db.commit().unwrap();
+            assert!(db.run_attends().is_some(), "{what}, premise: a run");
+            let write = |db: &mut Db| {
+                if put {
+                    db.put_if(&key(0), Some(b"a"), b"new")
+                } else {
+                    db.delete_if(&key(0), Some(b"a"))
+                }
+            };
+            db.fail_next_run_write();
+            let e = write(&mut db).expect_err("the refusal is the write's answer");
+            assert!(!db.fail_no_run_write(), "{what}, premise: refused: {e}");
+            assert!(db.run_attends().is_some(), "{what}: the run is open");
+            assert_eq!(values(&db, &key(0)), [b"a".to_vec()], "{what}");
+            db.commit()
+                .unwrap_or_else(|e| panic!("{what}: a later call answers it: {e}"));
+            assert!(write(&mut db).unwrap(), "{what}: the disk takes it");
+            db.commit().unwrap();
+            db.sync().unwrap();
+            drop(db);
+            let db = Db::open(&d, o.clone()).unwrap();
+            let want: &[&[u8]] = if put { &[b"new"] } else { &[] };
+            assert_eq!(values(&db, &key(0)), want, "{what}");
+            assert_eq!(values(&db, &key(1)), [b"b".to_vec()], "{what}");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
 }

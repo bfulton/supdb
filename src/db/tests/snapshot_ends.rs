@@ -1082,6 +1082,121 @@ fn a_state_published_as_a_snapshot_is_taken_is_held() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A store that takes each write by itself, over `inline`.
+fn each_write() -> Options {
+    Options {
+        sync: SyncPolicy::Unlogged,
+        atomicity: Atomicity::Write,
+        ..inline()
+    }
+}
+
+/// The same of a snapshot taken inside a read of its handle, the store
+/// rewritten and its new state published between the snapshot's first look at
+/// the store and the last one it takes its state by: it is of the store
+/// rewritten, and what it holds then is there after every later publish. In a
+/// store of batches it reads the state of the first look, whose live table took
+/// the writes, and in one that takes each write by itself it looks again.
+#[test]
+fn a_state_published_as_a_snapshot_is_taken_inside_a_read_is_held() {
+    for (what, opts) in [("batches", inline()), ("each write", each_write())] {
+        let (dir, mut db) = fixture("ends-between-inside", opts);
+        fill(&mut db, 1);
+        let r = db.reader().unwrap();
+        let db = std::rc::Rc::new(std::cell::RefCell::new(db));
+        let mut first = true;
+        r.scan(b"", 10, |_: &[u8], _: &[u8]| {
+            if std::mem::take(&mut first) {
+                let d = db.clone();
+                super::reader_enter::BEFORE_LOAD.with(|b| {
+                    *b.borrow_mut() = Some(Box::new(move || fill(&mut d.borrow_mut(), 2)))
+                });
+                r.snapshot();
+                assert!(
+                    super::reader_enter::BEFORE_LOAD.with(|b| b.borrow().is_none()),
+                    "{what}: premise: published as it was taken"
+                );
+            }
+        })
+        .unwrap();
+        ends_past_what_it_loads(&r, what);
+        let table = std::sync::Arc::downgrade(&r.state().mem);
+        for later in 3..6 {
+            fill(&mut db.borrow_mut(), later);
+        }
+        assert!(table.upgrade().is_some(), "{what}: the table it holds");
+        sees(&r, 2);
+        drop(r);
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// And of one taken beside a cursor of its handle as the writer leaves a run
+/// of ordered ingest: the snapshot waits for the table past the run
+/// (`Reader::dirty_at`), which is published after its first look, and holds
+/// that one.
+#[test]
+fn a_snapshot_that_waits_out_a_run_beside_a_cursor_holds_what_it_loads() {
+    use super::dirty::{set_look, At};
+    use std::sync::mpsc::{channel, Receiver};
+    fn next<T>(of: &Receiver<T>, what: &str) -> T {
+        let most = std::time::Duration::from_secs(60);
+        of.recv_timeout(most)
+            .unwrap_or_else(|e| panic!("{what}: {e}"))
+    }
+    let (dir, mut db) = fixture("ends-past-a-run", each_write());
+    fill(&mut db, 1);
+    for i in 5000..5100u32 {
+        db.append(&i.to_be_bytes(), &[1; 100]);
+    }
+    db.commit().unwrap();
+    {
+        let _op = db.op();
+        assert!(db.mem().ordered, "premise: a run of ordered ingest");
+    }
+    let r = db.reader().unwrap();
+    let (stands, standing) = channel();
+    let (cut, is_cut) = channel();
+    let (waits, is_waiting) = channel();
+    let (taken, is_taken) = channel();
+    let (rewritten, is_rewritten) = channel::<()>();
+    let reader = std::thread::spawn(move || {
+        {
+            let c = r.cursor(b"", usize::MAX);
+            stands.send(()).unwrap();
+            next(&is_cut, "the run's cut");
+            set_look(At::RunLeaving, move || waits.send(()).unwrap());
+            r.snapshot();
+            drop(c);
+        }
+        ends_past_what_it_loads(&r, "beside a cursor");
+        let table = std::sync::Arc::downgrade(&r.state().mem);
+        taken.send(()).unwrap();
+        next(&is_rewritten, "the later rounds");
+        assert!(table.upgrade().is_some(), "the table it holds");
+        let mut got = Vec::new();
+        r.read_all(&5050u32.to_be_bytes(), |v: &[u8]| got.push(v.to_vec()))
+            .unwrap();
+        assert_eq!(got, [vec![1; 100]], "a key of the run");
+    });
+    next(&standing, "the cursor");
+    set_look(At::RunCut, move || {
+        cut.send(()).unwrap();
+        next(&is_waiting, "the snapshot at the run");
+    });
+    // Under the run's keys, so that the run is left for it.
+    db.append(&7u32.to_be_bytes(), &[9; 100]);
+    next(&is_taken, "the snapshot");
+    for round in 2..5 {
+        fill(&mut db, round);
+    }
+    rewritten.send(()).unwrap();
+    reader.join().unwrap();
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An item a snapshot holds, in a list with one a read holds: the sweep
 /// that the remembered pin answers for the second leaves the first.
 #[test]

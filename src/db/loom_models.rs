@@ -32,7 +32,7 @@ use super::{
     asleep_seen, close_to_writes, cursor_end_gone, cut_leaving, drop_unread, lend_back, lend_home,
     lend_out, lend_posts, lend_rouses, lend_sleeps, lend_taken, lend_wants, look_lives,
     look_stands, move_and_sweep, name_and_read, own_write_begins, publish_over, put_where_empty,
-    raise_asleep, release_and_sweep, retire_bumped, retire_in, seq_begin, seq_kept,
+    raise_asleep, read_again, release_and_sweep, retire_bumped, retire_in, seq_begin, seq_kept,
     seq_write_begin, shared_lock, shared_release, shared_unlock, stop_over, sweep_quiet_lists,
     take_waiting, takes_staged, tell_and_take, unless_leaving, waiter_named, waiter_out,
     write_begins, write_is_out, write_nests, write_reads_closed, CommitMarks, Freer, QuietEnd,
@@ -271,8 +271,11 @@ impl World {
     /// snapshot or, `under` one, over the one it began under: the state it
     /// walks taken, the end taken away where there is one, the state the
     /// snapshot is of loaded between the two reads of the epoch
-    /// (`Reader::move_to`), both read, and at the operation's end the slot
-    /// moved to the snapshot (`Reader::snapshot_ends`), which stands on.
+    /// (`Readers::pin_over`), twice, as a store that takes each write by
+    /// itself loads it (`Reader::move_to`, `Reader::dirty_at`), what the
+    /// operation walks and the later of the two read, and at the operation's
+    /// end the slot moved to the snapshot (`Reader::snapshot_ends`), which
+    /// stands on.
     fn snapshot_inside(&self, slot: usize, under: bool) {
         let (rd, s) = (&self.readers, &self.readers.slots[slot]);
         rd.pin(slot);
@@ -282,9 +285,10 @@ impl World {
             self.snapshots[slot].store(true, SeqCst);
             rd.reopen_at(s);
         }
-        let pin = rd.pin_ahead();
-        let taken = self.state.load(Acquire);
-        let to = rd.pin_past(pin);
+        let (taken, to) = rd.pin_over(|| {
+            let _ = self.state.load(Acquire);
+            self.state.load(Acquire)
+        });
         read(walked);
         let lists: [&dyn QuietList; 2] = [&*self.retired, &*self.forms];
         move_and_sweep(rd, s, to, &lists);
@@ -687,15 +691,24 @@ impl Stripe {
     }
 
     /// A reader's copy (`MemTable::lean_read`): the two words by relaxed
-    /// loads (`racy_copy_out`'s) inside the sequence lock's read.
-    fn copy(&self) -> (u64, u64) {
-        loop {
-            let v = seq_begin(&self.lock);
-            let pair = (self.lo.load(Relaxed), self.hi.load(Relaxed));
+    /// loads (`racy_copy_out`'s) inside the sequence lock's read, and past a
+    /// hold that came into it, made again as `read_again` makes it, `tries`
+    /// times before the reader holds the stripe itself. And how many it made.
+    fn copy(&self, tries: u32) -> ((u64, u64), u32) {
+        let mut made = 0;
+        let mut one = || {
+            made += 1;
+            (self.lo.load(Relaxed), self.hi.load(Relaxed))
+        };
+        if let Some(v) = seq_begin(&self.lock, 1) {
+            let pair = one();
             if seq_kept(&self.lock, v) {
-                return pair;
+                return (pair, made);
             }
         }
+        let take = || shared_lock(&self.lock);
+        let pair = read_again(&self.lock, tries, take, || (one(), true));
+        (pair, made)
     }
 }
 
@@ -716,12 +729,37 @@ fn a_stripe_reader_never_keeps_a_torn_copy() {
     model(3, || {
         let s = stripe();
         let r = s.clone();
-        let reader = loom::thread::spawn(move || r.copy());
+        let reader = loom::thread::spawn(move || r.copy(1));
         s.rewrite(1);
-        let (lo, hi) = reader.join().unwrap();
+        let ((lo, hi), _) = reader.join().unwrap();
         assert_eq!(lo, hi, "a kept copy that a hold overlapped");
         assert_eq!(s.lock.load(Acquire), 2, "a hold released past its change");
     });
+}
+
+/// A reader whose one try a write came into holds the stripe for the next
+/// copy, against the write after it: the copy is whole, and the stripe is given
+/// back as the last write left it.
+#[test]
+fn a_stripe_reader_past_its_tries_copies_under_a_hold() {
+    use std::sync::atomic::AtomicUsize;
+    static HELD: AtomicUsize = AtomicUsize::new(0);
+    model(3, || {
+        let s = stripe();
+        let r = s.clone();
+        let reader = loom::thread::spawn(move || r.copy(0));
+        s.rewrite(1);
+        s.rewrite(2);
+        let ((lo, hi), made) = reader.join().unwrap();
+        assert_eq!(
+            lo, hi,
+            "a copy under the reader's hold that a write overlapped"
+        );
+        assert_eq!(s.lock.load(Acquire), 4, "the reader's hold changed nothing");
+        HELD.fetch_add(usize::from(made == 2), std::sync::atomic::Ordering::Relaxed);
+    });
+    let held = HELD.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(held > 0, "premise: an order in which the reader held it");
 }
 
 /// A stripe's hold against another: two writers rewriting one value in
@@ -770,7 +808,11 @@ fn a_stripe_given_back_unchanged_still_says_what_changed_before_it() {
     model(3, || {
         let s = stripe();
         let r = s.clone();
-        let reader = loom::thread::spawn(move || (seq_begin(&r.lock), r.lo.load(Relaxed)));
+        let reader = loom::thread::spawn(move || loop {
+            if let Some(v) = seq_begin(&r.lock, 1) {
+                return (v, r.lo.load(Relaxed));
+            }
+        });
         s.rewrite(1);
         s.look();
         let (v, lo) = reader.join().unwrap();

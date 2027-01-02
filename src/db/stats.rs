@@ -753,8 +753,8 @@ pub struct ReaderStats {
     /// Zero: the count of an arm that is gone (`Options::shared_fall_always`),
     /// read by the suite this one is timed against.
     pub shared_fall_asks: u64,
-    /// Conditional writes this handle made again, having lost the key to
-    /// another writer's write (`Reader::put_if`, `Reader::rmw`).
+    /// Inserts this handle probed for again, another writer's insert having
+    /// taken the slot first (`Reader::put_if`, `Reader::rmw`).
     pub cond_again: u64,
     /// The times a handle's own cache budget bound
     /// (`Options::scan_cache_auto`).
