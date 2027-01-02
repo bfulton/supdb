@@ -1,40 +1,15 @@
-    Updating crates.io index
- Downloading crates ...
-  Downloaded find-msvc-tools v0.1.15
-  Downloaded cfg-if v1.0.5
-  Downloaded cc v1.11.2
    Compiling libc v0.2.189
-   Compiling shlex v2.0.1
    Compiling find-msvc-tools v0.1.15
+   Compiling shlex v2.0.1
    Compiling cfg-if v1.0.5
-   Compiling lz4_flex v0.11.7
-   Compiling cc v1.11.2
    Compiling untrusted v0.9.0
-   Compiling ring v0.17.14
-   Compiling getrandom v0.2.17
+   Compiling cc v1.11.2
+   Compiling lz4_flex v0.11.7
    Compiling memmap2 v0.9.11
+   Compiling getrandom v0.2.17
    Compiling supdb v0.2.0 (/tmp/faults/tree)
-warning: for loop over an `Option`. This is more readably written as an `if let` statement
-    --> src/db/db_seams.rs:3228:22
-     |
-3228 |             for e in shared.take_maint_err() {
-     |                      ^^^^^^^^^^^^^^^^^^^^^^^
-     |
-     = note: `#[warn(for_loops_over_fallibles)]` on by default
-help: to check pattern in a loop use `while let`
-     |
-3228 -             for e in shared.take_maint_err() {
-3228 +             while let Some(e) = shared.take_maint_err() {
-     |
-help: consider using `if let` to clear intent
-     |
-3228 -             for e in shared.take_maint_err() {
-3228 +             if let Some(e) = shared.take_maint_err() {
-     |
-
-warning: `supdb` (lib) generated 1 warning
-warning: `supdb` (lib test) generated 1 warning (1 duplicate)
-    Finished `checked` profile [optimized + debuginfo] target(s) in 7m 11s
+   Compiling ring v0.17.14
+    Finished `checked` profile [optimized + debuginfo] target(s) in 9m 15s
   Executable unittests src/lib.rs (target/checked/build/supdb/683426cb38dc8c97/out/supdb-683426cb38dc8c97)
   Executable tests/db.rs (target/checked/build/supdb/e2f140a8975e9cc1/out/db-e2f140a8975e9cc1)
   Executable tests/durable.rs (target/checked/build/supdb/c812dde13608e193/out/durable-c812dde13608e193)
