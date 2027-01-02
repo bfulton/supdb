@@ -1,8 +1,8 @@
-"""msg.py NN K/N SHA SHA2: the message that has machine NN run its part of the planted faults over the engine of commit SHA, with the tools
+"""msg.py NN K/N|N,N,... SHA SHA2: the message that has machine NN run its part of the planted faults, or those numbers of them, over the engine of commit SHA, with the tools
 of commit SHA2 (handover/faults). It only runs them and hands the output in."""
 import sys
 nn, part, SHA, SHA2 = sys.argv[1:5]
-assert len(SHA) == 40 and len(SHA2) == 40 and '/' in part
+assert len(SHA) == 40 and len(SHA2) == 40 and ('/' in part or part.replace(',', '').isdigit())
 PARENT = 'session_01YFNoe1uFkw725kjpcxuR2F'
 print(f"""You are machine {nn} again, for a short job of another kind: some 310 small faults are planted in the engine of bfulton/supdb at one commit, each behind a switch, and for each the tests that are meant to fail are run. Your part is {part}. You only run it and hand its output in: no change to the code, no pull request, no analysis. Nothing else may run on this machine while it runs. About 40 minutes with the build. Start at once; ask nothing back unless something fails.
 

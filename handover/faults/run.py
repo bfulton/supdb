@@ -53,18 +53,19 @@ def run(prog, test, n):
     said = ' '.join(lines[at:at + 2]) if at is not None else (lines[-1] if lines else f'exit {r}')
     said = said.replace(S + '/', '')
     return 'FAIL', f'[{r}] ' + said[:260], took
-plan, same = {}, {}
+plan, same, planted = {}, {}, set()
 for f in files:
     g = {}; exec(open(f).read(), g); same.update(g.get('SAME', {}))
     nums = [e[0] for e in g['F'] if isinstance(e[0], int)]
     nums += [int(n) for e in g['F'] for n in re.findall(r'(?:ZZ|zz)\((\d+)\)', e[-1])]
+    planted.update(nums)
     fails = {}
     for k, v in g.get('FAILS', {}).items():
         for n in (range(k[0], k[1] + 1) if isinstance(k, tuple) else [k]): fails.setdefault(n, []).extend(v)
     for n in sorted(set(nums) | set(fails)):
-        plan[n] = list(dict.fromkeys(map(named, fails.get(n, []) + g.get('ALSO', []))))
+        plan[n] = list(dict.fromkeys(plan.get(n, []) + [named(x) for x in fails.get(n, []) + g.get('ALSO', [])]))
 if only: plan = {n: plan.get(n, []) for n in only}
-plan = {n: plan[n] for n in sorted(plan) if n not in same}
+plan = {n: plan[n] for n in sorted(plan) if n in planted and n not in same}  # a range of FAILS may hold numbers of none
 plan = {n: plan[n] for n in sorted(plan)[part[0] - 1::part[1]]}
 if part[0] == 1:
     for n in sorted(same): print(f'{n} same: {same[n]}', flush=True)

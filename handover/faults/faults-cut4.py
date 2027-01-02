@@ -169,3 +169,32 @@ FAILS.update({
  837: ['a_kept_failure_holds_no_run_from_its_writes'],
  1139: ['a_kept_failure_lets_a_write_end_a_run_refused_its_close'],
 })
+FAILS.update({
+ 806: ['a_forked_childs_write_closes_no_run_of_its_parents'],
+ 819: ['durable:a_run_never_begun_and_due_for_a_seal_is_begun_by_the_next_write'],
+ 824: ['power:a_refused_commit_of_single_writes_has_its_close_ask_for_room'],
+ 829: ['durable:a_write_behind_a_runs_kept_failure_is_not_taken'],
+ 831: ['durable:a_single_writes_batch_refused_its_write_under_a_cipher_is_kept'],
+ 864: ['power:a_refused_runs_close_over_a_staged_batch_asks_for_its_index_too'],
+ 881: ['durable:a_runs_first_batch_on_the_file_whole_is_cut_before_its_name_goes'],
+})
+SAME.update({
+ 833: 'a refused run lands its close before anything else asks what is unsynced, and its store syncs by a flush',
+ 834: 'no read of a store that takes each write by itself is bounded by a commit mark',
+ 883: 'the tail that failed has marked the run refused already',
+})
+FAILS.update({
+ 808: ['power:a_write_that_ends_a_refused_run_asks_for_room_behind_what_is_owed'],
+ 810: ['power:a_call_that_closes_a_refused_run_waits_for_its_seal'],
+ 849: ['power:a_commit_refused_for_other_than_room_waits_for_no_seal_it_need_not'],
+ 853: ['power:a_commit_refused_for_other_than_room_waits_for_no_seal_it_need_not'],
+ 861: ['power:a_call_that_closes_a_refused_run_waits_for_its_seal'],
+ 872: ['power:a_run_under_a_cipher_takes_no_more_than_its_close_asked_for'],
+ 876: ['power:a_write_that_ends_a_run_behind_a_stopped_full_queue_answers'],
+ 878: ['power:a_seal_that_fails_under_a_refused_runs_close_is_the_calls_answer'],
+ 879: ['power:a_close_of_a_refused_run_owes_the_segment_works_error_it_meets'],
+ 902: ['power:the_room_a_close_asks_for_is_asked_with_bytes_that_do_not_compress'],
+ 904: ['power:asking_for_a_link_leaves_no_name_and_one_refusal_costs_no_links'],
+ 905: ['power:asking_for_a_link_leaves_no_name_and_one_refusal_costs_no_links'],
+ 906: ['power:a_run_under_a_cipher_takes_no_more_than_its_close_asked_for'],
+})

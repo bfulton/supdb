@@ -472,7 +472,7 @@ fn a_walk_goes_on_past_what_the_writer_replaces() {
             let write = opts.atomicity == Atomicity::Write;
             let mut db = Db::create(&d, opts).unwrap();
             let mut model = vec![0u64; KEYS as usize];
-            let mut id = 1u64;
+            let id = 1u64;
             for k in 0..KEYS {
                 db.put(&k.to_be_bytes(), &val(id, k));
                 model[k as usize] = id;
@@ -552,7 +552,10 @@ fn a_walk_goes_on_past_what_the_writer_replaces() {
                     assert!(write || lent == want[k as usize], "{what}: {k} of {lent}");
                     last = Some(k);
                     n += 1;
-                    if n % every != 0 {
+                    // What a moved handle's pin holds is every file the writer
+                    // replaces until the scan returns, each with its mappings,
+                    // which a scan that steps at every key runs out of.
+                    if n % every != 0 || n / every > 600 {
                         return;
                     }
                     step();

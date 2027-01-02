@@ -86,6 +86,16 @@ F = [
                     && !crate::zz(1233)))
             && (self.shared.table_handles.load(AtomicOrdering::Relaxed) == 0 || crate::zz(1234))
 '''),
+ # a kept failure waits for no seal
+ (1235, 'src/db/write.rs', '''        if self.lost.is_some() {
+            return Ok(());
+        }
+        if let Err(e) = self.maint_request(MaintAsk::Seals) {
+''', '''        if self.lost.is_some() && !ZZ(1235) {
+            return Ok(());
+        }
+        if let Err(e) = self.maint_request(MaintAsk::Seals) {
+'''),
 ]
 CUT = 'durable:a_run_cut_behind_a_failed_sync_is_made_no_segment'
 BACK = 'durable:a_runs_batch_that_cannot_be_cut_back_is_kept'
@@ -117,3 +127,24 @@ FAILS.update({
  1233: ['db:a_landing_leaves_its_pieces_bounds_where_no_table_stands_to_read_them', 'zpages:the_default_is_the_controller_and_an_off_store_makes_nothing'],
  1234: ['db:a_landing_leaves_its_pieces_bounds_where_no_table_stands_to_read_them', 'zpages:the_default_is_the_controller_and_an_off_store_makes_nothing'],
 })
+FAILS.update({
+ 1206: ['a_kept_failure_lets_a_write_end_a_run_refused_its_close'],
+ 1214: ['a_closing_store_is_left_every_failure'],
+ 1222: ['a_long_scan_alone_on_its_handle_ends_its_pin'],
+ 1235: ['power:a_write_that_ends_a_run_under_a_kept_failure_waits_for_no_seal'],
+ 1191: ['power:a_refused_runs_close_asks_for_the_slot_of_a_store_of_many_ranges'],
+ 1200: ['power:a_commit_that_answers_a_refusal_tries_no_close'],
+ 1201: ['power:a_commit_that_answers_a_merge_tries_a_held_runs_close_once'],
+ 1203: ['power:a_commit_that_answers_a_merge_tries_a_held_runs_close_once'],
+ 1213: ['a_forked_childs_close_waits_for_no_lock_over_its_failures'],
+ 1216: ['a_forked_childs_close_waits_for_no_lock_over_its_failures'],
+ 1217: ['a_closing_store_is_left_every_failure'],
+ 1220: ['a_cursor_beside_a_snapshot_a_read_or_a_move_leaves_the_ends_they_have', 'a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right'],
+ 1221: ['a_cursor_beside_a_snapshot_a_read_or_a_move_leaves_the_ends_they_have', 'a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right'],
+ 1224: ['a_range_over_sealed_records_is_long_by_its_bytes'],
+})
+SAME = {
+ 1202: 'the sync of a store that takes each write by itself is a flush, which hands no table to a seal and marks it',
+ 1219: 'an end handed on while other cursors stand is taken away with the last of them, as theirs is',
+ 1232: 'a writer that has given its forms up holds no table, which the count of the tables says too',
+}

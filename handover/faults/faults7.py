@@ -72,6 +72,10 @@ FAILS.update({
  1175: ['a_pin_holds_what_it_stood_between_the_ends_of'],
  1176: ['a_pin_holds_what_it_stood_between_the_ends_of'],
 })
+FAILS.update({
+ 1163: ['a_landings_waits_are_told_a_stretch_of_records_at_a_time'],
+ 1165: ['a_landings_waits_are_told_a_stretch_of_records_at_a_time'],
+})
 SAME = {
  1157: 'the mark of a moved pin stands only while the moved pin is kept',
 }

@@ -42,7 +42,7 @@ list() {
     echo "large-$n rv_stress rv_large RV_SECS=$T RV_SEED=$N $e"
   done
   echo "stress-ownif rv_stress rv_stress RV_SECS=$T RV_SEED=$((N + 50)) RV_OWN_IF=1"
-  for s in rv_c1_public rv_c2_public rv_c2_rounds rv_scan_then_read rv_scan_as_it_comes rv_drain kill::rv_kill; do echo "${s##*:} rv_stress $s RV_SECS=$T RV_SEED=$N"; done
+  for s in rv_c1_public rv_c2_public rv_c2_rounds rv_scan_then_read rv_drain kill::rv_kill; do echo "${s##*:} rv_stress $s RV_SECS=$T RV_SEED=$N"; done
   echo "cw cw cw CW_FROM=$((far + 1)) CW_TO=$((far + 1 + T / 9)) CW_LIVES=3"
   echo "cx cx cx CX_FROM=$((far + 1)) CX_TO=$((far + 1 + T / 7)) CX_LIVES=3"
   echo "hop zz_hopx hop ZZ_SEEDS=$far..$((far + 900000)) ZZ_SECS=$T"

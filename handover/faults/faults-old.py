@@ -53,3 +53,9 @@ FAILS.update({
 SAME = {
  1003: 'behind a kept failure every reader of what the write left answers alike',
 }
+SAME.update({
+ 1005: 'the writer there has no writing helper',
+})
+SAME.update({
+ 1006: 'a wait that gives its turn to nobody waits for the same word',
+})
