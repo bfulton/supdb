@@ -21,7 +21,7 @@ Release 0.2.0: the notes, the result pages of its commit, two durability and iso
 - Under options `main` hides: a read by key could miss what a scan had just handed over, and a read or a `Reader::rmw` beside writers of its key, or a put whose next table was refused its memory, had no end.
 
 **Two trades**, each in the release notes
-- A process killed under `Explicit` on more than one processor can lose its last writes in order that no `sync` covered: whole commits from the end, at most `Options::wal_hold_bytes` of them where no earlier write was still held in memory as they began.
+- A process killed under `Explicit` on more than one processor can lose its last writes in order that no `sync` covered: whole commits from the end, those that end within its last `Options::wal_hold_bytes`, or every commit since the last `sync` where an earlier write was still held in memory as they began.
 - Where a memory limit has no room for both the records and the scans' copies, a full rewrite is faster, and the point reads after the scans that follow it are slower until the records are read back. <LIMITED: the figures over both kinds of keys at the final commit, main and 0.1.0>
 
 **Beside 0.1.0** (by hand, both engines in one binary at `<SHA>`; the suite holds no arm of the last release: `ROADMAP.md`, *The release before*)
