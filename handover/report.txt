@@ -1,0 +1,62 @@
+The final report to the owner, as far as it may stand in a public repository. Fill <...> at the end. Keep the message to the owner
+short; this is the list behind it. What the review found and repaired is told from the session's own note and not from here.
+
+RELEASED
+  0.2.0 at <commit>, tagged <date>. main green: run <id>, <n> of <n> jobs.
+
+WHAT THE OWNER DECIDES OR DOES
+  - Close five open requests, all held by merged ones: 140, 173 and 175 are in 177; 156 and 174 are in main.
+  - Delete branches, which a session may not: claude/review4-* but claude/review4-reader8 (ROADMAP.md names it); claude/final-row-02 to -16;
+    claude/final2-row-01 to -16, which also hold the folders handover*/ of trial measurements, merged nowhere.
+  - The branches claude/open-after-crash, claude/reads-past-memory and claude/unsynced-bursts can go on.
+  - The hosted speed check can go red for one bad machine, about twice in five whole runs. A second sitting on another machine would cure it and
+    weaken the gate. On the roadmap.
+
+SENTENCES IN THE OWNER'S FILES THAT ARE NO LONGER TRUE (not edited)
+  - CLAUDE.md lines 26-27, "no standing figures": README.md holds figures a check writes and holds to the rows.
+  - CLAUDE.md line 63: the timing job fails past thirty minutes, not twenty; "the unit tests past a minute fail" is of each of two halves.
+  - CLAUDE.md line 104.
+  - CLAUDE.md, "Crash discipline is an order": not wholly true under EveryN and Explicit.
+  - CLAUDE.md, "A sync flushes the device": only on a disk mounted with barriers. The machines of December's rows, and of the first of January 1,
+    were mounted without.
+  - bench/CLAUDE.md, the store read through "before each family of mixes": before each burst of the lag sweep too.
+  - Changed by the branches themselves: the seal order, which pins hold a replaced state, the tests' third switch.
+
+AGAINST THE OTHERS
+  - Every cell beside FASTER is of one durability, one isolation and one memory limit. FASTER leads <n> of <n> kinds in memory, <n> of <n> at
+    3M keys under a limit.
+  - The shuffled load beside FASTER in memory had ended Supdb's clock with a merge still running: with the merge inside, <0.53> of FASTER's rate
+    over numbers at 3M and <0.38> over ids, where the older pages say 1.49 and 1.40.
+  - Cold reads stay behind FASTER (<1.05-1.66x>). FASTER sizes its hash table for the known key count at open; Supdb's grows by doublings.
+  - Small bursts of updates after a scan stay behind FASTER; on the roadmap with the cause.
+  - RocksDB has one allocator heap under a limit, which makes it up to four times faster there. Its flush for scans speeds its mix E 1.7-4.1x and
+    slows its scattered mixes B and C to 0.62-0.94: left off, and said.
+  - "Open after a crash" beside RocksDB went from 0.47x to 3.5x mostly because RocksDB's write buffers are now its shipped 64 MiB. Against the same
+    small buffers Supdb moved from 0.47x to 0.65x.
+  - Supdb's loads keep 1.0-2.7 processors busy in memory, FASTER's 0.2-0.9.
+  - Rows are taken on disks whose syncs flush: every engine's synced writes read 20-40% lower than on the older rows (a commit a write: up to 65%),
+    and the lead over LMDB and RocksDB is narrower there.
+  - Beside December 19's rows Supdb's own speed rose nearly everywhere (1.05x-3.6x), FASTER's more (1.2x-3.7x), from a fairer setup.
+  - Under Atomicity::Write scans beside writers are several times slower than with whole batches, as docs/rust.md says; there is no FASTER cell,
+    since it has no scans.
+
+LIMITS OF WHAT WAS TESTED
+  - Never under attack: xfs, btrfs, macOS, cgroup v2, read faults, a read-only filesystem, large stores under power cuts, weakly ordered hardware
+    beyond the hosted ARM jobs.
+  - The hosted speed check runs main's suite over both engines and stops at 300,000 keys on one processor: it sees neither the pieces written
+    behind the writer nor the index made ahead. The new arms have no base to compare with until the request merges.
+  - bench/DESIGN.md says the check of LMDB's and RocksDB's cells against their own tools does not pass reliably yet. comparators.yml passed on
+    818c70674 (run 53179453813).
+  - One failure of the test copies_a_share on December 25 has no cause named. One test took about 33 s once on a macOS job (usually under 2 s).
+  - 908 cells of 0.2.0 were compared with December's by hand: 7 under 0.8, 6 of them scans beside writers. <again at the final commit>
+
+TESTS THAT FAILED BY CHANCE, FOUND AND FIXED
+  An ARM mapping limit; two that did not wait for a slow disk; the forked child under the race checker; six settle tests; about twenty by name in
+  the branch's commit messages (git log --grep test 15b5e3a39..). Seventeen more fail where the machine is short of memory: README.txt here.
+
+SIZE
+  A dependent downloads 45 MB of git and gets a 192 MB checkout, bench/runs about half. README.md is about <4,980> words, half of it tables.
+
+THE THREAD START CHECK
+  Threads start by the system's call with spare mappings kept; the 3% penalty is gone. A panic on a thread of the engine's prints <unnamed>, the
+  "stack overflow" message is lost on them, and they do not read RUST_MIN_STACK.
