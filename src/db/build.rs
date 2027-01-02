@@ -275,6 +275,65 @@ fn snap_bounds_rested(rd: &Reader, seg: &Seg, unsealed: &Snapshot) -> Result<Vec
     look.done(at)
 }
 
+/// What a landing's walk of a piece's bounds waited for the device in the
+/// boundary records it read, which the forms the bounds are for owe beside
+/// what the writer and the reads waited (`Db::unscanned_look`): the thread's
+/// wall less its time on a core, from the first record on, where it took a
+/// fault in them. Such a record is one the heads alone do not place a key
+/// against (`block_bounds_of`), as the boundary's own key written again is, and
+/// under a bound the forms themselves keep it out. A walk that reads none, as
+/// over keys whose heads are the whole of them, stamps nothing.
+struct RecordWaits<'a> {
+    rd: &'a Reader,
+    /// The thread's faults and its stamp (`zstamp`) ahead of the first.
+    from: Cell<Option<(Option<u64>, (u64, std::time::Instant))>>,
+}
+
+impl<'a> RecordWaits<'a> {
+    fn new(rd: &'a Reader) -> RecordWaits<'a> {
+        RecordWaits {
+            rd,
+            from: Cell::new(None),
+        }
+    }
+
+    /// A record is about to be read.
+    #[inline]
+    fn reading(&self) {
+        if self.from.get().is_none() {
+            self.begin();
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn begin(&self) {
+        let faults = self.rd.zcensus_faults();
+        if let Some(i) = self.rd.opts.inject() {
+            i.take_faults();
+        }
+        self.from.set(Some((faults, zstamp())));
+    }
+
+    /// The walk is over.
+    fn over(&self) {
+        let Some((before, (c0, t0))) = self.from.get() else {
+            return;
+        };
+        let (cpu, wall, after) = self.rd.zcensus_since(c0, t0);
+        let (Some(before), Some(after)) = (before, after) else {
+            return;
+        };
+        if before < after {
+            let wall = wall.as_nanos().min(u64::MAX as u128) as u64;
+            self.rd
+                .shared
+                .fault_ns
+                .fetch_add(wall.saturating_sub(cpu), AtomicOrdering::Relaxed);
+        }
+    }
+}
+
 /// The bounds of every level-0 piece in `segs` against every partition
 /// whose range it meets, where the piece has none against that partition
 /// yet: the same walk `BuildCtx::table_bounds` makes when a table is made,
@@ -282,7 +341,8 @@ fn snap_bounds_rested(rd: &Reader, seg: &Seg, unsealed: &Snapshot) -> Result<Vec
 /// asked for first (`ask_bounds_heads`); `by_heads` is the walk's
 /// (`block_bounds_of`), and `walks` counts the walks made. `rd` is the
 /// handle whose pin the walks read under, which rests as they go
-/// (`Reader::bounds_rest`).
+/// (`Reader::bounds_rest`), and whose store owes what they waited
+/// (`RecordWaits`).
 pub(super) fn bound_pieces_of(
     segs: &[std::sync::Arc<Seg>],
     ask: Option<&Shared>,
@@ -302,9 +362,13 @@ pub(super) fn bound_pieces_of(
                 ask_bounds_heads(shared, seg, p);
             }
             walks.fetch_add(1, AtomicOrdering::Relaxed);
-            let lost = Cell::new(None);
+            let (lost, waits) = (Cell::new(None), RecordWaits::new(rd));
+            let record = |r: usize, out: &mut Vec<u8>| {
+                waits.reading();
+                raw_key_into(seg, r, out)
+            };
             let at = if rd.shared.pager.is_some() {
-                piece_bounds_rested(seg, p, by_heads, rd, &|r, out| raw_key_into(seg, r, out))
+                piece_bounds_rested(seg, p, by_heads, rd, &record)
             } else {
                 block_bounds_of(
                     seg,
@@ -316,9 +380,10 @@ pub(super) fn bound_pieces_of(
                         p.ord
                             .advance_below_to(i, end, bound, |r| key_or_lost(p, r, &lost))
                     },
-                    |r, out| raw_key_into(seg, r, out),
+                    record,
                 )
             };
+            waits.over();
             match at {
                 Ok(at) if lost.get().is_none() => p.bounds.put(against, std::sync::Arc::new(at)),
                 Ok(_) => {}

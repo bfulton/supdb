@@ -1817,8 +1817,10 @@ pub(super) const WALKED_SAID: u64 = 32;
 
 /// What keeping the forms current has cost past what the store's scans have
 /// had of them (`Db::unscanned_look`): the time the writer has waited for
-/// the filing or filed itself, and the reads for records the forms' memory
-/// keeps out, less the building of every block the scans walked. A scan
+/// the filing or filed itself, and the time waited for the device, by the
+/// reads for records the forms' memory keeps out and by the landings for
+/// the ones the forms' bounds are taken by (`Shared::fault_ns`), less the
+/// building of every block the scans walked. A scan
 /// pays back what it used and no more, so that one now and then neither
 /// hides the waits between nor is charged for them.
 #[derive(Default)]
@@ -1910,17 +1912,27 @@ pub(super) fn outgrown((waited, paid): (u64, u64)) -> bool {
 
 /// Whether keeping the forms of `blocks` blocks current has cost more than
 /// it can save. The writer is owed `held` nanoseconds of waiting for the
-/// filing and the reads `faulted` on records the forms' memory keeps out,
-/// past what scans paid back (`Unscanned`), together what building every
-/// form again would take; and the wait is one somebody notices: a share
-/// (`UNSCANNED_SHARE`) of the time gone by `lately`, given as the wait and
-/// the time, or the faults alone past the building. Up to there the forms
-/// are a bet on the next scan; past it, the scan that comes builds what it
-/// walks for less than the wait has cost already.
-pub(super) fn unscanned_costs(held: u64, faulted: u64, blocks: u64, lately: (u64, u64)) -> bool {
+/// filing, and the reads and the landings `faulted` of waiting for the
+/// device, past what scans paid back (`Unscanned`). The waits for the device
+/// alone past what building every form again would take are enough. The two
+/// together past it are where the store is `read` by the key as well, since
+/// the scans a burst is for come after it, and where the wait is one somebody
+/// notices: a share (`UNSCANNED_SHARE`) of the time gone by `lately`, given
+/// as the wait and the time. Up to there the forms are a bet on the next
+/// scan; past it, the scan that comes builds what it walks for less than the
+/// wait has cost already.
+pub(super) fn unscanned_costs(
+    held: u64,
+    faulted: u64,
+    blocks: u64,
+    lately: (u64, u64),
+    read: bool,
+) -> bool {
     let building = blocks.saturating_mul(FORM_BUILD_NS);
-    held.saturating_add(faulted) >= building
-        && (lately.0 >= lately.1 / UNSCANNED_SHARE || faulted >= building)
+    faulted >= building
+        || read
+            && held.saturating_add(faulted) >= building
+            && lately.0 >= lately.1 / UNSCANNED_SHARE
 }
 
 /// Whether reads are around: a scan over the store in its life, and no
@@ -2082,16 +2094,22 @@ impl Db {
         }
     }
 
-    /// Whether the forms stand down for want of scans: point reads have
-    /// come since something was first owed, so the store is read, and
-    /// keeping the forms current has cost the writer and those reads more,
-    /// past what the scans had of it, than building them again would
-    /// (`Unscanned`, `unscanned_costs`). The thread is asked to give them
+    /// Whether the forms stand down for want of scans: keeping them current
+    /// has cost the writer, the reads and the landings more, past what the
+    /// scans had of it, than building them again would (`Unscanned`,
+    /// `unscanned_costs`), and point reads have come since something was
+    /// first owed, so the store is read. The thread is asked to give them
     /// up as a publish that outran it asks (`Db::ask_abandon`), at the
     /// store's scan count, and files nothing until a scan moves it; a scan
     /// that comes first leaves what is owed, and the next look asks again.
-    /// A stretch with no read at all keeps them: a burst's scans come after
-    /// it. Read at a commit's hand-over, of the waits before it.
+    /// A stretch with no read at all keeps them whatever the writer waits: a
+    /// burst's scans come after it. What the device was waited on for them
+    /// gives them up there too: a full rewrite of random ids under a bound
+    /// kept them through landings that read a record back from the device for
+    /// every block, on the thread every landing goes through, and the scans
+    /// after it met the pieces the merges had not come to
+    /// (`docs/measurements.md`, "Copies a rewrite keeps"). Read at a
+    /// commit's hand-over, of the waits before it.
     pub(super) fn unscanned_look(&mut self, keys: usize) -> bool {
         let (r, u) = (&self.r, &mut self.unscanned);
         let sh = &r.shared;
@@ -2130,7 +2148,7 @@ impl Db {
         let gone = now.saturating_sub(std::mem::replace(last, now));
         let lately = u.lately.step(now, waited, gone.as_nanos() as u64);
         let blocks = keys.div_ceil(CACHE_BLOCK) as u64;
-        if points == u.points || !unscanned_costs(held, faulted, blocks, lately) {
+        if !unscanned_costs(held, faulted, blocks, lately, points != u.points) {
             return false;
         }
         u.asked = Some(scans);
@@ -3670,8 +3688,8 @@ mod unscanned_tests {
                     let since = owed.tally(0, waited, walked);
                     let step_ns = zselect::CENSUS_INTERVAL.as_nanos() as u64;
                     let lately = looks.step(now, since, step_ns);
-                    if called && unscanned_costs(owed.owed_held, owed.owed_faulted, blocks, lately)
-                    {
+                    let (held, faulted) = (owed.owed_held, owed.owed_faulted);
+                    if called && unscanned_costs(held, faulted, blocks, lately, true) {
                         return End::GivenUp(step);
                     }
                 }
@@ -3787,32 +3805,53 @@ mod unscanned_tests {
         let share = building * UNSCANNED_SHARE;
         let past = share + UNSCANNED_SHARE;
         // The writer's wait alone, the two together, and the faults alone,
-        // which need no share.
-        for (held, faulted, wall, want) in [
-            (building, 0, building, true),
-            (building - 1, 0, building, false),
-            (building, 0, share, true),
-            (building, 0, past, false),
-            (building - 1, 1, share, true),
-            (building - 1, 1, past, false),
-            (1, building - 1, past, false),
-            (0, building, past, true),
-            (0, building - 1, 0, false),
+        // which need no share and no read.
+        for (held, faulted, wall, want, unread) in [
+            (building, 0, building, true, false),
+            (building - 1, 0, building, false, false),
+            (building, 0, share, true, false),
+            (building, 0, past, false, false),
+            (building - 1, 1, share, true, false),
+            (building - 1, 1, past, false, false),
+            (1, building - 1, past, false, false),
+            (1, building - 1, share, true, false),
+            (0, building, past, true, true),
+            (0, building - 1, 0, false, false),
         ] {
-            assert_eq!(
-                unscanned_costs(held, faulted, 1_000, (held + faulted, wall)),
-                want,
-                "{held} {faulted} {wall}"
-            );
+            for (read, want) in [(true, want), (false, unread)] {
+                assert_eq!(
+                    unscanned_costs(held, faulted, 1_000, (held + faulted, wall), read),
+                    want,
+                    "{held} {faulted} {wall} {read}"
+                );
+            }
         }
-        assert!(unscanned_costs(u64::MAX, u64::MAX, 1_000, (0, u64::MAX)));
-        assert!(!unscanned_costs(1, 1, u64::MAX, (2, 0)));
+        assert!(unscanned_costs(
+            u64::MAX,
+            u64::MAX,
+            1_000,
+            (0, u64::MAX),
+            true
+        ));
+        assert!(!unscanned_costs(1, 1, u64::MAX, (2, 0), true));
         // The suite's two shapes at a hundred thousand keys, a mix of
         // hundred-write commits and a rewrite beside a reader, by the wait
         // and the time each took.
         let blocks = 100_000u64.div_ceil(CACHE_BLOCK as u64);
         let ms = 1_000_000;
-        assert!(!unscanned_costs(9 * ms, 0, blocks, (9 * ms, 200 * ms)));
-        assert!(unscanned_costs(42 * ms, 0, blocks, (42 * ms, 181 * ms)));
+        assert!(!unscanned_costs(
+            9 * ms,
+            0,
+            blocks,
+            (9 * ms, 200 * ms),
+            true
+        ));
+        assert!(unscanned_costs(
+            42 * ms,
+            0,
+            blocks,
+            (42 * ms, 181 * ms),
+            true
+        ));
     }
 }

@@ -505,8 +505,8 @@ check segments at an open. Under a cipher one more evicts plaintext.
 
 The writer lends the block cache's upkeep: one atomic word says who holds it,
 and the writer takes no lock that thread holds. Its forms go to handles that
-scan, given up where writer and point reads waited for them longer, less what
-scans used, than a rebuild takes.
+scan, given up where writer, point reads and landings waited for them longer,
+less what scans used, than a rebuild takes.
 
 ## Crashes
 

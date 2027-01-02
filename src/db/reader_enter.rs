@@ -824,16 +824,7 @@ impl Reader {
     pub(super) fn zcensus_end(&self) {
         let mut w = self.zwin.get();
         debug_assert!(w.counting);
-        let (c1, t1) = zstamp();
-        let f1 = self.zcensus_faults();
-        let cpu = match self.opts.inject().and_then(|i| i.op_cpu()) {
-            Some(d) => d.as_nanos().min(u64::MAX as u128) as u64,
-            None => c1.saturating_sub(w.c0),
-        };
-        let wall = match self.opts.inject().and_then(|i| i.op_wall()) {
-            Some(d) => d,
-            None => t1.saturating_duration_since(w.t0),
-        };
+        let (cpu, wall, f1) = self.zcensus_since(w.c0, w.t0);
         // The operation that ends is the handle's outermost: one begun
         // inside it began nothing of the census's (`zcensus_outermost`).
         let (h, c) = (usize::from(w.tail), usize::from(w.scan));
@@ -921,6 +912,28 @@ impl Reader {
             Some(i) => i.faults(),
             None => zfile::thread_major_faults(),
         }
+    }
+
+    /// The thread's time on a core and the wall since the stamp of `c0` and
+    /// `t0` (`zstamp`), from the seams where a test gives them, and the
+    /// thread's faults as they stand after both.
+    #[inline(always)]
+    pub(super) fn zcensus_since(
+        &self,
+        c0: u64,
+        t0: std::time::Instant,
+    ) -> (u64, std::time::Duration, Option<u64>) {
+        let (c1, t1) = zstamp();
+        let faults = self.zcensus_faults();
+        let cpu = match self.opts.inject().and_then(|i| i.op_cpu()) {
+            Some(d) => d.as_nanos().min(u64::MAX as u128) as u64,
+            None => c1.saturating_sub(c0),
+        };
+        let wall = match self.opts.inject().and_then(|i| i.op_wall()) {
+            Some(d) => d,
+            None => t1.saturating_duration_since(t0),
+        };
+        (cpu, wall, faults)
     }
 
     /// Opens a window at this operation.

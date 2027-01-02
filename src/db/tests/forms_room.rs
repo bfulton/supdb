@@ -193,6 +193,106 @@ fn the_cache_is_charged_for_a_second_past_the_last_commit() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// What a landing waits for the device in the boundary records its walk of
+/// the bounds reads is owed by the forms the bounds are for, and once it has
+/// come to what building them all would take the next commit gives them up,
+/// with no read made since they were scanned. A nanosecond short of it they
+/// stand. A walk that took no fault owes nothing for its time, and one over
+/// keys whose heads place every boundary reads no record and stamps nothing.
+#[test]
+fn a_landing_that_waits_for_the_records_of_its_bounds_gives_the_forms_up() {
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Case {
+        Waits,
+        Short,
+        Resident,
+        Heads,
+    }
+    const KEYS: u32 = 5_000;
+    for case in [Case::Waits, Case::Short, Case::Resident, Case::Heads] {
+        let d = crate::scratch::path(&format!("forms-room-landing-{case:?}"));
+        let _ = std::fs::remove_dir_all(&d);
+        let inject = std::sync::Arc::new(ZInject::new());
+        let mut db = Db::create(
+            &d,
+            room_to_build(Options {
+                publish_in_background: false,
+                // No census, whose stamped operations take the faults too.
+                zpages: ZPages::Off,
+                upkeep: Upkeep::Background(1),
+                zpages_inject: Some(inject.clone()),
+                ..Options::default()
+            }),
+        )
+        .unwrap();
+        // The writer's own waits, which the machine's load sets, are not
+        // counted.
+        db.add_upkeep_wait(0);
+        let key = |i: u32| match case {
+            Case::Heads => i.to_be_bytes().to_vec(),
+            _ => format!("{i:08}/longer than its head").into_bytes(),
+        };
+        let write = |db: &mut Db, v: &[u8]| {
+            for i in 0..KEYS {
+                db.put(&key(i), v);
+            }
+            db.commit().unwrap();
+        };
+        write(&mut db, b"v");
+        db.flush().unwrap();
+        db.settle().unwrap();
+        db.scan(b"", usize::MAX, |_, _| ()).unwrap();
+        // The first look at the forms, past which what is waited is owed.
+        write(&mut db, b"w");
+        db.settle().unwrap();
+
+        let asks = &db.shared.asks;
+        let count = |c: &AtomicU64| c.load(AtomicOrdering::Relaxed);
+        let (walks, records) = (count(&asks.land_bounds), count(&asks.bounds_records));
+        let blocks = u64::from(KEYS).div_ceil(CACHE_BLOCK as u64);
+        let waited = blocks * FORM_BUILD_NS - u64::from(case == Case::Short);
+        inject.op_cpu_ns.store(7, AtomicOrdering::Release);
+        inject.op_wall_ns.store(7 + waited, AtomicOrdering::Release);
+        if case != Case::Resident {
+            inject.add_faults(1);
+        }
+        db.seal().unwrap();
+        db.settle().unwrap();
+        let asks = &db.shared.asks;
+        assert_eq!(count(&asks.land_bounds), walks + 1, "premise: {case:?}");
+        assert_eq!(
+            count(&asks.bounds_records) - records,
+            if case == Case::Heads { 0 } else { blocks - 1 },
+            "premise, {case:?}: every boundary's own key is written again"
+        );
+        let owed = matches!(case, Case::Waits | Case::Short);
+        assert_eq!(
+            count(&db.shared.fault_ns),
+            if owed { waited } else { 0 },
+            "{case:?}"
+        );
+        assert!(!db.upkeep_outran(), "{case:?}: no commit since");
+        db.put(&key(7), b"x");
+        db.commit().unwrap();
+        db.settle().unwrap();
+        assert_eq!(db.upkeep_outran(), case == Case::Waits, "{case:?}");
+        assert_eq!(
+            db.stats().upkeep_abandons_unscanned,
+            u64::from(case == Case::Waits),
+            "{case:?}"
+        );
+        let mut seen = (0, 0);
+        db.scan(b"", usize::MAX, |_, v| {
+            seen.0 += 1;
+            seen.1 += u32::from(v == b"w");
+        })
+        .unwrap();
+        assert_eq!(seen, (KEYS, KEYS - 1), "{case:?}");
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// A handle whose scans all go by the merged path, no partition there to
 /// hang blocks on or the forms off, is one the forms are published for:
 /// its next scan may take the block path.

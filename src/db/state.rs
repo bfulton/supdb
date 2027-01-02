@@ -1692,8 +1692,10 @@ pub(super) struct Shared {
     /// The blocks the store's scans have walked by the block path
     /// (`Reader::note_walked`): what the forms' upkeep is weighed against.
     pub(super) blocks_walked: AtomicU64,
-    /// Nanoseconds the reads have waited on faults the block cache's own
-    /// bytes made (`Maint::z_faults_are_the_caches`).
+    /// Nanoseconds waited for the device on the forms' account: by the reads
+    /// on faults the block cache's own bytes made
+    /// (`Maint::z_faults_are_the_caches`), and by the landings for the
+    /// boundary records their walks read (`RecordWaits`).
     pub(super) fault_ns: AtomicU64,
     pub(super) trim_refills: std::sync::atomic::AtomicBool,
     pub(super) refill_due: std::sync::atomic::AtomicBool,
