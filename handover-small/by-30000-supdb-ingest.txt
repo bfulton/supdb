@@ -1,0 +1,60 @@
+      +3,838      665,336      669,174  (again +3,838)  __memcmp_avx2_movbe
+      +3,780        7,579       11,359  (again -3)  <supdb::db::memtable::Readers>::walk_pins_at
+      -2,877       16,250       13,373  (again -2,569)  <supdb::db::segment_work::Maint>::z_tick
+        +857       52,378       53,235  (again -60)  _int_malloc
+        +510        2,397        2,907  (again +510)  <supdb::db::handle::Db>::note_read_mode
+        +487        1,009        1,496  (again -151)  <supdb::db::state::RetireList<alloc::boxed::Box<supdb::db::state::State>>>::sweep_taking::<supdb::db::memtable::Readers, <supdb::db::state::RetireList
+        +420            0          420  (again +420)  => /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/memmap2-0.9.11/src/unix.rs:memmap2::os::file_len (3x)
+        +306        1,225        1,531  (again -137)  <supdb::bytes::start_thread<(), <supdb::db::segment_work::Life>::thread<(), <supdb::db::handle::Db>::go_away::{closure#0}>::{closure#0}>::{closure#0} 
+        -296       29,454       29,158  (again -369)  _int_free
+        +277        1,391        1,668  (again -76)  std::thread::functions::park_timeout
+        +250        6,277        6,527  (again +250)  <supdb::db::segment_writer::AlignedWriter>::stream_flush
+        +224        1,520        1,744  (again +0)  <supdb::bytes::start_thread<(), <supdb::db::segment_work::Life>::thread<(), <supdb::db::handle::Db>::start_upkeep::{closure#0}>::{closure#0}>::{closur
+        -217          217            0  (again -217)  <supdb::db::handle::Db>::close_run::{closure#2}
+        +216        3,492        3,708  (again -108)  <std::sys::pal::unix::time::Timespec>::sub_timespec
+        +195    2,159,217    2,159,412  (again +195)  __memcpy_avx_unaligned_erms
+        +192            0          192  (again +192)  <supdb::db::segment_writer::SegmentWriter>::finished_len_bound::<supdb::db::memtable::StreamKeys>
+        +160        3,152        3,312  (again -64)  <std::sys::pal::unix::time::Timespec>::now
+        +150          365          515  (again -39)  <supdb::db::segment_work::Maint>::collect
+        -146          292          146  (again +0)  <supdb::db::zselect::ZSelect>::theta_enter
+        -146          292          146  (again +0)  <supdb::db::zselect::ZSelect>::theta_sus
+        +143       83,129       83,272  (again +143)  _dl_relocate_object
+        -140          140            0  (again -140)  => /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/memmap2-0.9.11/src/unix.rs:memmap2::os::file_len (1x)
+        +132        2,332        2,464  (again -55)  clock_gettime@@GLIBC_2.17
+        +105        1,173        1,278  (again +105)  <supdb::db::segment_writer::AlignedWriter>::landed
+        +101        8,460        8,561  (again +122)  _int_free_merge_chunk
+        +100          595          695  (again -50)  <std::sync::mpmc::Receiver<supdb::db::segment_work::MaintJob>>::try_recv
+         -99          789          690  (again -134)  <supdb::db::handle::Reader>::leave
+         +97          196          293  (again +0)  <supdb::db::segment_work::Maint>::ords_look_owed
+         +96            0           96  (again +96)  <supdb::db::memtable::Slots>::new
+         -93          928          835  (again -93)  _int_memalign
+         +90            0           90  (again +90)  <supdb::db::handle::Reader>::sweep_behind
+         +88            0           88  (again +88)  core::ptr::drop_glue::<supdb::db::memtable::Slots>
+         -86          425          339  (again +0)  <supdb::db::memtable::StoreBytes>::budget
+         -86           86            0  (again -86)  core::ptr::drop_glue::<supdb::db::memtable::Index>
+         +81          239          320  (again +0)  <supdb::db::segment_work::Maint>::collect_seal
+         +80          280          360  (again -40)  <supdb::db::segment_work::Maint>::z_step
+         +78            0           78  (again +78)  => ./misc/../sysdeps/unix/sysv/linux/mmap64.c:mmap (3x)
+         -78          288          210  (again +0)  supdb::db::zselect::model_populations
+         +74          296          370  (again -37)  <supdb::db::segment_work::Maint>::sweep_spares
+         +72          380          452  (again -20)  syscall
+         -72          600          528  (again -96)  <supdb::db::handle::Reader>::enter
+         -72        4,303        4,231  (again -20)  malloc_consolidate
+         -70          271          201  (again -70)  <supdb::db::segment_work::Maint>::z_drive
+         -67          268          201  (again +0)  <supdb::db::state::Shared>::budget_of
+         -63       13,206       13,143  (again -16)  free
+         -63          277          214  (again -154)  <supdb::db::handle::Reader>::sweep_retired_states
+         -61       12,548       12,487  (again -61)  <supdb::db::handle::Db>::commit_direct
+         -60           60            0  (again -60)  <supdb::db::memtable::Index>::with_slots
+         +57           76          133  (again +57)  <supdb::db::state::Shared>::trim_swept
+         +56          118          174  (again -2)  <supdb::db::memtable::Readers>::pins_walk
+         +54        1,672        1,726  (again +54)  <supdb::db::handle::Db>::create_in::{closure#6}
+         -38          152          114  (again -38)  <supdb::db::upkeep::Lately>::step
+         +36        4,590        4,626  (again +39)  unlink_chunk.isra.0
+         +36          144          180  (again -18)  <supdb::db::segment_work::Maint>::one_look
+         +35            0           35  (again +35)  <supdb::db::segment::Seg>::ord_written::<<supdb::db::segment_work::Maint>::pay_ord::{closure#0}>
+         -35          140          105  (again -35)  <supdb::db::segment_work::Maint>::z_prebuild_next
+         -33           99           66  (again +0)  <<supdb::db::state::RetireList<alloc::boxed::Box<supdb::db::state::State>>>::of_states::{closure#1} as core::ops::function::FnOnce<(&mut alloc::boxed:
+         +33        1,931        1,964  (again +31)  <supdb::db::handle::WriterOp as core::ops::drop::Drop>::drop
+         +33        4,956        4,989  (again +33)  _int_realloc
+         +32          622          654  (again +32)  <supdb::db::memtable::MemTable>::new_with

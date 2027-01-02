@@ -1,0 +1,60 @@
+      +3,778        7,579       11,357  (again -5)  <supdb::db::memtable::Readers>::walk_pins_at
+        +764       46,048       46,812  (again -525)  _int_malloc
+        -449       25,320       24,871  (again -614)  _int_free
+        -445          585          140  (again +36)  std::thread::functions::park_timeout
+        +429        1,009        1,438  (again -209)  <supdb::db::state::RetireList<alloc::boxed::Box<supdb::db::state::State>>>::sweep_taking::<supdb::db::memtable::Readers, <supdb::db::state::RetireList
+        +420            0          420  (again +420)  => /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/memmap2-0.9.11/src/unix.rs:memmap2::os::file_len (3x)
+        -384          617          233  (again -192)  <supdb::bytes::start_thread<(), <supdb::db::segment_work::Life>::thread<(), <supdb::db::handle::Db>::start_upkeep::{closure#0}>::{closure#0}>::{closur
+        -350          862          512  (again +627)  <supdb::bytes::start_thread<(), <supdb::db::segment_work::Life>::thread<(), <supdb::db::handle::Db>::go_away::{closure#0}>::{closure#0}>::{closure#0} 
+        +255        4,194        4,449  (again +105)  unlink_chunk.isra.0
+        -197          197            0  (again -197)  <supdb::db::handle::Db>::close_run::{closure#2}
+        +195      154,548      154,743  (again +171)  __memcpy_avx_unaligned_erms
+        +189        6,147        6,336  (again +210)  _int_free_merge_chunk
+        +172            0          172  (again +172)  <supdb::db::segment_writer::SegmentWriter>::finished_len_bound::<supdb::db::memtable::StreamKeys>
+        -160          880          720  (again +128)  <std::sys::pal::unix::time::Timespec>::now
+        -144          972          828  (again +288)  <std::sys::pal::unix::time::Timespec>::sub_timespec
+        +143       83,129       83,272  (again +143)  _dl_relocate_object
+        -140          140            0  (again -140)  => /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/memmap2-0.9.11/src/unix.rs:memmap2::os::file_len (1x)
+        -135          286          151  (again +191)  <supdb::db::segment_work::Maint>::collect
+        -132          715          583  (again +132)  clock_gettime@@GLIBC_2.17
+        +128       22,458       22,586  (again +128)  __memcmp_avx2_movbe
+        -113        4,145        4,032  (again -116)  calloc
+        -112        6,360        6,248  (again +2,320)  <supdb::db::segment_work::Maint>::z_tick
+        -104          184           80  (again +32)  syscall
+        -102       11,191       11,089  (again -195)  free
+        -100          445          345  (again +200)  <std::sync::mpmc::Receiver<supdb::db::segment_work::MaintJob>>::try_recv
+         +96            0           96  (again +96)  <supdb::db::memtable::Slots>::new
+         +94          129          223  (again +32)  <supdb::db::segment_work::Maint>::second_look_due
+         +88            0           88  (again +88)  core::ptr::drop_glue::<supdb::db::memtable::Slots>
+         +87            0           87  (again +87)  <supdb::db::handle::Reader>::sweep_behind
+         -86           86            0  (again -86)  core::ptr::drop_glue::<supdb::db::memtable::Index>
+         -82          119           37  (again -134)  <supdb::db::segment_work::Maint>::seal_placed_wait
+         -80          160           80  (again +160)  <supdb::db::segment_work::Maint>::z_step
+         +78            0           78  (again +78)  => ./misc/../sysdeps/unix/sysv/linux/mmap64.c:mmap (3x)
+         -74          185          111  (again +148)  <supdb::db::segment_work::Maint>::sweep_spares
+         -63          370          307  (again -278)  <supdb::db::handle::Reader>::sweep_retired_states
+         -63        4,392        4,329  (again -97)  malloc_consolidate
+         -60           60            0  (again -60)  <supdb::db::memtable::Index>::with_slots
+         +57           57          114  (again +57)  <supdb::db::state::Shared>::trim_swept
+         +56          118          174  (again -2)  <supdb::db::memtable::Readers>::pins_walk
+         +56        2,840        2,896  (again +112)  _int_free_maybe_consolidate
+         +54        1,672        1,726  (again +54)  <supdb::db::handle::Db>::create_in::{closure#6}
+         -54       14,620       14,566  (again -205)  malloc
+         -48          192          144  (again -48)  __cxa_thread_atexit_impl
+         -44          352          308  (again -44)  pthread_mutex_lock@@GLIBC_2.2.5
+         +39        1,043        1,082  (again +39)  _int_memalign
+         -37          296          259  (again -37)  pthread_mutex_unlock@@GLIBC_2.2.5
+         -36           90           54  (again +72)  <supdb::db::segment_work::Maint>::one_look
+         -36           72           36  (again -36)  <std::sys::thread_local::native::lazy::Storage<alloc::sync::Arc<std::thread::thread::Thread>, ()>>::get_or_init_slow::<supdb::db::segment_work::WAKE_M
+         -35        2,909        2,874  (again -39)  __malloc_arena_thread_freeres
+         +35            0           35  (again +35)  <supdb::db::segment::Seg>::ord_written::<<supdb::db::segment_work::Maint>::pay_ord::{closure#0}>
+         +33          133          166  (again +31)  <supdb::db::handle::WriterOp as core::ops::drop::Drop>::drop
+         -33           99           66  (again +0)  <<supdb::db::state::RetireList<alloc::boxed::Box<supdb::db::state::State>>>::of_states::{closure#1} as core::ops::function::FnOnce<(&mut alloc::boxed:
+         +33        3,894        3,927  (again +24)  _int_realloc
+         -32           32            0  (again -64)  <supdb::bytes::ThreadWaker>::owe
+         +32          622          654  (again +32)  <supdb::db::memtable::MemTable>::new_with
+         -31          124           93  (again -31)  _dl_find_dso_for_object
+         +26          687          713  (again +26)  <supdb::db::handle::Db>::commit_direct
+         -26           26            0  (again -26)  => ./misc/../sysdeps/unix/sysv/linux/mmap64.c:mmap (1x)
+         -26           78           52  (again +52)  <supdb::db::segment_work::Maint>::shape_if_read
+         -23      899,260      899,237  (again -23)  __memset_avx2_unaligned_erms

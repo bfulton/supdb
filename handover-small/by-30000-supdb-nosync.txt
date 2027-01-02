@@ -1,0 +1,60 @@
+      +3,838      665,336      669,174  (again +3,838)  __memcmp_avx2_movbe
+      +1,606       13,315       14,921  (again +1,445)  <supdb::db::segment_work::Maint>::z_tick
+        +510        2,397        2,907  (again +510)  <supdb::db::handle::Db>::note_read_mode
+        +435          244          679  (again -30)  <supdb::db::handle::Reader>::sweep_retired_states
+        +431        1,370        1,801  (again -270)  <supdb::bytes::start_thread<(), <supdb::db::segment_work::Life>::thread<(), <supdb::db::handle::Db>::go_away::{closure#0}>::{closure#0}>::{closure#0} 
+        +420            0          420  (again +0)  => /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/memmap2-0.9.11/src/unix.rs:memmap2::os::file_len (3x)
+        -320       29,532       29,212  (again -379)  _int_free
+        +288        3,636        3,924  (again -216)  <std::sys::pal::unix::time::Timespec>::sub_timespec
+        +250        6,277        6,527  (again +250)  <supdb::db::segment_writer::AlignedWriter>::stream_flush
+        -217          217            0  (again -217)  <supdb::db::handle::Db>::close_run::{closure#2}
+        -209        1,647        1,438  (again -209)  <supdb::db::state::RetireList<alloc::boxed::Box<supdb::db::state::State>>>::sweep_taking::<supdb::db::memtable::Readers, <supdb::db::state::RetireList
+        +207        1,601        1,808  (again -347)  std::thread::functions::park_timeout
+        +195    2,159,217    2,159,412  (again +195)  __memcpy_avx_unaligned_erms
+        +192            0          192  (again +192)  <supdb::db::segment_writer::SegmentWriter>::finished_len_bound::<supdb::db::memtable::StreamKeys>
+        +176        3,264        3,440  (again -176)  <std::sys::pal::unix::time::Timespec>::now
+        +154        2,420        2,574  (again -143)  clock_gettime@@GLIBC_2.17
+        +152          692          844  (again -2)  <supdb::db::handle::Reader>::leave
+        +150          645          795  (again -100)  <std::sync::mpmc::Receiver<supdb::db::segment_work::MaintJob>>::try_recv
+        +146          146          292  (again +0)  <supdb::db::zselect::ZSelect>::theta_sus
+        +146          146          292  (again +0)  <supdb::db::zselect::ZSelect>::theta_enter
+        +143       83,129       83,272  (again +143)  _dl_relocate_object
+        -140          140            0  (again +0)  => /root/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/memmap2-0.9.11/src/unix.rs:memmap2::os::file_len (1x)
+        +136          457          593  (again -78)  <supdb::db::segment_work::Maint>::collect
+        +122        8,439        8,561  (again +122)  _int_free_merge_chunk
+        +120          320          440  (again -80)  <supdb::db::segment_work::Maint>::z_step
+        +112        1,744        1,856  (again -224)  <supdb::bytes::start_thread<(), <supdb::db::segment_work::Life>::thread<(), <supdb::db::handle::Db>::start_upkeep::{closure#0}>::{closure#0}>::{closur
+        +111          333          444  (again -74)  <supdb::db::segment_work::Maint>::sweep_spares
+        +105        1,173        1,278  (again +105)  <supdb::db::segment_writer::AlignedWriter>::landed
+         +96          528          624  (again +0)  <supdb::db::handle::Reader>::enter
+         +96            0           96  (again +96)  <supdb::db::memtable::Slots>::new
+         -93          928          835  (again -93)  _int_memalign
+         +88            0           88  (again +88)  core::ptr::drop_glue::<supdb::db::memtable::Slots>
+         +87            0           87  (again +87)  <supdb::db::handle::Reader>::sweep_behind
+         +86          339          425  (again +0)  <supdb::db::memtable::StoreBytes>::budget
+         -86           86            0  (again -86)  core::ptr::drop_glue::<supdb::db::memtable::Index>
+         +78          210          288  (again +0)  supdb::db::zselect::model_populations
+         +78            0           78  (again +0)  => ./misc/../sysdeps/unix/sysv/linux/mmap64.c:mmap (3x)
+         +73          201          274  (again -3)  <supdb::db::segment_work::Maint>::z_drive
+         +67          201          268  (again +0)  <supdb::db::state::Shared>::budget_of
+         -61       12,548       12,487  (again -61)  <supdb::db::handle::Db>::commit_direct
+         +61       17,878       17,939  (again +16)  malloc
+         -60           60            0  (again -60)  <supdb::db::memtable::Index>::with_slots
+         +57           76          133  (again +57)  <supdb::db::state::Shared>::trim_swept
+         +56          428          484  (again -76)  syscall
+         +54        1,672        1,726  (again +54)  <supdb::db::handle::Db>::create_in::{closure#6}
+         +54          162          216  (again -36)  <supdb::db::segment_work::Maint>::one_look
+         +39        4,587        4,626  (again +18)  unlink_chunk.isra.0
+         +39          130          169  (again -26)  <supdb::db::segment_work::Maint>::shape_if_read
+         +38          114          152  (again +0)  <supdb::db::upkeep::Lately>::step
+         +35            0           35  (again +35)  <supdb::db::segment::Seg>::ord_written::<<supdb::db::segment_work::Maint>::pay_ord::{closure#0}>
+         +35          105          140  (again +0)  <supdb::db::segment_work::Maint>::z_prebuild_next
+         +33        4,956        4,989  (again +33)  _int_realloc
+         +32          622          654  (again +32)  <supdb::db::memtable::MemTable>::new_with
+         +31          209          240  (again +0)  core::ptr::drop_glue::<alloc::vec::Vec<alloc::sync::Arc<supdb::db::segment::Seg>>>
+         +31        1,933        1,964  (again +31)  <supdb::db::handle::WriterOp as core::ops::drop::Drop>::drop
+         +30        3,600        3,630  (again +30)  <supdb::db::handle::Db>::commit
+         +29           87          116  (again +0)  <supdb::db::segment_work::Maint>::in_flight_inputs
+         +28           87          115  (again +0)  <supdb::db::segment_work::Maint>::z_rewarm_look
+         -26          171          145  (again -26)  <supdb::db::segment_work::Maint>::seal_placed_wait
+         -26           26            0  (again +0)  => ./misc/../sysdeps/unix/sysv/linux/mmap64.c:mmap (1x)

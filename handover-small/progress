@@ -1,0 +1,16 @@
+supdb 100 done 09:12:57
+supdb 1000 done 09:13:02
+supdb 3000 done 09:13:08
+supdb 10000 done 09:13:14
+supdb 30000 done 09:13:21
+supdb-nosync 100 done 09:13:27
+supdb-nosync 1000 done 09:13:34
+supdb-nosync 3000 done 09:13:39
+supdb-nosync 10000 done 09:13:45
+supdb-nosync 30000 done 09:13:52
+supdb-ingest 100 done 09:13:58
+supdb-ingest 1000 done 09:14:03
+supdb-ingest 3000 done 09:14:09
+supdb-ingest 10000 done 09:14:15
+supdb-ingest 30000 done 09:14:21
+ALLDONE

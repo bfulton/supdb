@@ -1,0 +1,60 @@
+      +1,510       50,410       51,920  (again +408)  _int_malloc
+      +1,279      221,972      223,251  (again +1,279)  __memcmp_avx2_movbe
+        -366        6,427        6,061  (again -58)  <supdb::db::segment_work::Maint>::z_tick
+        +344          980        1,324  (again -277)  std::thread::functions::park_timeout
+        +337          923        1,260  (again -137)  <supdb::bytes::start_thread<(), <supdb::db::segment_work::Life>::thread<(), <supdb::db::handle::Db>::go_away::{closure#0}>::{closure#0}>::{closure#0} 
+        +225      738,405      738,630  (again +236)  __memcpy_avx_unaligned_erms
+        +224        1,408        1,632  (again -230)  <supdb::bytes::start_thread<(), <supdb::db::segment_work::Life>::thread<(), <supdb::db::handle::Db>::start_upkeep::{closure#0}>::{closure#0}>::{closur
+        -209        1,647        1,438  (again -267)  <supdb::db::state::RetireList<alloc::boxed::Box<supdb::db::state::State>>>::sweep_taking::<supdb::db::memtable::Readers, <supdb::db::state::RetireList
+        -209          209            0  (again -209)  <supdb::db::handle::Db>::close_run::{closure#2}
+        +184            0          184  (again +184)  <supdb::db::segment_writer::SegmentWriter>::finished_len_bound::<supdb::db::memtable::StreamKeys>
+        +180        1,800        1,980  (again -144)  <std::sys::pal::unix::time::Timespec>::sub_timespec
+        +176       26,361       26,537  (again +132)  _int_free
+        +170          797          967  (again +170)  <supdb::db::handle::Db>::note_read_mode
+        -162          357          195  (again +0)  <supdb::db::segment_work::Maint>::step_front
+        -146          292          146  (again +0)  <supdb::db::zselect::ZSelect>::theta_enter
+        -146          292          146  (again +0)  <supdb::db::zselect::ZSelect>::theta_sus
+        +144        1,664        1,808  (again -128)  <std::sys::pal::unix::time::Timespec>::now
+        +143       83,129       83,272  (again +143)  _dl_relocate_object
+        -130        1,169        1,039  (again -130)  _int_memalign
+        +124          268          392  (again -68)  syscall
+        +121        1,287        1,408  (again -99)  clock_gettime@@GLIBC_2.17
+        +110        3,945        4,055  (again -116)  calloc
+        +100          495          595  (again -50)  <std::sync::mpmc::Receiver<supdb::db::segment_work::MaintJob>>::try_recv
+         +99        4,794        4,893  (again +129)  unlink_chunk.isra.0
+         -99          196           97  (again +0)  <supdb::db::segment_work::Maint>::ords_look_owed
+         -98          239          141  (again -4)  <supdb::db::segment_work::Maint>::collect_seal
+         +96            0           96  (again +96)  <supdb::db::memtable::Slots>::new
+         +96          186          282  (again +0)  <std::sync::mpmc::waker::SyncWaker>::notify
+         +94          268          362  (again -39)  <supdb::db::segment_work::Maint>::collect
+         +89        2,654        2,743  (again +77)  __malloc_arena_thread_freeres
+         +88            0           88  (again +88)  core::ptr::drop_glue::<supdb::db::memtable::Slots>
+         +87            0           87  (again +84)  <supdb::db::handle::Reader>::sweep_behind
+         -86           86            0  (again -86)  core::ptr::drop_glue::<supdb::db::memtable::Index>
+         -86          425          339  (again +0)  <supdb::db::memtable::StoreBytes>::budget
+         +84        2,071        2,155  (again +84)  <supdb::db::segment_writer::AlignedWriter>::stream_flush
+         +80          200          280  (again -40)  <supdb::db::segment_work::Maint>::z_step
+         -78          288          210  (again +0)  supdb::db::zselect::model_populations
+         -78          411          333  (again -78)  sbrk
+         +77            0           77  (again +0)  <std::sync::mpmc::array::Channel<core::result::Result<(supdb::db::vault::File, core::option::Option<supdb::db::OrdAhead>, alloc::vec::Vec<alloc::strin
+         +74          222          296  (again -37)  <supdb::db::segment_work::Maint>::sweep_spares
+         -67          268          201  (again +0)  <supdb::db::state::Shared>::budget_of
+         -66          132           66  (again +0)  <alloc::vec::Vec<alloc::string::String> as core::clone::Clone>::clone
+         -61          368          307  (again -278)  <supdb::db::handle::Reader>::sweep_retired_states
+         -60           60            0  (again -60)  <supdb::db::memtable::Index>::with_slots
+         +59          261          320  (again +0)  <<supdb::db::handle::Db>::hand_seal<<supdb::db::handle::Db>::close_run::{closure#3}>::{closure#0} as core::ops::function::FnOnce<()>>::call_once::{shi
+         +57           76          133  (again +57)  <supdb::db::state::Shared>::trim_swept
+         +55           55          110  (again +0)  <std::sync::mpmc::waker::SyncWaker>::register
+         +55           21           76  (again +0)  <supdb::db::segment_work::Maint>::pay_ords
+         +54        1,686        1,740  (again +54)  <supdb::db::handle::Db>::create_in::{closure#6}
+         +53       15,368       15,421  (again -47)  malloc
+         -48        3,235        3,187  (again -22)  _int_free_maybe_consolidate
+         +48          144          192  (again -48)  __cxa_thread_atexit_impl
+         -48        7,488        7,440  (again +22)  _int_free_merge_chunk
+         +45        4,456        4,501  (again +0)  <alloc::raw_vec::RawVecInner>::finish_grow
+         +44          308          352  (again -44)  pthread_mutex_lock@@GLIBC_2.2.5
+         +41        4,130        4,171  (again +141)  malloc_consolidate
+         +37          259          296  (again -37)  pthread_mutex_unlock@@GLIBC_2.2.5
+         +36          108          144  (again -18)  <supdb::db::segment_work::Maint>::one_look
+         +36          370          406  (again +36)  <supdb::db::segment_writer::AlignedWriter>::landed
+         +35            0           35  (again +35)  <supdb::db::segment::Seg>::ord_written::<<supdb::db::segment_work::Maint>::pay_ord::{closure#0}>

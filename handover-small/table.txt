@@ -1,0 +1,15 @@
+supdb 100 keys: base 166,845,864 and 166,846,223, head 166,844,751 and 166,848,193: -11.1 a key, -0.00%
+supdb 1000 keys: base 167,765,607 and 167,764,280, head 167,765,987 and 167,767,001: +0.4 a key, +0.00%
+supdb 3000 keys: base 169,788,786 and 169,790,967, head 169,796,522 and 169,795,383: +2.6 a key, +0.00%
+supdb 10000 keys: base 176,842,400 and 176,845,584, head 176,847,550 and 176,846,106: +0.5 a key, +0.00%
+supdb 30000 keys: base 197,312,248 and 197,313,012, head 197,320,200 and 197,321,013: +0.3 a key, +0.00%
+supdb-nosync 100 keys: base 166,838,821 and 166,839,322, head 166,844,204 and 166,844,948: +53.8 a key, +0.00%
+supdb-nosync 1000 keys: base 167,761,156 and 167,760,035, head 167,762,797 and 167,760,461: +1.6 a key, +0.00%
+supdb-nosync 3000 keys: base 169,785,311 and 169,786,452, head 169,789,049 and 169,785,604: +1.2 a key, +0.00%
+supdb-nosync 10000 keys: base 176,832,557 and 176,823,706, head 176,830,924 and 176,833,726: -0.2 a key, -0.00%
+supdb-nosync 30000 keys: base 197,202,714 and 197,206,341, head 197,212,922 and 197,210,899: +0.3 a key, +0.01%
+supdb-ingest 100 keys: base 166,844,396 and 166,842,837, head 166,841,713 and 166,843,781: -26.8 a key, -0.00%
+supdb-ingest 1000 keys: base 167,757,456 and 167,757,682, head 167,760,430 and 167,760,533: +3.0 a key, +0.00%
+supdb-ingest 3000 keys: base 169,783,037 and 169,783,009, head 169,788,308 and 169,785,508: +1.8 a key, +0.00%
+supdb-ingest 10000 keys: base 176,825,050 and 176,831,328, head 176,830,590 and 176,833,134: +0.6 a key, +0.00%
+supdb-ingest 30000 keys: base 197,200,106 and 197,206,328, head 197,208,430 and 197,207,420: +0.3 a key, +0.00%
