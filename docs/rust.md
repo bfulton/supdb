@@ -452,8 +452,8 @@ is durable. A second one, met by the same step of the close, ends it.
 
 Readers on other threads, beside the writer: a `Reader` has the read API, reads
 whatever the writer has committed, and holds a snapshot when asked to. There is
-no lock between the two, but under `Atomicity::Write` a read waits for a write
-being made to its key.
+no lock between the two, but under `Atomicity::Write` a read may wait for a
+write being made to its key, and a write for a read of its key.
 
 Beside the one writer, reads under `Isolation::Latest`, the default, are
 linearizable. A read sees every commit that had returned when it began, and

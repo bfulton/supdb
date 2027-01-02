@@ -56,7 +56,11 @@
 #                     gone (`shared_try`): a torn copy kept, two holds at
 #                     once;
 #   a reader's hold   the stripe not taken for the copy past the tries
-#                     (`read_again`): a torn copy kept.
+#                     (`read_again`): a torn copy kept;
+#   beside it         another reader's hold read as a writer's where a copy
+#                     begins, and where it ends (`read_again`): no copy made
+#                     beside one is kept; and a writer's hold marked as a
+#                     reader's (`shared_try`): a torn copy kept;
 #   given back        a stripe given back unchanged with a relaxed store
 #                     (`shared_unlock`): the next hold writes beside what
 #                     this one read, and a reader that takes the change's
@@ -192,6 +196,9 @@
 # The language model needs the read sequentially consistent, and it stays
 # so; the walk past the array taken away is the mutant that holds the
 # model (`walk`).
+# Of a stripe's word one survives: a reader that begins a copy beside a
+# writer's hold as beside a reader's (`seq_word`), whose look at the copy's end
+# (`seq_kept`) finds the word another and throws the copy away.
 # Of the lend's word these survive. The acquire of the lend's swap and of the
 # take back's: the writer had the cell already, or read the word by an
 # acquire just before. The orderings of the sleep's bit, which hands nothing
@@ -235,6 +242,7 @@ db::loom_models::two_publishers_retire_each_replaced_state_once
 db::loom_models::two_publishers_that_find_the_gate_shut_leave_nothing_behind
 db::loom_models::a_stripe_reader_never_keeps_a_torn_copy
 db::loom_models::a_stripe_reader_past_its_tries_copies_under_a_hold
+db::loom_models::a_stripe_reader_keeps_a_copy_made_beside_another_readers_hold
 db::loom_models::a_stripe_hold_excludes_another
 db::loom_models::a_stripe_given_back_unchanged_has_read_before_the_next_hold_writes
 db::loom_models::a_stripe_given_back_unchanged_still_says_what_changed_before_it
@@ -426,12 +434,12 @@ EOF
 
 red stripe-read src/db.rs db::loom_models::a_stripe_reader_never_keeps_a_torn_copy \
   "a kept copy that a hold overlapped" <<'EOF'
-fn seq_kept<W: crate::sync::LockWord>(lock: &W, v: u32) -> bool {
+fn seq_kept<const AGAIN: bool, W: crate::sync::LockWord>(lock: &W, v: u32) -> bool {
     crate::sync::fence(AtomicOrdering::Acquire);
-    lock.load(AtomicOrdering::Relaxed) == v
+    seq_word::<AGAIN>(lock.load(AtomicOrdering::Relaxed)) == v
 }
 =>
-fn seq_kept<W: crate::sync::LockWord>(lock: &W, v: u32) -> bool {
+fn seq_kept<const AGAIN: bool, W: crate::sync::LockWord>(lock: &W, v: u32) -> bool {
     let _ = (lock, v);
     true
 }
@@ -442,23 +450,49 @@ red stripe-tries src/db/memtable.rs \
   "a copy under the reader's hold that a write overlapped" <<'EOF'
     let v = take();
     let (read, _) = copy();
+    #[cfg(test)]
+    shared_table::held_copied();
     shared_unlock(lock, v);
     read
 =>
     let _ = take;
     let (read, _) = copy();
+    #[cfg(test)]
+    shared_table::held_copied();
     read
+EOF
+
+red beside-begin src/db/memtable.rs \
+  db::loom_models::a_stripe_reader_keeps_a_copy_made_beside_another_readers_hold \
+  "no copy made beside a reader's hold was kept" <<'EOF'
+        let v = seq_begin::<true, _>(lock, LOCK_LOOKS);
+=>
+        let v = seq_begin::<false, _>(lock, LOCK_LOOKS);
+EOF
+
+red beside-end src/db/memtable.rs \
+  db::loom_models::a_stripe_reader_keeps_a_copy_made_beside_another_readers_hold \
+  "no copy made beside a reader's hold was kept" <<'EOF'
+        if !over || v.is_some_and(|v| seq_kept::<true, _>(lock, v)) {
+=>
+        if !over || v.is_some_and(|v| seq_kept::<false, _>(lock, v)) {
+EOF
+
+red beside-writer src/db/memtable.rs \
+  db::loom_models::a_stripe_reader_keeps_a_copy_made_beside_another_readers_hold \
+  "a kept copy that a write overlapped" <<'EOF'
+                v + by as u32,
+=>
+                v + (by as u32 | LOCK_READER),
 EOF
 
 red stripe-hold src/db.rs db::loom_models::a_stripe_hold_excludes_another \
   "Causality violation" <<'EOF'
-    if v & 1 == 0
+    if v & LOCK_HELD == 0
         && lock
-            .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
 =>
-    if (v & 1 == 0 || v & 1 == 1)
+    if (v & LOCK_HELD == 0 || v & LOCK_HELD != 0)
         && lock
-            .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
 EOF
 
 red unchanged-hold src/db/memtable.rs \

@@ -1,10 +1,11 @@
 use super::beside::Beside;
 use super::{
-    slot_of, BlockShape, LeanRead, LeanWrite, MemTable, Readers, SharedRmw, SharedWrite, Stride,
-    TableLocal, LEAN_COPY, LIVE_SMALL, NO_CHUNK, RECYCLE_BATCH, RECYCLE_KEEP, RECYCLE_LENGTHS,
-    SHARED_STRIDE, SLOT_TENTATIVE,
+    slot_of, BlockShape, HeldBy, LeanRead, LeanWrite, MemTable, Readers, SharedRmw, SharedWrite,
+    Stride, TableLocal, LEAN_COPY, LIVE_SMALL, LOCK_HELD, LOCK_LOOKS, LOCK_STEP, NO_CHUNK,
+    READ_TRIES, RECYCLE_BATCH, RECYCLE_KEEP, RECYCLE_LENGTHS, SHARED_STRIDE, SLOT_TENTATIVE,
 };
 use crate::litmus;
+use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
 
 thread_local! {
@@ -97,6 +98,35 @@ thread_local! {
 /// A test's seam in the reads of a shared record; see `LEAN_COPIED`.
 pub(super) fn lean_copied() {
     if let Some(f) = LEAN_COPIED.with(|h| h.borrow_mut().take()) {
+        f();
+    }
+}
+
+thread_local! {
+    /// A test's: run once beside the copy this thread's next read makes under
+    /// the record's lock, past its tries (`read_again`).
+    static HELD_COPIED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A test's seam in a read past its tries; see `HELD_COPIED`.
+pub(super) fn held_copied() {
+    if let Some(f) = HELD_COPIED.with(|h| h.borrow_mut().take()) {
+        f();
+    }
+}
+
+thread_local! {
+    /// A test's: run once by this thread's next wait for a key's lock, once
+    /// the table has counted it and before it asks for the lock again
+    /// (`MemTable::wait_key`).
+    static LOCK_ASKED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A test's seam in a wait for a key's lock; see `LOCK_ASKED`.
+pub(super) fn lock_asked() {
+    if let Some(f) = LOCK_ASKED.with(|h| h.borrow_mut().take()) {
         f();
     }
 }
@@ -661,7 +691,7 @@ fn rmw(m: &MemTable, l: &mut TableLocal, k: &[u8], v: &[u8]) -> (SharedRmw, Vec<
     let done = m.rmw_shared(l, None, m.hash(k), k, v, &mut old);
     if matches!(done, SharedRmw::Whole(true)) {
         assert_eq!(
-            rmw_lock(m, k) & 1,
+            lock_at(m, k).load(Acquire) & LOCK_HELD,
             0,
             "the key free as its values are given"
         );
@@ -670,12 +700,10 @@ fn rmw(m: &MemTable, l: &mut TableLocal, k: &[u8], v: &[u8]) -> (SharedRmw, Vec<
     (done, got)
 }
 
-/// The word of the lock `k`'s writers take, in either table.
-fn rmw_lock(m: &MemTable, k: &[u8]) -> u32 {
+/// The lock `k`'s writers take, in either table.
+fn lock_at<'t>(m: &'t MemTable, k: &[u8]) -> &'t AtomicU32 {
     let (id, e) = m.probe_entry(m.hash(k), k).expect("the key is there");
-    m.key_cells(m.shared.as_deref().unwrap(), id, e)
-        .lock
-        .load(Acquire)
+    m.key_cells(m.shared.as_deref().unwrap(), id, e).lock
 }
 
 /// The layered read-modify-write gives a key's values oldest first and
@@ -2528,8 +2556,12 @@ fn records_kept(cap: usize) -> MemTable {
 /// The lean read of `k`: what it came to, and the values it gave.
 fn lean(m: &MemTable, k: &[u8]) -> (&'static str, Vec<Vec<u8>>) {
     let mut got = Vec::new();
-    let mut buf: super::LeanFrame = [std::mem::MaybeUninit::uninit(); LEAN_COPY];
-    let r = m.lean_read(m.hash(k), k, &mut buf, &mut |v: &[u8]| got.push(v.to_vec()));
+    // The frame, and room past it: a read that ran past its frame answers with
+    // what it copied there, and not by what it wrote over.
+    let mut buf: [super::LeanFrame; 2] = [[std::mem::MaybeUninit::uninit(); LEAN_COPY]; 2];
+    let r = m.lean_read(m.hash(k), k, &mut buf[0], &mut |v: &[u8]| {
+        got.push(v.to_vec())
+    });
     let r = match r {
         LeanRead::Above(len) => {
             assert_eq!(got.len(), 0, "left for the caller to give");
@@ -2629,15 +2661,13 @@ fn a_lean_read_whose_copy_meets_an_overwrite_reads_again() {
 }
 
 /// A read whose every copy a put of its key lands beside: past `READ_TRIES`
-/// of them it takes the record's lock for one more, which is whole and of the
-/// last put, and gives the lock's word back as that put left it, by the lean
-/// read and by the layered one for a value past the lean read's frame. A copy no
-/// put goes over where it lies -- of values appended, or of a put's of
-/// another length, which is laid beside it -- is whole whatever the lock
-/// says, and made again once.
+/// of them it takes the record's lock for one more, as a reader, which is
+/// whole and of the last put, and gives the lock's word back as that put left
+/// it, by the lean read and by the layered one for a value past the lean read's
+/// frame. A copy no put goes over where it lies -- of values appended, or of
+/// a put's under an append -- is whole whatever the lock says, and made once.
 #[test]
 fn a_read_whose_every_copy_meets_a_put_ends_under_the_records_lock() {
-    use super::READ_TRIES;
     let m: &'static MemTable = Box::leak(Box::new(rewriting(8 << 20)));
     let write = move |k: &[u8], w: SharedWrite<'_>| {
         let mut l = TableLocal::default();
@@ -2656,6 +2686,10 @@ fn a_read_whose_every_copy_meets_a_put_ends_under_the_records_lock() {
             let done = m.lean_overwrite(&mut l, m.hash(&k), &k, &v, None);
             assert_eq!(done, LeanWrite::Done, "premise: written where it lies");
         });
+        let under = std::rc::Rc::new(std::cell::Cell::new(None));
+        let word = under.clone();
+        let look = move || word.set(Some(lock_of(m, &k)));
+        HELD_COPIED.with(|h| *h.borrow_mut() = Some(Box::new(look)));
         let (got, whole) = match len <= LEAN_COPY {
             true => (lean(m, &k).1, true),
             false => copied(m, &k).unwrap(),
@@ -2668,21 +2702,32 @@ fn a_read_whose_every_copy_meets_a_put_ends_under_the_records_lock() {
             "{len} bytes: the last put's"
         );
         assert!(whole, "{len} bytes: a put's chain");
+        let left = before + copies * LOCK_STEP;
+        assert_eq!(
+            under.get(),
+            Some(left + HeldBy::Reader as u32),
+            "{len} bytes: the lock a reader's for the last copy"
+        );
         assert_eq!(
             lock_of(m, &k),
-            before + 2 * copies,
+            left,
             "{len} bytes: the lock as the last put left it"
         );
     }
-    // Values appended, and one put's under a put of another length each time.
-    let (list, resized) = (key(100), key(101));
-    write(&list, SharedWrite::Append(b"a"));
-    write(&list, SharedWrite::Append(b"b"));
-    let n = beside_every_copy(move |_| write(&list, SharedWrite::Append(b"c")));
-    let (got, whole) = copied(m, &list).unwrap();
-    assert_eq!(copies_so_far(&n), 2, "a list's copies");
-    assert_eq!(got, [b"a", b"b", b"c"], "as its second copy found it");
-    assert!(!whole, "no tombstone ends it");
+    // One value appended, and two; and one put's under an append.
+    for (i, values) in [(100, &[b"a"][..]), (101, &[b"a", b"b"])] {
+        let k = key(i);
+        for v in values {
+            write(&k, SharedWrite::Append(*v));
+        }
+        let n = beside_every_copy(move |_| write(&k, SharedWrite::Append(b"c")));
+        let (got, whole) = copied(m, &k).unwrap();
+        let what = format!("{} appended", values.len());
+        assert_eq!(copies_so_far(&n), 1, "{what}: its copies");
+        assert_eq!(got, values, "{what}: as its first copy found it");
+        assert!(!whole, "{what}: no tombstone ends it");
+    }
+    let resized = key(102);
     write(&resized, SharedWrite::Put(&[0u8; 100]));
     write(&resized, SharedWrite::Append(&[1u8; 100]));
     let n = beside_every_copy(move |n| {
@@ -2690,23 +2735,77 @@ fn a_read_whose_every_copy_meets_a_put_ends_under_the_records_lock() {
         write(&resized, SharedWrite::Append(b"on"));
     });
     let (got, whole) = copied(m, &resized).unwrap();
-    assert_eq!(copies_so_far(&n), 2, "a value's under an append");
-    assert_eq!(got, [vec![1u8; 101], b"on".to_vec()]);
+    assert_eq!(copies_so_far(&n), 1, "a value's under an append");
+    assert_eq!(got, [[0u8; 100], [1u8; 100]], "as its first copy found it");
     assert!(whole);
 }
 
-/// The lock of `k`'s record held until this is dropped, a failed test's
+/// What a lean read past its first look makes of each chain is what a first
+/// look does: one append's value over nothing is left in the frame for the
+/// caller, a delete's chain ends the read with none, and a value past the
+/// frame, an append's or a put's, is the layered read's. The second look is had
+/// by a writer's hold the first one meets, and for a put's value, whose copy
+/// the hold would keep waiting, by the put that lands beside the first copy.
+#[test]
+fn a_lean_reads_second_look_makes_of_each_chain_what_its_first_does() {
+    let m: &'static MemTable = Box::leak(Box::new(rewriting(8 << 20)));
+    let write = move |k: &[u8], w: SharedWrite<'_>| {
+        let mut l = TableLocal::default();
+        assert!(m.write_shared(&mut l, None, m.hash(k), k, w).unwrap());
+    };
+    let long = [7u8; LEAN_COPY + 1];
+    for (i, w, first) in [
+        (
+            1,
+            SharedWrite::Append(b"alone"),
+            ("above", vec![b"alone".to_vec()]),
+        ),
+        (2, SharedWrite::Append(&long), ("general", vec![])),
+        (3, SharedWrite::Delete, ("done", vec![])),
+    ] {
+        let k = key(i);
+        write(&k, w);
+        assert_eq!(lean(m, &k), first, "key {i}: a first look");
+        let what = format!("key {i}: a second look");
+        let (met, second) = beside_a_hold(&what, m, &k, HeldBy::Writer, || lean(m, &k));
+        assert_eq!(second, first, "{what}");
+        let looked = (met.waited, met.looks);
+        assert_eq!(
+            looked,
+            (false, u64::from(1 + LOCK_LOOKS)),
+            "premise, {what}"
+        );
+    }
+    let k = key(4);
+    write(&k, SharedWrite::Put(b"short"));
+    let n = beside_every_copy(move |n| {
+        if n == 1 {
+            write(&k, SharedWrite::Put(&long));
+        }
+    });
+    let second = lean(m, &k);
+    assert_eq!(copies_so_far(&n), 2, "premise: a look past the put");
+    assert_eq!(second, ("general", vec![]), "a put's value past the frame");
+}
+
+/// The lock of `k`'s writers held until this is dropped, a failed test's
 /// unwinding included, so that no thread waits for it past the test.
-struct HeldLock(&'static std::sync::atomic::AtomicU32, u32);
+struct HeldLock(&'static AtomicU32, u32);
 
 impl HeldLock {
-    fn of(m: &'static MemTable, k: &[u8]) -> HeldLock {
-        let (r, p) = m.lean_find(m.hash(k), k, false).unwrap().unwrap();
-        let lock = m.lean_words(r, p).0;
-        HeldLock(
-            lock,
-            super::shared_try(lock).expect("premise: a lock nobody holds"),
-        )
+    /// Held as a write or a read holds it, by what `by` says. Asked for until it
+    /// is, since the engine's one try may fail where nobody holds the lock.
+    fn of(m: &'static MemTable, k: &[u8], by: HeldBy) -> HeldLock {
+        let lock = lock_at(m, k);
+        let free = lock.load(Acquire);
+        assert_eq!(free & LOCK_HELD, 0, "premise: a lock nobody holds");
+        let mut took = None;
+        litmus::until(|| {
+            took = super::shared_try(lock, by);
+            took.is_some()
+        });
+        assert_eq!(took, Some(free), "premise: taken as it was found");
+        HeldLock(lock, free)
     }
 }
 
@@ -2716,21 +2815,90 @@ impl Drop for HeldLock {
     }
 }
 
-/// The threads the table counts waiting for a key's lock.
-fn asked(m: &MemTable) -> u32 {
-    m.shared.as_deref().unwrap().asked.load(Acquire)
+/// Where the table counts the threads that wait for the lock of `k`'s writers.
+fn waits_at<'t>(m: &'t MemTable, k: &[u8]) -> &'t AtomicU32 {
+    m.shared.as_deref().unwrap().asked.of(lock_at(m, k))
 }
 
-/// A read of a value whose lock another thread holds on to looks at the lock
-/// so many times for each of its copies and no more (`LOCK_LOOKS`), and then
-/// waits for it among those the table counts, by the lean read and by the
-/// layered one; given back, the lock is the read's for its last copy, and
-/// its word stands as the holder left it. A read of values appended, which no
-/// write goes over where they lie, ends while the lock is held.
+/// The threads the table counts waiting for the lock of `k`'s writers.
+fn asked(m: &MemTable, k: &[u8]) -> u32 {
+    waits_at(m, k).load(Acquire)
+}
+
+/// What a read or a write beside a hold of its key's lock met (`beside_a_hold`).
+#[derive(Debug, PartialEq)]
+struct Met {
+    /// It waited for the lock, where otherwise it ended while the hold stood.
+    waited: bool,
+    /// A read's copies with the lock not its own, and its looks that found the
+    /// lock held.
+    copies: u32,
+    looks: u64,
+    /// The lock's word under a read's copy with the lock its own.
+    under: Option<u32>,
+}
+
+/// `work` on `k` on a thread of its own beside a hold of the key's lock, which
+/// stands until the work ends, waits for the lock (`MemTable::wait_key`), or
+/// looks at it past any bound: what it met, and its answer. The word is the
+/// holder's as long as the hold stands, and the table counts the thread among
+/// those who wait for the lock while it does and no longer.
+fn beside_a_hold<T: Send>(
+    what: &str,
+    m: &'static MemTable,
+    k: &[u8],
+    by: HeldBy,
+    work: impl FnOnce() -> T + Send,
+) -> (Met, T) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Release};
+    let looks = std::sync::Arc::new(AtomicU64::new(0));
+    let waits = std::sync::Arc::new(AtomicBool::new(false));
+    std::thread::scope(|s| {
+        let held = HeldLock::of(m, k, by);
+        let (lock, free) = (held.0, held.1);
+        let (count, wait) = (looks.clone(), waits.clone());
+        let work = s.spawn(move || {
+            super::STRIPE_WAITS.with(|w| *w.borrow_mut() = Some(count));
+            let asks = move || wait.store(true, Release);
+            LOCK_ASKED.with(|h| *h.borrow_mut() = Some(Box::new(asks)));
+            let under = std::rc::Rc::new(std::cell::Cell::new(None));
+            let word = under.clone();
+            let look = move || word.set(Some(lock.load(Acquire)));
+            HELD_COPIED.with(|h| *h.borrow_mut() = Some(Box::new(look)));
+            let n = beside_every_copy(|_| ());
+            let got = work();
+            (copies_so_far(&n), under.get(), got)
+        });
+        let looked = || looks.load(Acquire) > 1 << 20;
+        litmus::until(|| waits.load(Acquire) || work.is_finished() || looked());
+        let (waited, ended) = (waits.load(Acquire), work.is_finished());
+        let (word, counted) = (lock.load(Acquire), asked(m, k));
+        drop(held);
+        let (copies, under, got) = work.join().unwrap();
+        assert_ne!(waited, ended, "{what}: it waited, or ended under the hold");
+        assert_eq!(word, free + by as u32, "{what}: the word under the hold");
+        assert_eq!(counted, u32::from(waited), "{what}: counted as it waited");
+        assert_eq!(asked(m, k), 0, "{what}: nobody waits now");
+        let met = Met {
+            waited,
+            copies,
+            looks: looks.load(Acquire),
+            under,
+        };
+        (met, got)
+    })
+}
+
+/// A read of a value whose lock a write holds on to looks at the lock so many
+/// times for each of its copies and no more (`LOCK_LOOKS`), and then waits for
+/// it among those the table counts, by the lean read and by the layered one;
+/// given back, the lock is the read's for its last copy, and its word stands as
+/// the holder left it. Where another read holds it, under which no byte is
+/// written, the read keeps its first copy, past the first look, and ends while
+/// the lock is held; and so, whoever holds it, does a read of values appended,
+/// which no write goes over where they lie.
 #[test]
 fn a_read_of_a_value_whose_lock_is_held_on_to_asks_for_it_after_so_many_looks() {
-    use super::{LOCK_LOOKS, READ_TRIES};
-    use std::sync::atomic::AtomicU64;
     let m: &'static MemTable = Box::leak(Box::new(rewriting(8 << 20)));
     for (i, len, puts) in [(1, LEAN_COPY, 1), (2, LEAN_COPY + 1, 1), (3, 100, 0)] {
         let (k, v) = (key(i), vec![i as u8; len]);
@@ -2750,96 +2918,310 @@ fn a_read_of_a_value_whose_lock_is_held_on_to_asks_for_it_after_so_many_looks() 
             }
         };
         let before = lock_of(m, &k);
-        let looks = std::sync::Arc::new(AtomicU64::new(0));
-        let (asks, looked, ended, got) = std::thread::scope(|s| {
-            let held = HeldLock::of(m, &k);
-            let count = looks.clone();
-            let read = s.spawn(move || {
-                super::STRIPE_WAITS.with(|w| *w.borrow_mut() = Some(count));
-                match puts == 1 && len <= LEAN_COPY {
-                    true => lean(m, &k).1,
-                    false => copied(m, &k).unwrap().0,
-                }
-            });
-            // And past any bound, where the read only looks.
-            litmus::until(|| asked(m) > 0 || read.is_finished() || looks.load(Acquire) > 1 << 20);
-            let met = (asked(m), looks.load(Acquire), read.is_finished());
-            drop(held);
-            (met.0, met.1, met.2, read.join().unwrap())
-        });
-        assert_eq!(got, values, "{len} bytes, {puts} puts");
-        assert_eq!(asked(m), 0, "{len} bytes, {puts} puts: nobody waits now");
-        assert_eq!(lock_of(m, &k), before, "{len} bytes, {puts} puts");
-        let tries = match puts {
-            1 => READ_TRIES - 1,
-            _ => 1,
+        for by in [HeldBy::Writer, HeldBy::Reader] {
+            let what = format!("{len} bytes, {puts} puts, held by a {by:?}");
+            let read = || match puts == 1 && len <= LEAN_COPY {
+                true => lean(m, &k).1,
+                false => copied(m, &k).unwrap().0,
+            };
+            let (met, got) = beside_a_hold(&what, m, &k, by, read);
+            // The copies, and the looks of each past the first look's one.
+            let waited = by == HeldBy::Writer && puts == 1;
+            let (copies, looks) = match (by, puts) {
+                (HeldBy::Reader, _) => (1, 0),
+                (HeldBy::Writer, 1) => (READ_TRIES - 1, (READ_TRIES - 1) * LOCK_LOOKS),
+                (HeldBy::Writer, _) => (1, LOCK_LOOKS),
+            };
+            let want = Met {
+                waited,
+                copies,
+                looks: u64::from(1 + looks),
+                under: waited.then_some(before + HeldBy::Reader as u32),
+            };
+            assert_eq!(met, want, "{what}");
+            assert_eq!(got, values, "{what}");
+            assert_eq!(lock_of(m, &k), before, "{what}: the word as it was");
+        }
+    }
+}
+
+/// Each of a copy's two readings of its lock, past the first look, takes
+/// another read's hold for none by itself, and a write's for one: a copy begun
+/// beside a hold that is given back before it ends, or ended beside one taken
+/// since it began, is kept where a read holds the lock, and where a write does
+/// the copy is made again, the last time beside nobody.
+#[test]
+fn a_copy_begun_or_ended_beside_a_hold_is_kept_where_a_read_holds_the_lock() {
+    let m: &'static MemTable = Box::leak(Box::new(rewriting(8 << 20)));
+    for (i, len) in [(1, LEAN_COPY), (2, LEAN_COPY + 1)] {
+        let k = key(i);
+        let put = move |byte: u8| {
+            let mut l = TableLocal::default();
+            let w = vec![byte; len];
+            let w = SharedWrite::Put(&w);
+            assert!(m.write_shared(&mut l, None, m.hash(&k), &k, w).unwrap());
         };
-        assert_eq!(
-            (asks, looked, ended),
-            (puts, u64::from(1 + tries * LOCK_LOOKS), puts == 0),
-            "{len} bytes, {puts} puts: counted, looked, ended while it was held"
-        );
+        let read = || match len <= LEAN_COPY {
+            true => lean(m, &k).1,
+            false => copied(m, &k).unwrap().0,
+        };
+        for (by, begun, ended) in [(HeldBy::Reader, 1, 2), (HeldBy::Writer, 2, READ_TRIES)] {
+            let what = format!("{len} bytes, held by a {by:?}");
+            put(1);
+            let hold = std::cell::RefCell::new(Some(HeldLock::of(m, &k, by)));
+            let hold = std::rc::Rc::new(hold);
+            let ends = hold.clone();
+            let n = beside_every_copy(move |_| drop(ends.take()));
+            let got = read();
+            assert_eq!(copies_so_far(&n), begun, "{what} as it began");
+            assert_eq!(got, [vec![1; len]], "{what} as it began");
+            let begins = hold.clone();
+            let n = beside_every_copy(move |n| match n {
+                // The first look's, which the put has thrown away.
+                1 => put(2),
+                2 => *begins.borrow_mut() = Some(HeldLock::of(m, &k, by)),
+                // Given back once a copy more is made, so that the read ends.
+                _ => drop(begins.take()),
+            });
+            let got = read();
+            let (copies, stood) = (copies_so_far(&n), hold.take().is_some());
+            assert_eq!(copies, ended, "{what} as it ended");
+            assert_eq!(got, [vec![2; len]], "{what} as it ended");
+            let kept = by == HeldBy::Reader;
+            assert_eq!(stood, kept, "premise, {what} as the kept one ended");
+        }
+    }
+}
+
+/// A write of a key whose one value is a put's `one`.
+struct WriteOverOne {
+    what: &'static str,
+    /// It writes where that value lies.
+    in_place: bool,
+    make: fn(&MemTable, &[u8]),
+    /// The key's values after it.
+    after: &'static [&'static [u8]],
+}
+
+/// Every way a key of a table that rewrites is written where it holds one.
+fn writes_over_one() -> [WriteOverOne; 7] {
+    fn write(m: &MemTable, k: &[u8], w: SharedWrite<'_>) {
+        let mut l = TableLocal::default();
+        assert!(m.write_shared(&mut l, None, m.hash(k), k, w).unwrap());
+    }
+    [
+        WriteOverOne {
+            what: "a lean put",
+            in_place: true,
+            make: |m, k| {
+                let mut l = TableLocal::default();
+                let done = m.lean_overwrite(&mut l, m.hash(k), k, b"two", None);
+                assert_eq!(done, LeanWrite::Done);
+            },
+            after: &[b"two"],
+        },
+        WriteOverOne {
+            what: "a put",
+            in_place: true,
+            make: |m, k| write(m, k, SharedWrite::Put(b"two")),
+            after: &[b"two"],
+        },
+        WriteOverOne {
+            what: "a put of another length",
+            in_place: false,
+            make: |m, k| write(m, k, SharedWrite::Put(b"three")),
+            after: &[b"three"],
+        },
+        WriteOverOne {
+            what: "an append",
+            in_place: false,
+            make: |m, k| write(m, k, SharedWrite::Append(b"two")),
+            after: &[b"one", b"two"],
+        },
+        WriteOverOne {
+            what: "a delete",
+            in_place: false,
+            make: |m, k| write(m, k, SharedWrite::Delete),
+            after: &[],
+        },
+        WriteOverOne {
+            what: "a read-modify-write",
+            in_place: true,
+            make: |m, k| {
+                let (done, old) = rmw(m, &mut TableLocal::default(), k, b"two");
+                assert!(matches!(done, SharedRmw::Whole(true)));
+                assert_eq!(old, [b"one"]);
+            },
+            after: &[b"two"],
+        },
+        WriteOverOne {
+            what: "a conditional put",
+            in_place: true,
+            make: |m, k| {
+                let mut l = TableLocal::default();
+                let (w, if_one) = (
+                    SharedWrite::Put(b"two"),
+                    super::Expect::Newest(Some(b"one")),
+                );
+                let done = m.write_shared_if(&mut l, None, m.hash(k), k, w, if_one);
+                assert!(matches!(
+                    done,
+                    super::SharedIf::Done(super::CondWrite::Applied)
+                ));
+            },
+            after: &[b"two"],
+        },
+    ]
+}
+
+/// A write of a key waits for a read's hold of its lock to end, whichever way
+/// it writes, and then lands, the word one change on.
+#[test]
+fn a_write_waits_out_a_reads_hold_of_its_keys_lock() {
+    let m: &'static MemTable = Box::leak(Box::new(rewriting(8 << 20)));
+    for (i, w) in writes_over_one().into_iter().enumerate() {
+        let (k, what) = (key(i as u64), w.what);
+        let (mut l, one) = (TableLocal::default(), SharedWrite::Put(b"one"));
+        assert!(m.write_shared(&mut l, None, m.hash(&k), &k, one).unwrap());
+        let before = lock_of(m, &k);
+        let make = || (w.make)(m, &k);
+        let (met, ()) = beside_a_hold(what, m, &k, HeldBy::Reader, make);
+        assert!(met.waited, "{what}: it waits for the read");
+        assert_eq!(lock_of(m, &k), before + LOCK_STEP, "{what}: one change");
+        assert_eq!(copied(m, &k).unwrap().0, w.after, "{what}: what it wrote");
+    }
+}
+
+/// A write that goes over a value where it lies holds the key's lock as a
+/// writer, whichever way it writes, so that no read keeps a copy made beside
+/// its bytes: parked inside the lock, before them (`MemTable::hold_rewrite`),
+/// it has the word a writer's.
+#[test]
+fn a_write_over_a_value_where_it_lies_holds_its_lock_as_a_writer() {
+    use std::sync::atomic::Ordering::AcqRel;
+    let m: &'static MemTable = Box::leak(Box::new(rewriting(8 << 20)));
+    let writes = writes_over_one().into_iter().filter(|w| w.in_place);
+    for (i, w) in writes.enumerate() {
+        let (k, what) = (key(i as u64), w.what);
+        let (mut l, one) = (TableLocal::default(), SharedWrite::Put(b"one"));
+        assert!(m.write_shared(&mut l, None, m.hash(&k), &k, one).unwrap());
+        let before = lock_of(m, &k);
+        m.rewrite_hold.fetch_or(1, AcqRel);
+        let writer = std::thread::spawn(move || (w.make)(m, &k));
+        let t = std::time::Instant::now();
+        let parked = || m.rewrite_hold.load(Acquire) & 2 != 0;
+        while !parked() && !writer.is_finished() && t.elapsed().as_secs() < 60 {
+            std::thread::yield_now();
+        }
+        // Read, and the hold let go before anything is asserted, so
+        // that a failure leaves no thread parked.
+        let (parked, held) = (parked(), lock_of(m, &k));
+        m.rewrite_hold.fetch_and(!1, AcqRel);
+        writer.join().unwrap();
+        assert!(parked, "premise, {what}: it waits inside its lock");
+        assert_eq!(held, before + HeldBy::Writer as u32, "{what}: the word");
+        assert_eq!(copied(m, &k).unwrap().0, w.after, "{what}: what it wrote");
     }
 }
 
 /// A write past a long value's hold of its key's lock gives its turn up once
-/// while a thread waits for a lock of the table, the lock given back by then,
-/// whichever way it wrote: over a value of its length, by the lean put and by
-/// the layered one, beside a value of another length, and under an append. Past a
-/// short value's hold, and with no thread waiting, it gives none up.
+/// while a thread waits for that lock, the lock given back by then, whichever
+/// way it wrote: over a value of its length, by the lean put and by the layered
+/// one, beside a value of another length, and under an append. Past a short
+/// value's hold, with no thread waiting, and while one waits for another key's
+/// lock, it gives none up. In a table of records that rewrites in place, and in
+/// one of entries, whose locks are its stripes'.
 #[test]
-fn a_write_of_a_long_value_gives_its_turn_up_while_a_thread_waits_for_a_lock() {
-    let m: &'static MemTable = Box::leak(Box::new(rewriting(8 << 20)));
-    let (k, other) = (key(1), key(2));
-    let write = |k: &[u8], w: SharedWrite<'_>| {
-        let mut l = TableLocal::default();
-        assert!(m.write_shared(&mut l, None, m.hash(k), k, w).unwrap());
-    };
-    let lean_put = |v: &[u8]| {
-        let mut l = TableLocal::default();
-        let done = m.lean_overwrite(&mut l, m.hash(&k), &k, v, None);
-        assert_eq!(done, LeanWrite::Done, "premise: written where it lies");
-    };
-    write(&other, SharedWrite::Put(b"held"));
-    write(&k, SharedWrite::Put(b"a put's"));
-    let turns = std::rc::Rc::new(std::cell::Cell::new(0));
-    let n = turns.clone();
-    GAVE_WAY.with(|h| {
-        *h.borrow_mut() = Some(Box::new(move || {
-            n.set(n.get() + 1);
-            assert_eq!(lock_of(m, &k) % 2, 0, "the write's lock given back");
-        }))
-    });
-    // Each write's turns, those of a long value after it and of a short one.
-    let written = || {
-        let (long, short) = (vec![1u8; LEAN_COPY + 1], vec![2u8; 100]);
-        [&long, &short].map(|v| {
-            let given = |w: &dyn Fn()| {
-                w();
-                turns.replace(0)
+fn a_write_of_a_long_value_gives_its_turn_up_while_a_thread_waits_for_its_lock() {
+    for (m, records) in [(rewriting(8 << 20), true), (table(8 << 20), false)] {
+        let m: &'static MemTable = Box::leak(Box::new(m));
+        assert_eq!((m.records, m.rewrites), (records, records), "premise");
+        let what = if records { "records" } else { "entries" };
+        let write = |k: &[u8], w: SharedWrite<'_>| {
+            let mut l = TableLocal::default();
+            assert!(m.write_shared(&mut l, None, m.hash(k), k, w).unwrap());
+        };
+        let k = key(1);
+        write(&k, SharedWrite::Put(b"a put's"));
+        // Two locks may share a count, which their addresses pick.
+        let other = (2..1000).map(key).find(|other| {
+            write(other, SharedWrite::Put(b"another's"));
+            !std::ptr::eq(waits_at(m, other), waits_at(m, &k))
+        });
+        let other = other.expect("premise: a lock of another count");
+        let lean_put = |v: &[u8]| {
+            let mut l = TableLocal::default();
+            let done = m.lean_overwrite(&mut l, m.hash(&k), &k, v, None);
+            let want = match records {
+                true => LeanWrite::Done,
+                false => LeanWrite::Other,
             };
-            [
-                given(&|| write(&k, SharedWrite::Put(v))),
-                given(&|| write(&k, SharedWrite::Put(v))),
-                given(&|| lean_put(v)),
-                given(&|| write(&k, SharedWrite::Append(v))),
-                given(&|| write(&k, SharedWrite::Delete)),
-            ]
-        })
-    };
-    assert_eq!(written(), [[0; 5]; 2], "no thread waits");
-    let beside = std::thread::scope(|s| {
-        let held = HeldLock::of(m, &other);
-        let word = held.0;
-        let waits = s.spawn(move || super::shared_unlock(word, m.lock_key(word)));
-        litmus::until(|| asked(m) == 1);
-        let beside = written();
-        drop(held);
-        waits.join().unwrap();
-        beside
-    });
-    assert_eq!(beside, [[1, 1, 1, 1, 0], [0; 5]], "a thread waits");
-    assert_eq!(written(), [[0; 5]; 2], "no thread waits now");
+            assert_eq!(done, want, "premise, {what}: written where it lies");
+        };
+        let turns = std::rc::Rc::new(std::cell::Cell::new(0));
+        let n = turns.clone();
+        GAVE_WAY.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                // One given up with the lock still held counts for a hundred,
+                // and not as the test's end, which would leave it held.
+                let held = lock_at(m, &k).load(Acquire) & LOCK_HELD;
+                n.set(n.get() + 1 + 99 * held);
+            }))
+        });
+        // Each write's turns, those of the shortest value that gives one up
+        // however it is written and of the longest that gives none up, whose
+        // put lays down two headers beside it.
+        let written = || {
+            let short = LEAN_COPY - 2 * super::CHUNK_HDR;
+            let (long, short) = (vec![1u8; LEAN_COPY + 1], vec![2u8; short]);
+            [&long, &short].map(|v| {
+                let given = |w: &dyn Fn()| {
+                    w();
+                    turns.replace(0)
+                };
+                [
+                    given(&|| write(&k, SharedWrite::Put(v))),
+                    given(&|| write(&k, SharedWrite::Put(v))),
+                    given(&|| lean_put(v)),
+                    given(&|| write(&k, SharedWrite::Append(v))),
+                    given(&|| write(&k, SharedWrite::Delete)),
+                ]
+            })
+        };
+        // The same while a thread waits for `waited`'s lock: counted, and at a
+        // gate until they are made, so that it takes the lock after them.
+        let beside = |waited: &[u8]| {
+            std::thread::scope(|s| {
+                let (open, gate) = std::sync::mpsc::channel::<()>();
+                let (at_it, waits) = std::sync::mpsc::channel();
+                let held = HeldLock::of(m, waited, HeldBy::Writer);
+                let lock = held.0;
+                let waiter = s.spawn(move || {
+                    let shut = move || {
+                        at_it.send(()).unwrap();
+                        let _ = gate.recv();
+                    };
+                    LOCK_ASKED.with(|h| *h.borrow_mut() = Some(Box::new(shut)));
+                    super::shared_unlock(lock, m.lock_key(lock, HeldBy::Writer));
+                });
+                waits.recv().expect("premise: it waits for the lock");
+                drop(held);
+                let turns = written();
+                drop(open);
+                waiter.join().unwrap();
+                turns
+            })
+        };
+        let in_place = u32::from(records);
+        assert_eq!(written(), [[0; 5]; 2], "{what}: no thread waits");
+        assert_eq!(beside(&other), [[0; 5]; 2], "{what}: for another's lock");
+        assert_eq!(
+            beside(&k),
+            [[1, 1, in_place, 1, 0], [0; 5]],
+            "{what}: for the key's"
+        );
+        assert_eq!(written(), [[0; 5]; 2], "{what}: no thread waits now");
+    }
 }
 
 /// A handle's reads of a key that another handle puts beside every copy they
@@ -2911,8 +3293,8 @@ fn a_handles_reads_end_beside_one_that_puts_their_key_at_every_copy() {
 /// A read-modify-write that overwrites where the value lies holds the
 /// record's lock from its copy of the old value to its own release, on the
 /// lean path and on the layered: parked inside the lock, past the copy and
-/// before the bytes (`MemTable::hold_rewrite`), it has the word odd, and
-/// leaves it two on once it is let go.
+/// before the bytes (`MemTable::hold_rewrite`), it has the word a writer's,
+/// and leaves it one change on once it is let go.
 #[test]
 fn an_rmw_that_overwrites_holds_its_lock_from_its_read_to_its_write() {
     use std::sync::atomic::Ordering::AcqRel;
@@ -2924,7 +3306,7 @@ fn an_rmw_that_overwrites_holds_its_lock_from_its_read_to_its_write() {
             .write_shared(&mut l, None, m.hash(&k), &k, SharedWrite::Put(&[1u8; 100]))
             .unwrap());
         let before = lock_of(m, &k);
-        assert_eq!(before & 1, 0, "premise: no writer in the record");
+        assert_eq!(before & LOCK_HELD, 0, "premise: nobody in the record");
         m.rewrite_hold.fetch_or(1, AcqRel);
         let writer = std::thread::spawn(move || {
             let mut l = TableLocal::default();
@@ -2952,13 +3334,13 @@ fn an_rmw_that_overwrites_holds_its_lock_from_its_read_to_its_write() {
         );
         assert_eq!(
             held,
-            before + 1,
+            before + HeldBy::Writer as u32,
             "the lock while the overwrite waits (layered {layered})"
         );
         assert!(done, "layered {layered}");
         assert_eq!(given, vec![vec![1u8; 100]]);
         assert_eq!(rewrites, 1, "in place (layered {layered})");
-        assert_eq!(lock_of(m, &k), before + 2);
+        assert_eq!(lock_of(m, &k), before + LOCK_STEP);
         assert_eq!(lean(m, &k), ("done", vec![vec![2u8; 100]]));
     }
 }
@@ -3004,7 +3386,7 @@ fn a_value_laid_in_another_block_than_its_record_is_read_and_written_there() {
 
 /// A lean overwrite writes a value of its key's value's length where it
 /// lies, under the record's lock, giving the value it replaces first:
-/// no head moved, no byte laid down, the lock moved on by two. It
+/// no head moved, no byte laid down, the lock one change on. It
 /// leaves to the layered path, with nothing written and the lock as it
 /// found it, a value of another length, a deleted key, a chain of
 /// appends, a key with no record, a table closed to overwrites and a
@@ -3031,7 +3413,7 @@ fn a_lean_overwrite_writes_its_length_where_it_lies_and_leaves_the_rest() {
     );
     assert_eq!(old.bytes(), [1u8; 100], "the value it replaced");
     assert_eq!((head(&k1), m.vals.shared_used()), (h1, used));
-    assert_eq!(lock_of(&m, &k1), lock1 + 2);
+    assert_eq!(lock_of(&m, &k1), lock1 + LOCK_STEP);
     assert_eq!(l.rewrites, rewrites + 1);
     assert_eq!(lean(&m, &k1), ("done", vec![vec![2u8; 100]]));
     // What it leaves: nothing written, the lock as it was.
@@ -4488,24 +4870,36 @@ fn a_long_key_of_a_short_records_tag_is_asked_for_at_a_blocks_end() {
     std::fs::remove_dir_all(&d).unwrap();
 }
 
-/// A record's lock word counts its overwrites and goes round at its end: the
-/// overwrite there lands, and the key is read and overwritten after it.
+/// A record's lock word counts its overwrites and goes round at its end, under
+/// either hold: a read's there is the greatest word, beside which another read
+/// keeps its first copy, and is given back as it was; and the overwrite there
+/// lands, and the key is read and overwritten after it.
 #[test]
 fn a_lock_word_at_its_end_goes_round() {
-    let m = rewriting(1 << 20);
+    let m: &'static MemTable = Box::leak(Box::new(rewriting(1 << 20)));
     let mut l = TableLocal::default();
     let k = key(1);
     let h = m.hash(&k);
     assert!(m
         .write_shared(&mut l, None, h, &k, SharedWrite::Put(b"a"))
         .unwrap());
-    let (r, p) = m.lean_find(h, &k, true).unwrap().unwrap();
-    let word = m.lean_words(r, p).0;
-    word.store(u32::MAX - 1, Relaxed);
-    for (v, after) in [(b"b", 0), (b"c", 2)] {
+    let word = lock_at(m, &k);
+    let last = 0u32.wrapping_sub(LOCK_STEP);
+    word.store(last, Relaxed);
+    assert_eq!(
+        last + HeldBy::Reader as u32,
+        u32::MAX,
+        "a read's hold there"
+    );
+    let what = "a read beside a read's hold";
+    let (met, got) = beside_a_hold(what, m, &k, HeldBy::Reader, || copied(m, &k));
+    assert_eq!((met.waited, met.copies), (false, 1), "{what}");
+    assert_eq!(got, Some((vec![b"a".to_vec()], true)), "{what}");
+    assert_eq!(word.load(Relaxed), last, "given back as it was");
+    for (v, after) in [(b"b", 0), (b"c", LOCK_STEP)] {
         assert_eq!(m.lean_overwrite(&mut l, h, &k, v, None), LeanWrite::Done);
-        assert_eq!(word.load(Relaxed), after, "even, and the next");
-        assert_eq!(copied(&m, &k), Some((vec![v.to_vec()], true)));
+        assert_eq!(word.load(Relaxed), after, "the first version, and the next");
+        assert_eq!(copied(m, &k), Some((vec![v.to_vec()], true)));
     }
 }
 

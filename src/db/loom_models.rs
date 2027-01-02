@@ -12,8 +12,9 @@
 //! - a reader pinned before a publish never reads what the publish
 //!   retires after it is freed, and everything retired is freed once the
 //!   last pin that held it has left (`a_pin_holds_*`, `two_publishers_*`);
-//! - a stripe's holds exclude each other, and a reader never keeps a copy
-//!   a hold overlapped (`a_stripe_*`);
+//! - a stripe's holds exclude each other, and a reader keeps a copy made
+//!   beside another reader's hold and never one a writer's overlapped
+//!   (`a_stripe_*`);
 //! - a read under a commit's mark finds what was stored in the table before
 //!   that mark (`a_read_beside_a_dropped_batch_*`);
 //! - the writer's upkeep is one side's at a time, and neither side sleeps
@@ -35,10 +36,10 @@ use super::{
     raise_asleep, read_again, release_and_sweep, retire_bumped, retire_in, seq_begin, seq_kept,
     seq_write_begin, shared_lock, shared_release, shared_unlock, stop_over, sweep_quiet_lists,
     take_waiting, takes_staged, tell_and_take, unless_leaving, waiter_named, waiter_out,
-    write_begins, write_is_out, write_nests, write_reads_closed, CommitMarks, Freer, QuietEnd,
-    QuietList, Readers, RetireList, RetireNode, IN_PLACE, LEND_BUSY,
+    write_begins, write_is_out, write_nests, write_reads_closed, CommitMarks, Freer, HeldBy,
+    QuietEnd, QuietList, Readers, RetireList, RetireNode, IN_PLACE, LEND_BUSY, LOCK_STEP,
 };
-use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
+use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, LockWord};
 use loom::cell::UnsafeCell;
 use loom::sync::Arc;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release, SeqCst};
@@ -672,7 +673,7 @@ impl Stripe {
     /// in two relaxed stores (`racy_copy_in`'s), the release past the
     /// change.
     fn rewrite(&self, to: u64) {
-        let v = shared_lock(&self.lock);
+        let v = shared_lock(&self.lock, HeldBy::Writer);
         self.held.with_mut(|n| unsafe { *n += 1 });
         seq_write_begin();
         self.lo.store(to, Relaxed);
@@ -684,31 +685,79 @@ impl Stripe {
     /// the hold, what it covers read as it lies, the word given back as it
     /// was. How many holds changed the value before this one.
     fn look(&self) -> u32 {
-        let v = shared_lock(&self.lock);
+        let v = shared_lock(&self.lock, HeldBy::Writer);
         let n = self.held.with(|n| unsafe { *n });
         shared_unlock(&self.lock, v);
         n
     }
 
-    /// A reader's copy (`MemTable::lean_read`): the two words by relaxed
-    /// loads (`racy_copy_out`'s) inside the sequence lock's read, and past a
-    /// hold that came into it, made again as `read_again` makes it, `tries`
-    /// times before the reader holds the stripe itself. And how many it made.
+    /// The value as a reader copies it: two relaxed loads (`racy_copy_out`'s).
+    fn value(&self) -> (u64, u64) {
+        (self.lo.load(Relaxed), self.hi.load(Relaxed))
+    }
+
+    /// A reader's copy (`MemTable::lean_read`): inside the sequence lock's
+    /// read, and made again past a hold that came into it (`copy_again`). And
+    /// how many it made.
     fn copy(&self, tries: u32) -> ((u64, u64), u32) {
         let mut made = 0;
-        let mut one = || {
+        if let Some(v) = seq_begin::<false, _>(&self.lock, 1) {
+            let pair = self.value();
             made += 1;
-            (self.lo.load(Relaxed), self.hi.load(Relaxed))
-        };
-        if let Some(v) = seq_begin(&self.lock, 1) {
-            let pair = one();
-            if seq_kept(&self.lock, v) {
+            if seq_kept::<false, _>(&self.lock, v) {
                 return (pair, made);
             }
         }
-        let take = || shared_lock(&self.lock);
-        let pair = read_again(&self.lock, tries, take, || (one(), true));
+        let (pair, again) = self.copy_again(&self.lock, tries);
+        (pair, made + again)
+    }
+
+    /// The copy past a first look, as `read_again` makes it: `tries` times by
+    /// `lock`, the stripe's own or what stands before it (`Looked`), and then
+    /// under the reader's hold. And how many it made.
+    fn copy_again(&self, lock: &impl LockWord, tries: u32) -> ((u64, u64), u32) {
+        let mut made = 0;
+        let take = || shared_lock(&self.lock, HeldBy::Reader);
+        let pair = read_again(lock, tries, take, || {
+            made += 1;
+            (self.value(), true)
+        });
         (pair, made)
+    }
+}
+
+/// A stripe's lock as the looks of one reader's try find it: whether the one
+/// that began its copy, and the one that ended it, found another reader's hold.
+struct Looked<'a> {
+    lock: &'a AtomicU32,
+    begun: std::cell::Cell<bool>,
+    ended: std::cell::Cell<bool>,
+}
+
+impl LockWord for Looked<'_> {
+    fn load(&self, order: std::sync::atomic::Ordering) -> u32 {
+        let v = self.lock.load(order);
+        // The look that begins a copy acquires, and the one that ends it
+        // stands behind a fence.
+        let look = match order {
+            Acquire => &self.begun,
+            _ => &self.ended,
+        };
+        look.set(v % LOCK_STEP == HeldBy::Reader as u32);
+        v
+    }
+    fn store(&self, v: u32, order: std::sync::atomic::Ordering) {
+        self.lock.store(v, order)
+    }
+    fn compare_exchange_weak(
+        &self,
+        current: u32,
+        new: u32,
+        success: std::sync::atomic::Ordering,
+        failure: std::sync::atomic::Ordering,
+    ) -> Result<u32, u32> {
+        self.lock
+            .compare_exchange_weak(current, new, success, failure)
     }
 }
 
@@ -733,7 +782,11 @@ fn a_stripe_reader_never_keeps_a_torn_copy() {
         s.rewrite(1);
         let ((lo, hi), _) = reader.join().unwrap();
         assert_eq!(lo, hi, "a kept copy that a hold overlapped");
-        assert_eq!(s.lock.load(Acquire), 2, "a hold released past its change");
+        assert_eq!(
+            s.lock.load(Acquire),
+            LOCK_STEP,
+            "a hold released past its change"
+        );
     });
 }
 
@@ -755,11 +808,61 @@ fn a_stripe_reader_past_its_tries_copies_under_a_hold() {
             lo, hi,
             "a copy under the reader's hold that a write overlapped"
         );
-        assert_eq!(s.lock.load(Acquire), 4, "the reader's hold changed nothing");
+        assert_eq!(
+            s.lock.load(Acquire),
+            2 * LOCK_STEP,
+            "the reader's hold changed nothing"
+        );
         HELD.fetch_add(usize::from(made == 2), std::sync::atomic::Ordering::Relaxed);
     });
     let held = HELD.load(std::sync::atomic::Ordering::Relaxed);
     assert!(held > 0, "premise: an order in which the reader held it");
+}
+
+/// A reader's hold of a stripe against a second reader, beside a writer: the
+/// second keeps a copy begun and ended beside that hold, under which nothing is
+/// written, and throws away one the writer came into once the hold was given
+/// back.
+#[test]
+fn a_stripe_reader_keeps_a_copy_made_beside_another_readers_hold() {
+    use std::sync::atomic::AtomicUsize;
+    static KEPT: AtomicUsize = AtomicUsize::new(0);
+    static CAME: AtomicUsize = AtomicUsize::new(0);
+    model(2, || {
+        let s = stripe();
+        let (a, b) = (s.clone(), s.clone());
+        let holder = loom::thread::spawn(move || a.copy_again(&a.lock, 0));
+        let second = loom::thread::spawn(move || {
+            let looked = Looked {
+                lock: &b.lock,
+                begun: Default::default(),
+                ended: Default::default(),
+            };
+            let (pair, made) = b.copy_again(&looked, 1);
+            (pair, made, looked.begun.get(), looked.ended.get())
+        });
+        s.rewrite(1);
+        let (held, _) = holder.join().unwrap();
+        let (pair, made, begun, ended) = second.join().unwrap();
+        for (lo, hi) in [held, pair] {
+            assert_eq!(lo, hi, "a kept copy that a write overlapped");
+        }
+        assert_eq!(s.lock.load(Acquire), LOCK_STEP, "the one write's word");
+        let counted = |n: &AtomicUsize, met: bool| {
+            n.fetch_add(usize::from(met), std::sync::atomic::Ordering::Relaxed)
+        };
+        counted(&KEPT, made == 1 && begun && ended);
+        counted(&CAME, made == 2 && begun);
+    });
+    let count = |n: &AtomicUsize| n.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        count(&KEPT) > 0,
+        "no copy made beside a reader's hold was kept"
+    );
+    assert!(
+        count(&CAME) > 0,
+        "premise: a write came into a copy begun beside a reader's hold"
+    );
 }
 
 /// A stripe's hold against another: two writers rewriting one value in
@@ -775,7 +878,7 @@ fn a_stripe_hold_excludes_another() {
         assert_eq!(s.held.with(|n| unsafe { *n }), 2);
         assert_eq!(
             s.lock.load(Acquire),
-            4,
+            2 * LOCK_STEP,
             "two holds, each released past a change"
         );
         let (lo, hi) = (s.lo.load(Acquire), s.hi.load(Acquire));
@@ -796,7 +899,11 @@ fn a_stripe_given_back_unchanged_has_read_before_the_next_hold_writes() {
         assert!(n <= 1);
         wa.join().unwrap();
         assert_eq!(s.look(), 1);
-        assert_eq!(s.lock.load(Acquire), 2, "one hold of the two changed it");
+        assert_eq!(
+            s.lock.load(Acquire),
+            LOCK_STEP,
+            "one hold of the two changed it"
+        );
     });
 }
 
@@ -809,7 +916,7 @@ fn a_stripe_given_back_unchanged_still_says_what_changed_before_it() {
         let s = stripe();
         let r = s.clone();
         let reader = loom::thread::spawn(move || loop {
-            if let Some(v) = seq_begin(&r.lock, 1) {
+            if let Some(v) = seq_begin::<false, _>(&r.lock, 1) {
                 return (v, r.lo.load(Relaxed));
             }
         });

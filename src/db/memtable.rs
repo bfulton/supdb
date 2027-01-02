@@ -1415,8 +1415,8 @@ pub(super) struct MemTable {
     /// `closed` once its freeze has stopped
     /// that, and `settled` once the writers that may have been overwriting
     /// are out: every read of a table that rewrites and is not settled
-    /// copies a chain between two equal readings of its record's lock
-    /// (`copy_chain`).
+    /// copies a value that may be overwritten between two equal readings of
+    /// its record's lock (`copy_chain`).
     pub(super) rewrites: bool,
     /// Whether the table is closed to writes (`close_to_writes`,
     /// `write_reads_closed`): loom's under `cfg(loom)` (`crate::sync`), for
@@ -1511,7 +1511,7 @@ pub(super) struct Stride {
 pub(super) const SHARED_STRIPES: usize = 4096;
 /// A shared table's key record, eight-aligned in
 /// the value arena: the chain's head, offset plus one as an entry keeps it;
-/// the chain's count; the key's lock, odd while a writer changes the chain;
+/// the chain's count; the key's lock, odd while somebody holds it (`HeldBy`);
 /// the entry's number; the key's length; then the key, at `REC_HDR`, and the
 /// key's first write just after it.
 pub(super) const REC_HEAD: usize = 0;
@@ -1612,16 +1612,42 @@ pub(super) struct SharedTable {
     /// has written since (`Db::seal_live`).
     pub(super) idle_seen: AtomicU64,
     /// The threads that wait for a key's lock another has held for longer
-    /// than `LOCK_LOOKS` looks at it (`MemTable::wait_key`). While there is
-    /// one, a write that held such a lock for a long value gives its turn up
-    /// past it (`MemTable::give_way`).
-    pub(super) asked: AtomicU32,
+    /// than `LOCK_LOOKS` looks at it (`MemTable::wait_key`), counted by the
+    /// lock. While there is one, a write that held that lock for a long value
+    /// gives its turn up past it (`MemTable::give_way`).
+    pub(super) asked: LockWaits,
     /// A block the kernel or the allocator would not give one of the
     /// table's writes, by its kind and its words: the table marked full
     /// with it, and every write that finds the table full answers it
     /// (`MemTable::shared_refusal`) where a full table's answer is
     /// otherwise to commit and write again.
     pub(super) refused: std::sync::Mutex<Option<(std::io::ErrorKind, String)>>,
+}
+
+/// The counts of `LockWaits`.
+const LOCK_WAITS: usize = 64;
+const _: () = assert!(LOCK_WAITS.is_power_of_two());
+
+/// The threads that wait for a shared table's locks, counted by the lock each
+/// waits for, in either shape of the table. A count is of the locks whose
+/// addresses pick it (`of`): two that share one cost a write under either a
+/// turn given up for the other's waiter, and nothing else. On lines of their
+/// own, since a probe of the table loads the words beside them
+/// (`SharedTable::head_ahead`).
+#[repr(align(128))]
+pub(super) struct LockWaits([AtomicU32; LOCK_WAITS]);
+
+impl LockWaits {
+    fn new() -> LockWaits {
+        LockWaits([const { AtomicU32::new(0) }; LOCK_WAITS])
+    }
+
+    /// The count `lock`'s waiters are in, by the high bits of a product:
+    /// records of one length leave few values to an address's low ones.
+    pub(super) fn of(&self, lock: &AtomicU32) -> &AtomicU32 {
+        let at = (std::ptr::from_ref(lock) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        &self.0[(at >> (u64::BITS - LOCK_WAITS.trailing_zeros())) as usize]
+    }
 }
 
 /// A writer's strides of one shared table's arenas, and the ranges of its
@@ -1854,6 +1880,16 @@ impl ChainCopy {
         }
         self.bytes = bytes;
         self.ends = ends;
+    }
+
+    /// Whether a write may go over what was copied where it lies, of a copy a
+    /// tombstone cut or one none did: one put's value
+    /// (`MemTable::overwrites`). Any other chain's bytes are written before the
+    /// head that names them and never after, so its copy is whole however the
+    /// record's lock reads.
+    #[inline(always)]
+    fn one_put(&self, tomb: bool) -> bool {
+        tomb && self.ends.len() == 1
     }
 
     /// The values, oldest first.
@@ -6162,7 +6198,7 @@ impl MemTable {
                     lazy_len: false,
                     idle_tag: AtomicU64::new(0),
                     idle_seen: AtomicU64::new(0),
-                    asked: AtomicU32::new(0),
+                    asked: LockWaits::new(),
                     refused: std::sync::Mutex::new(None),
                 })
             }),
@@ -8995,7 +9031,7 @@ impl MemTable {
         w: SharedWrite<'_>,
     ) -> std::io::Result<bool> {
         let c = self.key_cells(st, id, e);
-        let v = self.lock_key(c.lock);
+        let v = self.lock_key(c.lock, HeldBy::Writer);
         self.chain_write_locked(st, l, rd, &c, v, w)
     }
 
@@ -9017,7 +9053,7 @@ impl MemTable {
         expect: Expect<'_>,
     ) -> CondWrite {
         let c = self.key_cells(st, id, e);
-        let v = self.lock_key(c.lock);
+        let v = self.lock_key(c.lock, HeldBy::Writer);
         let head = c.head.load().at();
         // An entry is published with its chain's head written
         // (`insert_shared`), so a chain the probe found has one; the chunk
@@ -9088,7 +9124,7 @@ impl MemTable {
             if self.rewrite_in_place(head, value) {
                 shared_release(c.lock, v);
                 l.rewrites += 1;
-                self.give_way(value.len());
+                self.give_way(c.lock, value.len());
                 return Ok(true);
             }
         }
@@ -9125,63 +9161,67 @@ impl MemTable {
         };
         c.count.store(count, AtomicOrdering::Relaxed);
         shared_release(c.lock, v);
+        self.give_way(c.lock, shared_chunk_len(w));
         if let (true, Some(rd)) = (drops, rd) {
             if let Some((off, len)) = self.lone_write(head) {
                 l.retire(off, len, rd, self.born);
             }
         }
-        self.give_way(shared_chunk_len(w));
         true
     }
 
     /// The lock of a key's record, or of its stripe, taken as `shared_lock`
     /// takes it, for a write of the key or for a read past its tries
-    /// (`read_again`).
+    /// (`read_again`), which `by` says.
     #[inline(always)]
-    pub(super) fn lock_key(&self, lock: &AtomicU32) -> u32 {
-        match shared_try(lock) {
+    pub(super) fn lock_key(&self, lock: &AtomicU32, by: HeldBy) -> u32 {
+        match shared_try(lock, by) {
             Some(v) => v,
-            None => self.wait_key(lock),
+            None => self.wait_key(lock, by),
         }
     }
 
     /// `lock_key` of a lock another holds: looked at `LOCK_LOOKS` times more,
-    /// and then waited for among those the table counts (`SharedTable::asked`).
+    /// and then waited for among those the table counts at that lock
+    /// (`SharedTable::asked`).
     #[cold]
     #[inline(never)]
-    fn wait_key(&self, lock: &AtomicU32) -> u32 {
+    fn wait_key(&self, lock: &AtomicU32, by: HeldBy) -> u32 {
         for _ in 0..LOCK_LOOKS {
             crate::sync::spin_loop();
-            if let Some(v) = shared_try(lock) {
+            if let Some(v) = shared_try(lock, by) {
                 return v;
             }
         }
         let st = self.shared.as_deref().expect("a shared table's");
-        st.asked.fetch_add(1, AtomicOrdering::Relaxed);
-        let v = shared_lock(lock);
-        st.asked.fetch_sub(1, AtomicOrdering::Relaxed);
+        let asked = st.asked.of(lock);
+        asked.fetch_add(1, AtomicOrdering::Relaxed);
+        #[cfg(test)]
+        shared_table::lock_asked();
+        let v = shared_lock(lock, by);
+        asked.fetch_sub(1, AtomicOrdering::Relaxed);
         v
     }
 
-    /// Past a write's hold of a key's lock, under which it wrote `len` bytes:
-    /// its turn of the processor given up once, where they are more than a
-    /// lean read copies and a thread waits for a key's lock
+    /// Past a write's hold of a key's `lock`, under which it wrote `len`
+    /// bytes: its turn of the processor given up once, where they are more
+    /// than a lean read copies and a thread waits for that lock
     /// (`SharedTable::asked`). A writer that puts a long value over and over
     /// holds the lock for nearly all of its time, and so holds it whenever its
     /// turn ends: a thread that waits for the lock on the same processor would
     /// find it held at every turn of its own.
     #[inline(always)]
-    fn give_way(&self, len: usize) {
+    fn give_way(&self, lock: &AtomicU32, len: usize) {
         if len > LEAN_COPY {
-            self.give_way_asked();
+            self.give_way_asked(lock);
         }
     }
 
     /// `give_way` past a long value.
     #[inline(never)]
-    fn give_way_asked(&self) {
+    fn give_way_asked(&self, lock: &AtomicU32) {
         let st = self.shared.as_deref().expect("a shared table's");
-        if st.asked.load(AtomicOrdering::Relaxed) != 0 {
+        if st.asked.of(lock).load(AtomicOrdering::Relaxed) != 0 {
             #[cfg(test)]
             shared_table::gave_way();
             give_turn();
@@ -9253,7 +9293,7 @@ impl MemTable {
             return SharedRmw::Spread;
         };
         let c = self.key_cells(st, id, e);
-        let v = self.lock_key(c.lock);
+        let v = self.lock_key(c.lock, HeldBy::Writer);
         // Read again under the lock: the probe's view of the chain may be a
         // writer's older one.
         let e = if self.records {
@@ -9522,8 +9562,8 @@ impl MemTable {
     /// table that rewrites in place has the value copied onto this frame
     /// between two equal, even readings of the record's lock, as a sequence
     /// lock's reader reads it (`copy_chain`), and copied again, a few times at
-    /// the most, where a write of the key held the lock or came between them
-    /// (`lean_read_again`); one that does not, a frozen
+    /// the most, where another held the lock or a write of the key came between
+    /// them (`lean_read_again`); one that does not, a frozen
     /// table's way, gives it where it lies. `Above` where the chain is one
     /// append's, its value left in `buf` for the caller to give once it has
     /// given the older sources'. `Absent` where the table holds
@@ -9561,7 +9601,7 @@ impl MemTable {
         // The copy's length and whether the chain is one append's, where the
         // first stands.
         let mut kept = None;
-        if let Some(v) = seq_begin(lock, 1) {
+        if let Some(v) = seq_begin::<false, _>(lock, 1) {
             let (src, len, alone) = match chain() {
                 LeanChain::One(src, len, _) if len <= LEAN_COPY => (src, len, false),
                 LeanChain::Alone(src, len) if len <= LEAN_COPY => (src, len, true),
@@ -9578,7 +9618,7 @@ impl MemTable {
             unsafe { racy_copy_out(src, buf.as_mut_ptr() as *mut u8, len) };
             #[cfg(test)]
             shared_table::lean_copied();
-            if seq_kept(lock, v) {
+            if seq_kept::<false, _>(lock, v) {
                 kept = Some((len, alone));
             }
         }
@@ -9598,9 +9638,9 @@ impl MemTable {
     }
 
     /// `lean_read` of the record at `p`, whose offset is `r`, past a first
-    /// look a write of the key met: copied as `read_again` says, the
-    /// value's length and whether its chain is one append's, or the read's
-    /// end where the chain is none the frame holds.
+    /// look that met another's hold of its lock or a write of the key: copied
+    /// as `read_again` says, the value's length and whether its chain is one
+    /// append's, or the read's end where the chain is none the frame holds.
     #[cold]
     #[inline(never)]
     fn lean_read_again(
@@ -9611,7 +9651,7 @@ impl MemTable {
     ) -> std::result::Result<(usize, bool), LeanRead> {
         let (lock, head) = self.lean_words(r, p);
         let to = buf.as_mut_ptr() as *mut u8;
-        let take = || self.lock_key(lock);
+        let take = || self.lock_key(lock, HeldBy::Reader);
         read_again(lock, READ_TRIES - 1, take, || {
             let (src, len, alone, over) = match self.lean_chain(r, p, head.load()) {
                 LeanChain::One(src, len, over) if len <= LEAN_COPY => (src, len, false, over),
@@ -9651,7 +9691,7 @@ impl MemTable {
             Err(()) => return LeanWrite::Other,
         };
         let (lock, head) = self.lean_words(r, p);
-        let v = self.lock_key(lock);
+        let v = self.lock_key(lock, HeldBy::Writer);
         // Read after the lock is taken, as `rewrite_in_place` reads it.
         if self.closed.load(AtomicOrdering::SeqCst) {
             shared_unlock(lock, v);
@@ -9685,30 +9725,32 @@ impl MemTable {
         unsafe { racy_copy_in(value.as_ptr(), at as *mut u8, len) };
         shared_release(lock, v);
         l.rewrites += 1;
-        self.give_way(len);
+        self.give_way(lock, len);
         LeanWrite::Done
     }
 
     /// Shared, rewriting: entry `e`'s chain, its record's current one,
-    /// copied into `out` oldest first between two equal, even readings of
-    /// the record's lock, as a sequence lock's reader reads: a writer that
-    /// held it, or that overwrote a value or moved the head between them, makes
-    /// the copy again, a few times at the most (`copy_chain_again`). Whether a
-    /// tombstone cut the chain. The bytes are copied by
-    /// atomic loads while a writer may be writing them by atomic stores
-    /// (`racy_copy_out`, `racy_copy_in`) and kept only where the lock says
-    /// none was, as crossbeam's `AtomicCell` reads a value too large for an
-    /// atomic.
+    /// copied into `out` oldest first, and whether a tombstone cut it. A
+    /// value a write may go over where it lies (`ChainCopy::one_put`) is copied
+    /// between two equal, even readings of the record's lock, as a sequence
+    /// lock's reader reads: a writer that held it, or that overwrote the value
+    /// or moved the head between them, makes the copy again, a few times at the
+    /// most (`copy_chain_again`). The bytes are copied by atomic loads while a
+    /// writer may be writing them by atomic stores (`racy_copy_out`,
+    /// `racy_copy_in`) and kept only where the lock says none was, as
+    /// crossbeam's `AtomicCell` reads a value too large for an atomic. The copy
+    /// of any other chain is kept whatever the lock says, which is asked first:
+    /// a read that meets no write asks nothing of the chain's shape.
     pub(super) fn copy_chain(&self, e: Entry<'_>, out: &mut ChainCopy) -> bool {
         debug_assert!(self.records, "a table that rewrites keeps records");
         let r = e.key_off as usize - REC_HDR;
         let lock = self.rec_word32(r + REC_LOCK);
         let mut kept = None;
-        if let Some(v) = seq_begin(lock, 1) {
-            let (tomb, _) = self.chain_copied(r, out);
+        if let Some(v) = seq_begin::<false, _>(lock, 1) {
+            let tomb = self.chain_copied(r, out);
             #[cfg(test)]
             shared_table::lean_copied();
-            if seq_kept(lock, v) {
+            if seq_kept::<false, _>(lock, v) || !out.one_put(tomb) {
                 kept = Some(tomb);
             }
         }
@@ -9720,37 +9762,37 @@ impl MemTable {
         tomb
     }
 
-    /// `copy_chain` of the record at `r` past a first look a write of the key
-    /// met, copied as `read_again` says: newest first.
+    /// `copy_chain` of the record at `r` past a first look that met another's
+    /// hold of its lock or a write of the key, copied as `read_again` says:
+    /// newest first.
     #[cold]
     #[inline(never)]
     fn copy_chain_again(&self, r: usize, out: &mut ChainCopy) -> bool {
         let lock = self.rec_word32(r + REC_LOCK);
-        let take = || self.lock_key(lock);
-        read_again(lock, READ_TRIES - 1, take, || self.chain_copied(r, out))
+        let take = || self.lock_key(lock, HeldBy::Reader);
+        read_again(lock, READ_TRIES - 1, take, || {
+            let tomb = self.chain_copied(r, out);
+            (tomb, out.one_put(tomb))
+        })
     }
 
     /// One copy of the chain of the record at `r` into `out`, newest first,
-    /// from one load of its head: whether a tombstone cut it, and whether a
-    /// write may go over what was copied where it lies, which is one put's
-    /// value over nothing (`overwrites`). Any other chain's bytes are
-    /// written before the head that names them and never after, so its copy is
-    /// whole however the record's lock reads.
+    /// from one load of its head, and whether a tombstone cut it.
     #[inline(always)]
-    fn chain_copied(&self, r: usize, out: &mut ChainCopy) -> (bool, bool) {
+    fn chain_copied(&self, r: usize, out: &mut ChainCopy) -> bool {
         out.bytes.clear();
         out.ends.clear();
         let mut at = self.rec_head(r).load().at();
         while at != NO_CHUNK {
             let c = self.vals.chunk(at as usize);
             if c.len == TOMB_LEN {
-                return (true, out.ends.len() == 1 && c.prev == NO_CHUNK);
+                return true;
             }
             c.copy_racy_into(&mut out.bytes);
             out.ends.push(out.bytes.len());
             at = c.prev;
         }
-        (false, false)
+        false
     }
 
     /// Entry `e`'s chain as it stands, for whatever a read asks of it after
@@ -10240,16 +10282,42 @@ thread_local! {
 /// a short value holds the lock.
 pub(super) const LOCK_LOOKS: u32 = 64;
 
+/// The bit a shared table's lock word has while somebody holds the lock. A
+/// free word is a version of what the lock guards, a whole number of
+/// `LOCK_STEP`, and a held one is the version the lock was taken at with its
+/// holder's bits (`HeldBy`).
+pub(super) const LOCK_HELD: u32 = 1;
+/// The bit it has beside that one while the holder is a reader.
+const LOCK_READER: u32 = 2;
+/// From one version to the next, past both bits.
+pub(super) const LOCK_STEP: u32 = 4;
+const _: () = assert!(LOCK_STEP == (LOCK_HELD | LOCK_READER) + 1);
+
+/// Who holds a shared table's lock, by the bits its word has for them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub(super) enum HeldBy {
+    /// A write of the key, which may change what the lock guards.
+    Writer = LOCK_HELD,
+    /// A read past its tries (`read_again`), which changes nothing.
+    Reader = LOCK_HELD | LOCK_READER,
+}
+
 /// A shared table's stripe taken from even to odd, or nothing where another
-/// writer, or a reader past its tries (`read_again`), holds it; the even word
-/// it held, for the release: `v` stored back where nothing changed, `v + 2`
-/// past a change, each a release.
+/// holds it, a writer or a reader; the even word it held, for the release:
+/// `v` stored back where nothing changed (`shared_unlock`), the next version
+/// past a change (`shared_release`), each a release.
 #[inline(always)]
-pub(super) fn shared_try<W: crate::sync::LockWord>(lock: &W) -> Option<u32> {
+pub(super) fn shared_try<W: crate::sync::LockWord>(lock: &W, by: HeldBy) -> Option<u32> {
     let v = lock.load(AtomicOrdering::Relaxed);
-    if v & 1 == 0
+    if v & LOCK_HELD == 0
         && lock
-            .compare_exchange_weak(v, v + 1, AtomicOrdering::Acquire, AtomicOrdering::Relaxed)
+            .compare_exchange_weak(
+                v,
+                v + by as u32,
+                AtomicOrdering::Acquire,
+                AtomicOrdering::Relaxed,
+            )
             .is_ok()
     {
         return Some(v);
@@ -10263,9 +10331,9 @@ pub(super) fn shared_try<W: crate::sync::LockWord>(lock: &W) -> Option<u32> {
 /// run under a stripe could ask for that stripe, or for one whose holder asks
 /// for this one.
 #[inline(always)]
-pub(super) fn shared_lock<W: crate::sync::LockWord>(lock: &W) -> u32 {
+pub(super) fn shared_lock<W: crate::sync::LockWord>(lock: &W, by: HeldBy) -> u32 {
     loop {
-        if let Some(v) = shared_try(lock) {
+        if let Some(v) = shared_try(lock, by) {
             return v;
         }
         crate::sync::spin_loop();
@@ -10278,12 +10346,12 @@ pub(super) fn shared_unlock<W: crate::sync::LockWord>(lock: &W, v: u32) {
     lock.store(v, AtomicOrdering::Release);
 }
 
-/// A stripe taken at `v` given back past a change: the next even word,
-/// which a reader that read `v` before the change reads again unequal, zero
-/// past the last.
+/// A stripe taken at `v` given back past a change: the next version, which a
+/// reader that read `v` before the change reads again unequal, zero past the
+/// last.
 #[inline(always)]
 pub(super) fn shared_release<W: crate::sync::LockWord>(lock: &W, v: u32) {
-    lock.store(v.wrapping_add(2), AtomicOrdering::Release);
+    lock.store(v.wrapping_add(LOCK_STEP), AtomicOrdering::Release);
 }
 
 /// The sequence lock's writer, holding the stripe, before its first store
@@ -10295,18 +10363,38 @@ pub(super) fn seq_write_begin() {
     crate::sync::fence(AtomicOrdering::Release);
 }
 
-/// The sequence lock's reader of a shared table's stripe or record, its
-/// first half: the lock read even, or nothing where each of `looks` looks
-/// finds it held; the reading to hand `seq_kept` once what the lock guards
-/// has been read by atomic accesses alone (`racy_copy_out`, a head's
-/// acquire). The writer's side: `shared_lock`, a release fence before the
-/// first store of what readers copy (`seq_write_begin`), the release of
-/// `v + 2`.
+/// A lock's word as a sequence lock's reader goes by it: as it stands at a
+/// read's first look, which every read makes, and where the read looks `AGAIN`
+/// (`read_again`) with a reader's hold taken off. Nothing is written under
+/// that hold, so a copy made beside it is as whole as one made beside none:
+/// the hold is a read-modify-write of the last release, by which whoever reads
+/// the held word has what the last writer wrote, and a writer that comes after
+/// it leaves another word.
 #[inline(always)]
-pub(super) fn seq_begin<W: crate::sync::LockWord>(lock: &W, looks: u32) -> Option<u32> {
+fn seq_word<const AGAIN: bool>(word: u32) -> u32 {
+    let reader = HeldBy::Reader as u32;
+    if AGAIN && word & reader == reader {
+        word - reader
+    } else {
+        word
+    }
+}
+
+/// The sequence lock's reader of a shared table's stripe or record, its
+/// first half: the lock read even (`seq_word`), or nothing where each of
+/// `looks` looks finds it held; the reading to hand `seq_kept` once what the
+/// lock guards has been read by atomic accesses alone (`racy_copy_out`, a
+/// head's acquire). The writer's side: `shared_lock`, a release fence before
+/// the first store of what readers copy (`seq_write_begin`), the release of
+/// the next version (`shared_release`).
+#[inline(always)]
+pub(super) fn seq_begin<const AGAIN: bool, W: crate::sync::LockWord>(
+    lock: &W,
+    looks: u32,
+) -> Option<u32> {
     for _ in 0..looks {
-        let v = lock.load(AtomicOrdering::Acquire);
-        if v & 1 == 0 {
+        let v = seq_word::<AGAIN>(lock.load(AtomicOrdering::Acquire));
+        if v & LOCK_HELD == 0 {
             return Some(v);
         }
         stripe_waited();
@@ -10361,27 +10449,29 @@ pub(super) fn stripe_waited() {
 /// stay where its caller wrote them, in the instructions too
 /// (`scripts/cost.sh`'s shared reads).
 #[inline(always)]
-pub(super) fn seq_kept<W: crate::sync::LockWord>(lock: &W, v: u32) -> bool {
+pub(super) fn seq_kept<const AGAIN: bool, W: crate::sync::LockWord>(lock: &W, v: u32) -> bool {
     crate::sync::fence(AtomicOrdering::Acquire);
-    lock.load(AtomicOrdering::Relaxed) == v
+    seq_word::<AGAIN>(lock.load(AtomicOrdering::Relaxed)) == v
 }
 
 /// The copies a read makes of a value other threads write in place before it
 /// takes the record's lock for one (`read_again`), its first among them. Few,
 /// since each that is thrown away cost the read the value's length, and a
-/// writer waits for the lock no longer than for another's write.
+/// write of the key waits no longer for each read past them than for another
+/// write.
 pub(super) const READ_TRIES: u32 = 4;
 
-/// The sequence lock's reader once it has met a write, which held the lock or
+/// The sequence lock's reader once it has met a hold of `lock`, or a write
 /// came into its copy: `copy`, which answers what it read and whether a write
 /// may go over that where it lies, made up to `tries` times, until one is
-/// made between two equal, even readings of `lock`, or is one no write goes
-/// over, whole whoever holds the lock; and then once more under the lock,
-/// which `take` takes as a writer takes it (`MemTable::lock_key`) and which is
-/// given back with nothing changed. So a read ends however often its key is
-/// written and however long each write holds the lock, and the writes it
-/// holds up under the lock wait for a copy of one put's value, as they wait
-/// for each other's.
+/// made between two equal, even readings of `lock`, to which another reader's
+/// hold is none (`seq_word`), or is one no write goes over, whole whoever
+/// holds the lock; and then once more under the lock, which `take` takes for a
+/// reader (`HeldBy::Reader`) and which is given back with nothing changed. So a
+/// read ends however often its key is written and however long each write holds
+/// the lock; the writes it holds up under the lock wait for a copy of one put's
+/// value, as they wait for each other's; and no read waits for it but one that
+/// writes have brought to the lock as well.
 ///
 /// Nothing waits in a ring for a read that holds the lock: `copy` runs nothing
 /// of a caller's and takes no other, what a caller is handed it is handed past
@@ -10397,16 +10487,18 @@ pub(super) fn read_again<W: crate::sync::LockWord, T>(
     mut copy: impl FnMut() -> (T, bool),
 ) -> T {
     for _ in 0..tries {
-        let v = seq_begin(lock, LOCK_LOOKS);
+        let v = seq_begin::<true, _>(lock, LOCK_LOOKS);
         let (read, over) = copy();
         #[cfg(test)]
         shared_table::lean_copied();
-        if !over || v.is_some_and(|v| seq_kept(lock, v)) {
+        if !over || v.is_some_and(|v| seq_kept::<true, _>(lock, v)) {
             return read;
         }
     }
     let v = take();
     let (read, _) = copy();
+    #[cfg(test)]
+    shared_table::held_copied();
     shared_unlock(lock, v);
     read
 }
