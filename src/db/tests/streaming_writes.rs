@@ -331,6 +331,8 @@ fn a_run_of_unsynced_commits_finds_its_next_block_made() {
         fault.hold_wait(true);
         let mut opts = Options {
             sync,
+            // Room in the pool for the next two, whatever the machine has free.
+            memory_budget: Some(table_ends::ROOM),
             ..Options::default()
         };
         opts.segment.helper_fault = Some(fault.clone());

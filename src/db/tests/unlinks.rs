@@ -656,7 +656,13 @@ fn a_run_s_link_that_could_not_be_removed_opens_again() {
         let what = format!("more {more}");
         let d = scratch(&format!("link{more}"));
         let c = scratch(&format!("link{more}-kill"));
-        let mut db = Db::create(&d, opts(true)).unwrap();
+        let o = Options {
+            // A machine short of memory writes the piece's ordered index before
+            // the seal lands, under a name that goes.
+            seal_room: false,
+            ..opts(true)
+        };
+        let mut db = Db::create(&d, o).unwrap();
         let mut model = BTreeMap::new();
         for i in 0..200u32 {
             let k = format!("key-{i:06}").into_bytes();

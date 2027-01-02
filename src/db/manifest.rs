@@ -3064,6 +3064,9 @@ mod store_format {
         let c = fresh("first-seal-kill");
         let opts = Options {
             direct_ingest: false,
+            // A machine short of memory writes the segment's ordered index
+            // before the seal lands, under a name that goes.
+            seal_room: false,
             ..Options::default()
         };
         let mut db = Db::create(&d, opts.clone()).unwrap();

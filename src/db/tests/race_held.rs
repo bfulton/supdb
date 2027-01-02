@@ -1779,6 +1779,9 @@ fn a_shed_that_frees_nothing_yet_asks_for_no_other() {
         l0_trigger: 64,
         scan_cache_ahead: false,
         scan_cache_bytes: budget,
+        // Short of memory, an operation's end sweeps the forms too, and
+        // counts there what a pin holds.
+        forms_fit_when_short: false,
         zpages: ZPages::Off,
         upkeep: Upkeep::Inline,
         ..Options::default()
@@ -3271,7 +3274,14 @@ fn a_join_of_the_builder_holds_nothing_of_the_cache() {
 fn builder_joined(name: &str, stops: bool, base: Options) {
     let d = crate::scratch::path(&format!("race-held-{name}"));
     let _ = std::fs::remove_dir_all(&d);
+    // Room for the partitions and their pages in memory, whatever the
+    // machine holds as the test runs: a builder leaves out a partition whose
+    // pages are not, and is not started out of core.
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_budget(1 << 30);
+    inject.set_records_resident(1.0);
     let opts = Options {
+        zpages_inject: Some(inject),
         seal_bytes: 1 << 20,
         partition_bytes: Some(2 << 10),
         l0_trigger: 64,

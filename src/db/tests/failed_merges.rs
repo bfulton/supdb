@@ -844,7 +844,12 @@ fn blocks_of_a_partition(d: &Path, model: &mut Model, ahead: bool) -> (Db, u32) 
 
 /// The settings `blocks_of_a_partition` makes its store under.
 fn blocks_opts(ahead: bool) -> Options {
+    // Every partition's pages in memory, whatever the machine holds as the
+    // test runs: a builder leaves out a partition whose pages are not.
+    let inject = std::sync::Arc::new(ZInject::new());
+    inject.set_records_resident(1.0);
     Options {
+        zpages_inject: Some(inject),
         l0_trigger: 100,
         upkeep: if ahead {
             Upkeep::Inline

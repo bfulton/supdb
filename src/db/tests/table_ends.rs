@@ -589,6 +589,8 @@ fn hashed(name: &str, held: usize, bytes: usize) -> (std::path::PathBuf, Db) {
     let _ = std::fs::remove_dir_all(&dir);
     let opts = Options {
         direct_ingest: false,
+        // A machine short of memory cuts no table under the puts.
+        seal_room: false,
         ..Options::default()
     };
     let mut db = Db::create(&dir, opts).unwrap();
@@ -817,6 +819,8 @@ fn a_batch_dropped_under_the_upkeeps_pass_fails_no_check_of_it() {
         upkeep_pace_syncs_bp: 0,
         partition_bytes: Some(256 << 10),
         seal_max_pct: 0,
+        // A machine short of memory cuts no table under the puts.
+        seal_room: false,
         ..Options::default()
     };
     let mut db = Db::create(&dir, forms_room::room_to_build(opts)).unwrap();

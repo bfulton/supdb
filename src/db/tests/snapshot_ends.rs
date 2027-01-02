@@ -3954,6 +3954,9 @@ fn a_dropped_block_cache_is_the_trim_threads_to_free() {
             &format!("aside-cache-{waits}-{publish_in_background}"),
             Options {
                 publish_in_background,
+                // Told little memory, the store bounds its cache and publishes
+                // fewer forms.
+                scan_cache_auto_bytes: 64 << 20,
                 ..threaded()
             },
         );
@@ -4232,7 +4235,13 @@ fn a_sweep_frees_no_hundred_thousand_marks_itself() {
 /// A store with no thread of its own frees them where it finds them.
 #[test]
 fn an_inline_store_frees_its_replaced_states_itself() {
-    let (dir, mut db) = wide_forms("aside-inline", inline());
+    let opts = Options {
+        // A landing that finds the tables' room less than it was starts the
+        // trim thread.
+        seal_room: false,
+        ..inline()
+    };
+    let (dir, mut db) = wide_forms("aside-inline", opts);
     let table = state_left_waiting(&mut db);
     PARTS_READ.set(0);
     db.put(&1u32.to_be_bytes(), &[3; 100]);
@@ -4620,6 +4629,9 @@ fn the_list_of_walked_segments_is_bounded_by_those_alive() {
         Options {
             partition_bytes: Some(64 << 10),
             scan_readahead_bytes: 16 << 10,
+            // Short of memory, what a round replaces may go in two parts, each
+            // little enough for the sweep that finds it to free.
+            seal_room: false,
             ..threaded()
         },
     );
@@ -5504,6 +5516,9 @@ fn form_files_past_what_waits_for_the_thread_go_at_the_sweep() {
 fn forms_a_lost_landing_carried_are_counted_where_they_stay() {
     let opts = Options {
         freeze_settles: true,
+        // Told little memory, the store waits for a landing before a second
+        // table freezes, and this one is held.
+        memory_budget: Some(table_ends::ROOM),
         ..threaded()
     };
     let (dir, mut db) = wide_forms("aside-states-lost", opts);

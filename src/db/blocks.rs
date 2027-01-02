@@ -2778,7 +2778,8 @@ mod tests {
             return;
         }
         let locked = std::env::var_os(ALONE).is_some_and(|how| how == "locked");
-        const LEN: usize = 4 << 20;
+        // The shortest that is mapped, since forty of them are written.
+        const LEN: usize = MAP_FROM;
         let block = || {
             let p = alloc(LEN, false, true).unwrap();
             // SAFETY: a block just made.

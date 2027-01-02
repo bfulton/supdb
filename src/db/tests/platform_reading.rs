@@ -51,6 +51,9 @@ fn a_landing_beside_the_open_reads_no_platform() {
         zpages: ZPages::Off,
         publish_in_background: false,
         upkeep: Upkeep::Inline,
+        // Short of memory, a freeze and a landing read the platform for the
+        // tables' room, which is no reading of the store's limit.
+        seal_room: false,
         ..Options::default()
     };
     let opened = std::time::Instant::now();

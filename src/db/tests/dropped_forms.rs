@@ -204,6 +204,9 @@ fn a_pass_asked_leaves_its_walks(name: &str, opts: Options) {
         upkeep: Upkeep::Inline,
         scan_cache_ahead: false,
         l0_trigger: 100,
+        // Told little memory, the store asks the pass to give up for the
+        // tables that have landed.
+        memory_budget: Some(table_ends::ROOM),
         ..opts
     };
     // Past what a head holds, so that every boundary placed is counted.
@@ -339,6 +342,9 @@ fn a_pass_asked_to_give_up_makes_no_table() {
     let opts = Options {
         upkeep: Upkeep::Inline,
         scan_cache_ahead: false,
+        // Told little memory, the store asks the pass to give up for the
+        // tables that have landed.
+        memory_budget: Some(table_ends::ROOM),
         ..Options::default()
     };
     let mut db = Db::create(&d, opts).unwrap();

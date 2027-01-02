@@ -121,6 +121,9 @@ fn a_flush_ended_by_an_earlier_seals_decision_leaves_no_seal_behind() {
             seal_bytes: 64 << 10,
             l0_trigger: 1,
             adaptive_shape: false,
+            // Told little memory, the flush waits for a landing before it asks
+            // for the first seal, which is held until it asks.
+            memory_budget: Some(table_ends::ROOM),
             ..Options::default()
         };
         let mut db = Db::create(&d, opts.clone()).unwrap();

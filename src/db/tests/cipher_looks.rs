@@ -1234,6 +1234,9 @@ fn a_reads_settle_ahead_of_its_walk_gives_the_cache_back() {
             upkeep: Upkeep::Inline,
             forms_settle_every: false,
             forms_settle_backlog_pct: 100,
+            // Told little memory, the store gives its forms up for the tables
+            // that land under a commit, and no read settles into them.
+            memory_budget: Some(table_ends::ROOM),
             ..Options::default()
         };
         let n = 300_000u32;
@@ -2647,8 +2650,12 @@ fn forms_given_up_are_dropped_wherever_the_writers_operation_ends() {
     let key = |i: u32| format!("{:08} alike for the head {:04}", i / 1000, i % 1000).into_bytes();
     for end in ["fill", "check", "handle", "freeze"] {
         // The check walks the bounds of a run of the live table's keys, which a
-        // batch has past a few thousand of them alone.
-        let n: u32 = if end == "check" { 250_000 } else { 20_000 };
+        // batch has past a few thousand of them alone: a batch is every
+        // `step`th key.
+        let (n, step): (u32, u32) = match end {
+            "check" => (50_000, 10),
+            _ => (20_000, 50),
+        };
         let dir = crate::scratch::path(&format!("given-{end}"));
         let _ = std::fs::remove_dir_all(&dir);
         let mut db = Db::create(
@@ -2660,6 +2667,9 @@ fn forms_given_up_are_dropped_wherever_the_writers_operation_ends() {
                 forms_settle_every: end != "handle",
                 partition_bytes: (end == "freeze").then_some(32 << 10),
                 l0_trigger: 100,
+                // Room for every form, whatever the machine has free: a check
+                // walks the bounds under complete tables alone.
+                memory_budget: Some(table_ends::ROOM),
                 ..Options::default()
             },
         )
@@ -2670,7 +2680,7 @@ fn forms_given_up_are_dropped_wherever_the_writers_operation_ends() {
         db.flush().unwrap();
         db.settle().unwrap();
         let write = |db: &mut Db, at: u32| {
-            for i in (at..n).step_by(50) {
+            for i in (at..n).step_by(step as usize) {
                 db.put(&key(i), b"new");
             }
         };
@@ -2686,7 +2696,7 @@ fn forms_given_up_are_dropped_wherever_the_writers_operation_ends() {
         let scan = |r: &Reader, new: u32| {
             let mut i = 0;
             r.scan(b"", usize::MAX, |k, v| {
-                let want: &[u8] = if i % 50 < new { b"new" } else { b"old" };
+                let want: &[u8] = if i % step < new { b"new" } else { b"old" };
                 assert!(k == key(i) && v == want, "{end}: {k:?} {v:?}");
                 i += 1;
             })

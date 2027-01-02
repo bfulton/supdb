@@ -125,6 +125,9 @@ fn a_commit_and_a_scan_do_not_add_up_the_partitions() {
 fn a_state_with_another_live_table_does_not_add_up_the_partitions() {
     let opts = Options {
         upkeep: Upkeep::Inline,
+        // Short of memory, a freeze reads the tables' room, which asks the
+        // partitions what the next merge holds of them.
+        seal_room: false,
         ..Options::default()
     };
     let (mut db, d, keys) = partitioned("tables", 16, opts);
@@ -1226,6 +1229,9 @@ fn over_two_frozen(
         commit_forms: forms,
         scan_cache_bytes: cache,
         snapshot_carry: carry,
+        // Told little memory, the store waits for a landing before a second
+        // table freezes, and this one is held.
+        memory_budget: Some(table_ends::ROOM),
         ..Options::default()
     };
     let (mut db, d, keys) = partitioned(&format!("{name}-{forms}-{cache}"), 4, opts);

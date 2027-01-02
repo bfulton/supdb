@@ -3768,6 +3768,8 @@ fn a_shared_index_is_sized_by_the_records_the_store_holds() {
             super::Options {
                 sync: super::SyncPolicy::Unlogged,
                 atomicity: super::Atomicity::Write,
+                // A machine short of memory sizes the index for less.
+                seal_room: false,
                 ..super::Options::default()
             },
         )
@@ -3819,9 +3821,9 @@ fn the_index_for_the_writers_own_puts_is_small_until_they_fill_it() {
     // The table's bytes and the slots, as the options have them; what the
     // writer's own puts find, and what a handle's.
     for (bytes, slots, small, whole) in [
-        (64 << 20, 1 << 18, own, 1 << 18),
-        (64 << 20, 0, own, 2 << 20),
-        (64 << 20, own / 4, own / 4, own / 4),
+        (16 << 20, 1 << 18, own, 1 << 18),
+        (16 << 20, 0, own, 1 << 19),
+        (16 << 20, own / 4, own / 4, own / 4),
         (0, 0, 2 * SEAL / 64, 2 * SEAL / 64),
     ] {
         let what = format!("{bytes} bytes, {slots} slots");
@@ -3835,6 +3837,8 @@ fn the_index_for_the_writers_own_puts_is_small_until_they_fill_it() {
                 seal_idle: false,
                 shared_table_bytes: bytes,
                 shared_index_slots: slots,
+                // A machine short of memory sizes the index for less.
+                seal_room: false,
                 ..super::Options::default()
             };
             let mut db = super::Db::create(&d, opts).unwrap();
@@ -3960,7 +3964,9 @@ fn a_put_between_scans_takes_the_pages_it_writes() {
         sync: super::SyncPolicy::Unlogged,
         atomicity: super::Atomicity::Write,
         seal_bytes: 1 << 20,
-        shared_table_bytes: 64 << 20,
+        shared_table_bytes: 16 << 20,
+        // A machine short of memory sizes the index for less.
+        seal_room: false,
         ..super::Options::default()
     };
     let mut db = super::Db::create(&d, opts).unwrap();
@@ -3991,6 +3997,9 @@ fn a_put_between_scans_takes_the_pages_it_writes() {
     };
     let (mut before, mut first) = (None, None);
     let mut charges = Vec::new();
+    // Each table, held until the pool's count is read: one that has landed
+    // gives the pool its index, which the next would take.
+    let mut tables = Vec::new();
     for i in 0..3 {
         db.put(&key(i), b"v");
         db.commit().unwrap();
@@ -4006,6 +4015,7 @@ fn a_put_between_scans_takes_the_pages_it_writes() {
         let slots = {
             let _op = db.op();
             charges.push(db.mem().charge.clone());
+            tables.push(db.mem().clone());
             db.mem().index().unwrap().slots.len()
         };
         assert!(charges[i as usize].bytes() > len + LEAD, "{i}: all it maps");
@@ -4027,6 +4037,7 @@ fn a_put_between_scans_takes_the_pages_it_writes() {
         assert!(closed(), "premise: the scans close the table");
     }
     assert_eq!(pool.counts().1, held.1, "a block of the pool's taken");
+    drop(tables);
     // The arena's blocks after the first are whole huge pages.
     {
         let _op = db.op();
@@ -4062,6 +4073,8 @@ fn a_first_value_past_a_block_starts_past_the_one_made_ahead() {
         sync: super::SyncPolicy::Unlogged,
         atomicity: super::Atomicity::Write,
         seal_bytes: 64 << 20,
+        // A machine short of memory cuts no table under the puts.
+        seal_room: false,
         ..super::Options::default()
     };
     let mut db = super::Db::create(&d, opts).unwrap();

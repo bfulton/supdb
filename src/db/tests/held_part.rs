@@ -506,6 +506,9 @@ fn a_flush_answered_unsynced_waits_for_no_helper() {
                     helper_fault: Some(asks.clone()),
                     ..small()
                 },
+                // A machine short of memory seals no table at the commit, with a
+                // helper of its own.
+                seal_room: false,
                 ..of
             };
             let mut db = Db::create(dir.join(&what), opts).unwrap();
