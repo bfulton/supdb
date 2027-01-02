@@ -142,25 +142,29 @@ where
 }
 ```
 
-Everything the store writes to its directory is sealed and authenticated:
-the segments and what is built from them, the log and the manifest. A
-segment's name in the clear would carry the first bytes of keys, so a
-segment, its ordered index and its form file go under a token instead. The
-log, the manifest's slots, the lock and the marker (`supdb.cipher`) keep
-their names, so a listing shows how many files there are, their sizes and
-how far the log has rotated. The log's page headers show how many records the
-store has taken, its records the size of each commit, a manifest slot how many
-times one was published, and the marker the store's id and the `key_id`.
+The segments and what is built from them, the log's records and the manifest are
+sealed and authenticated. The headers of the log's pages, under a checksum
+anyone can compute, and the empty mark `dir-lost` are neither. A segment's name
+in the clear would carry the first bytes of keys, so a segment, its ordered
+index and its form file go under a token instead. The log, the manifest's slots,
+the lock and the marker (`supdb.cipher`) keep their names, so a listing shows
+how many files there are, their sizes and how far the log has rotated. The log's
+page headers show how many records the store has taken, its records the size of
+each commit, a manifest slot how many times one was published, and the marker
+the store's id and the `key_id`. A form file may hold the records compressed, so
+its size beside the segment's can show how well they compress, and with that
+something of their contents to whoever can add records and watch the sizes.
 
 **Keys.** Your cipher wraps one key, the store's own, at `create` and
 unwraps it at each `open`, so your key can be slow to reach or kept
 elsewhere: it is a `supdb::crypt::KeyWrap`, which any `Aead` is, and which a
 key service implements with a wrap of its own form. A wrap or unwrap your
 service fails is the `create`'s, `open`'s or `cipher_rewrap`'s error, naming
-the step, with the directory as found. The store draws a key for each file
-and makes their ciphers with your constructor. It derives the key of each wrap
-and of each manifest slot by HKDF-SHA-256, from code of the crate's own: the
-library links no cryptographic crate.
+the step, with the directory as found. The store draws a key for each segment,
+which seals the segment's ordered index and form file too, and one for each log
+file, and makes their ciphers with your constructor. It derives the key of each
+wrap and of each manifest slot by HKDF-SHA-256, from code of the crate's own:
+the library links no cryptographic crate.
 
 **The kernel.** The store needs no filesystem feature and no privilege. It does
 need a kernel that takes back the pages of a memory file (`madvise` with
@@ -236,18 +240,18 @@ found. Each row is held by the tests it names, of `tests/cipher.rs`,
 |---|---|---|
 | a byte of the marker | the `open` is refused | `the_marker_refuses_what_is_not_the_store` |
 | a byte of a segment's envelope header | the `open` is refused | `a_changed_version_word_in_a_stores_envelope_is_damage` |
-| a byte of a segment's or ordered index's chunk | the read that first wants it is an error, and so is every read and write after it; where the `open` itself reads an index's chunk, the index is made again from the segment | `a_changed_byte_is_refused_or_is_where_the_log_ends` |
+| a byte of a segment's or ordered index's chunk | the read that first wants it is an error, and so is every read after it, and every call that is to make a write durable; where the `open` itself reads an index's chunk, the index is made again from the segment | `a_changed_byte_is_refused_or_is_where_the_log_ends` |
 | a byte of a segment a merge wrote, where a crash left the merge's inputs beside it | the `open` is refused, and the inputs stay: it reads the segment whole before it removes them. Not under `KeyCheck::Never`, where they go unread | `an_open_removes_no_merges_input_before_its_output_has_read` |
 | a byte of a form file | the form goes out of service, and reads go to the segment | `a_changed_byte_in_a_form_file_takes_the_form_out_of_service_and_not_the_store` |
 | an index, or another segment, put under a segment's name | its first chunk fails its check | `a_file_in_another_kinds_place_fails_its_check` |
 | a segment put under its index's name | the check fails, and the index is made again | `a_file_in_another_kinds_place_fails_its_check` |
 | a byte of the newer manifest slot | the `open` takes the older slot, as after a torn write, or is refused where [a file it needs is gone](rust.md#damage) | `a_fall_back_under_a_cipher_past_a_slot_whose_log_retired_is_refused` |
 | a slot's version byte, raised | the `open` is refused, as of a newer release's store | `a_sealed_manifest_of_a_newer_layout_is_refused_and_not_taken_for_torn` |
-| a byte of a log record the newest slot covers | nothing: the slot says the place in the log where what it covers ends, and the `open` reads no record before it, only page headers | `a_sealed_log_with_a_covered_record_changed_opens_whole` |
+| a byte of a log record the newest slot covers | nothing: the slot says the place in the log where what it covers ends, and the `open` reads no record before it | `a_sealed_log_with_a_covered_record_changed_opens_whole` |
 | a byte of a log record past that, which a page's header names as durable | the `open` is refused | `damage_to_a_paged_log_is_refused_where_a_header_names_it_under_a_cipher` |
 | a byte of a log record no header names yet | the log ends before it, as at a torn write, or the `open` is refused where a mark names more | `a_changed_byte_is_refused_or_is_where_the_log_ends` |
 | a byte of the header of a log file at the slot's place or after it | the `open` is refused | `a_changed_byte_in_a_logs_header_is_refused` |
-| a log file from a history the store left behind | the `open` is refused: each record's tag covers the one before it, a file's header holds the tag of the last record before the file, and a slot the tag of the last record it covers. Of a file from before the slot's place only the page headers are read | `a_log_file_from_another_history_after_a_cut_is_refused`, `a_log_file_from_another_history_behind_its_own_is_refused`, `a_retired_log_put_back_from_another_history_is_not_read` |
+| a log file from a history the store left behind | the `open` is refused: each record's tag covers the one before it, a file's header holds the tag of the last record before the file, and a slot the tag of the last record it covers. A file from before the slot's place is not read | `a_log_file_from_another_history_after_a_cut_is_refused`, `a_log_file_from_another_history_behind_its_own_is_refused`, `a_log_file_of_another_history_whose_records_are_covered_is_refused`, `a_retired_log_put_back_from_another_history_is_not_read` |
 | the empty file `dir-lost` put there, which is in the clear with no tag and says a sync of the directory failed | the next `open` makes the names of the logs, the runs, the slots and the segments a slot does not know durable anew, syncs the directory, and answers as it would have | `a_directory_sync_whose_failure_was_kept_is_made_by_the_next_open` |
 | with [a mark you hold](#a-mark-you-hold): the store replaced by another under the same key, or taken back to before the mark, or its log cut before it | the `open` is refused | `a_store_behind_the_mark_or_another_store_is_refused` |
 
@@ -291,12 +295,13 @@ reads the id without the key.
   copies may then encrypt different records under one nonce.
   - On Linux 6.11 or later each log record's nonce takes eight bytes from the
     kernel's generator, so two copies repeat one only if those bytes agree, or
-    in the moment before the kernel hears of the copy (vmgenid). A hypervisor
-    that maps its clock page (`/dev/vmclock0`) closes that moment.
+    in the moment before the kernel hears of the copy (vmgenid). The
+    hypervisor's clock page (`/dev/vmclock0`) does not close that moment: the
+    store draws again where the page moves, from the same generator.
   - On an older kernel with no clock page the copies can repeat nonces under the
     key of the log file live at the snapshot, and under no other.
-  - Where the hypervisor gives no word of the copy, the salts and keys drawn
-    next can repeat too.
+  - Until the kernel hears of the copy, or where the hypervisor gives no word of
+    it, the salts and keys drawn next can repeat too.
 
 #### Versions
 
@@ -304,7 +309,8 @@ A store made by v0.1.0 opens, and its marker is written anew at that open,
 after which v0.1.0 refuses it, as "not the marker of a store under a cipher":
 the marker's length moved, and v0.1.0 reads that first. This build refuses a
 marker of a version it does not read, by name, before it touches anything.
-An envelope names its version the same way, and is refused the same way.
+An encrypted segment's envelope names its version and is refused the same way;
+in a store's own envelope another version is a changed byte, and refused as one.
 
 #### What it costs
 

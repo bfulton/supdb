@@ -135,7 +135,7 @@ use super::*;
 // again. From the failure on, every commit, `sync`, `flush` and `settle` (and
 // so `Db::zpages_settle` under `ZPages::Always`, which settles first) answers
 // it, of its kind and in its own words after words that say the store refuses
-// them until it is reopened.
+// them until it is reopened, once a write refused before it has been told of.
 // A commit is refused before anything of its batch reaches the log, and its
 // batch is dropped. A commit made before the failure stays as its policy made
 // it: one whose sync returned is durable in the log, which the open replays.
@@ -149,12 +149,14 @@ use super::*;
 // live table to a seal (`Options::adaptive_shape`, with the segment work on a
 // thread of its own), which freezes that table, where the stopped queue leaves
 // no room for it among the frozen ones, and so is each of the `Db`'s under
-// `Atomicity::Write` that finds the table its handles write to full or closed. A failed write that is put back -- the
-// log's, a run's, a merge's whose output is dropped with its inputs standing --
-// is answered once, by the call that met it or by the next commit. So is a
-// rotation of the log that is refused, and the step that says in the log that a
-// run of ordered ingest closed with commits no sync covered: the call that
-// answers it makes the step again, before anything is logged past the run.
+// `Atomicity::Write` that finds the table its handles write to full or closed,
+// or asks for one over an empty table of the writer's own. A failed write that
+// is put back -- the log's, a run's, a merge's whose output is dropped with its
+// inputs standing -- is answered once, by the call that met it or by the next
+// commit. So is a rotation of the log that is refused, and the step that says in
+// the log that a run of ordered ingest closed with commits no sync covered: the
+// call that answers it makes the step again, before anything is logged past the
+// run.
 
 /// When a commit is durable: at every commit (`Always`), at every `n`th
 /// (`EveryN`), or where the program says, with the commits since then kept in
@@ -369,13 +371,12 @@ pub(super) const ZBUILD_AHEAD: usize = 4 << 20;
 /// I/O priority for the seal and merge threads. `Low` asks the block layer
 /// for the best-effort class at its lowest level, seven, so that a
 /// scheduler that weighs levels serves the store's other I/O -- the commit
-/// path's barrier above all -- before these threads' pages; the commit
-/// phase was measured slowing whenever a seal ran beside it. On a
-/// scheduler that queues by class alone (mq-deadline) it reads as
-/// `Normal`. No thread of the store asks for the idle class: these
-/// threads take locks every file operation of the process can wait on,
-/// whenever a store kept in one file or under a cipher is open in it, and
-/// an idle-class request waits behind everyone's (`onefile::idle_class_refused`).
+/// path's barrier above all -- before these threads' pages; a commit takes longer
+/// while a seal runs beside it. On a scheduler that queues by class alone
+/// (mq-deadline) it reads as `Normal`. No thread of the store asks for the idle
+/// class: these threads take locks every file operation of the process can wait
+/// on, whenever a store kept in one file or under a cipher is open in it, and an
+/// idle-class request waits behind everyone's (`onefile::idle_class_refused`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackgroundIo {
     /// The class and level the process's own threads have.
@@ -482,11 +483,11 @@ pub enum Upkeep {
     ///   and while reads are around a commit holds for every batch, however
     ///   small, where level 2 files a small one itself.
     ///
-    /// At every level the forms are given up where nobody scans and keeping
-    /// them has cost the point reads, the merges that land and, beside point
-    /// reads, the writer more than building them again would, or where the
-    /// writes outrun the thread: nothing is filed from then on, and the next
-    /// scan has them built again.
+    /// At every level the forms are given up where keeping them has cost
+    /// the point reads, the merges that land and, beside point reads, the
+    /// writer more, past what the scans had of them, than building them
+    /// again would, or where the writes outrun the thread: nothing is filed
+    /// from then on, and the next scan has them built again.
     ///
     /// A level past 3 is 3, and 0 lends a commit's batch as 1 does without
     /// the cases in which a commit of 1 files or waits for a burst's.
@@ -506,20 +507,18 @@ impl Default for Upkeep {
 
 /// How a store advises the kernel about its segment mappings.
 ///
-/// Once a store outgrows the page cache the kernel's default readahead is
-/// the whole out-of-core cliff: cold point reads run 75.8x and 78.9x faster
-/// under `MADV_RANDOM`, at 1.0x read amplification against 1800x -- the
-/// default fetched 157 GB off the device to serve 89 MB anybody asked for.
-/// It is a trade rather than a win, because an ordered scan wants exactly
-/// the pages a point read does not and pays 2.3x to 2.5x for losing them.
+/// Once a store outgrows the page cache the kernel's default readahead fetches
+/// the pages around the one a point read asked for, and the read waits for them
+/// all; under `MADV_RANDOM` the device gives what was asked for and no more. It
+/// is a trade rather than a win, because an ordered scan wants exactly the
+/// pages a point read does not, and is slower without them.
 ///
 /// A mapping's advice applies to the reader that set it and not to the file,
 /// so a merge streams its inputs under the kernel's default however this is
 /// set: it maps them for itself.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum ReadAdvice {
-    /// The kernel's own readahead, for every access -- `MADV_NORMAL`, and
-    /// what the engine did before there was a choice.
+    /// The kernel's own readahead, for every access -- `MADV_NORMAL`.
     ///
     /// Named for the `madvise` mode rather than called `Default`, because
     /// `ReadAdvice::default()` is `Adaptive`: a variant of that name would
@@ -545,19 +544,14 @@ pub enum ReadAdvice {
     /// The store does not have to infer which it is doing -- `read_all` and
     /// `scan` are different calls -- so the phase signal is free and exact.
     /// How long a scan must be is `Options::scan_readahead_bytes`. There is no
-    /// count of scans to tune: a sweep of one found that waiting for
-    /// a second consecutive scan before switching falls to 33.2% and 30.8% of
-    /// the better fixed advice on a workload with no phases, where switching
-    /// on the first is 1.5x it. A switch is a `madvise` for each segment the
-    /// scan walks, there and back, whatever the store holds.
+    /// count of scans to tune: the first long scan switches, since waiting for
+    /// a second loses more, where scans and point reads come mixed, than the
+    /// switches cost. A switch is a `madvise` for each segment the scan walks,
+    /// there and back, whatever the store holds.
     ///
-    /// The default, because it wins where the advice matters and costs
-    /// nothing where it does not. Out-of-core it is 4.3-4.4x the kernel's
-    /// default and 6.5-6.6x a fixed `MADV_RANDOM` over a store of several
-    /// segments, and 2.0-2.1x the better of the two on a workload with no
-    /// phases. On a store that fits in memory, where it can win nothing and
-    /// can only cost, it is a tie -- as it is on the canonical comparison
-    /// this project quotes.
+    /// The default: past memory, point reads and scans each run under the
+    /// advice that suits them, and in memory, where none matters, it reads as
+    /// fast as the others.
     #[default]
     Adaptive,
     /// Never leave `MADV_RANDOM`, and prefetch the value bytes a scan is
@@ -568,9 +562,7 @@ pub enum ReadAdvice {
     /// a `limit`, so it knows the span, plans the exact ranges its records
     /// name and asks for those, a window of at most a megabyte of an average
     /// key's values and 1,024 keys ahead of the walk. There is no phase to
-    /// detect and no mode to switch, which makes it the simplest of the four
-    /// rather than the most elaborate -- whether it is also the fastest is a
-    /// question for the measurement.
+    /// detect and no mode to switch.
     Prefetch,
 }
 
@@ -578,10 +570,9 @@ impl ReadAdvice {
     /// The mode a store's mappings start in.
     ///
     /// `Adaptive` starts advised because it leaves that mode on the first
-    /// scan and being wrong in the other direction is the expensive one:
-    /// measured, a cold point read under the kernel's default ran at about
-    /// a seventy-fifth of an advised one, against 2.4x for a scan under
-    /// `MADV_RANDOM`.
+    /// scan, and being wrong in the other direction is the expensive one: a
+    /// cold point read under the kernel's default waits for a window of pages
+    /// to use one, and a scan under `MADV_RANDOM` loses its readahead alone.
     pub(super) fn starts_random(self) -> bool {
         matches!(
             self,
@@ -606,16 +597,14 @@ impl ReadAdvice {
 pub enum ZPages {
     /// No form file is built, read or attached. One already on disk is not
     /// read, and goes with its segment when the store retires the segment.
-    /// The raw form alone, the shape the engine shipped before the
-    /// controller was its default; `supdb-nozpages` is its arm.
+    /// The raw form alone.
     Off,
     /// Every partition has a form file, and every read, count and scan of a
     /// partition is answered from it. A thread of the store's builds each as
     /// its partition lands, and an open attaches them. A partition that has
     /// none -- being built, declined, damaged -- is read from the raw form and
     /// counted.
-    /// This is the arm that prices the form: it is built and read whether
-    /// or not the store needs it.
+    /// It is built and read whether or not the store needs it.
     Always,
     /// The controller (`zselect`): the form is entered when the store's
     /// reads block past the cache and left when they do not, the gate word
@@ -630,8 +619,7 @@ pub enum ZPages {
     /// leaves the form when the reads stop blocking
     /// (`docs/measurements.md`, "The controller"). The default: in memory
     /// it runs its tick on the segment work's thread, counts nothing and
-    /// builds nothing, and a read pays the hooks' loads and branches,
-    /// twelve instructions by callgrind.
+    /// builds nothing, and a read pays the hooks' few loads and branches.
     #[default]
     Auto,
 }

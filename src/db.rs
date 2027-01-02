@@ -11,10 +11,8 @@
 //! A batch commits atomically behind a commit frame and `Txn` builds one.
 //! Deletes are tombstones that the merge collects. Segments are compacted
 //! into key ranges, so a read routes by fence to one partition plus a
-//! bounded L0 tail that a per-segment Bloom filter guards: the unfiltered
-//! fan that queries every source was priced at 90ns a segment, and every
-//! keys-sized global router tried lost to routing by range, which is why the
-//! routing is by range and not by key.
+//! bounded L0 tail that a per-segment Bloom filter guards, which spares a read
+//! the look at each segment that lacks its key.
 //!
 //! Crash discipline, in order, so every window is survivable. A commit is
 //! a log append and one fdatasync where the policy syncs (`SyncPolicy`):

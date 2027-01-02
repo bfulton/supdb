@@ -437,6 +437,10 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   when an arm with it is paired against `lmdb` and `lmdb-nosync-writemap` over
   the passes that read several values of a key, and the pairing has said which
   form stands.
+- **Comparators' settings not paired yet.** RocksDB's merge operator for a key's
+  several values and its memtable on pages of 2 MiB, and LMDB 1.0.2 under
+  `lmdb-nosync-writemap` and `lmdb-nordahead` ([ARMS.md](bench/ARMS.md)). Done
+  when each is paired against the arm it would change.
 - **A larger-than-memory B-tree in the roster.** LMDB is the only B-tree here,
   and it reads through a mapping. Done when one with a buffer pool of its own,
   such as WiredTiger, is a bounded comparator, or the owner turns it down.
@@ -515,6 +519,10 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   draws a value, kept in the slot under the store's tag and named by the mark,
   and an open refuses a copy of another history; and until then a test holds
   that such a copy opens.
+- **Two copies of a running store under a cipher.** A virtual machine's snapshot
+  resumed twice can encrypt two records [under one
+  nonce](docs/encryption.md#what-is-not-detected). Done when no two copies can
+  on any kernel the store opens on, or the owner turns it down.
 - **An envelope that commits to its key.** AES-GCM's tag does not say which key
   sealed a chunk, so one file can be built to open under two keys, to
   different bytes. Wanted: a keyed hash of the header, from a vetted crate, in
@@ -1203,10 +1211,6 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
 
 ### Performance in memory
 
-- **A form builder that is given no core.** The builder's thread is in the idle
-  class, so on a machine whose every core is busy it builds next to nothing.
-  Done when a store beside four busy threads has its forms within a stated
-  bound, or the wait is an acceptable loss with what the class buys.
 - **An absent key in the smallest store.** At 10,000 keys a read of one takes 55
   ns against the 40 of the [first version](bench/ARMS.md#the-first-version)
   (`supdb-v0`), which is behind or level from 30,000 and takes ten times as long
@@ -1321,9 +1325,9 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   on is named by a count.
 - **A published snapshot that is not copied whole at a merge.** Done when runs
   stand side by side and are folded rarely, and the scans read no slower.
-- **Ordered ingest priced in the clear.** No arm of a plain store runs with
-  `Options::direct_ingest` off. Done when one is in the roster and its row is
-  read.
+- **Ordered ingest priced in the clear.** No arm of a plain store turns
+  `Options::direct_ingest` off alone. Done when one is in the roster and its row
+  is read.
 - **Seals below 32 MB.** Done when a smaller seal is paired at the row's rungs
   and the threshold is chosen by it.
 - **The hash table at an exact load.** It is sized to a power of two. An exact
@@ -1417,6 +1421,14 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   where the value goes to the key beside it. At 2,000 values it is 110 to 125,
   and from 40,000 on no more than the neighbour's (at `a7e3696de`, two to four
   seconds each). Done when the upkeep's work follows what the commit added.
+- **Records laid for scans.** Keys cut into chunks of a few dozen, each entry its
+  two-byte offsets, its key and its values in one span, were built before 0.1.0
+  to take the records' place: a scan parses nothing there, and a point read
+  still takes one span. They read scans and mixes faster than the records, in
+  memory and under a limit, and point reads level, in a smaller file, with no
+  damage detection on either side (the figures are in `src/ordindex.rs` at
+  `v0.1.0`). Unpriced are their checksums and their build at a seal and a merge.
+  Done when the two are paired with all of that in, and the better is kept.
 
 ### Performance past memory
 
@@ -1562,15 +1574,17 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   fixed sum. A charge nearer to what they take keeps an encrypted load beside
   scans to less memory and makes it longer. Done when the bounds cost what the
   piece holds and not what the partition does, and are counted.
+- **The choice of a layout on another platform.** Off Linux a store keeps one
+  layout: `ZPages::Auto` acts as `Off`. Done when it chooses on macOS, held by a
+  test, or the owner turns it down.
 
 ### Evidence
 
 - **The cold reads' premise beside a busy machine.** The cell refuses itself
   where its control rounds read no faster than its cold ones, which happens in
-  a tenth of cells on a busy machine and has ended runs on a quiet one. Done
-  when four busy loops raise the refusals by nothing, what makes a control dear
-  on a quiet machine is named by a count, and a refused cell is an absence in
-  its row with the run going on.
+  a tenth of cells on a busy machine and has happened on a quiet one. Done when
+  four busy loops raise the refusals by nothing, and what makes a control dear
+  on a quiet machine is named by a count.
 
 ### API and bindings
 
@@ -1723,9 +1737,9 @@ Work on what holds the engine, not on the engine itself.
   build has been read against itself over every other test
   (`bench/scripts/duet.py run --judge-cpu`), and the passes where that reads
   level are judged.
-- **The scales are named for their size.** `bench run --scale quick` takes most
-  of an hour, and `full` is also a length of `perf`. Done when they are `small`
-  and `large`, and rows saved under the old names still read.
+- **The scales are named for their size.** `bench run --scale quick` takes more
+  than an hour, and `full` is also a length of `perf`. Done when they are
+  `small` and `large`, and rows saved under the old names still read.
 - **band_depth.py at the gate's depth.** It replays the series' gate at depths
   the gate now refuses to judge, so it reads nothing below ten rows. Done when
   it replays the depth it is asked for, its self-test sees the gate's present
@@ -1760,11 +1774,10 @@ Work on what holds the engine, not on the engine itself.
   and the cache's bind at the fill's check. Done when a test builds each, or the
   path is shown unreachable and removed.
 - **Seams and steps that nothing holds.** A merge's test hold waits outside
-  `Life::held_while`, so a crash does not see it. Two comments say other than
-  the code does (`RetireList`'s, `close_run`'s). No test fails a promotion's
-  directory sync, a full shared table's seal behind a stopped queue, a second
-  failure of the publish at a merge's start, or a merge's sync of its outputs'
-  names. Done when each is fixed or failed.
+  `Life::held_while`, so a crash does not see it. No test is held to failing a
+  promotion's directory sync, and none fails a full shared table's seal behind a
+  stopped queue or a second failure of the publish at a merge's start. Done when
+  each is fixed or failed.
 - **A trim thread that cannot be started has no test.** The sweep frees what it
   found itself and the next asks for the thread again. Done when a seam refuses
   the start.
@@ -1804,10 +1817,9 @@ Work on what holds the engine, not on the engine itself.
   the change cannot be tried on a request, and from its merge the workflow must
   check out no commit of the request's. Done when a request from a fork has its
   status within its own run.
-- **The workflows' leftovers.** There is no `dependabot.yml`, a fork's request
-  saves caches nothing deletes, and `.localmostrc` lets a job on the owner's
-  runner write all of `~/.cargo`. Done when each is changed, or accepted in the
-  file it concerns.
+- **The workflows' leftovers.** There is no `dependabot.yml`, and `.localmostrc`
+  lets a job on the owner's runner write all of `~/.cargo`. Done when each is
+  changed, or accepted in the file it concerns.
 - **A budget for the wasm module's size.** Done when `web/build.sh` fails past a
   declared size.
 - **FASTER's fetched sources are named by their pin alone.** git ignores them, so
@@ -1822,12 +1834,10 @@ Work on what holds the engine, not on the engine itself.
   by its type. Done when they are generic over a source that hands out each
   range, at the plain store's count.
 - **Small things left where they were found.** `key_eq` compares two empty slices
-  by a call; `compact_run` reads a record offset of every input and drops it;
-  three tests in `tests/blob.rs` hand closures straight to `Blob::scan_at`;
-  `zfile::ask_file`'s allowance covers any barred call added to it; the ordered
-  index skips its checksum without asking `Bytes::authenticated`; the store's
-  cache counts no advice; three red inputs outside the tree run nowhere. Done
-  when each is fixed or run.
+  by a call; five tests in `tests/blob.rs` hand closures straight to
+  `Blob::scan_at`; the ordered index skips its checksum without asking
+  `Bytes::authenticated`; the store's cache counts no advice; three red inputs
+  outside the tree run nowhere. Done when each is fixed or run.
 - **Unsafe code's contracts in types and checks.** `prefetch_lines` forms
   addresses outside its allocation; five types that own raw pointers are built
   in safe code; nine invariants are held by `debug_assert!` alone. Done when

@@ -187,12 +187,11 @@ pub(super) static NO_SNAPSHOT: std::sync::LazyLock<Snapshot> =
 /// version before it copied every key and every run of the base into a fresh
 /// pair of vectors first, 1.4 MB at ten thousand keys, for every batch.
 ///
-/// Blocks double from a base sized at the build, so the block an offset
-/// falls in is arithmetic and not a search. A reservation is one
-/// fetch-add on the tail, retried past a block's end, and the first
-/// reservation into a block allocates it: no thread waits on another,
-/// which matters because the keeper runs at idle priority and a lock it
-/// held while descheduled would hold a scan at that priority too. Bytes
+/// Blocks double from a base sized at the build, so the block an offset falls
+/// in is arithmetic and not a search. A reservation is one fetch-add on the
+/// tail, retried past a block's end, and the first reservation into a block
+/// allocates it: no thread waits on another, which matters because a lock the
+/// keeper held while descheduled would hold a scan until it ran again. Bytes
 /// are read only through an entry published after they were written.
 pub(super) struct SnapArena {
     /// Block `b` holds `1 << (base_shift + b)` bytes and starts at

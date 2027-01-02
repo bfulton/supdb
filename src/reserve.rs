@@ -240,9 +240,9 @@ impl Planner {
     /// may be cut into several extents, whose number is taken at its bound.
     /// Nothing else rounds.
     ///
-    /// `None` when what was pushed cannot be a segment: a key over 64 KiB, or
-    /// a key section past the flat index's limits. The writer would refuse it
-    /// too.
+    /// `None` when what was pushed cannot be a segment: a key longer than
+    /// `MAX_KEY_LEN`, or a key section past the flat index's limits. The writer
+    /// would refuse it too.
     pub fn finish(&self) -> Option<Reserve> {
         if !self.viable {
             return None;

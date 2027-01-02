@@ -2448,7 +2448,8 @@ impl Reader {
 
     /// Values of `key` across every source. O(extents) per segment touched:
     /// each extent carries its record count (`Ext::count`, format v5), so no
-    /// block is read. The memtable keeps a live count per key.
+    /// block is read. The memtable keeps a live count per key, but for one that
+    /// handles write (`Atomicity::Write`), where the key's values are walked.
     pub fn count(&self, key: &[u8]) -> crate::Result<u64> {
         let entered = self.entered();
         let r = self.count_in(key);

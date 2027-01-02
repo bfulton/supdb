@@ -106,8 +106,8 @@ pub(super) struct Lend {
     /// which over the writes it filed is what the upkeep costs a write.
     pub(super) busy_ns: AtomicU64,
     /// For a measurement: the nanoseconds of those the thread was on a
-    /// core for. The thread runs in the idle class, so the gap to
-    /// `busy_ns` is time the machine had something else to run.
+    /// core for: the gap to `busy_ns` is time it waited, or the machine
+    /// had something else to run.
     pub(super) cpu_ns: AtomicU64,
     /// `UpkeepTo::lent` of the last commit the thread has filed whole: told
     /// inside its pass, once the commit's writes are in the forms and these

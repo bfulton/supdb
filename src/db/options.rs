@@ -27,28 +27,27 @@ pub enum Encryption {
     /// encrypted under it. The kernel holds the key from then until
     /// `dirkey::lock` gives it up, past the store's close.
     Kernel(dirkey::DirKey),
-    /// Everything the store writes to its directory sealed under a cipher
-    /// of the caller's (`vault`): the segments, the log, the manifest, and
-    /// the names of the files, each authenticated, on any filesystem. The
-    /// store reads its files through a cache of plaintext of its own
-    /// (`StoreCipher::cache_bytes`), decrypting a chunk of a file where it
-    /// is first read and giving back what has not been read lately, as
-    /// the kernel's page cache does for a plain store: a store of any
-    /// size runs in the cache it is given, and an open decrypts only what
-    /// an open reads. A file's bytes are checked where they are decrypted,
-    /// so a file changed on the device is refused at the read that first
-    /// wants the changed bytes, with an error every operation after it
-    /// answers with too. Every option means what it means for a store in
-    /// the clear, the compact form's controller among them
-    /// (`Options::zpages_under_cipher`); `ZPages::Always` builds the form
-    /// there as anywhere, in either of its layouts
-    /// (`Options::zpages_stride`). One mechanism reads a file as its mapping
-    /// lies, which a store under a cipher does not lend, and so does not
-    /// act there: the heads' copy is not made (`Options::heads_owned`).
-    /// `Db::create`
-    /// makes a store under the cipher in an empty directory; `Db::open`
-    /// refuses a store that is not under it, and a store under a cipher is
-    /// refused where none is given.
+    /// The segments and what is built from them, the log's records and the
+    /// manifest sealed under a cipher of the caller's (`vault`), each
+    /// authenticated, on any filesystem. A segment, its ordered index and its
+    /// form file go under a token in place of their names; the log, the
+    /// manifest, the lock and the marker keep theirs. The store reads its files
+    /// through a cache of plaintext of its own (`StoreCipher::cache_bytes`),
+    /// decrypting a chunk of a file where it is first read and giving back what
+    /// has not been read lately, as the kernel's page cache does for a plain
+    /// store: a store of any size runs in the cache it is given, and an open
+    /// decrypts only what an open reads. A file's bytes are checked where they
+    /// are decrypted, so a file changed on the device is refused at the read
+    /// that first wants the changed bytes, with an error that every read after
+    /// it answers with too, and every call that is to make a write durable. An
+    /// option means what it means for a store in the clear, but for three.
+    /// `Options::seal_sync_every` and `SegmentOptions::sync_ahead` change
+    /// nothing, since a segment is written in memory and its envelope synced
+    /// once, and `Options::key_check` checks nothing apart, since each chunk is
+    /// checked by its tag as it is read. The compact form is built there as
+    /// anywhere (`Options::zpages`). `Db::create` makes a store under the
+    /// cipher in an empty directory; `Db::open` refuses a store that is not
+    /// under it, and a store under a cipher is refused where none is given.
     #[cfg(feature = "cipher")]
     Cipher(vault::StoreCipher),
 }
@@ -113,12 +112,16 @@ impl std::fmt::Debug for CreateSeam {
 /// and the refusal is kept, the store's damage: every flush after it that
 /// asks for a merge of the input answers it without reading the input
 /// again, and so does every `Db::settle`, until the store is opened again.
-/// The records it would have merged stay where they were, readable, and
-/// commits go on. So does a form file's build, of
-/// the pieces nothing has verified: every piece under `Never`, the pieces
-/// left to the reads under `AtFirstRead`, through the segment's own checks,
-/// and none where the open verified them; a piece that fails is the
-/// store's damage, answered as a read's meeting it is (`Db::settle`).
+/// The records it would have merged stay where they were. In the clear commits
+/// go on, but for one refused after each seal that lands while that merge is
+/// due (`Db::commit`), and so do reads, but under `AtFirstRead`, where each
+/// answers the damage unless every piece had been checked before it; under a
+/// cipher the damage is answered as `Encryption::Cipher` says. A form file's
+/// build verifies too, of the pieces nothing has verified: every piece under
+/// `Never`, the pieces left to the reads under `AtFirstRead`, through the
+/// segment's own checks, and none where the open verified them; a piece that
+/// fails is the store's damage, answered as a read's meeting it is
+/// (`Db::settle`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KeyCheck {
     /// Every piece at the open, which so reads every segment's key section
@@ -296,7 +299,7 @@ pub struct Options {
     /// partitioning pass after, since they are in their final order above
     /// every partition. At the seal threshold, or at the first write the
     /// run cannot take, the segment closes on the seal thread and joins as
-    /// a piece for promotion by rename, as a seal's does. `false` is the
+    /// a piece for promotion by link, as a seal's does. `false` is the
     /// path before it, every batch through the WAL and the seal, kept as
     /// the comparison arm.
     #[doc(hidden)]
@@ -502,7 +505,7 @@ pub struct Options {
     pub seal_sync_every: usize,
     /// Promote pieces instead of merging them when nothing needs merging:
     /// a range's pieces whose keys all lie above its partition's last key,
-    /// mutually disjoint, become partitions by rename, and the partition's
+    /// mutually disjoint, become partitions by link, and the partition's
     /// fence closes below them. Nothing is rewritten. Ordered ingest -- a
     /// log -- is all promotion; uniform keys never qualify.
     #[cfg(feature = "testing")]
@@ -652,31 +655,30 @@ pub struct Options {
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub create_seam: Option<CreateSeam>,
-    /// Under `ZPages::Always`, a partition's form file is built as soon as
-    /// the partition lands, on the builder's thread at idle priority,
-    /// rather than at the next settle of the form, which then waits for
-    /// the builds in flight and starts the ones no landing did. Priced in
-    /// core at three million keys, the load pass alone, two sittings with
-    /// the arms swapped: the ordered load 1.2-1.3x, its closing sync a
-    /// third of what it was with the builds in it while the commits rose
-    /// by a tenth of the difference; the shuffled load level, with a fifth
-    /// of its builds superseded by the merges that rewrite their
-    /// partitions. `supdb-nocachezpagessettle` is the arm that leaves every
-    /// build to the settle.
+    /// Under `ZPages::Always`, a partition's form file is built as soon as the
+    /// partition lands, on the builder's thread at the lowest best-effort I/O
+    /// level, rather than at the next settle of the form, which then waits for
+    /// the builds in flight and starts the ones no landing did. Priced in core
+    /// at three million keys, the load pass alone, two sittings with the arms
+    /// swapped: the ordered load 1.2-1.3x, its closing sync a third of what it
+    /// was with the builds in it while the commits rose by a tenth of the
+    /// difference; the shuffled load level, with a fifth of its builds
+    /// superseded by the merges that rewrite their partitions.
+    /// `supdb-nocachezpagessettle` is the arm that leaves every build to the
+    /// settle.
     #[doc(hidden)]
     pub zpages_eager: bool,
-    /// Whether a form file is read into the page cache once it is
-    /// attached, by a job on the builder's thread at idle priority
-    /// (`zfile::warm_file`): `MADV_WILLNEED` and a touch of each page in
-    /// chunks of eight megabytes, the chunks `mincore` reports resident
-    /// skipped, cancelled where a merge retires the partition. A form file
-    /// just built is resident already and the job skips it whole; one on
-    /// disk at a restart is cold, and a divided read pass over a cold file
-    /// faults as the raw form does. Once per form file per process, and the
-    /// settle of the form waits for it as it waits for a build. A store
-    /// whose form files are more than the page cache can hold reads none of
-    /// them (`Maint::z_warm`). `supdb-nocachezpagesnowarm` is the arm with
-    /// it off.
+    /// Whether a form file is read into the page cache once it is attached, by
+    /// a job on the builder's thread at the lowest best-effort I/O level
+    /// (`zfile::warm_file`): `MADV_WILLNEED` and a touch of each page in chunks
+    /// of eight megabytes, the chunks `mincore` reports resident skipped,
+    /// cancelled where a merge retires the partition. A form file just built is
+    /// resident already and the job skips it whole; one on disk at a restart is
+    /// cold, and a divided read pass over a cold file faults as the raw form
+    /// does. Once per form file per process, and the settle of the form waits
+    /// for it as it waits for a build. A store whose form files are more than
+    /// the page cache can hold reads none of them (`Maint::z_warm`).
+    /// `supdb-nocachezpagesnowarm` is the arm with it off.
     #[doc(hidden)]
     pub zpages_warm: bool,
     /// Whether a compressed page of a form file is opened through the

@@ -197,6 +197,8 @@ static BOUNDS: &[Bounds] = &[
     b("shared_table_bytes", 0, u32::MAX as u64 - 1, |o| {
         Number::Usize(&mut o.shared_table_bytes)
     }),
+    // Twice what zero gives the largest table of the smallest records
+    // (`SHARED_ENTRY_BYTES`), eight bytes a slot: 2 GiB.
     b("shared_index_slots", 0, GIB / 4, |o| {
         Number::Usize(&mut o.shared_index_slots)
     }),

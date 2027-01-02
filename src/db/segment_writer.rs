@@ -3904,11 +3904,10 @@ impl SegmentWriter {
         return Ext::FIXED as usize - 1;
     }
 
-    /// Compress the blocks. Off by default, because a segment written by the
-    /// the seal is read back by its own merge and the seal path
-    /// has never paid for compression; a segment written as an index to be
-    /// downloaded is the other case, where a term index over posting deltas
-    /// is materially smaller with it on. Must be set before the first key.
+    /// Compress the blocks. Off by default, as in every segment a store writes,
+    /// since its merges read those back; a segment written as an index to be
+    /// downloaded is the other case, where a term index over posting deltas is
+    /// materially smaller with it on. Must be set before the first key.
     pub fn set_compress(&mut self, on: bool) {
         self.compress = on;
     }

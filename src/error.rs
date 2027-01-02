@@ -26,8 +26,8 @@ const _: () =
 pub enum ErrorKind {
     /// The system's answer to a step of the store's: a device's error, a
     /// limit of the process's (descriptors, memory), a file's permission,
-    /// a failed sync. Its code, where the system gave one, is
-    /// `Error::raw_os_error`.
+    /// a failed sync that the store does not keep (`Kept`), as a checkpoint's.
+    /// Its code, where the system gave one, is `Error::raw_os_error`.
     Io,
     /// Bytes the store refuses: a checksum that does not hold, a record or a
     /// file of a shape the store does not write, a file its own records name
@@ -42,9 +42,10 @@ pub enum ErrorKind {
     /// one that holds nothing of a store.
     NoStore,
     /// The store is open elsewhere: its `LOCK` is held under `flock`, by
-    /// another process or by another open of it in this one; or, for a
-    /// store under a cipher, this process holds it open already, which the
-    /// open asks before it reaches the lock.
+    /// another process or by another open of it in this one, or, for a store
+    /// under a cipher, this process holds it open already. Or another program
+    /// holds the store's directory locked, or another checkpoint is being made
+    /// to the same path (`Db::checkpoint`).
     Locked,
     /// The call is refused as asked: a key or a value longer than a store
     /// holds, an argument of a call out of its range, a write through a

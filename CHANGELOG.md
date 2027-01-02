@@ -207,7 +207,8 @@ the open, and refuses a newer one by its version.
   promoted.
 - A block that cannot be read fails the scan that reads it, and the block
   cache's work on it no longer fails a commit. A merge that meets it is still
-  answered by the next commit, once.
+  answered by the next commit, and, while that merge stays due, by at most one
+  more after each seal that lands.
 - A panic of the caller's `Aead` or `KeyWrap` is an error of the store's call,
   with the panic's words. One in `decrypt` closes the store to use until it is
   opened again, as a tag that does not match does. 0.1.0 let it unwind.

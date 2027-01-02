@@ -12,9 +12,9 @@ specification.
 cargo supdev setup                               # from the repository's root: what the build needs, FASTER's sources among it
 cd bench
 cargo build --release                           # about ten minutes the first time, and 4.5 GB of disk
-./target/release/bench run --scale quick        # tens of minutes
+./target/release/bench run --scale quick        # more than an hour
 ./target/release/bench run --scale full --top 1000000  # hours, on a quiet machine
-sh scripts/ooc.sh 1610612736                     # out of core under a 1.5 GiB bound; Linux
+sh scripts/ooc.sh 1073741824                     # out of core under a 1 GiB bound; Linux
 ./target/release/bench run --resume runs/inflight/<utc>-<sha7>  # a cut run, taken up at its last whole rep
 ./target/release/bench long --size 10000000       # passes of ten minutes and more, a count a second (DESIGN.md, Long passes); hours
 ./target/release/bench long --row ROW --workloads ycsb1-A  # a cut sitting, taken up where it stopped
@@ -60,8 +60,9 @@ it runs in; a build that did not get it refuses to finish, and `bench`
 refuses a host without the level. On x86-64 the level is x86-64-v3 with
 PCLMUL.
 
-`sh ../scripts/deps.sh` readies a host for every arm. Two comparators need more
-than a Rust toolchain: RocksDB's build loads libclang
+`sh ../scripts/deps.sh` readies a host to build every arm but the encrypted
+comparators, which want `sh ../scripts/deps.sh openssl` too. Two comparators
+need more than a Rust toolchain: RocksDB's build loads libclang
 (`sh scripts/libclang.sh` finds it, or installs it on a Debian-family host), and
 FASTER's sources are fetched at the commit pinned in `vendor/faster/PIN` by
 `sh scripts/faster.sh`. FASTER's arm is built on Linux x86-64 alone.
@@ -353,4 +354,4 @@ Each row is of the commit its name ends in. The time is of its timed passes alon
 `sh scripts/check.sh` runs the groups build, test, lint, figures and perf;
 the engine's `scripts/check.sh` and CI call the same groups by the same names.
 `perf` is a timing run against `PERF_BASE`, by default the commit
-`scripts/base.sh` names, and needs the machine to itself.
+`../scripts/base.sh` names, and needs the machine to itself.

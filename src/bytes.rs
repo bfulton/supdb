@@ -23,9 +23,8 @@
 //! downloads the object into the Origin Private File System once,
 //! asynchronously, and thereafter `FileSystemSyncAccessHandle.read(buf, {at})`
 //! is a synchronous random read. That costs one full download per index,
-//! which was measured and accepted, and requires the reader to run
-//! in a Web Worker, since sync access handles are not available on the main
-//! thread. Both were acceptable, so the API needed no shape change.
+//! and requires the reader to run in a Web Worker, since sync access handles
+//! are not available on the main thread.
 //!
 //! ## Endianness
 //!
@@ -33,7 +32,7 @@
 //! path reinterprets an extent array as `&[Ext]`, which is native-endian. The
 //! two agree only on a little-endian machine, so `Blob::open` refuses a
 //! big-endian target explicitly rather than misreading a file there. Every
-//! browser is little-endian and so is every machine the suite has run on, so
+//! browser is little-endian, and so are the machines the engine runs on, so
 //! this costs nothing and is checked rather than assumed.
 
 // The door (scripts/door/clippy.toml, tests/data/door.txt): the mapped byte source and its advice.
@@ -142,9 +141,8 @@ pub trait Bytes {
     ///
     /// `None` is always a correct answer and means "copy it with `read_at`".
     /// A source that can answer this makes the whole read path zero-copy, and
-    /// that is not an optimisation detail -- `flatindex` exists to win on
-    /// exactly this axis, and a trait that forced a copy on the native path
-    /// would be a regression rather than a refactor.
+    /// that is not an optimisation detail -- `flatindex` is laid out to be read
+    /// where it lies, and a copy on the native path would undo that.
     fn slice_at(&self, off: u64, len: usize) -> Option<&[u8]> {
         let _ = (off, len);
         None

@@ -754,12 +754,11 @@ impl Seg {
             key0_len = first.len() as u32;
         }
         let last = last.into();
-        // Taken from the POLICY, not from the phase the store is in. The
-        // segment's advice follows the workload and `Db::advise` flips it;
-        // the companion is binary-searched in either phase, so a segment
-        // opened mid-scan -- by a seal or a merge, which pass
-        // `advice_random.get()` -- would otherwise get an unadvised index
-        // for the life of the store.
+        // Taken from the policy, not from the phase the store is in. The
+        // segment's advice follows the workload (`Reader::advise`); the
+        // companion is binary-searched in either phase, so a segment opened
+        // mid-scan -- by a seal or a merge, which pass `advice_random.get()` --
+        // would otherwise get an unadvised index for the life of the store.
         if advise_ord {
             ord.advise_random();
         }

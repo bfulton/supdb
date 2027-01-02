@@ -220,14 +220,15 @@ policy is refused (`ErrorKind::Unsupported`).
   one of those log files, the open is refused, with the directory as found.
 - A store's data blocks and key index are checksummed, the blocks unless the
   store is written or opened with `SegmentOptions::checksums` off. A damaged
-  block fails the first read that reaches it. A damaged key index fails the
-  open, or under a cipher or `KeyCheck::AtFirstRead` the first read that reaches
-  it; `KeyCheck::Never`, in the clear, leaves it unchecked. Each checksum is
-  verified once while the store is open, not each time the system reads a page
-  in again. So where the device later returns other bytes for a page it gave
-  whole before, with no error, a read may answer a wrong value or miss a key.
-  Under a cipher what is read from a segment is checked each time it is
-  decrypted.
+  block fails every read that reaches it, and under a cipher every read of the
+  store after the first. A damaged key index fails the open, or under a cipher
+  or `KeyCheck::AtFirstRead` the first read that reaches it and every read after
+  that one, of any key, until the store is opened again; `KeyCheck::Never`, in
+  the clear, leaves it unchecked. Each checksum is verified once while the store
+  is open, not each time the system reads a page in again. So where the device
+  later returns other bytes for a page it gave whole before, with no error, a
+  read may answer a wrong value or miss a key. Under a cipher what is read from
+  a segment is checked each time it is decrypted.
 - In a store in the clear, no file says which store it belongs to. A whole,
   undamaged file of another store, or of an older copy of the same one, put in
   place of a file of the same name is taken without an error wherever its range
@@ -411,11 +412,11 @@ code, and the text says what the store was doing and to which file:
 | `Io` | the system refused a step: a device error, a limit, a permission |
 | `Damaged` | the store's bytes fail a check |
 | `Exists`, `NoStore` | `create` over a store or another program's files, or `checkpoint` to a path that exists; `open` where there is no store |
-| `Locked` | the store is open elsewhere |
+| `Locked` | the store is open elsewhere, another program holds its directory locked, or another `checkpoint` is being made at the path |
 | `Refused` | the call was wrong: a key too long, a write out of place |
 | `Unsupported` | a format, an option out of its bounds or a combination of options this release does not take |
 | `WrongKey` | the key or the cipher does not fit the store |
-| `Kept` | an earlier failed sync or seal, answered until the store is reopened |
+| `Kept` | a failure the store keeps, such as a failed sync or seal: the answer of the call that meets it and of every commit, `sync`, `flush`, `settle` and `close` after it, until the store is reopened |
 | `Internal` | a fault of the library's own |
 
 A mistake in a call is never reported as damage.
@@ -446,13 +447,16 @@ answers is `Io`, with `raw_os_error()` 28 (`ENOSPC`), or `Kept`:
 - **A merge's output.** No commit fails, and the merge is made again later. A
   `flush`, `settle`, `checkpoint` or `close` that waits for it answers `Io`.
 
-A commit can also answer a failure that came before it: any other failure of
-the store's own thread, such as a damaged segment met by a merge, is answered
-once by the next commit, which commits nothing. Stage its batch again, but not
-under `Atomicity::Write`, where its writes stand and an `append` made again is a
+A commit can also answer a failure that came before it, and then it commits
+nothing. Any other failure of the store's own thread is answered once, by the
+next commit. In the clear a damaged segment that is due to be merged is answered
+by one commit after each seal that lands, for as long as that merge is due. The
+failure of a merge that no write made due, such as one the `open` began, is
+answered by no commit. Stage the refused batch again, but not under
+`Atomicity::Write`, where its writes stand and an `append` made again is a
 second value. A `close` that meets one goes on, commits what is staged, and
-answers it once every commit is durable. A second one, met by the same step of the close, ends it. Where it met
-several its answer tells of each.
+answers it once every commit is durable. A second one, met by the same step of
+the close, ends it. Where it met several its answer tells of each.
 
 ## Readers on other threads
 

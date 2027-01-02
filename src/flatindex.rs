@@ -20,9 +20,9 @@
 //!     extent: two loads and a shift where the extent was sixteen bytes of
 //!     file a record, and `Exts` carries either kind.
 //!
-//! Every offset and length below comes out of a file that a corruption
-//! experiment deliberately damages, so every one is checked against the bytes
-//! actually present, and one that does not fit them answers `None`.
+//! Every offset and length below comes out of a file, which may be damaged, so
+//! every one is checked against the bytes actually present, and one that does
+//! not fit them answers `None`.
 
 use crate::index::{Ext, Exts};
 
@@ -811,9 +811,8 @@ pub type ParsedRecord<'a> = (&'a [u8], Exts<'a>, &'a [u8], usize);
 /// other -- and leaves the extents and the tail to the reader that wants
 /// them, which is where a compact header its run contradicts is found:
 /// such a record has a key here and no values there, and a segment's
-/// checksum row refuses it at open before either. Decoded in full, a record's compact extent was rebuilt for every
-/// key a merge compared, twice a key with the values read after, and the
-/// buffered arm's scans over one level-0 piece ran at 0.6x.
+/// checksum row refuses it at open before either. Decoded in full, a record's compact extent would
+/// be rebuilt for every key a merge compares, and once more with the values read after.
 #[inline]
 pub fn record_key(buf: &[u8], off: usize) -> Option<&[u8]> {
     let klen = rd_u16(buf, off)? as usize;
@@ -1100,14 +1099,12 @@ fn key_need(buf: &[u8]) -> usize {
 /// A section as a reader holds it: the bytes whole, or a source asked for
 /// them by the piece.
 ///
-/// Every reader of this format was written over `&[u8]`, the section
-/// borrowed whole and addressed into, and that is still what a reader over
-/// a mapped file runs: the impl for `&[u8]` is the slice operations the
-/// functions below used to spell out, so their code over a slice is the
-/// code they were. `Pieces` is the other impl, for a source that makes
-/// bytes present when they are asked for (`Bytes::piecewise`): nothing of
-/// the section is touched but through one of these calls, each of which
-/// asks the source for the bytes it is about to read.
+/// A reader over a mapped file borrows the section whole and addresses into it:
+/// the impl for `&[u8]` is the slice's own operations. `Pieces` is the other
+/// impl, for a source that makes bytes present when they are asked for
+/// (`Bytes::piecewise`): nothing of the section is touched but through one of
+/// these calls, each of which asks the source for the bytes it is about to
+/// read.
 ///
 /// The record parsers are not generic and there is one of each
 /// (`parse_record`, `record_key`): a section by the piece hands them a
@@ -1754,9 +1751,8 @@ pub struct Plan {
     /// the slack and published with one store of its hash slot.
     ///
     /// Zero when no room for insertion was asked for, and then there is one
-    /// buffer and the layout is what it always was. Doubling costs 4 bytes per
-    /// key on an index that is about 57, and Supdb already loses the size
-    /// axis, so it is opt-in rather than always.
+    /// buffer. Doubling costs 4 bytes a key, so it is opt-in rather than
+    /// always.
     pub dir_cap: usize,
     /// Bytes of records.
     pub recs_len: usize,
@@ -3566,9 +3562,7 @@ impl FlatIndex {
     /// The extents and tail of the record at `rank`, handed to `f` rather
     /// than returned: a compact record's extent is rebuilt on this frame
     /// and lent, where `at_full` returns it by value through every layer
-    /// above. Returned, the rebuilt extent left the buffered arm's scans
-    /// over one level-0 piece at 0.88x of the same scans over full
-    /// records, with the instructions level.
+    /// above, which is slower over records that are compact.
     #[inline]
     pub fn with_record_at<'a, R, S: Sect<'a>>(
         &self,
@@ -3615,11 +3609,9 @@ impl FlatIndex {
     /// The record region and the directory, sliced once.
     ///
     /// A walk resolves rank after rank, and `at_full` re-slices both regions
-    /// and re-checks both bounds every time. Measured on a segment whose
-    /// records average 140 bytes, resolving a rank costs 9.6ns against the
-    /// 1.6ns a mapped stride walk of the same bytes takes, and the record
-    /// read is not most of it. A caller walking a range slices here once and
-    /// calls `at_full_in`; a caller resolving one rank keeps `at_full`.
+    /// and re-checks both bounds every time, which costs more than reading the
+    /// record. A caller walking a range slices here once and calls
+    /// `at_full_in`; a caller resolving one rank keeps `at_full`.
     pub fn regions<'a, S: Sect<'a>>(&self, sec: S) -> Option<(S, S)> {
         Some((
             sec.part(self.recs.0, self.recs.1)?,
@@ -5158,11 +5150,9 @@ pub fn block_table_len(blocks: usize) -> usize {
 
 /// Serialize the block table as a flat array.
 ///
-/// The varint encoding it replaces was five varints and a flag byte per block,
-/// decoded into a `Vec` on every reader open. Callgrind measured that decode at
-/// 34% of all instructions in a checkpoint-heavy workload: it is O(block
-/// count), block count grows with overwrite churn, and every open paid it
-/// again. Same treatment the key index already gets, for the same reason.
+/// An open borrows it as it lies and decodes nothing, as it does the key index:
+/// a decode would be paid by every open, at the number of blocks, which grows
+/// as keys are written over.
 ///
 /// The block table, followed by a fixed row of per-chunk checksums per block.
 ///

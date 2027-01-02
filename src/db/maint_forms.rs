@@ -610,15 +610,15 @@ impl Maint {
         !self.compacting.is_empty() || !self.sealing.is_empty()
     }
 
-    /// One turn of the second form's building (`Options::zpages`
-    /// `Always`), on this thread's loop: a finished build collected and
-    /// its form file installed, then the next build started, one at a time,
-    /// on a thread of its own at idle priority. Inside a settle of the
-    /// form (`MaintAsk::ZSettle`) every kind of build is due -- the first
-    /// of a partition that has none, the retry of one that failed once
-    /// its backoff has passed, the rebuild of a form file a check took out
-    /// of service; the loop's own turns build only for partitions with
-    /// none, and only under `Options::zpages_eager`.
+    /// One turn of the second form's building (`Options::zpages` `Always`), on
+    /// this thread's loop: a finished build collected and its form file
+    /// installed, then the next build started, one at a time, on a thread of
+    /// its own at the lowest best-effort I/O level. Inside a settle of the form
+    /// (`MaintAsk::ZSettle`) every kind of build is due -- the first of a
+    /// partition that has none, the retry of one that failed once its backoff
+    /// has passed, the rebuild of a form file a check took out of service; the
+    /// loop's own turns build only for partitions with none, and only under
+    /// `Options::zpages_eager`.
     pub(super) fn z_step(&mut self) {
         self.z_heads_look();
         self.z_refill_look();
@@ -3034,9 +3034,9 @@ impl Maint {
         b
     }
 
-    /// A sample job started: the live partitions sampled on a thread of
-    /// its own at idle priority, each through its live mapping, the
-    /// segments held by their `Arc`s for the job's length.
+    /// A sample job started: the live partitions sampled on a thread of its
+    /// own, each through its live mapping, the segments held by their `Arc`s
+    /// for the job's length.
     pub(super) fn z_sample_start(&mut self) {
         let segs: Vec<std::sync::Arc<Seg>> = {
             let _op = self.op();
@@ -6327,12 +6327,12 @@ impl Maint {
         fits
     }
 
-    /// `seg`'s form file read into the page cache on a thread of its
-    /// own at idle priority (`Options::zpages_warm`, `zfile::warm_file`),
-    /// once per process: the segment is marked before the thread starts,
-    /// so the next turn does not pick it again, and a merge that retires
-    /// the partition cancels the job as it cancels a build. Where the form
-    /// files cannot all stand in the page cache at once (`z_warm_fits`)
+    /// `seg`'s form file read into the page cache on a thread of its own at the
+    /// lowest best-effort I/O level (`Options::zpages_warm`,
+    /// `zfile::warm_file`), once per process: the segment is marked before the
+    /// thread starts, so the next turn does not pick it again, and a merge that
+    /// retires the partition cancels the job as it cancels a build. Where the
+    /// form files cannot all stand in the page cache at once (`z_warm_fits`)
     /// none is read: each would push out one read before it, and the reads
     /// running beside the warm would wait behind the whole of it.
     pub(super) fn z_warm(&mut self, seg: std::sync::Arc<Seg>, id: u64, end: u64) {

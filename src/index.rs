@@ -25,9 +25,9 @@ pub struct Ext {
     pub last: u32,
     /// How many records the run holds, with the top bit reserved as the
     /// tombstone flag (`Ext::TOMBSTONE`). Four more bytes per extent buy an
-    /// O(extents) count for variable-width values, which had been measured
-    /// at the cost of reading them, and the bit is what a delete
-    /// needs to say "nothing older than this extent is live".
+    /// O(extents) count for variable-width values, which would otherwise cost
+    /// what reading them does, and the bit is what a delete needs to say
+    /// "nothing older than this extent is live".
     pub count: u32,
 }
 
@@ -203,14 +203,9 @@ pub fn put_uvarint(out: &mut Vec<u8>, mut v: u64) {
 
 /// Read a varint, stopping at the end of the buffer rather than past it.
 ///
-/// This used to index `buf[*pos]` unconditionally and shift without bound. On
-/// a damaged or reused index section both are reachable: the corruption
-/// experiment drove it straight into "index out of bounds: the len is 13220
-/// but the index is 13220", which in an embedded library is the host
-/// application aborting.
 ///
-/// Truncated input now yields whatever was decoded so far, and `*pos` stops at
-/// the end. That alone is not sufficient -- a caller that then slices by the
+/// Truncated input yields whatever was decoded so far, and `*pos` stops at the
+/// end. That alone is not sufficient -- a caller that then slices by the
 /// decoded length can still run off the end -- so every caller validates the
 /// length it gets back against the bytes actually remaining.
 pub fn get_uvarint(buf: &[u8], pos: &mut usize) -> u64 {

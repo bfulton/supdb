@@ -294,7 +294,8 @@ export function httpRangeFetcher(url, init = {}, { versions = true } = {}) {
 }
 
 export class CachedBytes {
-  /// Open (or resume) a cache. `fetcher` is `(off, len) -> {bytes, total}`;
+  /// Open (or resume) a cache. `fetcher` is
+  /// `(off, len) -> {bytes, total, version}`, the version optional;
   /// `budgetBytes` is rounded down to whole pages, minimum one. The cache is
   /// the caller's to `close()`, as closing a reader over it does not: until
   /// then every other open of `name` in the origin throws `SupdbInUse`.

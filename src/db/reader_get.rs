@@ -2228,8 +2228,9 @@ impl Reader {
     ///
     /// Until it returns it keeps everything the store replaces meanwhile, and
     /// where the store closes meanwhile, what the close replaced stays until
-    /// this handle is dropped. An `f` that takes long is handed its values under
-    /// a snapshot (`snapshot`), whose reads keep no more than it does.
+    /// this handle is dropped. For an `f` that takes long, read through a handle
+    /// that holds a snapshot (`snapshot`): a read under one keeps no more than
+    /// the snapshot does.
     pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> crate::Result<u64> {
         let _entered = self.entered();
         self.read_all_in::<F, false>(key, f)

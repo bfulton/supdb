@@ -2698,7 +2698,9 @@ impl Reader {
     ///
     /// `ErrorKind::Refused`, with nothing written, for a key longer than
     /// [`MAX_KEY_LEN`] or a value longer than [`MAX_VALUE_LEN`], through a
-    /// handle that holds a snapshot, and once the store has closed or dropped.
+    /// handle that holds a snapshot, and once the store has closed or dropped;
+    /// and `ErrorKind::Io`, with nothing written, where the table is full
+    /// because the system refused it memory.
     ///
     /// Inside a read of this handle's -- its callback, or while a cursor of
     /// it stands -- the write goes to the store as it is and not as the

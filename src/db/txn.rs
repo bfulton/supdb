@@ -3,24 +3,23 @@
 use super::*;
 
 /// A transaction: appends, puts and deletes staged in memory and applied at
-/// `commit` as one WAL batch behind one commit frame and one barrier, so a
-/// crash leaves all of them or none of them (`Wal::replay`), and so does a
-/// commit that fails, a key or a value refused for its size included: it
-/// commits nothing and leaves nothing staged, what the writer had staged
-/// before `begin` included (`Db::commit`). Reads through it see the store
-/// as of `begin` plus its own staged writes, in order. Dropping it
-/// without `commit` is `abort`: nothing has reached the WAL or the memtable,
-/// so there is nothing to undo -- which is what staging buys, for one copy
-/// of each value, against an undo log over a hash table that may have grown
-/// under the transaction.
+/// `commit` as one batch, as durable as the store's `SyncPolicy` makes a
+/// commit, so a crash leaves all of them or none of them, and so does a commit
+/// that fails, a key or a value refused for its size included: it commits
+/// nothing and leaves nothing staged, what the writer had staged before `begin`
+/// included (`Db::commit`). Reads through it see the store as of `begin` plus
+/// its own staged writes, in order. Dropping it without `commit` is `abort`:
+/// nothing has reached the WAL or the memtable, so there is nothing to undo --
+/// which is what staging buys, for one copy of each value, against an undo log
+/// over a hash table that may have grown under the transaction.
 ///
 /// In a store that takes each write by itself (`Atomicity::Write`) `commit`
 /// applies the writes one by one: a read may see some of them, and a crash or a
 /// commit that fails may keep some (`Db::begin`). The transaction's own reads
 /// see what handles have written since `begin` there.
 ///
-/// The plain `append` + `commit` path stays for callers that do not need
-/// rollback; it is atomic too, by the same commit frame.
+/// In a store of batches (`Atomicity::Batch`) the plain `append` and `commit`
+/// are atomic too, and `Db::rollback` drops what is staged.
 pub struct Txn<'a> {
     pub(super) db: &'a mut Db,
     pub(super) ops: Vec<(Vec<u8>, Option<Vec<u8>>)>,

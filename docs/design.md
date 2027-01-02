@@ -33,7 +33,7 @@ disjoint ones.
  L0            pieces: key ranges may overlap ........ Bloom filter each,
                    |                                   then a hash probe
                    | merge (compaction), or
-                   | promotion (a rename) for ascending keys
+                   | promotion (a link) for ascending keys
                    v
  L1            partitions: disjoint key ranges ....... fence search picks one,
                    :                                   then a hash probe
@@ -54,7 +54,7 @@ It departs from a textbook LSM-tree in five ways, each known from elsewhere.
 |---|---|
 | **Segments are hash-indexed, and read where they lie.** A segment (an SSTable) carries a hash table over its keys, and small values inside its records, which are in key order for scans. A lookup is arithmetic on mapped bytes, and nothing is decoded at open. | RocksDB's [PlainTable](https://github.com/facebook/rocksdb/wiki/PlainTable-Format) |
 | **Two levels, the second read without a filter.** The memtable grows with the store in place of more levels. | the two-component [LSM-tree](https://doi.org/10.1007/s002360050048) (O'Neil et al., 1996); RocksDB's [optimize_filters_for_hits](https://github.com/facebook/rocksdb/blob/main/include/rocksdb/advanced_options.h) keeps no filter for the last level |
-| **Ascending keys are not rewritten.** A commit of small values above every key in the store is appended to a segment, which becomes a partition by rename. | RocksDB's trivial move and file ingestion, LMDB's `MDB_APPEND` |
+| **Ascending keys are not rewritten.** A commit of small values above every key in the store is appended to a segment, which becomes a partition by link. | RocksDB's trivial move and file ingestion, LMDB's `MDB_APPEND` |
 | **A partition can have a second layout.** The engine builds a compressed layout, or a plain array of values, beside a partition's own file, and switches back when it does not pay ([Forms](#forms)). | [fractured mirrors](https://www.vldb.org/conf/2002/S12P03.pdf) |
 | **The page cache is the buffer pool, and readers use epochs.** Files are read through `mmap` ([the objections](#reading-through-a-mapping)). A read pins an epoch and follows one pointer to an immutable version, with no lock and no reference count. | LMDB; [epoch-based reclamation](https://www.cl.cam.ac.uk/techreports/UCAM-CL-TR-579.html) (Fraser, 2004) |
 
@@ -183,11 +183,11 @@ touches no block. An absent key ends at an empty slot, so a partition needs no
 filter. The hash is keyed by a seed the segment carries, so keys cannot be
 chosen in advance to share a slot.
 
-The key section's checksums, which cover the values stored inline, are
-verified once: at open by default, or piece by piece at the first read that
-touches each (`Options::key_check`). A block's are verified by the first
-read of it through an open segment. Damage found by either is an error,
-never an absent key.
+In the clear the key section's checksums, which cover inline values, are
+verified once: at open by default, piece by piece by each one's first read, or
+never (`Options::key_check`). A block's are verified by the first read of it
+through an open segment. Damage found by either is an error, never an absent
+key.
 
 `Blob` reads this format over any byte source (`Bytes`). Over a mapping it
 borrows every byte. `SparseBlob` fetches only the ranges
@@ -224,8 +224,7 @@ pass `Options::frozen_bytes`, or, near the memory's limit, when merges have
 fallen far behind.
 
 The log is rotated by size, not by a seal. A log file is retired once a
-durable manifest covers every record in it, and kept to be written over as a
-later one.
+durable manifest covers every record in it, and one is kept for reuse.
 
 A **run of ordered ingest** is the path for keys that arrive above the store's
 greatest key with an inline value, while the live table is empty and nothing
@@ -257,8 +256,8 @@ in one array, so a key's partition is found in memory.
 A partition's range is due for a merge when `Options::l0_trigger` (4) pieces
 lie over it, or deletes of a quarter of its keys. A merge takes due
 ranges, up to 64 MiB of partitions at a time. A seal's landing starts one,
-a merge's the next while the store is scanned, or a range holds eight pieces
-or is due by its deletes. `flush` merges every range with a piece.
+a merge's the next under scans, out of core, or where a range holds eight pieces
+or is due by deletes. By default `flush` merges every range with a piece.
 
 Pieces may overlap, so a read considers each piece over its key, newest first.
 Each has a [blocked Bloom filter](https://doi.org/10.1007/978-3-540-72845-0_9)
@@ -267,10 +266,10 @@ without the key usually costs one cache line. A partition's own file has no
 filter: it would cost a miss of its own, and the fences have already said which
 file to read.
 
-Where pieces lie wholly above their partition's last key, they become
-partitions by rename. This is **promotion**. A piece holding a key whose
-last write is a delete is not promoted, since every record of a partition
-holds a value.
+Where disjoint pieces lie wholly above their partition's last key, they become
+partitions by link. This is **promotion**. A piece holding a key whose last
+write is a delete is not promoted, since every record of a partition holds a
+value.
 
 Emptied and small partitions are joined to their neighbours
 (`Maint::join_ranges`).
@@ -288,8 +287,8 @@ in one partition. The read finds the newest of these with a tombstone for
 the key, and hands over the values from there on in the order they were
 written.
 
-`count` answers without handing over a value, and `count_fixed`, for values of
-one width, by arithmetic on the records.
+`count` answers without handing over a value, and a segment's
+`Blob::count_fixed`, for values of one width, by arithmetic.
 
 A scan seeks to its first key in each source and merges them. Two structures
 make that cheap:
@@ -298,9 +297,9 @@ make that cheap:
   common prefix, so a seek is a binary search over words and reads a record
   only where two keys tie.
 - The **block cache** holds merged results, not disk blocks. For each stretch
-  of 64 partition records that a scan reads beneath unsealed writes, unless its
-  values are long, it keeps one merged copy for the next scan to walk. The
-  copies are kept current with each commit.
+  of 64 partition records that scans read beneath newer writes, unless its
+  values are long, it keeps the merged result for the next scan. By default a
+  background thread files later writes into it while scans come.
 
 ## Amplification
 
@@ -433,7 +432,7 @@ inputs, so a test feeds it a trace.
 
 | input | where it comes from |
 |---|---|
-| *M_p*, the memory for file pages | the cgroup's limit less the group's anonymous memory, or the machine's memory less the process's; each less a margin; or `Options::memory_budget`, less the store's own and a twentieth |
+| *M_p*, the memory for file pages | the lesser of the cgroup's limit less its anonymous memory and what the machine has available, less a margin; or `Options::memory_budget`, less the store's own and a twentieth |
 | `raw`, faults a read in the raw form | a model: two sets of pages, the partitions' hash tables and records, each read uniformly under an LRU cache of size *M_p* ([Che's approximation](https://doi.org/10.1109/JSAC.2002.801752)); zero while both fit |
 | `z`, faults a read in the compact form | a model: the share of the form's pages that does not fit in *M_p*, with the form's size taken from a sample of partitions |
 | faults and operations | counted by the handles' threads each 100 ms, only while `raw` says the store may not fit |
@@ -465,16 +464,16 @@ read must save to pay for its decode.
    the raw form is served as a trial, and kept unless the form would save 1.5
    times the break-even again.
 
-Two switches are at least a minute apart, and at least ten times the last
-build's length. Files are kept for a time after a switch back. A build may also
-start ahead, as partitions land, once the raw form's pages pass half of *M_p*
+Switches are held apart ten times the last build's length, between a minute and
+an hour. Files are kept for a time after a switch back. A build may also start
+ahead, as partitions land, once the raw form's pages pass half of *M_p*
 (`Options::zpages_land_pct`). Its files are not read until the form is bought,
 and since they are built, the predicted saving alone can buy it.
 
-A build writes the stride form in place of the compact one where keys and
-values qualify and the values alone fit in *M_p*. A partition is converted
-between the two once the time the other form would have saved exceeds the price
-of building it.
+Where the records qualify, a build writes the stride form if values and pieces
+fit *M_p*, or nearly, or the compact form is no smaller. A partition is
+converted between the two once the time the other form would have saved exceeds
+the price of building it.
 
 ## Threads and publishing
 
@@ -486,22 +485,21 @@ compare-and-swap.
 Memory is reclaimed by epochs. A reader pins before each operation, recording
 the epoch in its own slot. A publisher bumps the epoch, and frees what it
 replaced once no reader pinned before the bump reaches it. Neither waits for the
-other: a pin holds memory alone. Outside `Isolation::Dirty` and another call of
-their handle's, a snapshot's, a cursor's and a long scan's hold nothing published
-after them but a bounded part of the block cache, until that handle writes or
-changes its isolation. Only a cipher's cache waits for readers, before freeing
-plaintext it lent.
+other: a pin holds memory alone. Outside `Isolation::Dirty` and nested calls, a
+snapshot's, cursor's or long scan's pin holds nothing published after it but a
+bounded part of the block cache, until its handle writes or changes isolation.
+Only a cipher's cache waits for readers, before freeing plaintext it lent.
 
-The pin and the publisher's sweep are each a store and then a load of the other
-side's word, the store-buffering shape, ordered by sequentially consistent
-accesses. The code for the pins, the publish and a shared table's locks is
-model-checked with [loom](https://github.com/tokio-rs/loom)
-(`src/db/loom_models.rs`).
+The pin and the sweep each store, then load the other's word (store buffering):
+sequentially consistent accesses order them, or under `Atomicity::Write` the
+sweep's `membarrier`, where available. But for the `membarrier`, the pins, the
+publish and a shared table's locks are model-checked with
+[loom](https://github.com/tokio-rs/loom) (`src/db/loom_models.rs`).
 
-Beside the caller's writer, a store has a thread for each seal and merge in
-flight, one that installs their output and syncs its manifest, one
-that keeps the block cache current, and others that build and sample forms and
-check segments at an open. Under a cipher one more evicts plaintext.
+Beside the caller's writer, a store has a thread for each seal, merge and large
+file being written, one that installs their output and syncs its manifest, one
+that keeps the block cache, one that frees memory, and others that build forms
+or serve an open. Under a cipher one more evicts plaintext.
 
 The writer lends the block cache's upkeep: one atomic word says who holds it,
 and the writer takes no lock that thread holds. Its forms go to handles that
@@ -557,14 +555,14 @@ same](rust.md#damage).
 ## Memory
 
 Segments are read through mappings, so their bytes are the kernel's page
-cache, taken back under pressure. The process holds the tables, two pools of freed blocks of at most 64 MiB each, a sorted
-view of the tables for scans, the block cache (merged
-results of scans, no [disk blocks](glossary.md#the-standard-terms)), the filters,
-and what seals and merges have in flight. Frozen tables have a budget
-(`Options::frozen_bytes`), the writer's block cache another, and the callers'
-handles at most twice that (`Options::scan_cache_bytes`). Each starts from an
-eighth of memory, and the block cache grows into what the store's files leave
-free.
+cache, taken back under pressure. The process holds the tables, a sorted view of
+them, two pools of freed blocks of at most 64 MiB each, the block cache (merged
+results of scans, no [disk blocks](glossary.md#the-standard-terms)), the
+filters, each handle's decoded groups, a held log, and what seals and merges
+have in flight. Frozen tables have a budget (`Options::frozen_bytes`), the
+writer's block cache another, and the callers' handles at most twice that
+(`Options::scan_cache_bytes`). Each starts from an eighth of memory, and the
+block cache grows into what the store's files leave free.
 
 ### Reading through a mapping
 

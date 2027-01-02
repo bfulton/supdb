@@ -157,9 +157,9 @@ neither a handle nor the writer has written lately.
   0.87x to 1.12x. `pair.sh supdb-heldnoframes supdb-heldnoshare SIZE --passes
   $ROW,lag,recover,mixes-threaded --reps 4` at ten, a hundred and three hundred
   thousand keys, at `2c0a1b1`.
-- The table is populated when it is installed, which takes A 569-576 page faults
-  against 1,342-1,349 at three hundred thousand keys. `bench run --scale quick
-  --top SIZE --bottom SIZE --reps 5 --arms
+- A table installed for a handle's writes is populated then, which takes A
+  569-576 page faults against 1,342-1,349 at three hundred thousand keys. `bench
+  run --scale quick --top SIZE --bottom SIZE --reps 5 --arms
   supdb-heldnoframes,supdb-heldnopopulate,faster --out DIR` under
   `SUPDB_THREADED_COUNTERS=1`, at `2c0a1b1`.
 - A replaced range is used again by epoch, which reads the scrambled A on three
@@ -200,14 +200,14 @@ three million every pass reads 1.13-1.80x and the bursts 1.05-1.11x.
 
 ### The merge chain runs through a burst's writes
 
-A merge's landing plans the next (`Options::merge_chains`), through a burst's
-writes too (`Options::merge_chains_writes`), so a full rewrite leaves few pieces
-for the pass after it: 33-36 against 104. In one sitting of each command that
-pass reads 3.12x and the burst pays 0.74x; over the row's whole order (`$ROW,lag`)
-they read 2.95x and 0.68x; and undivided (`--ops-div 1`) the pass reads 1.47x,
-the burst 0.73x, and the sweep's weighted sum is level.
-`bench ab --arms supdb,supdb-chainwrites --size 10000000 --bound 1342177280
---passes load,lag --ops-div 10 --reps 2`, at `05008c0`.
+Out of core a merge's landing plans the next (`Options::merge_chains`) through a
+burst's writes too (`Options::merge_chains_writes`), so a full rewrite leaves
+few pieces for the pass after it: 33-36 against 104. In one sitting of each
+command that pass reads 3.12x and the burst pays 0.74x; over the row's whole
+order (`$ROW,lag`) they read 2.95x and 0.68x; and undivided (`--ops-div 1`) the
+pass reads 1.47x, the burst 0.73x, and the sweep's weighted sum is level. `bench
+ab --arms supdb,supdb-chainwrites --size 10000000 --bound 1342177280 --passes
+load,lag --ops-div 10 --reps 2`, at `05008c0`.
 
 ### A third merge in quiet stretches
 
@@ -309,7 +309,7 @@ fixed-size records (`Options::copy_packed`), a fifth smaller than three buffers.
   `bench/scripts/pair.sh supdb-ingestcopypacked supdb-ingest 300000 --passes
   load,lag --reps 10`, the same of `supdb-copypacked supdb`, and at 10000 and
   30000 with `--reps 8`, at `eb589ec`.
-- The other mixes are level, 0.97-1.00x. `bench/scripts/pair.sh supdb-ingest
+- A, C and F are level, 0.97-1.00x. `bench/scripts/pair.sh supdb-ingest
   supdb-ingestcopythree 30000 --passes load,mixes --reps 24`, at `001781d`.
 
 ### A settle's conversion leaves the fill its walk
@@ -323,12 +323,13 @@ rungs above with `--reps 12`, `16` and `8`, at `3b419ea9`.
 
 ### The snapshot built at the scan, not kept at the commits
 
-The first scan after a burst sorts the burst's unsealed keys. A snapshot kept
-current at the commits would hold memory the bound gives the page cache. Kept
-so, the pass after the full rewrite reads 0.82x and 0.84x under 1 GiB and 0.62x
-and 0.44x under 1.25 GiB, with 70-80 MB more anonymous memory.
-`bench/scripts/pair.sh supdb-snapkept supdb 10000000 --bound 1073741824 --reps 3
---ops-div 10 --passes load,lag`, and under 1342177280, at `8876f01`.
+Where the store has given its block cache's forms up (*Scan forms given up where
+blocks are not reused*), the first scan after a burst sorts the burst's unsealed
+keys. A snapshot kept current at the commits would hold memory the bound gives
+the page cache. Kept so, the pass after the full rewrite reads 0.82x and 0.84x
+under 1 GiB and 0.62x and 0.44x under 1.25 GiB, with 70-80 MB more anonymous
+memory. `bench/scripts/pair.sh supdb-snapkept supdb 10000000 --bound 1073741824
+--reps 3 --ops-div 10 --passes load,lag`, and under 1342177280, at `8876f01`.
 
 ### The builder ahead, started by the scans it serves
 
@@ -399,10 +400,11 @@ started in, and below an eighth it gives its forms up and scans by a merge
   scrambled E pays 0.89-1.01x over five sittings. `bench ab --arms
   supdb,supdb-formson --size 10000000 --bound 1342177280 --passes load,lag
   --ops-div 10 --reps 2`, and `$ROW,lag` at `--reps 3`, at `d422a8a`.
-- A run of 512 writes with no scan takes them back as well
-  (`Options::scan_forms_off_stale_writes`); kept through it, E builds 14,500
-  forms of its own. `bench ab --arms supdb,supdb-formsoffkept --size 10000000
-  --bound 1342177280 --passes $ROW --ops-div 10 --reps 1`, at `3ff359e`.
+- A run of 512 writes in commits of under 256 each, with no scan between, takes
+  them back as well (`Options::scan_forms_off_stale_writes`); left off through
+  it, E's scans build 14,500 forms themselves. `bench ab --arms
+  supdb,supdb-formsoffkept --size 10000000 --bound 1342177280 --passes $ROW
+  --ops-div 10 --reps 1`, at `3ff359e`.
 
 ### The fill gives the upkeep back
 
@@ -451,8 +453,8 @@ every one in memory to the decode.
 
 ### Form files built as partitions land
 
-Under `ZPages::Always`, which is not the default, an idle-priority thread builds
-a partition's form file as it lands (`Options::zpages_eager`), so the sync that
+Under `ZPages::Always`, which is not the default, a background thread builds a
+partition's form file as it lands (`Options::zpages_eager`), so the sync that
 ends a load does not: the ordered load reads 1.2-1.3x, its sync about 0.5 s
 against 1.6. The shuffled load is level, with 4-8 builds of 25 thrown away.
 `pair.sh supdb-nocachezpagessettle supdb-nocachezpages 3000000 --reps 6 --passes
@@ -460,8 +462,8 @@ load --ops-div 10`, at `18c3a30`.
 
 ### The handle's memo of decoded groups
 
-Each reader handle keeps 8 MiB of decoded groups (`Options::zpages_memo`). A
-group enters it at its second touch; a first touch decodes only as far as the
+Each reader handle keeps up to 8 MiB of decoded groups (`Options::zpages_memo`).
+A group enters it at its second touch; a first touch decodes only as far as the
 read goes (`Options::zpages_point_part`), and a handle remembers where its keys
 lay (`Options::zpages_point_keys`).
 
@@ -492,9 +494,10 @@ across unsealed keys through one cursor (`ZCursor::walk_until`).
   rank. `pair.sh supdb-nocachezpages supdb-nocachezpagesrankwalk 3000000 --reps 6
   --passes load,scan,mixes --ops-div 10`, and the first command's bound and
   passes, at `18c3a30`.
-- Asking for a walk's pages ahead (`Options::zpages_scan_prefetch`) stays off: it
-  reads the first scan pass 1.2x and the warm ones 0.94-0.98x. The first command
-  with `supdb-nocachezpagesprefetch`, at `18c3a30`.
+- Asking at every walk for its pages ahead (`Options::zpages_scan_prefetch`)
+  stays off: it reads the first scan pass 1.2x and the warm ones 0.94-0.98x. A
+  handle asks by itself while its scans fault. The first command with
+  `supdb-nocachezpagesprefetch`, at `18c3a30`.
 
 ### The block cache reads through the form
 
@@ -606,7 +609,7 @@ They are [LZ4](https://github.com/lz4/lz4) by the engine's own coder
 A form file is coded in blocks, or by record with its values left raw where the
 model says those fault nothing within the fill share of the budget
 (`zselect::choose_coding`, `FORM_FILL` 85%). It names its own coding, and the
-controller does not change a file it serves.
+controller does not recode a file it serves.
 
 - Chosen at the whole budget, one pass of four builds 29 raw files that do not
   fit, and C takes 8.8 s against 3.2-3.4. `bench ab --arms supdb,supdb-mergeahead
@@ -625,9 +628,9 @@ controller does not change a file it serves.
 
 Once a form serves a partition its raw file and ordered index are dropped from
 the page cache (`Options::zpages_drop_raw`), and the index again a second later
-(`Options::zpages_drop_again`), since it is written unsynced and a dirty page
-does not go. A drop that finds pages still dirty by the kernel's count is owed
-again, six times at most.
+(`Options::zpages_drop_again`), for the pages the first drop left, under
+writeback or held by another. A drop that finds pages still dirty by the
+kernel's count is owed again, six times at most.
 
 - The drop frees 123 MiB beside a form of 373, and reads the read pass
   1.07-1.10x. `pair.sh supdb-cache64tofitzpages A 5000000 --reps 5 --bound
@@ -720,9 +723,10 @@ fill share it moves four to six partitions under 1.25 GiB and none under 1 GiB
 
 ### Bursts lent to the upkeep thread under the held log
 
-Under the held log a burst's batches go to the upkeep thread, and the first scan
-after files what the thread had not (`Options::held_bursts_lend`). A buffered
-commit made near reads files its own (`Options::upkeep_inline_bursts`).
+Under `SyncPolicy::Explicit` and `SyncPolicy::Unlogged` a burst's batches go to
+the upkeep thread, and the first scan after files what the thread had not
+(`Options::held_bursts_lend`). A buffered commit made near reads files its own
+(`Options::upkeep_inline_bursts`).
 
 - Lent, a burst at three hundred thousand keys takes 100 ms and the pass after it
   84; filed by the commits, 297 and 9.4. `bench ab --arms
@@ -740,13 +744,13 @@ commit made near reads files its own (`Options::upkeep_inline_bursts`).
 ### The pass after a lent burst
 
 The upkeep work has one holder at a time, so nothing else files writes while a
-scan holds it, and the scan files only the keys it walks. A pass of random scans
-walks 1-1/e of the keys (0.632), and it filed that share of what the burst had
-left: 0.630 at three hundred thousand keys.
-`LAG_TRAIL=1 LAG_PCTS=0,100 bench/target/release/examples/lag_only
-supdb-heldnoframes SIZE 4`, at `c57cda5`. Given a tenth of a second first, the
-pass is level with a filed store's, 6.0-9.3 ms against 7.2-9.6 (`LAG_WAIT_MS=W`
-before the same command).
+scan holds it, and the first scan files all that the thread left. Filing only
+what the scans walk would still be most of that: a pass of random scans walks
+1-1/e of the keys (0.632), and at three hundred thousand keys 0.630 of the
+writes left were to those. `LAG_TRAIL=1 LAG_PCTS=0,100
+bench/target/release/examples/lag_only supdb-heldnoframes SIZE 4`, at `c57cda5`.
+Given a tenth of a second first, the pass is level with a filed store's, 6.0-9.3
+ms against 7.2-9.6 (`LAG_WAIT_MS=W` before the same command).
 
 ### A syncing commit paced in core
 
@@ -940,11 +944,10 @@ today's `python3 scripts/groupmem.py`, whose head has the steps.
 
 The segment work asks once a second whether the partitions' raw bytes exceed the
 budget, and fits the forms only where they do (`Options::forms_fit_when_short`).
-The trim thread starts at the first look that finds it short.
-At ten million keys under 1.25 GiB E reads 1.11x and 1.31x and the point mixes do
-not resolve.
-`bench ab --arms supdb,supdb-fitshort --size 10000000 --bound 1342177280 --passes
-load,mixes --ops-div 1 --reps 2`, at `6658da4`.
+A look that finds it short starts the trim thread, where nothing has before. At
+ten million keys under 1.25 GiB E reads 1.11x and 1.31x and the point mixes do
+not resolve. `bench ab --arms supdb,supdb-fitshort --size 10000000 --bound
+1342177280 --passes load,mixes --ops-div 1 --reps 2`, at `6658da4`.
 
 ### A store loaded beside scans in a container
 
@@ -1053,13 +1056,15 @@ up once the two come to what making every copy again would take
 Means. Scans are slow where each reads three pages or more from the device. The
 bursts of one and ten percent before the rewrite, and the scans after them, are
 level. `bench ab --arms supdb,supdb --size 3000000 --keys ids --bound 1073741824
---ops-div 10 --reps 1 --passes lag`, without `--keys ids` for the consecutive
-numbers, at `9b51af65`, the two by turns in one program
+--ops-div 10 --reps 1 --passes lag`, two equal stores a run, without `--keys
+ids` for the consecutive numbers, at `9b51af65`, by turns with the same program
+made to leave the landings' waits uncounted
 (`handover/look/look3.patch`, `look.sh`, at `28e3aca5`): on six machines for
 random ids under 1 GiB, on two for consecutive numbers there, and on one under
-1.25. At ten million keys, five runs of each, the copies go as the rewrite
-begins, by the writer's lead (*The upkeep pass gives up its forms when asked*),
-counted or not, and the two are level.
+1.25. At ten million keys (`--size 10000000`, five runs of each for both kinds
+of key under both limits), the copies go as the rewrite begins, by the writer's
+lead (*The upkeep pass gives up its forms when asked*), counted or not, and the
+two are level.
 
 ### Heads held in memory for partitions left raw
 
@@ -1077,9 +1082,11 @@ files pass the fill share of the budget.
 
 ### Files asked back for the scans
 
-Out of core, scans that come back after a quiet second have the form files under
-nine tenths resident asked for whole on a thread of their own, once no merge is
-in flight, and the raw files within the group's room.
+Out of core, scans that come back after a quarter of a second without one have
+the form files under nine tenths resident asked for whole, those that fit, on a
+thread of their own, once no merge is in flight. The raw files are asked for
+within the group's room, at a `settle` and where the block cache gives up its
+blocks.
 
 - Of the 11,939 major faults of a pass, 11,600 are in the form files (`perf record
   -e major-faults -c 1 -g -d` between the pass's marks, at `52b488c`). Asked back,
@@ -1199,20 +1206,23 @@ and `5`, at `6ad03f8a6`.
 its record, and the processor begins the next get's first miss while the last
 one's second is on its way, where all that lies between fits its window. Over
 several partitions it does not: some 510 instructions lie between, and each get
-waits for the one before. A get that follows another at once takes 383 and 406 ns
-at a million keys, and 440 and 451 at three million (`cold_curve
-supdb-heldnoframes,faster SIZE 256 100`, its last bucket, at `61e1152a8`).
+waits for the one before. A get that follows another at once takes Supdb 383 and
+406 ns at a million keys, in two sittings, and 440 and 451 at three million
+(`cold_curve supdb-heldnoframes,faster SIZE 256 100`, the first arm's last
+bucket, at `61e1152a8`).
 
 A read that found its partition in fewer instructions and asked for the slot as
 soon as the key's word there was known took three tenths less at a million keys
-here, and 5 to 30% less at three million, at `7456ffed6` against `7a941a424`. It
-is not the store's: the suite read no better for it, and on AMD's processors
-other reads were slower. On an EPYC 9V74 a get at a hundred thousand keys was by
-1 to 4% and one of an absent key at three hundred thousand by 2 to 13% (`PERF_BASE=15b5e3a39 sh bench/scripts/duet.sh all supdb:read:100000
-supdb-settle:read-absent:300000`, at `d1f52ccc8`). Kept from the stores of one to
-three partitions, it still cost an absent key at a million 4 to 10% on a 9V74 and
-a 7763 (`.github/look/topask.patch`, `supdb:read-absent:1000000`, at
-`d33ef7df4`).
+here, and 5 to 30% less at three million (the same command, at `7456ffed6`
+against `7a941a424`). It is not the store's: the suite read no better for it,
+and on AMD's processors other reads were slower. On an EPYC 9V74 a get at a
+hundred thousand keys was slower by 1 to 4%, and one of an absent key at three
+hundred thousand by 2 to 13% (`PERF_BASE=15b5e3a39 sh bench/scripts/duet.sh all
+supdb:read:100000 supdb-settle:read-absent:300000`, at `d1f52ccc8`). Kept from
+the stores of one to three partitions, it still cost an absent key at a million
+4 to 10% on a 9V74 and a 7763 (`PERF_BASE=15b5e3a39 sh bench/scripts/duet.sh all
+supdb:read-absent:1000000`, at `d33ef7df4` with `.github/look/topask.patch` laid
+in).
 
 The suite's pass writes a key out before each get, which is past the window
 again, and follows the mixes, which leave a live table and pieces over the

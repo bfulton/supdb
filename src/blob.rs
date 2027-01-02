@@ -1084,13 +1084,12 @@ pub struct BlobOptions {
     /// held by the piece, every piece at the open, each asked for on its
     /// own, except over a source that says it has checked every byte it
     /// lends (`Bytes::authenticated`), where the row is not read; a sparse
-    /// reader verifies each piece as it is first used. On by default for
-    /// the same reason.
+    /// reader verifies each piece as it is first used. On by default.
     pub verify_index: bool,
     /// Sparse reader only: fetch the whole directory in the open wave and
-    /// answer every directory slice from memory, so a lookup after open is
-    /// one dependent read -- the records -- instead of two. Costs the
-    /// directory (four bytes a key) at open; off by default.
+    /// answer every directory slice from memory, so a range of the dictionary
+    /// after open is one dependent read -- the records -- instead of two. Costs
+    /// the directory (four bytes a key) at open; off by default.
     pub resident_directory: bool,
 }
 
@@ -2146,7 +2145,7 @@ impl<B: Bytes> Blob<B> {
     /// mapping behind it. It does not make a fault cheaper; it stops the
     /// kernel fetching pages around one a point read will never touch, which
     /// is worth a great deal to a random read out of core and costs an
-    /// ordered scan the readahead it wanted; both are measured.
+    /// ordered scan the readahead it wanted.
     pub fn advise_random(&self) {
         self.src.advise_random();
         #[cfg(debug_assertions)]
@@ -3754,13 +3753,12 @@ impl<B: Bytes> Blob<B> {
 
     /// How many values two keys' ascending fixed-width runs have in common:
     /// a two-pointer walk over the runs where they lie, comparing `width`
-    /// bytes at a time and copying nothing: the kernel an earlier comparison
-    /// found missing. That walk is for lists of fixed runs of `width` that
-    /// ascend as bytes, as postings do -- integers in big-endian order --
-    /// over a source that lends its bytes. Any other lists are decoded, and
-    /// sorted where they do not ascend, so the answer is right either way and
-    /// only the speed differs: of a value a list holds several times, as many
-    /// are in common as the list with the fewer holds.
+    /// bytes at a time and copying nothing. That walk is for lists of fixed
+    /// runs of `width` that ascend as bytes, as postings do -- integers in
+    /// big-endian order -- over a source that lends its bytes. Any other lists
+    /// are decoded, and sorted where they do not ascend, so the answer is right
+    /// either way and only the speed differs: of a value a list holds several
+    /// times, as many are in common as the list with the fewer holds.
     pub fn intersect_fixed(&self, a: &[u8], b: &[u8], width: usize) -> crate::Result<u64> {
         let both = self.with_key(a, &mut |ea, ta| {
             let n = self.with_key(b, &mut |eb, tb| {
@@ -3898,10 +3896,6 @@ impl<B: Bytes> Blob<B> {
     /// How many values a key has. O(extents): every extent carries its
     /// record count (`Ext::count`), so nothing in a block is touched.
     ///
-    /// It was not always so. The walk this used to be measured at
-    /// 2,493 ns against 2,516 to read every value: skipping a payload
-    /// does not skip the cache lines it sits in. The count moved into the
-    /// extent record with format v5, for four bytes an extent.
     pub fn count(&self, key: &[u8]) -> crate::Result<u64> {
         let n = self.with_key(key, &mut |exts, _| Ok(values_in(exts)))?;
         Ok(n.unwrap_or(0))
@@ -3976,10 +3970,8 @@ impl<B: Bytes> Blob<B> {
     /// scanning the day", this is the better input anyway: it is how much
     /// work a `read_all` would be.
     ///
-    /// It is not the sum of the value lengths. Each value costs its varint
-    /// prefix too, and conflating the two is how `value_bytes` was wrong in
-    /// the first version of this file -- one value of three bytes measured
-    /// four. `tests/blob.rs` caught it.
+    /// It is the sum of the value lengths for fixed runs alone: in a prefixed
+    /// run each value costs its varint prefix too.
     ///
     /// Zero for a key that is not there, and for one whose record does not
     /// read, which `count` and `read_all` answer as damage.
@@ -4120,9 +4112,8 @@ impl<B: Bytes> Blob<B> {
     /// This is the one thing the reader knows and the kernel cannot: where
     /// the span ends. Readahead has to infer it and, over a bounded span,
     /// infers wrong in the expensive direction -- it reads past the end into
-    /// data the scan never touches. A probe over contiguous spans of 256 KiB
-    /// to 8 MiB measured the kernel fetching three to five bytes for every
-    /// byte read, where an explicit range fetches one.
+    /// data the scan never touches, where an explicit range fetches the span
+    /// and no more.
     ///
     /// The ranges are the plan `plan_exts` already builds for the browser's
     /// ranged reads, so this asks for exactly the chunks the extents span and

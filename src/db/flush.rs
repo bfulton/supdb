@@ -119,25 +119,26 @@ fn cut_ranges<'a>(
 }
 
 impl Db {
-    /// Freeze the memtable and hand the frozen table to a thread that
-    /// writes it as one immutable segment in today's store format: its
-    /// index and then the segment renamed into place (the name carrying
-    /// the covered end-sequence) and synced, and the segment work told,
-    /// which lands it in two phases. Readable: it publishes the segment to
-    /// readers and retires the frozen table. Durable: it writes the
+    /// Commit what is staged as `commit` does, then freeze the memtable and
+    /// hand the frozen table to a thread that writes it in today's store format
+    /// as one immutable segment, or as one for each partition its keys touch:
+    /// renamed into place (the name carrying the covered end-sequence) and
+    /// synced, its ordered index beside it or a moment later, and the segment
+    /// work told, which lands it in two phases. Readable: it publishes the
+    /// segment to readers and retires the frozen table. Durable: it writes the
     /// manifest, syncs the directory, and retires the log files it covers.
     /// Readers have the frozen table until the segment's sync has returned
-    /// `Ok`, and for good where it fails: a reader is given bytes from
-    /// memory, or from a file whose sync has returned `Ok`, since the
-    /// kernel drops the pages of a write it could not make. The WAL holds
-    /// the writes until the manifest names the segment; a crash before
-    /// that leaves a segment the manifest does not name, swept at open,
-    /// and a WAL that replays it. Commits continue into the log while it
-    /// runs. A trigger with `FROZEN_CAP` tables frozen waits for room,
-    /// which the oldest seal's readable landing makes (`land_seal`, the
-    /// writer's backpressure); a table a `sync` handed without a freeze
-    /// (`hand_tail`) is a seal in flight beside them, holding no place in
-    /// the list, and the seals land in the order they were handed.
+    /// `Ok`, and for good where it fails: a reader is given bytes from memory,
+    /// or from a file whose sync has returned `Ok`, since the kernel drops the
+    /// pages of a write it could not make. Until the manifest names the segment
+    /// the writes are as durable as their commits made them (`SyncPolicy`): a
+    /// crash before that leaves a segment the manifest does not name, swept at
+    /// open, and the open replays what the log holds of them. Commits continue
+    /// into the log while it runs. A trigger with `FROZEN_CAP` tables frozen
+    /// waits for room, which the oldest seal's readable landing makes
+    /// (`land_seal`, the writer's backpressure); a table a `sync` handed
+    /// without a freeze (`hand_tail`) is a seal in flight beside them, holding
+    /// no place in the list, and the seals land in the order they were handed.
     pub fn seal(&mut self) -> crate::Result<()> {
         self.seal_live(false).map_err(crate::Error::from)
     }
@@ -1512,24 +1513,27 @@ impl Db {
     /// stands still after it holds none of their dead values. Nothing else is
     /// started (a
     /// joined seal may still trigger a merge when compaction is on and the
-    /// level-0 count says so), and what is in memory is not sealed. For an
-    /// experiment that wants a store in a known shape before it measures.
+    /// level-0 count says so), and what is in memory is not sealed. For a
+    /// caller that wants the store's work done before it goes on, ahead of a
+    /// run of reads say.
     ///
     /// An `Ok` leaves no range due by its deletes and no merge put off but
     /// a join of small partitions or a fold of empty ones, which are
     /// optional and answered to none (`Stats::merges_put_off`). As long as
-    /// another is and cannot be merged, for a full disk or a damaged
-    /// segment, every settle tries it and answers why, and reads, commits
-    /// and flushes elsewhere go on.
+    /// another is and cannot be merged, every settle answers why. What a full
+    /// disk refused it tries again, and reads, commits and flushes elsewhere go
+    /// on. A merge over a damaged segment it does not try again, and `KeyCheck`
+    /// says what goes on.
     ///
     /// An `Ok` is past the letting go of what was replaced before the call
     /// and nothing can reach: its files closed and unmapped, their blocks
     /// the filesystem's again. What a reader, a snapshot or a cursor holds
     /// is not waited for.
     ///
-    /// A failure the store keeps (`SyncPolicy`, `Db::lost`) is the answer
-    /// of the settle that meets it and of every settle after it until the
-    /// store is reopened, which waits for nothing.
+    /// A failure the store keeps (`SyncPolicy`,
+    /// [`ErrorKind::Kept`](crate::ErrorKind::Kept)) is the answer of the settle
+    /// that meets it and of every settle after it until the store is reopened,
+    /// which waits for nothing.
     pub fn settle(&mut self) -> crate::Result<()> {
         self.settle_work()?;
         self.shared.let_go(self.r.pin_slot);
@@ -1590,10 +1594,9 @@ impl Db {
     /// the log synced, and an open ordered run's commits written and its
     /// file synced, whichever table is live; the memtable left where it
     /// is. What a caller wants when it has stopped writing for now and will
-    /// read the tail out of memory; `flush` is the other answer, and the
-    /// difference was priced at 11% of a canonical load window. Under
-    /// `SyncPolicy::Unlogged`, where no log holds a commit, this is a
-    /// `flush`.
+    /// read the tail out of memory; `flush`, which writes it into segments, is
+    /// the other answer. Under `SyncPolicy::Unlogged`, where no log holds a
+    /// commit, this is a `flush`.
     ///
     /// An `Ok` is durability for every commit before it, and for whatever
     /// the open replayed from the log: the commits of an ordered run in the
@@ -1601,18 +1604,18 @@ impl Db {
     /// run's file is synced under its temp name, which the open recovers
     /// from until a manifest names the segment (`SyncPolicy`).
     ///
-    /// A failure the store keeps (`SyncPolicy`, `Db::lost`) -- a failed
-    /// sync of the log or of an ordered run's file, a seal that fails at
-    /// any step, a manifest slot's failed write or fdatasync, any other
-    /// failed sync or barrier of the store's files -- is this `sync`'s
-    /// answer, and every `sync`'s after it until the store is reopened,
-    /// whatever the log holds, once a write refused before it has been told
-    /// of: it promises nothing then. A failed fsync of
-    /// the store's directory that the writer's own handle on it hears at
-    /// the `sync`'s barrier, before any other party keeps it, has the
-    /// names the barrier is for guarded as after a failed barrier of the
-    /// writer's own: `Ok` once the guards are durable, the kept failure
-    /// where they cannot be made.
+    /// A failure the store keeps (`SyncPolicy`,
+    /// [`ErrorKind::Kept`](crate::ErrorKind::Kept)) -- a failed sync of the log
+    /// or of an ordered run's file, a seal that fails at any step, a manifest
+    /// slot's failed write or fdatasync, any other failed sync or barrier of
+    /// the store's files -- is this `sync`'s answer, and every `sync`'s after
+    /// it until the store is reopened, whatever the log holds, once a write
+    /// refused before it has been told of: it promises nothing then. A failed
+    /// fsync of the store's directory that the writer's own handle on it hears
+    /// at the `sync`'s barrier, before any other party keeps it, has the names
+    /// the barrier is for guarded as after a failed barrier of the writer's
+    /// own: `Ok` once the guards are durable, the kept failure where they
+    /// cannot be made.
     ///
     /// An `Err` does not say whether the staged batch was committed before it
     /// or dropped. A caller that must know calls `commit` before this: an
@@ -1873,14 +1876,14 @@ impl Db {
     /// want of room is made again, and told to no call but a `settle` or a
     /// `close` that waits for it (`Stats::merges_put_off` counts it).
     ///
-    /// A failure the store keeps (`SyncPolicy`, `Db::lost`) -- a failed
-    /// sync of the log or of an ordered run's file, a seal that fails to
-    /// make its segments durable, the presync of a run's records among its
-    /// steps, a manifest slot's failed write or fdatasync, any other failed
-    /// sync or barrier of the store's files -- is the answer of the flush
-    /// that meets it and of every flush after it until the store is
-    /// reopened, which seals nothing, once a write refused before it has been
-    /// told of.
+    /// A failure the store keeps (`SyncPolicy`,
+    /// [`ErrorKind::Kept`](crate::ErrorKind::Kept)) -- a failed sync of the log
+    /// or of an ordered run's file, a seal that fails to make its segments
+    /// durable, the presync of a run's records among its steps, a manifest
+    /// slot's failed write or fdatasync, any other failed sync or barrier of
+    /// the store's files -- is the answer of the flush that meets it and of
+    /// every flush after it until the store is reopened, which seals nothing,
+    /// once a write refused before it has been told of.
     ///
     /// A copy of the store's directory as it stood at one instant after the
     /// flush -- a snapshot of the volume -- opens with every commit, from

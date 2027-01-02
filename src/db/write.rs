@@ -87,8 +87,9 @@ impl Drop for TakenBack {
 }
 
 impl Db {
-    /// Buffered until `commit`; visible to this handle's reads immediately,
-    /// so the writer reads its own writes.
+    /// Staged until the next `commit`, and read by this `Db` at once, so the
+    /// writer reads its own writes. Under [`Atomicity::Write`] nothing is
+    /// staged, and every handle reads it from when this returns.
     ///
     /// A key longer than [`MAX_KEY_LEN`] bytes or a value longer than
     /// [`MAX_VALUE_LEN`] is refused: nothing of it is written, and the next
@@ -102,12 +103,11 @@ impl Db {
         self.append_pinned(key, value);
     }
 
-    /// `append` for every record of `items`, pinned once for all of them:
-    /// the pin and its fence a record were three percent of an ordered
-    /// load's writer. A batch with a key or a value past the limits
-    /// `append` names is refused whole: none of it is written, and the next
-    /// `commit` answers `ErrorKind::Refused` and commits nothing, as it does for
-    /// one write refused.
+    /// `append` for every record of `items`, pinned once for all of them, which
+    /// spares each record a pin and its fence. A batch with a key or a value
+    /// past the limits `append` names is refused whole: none of it is written,
+    /// and the next `commit` answers `ErrorKind::Refused` and commits nothing,
+    /// as it does for one write refused.
     pub fn append_batch(&mut self, items: &[(&[u8], &[u8])]) {
         let _op = self.op();
         if !batch_fits(items) {
@@ -2150,10 +2150,9 @@ impl Db {
 
     /// Replace a key's values with one new value: a delete and an append in
     /// the same batch, so a read after the commit sees the new value alone
-    /// and a crash sees both or neither. This is the update YCSB means, and
-    /// what every single-value engine does; `append` is the other verb, and
-    /// using it for an update piled every Zipfian rewrite onto its key until
-    /// each read walked the pile. A put of a key above every key the store
+    /// and a crash sees both or neither. This is an update as a single-value
+    /// engine makes it; `append` adds a value beside those the key holds, and a
+    /// read of the key walks them all. A put of a key above every key the store
     /// holds replaces nothing and is written as an append is, so puts in key
     /// order are ordered ingest too.
     ///
@@ -2168,11 +2167,9 @@ impl Db {
     }
 
     /// `put` for every record of `items`, pinned once for all of them, as
-    /// `append_batch` is for a load's: the pin, its fence and the unpin a
-    /// record were 88 instructions of an update's 1,213 by callgrind
-    /// (`bench/examples/point_ops.rs`), and the fence a locked store. A
-    /// batch with a key or a value past the limits is refused whole, as
-    /// `append_batch` refuses one.
+    /// `append_batch` is for a load's, which spares each record a pin and its
+    /// fence. A batch with a key or a value past the limits is refused whole,
+    /// as `append_batch` refuses one.
     pub fn put_batch(&mut self, items: &[(&[u8], &[u8])]) {
         let _op = self.op();
         if !batch_fits(items) {
@@ -2322,14 +2319,13 @@ impl Db {
     }
 
     /// End every value of `key` written before this point; later appends
-    /// start fresh. Durable at the next `commit`, exactly like an append,
-    /// and reclaimed by the next merge that reaches the key: the store
-    /// merges a range on its own once enough pieces lie over it or its
-    /// deletes come to a quarter of its keys, and [`Db::flush`] merges
-    /// every range that holds a piece. A deleted key
-    /// counts toward the store's greatest, so ordered appends go through
-    /// the log, not a direct run, until they pass it. A key longer than
-    /// [`MAX_KEY_LEN`] is refused as `append` refuses it.
+    /// start fresh. Staged until the next `commit`, as an `append` is, and
+    /// reclaimed by the next merge that reaches the key: the store merges a
+    /// range on its own once enough pieces lie over it or its deletes come to a
+    /// quarter of its keys, and [`Db::flush`] merges every range that holds a
+    /// piece. A deleted key counts toward the store's greatest, so ordered
+    /// appends go through the log, not a direct run, until they pass it. A key
+    /// longer than [`MAX_KEY_LEN`] is refused as `append` refuses it.
     pub fn delete(&mut self, key: &[u8]) {
         let _op = self.op();
         if let Err(e) = write_fits(key, &[]) {
@@ -2852,8 +2848,8 @@ impl Db {
     ///   promotion of pieces to partitions, that failed for anything but want
     ///   of room. So a store with a damaged segment that is due to be merged,
     ///   and nothing else due, refuses one commit for each seal that lands.
-    /// - By no commit, and only by the `settle`, the `flush` or the `close`
-    ///   that waits for it: a merge, or a promotion of pieces to partitions,
+    /// - By no commit, and only by the `settle`, `flush`, `checkpoint` or
+    ///   `close` that waits for it: a merge, or a promotion of pieces to partitions,
     ///   that failed for want of room, which a `flush`, a `settle` or a later
     ///   plan makes again (`Stats::merges_put_off`); and any merge that opening
     ///   the store began, or that followed from it.
@@ -2863,10 +2859,11 @@ impl Db {
     ///
     /// A failed
     /// sync or barrier, a seal's step or a manifest slot's is the
-    /// store's to keep (`SyncPolicy`, `Db::lost`): the commit that meets
-    /// it, and every commit after it until the store is reopened, is
-    /// refused before anything of its batch reaches the log. A commit
-    /// whose check came before the failure is one made before it.
+    /// store's to keep (`SyncPolicy`,
+    /// [`ErrorKind::Kept`](crate::ErrorKind::Kept)): every commit after it,
+    /// until the store is reopened, is refused before anything of its batch
+    /// reaches the log. A commit whose check came before the failure is one
+    /// made before it.
     ///
     /// A store that takes each write by itself (`Atomicity::Write`) stages
     /// nothing, and a commit there is upkeep: it shows nothing that was not
@@ -4847,10 +4844,11 @@ impl Db {
                         false,
                         "a run in the clear is watched from its file's making"
                     );
-                    // Watched late, it may answer `Ok` over a failure the
-                    // run's writer heard of, so none is taken as durable:
-                    // where even that open fails, the store's durability
-                    // is lost (`Db::lost`).
+                    // Watched late, it may answer `Ok` over a failure told
+                    // before: the run's writer's, which the store keeps
+                    // (`Db::lost`), or its helper's, which `helper` holds.
+                    // Where even that open fails, the store's durability is
+                    // lost too.
                     match vault::watch(&d.tmp) {
                         Ok(file) => Some(LooseRun {
                             tmp: d.tmp.clone(),

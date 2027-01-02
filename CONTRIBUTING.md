@@ -20,16 +20,19 @@ names, whose header says what each group is. `measure A B SIZE [options]`
 runs `bench/scripts/pair.sh`, a pairing of two arms, which is a timing run
 and needs the machine to itself. `cells` reads the rows under `bench/runs/`
 and says where the engine stands against each comparator, cell by cell. On a
-host with no cargo, `sh scripts/deps.sh` comes first.
+host with no cargo, install [rustup](https://rustup.rs) and run
+`sh scripts/deps.sh` first.
 
-You need three things, and `cargo supdev setup` installs what is missing: the
-Rust that `rust-toolchain.toml` pins, with `rustfmt` and `clippy`; the
-`wasm32-unknown-unknown` target, for the browser reader (`web/build.sh`); and
-libclang, for the comparators, whose C++ build takes ten minutes the first time.
-`cargo supdev setup profile` adds perf and valgrind. CI calls the same check
-script with the same group names, so what passes here on Linux on x86-64 passes
-there. `cargo supdev check` with no name runs every group, takes over an hour,
-and is left to CI.
+`cargo supdev setup` installs what is missing of what the checks need: the Rust
+that `rust-toolchain.toml` pins, with `rustfmt`, `clippy` and its targets; Node,
+20 or later, for the browser reader's tests; and for the suite libclang,
+FASTER's sources and libraries, and the first version of the engine. The
+comparators' C++ build takes ten minutes the first time. git, Python 3 and a C++
+compiler have to be there already. `cargo supdev setup profile` adds perf and
+valgrind. CI calls the same check script with the same group names, so what
+passes here on Linux on x86-64 passes there. `cargo supdev check` with no name
+runs the groups `--list` calls the default, takes over an hour, and is left to
+CI.
 
 A crate added to any manifest here is named, with its licence, in
 [`THIRD-PARTY.md`](THIRD-PARTY.md), which the `lists` group holds.

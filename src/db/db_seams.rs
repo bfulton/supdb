@@ -3890,7 +3890,7 @@ impl Db {
 
     /// Whether the builder's thread is parked at a hold that is still set.
     /// A hold lifted leaves its thread's waiting bit standing until the
-    /// thread wakes, which at the idle class can be a while: a test that
+    /// thread wakes, which on a busy machine can be a while: a test that
     /// reads such a build as held, and moves the injected clock under it as
     /// it may under a held one, moves it under a build about to run.
     #[cfg(feature = "testing")]

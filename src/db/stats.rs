@@ -659,9 +659,9 @@ pub struct Stats {
     /// waited for it and to no other call; a join of small partitions, which
     /// is optional, is
     /// counted here and told to none. A failed sync is none of these: the
-    /// store keeps it. A program that calls neither learns of a full device
-    /// from this count, or from the next seal or sync the device refuses,
-    /// and not from a commit.
+    /// store keeps it. A program that makes none of those calls learns of a
+    /// full device from this count, or from the next seal or sync the device
+    /// refuses, and not from a commit.
     pub merges_put_off: u64,
     /// The system's code for the last of them (`ENOSPC`, `EDQUOT`,
     /// `ENOMEM`), and `None` once a merge or a promotion has been made
@@ -751,8 +751,9 @@ pub struct ReaderStats {
     /// Reads and read-modify-writes of this handle that a shared live
     /// table's marks sent below it, its index unprobed.
     pub shared_marked_out: u64,
-    /// Zero: the count of an arm that is gone (`Options::shared_fall_always`),
-    /// read by the suite this one is timed against.
+    /// Always zero.
+    // The count of an arm that is gone (`Options::shared_fall_always`), read by
+    // the suite a build is timed against.
     pub shared_fall_asks: u64,
     /// Inserts this handle probed for again, another writer's insert having
     /// taken the slot first (`Reader::put_if`, `Reader::rmw`).
@@ -763,8 +764,8 @@ pub struct ReaderStats {
     /// The times a handle's cache budget grew into the room the partitions
     /// leave.
     pub cache_growths: u64,
-    /// The looks that cut a budget grown past the store's own, the memory
-    /// come short, and the cuts given back whole since.
+    /// The looks that cut a budget grown past the store's own, memory having
+    /// come short.
     pub cache_cuts: u64,
     /// Those cuts given back whole since.
     pub cache_cuts_returned: u64,

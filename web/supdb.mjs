@@ -745,8 +745,9 @@ export class SparseReader {
 /// `opts.probe`: bytes to fetch before the first plan, at least the
 /// superblock page; a segment written with a head reserve holding its
 /// block table and fence opens in one round trip when the probe covers
-/// it. `opts.directory`: fetch the directory whole at open, so a lookup
-/// after open is one round trip -- the records -- instead of two.
+/// it and the cache's page is no shorter than the probe. `opts.directory`:
+/// fetch the directory whole at open, so a range of the dictionary after open
+/// is one round trip -- the records -- instead of two.
 export async function openSparse(wasm, cache, opts = {}) {
   let mem = null;
   let mod = null;

@@ -3,23 +3,18 @@
 //!
 //! A segment's key section is a hash table with the records in key order
 //! behind a directory, and the ordered seek a scan starts with binary
-//! searches those records. Measured, that is the whole of the scan deficit:
-//! the seek costs about twenty dependent cache misses because every probe
-//! lands on a record carrying its key, its extents and -- with inline runs
-//! -- its values, so the search strides through 140 bytes to compare
-//! sixteen. Its own bytes are what fix that, and not a denser fence: a
-//! binary search costs log2(nkeys) probes however the levels are cut, and a
-//! sweep of every stride from 32 down to 1 moved the seek only 1,171ns to
-//! 899 while making the scans worse.
+//! searches those records: some twenty dependent cache misses, because every
+//! probe lands on a record carrying its key, its extents and -- with inline
+//! runs -- its values, to compare a few bytes of it. Its own bytes are what fix
+//! that, and not a denser fence: a binary search costs log2(nkeys) probes
+//! however the levels are cut.
 //!
 //! So this file holds one `head` a key and nothing else: the eight bytes
 //! after the segment's common prefix, big-endian, so a probe is one aligned
-//! `u64` compare. The prefix is what makes eight bytes enough -- the suite's
-//! keys are sixteen zero-padded digits whose first ten bytes are identical,
-//! so a raw prefix separates nothing and a stripped one separates
-//! everything. Where two keys do tie on their head, the segment resolves it:
-//! it already holds every key, and duplicating them here cost 28 bytes a key
-//! against 8 and 14% of the durable load at 300k keys against 0%.
+//! `u64` compare. The prefix is what makes eight bytes enough: of sixteen
+//! zero-padded digits, say, the first ten alike, a raw prefix separates nothing
+//! and a stripped one separates everything. Where two keys do tie on their
+//! head, the segment resolves it, since it already holds every key.
 //!
 //! Entry `i` is the segment's rank `i` -- both are key ordered -- so a seek
 //! here answers exactly what `Blob::seek` answers, and `tests/db.rs` holds
@@ -31,132 +26,35 @@
 //! identically, so distinct keys have distinct heads; a query no longer
 //! than that length which ties a head is that key or a proper prefix of
 //! it, so not below it; a longer query that ties one has that key as a
-//! proper prefix, so is above it. The record read the tie search made was
-//! 170 ns of a 390 ns seek at 300k keys, and the suite's keys, sixteen
-//! digits behind a shared prefix, never needed it. Keys of two lengths can
-//! share a head -- `k-1` and `k-1\0` pad to the same eight bytes -- and
-//! keys longer than the prefix plus eight can tie on their first eight, so
-//! either mix keeps the tie search. The word sits in a header slot older
-//! files hold as zero and older readers never read, so the magic stays.
+//! proper prefix, so is above it. Keys of two lengths can share a head -- `k-1`
+//! and `k-1\0` pad to the same eight bytes -- and keys longer than the prefix
+//! plus eight can tie on their first eight, so either mix keeps the tie search.
+//! The word sits in a header slot older files hold as zero and older readers
+//! never read, so the magic stays.
 //!
 //! A scan's start seeks each partition and each level-0 piece through its
 //! own index; a block's build cuts its overlay by it; a merge reads its
 //! inputs' keys off it; and a point read is answered by it under
 //! `Options::point_via_ord`. Nothing about the value bytes is duplicated:
-//! measured, separating values from keys is a wash on a scan that reads them,
-//! and the whole win is on the seek and on walks that do not.
+//! the win is on the seek and on walks that read no value.
 //!
-//! **Storing more than this does not make a scan faster, and it was tried.**
-//! Two larger levels were built and measured in the engine over 300k keys,
-//! six reps: one adding a reference a key and a value so the walk parses no
-//! record, and one adding a contiguous copy of the keys and values. Against
-//! this file's 1.56 file bytes a stored byte, 416,502 ops/s loading and a
-//! 100-key scan at 2,340ns reading lengths and 1,966ns reading values:
+//! Storing more than this beside the records does not make a scan faster. A
+//! second structure replaces nothing: point reads, counts, deletes and the
+//! browser's reader all need the records, so the segment stays mapped, the
+//! seek still touches it, and the second structure only adds to the working
+//! set it was meant to beat. A walk over references to the keys and the
+//! values touches the references and the record bytes, where the record walk
+//! touches a directory and the records, so it is ahead only for a caller that
+//! reads no value. Nor is it safe to keep two whole shapes of the records and
+//! give each operation the better one: each shape is fast while it stays
+//! resident, and a store that reads both has the sum of the two to keep. A
+//! second shape may be chosen for a workload and never for an operation. What
+//! beats this has to replace the record (`ROADMAP.md`, *Records laid for
+//! scans*).
 //!
-//! - references: 1.74 B/B, 385,575 ops/s, 1,237ns (1.89x) and 2,218ns (0.89x)
-//! - a full copy: 2.74 B/B, 257,318 ops/s, 1,270ns (1.84x) and 2,166ns (0.91x)
-//!
-//! Both are FASTER only for a caller that never reads a value byte and
-//! slower for one that does, and the copy is no faster than the references
-//! for three times the disk. A separate lean record stream -- one sequential
-//! stream holding exactly what a scan emits -- was measured too, at 0.99x on
-//! one value a key and 1.22x on eight.
-//!
-//! The reason is general enough to save the next attempt. An over-store
-//! cannot win by locality, because it does not replace the records: point
-//! reads, counts, deletes and the browser reader all need them, so the
-//! segment stays mapped and the seek still touches it, and the second
-//! structure only adds to the working set it was meant to beat. A walk over
-//! references touches the key references, the value references AND the
-//! record bytes, where the record walk touches a directory and the records;
-//! it is ahead only while the third stream stays cold, which is exactly when
-//! the caller reads no values. The suite's own scan callback sums lengths
-//! and reads none, so an option like that moves the figure and not the
-//! engine. Anything that beats this has to REPLACE the record rather than
-//! accompany it.
-//!
-//! **A replacement was then built, and it wins warm and loses cold.** A
-//! columnar shape -- hash to rank, then separate key, run-bound and value
-//! columns -- serves every operation without the records, so it is a
-//! replacement rather than a companion. Over 1.5M keys at eight values,
-//! half point reads and half 100-key scans, it is 1.84x the record segment
-//! with everything resident. Under a memory cap it is 0.5x, because the two
-//! shapes are fast for opposite reasons: warm, a scan pays to PARSE, and the
-//! columns parse nothing; cold, a scan pays for the streams it TOUCHES, and
-//! a record run co-locates the keys and values one window needs where the
-//! columns spread them over six regions, each its own chance to miss.
-//!
-//! Carrying both and routing each operation to the better shape is worse
-//! than either, and the way it fails is the part to remember. Each shape's
-//! cliff sits at its own footprint, so two shapes move the cliff to their
-//! sum: the record segment holds its rate down to a cap of 400 MB against a
-//! 378 MB file, and the pair collapses by 400x at that cap. Skew does not
-//! save it, because the failure is not in the hot set but in the tail --
-//! with 99% of operations inside a tenth of the keys, a hot union of about
-//! 77 MB inside a 600 MB cap, the pair still reads 8.9 GB off the device in
-//! eight seconds, its footprint twelve times over, while either shape alone
-//! reads its file once and then nothing. Nor is a little mixing safe: with
-//! the workload entirely scans the record file is never touched, no union
-//! forms and the second shape is exactly free, and one point read in two
-//! hundred costs 7x. So a second shape may be selected per WORKLOAD and
-//! never per operation, extra storage is free only while the union of what
-//! a workload touches stays resident, and the thing worth building is
-//! neither of these two but one shape that parses like the columns and
-//! touches like the records.
-//!
-//! **That shape was then built, and it dominates both.** Cut the key order
-//! into chunks of a few dozen keys and lay every column one scan window
-//! needs inside the chunk, contiguously, addressed by `u16` offsets
-//! relative to the chunk: nothing parses, and chunks sit in key order so a
-//! walk across them is a walk across adjacent bytes. Relative offsets are
-//! also what make it the SMALLEST of the three -- two bytes where the flat
-//! columns need four -- at 353 MB against the records' 378 and the flat
-//! columns' 393 on the same 1.5M keys at eight values.
-//!
-//! On the mixed workload it is about 1.4x the records warm and 1.2x to 1.8x
-//! under a memory cap, and it beats the flat columns everywhere, by 1.1x
-//! warm and up to 3.6x capped. The decomposition says why, and it is the
-//! whole point: warm, the win is entirely the scan (about 1.7x) and a point
-//! read is a shade SLOWER than a record's, because a hash probe and a chunk
-//! indirection cost more than a directory probe into an inline run. Cold it
-//! wins both, on the fewest faults an operation of the three -- fewer even
-//! than the records, whose walk still reads a directory beside them. It is
-//! a replacement rather than a companion, so the residency trap above does
-//! not apply to it at all.
-//!
-//! The one axis it lost was the point read, and the fix was to move the
-//! offsets rather than to remove them. Splitting a chunk into columns puts
-//! a key's key-offset, run-bound, value-offset and bytes in four regions,
-//! so a point read takes four scattered lines where a record takes one
-//! span: measured, 0.64x the record's rate. Inlining a length before each
-//! value gives the point read its one span and gets it back to about parity
-//! -- and costs a sixth of the scan, because a length is a SERIAL chain
-//! where an offset is not: value j+1 cannot be located until value j's
-//! length has been read, while an array of offsets is loads the processor
-//! issues at once.
-//!
-//! Keeping the offsets but putting them INSIDE the entry -- `u16` ends,
-//! relative to the entry, ahead of the key and its values -- has both:
-//! every value's position is still an independent load, and a point read is
-//! still one span. Against the record segment it is then about 1.04x on
-//! point reads, 1.3x on scans, 1.2x on the mixed workload warm and 1.4x
-//! under a cap, in a file smaller than the records. It beats the split
-//! layout on the mixed workload at both ends and trails it only on scans
-//! alone, which is the trade to make: the entry-relative offsets cost the
-//! same bytes as the chunk-wide arrays they replace, and make the entry
-//! relocatable as well.
-//!
-//! What is measured here is shape against shape with damage detection off
-//! on every arm and no compression anywhere. Both are unpriced, and neither
-//! is free: a chunk's bytes are lent to the caller, and a decompressed
-//! chunk has no bytes to lend.
-//!
-//! It is not free on the write path, and the suite is where that shows. Its
-//! eight bytes a key are eight bytes a key the seal writes and syncs, and a
-//! durable load is device bound, so the load axis pays them at any size
-//! where no rewrite is being eliminated at the same time. Removing its
-//! fsync does not get them back -- measured, that is not where the cost is;
-//! the bytes are. Price a change to this file on `load` as well as `scan`.
+//! It is not free on the write path: its eight bytes a key are eight bytes a
+//! key the seal writes and syncs, and a durable load waits for the device. So
+//! a change to this file is priced on `load` as well as on `scan`.
 //!
 //! It is a companion file rather than a region of the segment because that
 //! leaves the segment format, and the browser reader over it, untouched. It
@@ -289,8 +187,8 @@ fn head_of(key: &[u8], pfx: usize) -> u64 {
 ///
 /// The writer already holds the keys sorted -- a seal sorts the memtable by
 /// key before writing and a merge emits in key order -- so this costs the
-/// copy and nothing else: 2.2ns a key measured, against the 20.2ns a
-/// separate pass spends reading them back out of the finished segment.
+/// copy and nothing else, where a separate pass would read them back out of the
+/// finished segment.
 pub struct Builder {
     /// The keys as they arrive, kept only until `finish` knows the common
     /// prefix. They are not written.
@@ -1026,12 +924,9 @@ impl OrdIndex {
     /// index has after `Seg::open`. `None` where the records would have
     /// to say, and the caller reads the record. A block boundary's key
     /// read this way touches no record: the boundary ranks are the top
-    /// level's, in memory. A table's walk over a partition's boundaries
-    /// read the record instead, a cold line per block for each source it
-    /// mapped: 640 us for one piece and 290 for the snapshot in a handle's
-    /// first scan at three hundred thousand keys, an eighth of the
-    /// suite's threaded scan pass, and the writer paid the same at its
-    /// first scan over every state a seal or a merge published.
+    /// level's, in memory. Read from the records instead, a table's walk over a
+    /// partition's boundaries takes a cold line per block for each source it
+    /// maps.
     ///
     /// The one bound is `lim`'s: a mapped file's is `n`, so a rank under
     /// it reads its head in memory, and a mapping read by the piece has
@@ -1232,13 +1127,11 @@ impl OrdIndex {
 
     /// `MADV_RANDOM` for the heads.
     ///
-    /// Every access to them is `seek`'s binary search, so this mapping is
-    /// random in BOTH of the store's phases -- unlike the segment, whose
-    /// advice follows the workload and which `Db::advise` flips. It was
-    /// advised by nothing at all until a measurement went looking for a
-    /// scan that collapsed once the store outgrew memory: under the
-    /// kernel's default readahead a probe fetched a window to consume its
-    /// eight bytes, and out of core that cost 12% of scan throughput.
+    /// A seek's binary search reads them far apart, and under the kernel's
+    /// default readahead a probe fetches a window of pages to use eight bytes
+    /// of it. That is so in a phase of scans as in one of point reads, so this
+    /// advice stands in both, where the segment's follows the workload
+    /// (`ReadAdvice::Adaptive`).
     pub fn advise_random(&self) {
         self.map.advise_random();
         self.advised

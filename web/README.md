@@ -147,10 +147,11 @@ A message to it is `{ id, op, args }` and its answer `{ id, ok }`, or
 | `versions` | `httpRangeFetcher`'s |
 | `integrity` | the module's hash |
 
-The other operations are the calls above by their names, with their arguments
-by name; `remove` takes a `name` out of the origin's storage. A row of a
-listing has its key's bytes as `keyBytes`: look a key up by those, since `key`
-is its text, which for a key that is not UTF-8 is not the key.
+The calls above are operations by their names, with their arguments by name;
+`lookup` answers each value as an array of numbers. `remove` takes a `name` out
+of the origin's storage. A row of a listing has its key's bytes as `keyBytes`:
+look a key up by those, since `key` is its text, which for a key that is not
+UTF-8 is not the key.
 
 The worker's `open` message takes an `integrity`, a Subresource Integrity
 string such as `sha384-…`, and the platform then refuses a module at
@@ -174,8 +175,9 @@ it reads any, JavaScript fetches those ranges, and the read then runs
 synchronously and cannot miss. Nothing inside the module suspends, so it
 needs no Asyncify and no JSPI.
 
-Three ABI calls carry the plans, each framed as `u32 n`, then `n` pairs of
-`u32 off, u32 len`, absolute file offsets:
+Three ABI calls carry the plans. The first answers a number; the answer of the
+other two is framed as `u32 n`, then `n` pairs of `u32 off, u32 len`, absolute
+file offsets:
 
 - `supdb_open_probe()`: how many leading bytes the open needs first.
 - `supdb_open_plan(head, len, object_len)`: the ranges the open will read,
@@ -211,11 +213,12 @@ other side of a `postMessage` cannot, so each read of `worker.mjs` ensures and
 reads in one message. A plan that needs more pages at
 once than the budget holds throws `SupdbCacheBudget`.
 
-The fetcher is a parameter, `(offset, length) -> {bytes, total}`.
-`httpRangeFetcher` covers any server that honours `Range`, and `s3.mjs`
-adds SigV4 for S3. Credentials, the bucket and the object stay with the
-caller and are never stored. A fetch that never settles holds every later
-`ensure` of its cache, so a timeout belongs in the fetcher.
+The fetcher is a parameter, `(offset, length) -> {bytes, total, version}`, the
+version left out where the source has none. `httpRangeFetcher` covers any server
+that honours `Range`, and `s3.mjs` adds SigV4 for S3. Credentials, the bucket
+and the object stay with the caller and are never stored. A fetch that never
+settles holds every later `ensure` of its cache, so a timeout belongs in the
+fetcher.
 
 An object on another origin than the page's needs its server to allow the
 request by CORS: `Access-Control-Allow-Origin` for the page,
@@ -413,10 +416,10 @@ WebCrypto. A page that embeds it trusts:
    answers or a trap.
 4. **The origin's storage, for an encrypted object.** Every chunk is checked
    against its tag when it is fetched. What the cache keeps after is
-   plaintext, not checked again on a later load, so anything running in the
-   same origin can read or rewrite it. Name a cache after the object's
-   version (`s3.mjs` says so), so that a cache resumed under a reused name
-   never mixes two objects' pages.
+   plaintext, under the object's checksums alone on a later load, so anything
+   running in the same origin can read or rewrite it. Name a cache after the
+   object's version (`s3.mjs` says so), so that a cache resumed under a reused
+   name never mixes two objects' pages.
 5. **The caller, with S3 credentials.** `s3RangeFetcher` keeps them in the
    worker's closure for the fetcher's life and never stores them. Pass
    short-lived STS credentials (`sessionToken`).
@@ -462,11 +465,12 @@ round trips from a page-sized probe:
 
 - A segment written with a head reserve (`SegmentWriter::set_head_reserve`)
   keeps its block table, checksum row, a copy of the fence and a copy of the
-  directory right after the superblock page. Pass `probe: 4096 + reserve`
-  and the open is one round trip.
+  directory right after the superblock page. Pass `probe: 4096 + reserve`, over
+  a cache whose `pageSize` is no shorter, and the open is one round trip where
+  they fit the reserve.
 - `directory: true` fetches the directory whole at open, so every dictionary
-  plan's first phase is empty and a lookup after open is one round trip, the
-  records.
+  plan's first phase is empty and a range of the dictionary after open is one
+  round trip, the records.
 
 Cold, a search is open, records, postings. A run the publisher inlined
 (`SegmentWriter::set_inline_max`) is in its index record and costs no

@@ -1,8 +1,8 @@
 # File layout
 
-This document gives the byte layout of every file a supdb store writes in the clear. Store format 4 is a store of files. Store format 5 is a store kept in one file. [`scripts/layout.py`](../scripts/layout.py) is a reader of the two written from this document alone, and the checks hold it to the stores in the clear under [`tests/data/v4`](../tests/data/v4) and to those 0.1.0 wrote, under [`tests/data/v0.1.0`](../tests/data/v0.1.0). None of those stores has an ordered index's facts (section 8.1); in a form file, a record with no page, a group stored verbatim or record-coded (section 9.2), the sparse version or a codec but the first (section 9.3); or a slot that is torn, pending or a newer release's. What this document says of those has been read against the source, and no check holds it.
+This document gives the byte layout of every file a supdb store writes in the clear. Store format 4 is a store of files. Store format 5 is a store kept in one file. [`scripts/layout.py`](../scripts/layout.py) is a reader of the two written from this document alone, and the checks hold it to the stores in the clear under [`tests/data/v4`](../tests/data/v4) and to two that 0.1.0 wrote, `files-clear` and `onefile-clear` under [`tests/data/v0.1.0`](../tests/data/v0.1.0). None of those stores has an ordered index's facts (section 8.1); in a form file, a record with no page, a group stored verbatim or record-coded (section 9.2), the sparse version or a codec but the first (section 9.3); or a slot that is torn, pending or a newer release's. What this document says of those has been read against the source, and no check holds it.
 
-Under a cipher, segments, ordered indexes and form files are envelopes. [`tests/data/crypt-v2.bin`](../tests/data/crypt-v2.bin) holds the envelope's layout on record, and [`src/crypt.rs`](../src/crypt.rs) writes it. The plaintext inside an envelope is the layout given here. The log and the slots are sealed in layouts of their own, which section 2.4 gives beside the names of the cipher's own files.
+Under a cipher, segments, ordered indexes and form files are envelopes. [`tests/data/crypt-v2.bin`](../tests/data/crypt-v2.bin) holds the envelope's layout on record, and [`src/crypt.rs`](../src/crypt.rs) writes it. The plaintext inside an envelope is the layout given here. The log and the slots are sealed in layouts of their own, which section 2.4 gives beside the names of the cipher's own files. How each key is derived, and what the tags of a slot, a wrapped key and an envelope are bound to, is in [`src/db/vault.rs`](../src/db/vault.rs).
 
 ## 1. Conventions
 
@@ -115,7 +115,7 @@ A number in a name of a log, a spare, a run or a `cov-` range is zero-padded as 
 | `wal-<id>` | `wal-{id:08}` | A log file (section 5). | directory |
 | `wal-<id>.aside` | `wal-{id:08}.aside` | A copy of a log whose first sector read zero. Never replayed. | directory |
 | `spare-<id>` | `spare-{id:08}` | A log file kept for reuse. Never replayed; the open removes it. | directory |
-| `seg-<id>-<end>.sup` | `seg-{id:08}-{end:016}.sup` | A segment of level 0 that holds the writes below sequence `end`. | extent (one that began as a run: directory) |
+| `seg-<id>-<end>.sup` | `seg-{id:08}-{end:016}.sup` | A segment of level 0 that holds the writes below sequence `end`, or a run an open took, whose writes are at or above it. | extent (one that began as a run: directory) |
 | `par-<id>-<end>-<lo>-<hi>.sup` | `par-{id:08}-{end:016}-{hex lo}-{hex hi}.sup` | A partition: a segment that holds keys in `[lo, hi)`. An empty `hi` means no upper bound. | extent (one that began as a run: directory) |
 | `pcs-<id>-<end>-<lo>-<hi>.sup` | as `par-` | A piece: a segment of level 0 cut on the partitions' fences, or at the key section's limit. | extent (one that began as a run: directory) |
 | `ord-<id>-<end>.oidx` | `ord-{id:08}-{end:016}.oidx` | The ordered index of the segment with the same `id` and `end` (section 8). | extent |
@@ -124,7 +124,7 @@ A number in a name of a log, a spare, a run or a `cov-` range is zero-padded as 
 | `cov-<a>-<b>` | `cov-{a:016}-{b:016}` | A run that an open took holds the sequences `[a, b)`. Its bytes are in section 7.7. | directory |
 | `seal-<id>.tmp`, `compact-<id>.tmp` | `{id:08}` | A segment before its rename, or an open's copy of a run whose file has another name (section 7.6). The open removes it. | extent |
 | `seal-held.tmp`, `x-held.tmp` | literal | An open's copy of a file whose pages the kernel keeps, before its rename, or the filler a store asks the device for room with, bytes that do not compress, removed again; the second under a cipher. The open removes it. | directory |
-| `<name>.tmp` | any name above | A file before its rename. The open removes it. | as the name |
+| `ord-<id>-<end>.oidx.tmp`, `zpg-<id>-<end>.zpg.tmp` | the name of an ordered index or of a form file, then `.tmp` | The file before its rename. The open removes it. | extent |
 | `zpg-dead-<n>.zpg` | `zpg-dead-{n:08}.zpg` | A retired form file awaiting removal. | extent |
 | `dir-lost` | literal | Marks a failed directory sync. Empty, and in the clear under a cipher too. | directory |
 | `<name>.guard` | any name | A hard link made after a failed directory sync. | directory |
@@ -160,11 +160,11 @@ ext    = the last ".xxx" of the name, if it is at most 8 bytes and holds no '-';
 | `x-<32 hex>` | A segment's envelope. |
 | `x-<32 hex>.o` | An ordered index's envelope. |
 | `x-<32 hex>.z` | A form file's envelope. |
-| `x-…<name>.tmp` | An envelope before its rename. |
+| `x-<32 hex>.o.tmp`, `x-<32 hex>.z.tmp` | An ordered index's or a form file's envelope before its rename; a segment's is written under its own name. The open removes it. |
 | `manifest`, `manifest.alt` | A sealed slot: `"SUPDBMAE\x02" ‖ seq u64 ‖ sealed_len u32 ‖ sealed`. The plaintext holds the slot image of section 3, with its table in format 5, and the slot's place in the log. |
-| `wal-<id>` | A sealed log: magic `"SUPDBWF"`, then the kind byte as in section 5.1. |
+| `wal-<id>` | A sealed log: magic `"SUPDBWF"`, the kind byte as in section 5.1, `id u64`, the file's link (16) and its wrapped key (`salt (16) ‖ nonce (12) ‖ ciphertext (32) ‖ tag (16)`), 108 bytes. Page 0's header follows, then the first record at 124. |
 
-A sealed log is one chain of records over all its files. A record is `len u32 ‖ nonce (12) ‖ ciphertext ‖ tag (16)`, laid in the log's stream (section 5.2). Its tag covers, beside the ciphertext, `id u64 ‖ offset u64 ‖ len u32 ‖ previous (16)`: the file's id, where in the file's stream the record begins, and the tag of the record before it. A file's header holds the file's link, 16 bytes at offset 16: the tag of the last record sealed before the file, or that file's own link where it held none, or zeroes in the store's first file. A file's first record has the link as its previous tag.
+A sealed log is one chain of records over all its files. An offset in a sealed file's stream counts the file's own header and leaves out the page headers, so a file's first record is at 108. A record is `len u32 ‖ nonce (12) ‖ ciphertext ‖ tag (16)`, laid around the page headers as frames are (section 5.2); `len` is the ciphertext's length, and the records' plaintexts, end to end, are the frames of section 5.4. Its tag covers, beside the ciphertext, `id u64 ‖ offset u64 ‖ len u32 ‖ previous (16)`: the file's id, where in the file's stream the record begins, and the tag of the record before it. A file's header holds the file's link, 16 bytes at offset 16: the tag of the last record sealed before the file, or that file's own link where it held none, or zeroes in the store's first file. A file's first record has the link as its previous tag.
 
 A slot's `sealed` is `salt (16) ‖ nonce (12) ‖ ciphertext ‖ tag (16)`. Its plaintext is `image_len u32 ‖ image ‖ place (49) ‖ files`, where `files` is, for each named segment, `token (16) ‖ len u8 ‖ wrapped key (len)`. The place is where in the log the sequences the slot covers end:
 
@@ -176,7 +176,7 @@ A slot's `sealed` is `salt (16) ‖ nonce (12) ‖ ciphertext ‖ tag (16)`. Its
 | 25 | 8 | u64 | `at` | Where in the file's stream the last record before the place ends. |
 | 33 | 16 | bytes | `tag` | That record's tag, or the file's link where the place is before its first record. |
 
-A place is exact where no record behind it holds a sequence the slot covers. An open reads the log from the place. Of a file of a smaller id it reads the page headers alone, for what they name durable (section 5.6), and it reads no record before `at`. The file the place is in may be begun again there: its header then holds the place's `tag` as its link, and it is read from its first record. A record that does not open behind the place ends the file's walk. Where flag 8 is set and the file is the log's last, an open refuses a file whose first 512 bytes are zeroes.
+A place is exact where no record behind it holds a sequence the slot covers. An open reads the log from the place. It passes over a file of a smaller id, page headers and all. Of the place's own file it reads the page headers, for what they name durable (section 5.6), and no record before `at`. Where `at` is past the file's first record and the 16 stream bytes before it are not `tag`, it walks the file from its first record, and refuses it where the records reach `at` or one of them holds a sequence at or above `covered`. The file the place is in may be begun again there: its header then holds the place's `tag` as its link, and it is read from its first record. A record that does not open behind the place ends the file's walk. Where flag 8 is set and the file is the log's last, an open refuses a file whose first 512 bytes are zeroes.
 
 v0.1.0 wrote sealed logs of magic `"SUPDBWE"`, with no link in the header and no previous tag under a record's, and slots of magic `"SUPDBMAE\x01"`, with no place.
 
@@ -296,9 +296,9 @@ A file that ends in its own CRC-32C, as an ordered index does, has `head_crc` eq
 4. If the first slot has a pending name, the open is refused, whatever the next slot holds.
 5. With no valid slot, the open fails with the torn slot's error. A store with no slot at all is refused.
 6. If `needs_log` is not 0 and `wal-{needs_log:08}` is missing, the open refuses. Where it is 0 in a slot of format 4 or 5, `wal-00000000` is needed once any later `wal-` file is in the directory. A checkpoint's slot is written before that file is made. The open refuses too where bit 1 of `checks` is set and the directory holds no `wal-` file.
-7. In a store of files, each named segment must be in the directory. In a store in one file, each segment row's `head_crc` must match the bytes at its place. Each named segment's keys must lie in the range its name gives (section 2). A piece may hold keys below its low fence, and where its high fence is empty all of them may be. Otherwise the open refuses. The slot holds a segment to its name's range and no closer: two segments whose keys fit each other's names, exchanged whole, are not told apart. A `seg-` name gives no range, so any two of those may be exchanged, and a segment that holds no key fits every name, so it may stand for a full one. Nor is any file of another store, or of an earlier or a forked state of this one, that stands under a name this store uses and fits its range and place: no log, run or segment in the clear carries its store's identity. It refuses too where a number in a named segment's name, or in the name of a `wal-`, `direct-` or `cov-` file of the directory, is 2⁶² or more.
+7. In a store of files, each named segment must be in the directory. In a store in one file, each segment row's `head_crc` must match the bytes at its place. Each named segment's keys must lie in the range its name gives (section 2). A piece may hold keys below its low fence, and where its high fence is empty all of them may be. Otherwise the open refuses. The slot holds a segment to its name's range and no closer: two segments whose keys fit each other's names, exchanged whole, are not told apart. A `seg-` name gives no range, so any two of those may be exchanged, and a segment that holds no key fits every name, so it may stand for a full one. Nor is any file of another store, or of an earlier or a forked state of this one, that stands under a name this store uses and fits its range and place: no log, run or segment in the clear carries its store's identity. It refuses too where a number in a named segment's name, or in the name of a `wal-`, `direct-` or `cov-` file of the directory, is 2⁶² or more; where a named segment's `end` is above `covered`; where named `par-` segments do not tile the key space, the first `lo` and the last `hi` empty and each other `lo` the `hi` before it; and where, the other slot set aside, a segment in `store.one` does not read whole, since a later file may stand in part of its place.
 8. A segment file the slot does not name is one a crash left, and the open removes it. The open refuses instead where such a file shows that the slot is not the store's newest. That is so in two cases, each for a file of `seg-`, `par-` or `pcs-` name:
-   - Its `end` is above `covered`, it carries a run's note (section 6.3), no `direct-` file of its id stands, and no `cov-` file's range holds the sequence its run starts at.
+   - Its `end` is above `covered`, it carries a run's note (section 6.3), no `direct-` file of its id stands, no `cov-` file's range holds the sequence its run starts at, and the open set the other slot aside (step 1). Where it set none aside, the file is the run: the open renames it `direct-<id>.tmp` and takes it as section 7 says.
    - It opens, and its last key is in no segment that may hold it: none the slot names, and no unnamed one whose id has a `direct-` file. This is asked of a file with a merge note whose `end` is above `covered`, of a file whose `end` is `covered` and whose run's note starts at or past it, and of a file whose `end` is at most `covered` and whose id is above every named segment's. So a writer that replaced a file names a segment of a greater id for as long as the file stands. A writer's new ids start past the id of every segment file in the directory, named or not.
 
 The open also refuses for what it finds in the log (section 5.6) and in a run (sections 7.3 to 7.5).
@@ -312,7 +312,7 @@ The live store is the slot's named segments, the log records at or above `covere
 - Segments are ordered by the `end` in their names. Over the same key, the segment with the greater `end` is newer.
 - The log's records with a sequence at or above `covered` come after every segment, in sequence order (section 5.6).
 - A run's records take sequence numbers from its note's `start` (section 7.5). They stand among the log's records in sequence order: after the log's records below `start`, and before those after the run.
-- A run is already in the named segments, and its records are not applied again, in three cases: its note's `start` is below `covered`; its `start` lies inside a `cov-` range; or its id is a named segment's. The third is what a crash leaves when an open has linked the run's file under a segment name and written the slot, and has not yet written the `cov-` file. The open removes the run's `direct-` file in all three.
+- A run is already in the named segments, and its records are not applied again, in three cases: its note's `start` is below `covered`; its `start` lies inside a `cov-` range; or its id is a named segment's. The third is what a crash leaves when an open has linked the run's file under a segment name and written the slot, and has not yet written the `cov-` file. The run's file then holds a batch at the least, and the open refuses one whose note reads and none of whose batches does. Otherwise the open removes the run's `direct-` file in all three.
 - A run in the named segments with records at or above `covered` still has its place in the history. It is a `cov-` range that ends above `covered`, or a run passed over by its id alone. Its numbers fill the gap they leave in the log (section 5.6). A log delete whose sequence is below its `start`, of a key at or above its first key, is passed over. The first key is the least, since a run's keys ascend. A `cov-` file holds it, and an empty one names no key and passes no delete over.
 
 Within a segment, a key's record is the key's state for that segment. If its tombstone flag is set, the record replaces all of the key's values from older sources. Otherwise its values are appended to them. A key left with no values is absent from the store.
@@ -854,7 +854,7 @@ A run is a file `direct-{id:08}.tmp`: a records-first segment written while it g
 | 4096 | 192 | Zero: the place of the section header |
 | 4288 | | The record stream: each batch's records, then that batch's marker |
 
-`RunWalk::BASE` = 4288. Records are compact records (section 6.6) with one inline value each: `c` = `0x4001` for a non-empty value, or `c` = `0x0001` with the run `00` for an empty value. No record in a run is a tombstone, and the empty key never goes to a run. A record that is not compact (full form, `n` = 1, one inline extent) can occur only if the run limit is raised past 16383 bytes.
+`RunWalk::BASE` = 4288. Records are compact records (section 6.6) with one inline value each: `c` = `0x4001` for a non-empty value, or `c` = `0x0001` with the run `00` for an empty value. No record in a run is a tombstone, and the empty key never goes to a run. A record that is not compact (full form, `n` = 1, one inline extent) occurs only where `Options::inline_bytes` is past 16383 or `SegmentOptions::compact_records` is off.
 
 Example record, key `k1`, value `v`: `02 00 00 80 6b 31 00 00 01 00 01 40 76 00 00 00`.
 
@@ -910,7 +910,7 @@ The finished file is linked under a `seg-` name, or a `pcs-` one once the store 
 
 ### 7.7 The range an open notes, `cov-<a>-<b>`
 
-`"SUPDBCOV" ‖ crc u32 ‖ key`: the key of the run's first record, and `crc` the CRC-32C of the key. An open refuses a note whose CRC fails, or whose key is in no named segment, unless the run's temp file still holds all `b - a` records. A file without the magic is a key alone, as store formats 2 and 3 have it. An empty file names the range and no key.
+`"SUPDBCOV" ‖ crc u32 ‖ key`: the key of the run's first record, and `crc` the CRC-32C of the key. Of a range that ends above `covered`, an open refuses a note whose CRC fails, whose key is in no named segment, or that is empty with the run's temp file still there, unless that temp file holds all `b - a` records: then the range does not count, in section 3.6 either, and the run is taken from the file. A file without the magic is a key alone, as store formats 2 and 3 have it. An empty file names the range and no key.
 
 ## 8. Ordered index `ord-<id>-<end>.oidx`
 
@@ -1155,7 +1155,7 @@ Example from `tests/data/v4/files-crashed/store/zpg-00000010-…`: codec 1, D 3,
 | segment | Superblock field 15 `index_gen` | = generation | ignored, under a checksum |
 | segment | Superblock field 9 bits 1-7 and 16-63 | 0 | refused if set |
 | segment | Superblock fields 5, 8 | = fields 4, 7 | checked equal to fields 4 and 7 |
-| segment | Slot B | Copy of slot A | used only when slot A is invalid (section 6.1) |
+| segment | Slot B | Copy of slot A | used where slot A is invalid or of a lesser generation (section 6.1) |
 | segment | Page bytes 144..512, 656..1024, 1384..2048, 2080..2560, 2584..3072, 3104..4096 | 0 | ignored, under the rule below |
 | segment | Extension words 6, 7 (`hash`) | Written | checked equal to what the section's header gives |
 | segment | Extension words 10-17 | 0 | used: a zero length or offset means no copy (section 6.2) |

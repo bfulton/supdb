@@ -20,8 +20,8 @@ source. [`docs/design.md`](design.md) explains how the parts work together.
 | L0 SSTable | piece, level-0 piece | |
 | L1 SSTable | partition | |
 | partition boundary, separator key | fence | a shortened prefix of the first key above the partition |
-| compaction | merge | always from level 0 into level 1 |
-| trivial move | promotion | pieces of ascending keys become partitions by rename |
+| compaction | merge | from level 0 into level 1, or of small partitions into one |
+| trivial move | promotion | pieces of ascending keys become partitions by link |
 | bulk or direct ingestion | run of ordered ingest | detected by the store, and each commit to it is as durable as the sync policy makes it |
 | version, superversion | state | |
 | installing a version | landing | in two steps, readable and then durable |
@@ -59,9 +59,9 @@ The symbols of the [cost tables](design.md#amplification):
 - **fixed run.** A run whose values all have one length, stored back to back
   without length prefixes (`Ext::FIXED`).
 - **tombstone.** (1) A deletion marker: it supersedes every older value of
-  its key, and a merge drops it. A `put` writes one under its value
-  (`Ext::TOMBSTONE`). (2) In the rules of `CLAUDE.md`, any record that a
-  kept copy was dropped.
+  its key, and a merge drops it. A `put` of a key that may have older values
+  writes one under its value (`Ext::TOMBSTONE`). (2) In the rules of
+  `CLAUDE.md`, any record that a kept copy was dropped.
 - **batch.** The writes one commit commits, whole or not at all
   (`Db::commit`).
 - **staged.** Written since the last commit and not yet committed
@@ -165,11 +165,10 @@ The symbols of the [cost tables](design.md#amplification):
   promoted. Partitions are disjoint by key range and together cover the key
   space. Named `par-` (`Options::partition_bytes`).
 - **merge.** A compaction: pieces and the partitions under them rewritten
-  into new partitions, for the ranges that are due (`MergePlan`,
-  `Merging`).
+  into new partitions, for the ranges that are due, or small partitions side by
+  side rewritten into one (`MergePlan`, `Merging`, `Maint::join_ranges`).
 - **promotion.** A trivial move: a piece whose keys all lie above its
-  partition's last key becomes a partition by rename
-  (`Maint::promote_ranges`).
+  partition's last key becomes a partition by link (`Maint::promote_ranges`).
 - **bare.** Of a record: holding no value. A partition holds none
   (`Seg::bare`).
 - **job.** One unit of background work: a merge, or a form file's build
@@ -195,9 +194,9 @@ The symbols of the [cost tables](design.md#amplification):
   only when asked (`SyncPolicy`).
 - **rotation.** The live log file swapped for the next one, by size
   (`Db::rotate_wal`).
-- **recycle, spare.** A retired log file is kept as a *spare* and written
-  over as a later log file, so a commit's sync finds its blocks already
-  allocated (`Options::wal_ahead_bytes`).
+- **recycle, spare.** One retired log file is kept as a *spare* and written over
+  as a later log file, so a commit's sync finds its blocks already allocated
+  (`Options::wal_ahead_bytes`).
 - **loose, chained.** A log file is *chained* when everything before it was
   synced as it began, and *loose* when it was not. The kind byte after its
   magic says which, and so what a gap at its start means (`WAL_LOOSE`,
@@ -361,15 +360,17 @@ The symbols of the [cost tables](design.md#amplification):
   plans (`SparseBlob`). (3) A block of the block cache that holds a few keys
   over a partition's own (`Cached::Sparse`).
 - **block cache.** A cache of merged scan results, not of disk blocks: for a
-  stretch of a partition that scans read beneath unsealed keys, one sorted
-  copy. A block is *clean*, with no unsealed key in it; *sparse*, with a
-  few; a merged copy; or *wide*, merged as it is walked: the open last block,
-  and any whose values are more bytes than a form copies (`Cached`,
-  `Options::scan_block_cache`, `BlockTable`).
+  stretch of a partition that scans read beneath newer keys, one sorted copy. A
+  block is *clean*, with no newer key over it in a table or a piece; *sparse*,
+  with a few; a merged copy; or *wide*, merged as it is walked: the open last
+  block, any whose values are more bytes than a form copies, and at its first
+  walk one that newer keys mostly cover (`Cached`, `Options::scan_block_cache`,
+  `BlockTable`).
 - **shed.** Evict a block of the block cache, the least recently used of a
   few sampled (`Options::scan_cache_bytes`).
-- **upkeep.** Keeping the block cache and the scan snapshot current with
-  each commit's writes (`Upkeep`, `FormsState`).
+- **upkeep.** Filing the writes since into the block cache and the scan
+  snapshot, by a thread of the store's behind the commits or by the next scan
+  (`Upkeep`, `FormsState`).
 - **fill.** (1) Packing records into a form file's page
   (`zpages::fill_page`). (2) Building a block of the block cache
   (`FormsState::fill_owed`).
@@ -387,7 +388,8 @@ The symbols of the [cost tables](design.md#amplification):
   (`Readers`, `Pins::holds`).
 - **pin.** A reader recording the epoch it read at, for the length of an
   operation (`Readers::pin`).
-- **handle.** The read API on another thread (`Reader`, `Db::reader`).
+- **handle.** The store's API on another thread: reads and, under
+  `Atomicity::Write`, writes (`Reader`, `Db::reader`, `Db::writer`).
 - **snapshot.** (1) The store as of now, held by a handle until released
   (`Reader::snapshot`). (2) The *scan snapshot*: the unsealed keys, sorted,
   for scans (`Snapshot`).
@@ -488,8 +490,10 @@ Each is specified in [`bench/DESIGN.md`](../bench/DESIGN.md).
   percent of the keys, ten, or all of them.
 - **lag sweep.** The `scan-lag` workload: each burst, timed beside the scans
   after it. Its first scans come before any burst: the *clean store's* pass.
-- **drain.** The work a `sync` or `flush` finishes before it answers: the
-  run's close, the seals and their landings (`Db::flush_drain`).
+- **drain.** What a `flush` finishes before it answers: the run's close, the
+  seals, their landings and, by default, the merges over them, or the seals
+  alone where they make the first partition (`Db::flush_drain`). A `sync` drains
+  only a store that keeps no log.
 - **refault.** A page the kernel reclaimed under memory pressure and had to
   read back.
 - **rep.** One run of every workload by one arm at one rung.
