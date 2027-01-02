@@ -464,6 +464,174 @@ fn a_close_tells_of_every_failure_that_waited() {
     }
 }
 
+/// A failure that waited as a close began is told beside one the store keeps,
+/// which the close meets itself and every step of it answers from there: its
+/// seal's.
+#[test]
+fn a_close_tells_of_a_failure_that_waited_beside_one_that_is_kept() {
+    for by_write in [false, true] {
+        for publish_in_background in [false, true] {
+            let what = format!("by write {by_write}, a thread {publish_in_background}");
+            let d = scratch("close-tells-beside-kept");
+            let o = Options {
+                publish_in_background,
+                ..taking(by_write)
+            };
+            let mut db = Db::create(&d, o).unwrap();
+            db.append(&key(0), b"v");
+            db.put_segment_work_err("a merge that failed before it");
+            db.fail_next_seal_sync();
+            let e = db.close().expect_err("a seal's sync that failed");
+            assert_eq!(e.kind(), crate::ErrorKind::Kept, "{what}: {e}");
+            let words = e.to_string();
+            let told = words.matches("a merge that failed before it").count();
+            assert_eq!(told, 1, "{what}: {words}");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// What the segment work left for a close is told beside what its steps met. A
+/// want of room is not, where one met already is of the same code: a merge that
+/// is made again names another file. One of another code is, and one the store
+/// keeps whatever its code, which is the answer.
+#[test]
+fn a_want_of_room_left_for_a_close_is_told_once() {
+    let of = |code: i32, file: &str| {
+        let e = std::io::Error::from_raw_os_error(code);
+        vault::reworded(&e, format!("{file}: {e}"))
+    };
+    let kept = |file: &str| crate::error::marked(crate::ErrorKind::Kept, of(libc::ENOSPC, file));
+    let mut met = Met::default();
+    met.add_left(of(libc::ENOSPC, "first"));
+    met.add_left(of(libc::ENOSPC, "again"));
+    met.add_left(of(libc::EDQUOT, "a quota"));
+    met.add_left(of(libc::EIO, "a device"));
+    met.add_left(of(libc::EIO, "a device again"));
+    met.add_left(kept("a sync"));
+    let e = met.answer().expect_err("five failures");
+    assert_eq!(e.kind(), crate::ErrorKind::Kept, "{e}");
+    let words = e.to_string();
+    for (told, times) in [
+        ("first", 1),
+        ("again", 1),
+        ("a quota", 1),
+        ("a device", 2),
+        ("a sync", 1),
+    ] {
+        assert_eq!(words.matches(told).count(), times, "{told}: {words}");
+    }
+}
+
+/// What waits for a call once the close is past its steps is told, the writer's
+/// own and the segment work's, and so is what the store's drop then meets: a
+/// merge still in flight that fails as it is joined.
+#[test]
+fn a_closes_end_tells_of_what_waits_and_of_what_the_drop_meets() {
+    let d = scratch("close-end");
+    let mut model = Model::new();
+    let o = || Options {
+        partition_on_flush: false,
+        flush_schedules: true,
+        ..opts()
+    };
+    let mut db = Db::create(&d, opts()).unwrap();
+    write(&mut db, &mut model, 0..2000, 0);
+    db.flush().unwrap();
+    let last = live(&db).pop().unwrap();
+    drop(db);
+    damage(&d, &last);
+    let mut db = Db::open(&d, o()).unwrap();
+    // One piece over the last range alone: the merge it makes due meets the
+    // damage, and nothing joins it before the drop.
+    write(&mut db, &mut model, 1990..2000, 1);
+    db.flush().expect("the merge scheduled");
+    assert!(db.in_flight().1, "premise: a merge in flight");
+    let (own, works) = ("the writer's own failure", "a merge that failed before it");
+    db.pending_err = Some(err(own));
+    db.put_segment_work_err(works);
+    let e = db.close_ended(Met::default()).expect_err("three failures");
+    let words = e.to_string();
+    for told in [own, works, last.as_str()] {
+        assert!(words.contains(told), "{told}: {words}");
+    }
+    assert_eq!(words.matches("a failure that waited").count(), 2, "{words}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A step of the close that fails is made once more, and both tries are told
+/// where they differ. Of one kind and one code of the system's the second alone
+/// is, whose words may name another file; but not where the first told of a
+/// refusal that had waited. A step that goes well at its second try goes on.
+#[test]
+fn both_tries_of_a_closes_step_are_told_where_they_differ() {
+    use std::io::Error;
+    thread_local! {
+        static TRIES: std::cell::RefCell<Vec<Error>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let os = |code: i32, file: &str| {
+        let e = Error::from_raw_os_error(code);
+        vault::reworded(&e, format!("{file}: {e}"))
+    };
+    let kept = |e: Error| crate::error::marked(crate::ErrorKind::Kept, e);
+    let full = |file: &str| os(libc::ENOSPC, file);
+    let d = scratch("close-step");
+    let mut db = Db::create(&d, opts()).unwrap();
+    for (what, waits, first, second, both) in [
+        (
+            "one code",
+            false,
+            full("first"),
+            Some(full("second")),
+            false,
+        ),
+        (
+            "one that waited",
+            true,
+            full("first"),
+            Some(full("second")),
+            true,
+        ),
+        (
+            "two codes",
+            false,
+            full("first"),
+            Some(os(libc::EDQUOT, "second")),
+            true,
+        ),
+        (
+            "two kinds",
+            false,
+            full("first"),
+            Some(kept(full("second"))),
+            true,
+        ),
+        ("no code", false, err("first"), Some(err("second")), true),
+        ("well at last", false, full("first"), None, true),
+    ] {
+        let goes_on = second.is_none();
+        TRIES.set(second.into_iter().chain([first]).collect());
+        db.pending_err = waits.then(|| err("a refusal"));
+        let mut met = Met::default();
+        let step = |_: &mut Db| {
+            TRIES
+                .with_borrow_mut(Vec::pop)
+                .map_or(Ok(()), |e| Err(e.into()))
+        };
+        let last = db.close_step(&mut met, step);
+        db.pending_err = None;
+        assert_eq!(last.is_ok(), goes_on, "{what}");
+        let met: Vec<String> = met.all.iter().map(|e| e.to_string()).collect();
+        assert_eq!(met.len(), usize::from(both), "{what}: {met:?}");
+        assert!(met.iter().all(|m| m.contains("first")), "{what}: {met:?}");
+        if let Err(e) = last {
+            assert!(e.to_string().contains("second"), "{what}: {e}");
+        }
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// What a close has met is answered whole, each failure once: the one the store
 /// keeps first, or else the one that ended the close, or else the first met, and
 /// every other beside it in the order they were met.
@@ -3268,6 +3436,48 @@ fn a_join_of_more_than_an_output_holds_is_not_begun() {
     assert!(merged, "premise: a merge of them would be");
     assert!(!joined);
     holds(&db, &model, "after");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The ask made ahead of a step that needs the room the owed indexes take
+/// (`Db::seals_land`) has them written whatever a landing it waited for
+/// answers: a range due over a damaged input is told at the landing, and
+/// the index of the piece that landed is on its file as the ask returns.
+#[test]
+fn an_owed_index_is_written_though_a_landing_answers_a_refused_merge() {
+    let d = scratch("ords-owed-refused");
+    let laying = || Options {
+        publish_in_background: true,
+        ords_behind: true,
+        ..opts()
+    };
+    let mut model = Model::new();
+    let mut db = Db::create(&d, laying()).unwrap();
+    write(&mut db, &mut model, 0..2000, 0);
+    db.flush().unwrap();
+    let last = live(&db).pop().unwrap();
+    drop(db);
+    damage(&d, &last);
+    let mut db = Db::open(&d, laying()).unwrap();
+    write(&mut db, &mut model, (0..2000).step_by(10), 1);
+    let e = db.flush().expect_err("the damage answered").to_string();
+    assert!(e.contains(&last), "premise: {e}");
+    let mut told = 0;
+    for round in 2..8 {
+        write(&mut db, &mut model, (0..2000).step_by(10), round);
+        // Held until the ask is waiting for the landing.
+        let soon = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        db.hold_seal_landing_until(soon);
+        db.seal().unwrap();
+        if let Err(e) = db.maint_request(MaintAsk::Seals) {
+            assert!(e.to_string().contains(&last), "round {round}: {e}");
+            assert_eq!(db.seal_waits().ords_owed, 0, "round {round}");
+            told += 1;
+        }
+        while db.commit().is_err() {}
+    }
+    assert!(told > 0, "premise: no landing answered the ask");
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }

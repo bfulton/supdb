@@ -5296,3 +5296,72 @@ fn by_the_older_names_the_writer_batches_until_a_handle_writes() {
     drop(db);
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+/// Under a failure the store keeps, a run that has come to a seal's size is
+/// held from no write: every call answers the failure there, and no close is
+/// asked of the device ahead of a write.
+#[test]
+fn a_kept_failure_holds_no_run_from_its_writes() {
+    const SEAL: usize = 64 << 10;
+    let dir = crate::scratch::path("kept-holds-no-run");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = crate::db::Db::create(
+        &dir,
+        crate::Options {
+            atomicity: crate::Atomicity::Write,
+            sync: crate::SyncPolicy::Unlogged,
+            seal_bytes: SEAL,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut n = 0u32;
+    while db.live_table_bytes() < SEAL {
+        db.put(format!("k{n:08}").as_bytes(), &[7; 100]);
+        n += 1;
+    }
+    assert!(!db.table_handed(), "premise: held by nothing yet");
+    {
+        let _op = db.op();
+        assert!(db.run_waits(), "premise: a run");
+        db.keep_lost(std::io::Error::other("a barrier"));
+        db.hold_run_writes();
+    }
+    assert!(!db.table_handed(), "held for a close nobody may ask");
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A run whose close the device refused is closed by the write that ends it
+/// once the store keeps a failure: the refusal stands for no try there, since
+/// the close asks the device for nothing, and is made.
+#[test]
+fn a_kept_failure_lets_a_write_end_a_run_refused_its_close() {
+    let dir = crate::scratch::path("kept-refused-close");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut db = crate::db::Db::create(
+        &dir,
+        crate::Options {
+            sync: crate::SyncPolicy::Explicit,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    db.append(b"a", b"1");
+    db.append(b"b", b"2");
+    db.commit().unwrap();
+    assert!(db.direct.is_some(), "premise: a run");
+    db.fail_next_run_write();
+    db.delete(b"a");
+    assert!(db.direct.is_some(), "premise: the close refused");
+    assert_eq!(db.count(b"a").unwrap(), 1, "premise: not taken");
+    let e = std::io::Error::other("a seal's fsync");
+    db.shared.wedge(crate::db::KEPT_SEAL, &e);
+    db.put_if(b"c", None, b"3").expect_err("the kept failure");
+    assert!(db.lost.is_some(), "premise: kept");
+    db.delete(b"b");
+    assert!(db.direct.is_none(), "the close is made");
+    db.commit().expect_err("the kept failure");
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

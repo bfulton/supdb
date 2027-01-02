@@ -2226,9 +2226,10 @@ impl Reader {
     /// written. Returns the number of values handed: zero for a key that
     /// holds none, absent or deleted.
     ///
-    /// Until it returns it keeps everything the store replaces meanwhile. An
-    /// `f` that takes long is handed its values under a snapshot
-    /// (`snapshot`), whose reads keep no more than it does.
+    /// Until it returns it keeps everything the store replaces meanwhile, and
+    /// where the store closes meanwhile, what the close replaced stays until
+    /// this handle is dropped. An `f` that takes long is handed its values under
+    /// a snapshot (`snapshot`), whose reads keep no more than it does.
     pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> crate::Result<u64> {
         let _entered = self.entered();
         self.read_all_in::<F, false>(key, f)
@@ -3366,7 +3367,8 @@ impl Reader {
     /// keeps no more than that however long `f` takes, as a snapshot does
     /// (`snapshot`), but for a part of the block cache that is bounded. A
     /// shorter one, and any under `Isolation::Dirty`, keeps everything the
-    /// store replaces while it runs; and one made inside another operation of
+    /// store replaces while it runs, and what a close meanwhile replaced until
+    /// this handle is dropped; and one made inside another operation of
     /// this handle's keeps what that one does. A write `f` makes through this
     /// handle, or an isolation it sets, has a long one keep everything
     /// replaced from there on; a write through a second handle does not.
@@ -3498,20 +3500,24 @@ impl Reader {
             next.extend_from_slice(&last);
             next.push(0);
             page = (page * 2).min(SCAN_REST);
-            self.range_long(page);
+            self.range_long(limit.min(seen.saturating_add(page)), page);
         }
         Ok(seen)
     }
 
-    /// The pin of a range's walk whose next page is of `page` keys given its
-    /// end (`scan_ends`) where nothing is sealed: with no mean of the keys'
-    /// bytes to call it long by (`scan_wants_readahead`), it is once its pages
-    /// have come to their most. Of `scan`, over such a store, one of no limit is
-    /// from its start (`scan_walked`), which the limit of a range does not say.
+    /// The pin of a range's walk whose next page is of `page` keys, and will
+    /// have taken it to `span`, given its end (`range_ends`) where that is long,
+    /// as the page's own walk finds (`scan_walked`), which cannot ask beside a
+    /// cursor the range's callback has made. Where nothing is sealed, with no
+    /// mean of the keys' bytes to call it long by (`scan_wants_readahead`), it
+    /// is once its pages have come to their most. Of `scan`, over such a store,
+    /// one of no limit is from its start, which the limit of a range does not
+    /// say.
     #[inline(always)]
-    fn range_long(&self, page: usize) {
-        if page == SCAN_REST && self.state().mean_key_bytes == 0 {
-            self.scan_ends();
+    fn range_long(&self, span: usize, page: usize) {
+        let long = self.scan_wants_readahead(span);
+        if long.unwrap_or(page == SCAN_REST) {
+            self.range_ends();
         }
     }
 
@@ -3569,7 +3575,7 @@ impl Reader {
                     if slot.is_some() {
                         self.read_rest();
                     }
-                    self.range_long(page);
+                    self.range_long(limit.min(seen.saturating_add(page)), page);
                 }
             }
             Ok(seen)

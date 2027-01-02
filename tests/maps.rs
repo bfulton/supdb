@@ -1078,10 +1078,13 @@ fn a_conditional_write_refused_behind_a_failure_it_met_answers_the_refusal() {
             db.append(b"z", b"z");
             db.commit().unwrap();
             assert!(run_open(&d), "{what}, premise: a run");
+            // Held, since the log has nothing to be told of a run landed.
+            db.hold_seal_landing(true);
             db.fail_next_wal_write(0);
             db.refuse_blocks(BlockSite::Any, n, u64::MAX);
             let answer = db.put_if(b"k", Some(b"old"), &value);
             db.refuse_blocks(BlockSite::Any, 0, 0);
+            db.hold_seal_landing(false);
             let met = !db.fail_no_wal_write();
             let now = read_vec(&db, b"k");
             let made = match &answer {

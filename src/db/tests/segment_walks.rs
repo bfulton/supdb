@@ -235,7 +235,8 @@ fn the_pieces_of_every_partition_are_found_in_one_walk() {
             let walks = AtomicU64::new(0);
             let asks = &db.shared.asks;
             let bounds = fences_read(|| {
-                bound_pieces_of(&st.segs, None, (false, asks), &walks, &db.r).unwrap();
+                let all = bound_pieces_of(&st.segs, None, (false, asks), &walks, &db.r, &|| false);
+                assert!(all.unwrap());
             });
             let mut most = 0;
             for p in &st.segs[..parts] {
@@ -260,6 +261,63 @@ fn the_pieces_of_every_partition_are_found_in_one_walk() {
         assert!(few > 0, "premise: the fences are read");
         assert!(many * few_n < 2 * few * many_n, "{many} fences, {few}");
     }
+}
+
+/// A landing's walks of its pieces' bounds end where nobody is left to read
+/// them, asked ahead of each (`Maint::bounds_unread`): what one waited for may
+/// have had the forms given up that the rest were for.
+#[test]
+fn a_landings_walks_end_where_nobody_is_left_to_read_them() {
+    let opts = Options {
+        publish_in_background: false,
+        l0_trigger: 1000,
+        zpages: ZPages::Off,
+        ..Options::default()
+    };
+    let (mut db, d, keys) = partitioned("bounds-unread", 3, opts);
+    for k in (0..keys).step_by(30) {
+        db.put(&key(k), b"again");
+    }
+    db.commit().unwrap();
+    // No scan has come, so its landing leaves the piece with no bounds.
+    db.seal().unwrap();
+    db.settle().unwrap();
+    in_op(&db, |st| {
+        let (parts, pieces) = st.segs.split_at(st.parts);
+        let met = || {
+            let over = |p: &Seg, q: &Seg| fences_overlap(&q.lo, &q.hi, &p.lo, &p.hi);
+            let pairs = parts
+                .iter()
+                .flat_map(|p| pieces.iter().map(move |q| (p, q)));
+            pairs.filter(move |(p, q)| over(p, q))
+        };
+        let bounded = || {
+            met()
+                .filter(|(p, q)| q.bounds.get(p.blob.id()).is_some())
+                .count()
+        };
+        assert!(met().count() > 2 && bounded() == 0, "premise");
+        let (walks, asked) = (AtomicU64::new(0), std::cell::Cell::new(0));
+        let walked = |unread: &dyn Fn() -> bool| {
+            bound_pieces_of(
+                &st.segs,
+                None,
+                db.r.bounds_by_heads(),
+                &walks,
+                &db.r,
+                unread,
+            )
+            .unwrap()
+        };
+        let one = || asked.replace(asked.get() + 1) > 0;
+        assert!(!walked(&one), "the rest are left");
+        let made = || walks.load(AtomicOrdering::Relaxed) as usize;
+        assert_eq!((made(), bounded(), asked.get()), (1, 1, 2));
+        assert!(walked(&|| false));
+        assert_eq!((made(), bounded()), (met().count(), met().count()));
+    });
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// Whether the look after a scan planned.
@@ -968,7 +1026,7 @@ fn bounds_over_a_lost_record_are_not_kept() {
         );
         assert!(p.bounds.get(seg.blob.id()).is_none(), "premise");
         let (walks, by_heads) = (AtomicU64::new(0), db.r.bounds_by_heads());
-        bound_pieces_of(&st.segs, None, by_heads, &walks, &db.r).unwrap();
+        assert!(bound_pieces_of(&st.segs, None, by_heads, &walks, &db.r, &|| false).unwrap());
         assert_eq!(walks.load(AtomicOrdering::Relaxed), 1, "premise");
         assert!(p.bounds.get(seg.blob.id()).is_none(), "kept");
         let rested =

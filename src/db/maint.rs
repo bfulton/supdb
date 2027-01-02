@@ -2366,31 +2366,31 @@ impl Maint {
         // takes them.
         let near = self.shared.reads_near.load(AtomicOrdering::Acquire);
         if self.cache_on() && near {
-            // Only where a table stands to read them
-            // (`Options::land_bounds_read`): the writer with its forms
-            // given up makes none, and a handle that comes walks its own.
-            // Nor where no table stands at all and no handle is live to
-            // make one: a load no scan has run beside builds no table, and
-            // its landings' bounds were held by pieces nobody read before
-            // the merges that retired them -- at thirty million keys under
-            // 332 MiB, 1,400 pieces held 117 MB of them in the sync the
-            // shuffled load ends in.
-            if self.opts.land_bounds_read
-                && (self.shared.writer_forms_off.load(AtomicOrdering::Acquire)
-                    || self.shared.own().block_tables.load(AtomicOrdering::Relaxed) == 0)
-                && self.shared.table_handles.load(AtomicOrdering::Relaxed) == 0
-            {
-                self.shared
-                    .asks
-                    .land_bounds_left
-                    .fetch_add(1, AtomicOrdering::Relaxed);
-                return Ok(());
-            }
+            let (asks, unread) = (&self.shared.asks, || self.bounds_unread());
             let ask = out_of_core(&self.opts, self.shared.zgate.load()).then_some(&*self.shared);
-            let by_heads = (self.opts.bounds_by_heads, &self.shared.asks);
-            bound_pieces_of(segs, ask, by_heads, &self.shared.asks.land_bounds, &self.r)?;
+            let by_heads = (self.opts.bounds_by_heads, asks);
+            if unread()
+                || !bound_pieces_of(segs, ask, by_heads, &asks.land_bounds, &self.r, &unread)?
+            {
+                asks.land_bounds_left.fetch_add(1, AtomicOrdering::Relaxed);
+            }
         }
         Ok(())
+    }
+
+    /// Whether a landing's bounds have nobody to read them
+    /// (`Options::land_bounds_read`): the writer with its forms given up
+    /// makes no table, and a handle that comes walks its own. Nor where no
+    /// table stands at all and no handle is live to make one: a load no scan
+    /// has run beside builds no table, and its landings' bounds were held by
+    /// pieces nobody read before the merges that retired them -- at thirty
+    /// million keys under 332 MiB, 1,400 pieces held 117 MB of them in the
+    /// sync the shuffled load ends in.
+    fn bounds_unread(&self) -> bool {
+        self.opts.land_bounds_read
+            && (self.shared.writer_forms_off.load(AtomicOrdering::Acquire)
+                || self.shared.own().block_tables.load(AtomicOrdering::Relaxed) == 0)
+            && self.shared.table_handles.load(AtomicOrdering::Relaxed) == 0
     }
 
     /// The window a merge asks ahead of its walk of each input: a store

@@ -1316,10 +1316,11 @@ pub struct Options {
     /// default, where the readahead is what the scan goes on to use. It is not
     /// the device's readahead window.
     ///
-    /// Under any advice, a scan at or above it is a long one, which keeps no
-    /// more of the tables and files the store replaces while it runs than a
-    /// snapshot does, until a write is made through its own handle or an
-    /// isolation set there (`Reader::scan`). Where nothing is sealed there is
+    /// Under any advice, a scan at or above it is a long one. Outside
+    /// `Isolation::Dirty` and another call of its handle's, one keeps no more of
+    /// the tables and files the store replaces while it runs than a snapshot
+    /// does, until a write is made through that handle or an isolation set there
+    /// (`Reader::scan`). Where nothing is sealed there is
     /// no such mean: a scan of no limit alone is long, and one with an end once
     /// it has walked about a thousand keys.
     pub scan_readahead_bytes: usize,

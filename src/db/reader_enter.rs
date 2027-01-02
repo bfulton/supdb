@@ -1636,11 +1636,21 @@ impl Reader {
 
     /// A cursor counted out, before its read ends (`cursors`). The last of
     /// those that stand takes away the end the first gave the handle's pin,
-    /// before the unpin, so that the slot's next pin is found with none.
+    /// before the unpin, so that the slot's next pin is found with none. Not
+    /// inside a call begun beside it, a scan whose callback drops it: the call
+    /// reads under that end, and would keep all that is replaced from here on.
+    /// The end is a long scan's from there, which goes with the handle's last
+    /// operation (`ENDED`).
     pub(super) fn cursor_gone(&self) {
         let left = self.cursors.get() - 1;
         self.cursors.set(left);
-        if self.cursor_upto.get() && cursor_end_gone(&self.shared.readers, self.own(), left) {
+        if !self.cursor_upto.get() {
+            return;
+        }
+        if left == 0 && self.depth_plain() > 1 {
+            self.cursor_upto.set(false);
+            self.depth.set(self.depth.get() | ENDED);
+        } else if cursor_end_gone(&self.shared.readers, self.own(), left) {
             self.cursor_upto.set(false);
             self.upto.set(u64::MAX);
         }
@@ -1704,11 +1714,28 @@ impl Reader {
     pub(super) fn scan_ends(&self) {
         // The depth with its marks, so of a handle nobody has moved; and a
         // call's, not a cursor's at its next page.
-        if self.slot.is_some()
-            && self.depth.get() == 1
-            && self.cursors.get() == 0
-            && self.upto.get() == u64::MAX
-        {
+        if self.depth.get() == 1 && self.cursors.get() == 0 {
+            self.long_scan_ends();
+        }
+    }
+
+    /// `scan_ends` asked by a range itself, between two of its pages
+    /// (`range_long`): where it is its handle's one call in progress, whatever
+    /// cursors stand that its callback made before it was found long. Those
+    /// hold copies alone between their pages, and read the range's state. A
+    /// walk cannot ask so, which may be a cursor's page inside a call that is
+    /// no scan, a write's among them.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn range_ends(&self) {
+        if self.depth.get() & MOVED == 0 && self.outermost() {
+            self.long_scan_ends();
+        }
+    }
+
+    /// `scan_ends` of a call that may be given an end.
+    fn long_scan_ends(&self) {
+        if self.slot.is_some() && self.upto.get() == u64::MAX {
             if self.isolation_now() != Isolation::Dirty {
                 let rd = &self.shared.readers;
                 self.upto.set(rd.close_holding(self.own(), IN_PLACE));

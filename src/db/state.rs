@@ -1507,6 +1507,10 @@ pub(super) struct Shared {
     /// An error of the segment work's, for the writer's next commit to
     /// return: one slot, the first error kept.
     pub(super) maint_err: crate::sync::AtomicPtr<std::io::Error>,
+    /// Every failure left there since the store's close began (`Db::close`),
+    /// which no commit comes after, what waited then among them (`begin_close`).
+    /// `None` in a store that is not closing.
+    pub(super) met_closing: std::sync::Mutex<Option<Vec<std::io::Error>>>,
     /// Whether a `fork` left the store to this process's parent.
     pub(super) forked: forked::Forked,
     /// The store is closing: the segment work's thread joins what is in
@@ -4452,18 +4456,57 @@ impl Shared {
         }
     }
 
-    /// `e` kept for the writer's next commit, unless an error is waiting.
+    /// `e` kept for the writer's next commit, unless an error is waiting; or,
+    /// once the store closes, for the close with every other (`met_closing`).
     /// A failed sync or barrier is kept before it comes here, never left
     /// to be answered once: the segment work's (`Maint::post`) and the
     /// writer's (`Db::owe`, through `Db::heard`).
     pub(super) fn put_maint_err(&self, e: std::io::Error) {
-        let p = Box::into_raw(Box::new(e));
-        if !put_where_empty(&self.maint_err, p) {
-            // SAFETY: never published, still this call's.
-            drop(unsafe { Box::from_raw(p) });
+        // Held until the error is where it waits, for a close that begins
+        // meanwhile. Not in a child, where a thread of the parent's may have
+        // held it at the fork.
+        let mut closing = (!self.forked.here()).then(|| self.met_closing());
+        match closing.as_deref_mut().and_then(Option::as_mut) {
+            Some(met) => met.push(e),
+            None => {
+                let p = Box::into_raw(Box::new(e));
+                if !put_where_empty(&self.maint_err, p) {
+                    // SAFETY: never published, still this call's.
+                    drop(unsafe { Box::from_raw(p) });
+                }
+            }
         }
+        drop(closing);
         // The writer's wait for room reads an error as its answer.
         self.room_wakers.wake();
+    }
+
+    /// What a close has been left, whatever a panic under the lock left of
+    /// it: a list is whole at every instant.
+    fn met_closing(&self) -> std::sync::MutexGuard<'_, Option<Vec<std::io::Error>>> {
+        self.met_closing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The store's close begins: what waits for a commit is the close's to
+    /// tell, and everything left there from here on (`put_maint_err`), and no
+    /// step of the close answers it. Made again, it takes what the stop of the
+    /// seal queue has put there since (`wedge`). A child the store's process
+    /// forked has the one refusal, which its first step answers.
+    pub(super) fn begin_close(&self) {
+        if !self.forked.here() {
+            let mut met = self.met_closing();
+            let waits = self.take_maint_err();
+            met.get_or_insert_default().extend(waits);
+        }
+    }
+
+    /// Every failure left for the close since it began.
+    pub(super) fn left_closing(&self) -> Vec<std::io::Error> {
+        if self.forked.here() {
+            return self.take_maint_err().into_iter().collect();
+        }
+        self.begin_close();
+        self.met_closing().take().unwrap_or_default()
     }
 
     /// A merge put off for want of room, `code` why (`no_room`).

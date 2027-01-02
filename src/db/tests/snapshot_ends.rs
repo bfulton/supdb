@@ -635,6 +635,43 @@ fn a_scan_of_no_limit_ends_its_pin_whatever_it_reads() {
     }
 }
 
+/// Where something is sealed a range is long by its bytes, as a scan of a
+/// limit is: one of many pages of keys that stops short of them gives its
+/// handle's pin no end.
+#[test]
+fn a_range_over_sealed_records_is_long_by_its_bytes() {
+    const LONG: usize = 1 << 30;
+    for (store, base) in batch_stores() {
+        let opts = Options {
+            scan_readahead_bytes: LONG,
+            ..base
+        };
+        let (d, mut db) = fixture("range-by-bytes", opts);
+        fill(&mut db, 1);
+        let r = db.reader().unwrap();
+        {
+            let _op = r.entered();
+            let mean = r.state().mean_key_bytes;
+            assert!(mean > 0, "premise: {store}: something sealed");
+            assert!(mean * 8000 < LONG, "premise: {store}: {mean} a key");
+        }
+        let past = [0xff; 5];
+        let range: Scan = &|r, f| {
+            let n = r.scan_range(b"", &past, usize::MAX, |_: &[u8], _: &[u8]| f());
+            assert!(
+                matches!(n, Ok(4000)),
+                "premise: pages up to their most: {n:?}"
+            );
+            n
+        };
+        assert_eq!(ends_over(&r, store, range), [ENDLESS; 2], "{store}");
+        let all: Scan = &|r, f| r.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| f());
+        assert!(a_scans(ends_over(&r, store, all)[0]), "premise: {store}");
+        drop((r, db));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// The end a long scan gives its handle's pin stands for every operation
 /// begun inside the scan, a cursor kept past it included, and goes with the
 /// last of them however that ends: by its keys, by a panic of the callback, or
@@ -1629,7 +1666,9 @@ fn by_the_end(w: [usize; 5]) -> [usize; 4] {
 
 /// What the store replaces beside a long scan held up in its callback goes as
 /// it does beside a cursor at rest over the same state, whatever the scan
-/// does meanwhile; beside one of a range it goes from where the range is
+/// does meanwhile, its callback's own cursors included, kept or not, and the
+/// end of one that stood as the scan began; beside one of a range it goes from
+/// where the range is
 /// long. Of the forms it keeps what `the_forms_a_long_scan_holds_are_bounded`
 /// says. The scan answers its own state to its end. One of a few keys keeps it
 /// all until it ends.
@@ -1640,7 +1679,11 @@ fn a_long_scan_keeps_no_more_than_a_cursor_over_its_walk() {
             ("a cursor", 0),
             ("a scan", 10),
             ("a scan with one inside", 10),
+            ("a scan that drops the cursor it began beside", 10),
             ("a range", 2100),
+            ("a range that drops the cursor it began beside", 2100),
+            ("a range that makes a cursor", 2100),
+            ("a range that makes a cursor and keeps it", 2100),
             ("a few keys", 10),
         ];
         let mut kept = Vec::new();
@@ -1671,9 +1714,20 @@ fn a_long_scan_keeps_no_more_than_a_cursor_over_its_walk() {
                 }
             };
             let mut n = 0;
+            let beside = how.ends_with("the cursor it began beside");
+            let mut cursor = beside.then(|| r.cursor(b"", 1));
             let mut see = |_: &[u8], v: &[u8]| {
                 assert_eq!(v, [1; 100], "{name}, {how}");
                 n += 1;
+                if n == 1 {
+                    drop(cursor.take());
+                    if how.starts_with("a range that makes a cursor") {
+                        cursor = Some(r.cursor(b"", 1));
+                    }
+                    if !how.ends_with("keeps it") {
+                        cursor = None;
+                    }
+                }
                 if n == at {
                     if how == "a scan with one inside" {
                         sees(&r, 1);
@@ -1688,10 +1742,14 @@ fn a_long_scan_keeps_no_more_than_a_cursor_over_its_walk() {
                     rewrite();
                     at
                 }
-                "a range" => r.scan_range(b"", &past, usize::MAX, &mut see).unwrap(),
+                _ if how.starts_with("a range") => {
+                    r.scan_range(b"", &past, usize::MAX, &mut see).unwrap()
+                }
                 "a few keys" => r.scan(b"", 20, &mut see).unwrap(),
                 _ => r.scan(b"", usize::MAX, &mut see).unwrap(),
             };
+            assert_eq!(cursor.is_some(), how.ends_with("keeps it"), "premise");
+            drop(cursor);
             assert_eq!(walked, n, "{name}, {how}");
             assert!(n >= at, "premise: {name}, {how}: held at a key");
             kept.push(rounds);

@@ -144,11 +144,12 @@ use super::*;
 // each merge -- does so through a handle of its own held from before the
 // names it covers, so a failure one reports is reported to each other's next
 // fsync, and kept by whichever hears it. Reads go on. Of the writes made
-// before the commit that refuses them the store takes all but two: one that
+// before the commit that refuses them the store takes all but three: one that
 // ends an ordered run is dropped, and so is the first after a `sync` handed the
 // live table to a seal (`Options::adaptive_shape`, with the segment work on a
 // thread of its own), which freezes that table, where the stopped queue leaves
-// no room for it among the frozen ones. A failed write that is put back -- the
+// no room for it among the frozen ones, and so is each of the `Db`'s under
+// `Atomicity::Write` that finds the table its handles write to full or closed. A failed write that is put back -- the
 // log's, a run's, a merge's whose output is dropped with its inputs standing --
 // is answered once, by the call that met it or by the next commit. So is a
 // rotation of the log that is refused, and the step that says in the log that a
@@ -172,9 +173,9 @@ use super::*;
 /// - A commit that answers `Err` leaves none of its batch staged, and the
 ///   next commit starts a batch of its own. After a sync that failed, every
 ///   `commit`, `sync`, `flush`, `settle` and `close` answers
-///   `ErrorKind::Kept` until the store is opened again; reads go on. Whether
-///   the batch whose commit made the failed sync is in the store then is the
-///   device's to say.
+///   `ErrorKind::Kept` until the store is opened again, once a write refused
+///   before it has been told of; reads go on. Whether the batch whose commit
+///   made the failed sync is in the store then is the device's to say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncPolicy {
     /// One fdatasync per commit. Durable per batch, LMDB's boundary.
@@ -252,8 +253,8 @@ pub enum SyncPolicy {
     /// run is held and written as under `Explicit`, and a commit of it that the
     /// device refuses a write answers as there; under [`Atomicity::Write`],
     /// which takes no write back, its batch is held on with the commits before
-    /// it, and once they come to `Options::seal_bytes` no write is taken until
-    /// the device takes them.
+    /// it, and once they come to the size a table is sealed at
+    /// (`Options::seal_bytes`) no write is taken until the device takes them.
     ///
     /// Choose it over `Explicit` where syncs are rare, or never made: a `sync`
     /// here writes segments, where that one writes a log. It is the one policy
@@ -291,9 +292,10 @@ pub enum Atomicity {
     /// `append` or a `delete` of the `Db`'s answers nothing, and where the
     /// store did not take one -- a key or a value past its limits, its memory
     /// refused, or no room on the device for the ordered load it ends, or for
-    /// one that has come to `Options::seal_bytes` -- the next `commit`,
-    /// `rollback`, `sync`, `flush` or `close` says so, once, of the first of
-    /// them, and of no other that was refused behind it. Any other `Err` of
+    /// one that has come to the size a table is sealed at
+    /// (`Options::seal_bytes`) -- the next `commit`, `rollback`, `sync`, `flush`
+    /// or `close` says so, once, of the first of them, and of no other that was
+    /// refused behind it. Any other `Err` of
     /// those is of the store's work behind the writes. Neither drops a write the
     /// store took, and while either waits to be answered the writes after it
     /// are made, where nothing refuses them too.
@@ -481,9 +483,10 @@ pub enum Upkeep {
     ///   small, where level 2 files a small one itself.
     ///
     /// At every level the forms are given up where nobody scans and keeping
-    /// them has cost the writer and the point reads more than building them
-    /// again would, or where the writes outrun the thread: nothing is filed
-    /// from then on, and the next scan has them built again.
+    /// them has cost the point reads, the merges that land and, beside point
+    /// reads, the writer more than building them again would, or where the
+    /// writes outrun the thread: nothing is filed from then on, and the next
+    /// scan has them built again.
     ///
     /// A level past 3 is 3, and 0 lends a commit's batch as 1 does without
     /// the cases in which a commit of 1 files or waits for a burst's.

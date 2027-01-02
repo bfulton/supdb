@@ -293,6 +293,41 @@ fn a_landing_that_waits_for_the_records_of_its_bounds_gives_the_forms_up() {
     }
 }
 
+/// What a landing waits for in the records its walk reads is told a stretch of
+/// them at a time, beside what the scans pay back meanwhile, and each stretch's
+/// once: nothing of one before its records are read, and the last with the walk.
+#[test]
+fn a_landings_waits_are_told_a_stretch_of_records_at_a_time() {
+    const WAIT: u64 = 1_000;
+    let d = crate::scratch::path("forms-room-stretches");
+    let _ = std::fs::remove_dir_all(&d);
+    let inject = std::sync::Arc::new(ZInject::new());
+    let opts = Options {
+        zpages: ZPages::Off,
+        zpages_inject: Some(inject.clone()),
+        ..Options::default()
+    };
+    let db = Db::create(&d, room_to_build(opts)).unwrap();
+    inject.op_cpu_ns.store(7, AtomicOrdering::Release);
+    inject.op_wall_ns.store(7 + WAIT, AtomicOrdering::Release);
+    let told = || db.shared.fault_ns.load(AtomicOrdering::Relaxed) / WAIT;
+    let waits = RecordWaits::new(&db.r);
+    for stretch in 0..3 {
+        // The fault of the stretch, which falls at its first record.
+        inject.add_faults(1);
+        for _ in 0..RECORDS_TOLD {
+            waits.reading();
+            assert_eq!(told(), stretch, "the stretches before it");
+        }
+    }
+    for _ in 0..2 {
+        waits.over();
+        assert_eq!(told(), 3, "the last, and once");
+    }
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A handle whose scans all go by the merged path, no partition there to
 /// hang blocks on or the forms off, is one the forms are published for:
 /// its next scan may take the block path.

@@ -171,7 +171,7 @@ impl Db {
     /// instance: that is answered once, and of the writes behind it alone by an
     /// answer of their own. Nor under a kept failure (`Db::lost`), which waits for
     /// every call: the close asks for nothing there (`run_close_asks`), and is
-    /// made.
+    /// made, but of a run whose writer could not be made again (`close_cut_run`).
     #[cold]
     #[inline(never)]
     fn close_refused(&self) -> bool {
@@ -2852,11 +2852,11 @@ impl Db {
     ///   promotion of pieces to partitions, that failed for anything but want
     ///   of room. So a store with a damaged segment that is due to be merged,
     ///   and nothing else due, refuses one commit for each seal that lands.
-    /// - By no commit, and only by the `settle` or the `flush` that waits
-    ///   for it: a merge, or a promotion of pieces to partitions, that
-    ///   failed for want of room, which a `flush`, a `settle` or a later
-    ///   plan makes again (`Stats::merges_put_off`); and any merge that opening the store
-    ///   began, or that followed from it.
+    /// - By no commit, and only by the `settle`, the `flush` or the `close`
+    ///   that waits for it: a merge, or a promotion of pieces to partitions,
+    ///   that failed for want of room, which a `flush`, a `settle` or a later
+    ///   plan makes again (`Stats::merges_put_off`); and any merge that opening
+    ///   the store began, or that followed from it.
     ///
     /// The block cache is upkeep a commit does too, and a failure of that is
     /// no commit's: the read that needs the bytes answers it.
@@ -3080,11 +3080,12 @@ impl Db {
         if self.shared.forked.here() {
             return self.keep_wedged();
         }
+        let asked = self.close_was_refused();
         let e = self.answer_pending(e);
         self.refused = Refused::Nothing;
         let e = self.fail_staged(e);
         self.answer_unsaid();
-        self.look_behind_answer();
+        self.look_behind_answer(asked);
         e
     }
 
@@ -3093,11 +3094,19 @@ impl Db {
     /// look at the handles, one of which may wait for a table (`share_look`), and
     /// the live table held to the size a seal takes it at. A program with a write
     /// refused in every batch wrote one table without end. What either meets is
-    /// the next commit's (`owe`).
+    /// the next commit's (`owe`). A run held for its size is closed first, as a
+    /// commit with nothing to answer closes it (`held_run_closed`), but where the
+    /// device has just refused that close (`asked`). One it refuses here is told
+    /// to nobody: the next such commit makes the same try, and answers it.
     #[cold]
     #[inline(never)]
-    fn look_behind_answer(&mut self) {
-        if !self.shared.puts_share || !self.goes_past() || self.mem_handed.is_some() {
+    fn look_behind_answer(&mut self, asked: bool) {
+        if !self.goes_past() {
+            return;
+        }
+        if self.mem_handed.is_some()
+            && (asked || !self.run_waits() || self.close_cut_run(None).is_err())
+        {
             return;
         }
         if let Err(e) = self.share_look() {
@@ -3123,7 +3132,7 @@ impl Db {
     pub(super) fn refuse_for_maint(&mut self, e: std::io::Error) -> std::io::Error {
         let e = self.heard(e);
         let e = self.fail_staged(e);
-        self.look_behind_answer();
+        self.look_behind_answer(false);
         e
     }
 
@@ -3502,7 +3511,11 @@ impl Db {
         match self.close_cut_run(None) {
             Ok(()) => true,
             Err(e) => {
-                self.refuse_for_close(&e);
+                if self.lost.is_some() {
+                    Db::drop_kept(e);
+                } else {
+                    self.refuse_for_close(&e);
+                }
                 false
             }
         }
@@ -3524,7 +3537,10 @@ impl Db {
     /// What is refused, of this or of the writes before it, is the answer, and
     /// leaves the run to be closed by the next call; a failed sync, or a writer
     /// that cannot be made again, is kept (`Db::lost`), as `why` where the
-    /// caller has a failure to answer.
+    /// caller has a failure to answer. That run is closed by no later call: the
+    /// next sync of its file may answer `Ok` over what the failed one lost, and
+    /// a manifest would name a segment the device refused. It stands as it was
+    /// cut, read from its table, until the store is opened again.
     #[cold]
     #[inline(never)]
     pub(super) fn close_cut_run(&mut self, why: Option<&std::io::Error>) -> Result<()> {
@@ -3532,6 +3548,9 @@ impl Db {
         // file.
         if self.shared.forked.here() {
             return Err(forked::refusal());
+        }
+        if self.lost.is_some() && self.direct.as_ref().is_some_and(|d| d.remake) {
+            return Err(self.answer_kept());
         }
         // Writes of a refused commit that no file has, where they stand
         // (`hold_run_writes`).
@@ -3660,7 +3679,9 @@ impl Db {
     /// manifest's slot and the log's header take, the slot what it lacks of the
     /// one written last, neither being ever cut (`manifest_write_slot`). A store
     /// of one file lays each file it makes on a boundary, and its slot has a row
-    /// for each a segment may have been given since (`SLOT_ROW`).
+    /// for each a segment may have been given since (`SLOT_ROW`), and the run's
+    /// own, whose name spells the low fence of the last partition in hex
+    /// (`close_run`).
     ///
     /// Of the run's commits, whatever is staged in its table behind them. One
     /// whose first commit was refused (`run_batch_stays`) has no index to write.
@@ -3689,7 +3710,12 @@ impl Db {
         let slot = |name: &str| vault::len(self.dir.join(name)).unwrap_or(0);
         let slots = MANIFEST_SLOTS.map(slot);
         let rows = match self.opts.one_file {
-            true => SLOT_ROW * self.segs().len() as u64,
+            true => {
+                let segs = self.segs();
+                let parts = &segs[..segs.partition_point(|s| s.level > 0)];
+                let fence = parts.last().map_or(0, |s| s.lo.len());
+                SLOT_ROW * segs.len() as u64 + 2 * fence as u64
+            }
             false => 0,
         };
         let landing = slots[0].abs_diff(slots[1]) + rows + (64 << 10);

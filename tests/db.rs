@@ -33617,3 +33617,59 @@ fn a_damaged_slot_of_a_piece_beside_a_delete_answers_no_older_value() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// A seal commits what is staged, so it answers a write the store refused as
+/// the commit would: none of the batch is committed or sealed, and the commit
+/// after it carries nothing of it.
+#[test]
+fn a_seal_answers_a_refused_write_and_commits_nothing_of_its_batch() {
+    let d = common::scratch("seal-refused-write");
+    let mut db = Db::create(&d, common::machine_options()).unwrap();
+    db.append(b"kept", b"v");
+    db.commit().unwrap();
+    db.append(b"staged", b"v");
+    db.append(&vec![b'k'; supdb::MAX_KEY_LEN + 1], b"v");
+    let e = db.seal().expect_err("the refused write");
+    assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
+    assert_eq!(db.count(b"staged").unwrap(), 0, "its batch dropped");
+    db.commit().unwrap();
+    drop(db);
+    let db = Db::open(&d, common::machine_options()).unwrap();
+    assert_eq!(db.count(b"staged").unwrap(), 0, "and never committed");
+    assert_eq!(db.count(b"kept").unwrap(), 1);
+    drop(db);
+    std::fs::remove_dir_all(&d).unwrap();
+}
+
+/// A `sync` may hand a live run of ordered ingest to its seal as it stands
+/// (`Options::adaptive_shape`). The write after it goes into a fresh table:
+/// what the sync covered is in the store once, before a reopen and after.
+#[test]
+fn a_write_behind_a_handed_run_adds_nothing_to_it() {
+    let d = common::scratch("write-behind-handed-run");
+    let o = || Options {
+        adaptive_shape: true,
+        ..common::machine_options()
+    };
+    let key = |i: u32| format!("k{i:06}").into_bytes();
+    let mut db = Db::create(&d, o()).unwrap();
+    let mut n = 0;
+    for round in 0..4 {
+        for _ in 0..200 {
+            db.append(&key(n), b"v");
+            n += 1;
+        }
+        db.commit().unwrap();
+        db.sync().unwrap();
+        for i in 0..n {
+            assert_eq!(db.count(&key(i)).unwrap(), 1, "round {round}: {i}");
+        }
+    }
+    db.close().unwrap();
+    let db = Db::open(&d, o()).unwrap();
+    for i in 0..n {
+        assert_eq!(db.count(&key(i)).unwrap(), 1, "reopened: {i}");
+    }
+    drop(db);
+    std::fs::remove_dir_all(&d).unwrap();
+}

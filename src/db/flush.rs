@@ -1599,17 +1599,15 @@ impl Db {
     /// the open replayed from the log: the commits of an ordered run in the
     /// clear that closed into a seal still in flight included, since the
     /// run's file is synced under its temp name, which the open recovers
-    /// from until a manifest names the segment (`SyncPolicy`). After a
-    /// failed sync of the log or
-    /// of an ordered run's file every `sync` answers that error until the
-    /// store is reopened (`SyncPolicy`).
+    /// from until a manifest names the segment (`SyncPolicy`).
     ///
     /// A failure the store keeps (`SyncPolicy`, `Db::lost`) -- a failed
     /// sync of the log or of an ordered run's file, a seal that fails at
     /// any step, a manifest slot's failed write or fdatasync, any other
     /// failed sync or barrier of the store's files -- is this `sync`'s
     /// answer, and every `sync`'s after it until the store is reopened,
-    /// whatever the log holds: it promises nothing then. A failed fsync of
+    /// whatever the log holds, once a write refused before it has been told
+    /// of: it promises nothing then. A failed fsync of
     /// the store's directory that the writer's own handle on it hears at
     /// the `sync`'s barrier, before any other party keeps it, has the
     /// names the barrier is for guarded as after a failed barrier of the
@@ -1872,8 +1870,8 @@ impl Db {
     /// dropped before that landing, without its `close`, joins the merge,
     /// lands nothing of it and drops what was owed; the next open removes
     /// the merge's outputs, which no manifest names. A merge that fails for
-    /// want of room is made again, and told to no call but a `settle` that
-    /// waits for it (`Stats::merges_put_off` counts it).
+    /// want of room is made again, and told to no call but a `settle` or a
+    /// `close` that waits for it (`Stats::merges_put_off` counts it).
     ///
     /// A failure the store keeps (`SyncPolicy`, `Db::lost`) -- a failed
     /// sync of the log or of an ordered run's file, a seal that fails to
@@ -1881,7 +1879,8 @@ impl Db {
     /// steps, a manifest slot's failed write or fdatasync, any other failed
     /// sync or barrier of the store's files -- is the answer of the flush
     /// that meets it and of every flush after it until the store is
-    /// reopened, which seals nothing.
+    /// reopened, which seals nothing, once a write refused before it has been
+    /// told of.
     ///
     /// A copy of the store's directory as it stood at one instant after the
     /// flush -- a snapshot of the volume -- opens with every commit, from

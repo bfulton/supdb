@@ -434,3 +434,38 @@ fn a_store_whose_segment_works_thread_is_refused_is_not_made_or_opened() {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+/// A close of a run that meets a seal's thread refused has replaced the run's
+/// table all the same. A write after it goes into the fresh table, and the
+/// writer reads it until the commit that answers the kept failure drops it,
+/// whether the segment work has a thread of its own or not.
+#[test]
+fn a_write_behind_a_cut_runs_refused_seal_goes_into_the_fresh_table() {
+    for background in [true, false] {
+        let what = format!("background {background}");
+        let d = scratch(&format!("cut-run-{background}"));
+        let o = Options {
+            publish_in_background: background,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, o).unwrap();
+        for i in 0..100 {
+            db.append(&key(i), b"A");
+        }
+        db.commit().unwrap();
+        assert!(db.live_ordered(), "{what}: premise: a run");
+        db.append(&key(100), b"A");
+        db.fail_next_run_write();
+        refuse(&db, REFUSE_SEAL);
+        let e = db.commit().expect_err("the seal's refusal");
+        assert!(!standing(&db, REFUSE_SEAL), "{what}: premise: refused");
+        assert_eq!(e.kind(), crate::ErrorKind::Kept, "{what}: {e}");
+        db.append(&key(200), b"B");
+        assert_eq!(values(&db, &key(200)), [b"B".to_vec()], "{what}: staged");
+        let e = db.commit().expect_err("kept");
+        assert_eq!(e.kind(), crate::ErrorKind::Kept, "{what}: {e}");
+        assert!(values(&db, &key(200)).is_empty(), "{what}: dropped");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

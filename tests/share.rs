@@ -4022,9 +4022,12 @@ fn a_write_not_taken_is_told_ahead_of_a_failure_that_dropped_none() {
                 model.insert(b"k".to_vec(), b"new".to_vec());
             }
             let end_run = |db: &mut Db| {
+                // Held, since the log has nothing to be told of a run landed.
+                db.hold_seal_landing(true);
                 db.fail_next_wal_write(0);
                 assert!(db.put_if(b"k", Some(b"old"), b"new").unwrap(), "{what}");
                 assert!(!db.fail_no_wal_write(), "{what}, premise: refused");
+                db.hold_seal_landing(false);
             };
             if waits == log && !behind {
                 end_run(&mut db);
@@ -4163,9 +4166,12 @@ fn a_failure_a_conditional_write_is_made_past_is_the_commits() {
         db.append(&key(1), b"b");
         db.commit().unwrap();
         assert!(db.run_attends().is_some(), "{mode}, premise: a run");
+        // Held, since the log has nothing to be told of a run landed.
+        db.hold_seal_landing(true);
         db.fail_next_wal_write(0);
         assert!(db.delete_if(&key(0), Some(b"a")).unwrap(), "{mode}: made");
         assert!(!db.fail_no_wal_write(), "{mode}, premise: the log refused");
+        db.hold_seal_landing(false);
         assert!(values(&db, &key(0)).is_empty(), "{mode}");
         match db.put_if(&key(2), None, b"c") {
             Ok(made) => assert!(made && mode == "by write", "{mode}: {made}"),
@@ -4212,12 +4218,15 @@ fn a_refusal_behind_a_failure_is_no_later_writes_answer() {
             db.append(&key(turn), b"b");
             db.commit().unwrap();
             assert!(db.run_attends().is_some(), "{what}, premise: a run");
+            // Held, since the log has nothing to be told of a run landed.
+            db.hold_seal_landing(true);
             if turn == 1 {
                 db.fail_next_wal_write(0);
             } else {
                 db.fail_next_loose_wal_handle();
             }
             assert!(db.delete_if(&key(0), Some(b"a")).unwrap(), "{what}: made");
+            db.hold_seal_landing(false);
             db.append(&long, b"v");
             let e = if rolled { db.rollback() } else { db.commit() };
             let e = e.expect_err("the log's failure").to_string();
@@ -4323,7 +4332,8 @@ fn a_conditional_write_that_cannot_end_a_run_answers_it_alone() {
             db.append(&key(0), b"a");
             db.append(&key(1), b"b");
             db.commit().unwrap();
-            assert!(db.run_attends().is_some(), "{what}, premise: a run");
+            let held = db.run_written_and_held().map(|(_, held)| held > 0);
+            assert_eq!(held, Some(true), "{what}, premise: held, on two processors");
             let write = |db: &mut Db| {
                 if put {
                     db.put_if(&key(0), Some(b"a"), b"new")
@@ -4375,7 +4385,8 @@ fn a_write_that_cannot_end_a_run_is_told_as_one_not_taken() {
             db.append(&key(0), b"a");
             db.append(&key(1), b"b");
             db.commit().unwrap();
-            assert!(db.run_attends().is_some(), "{what}, premise: a run");
+            let held = db.run_written_and_held().map(|(_, held)| held > 0);
+            assert_eq!(held, Some(true), "{what}, premise: held, on two processors");
             let write = |db: &mut Db| match call {
                 "put" => db.put(&key(0), b"new"),
                 "append" => db.append(&key(0), b"new"),
@@ -4418,15 +4429,17 @@ fn a_write_that_cannot_end_a_run_is_told_as_one_not_taken() {
 /// after as many writes as there were of them, the writes over keys its
 /// shared table holds already among them, whoever makes them: the table's
 /// length counts its keys and none of those, so a store written over a few of
-/// its keys read as near one point read for good.
+/// its keys read as near one point read for good. And each write counts once,
+/// one that gives the shared table a key it lacks like any other.
 #[cfg(feature = "testing")]
 #[test]
 fn writes_over_a_shared_tables_keys_count_toward_the_stretch_after_a_point_read() {
     const KEYS: usize = 4_000;
     const HOT: usize = 40;
-    for handle_writes in [false, true] {
+    for (handle_writes, fresh) in [(false, false), (false, true), (true, false), (true, true)] {
         for handle_reads in [false, true] {
-            let what = format!("a handle writes {handle_writes}, reads {handle_reads}");
+            let what =
+                format!("a handle writes {handle_writes}, reads {handle_reads}, new keys {fresh}");
             let d = common::scratch("share-near");
             let mut db = Db::create(&d, options()).unwrap();
             for i in 0..KEYS {
@@ -4450,7 +4463,10 @@ fn writes_over_a_shared_tables_keys_count_toward_the_stretch_after_a_point_read(
             while !db.points_far() {
                 assert!(wrote <= near + 2 * HOT, "{what}: near past {wrote}");
                 for i in 0..HOT {
-                    let k = key(i * 97);
+                    let k = match fresh {
+                        false => key(i * 97),
+                        true => key(KEYS + wrote + i),
+                    };
                     if handle_writes {
                         while !h.put(&k, b"again").unwrap() {
                             db.commit().unwrap();
@@ -4468,4 +4484,133 @@ fn writes_over_a_shared_tables_keys_count_toward_the_stretch_after_a_point_read(
             let _ = std::fs::remove_dir_all(&d);
         }
     }
+}
+
+/// A conditional put asks for the shared table as a put does. A conditional
+/// delete asks for none, as a delete does not: a store that only deletes
+/// keeps the one writer's table.
+#[test]
+fn a_conditional_delete_asks_for_no_shared_table() {
+    let _w = Watchdog::arm("a conditional delete waited a minute");
+    for put in [false, true] {
+        let (d, mut db, mut model) = loaded(&format!("cond-delete-asks-{put}"), options());
+        db.flush().unwrap();
+        assert!(!db.sharing(), "premise: the one writer's table");
+        assert_eq!(db.share_counts(), [0, 0, 0], "premise");
+        let k = key(2);
+        let old = model.get(&k).cloned().expect("premise: a key loaded");
+        if put {
+            assert!(db.put_if(&k, Some(&old), b"new").unwrap());
+            model.insert(k.clone(), b"new".to_vec());
+        } else {
+            assert!(db.delete_if(&k, Some(&old)).unwrap());
+            model.remove(&k);
+        }
+        db.commit().unwrap();
+        assert_eq!(db.sharing(), put, "a put: {put}");
+        assert_eq!(db.share_counts(), [u64::from(put), 0, 0], "a put: {put}");
+        assert_eq!(values(&db, &k).len(), usize::from(put));
+        drop(db);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+/// A write that ends a run of ordered ingest behind another write refused, where
+/// the device has refused the run nothing, is staged as any write behind a
+/// refusal is: the writer reads it until the commit drops the batch.
+#[test]
+fn a_write_behind_a_refused_one_ends_a_run_and_is_read() {
+    let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
+    let d = common::scratch("refused-ends-run");
+    let mut db = Db::create(&d, Options::default()).unwrap();
+    db.append(&key(0), b"a");
+    db.append(&key(1), b"b");
+    db.commit().unwrap();
+    assert!(db.run_attends().is_some(), "premise: a run");
+    db.append(&long, b"v");
+    db.delete(&key(0));
+    assert!(values(&db, &key(0)).is_empty(), "the writer's own delete");
+    let e = db.commit().expect_err("the write too long");
+    assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
+    assert_eq!(values(&db, &key(0)), [b"a".to_vec()], "dropped");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A commit that answers a failure holds the live table to a seal's size though
+/// its look at the handles was refused the table one of them waits for.
+#[test]
+fn a_look_refused_behind_a_failure_leaves_the_table_its_seal() {
+    const SEAL: usize = 64 << 10;
+    let d = common::scratch("look-refused-seals");
+    let opts = Options {
+        atomicity: Atomicity::Write,
+        sync: SyncPolicy::Unlogged,
+        direct_ingest: false,
+        seal_bytes: SEAL,
+        compact: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let mut n = 0u32;
+    let mut batch = |db: &mut Db| {
+        for _ in 0..100 {
+            let k = format!("{:08x}", n.wrapping_mul(0x9e37_79b1));
+            db.append(k.as_bytes(), &[7; 100]);
+            n += 1;
+        }
+    };
+    batch(&mut db);
+    db.commit().unwrap();
+    let one = db.live_table_bytes();
+    while db.live_table_bytes() < SEAL - one {
+        batch(&mut db);
+        db.commit().unwrap();
+    }
+    let r = db.reader().unwrap();
+    assert!(!r.put(b"a handle's", b"1").unwrap(), "premise: it waits");
+    db.put_segment_work_err("a merge's");
+    batch(&mut db);
+    batch(&mut db);
+    assert!(db.live_table_bytes() >= SEAL, "premise: due");
+    db.refuse_blocks(BlockSite::Any, 0, 1);
+    let e = db.commit().expect_err("what waits").to_string();
+    assert!(e.contains("a merge's"), "{e}");
+    assert_eq!(db.blocks_refused(), 1, "premise: the look refused");
+    assert!(db.live_table_bytes() < SEAL, "sealed all the same");
+    drop((r, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A handle refused for a full table is given room by the writer's next commit,
+/// one that answers a write the store did not take among them, in a store whose
+/// every table is shared as in one that shares on demand.
+#[test]
+fn a_commit_that_answers_a_refusal_makes_room_in_a_shared_writers_table() {
+    let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
+    let d = common::scratch("shared-refused-room");
+    let opts = Options {
+        atomicity: Atomicity::Write,
+        shared_writers: true,
+        sync: SyncPolicy::Unlogged,
+        scan_block_cache: false,
+        direct_ingest: false,
+        upkeep: supdb::db::Upkeep::Inline,
+        seal_bytes: 64 << 10,
+        compact: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    let r = db.reader().unwrap();
+    let mut n = 0;
+    while r.put(&key(n), &[7; 200]).unwrap() {
+        n += 1;
+        assert!(n < 1 << 20, "premise: the table fills");
+    }
+    db.append(&long, b"v");
+    let e = db.commit().expect_err("the write too long");
+    assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
+    assert!(r.put(&key(n), &[7; 200]).unwrap(), "that commit makes room");
+    drop((r, db));
+    let _ = std::fs::remove_dir_all(&d);
 }

@@ -1763,7 +1763,8 @@ fn a_bounds_walk_holds_a_rests_worth_whatever_it_passes() {
         held("a step", step);
         let walks = AtomicU64::new(0);
         let walk = most_under_a_hold(|| {
-            bound_pieces_of(&segs, None, db.r.bounds_by_heads(), &walks, &db.r).unwrap();
+            let heads = db.r.bounds_by_heads();
+            assert!(bound_pieces_of(&segs, None, heads, &walks, &db.r, &|| false).unwrap());
         });
         assert_eq!(walks.load(AtomicOrdering::Relaxed), 1, "{what}");
         let at = p.bounds.get(seg.blob.id()).unwrap();

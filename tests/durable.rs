@@ -3593,12 +3593,19 @@ fn a_held_runs_batch_that_fails_behind_its_write_is_written_by_no_drop() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// The run is open and nothing has been made of it.
+fn run_stands(db: &Db) {
+    assert!(db.run_synced_bytes().is_some(), "the run closed");
+    assert_eq!(db.levels(), (0, 0), "a segment made of the run");
+}
+
 /// A step of the recovery that fails is kept (`Db::lost`): the run's file
 /// cannot be found to cut, its name moved from under the store, so the
 /// batch cannot be taken back out of the run. The commit answers the
 /// device's own error, kept, the batch is read by no handle, every call
 /// after it answers until a reopen, and the run's commits before it are
-/// read on.
+/// read on. No write after it makes the cut again, which would close the run
+/// into a segment over a file the store has given up, with the name there again.
 #[test]
 fn a_runs_batch_that_cannot_be_cut_back_is_kept() {
     let d = scratch("dur-runwrite-uncut");
@@ -3626,12 +3633,17 @@ fn a_runs_batch_that_cannot_be_cut_back_is_kept() {
     reads(&h, "k1", "v1", "reads go on");
     kept(db.commit(), "a commit after");
     kept(db.sync(), "a sync after");
+    std::fs::rename(&aside, d.join(&name)).unwrap();
+    db.append(b"k3", b"v3");
+    kept(db.commit(), "a write after");
+    run_stands(&db);
     drop(h);
     db.crash();
-    std::fs::rename(&aside, d.join(&name)).unwrap();
     let db = Db::open(&d, opts).unwrap();
     reads(&db, "k1", "v1", "reopened");
-    assert!(read_vec(&db, b"k2").is_empty(), "reopened, the batch");
+    for k in [b"k2", b"k3"] {
+        assert!(read_vec(&db, k).is_empty(), "reopened, the batch");
+    }
     drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -16872,6 +16884,50 @@ fn a_finish_answers_a_helper_sync_taken_at_the_stop() {
         1,
         "the helper took the one sync due at the stop"
     );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A run whose refused batch could not be cut out of it for a failed sync, its
+/// helper's, which the cut joins, is made a segment by no write after: the next
+/// sync of its file may answer `Ok` over what that one lost, and a manifest would
+/// name the segment. Every call answers what was kept, and the run's commits are
+/// read from its table.
+#[test]
+fn a_run_cut_behind_a_failed_sync_is_made_no_segment() {
+    let d = scratch("dur-hrace-cut");
+    let fault = helper_seam(true, false);
+    fault.start_after_stop(true);
+    let opts = Options {
+        sync: SyncPolicy::EveryN(100),
+        segment: SegmentOptions {
+            write_piece: 4096,
+            sync_ahead: 16384,
+            helper_fault: Some(fault.clone()),
+            ..Default::default()
+        },
+        ..base()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in 0..3000u32 {
+        db.append(&hkey(k), &hval(k));
+    }
+    db.commit().unwrap();
+    assert_eq!(fault.failed(), 0, "premise: no sync of the helper's yet");
+    db.fail_next_run_write();
+    for k in 3000..3100u32 {
+        db.append(&hkey(k), &hval(k));
+    }
+    kept(db.commit(), "the batch, and the sync the cut met");
+    assert_eq!(fault.failed(), 1, "premise: the helper's, at the cut");
+    fault.arm(false);
+    for k in 4000..4002u32 {
+        db.append(&hkey(k), &hval(k));
+        kept(db.commit(), "a write after");
+        run_stands(&db);
+    }
+    assert_eq!(read_vec(&db, &hkey(2999)), [hval(2999)]);
+    assert!(read_vec(&db, &hkey(3000)).is_empty(), "the refused batch");
+    drop(db);
     let _ = std::fs::remove_dir_all(&d);
 }
 

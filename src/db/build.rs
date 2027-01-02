@@ -5,8 +5,9 @@ use crate::bytes::misread;
 use std::cell::Cell;
 
 /// `Blob::key_at` through the door, copied into `out`: the boundary key of
-/// a join the segment work makes with no handle in hand
-/// (`bound_pieces_of`), where a handle's join asks `Reader::cache_key_at`.
+/// a join the segment work makes (`bound_pieces_of`), from the raw file
+/// whichever form serves the partition, where a handle's own join asks
+/// `Reader::cache_key_at`.
 pub(super) fn raw_key_into(seg: &Seg, rank: usize, out: &mut Vec<u8>) -> bool {
     match seg.raw().key_at(rank) {
         Some(k) => {
@@ -283,31 +284,45 @@ fn snap_bounds_rested(rd: &Reader, seg: &Seg, unsealed: &Snapshot) -> Result<Vec
 /// against (`block_bounds_of`), as the boundary's own key written again is, and
 /// under a bound the forms themselves keep it out. A walk that reads none, as
 /// over keys whose heads are the whole of them, stamps nothing.
-struct RecordWaits<'a> {
+///
+/// Told a stretch of records at a time (`RECORDS_TOLD`), beside what the scans
+/// pay back meanwhile: told at a walk's end, the waits of a large partition's
+/// were set against the scans since the last commit alone.
+pub(super) struct RecordWaits<'a> {
     rd: &'a Reader,
-    /// The thread's faults and its stamp (`zstamp`) ahead of the first.
+    /// The records read of the stretch in progress, and the thread's faults and
+    /// its stamp (`zstamp`) ahead of the first of them.
+    read: Cell<u32>,
     from: Cell<Option<(Option<u64>, (u64, std::time::Instant))>>,
 }
 
+/// The boundary records a landing's walk reads between two tellings of what
+/// they waited, each of which reads the clocks and the thread's faults twice.
+pub(super) const RECORDS_TOLD: u32 = 64;
+
 impl<'a> RecordWaits<'a> {
-    fn new(rd: &'a Reader) -> RecordWaits<'a> {
+    pub(super) fn new(rd: &'a Reader) -> RecordWaits<'a> {
         RecordWaits {
             rd,
+            read: Cell::new(0),
             from: Cell::new(None),
         }
     }
 
     /// A record is about to be read.
     #[inline]
-    fn reading(&self) {
-        if self.from.get().is_none() {
+    pub(super) fn reading(&self) {
+        let n = self.read.get();
+        if n.is_multiple_of(RECORDS_TOLD) {
             self.begin();
         }
+        self.read.set(n + 1);
     }
 
     #[cold]
     #[inline(never)]
     fn begin(&self) {
+        self.over();
         let faults = self.rd.zcensus_faults();
         if let Some(i) = self.rd.opts.inject() {
             i.take_faults();
@@ -315,9 +330,9 @@ impl<'a> RecordWaits<'a> {
         self.from.set(Some((faults, zstamp())));
     }
 
-    /// The walk is over.
-    fn over(&self) {
-        let Some((before, (c0, t0))) = self.from.get() else {
+    /// The stretch is over, and with the walk's last the walk.
+    pub(super) fn over(&self) {
+        let Some((before, (c0, t0))) = self.from.take() else {
             return;
         };
         let (cpu, wall, after) = self.rd.zcensus_since(c0, t0);
@@ -342,14 +357,18 @@ impl<'a> RecordWaits<'a> {
 /// (`block_bounds_of`), and `walks` counts the walks made. `rd` is the
 /// handle whose pin the walks read under, which rests as they go
 /// (`Reader::bounds_rest`), and whose store owes what they waited
-/// (`RecordWaits`).
+/// (`RecordWaits`). Whether all were made: none is from where `unread`,
+/// asked ahead of each, says that nobody is left to read them, since what one
+/// waited for may have had the forms given up that the rest are for
+/// (`Db::unscanned_look`).
 pub(super) fn bound_pieces_of(
     segs: &[std::sync::Arc<Seg>],
     ask: Option<&Shared>,
     by_heads: (bool, &AskCounts),
     walks: &AtomicU64,
     rd: &Reader,
-) -> Result<()> {
+    unread: &dyn Fn() -> bool,
+) -> Result<bool> {
     let (parts, l0) = segs.split_at(segs.partition_point(|s| s.level > 0));
     for (seg, met) in parts.iter().zip(pieces_met(parts, l0).iter()) {
         let nblocks = seg.blocks();
@@ -357,6 +376,9 @@ pub(super) fn bound_pieces_of(
         for p in met.map(|j| &l0[j]) {
             if p.bounds.get(against).is_some() {
                 continue;
+            }
+            if unread() {
+                return Ok(false);
             }
             if let Some(shared) = ask {
                 ask_bounds_heads(shared, seg, p);
@@ -394,7 +416,7 @@ pub(super) fn bound_pieces_of(
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// A block's run of each base, oldest first, with the cuts its bounds

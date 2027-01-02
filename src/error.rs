@@ -61,7 +61,9 @@ pub enum ErrorKind {
     WrongKey,
     /// A failure the store keeps until it is opened again, as a failed sync
     /// is: every `commit`, `sync`, `flush`, `settle` and `close` after it
-    /// answers this, with the failure's own words in it.
+    /// answers this, with the failure's own words in it. A write refused
+    /// before it is told of first, by the next `commit`, `sync` or `flush`,
+    /// where no call has told of it yet.
     Kept,
     /// The library's own: one of its threads gone, or a state it should not
     /// reach.

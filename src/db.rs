@@ -339,6 +339,19 @@ impl Met {
         })
     }
 
+    /// `e` met by the segment work, whichever call it was left for. One for
+    /// want of room is no failure beside another that says the same of the
+    /// device, since each merge a full disk refuses names a file of its own; but
+    /// one the store keeps is, whatever its code.
+    fn add_left(&mut self, e: std::io::Error) {
+        let (code, e) = (no_room(&e), crate::Error::from(e));
+        let said = |m: &crate::Error| m.raw_os_error() == code;
+        let kept = e.kind() == crate::ErrorKind::Kept;
+        if kept || code.is_none() || !self.all.iter().any(said) {
+            self.add(e);
+        }
+    }
+
     /// The close's answer: the failure the store keeps, or else the one that
     /// ended the close, or else the first, and every other told beside it.
     fn answer(mut self) -> crate::Result<()> {

@@ -2147,7 +2147,9 @@ impl Db {
         let now = first.elapsed();
         let gone = now.saturating_sub(std::mem::replace(last, now));
         let lately = u.lately.step(now, waited, gone.as_nanos() as u64);
-        let blocks = keys.div_ceil(CACHE_BLOCK) as u64;
+        // One at the least: a partition whose every key was deleted has a block,
+        // and its form the keys not yet sealed.
+        let blocks = keys.div_ceil(CACHE_BLOCK).max(1) as u64;
         if !unscanned_costs(held, faulted, blocks, lately, points != u.points) {
             return false;
         }
@@ -3576,6 +3578,28 @@ mod unscanned_tests {
         assert!(!db.unscanned_look(5_000));
         assert!(db.unscanned.since.is_none());
         assert_eq!(db.unscanned.points, 0, "no point read yet");
+        drop(op);
+        db.close().unwrap();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A store whose every key was deleted has a block to build still: the
+    /// forms stand until what was waited for them has come to that one's.
+    #[test]
+    fn a_store_of_no_key_has_a_block_to_build() {
+        let d = crate::scratch::path("unscanned-no-key");
+        let _ = std::fs::remove_dir_all(&d);
+        let o = Options {
+            publish_in_background: false,
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, o).unwrap();
+        let op = db.op();
+        let sh = db.shared.clone();
+        for (waits, asked) in [(0, false), (FORM_BUILD_NS - 1, false), (1, true)] {
+            sh.fault_ns.fetch_add(waits, AtomicOrdering::Relaxed);
+            assert_eq!(db.unscanned_look(0), asked, "{waits} ns more");
+        }
         drop(op);
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&d);

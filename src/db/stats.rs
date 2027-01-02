@@ -698,10 +698,10 @@ pub struct Stats {
     pub upkeep_abandons: u64,
     /// Of those, the ones the thread's own pin decided.
     pub upkeep_abandons_pinned: u64,
-    /// The times the writer asked for the forms because point reads came
-    /// and no scan did, and its waits for their filing and the reads' on
-    /// the faults their bytes made came to more than building them again
-    /// takes.
+    /// The times the writer asked for the forms because what the point reads
+    /// and the merges' landings waited for the device on their bytes' account,
+    /// and where point reads came the writer for their filing, was more than
+    /// building them again takes, less what scans had of them.
     pub upkeep_abandons_unscanned: u64,
     /// Writes lent to the upkeep thread and not yet filed, by its last
     /// report.
