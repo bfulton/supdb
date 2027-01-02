@@ -263,7 +263,13 @@ impl Maint {
                 self.shared.drain_steps.stamp(12);
                 out
             }
-            MaintAsk::Seals => self.join_seal(false),
+            // And the ordered indexes owed of what landed, whatever a landing
+            // met: the ask is made ahead of a step that needs the room they
+            // take (`Db::seals_land`).
+            MaintAsk::Seals => {
+                let landed = self.join_seal(false);
+                landed.and(self.pay_ords())
+            }
             MaintAsk::Settle => {
                 self.join_seal(false)?;
                 self.waited_for = true;

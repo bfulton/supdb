@@ -8131,6 +8131,22 @@ impl MemTable {
         );
     }
 
+    /// Writer, `stream` only: the stream back to where its last record ends,
+    /// nothing of it committed, for a run begun again over the table
+    /// (`Db::run_commit_failed`), which lays its first marker there: what the
+    /// run that was given up had of a marker, its place or all of it, goes.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn stream_unmarked(&self, w: Writing<'_>) {
+        if let Some(last) = self.len().checked_sub(1) {
+            let (rec, ..) = self.stream_record_shape(self.entry(last));
+            self.vals.rewind(w, self.stream_rec_off(last) + rec);
+        }
+        self.stream_committed.store(0, AtomicOrdering::Release);
+        self.stream_payload_committed
+            .store(0, AtomicOrdering::Relaxed);
+    }
+
     /// `stream` only, writer: the key and value bytes of the records the
     /// stream holds, committed or not.
     pub(super) fn stream_payload(&self) -> u64 {

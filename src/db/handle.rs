@@ -1278,11 +1278,11 @@ pub struct Db {
     /// hand-off on. It is replaced by whichever side publishes first --
     /// the landing, with an empty table, or the writer at its next write
     /// (`take_fresh_mem`), which freezes it under a fresh one -- and this
-    /// is cleared once the writer has seen it replaced. With a run open
-    /// (`direct`), which a hand-off closes, it is that run's table, cut at the
-    /// run's last commit (`cut_run_stays`): nothing is written into it either,
-    /// and the next call that needs it closed closes the run
-    /// (`close_cut_run`).
+    /// is cleared once the writer has seen it replaced. Or the table of a run
+    /// that is to be closed (`run_waits`), which a hand-off closes: cut at the
+    /// run's last commit (`cut_run_stays`), or due for its seal with the device
+    /// refusing it (`hold_run_writes`). Nothing is written into it either, and
+    /// the next call that needs it closed closes the run (`close_cut_run`).
     pub(super) mem_handed: Option<std::sync::Arc<MemTable>>,
     /// When the writer last came out of its look for room before a freeze:
     /// what the time a seal's pieces take the merges is counted from
@@ -1374,12 +1374,11 @@ pub struct Db {
     /// comes after its commit's batch is written and must not be read as
     /// that batch failing.
     pub(super) pending_err: Option<std::io::Error>,
-    /// `pending_err` is a write's refusal, for its size or its memory
-    /// (`refuse_write`): a conditional write answers its own
-    /// (`cond_answer`), and a plain one's goes with the batch it was part of
-    /// where that batch is dropped (`rollback`). Any other error kept there is
-    /// answered.
-    pub(super) pending_refusal: bool,
+    /// What a write's refusal has to do with `pending_err` (`refuse_write`):
+    /// a conditional write answers its own (`cond_answer`), and a plain one's
+    /// goes with the batch it was part of where that batch is dropped
+    /// (`rollback`). Any other error kept there is answered.
+    pub(super) refused: Refused,
     /// The shared table, by its number (`SharedTable::uid`), whose refused
     /// block a batch of the writer's has been refused for
     /// (`Db::write_shared_own`); zero is no table's.

@@ -4423,6 +4423,9 @@ pub(super) struct Direct {
     /// commits before that batch, and nothing after them, and is made again
     /// over the run's file before the run closes (`Db::close_cut_run`).
     pub(super) remake: bool,
+    /// Whether the device has refused the run a write its writer made
+    /// (`Db::run_was_refused`), from the first to the run's end.
+    pub(super) refused: bool,
 }
 
 /// The least write piece of a run whose commits wait for one

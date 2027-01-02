@@ -1382,11 +1382,18 @@ impl Db {
             })
             .unwrap_or_else(|_| Err(internal("the store's segment work has stopped")));
         self.rehold();
-        if let Some(e) = self.shared.take_maint_err() {
-            answered.map_err(|e| self.heard(e))?;
-            return Err(self.heard(e));
-        }
-        answered.map_err(|e| self.heard(e))
+        let met = match (answered, self.shared.take_maint_err()) {
+            (Ok(()), None) => return Ok(()),
+            (Ok(()), Some(e)) | (Err(e), None) => e,
+            // One that waited is taken by this call and by none after it, so
+            // it is told beside the ask's own.
+            (Err(e), Some(waited)) => {
+                let both =
+                    format!("{e}; and a failure that waited for a call to tell it: {waited}");
+                vault::reworded(&e, both)
+            }
+        };
+        Err(self.heard(met))
     }
 
     /// `f` run on the store's segment work, inline: the state the writer's
@@ -1455,8 +1462,8 @@ impl Db {
     }
 
     /// A test's: whether the live table takes no more writes: one a `sync`
-    /// handed to a seal without a freeze and not yet replaced, or an open
-    /// run's, cut at its last commit and not yet closed (`Db::mem_handed`).
+    /// handed to a seal without a freeze and not yet replaced, or a run's that
+    /// is to be closed first (`Db::mem_handed`).
     #[cfg(feature = "testing")]
     #[doc(hidden)]
     pub fn table_handed(&self) -> bool {
@@ -3184,12 +3191,12 @@ impl Db {
     /// refused or the segment work's, or one that work meets while it stops.
     /// Such a failure ends nothing: the flush and the settle go on past it,
     /// and behind them every commit is durable whatever close answers.
-    /// Writes staged and not committed are committed here, or dropped with a
-    /// refused write of their batch as a commit drops them, and what failed of
+    /// Writes staged and not committed are committed here, or dropped behind a
+    /// failure that waited as a commit drops them, and what failed of
     /// a merge is work the next open does again. A failure the store keeps
-    /// (`ErrorKind::Kept`), or a second one of the flush or the settle, ends
-    /// the close there, and leaves the commits as that failure leaves them
-    /// (`SyncPolicy`).
+    /// (`ErrorKind::Kept`), or a second one of the commit, the flush or the
+    /// settle, is the answer and ends the close there, and leaves the commits
+    /// as that failure leaves them (`SyncPolicy`).
     ///
     /// A handle's read goes on past the close, over the store as it ended.
     /// Its write (`Reader::put`) is refused once the store has closed or

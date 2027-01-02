@@ -8,9 +8,10 @@
 //! in the child as one that keeps a failure (`Shared::wedge`): every call
 //! that promises anything answers it, by the tests those calls make already
 //! and at no cost to any of them, and nothing of the store reaches its files
-//! from there. A write that ends an ordered run whose commits wait in memory,
-//! which would put them on its file first, is refused as well
-//! (`Db::run_tail_out`).
+//! from there. A write that would end an ordered run is refused as well, since
+//! it closes the run's file, and puts on it first what of its commits waits in
+//! memory (`Db::leave_direct`, `Db::close_cut_run`, `Db::run_tail_out`); and the
+//! step a closed run owes the log is its parent's (`Db::say_loose_run`).
 //!
 //! A child the C library makes runs the handlers here (`pthread_atfork`:
 //! `fork`, the Python `multiprocessing` default). One made by the `clone`

@@ -253,7 +253,8 @@ pub enum SyncPolicy {
     /// run is held and written as under `Explicit`, and a commit of it that the
     /// device refuses a write answers as there; under [`Atomicity::Write`],
     /// which takes no write back, its batch is held on with the commits before
-    /// it.
+    /// it, and once they come to `Options::seal_bytes` no write is taken until
+    /// the device takes them.
     ///
     /// Choose it over `Explicit` where syncs are rare, or never made: a `sync`
     /// here writes segments, where that one writes a log. It is the one policy
@@ -289,11 +290,14 @@ pub enum Atomicity {
     /// Each write stands or fails by itself. A conditional write and a handle's
     /// answer for their own: an `Err` is of a write not made. A `put`, an
     /// `append` or a `delete` of the `Db`'s answers nothing, and where the
-    /// store did not take one, a key or a value past its limits or its memory
-    /// refused, the next `commit`, `rollback`, `sync`, `flush` or `close` says
-    /// so, once, of the first of them. Any other `Err` of those is of the
-    /// store's work behind the writes. Neither drops a write the store took,
-    /// and while either waits to be answered the writes after it are made.
+    /// store did not take one -- a key or a value past its limits, its memory
+    /// refused, or no room on the device for the ordered load it ends, or for
+    /// one that has come to `Options::seal_bytes` -- the next `commit`,
+    /// `rollback`, `sync`, `flush` or `close` says so, once, of the first of
+    /// them, and of no other that was refused behind it. Any other `Err` of
+    /// those is of the store's work behind the writes. Neither drops a write the
+    /// store took, and while either waits to be answered the writes after it
+    /// are made, where nothing refuses them too.
     /// Behind a failure the store keeps (`ErrorKind::Kept`) nothing more is
     /// promised until it is reopened.
     ///

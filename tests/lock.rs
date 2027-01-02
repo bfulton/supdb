@@ -204,9 +204,11 @@ fn a_forked_childs_copy_of_a_store_is_refused_and_takes_nothing_of_its_parents()
             Shape::Inline,
             Shape::Lent,
             Shape::Owed,
+            Shape::Unsaid,
         ] {
-            // Under a cipher each index is written at its landing.
-            if cipher && shape == Shape::Owed {
+            // Under a cipher each index is written at its landing, and no run
+            // is beside the log.
+            if cipher && matches!(shape, Shape::Owed | Shape::Unsaid) {
                 continue;
             }
             for first in 0..CALLS.len() {
@@ -250,6 +252,9 @@ enum Shape {
     /// A segment's ordered index landed and not written, which the segment
     /// work holds before its write (`Options::ords_behind`).
     Owed,
+    /// A run closed with a commit no sync reached, which the log could not be
+    /// told of: a failure waits for a commit, and the step is owed.
+    Unsaid,
 }
 
 /// One child, which makes the calls from the `first` on and then those
@@ -262,10 +267,14 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
     let (runs, held) = (shape == Shape::Runs, shape == Shape::Held);
     let inline = shape == Shape::Inline;
     let owed = shape == Shape::Owed;
+    let unsaid = shape == Shape::Unsaid;
     let opts = || supdb::Options {
-        direct_ingest: runs,
+        direct_ingest: runs || unsaid,
+        recycle_wal: !unsaid,
         sync: if held {
             supdb::SyncPolicy::Explicit
+        } else if unsaid {
+            supdb::SyncPolicy::EveryN(1000)
         } else {
             supdb::SyncPolicy::Always
         },
@@ -319,6 +328,25 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
     } else {
         db.settle().unwrap();
     }
+    if unsaid {
+        // The log's frames synced and sealed, so that what is loose is the run.
+        db.sync().unwrap();
+        db.seal().unwrap();
+        db.settle().unwrap();
+        db.append(b"m", b"run");
+        db.commit().unwrap();
+        assert_eq!(db.runs_unsynced(), (Some(true), 0), "{tag}: premise");
+        // Another name than its own under the next file's.
+        let (log, ..) = db.wal_durable();
+        let log = log.to_string_lossy().into_owned();
+        let id: u64 = log.rsplit('-').next().unwrap().parse().unwrap();
+        let next = d.join(format!("wal-{:08}", id + 1));
+        std::fs::create_dir(&next).unwrap();
+        db.hold_seal_landing(true);
+        db.seal().expect("the run is sealed");
+        assert_eq!(db.runs_unsynced(), (None, 1), "{tag}: premise: closed");
+        std::fs::remove_dir(&next).unwrap();
+    }
     let (mut go_r, mut go_w) = std::io::pipe().unwrap();
     // SAFETY: the child goes on in Rust past the fork, which glibc's
     // allocator allows it; it takes no lock another thread of this process
@@ -345,6 +373,10 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
             for i in 0..40u32 {
                 db.append(format!("x{i:06}").as_bytes(), &vec![b'x'; 60_000]);
             }
+            // Promises nothing, and writes nothing of the parent's.
+            if unsaid && first % 2 == 1 {
+                let _ = db.rollback();
+            }
             if first + 1 < CALLS.len() {
                 for call in CALLS[first..].iter().chain(&CALLS[..first]) {
                     refused(call(&mut db));
@@ -358,9 +390,6 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
         }));
         // SAFETY: ends the child.
         unsafe { common::leave_child(if ran.is_ok() { SAID } else { 99 }) };
-    }
-    for i in 1..5 {
-        batch(&mut db, i, b"parent").unwrap();
     }
     let logs = || -> Vec<(std::path::PathBuf, Vec<u8>)> {
         let mut v: Vec<_> = std::fs::read_dir(&d)
@@ -377,6 +406,11 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
         v.sort();
         v
     };
+    if !unsaid {
+        for i in 1..5 {
+            batch(&mut db, i, b"parent").unwrap();
+        }
+    }
     let before = logs();
     go_w.write_all(&[1]).unwrap();
     let mut status = 0;
@@ -393,6 +427,13 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
         assert_eq!(common::ord_names(&d).len(), 1, "{tag}: the parent's own");
     }
     db.hold_upkeep_pass(false);
+    if unsaid {
+        db.commit().expect_err("the parent's own, still to be told");
+        for i in 1..5 {
+            batch(&mut db, i, b"parent").unwrap();
+        }
+        db.hold_seal_landing(false);
+    }
     for i in 5..8 {
         batch(&mut db, i, b"parent").unwrap();
     }
@@ -415,7 +456,7 @@ fn beside_a_child_that_writes(cipher: bool, shape: Shape, first: usize) {
         assert_eq!(got, [b"parent".to_vec()], "{tag}: {}", key(i));
     }
     let n = db.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {}).unwrap();
-    let more = if runs || inline { 4 } else { 0 };
+    let more = if runs || inline { 4 } else { 0 } + usize::from(unsaid);
     assert_eq!(n, 16 + more, "{tag}: nothing of the child's");
     db.close().unwrap();
     let _ = std::fs::remove_dir_all(&d);

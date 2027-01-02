@@ -31389,6 +31389,77 @@ fn a_refused_runs_wait_for_room_owes_the_segment_works_error_once() {
     a_runs_drop_waits_for_room(true);
 }
 
+/// A write that waits for room for its table while the same batch holds a write
+/// refused for its length, with an error of the segment work's posted meanwhile:
+/// the next commit answers the refusal, and the one after it the error, which is
+/// told once and not lost behind the first. Of a write that ends a run of ordered
+/// ingest (`Db::leave_direct`), and of one into a table a `sync` handed to its
+/// seal (`Db::table_makes_way`).
+#[test]
+fn a_wait_for_room_behind_a_refused_write_owes_the_segment_works_error() {
+    let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
+    for run in [true, false] {
+        let what = if run { "a run" } else { "a handed table" };
+        let d = scratch(&format!("room-owes-{run}"));
+        let mut db = Db::create(
+            &d,
+            Options {
+                publish_in_background: true,
+                direct_ingest: run,
+                adaptive_shape: !run,
+                frozen_bytes: 1 << 30,
+                ..common::options()
+            },
+        )
+        .unwrap();
+        let fill = |db: &mut Db, from: u32| {
+            for k in from..from + 200 {
+                db.append(format!("key-{k:05}").as_bytes(), b"value");
+            }
+            db.commit().unwrap();
+        };
+        db.hold_seal_landing(true);
+        // The frozen list full: three tables sealed, none landed.
+        for table in 0..3 {
+            fill(&mut db, table * 200);
+            db.seal().unwrap();
+        }
+        fill(&mut db, 600);
+        if !run {
+            db.sync().unwrap();
+            assert!(db.table_handed(), "{what}: premise: the sync handed it");
+        }
+        db.set_wait_floor(WAKE_FLOOR);
+        let before = db.wake_counts().room.0;
+        let h = db.reader().unwrap();
+        let go = std::thread::spawn(move || {
+            let parked = wait_then_go_on(|| {
+                wait_past("the wait's park", before, || h.wake_counts().room.0);
+            });
+            h.put_segment_work_err("a merge failed (posted by the test)");
+            let taken = wait_then_go_on(|| {
+                wait_past("the next park", before + 1, || h.wake_counts().room.0);
+            });
+            h.lift_landing_holds_from_handle();
+            (parked, taken)
+        });
+        db.append(&long, b"refused");
+        db.append(b"key-00000", b"into another table");
+        let (parked, taken) = go.join().unwrap();
+        assert!(parked && taken, "{what}: premise: it waited past the error");
+        let e = db.commit().expect_err("the refused write");
+        assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{what}: {e}");
+        let e = db.commit().expect_err("the error met in the wait");
+        assert!(e.to_string().contains("a merge failed"), "{what}: {e}");
+        db.commit()
+            .unwrap_or_else(|e| panic!("{what}: told again: {e}"));
+        assert_eq!(db.count(b"key-00000").unwrap(), 1, "{what}: dropped");
+        assert_eq!(db.count(b"key-00799").unwrap(), 1, "{what}");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// The writer's wait for room ends at a stop that posts no error -- the
 /// segment work's thread panicking -- and the stop is what wakes it
 /// (`Shared::wedge`): the thread paused with the panic queued behind the

@@ -76,13 +76,16 @@ fn a_forked_childs_drop_waits_for_no_lock_over_a_landed_run() {
 }
 
 /// A run whose batch was dropped and which cannot be closed yet
-/// (`Db::close_cut_run`), in a child its process forked: a write there is
-/// refused, waits for nothing of the parent's and leaves the run's file as it
-/// stood. The parent's next write closes the run.
+/// (`Db::close_cut_run`), and one that stands as its last commit left it, in a
+/// child its process forked: a write there that would close it
+/// (`Db::leave_direct`, of the second) is refused, waits for nothing of the
+/// parent's and leaves the run's file as it stood. The parent's next write closes
+/// the run.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_forked_childs_write_closes_no_run_of_its_parents() {
-    for sync in [super::SyncPolicy::Always, super::SyncPolicy::Explicit] {
+    let policies = [super::SyncPolicy::Always, super::SyncPolicy::Explicit];
+    for (sync, cut) in policies.into_iter().flat_map(|s| [(s, true), (s, false)]) {
         let d = crate::scratch::path("fork-cut-run");
         let _ = std::fs::remove_dir_all(&d);
         let opts = super::Options {
@@ -92,26 +95,34 @@ fn a_forked_childs_write_closes_no_run_of_its_parents() {
         let mut db = super::Db::create(&d, opts).unwrap();
         db.put(b"k1", b"v");
         db.commit().unwrap();
-        db.put(b"k2", b"dropped");
-        db.refuse_blocks(super::BlockSite::Any, 0, u64::MAX);
-        db.rollback().unwrap();
-        db.refuse_blocks(super::BlockSite::Any, 0, 0);
-        assert!(db.table_handed(), "{sync:?}: premise: a run to be closed");
+        if cut {
+            db.put(b"k2", b"dropped");
+            db.refuse_blocks(super::BlockSite::Any, 0, u64::MAX);
+            db.rollback().unwrap();
+            db.refuse_blocks(super::BlockSite::Any, 0, 0);
+        }
+        assert_eq!(db.table_handed(), cut, "{sync:?}: premise: to be closed");
         let run = db.direct.as_ref().expect("premise: a run").tmp.clone();
         let was = std::fs::read(&run).unwrap();
+        // Below the run's key where it is not cut, which ends it.
+        let key = if cut { b"k3" } else { b"k0" };
         forked_beside_held_locks(&db, |mut db| {
-            db.put(b"k3", b"v");
+            db.put(key, b"v");
             let e = db.pending_err.as_ref().map(|e| e.to_string());
             std::mem::forget(db);
-            child_holds(e == Some(super::forked::refusal().to_string()));
+            let refused = super::forked::refusal().to_string();
+            child_holds(e.is_some_and(|e| e.ends_with(&refused)));
         });
-        assert!(std::fs::read(&run).unwrap() == was, "{sync:?}: its file");
-        db.put(b"k3", b"v");
+        assert!(
+            std::fs::read(&run).unwrap() == was,
+            "{sync:?}, {cut}: its file"
+        );
+        db.put(key, b"v");
         db.commit().unwrap();
         db.close().unwrap();
         let db = super::Db::open(&d, super::Options::default()).unwrap();
-        for (k, n) in [(b"k1", 1), (b"k2", 0), (b"k3", 1)] {
-            assert_eq!(db.count(k).unwrap(), n, "{sync:?}: {k:?}");
+        for (k, n) in [(b"k1", 1), (b"k2", 0), (key, 1)] {
+            assert_eq!(db.count(k).unwrap(), n, "{sync:?}, {cut}: {k:?}");
         }
         drop(db);
         let _ = std::fs::remove_dir_all(&d);

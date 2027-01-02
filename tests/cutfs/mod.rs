@@ -335,6 +335,9 @@ struct Sess {
     before_sync: Option<Hook>,
     /// The roots stand as an overlay mount's (`Session::overlay`).
     overlay: bool,
+    /// The bytes the roots' filesystem says it has and has free, where a test
+    /// names them (`Session::counts`).
+    counts: Option<(u64, u64)>,
     /// The writes whose writeback fails, and the errors recorded on files.
     writeback: Option<WbFault>,
     /// The pages a failure loses leave memory at the failure
@@ -1845,7 +1848,7 @@ pub unsafe extern "C" fn sync_file_range(fd: c_int, at: i64, len: i64, flags: c_
 /// # Safety
 /// libc's `fstatfs`: a watched file stands on a device, whatever the
 /// filesystem the test's directory is on, or on an overlay mount
-/// (`Session::overlay`).
+/// (`Session::overlay`), with the room a test names (`Session::counts`).
 #[no_mangle]
 pub unsafe extern "C" fn fstatfs(fd: c_int, st: *mut libc::statfs) -> c_int {
     // SAFETY: the system call of the function's own contract.
@@ -1853,16 +1856,24 @@ pub unsafe extern "C" fn fstatfs(fd: c_int, st: *mut libc::statfs) -> c_int {
     if rc == 0 && ACTIVE.load(Ordering::Acquire) != 0 {
         let on = enter(|| {
             let sid = find(&fd_path(fd)?)?;
-            state().sessions.get_mut(sid)?.as_ref().map(|s| s.overlay)
+            let of = |s: &Sess| (s.overlay, s.counts);
+            state().sessions.get_mut(sid)?.as_ref().map(of)
         });
-        if let Some(overlay) = on.flatten() {
+        if let Some((overlay, counts)) = on.flatten() {
             let stands_on = if overlay {
                 libc::OVERLAYFS_SUPER_MAGIC
             } else {
                 libc::EXT4_SUPER_MAGIC
             };
             // SAFETY: the caller's buffer, which the call filled.
-            unsafe { (*st).f_type = stands_on };
+            let st = unsafe { &mut *st };
+            st.f_type = stands_on;
+            if let Some((all, free)) = counts {
+                // Counted in blocks of another size than `f_bsize`, as some
+                // filesystems count them.
+                st.f_frsize = 512;
+                (st.f_blocks, st.f_bfree) = (all / 512, free / 512);
+            }
         }
     }
     rc
@@ -2423,6 +2434,7 @@ pub fn watch(roots: &[&Path]) -> Session {
             returned: None,
             before_sync: None,
             overlay: false,
+            counts: None,
             writeback: None,
             evict: false,
             evicted: 0,
@@ -2599,6 +2611,13 @@ impl Session {
     /// nothing written, since the pages are another inode's.
     pub fn overlay(&self) {
         self.with(|s| s.overlay = true);
+    }
+
+    /// From here the filesystem of the session's files says that it has `all`
+    /// bytes and `free` of them free, whatever is written to it; what the
+    /// kernel says of it again at `None`.
+    pub fn counts(&self, room: Option<(u64, u64)>) {
+        self.with(|s| s.counts = room);
     }
 
     /// From here an ask for a file's pages gives back none.

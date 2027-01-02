@@ -256,6 +256,8 @@ pub struct Options {
     /// mebibyte of records in it or more. Whatever is asked, a table is full with a gibibyte of records, a
     /// quarter of what one segment's may take; but the one a handle's writes go
     /// to, under `Atomicity::Write`, is as large as `shared_table_bytes` asks.
+    /// An ordered load there whose commits the device refuses is not sealed: once
+    /// its table would be, it takes no write more until the device takes it.
     pub seal_bytes: usize,
     /// The share of the store's bytes the memtable may reach
     /// before a commit seals, as a cap on `seal_threshold` rather than a
@@ -2801,7 +2803,9 @@ pub struct Options {
     /// (`SegmentOptions::write_piece`), and this is the most of them that wait
     /// to be written: a commit past it waits for the thread that writes them.
     /// At less than two pieces, or than 4 MiB where a piece is shorter than
-    /// two, a run keeps none, and writes each commit as it returns. It is no
+    /// two, a run keeps none, and writes each commit as it returns. Writes that
+    /// the device has refused stand past it where no write is taken back
+    /// (`Atomicity::Write`), to the size of a table (`seal_bytes`). It is no
     /// bound on what a process's death takes, which is at most every commit
     /// since the last `sync`: a run that began behind frames the log still
     /// holds goes with them, and what it had written too. Nothing under the

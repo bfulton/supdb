@@ -184,10 +184,10 @@ impl Db {
             }
         }
         // A table a sync handed to a seal is already going: what is live
-        // after this is a fresh table, and empty. An open run's, cut at its
-        // last commit, goes here.
+        // after this is a fresh table, and empty. A run's that takes no more
+        // writes until it is closed goes here.
         if self.mem_handed.is_some() {
-            if self.direct.is_some() {
+            if self.run_waits() {
                 return self.close_cut_run(None);
             }
             self.take_fresh_mem()?;
@@ -196,7 +196,15 @@ impl Db {
             // The ordered memtable is the direct segment: committing what
             // is staged and closing it is the seal.
             self.commit_direct()?;
-            return self.close_direct();
+            let closed = if self.run_was_refused() {
+                self.close_cut_run(None)
+            } else {
+                self.close_direct()
+            };
+            if closed.is_err() {
+                self.hold_run_writes();
+            }
+            return closed;
         }
         // What is staged commits as a commit commits it: a failure drops
         // the batch and marks nothing, and the mark follows the sync
@@ -1648,6 +1656,10 @@ impl Db {
             && self.mem_handed.is_none()
             && !self.mem().is_empty()
             && !self.mem().bare()
+            // One the device refused closes where the device is asked for what
+            // the close writes (`Db::close_cut_run`), which a caller that
+            // wants its writes durable and no more need not wait for.
+            && !self.run_was_refused()
         {
             self.hand_tail()?;
         }

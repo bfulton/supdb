@@ -3253,10 +3253,10 @@ impl SegmentWriter {
         self.out.set_stream_source(table);
     }
 
-    /// `mark`, the marker laid into the caller's stream at its end and
-    /// written from there, so the stream stays the file's record section
-    /// byte for byte.
-    pub(super) fn mark_stream(&mut self, w: Writing<'_>, src: &ByteArena) -> Result<()> {
+    /// `mark`, the marker laid at `at` in the caller's stream, a place
+    /// reserved at its end, and written from there, so the stream stays the
+    /// file's record section byte for byte.
+    pub(super) fn mark_stream(&mut self, src: &ByteArena, at: usize) -> Result<()> {
         if self.open_key.is_some() {
             return Err(misuse("segment writer: mark while a key is open"));
         }
@@ -3274,9 +3274,8 @@ impl SegmentWriter {
         );
         self.marker_fits()?;
         let m = self.marker_bytes();
-        let off = src.reserve_contig(w, DIRECT_MARK_LEN)?;
-        src.write_contig(off, &m);
-        self.out.stream_hash(off, off + DIRECT_MARK_LEN)?;
+        src.write_contig(at, &m);
+        self.out.stream_hash(at, at + DIRECT_MARK_LEN)?;
         self.marked();
         // The whole pieces the batch completed, as the buffer path's
         // buffer went at each boundary; the rest waits for the next. A
@@ -6363,8 +6362,8 @@ impl PieceWriter {
         self.0.set_stream_source(table);
     }
 
-    pub(super) fn mark_stream(&mut self, w: Writing<'_>, src: &ByteArena) -> Result<()> {
-        self.0.mark_stream(w, src)
+    pub(super) fn mark_stream(&mut self, src: &ByteArena, at: usize) -> Result<()> {
+        self.0.mark_stream(src, at)
     }
 
     /// Whether any key ended with a tombstone: a piece with one cannot

@@ -2946,11 +2946,19 @@ fn an_ordered_load_over_a_full_disk_cut_at_any_step_reopens_to_its_commits() {
     for (arm, opts) in loaded(4 << 10) {
         // The two policies whose commits are written as they return take a step
         // in two each, and so do the two that hold them: the one the steps the
-        // other leaves. The other forms of a store, one in five.
+        // other leaves. The other forms of a store, one in five, or more of a
+        // load so short that one in five is few.
         let second = matches!(opts.sync, SyncPolicy::EveryN(_) | SyncPolicy::Unlogged);
         let apart = if in_the_clear(&opts) { 2 } else { 5 };
         let d = scratch("full-load-cut");
         let s = cutfs::watch(&[&d]);
+        let before = s.steps();
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        load_over_a_full_disk(&mut db, &s, &mut Load::of(20), &opts, 2, &arm);
+        drop(db);
+        let steps = (s.steps() - before) as usize;
+        clear(&d);
+        let apart = apart.min(steps / 18).max(1);
         let mut cuts = [0; 3];
         for at in (1 + u64::from(second)..).step_by(apart) {
             let way = cuts.iter().sum::<usize>() % 3;
@@ -2992,16 +3000,26 @@ fn an_ordered_load_over_a_full_disk_cut_at_any_step_reopens_to_its_commits() {
     }
 }
 
+/// What a commit answers of a write the device had no room to take.
+const NOT_TAKEN: &str = "a write was not taken";
+
 /// The next batch of a load put and committed in a store that takes each write
 /// by itself, whatever the commit answers: whether it answered `Ok`. What the
-/// writer and `h`, where there is one, read after it is every write made.
+/// writer and `h`, where there is one, read after it is every write made: all of
+/// the batch, or none where the commit says that the store did not take them.
 fn single_writes(load: &mut Load, db: &mut Db, h: Option<&Reader>, tag: &str) -> bool {
-    load.made.push(load.next);
     for j in 0..load.keys {
         db.put(&Load::key(load.next, j), &val(load.next * 7 + j));
     }
+    let answer = db.commit();
+    let taken = answer
+        .as_ref()
+        .map_or_else(|e| !e.to_string().contains(NOT_TAKEN), |()| true);
+    if taken {
+        load.made.push(load.next);
+    }
     load.next += 1;
-    let took = kept_by_nothing(db.commit(), tag);
+    let took = kept_by_nothing(answer, tag);
     db.run_pieces_written();
     for (r, who) in h
         .iter()
@@ -3079,6 +3097,165 @@ fn a_load_of_single_writes_over_a_full_disk_takes_none_back() {
     }
 }
 
+/// Where each write stands by itself a refused commit's writes stand, and no
+/// commit seals the table that holds them while the device refuses their run: it
+/// is held to the size a seal takes any other at (`Db::hold_run_writes`). Past it
+/// a write is not taken, which the next commit says and a conditional one
+/// answers, and a handle's is told to ask again; none of it is kept. With room
+/// the next write, or a commit of nothing, closes the run, and the store goes on
+/// with every write it took and no other, through a power cut. Of a run with
+/// commits and of one the device let nobody begin; whose commits are each
+/// refused, or held in memory until the seal is.
+#[test]
+fn a_refused_runs_table_of_single_writes_is_held_to_what_a_seal_takes() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    const SEAL: usize = 256 << 10;
+    // Of a batch of a thousand keys, as the store counts them.
+    const BATCH: usize = 35_000;
+    for (piece, hold) in [
+        (4 << 10, 64 << 20),
+        (1 << 20, 64 << 20),
+        (64 << 10, 128 << 10),
+    ] {
+        for before in [0, 3] {
+            let tag = format!("pieces of {piece}, {hold} held, {before} commits before");
+            let d = scratch("full-bounded");
+            let s = cutfs::watch(&[&d]);
+            let mut opts = Options {
+                sync: SyncPolicy::Unlogged,
+                atomicity: supdb::Atomicity::Write,
+                direct_puts: true,
+                seal_bytes: SEAL,
+                wal_hold_bytes: hold,
+                ..common::options()
+            };
+            opts.segment.write_piece = piece;
+            let mut db = Db::create(&d, opts.clone()).unwrap();
+            let h = db.reader().unwrap();
+            let mut load = Load::of(1_000);
+            let full = std::sync::Arc::new(AtomicBool::new(false));
+            full_while(&s, &full, false);
+            for _ in 0..before {
+                assert!(single_writes(&mut load, &mut db, Some(&h), &tag), "{tag}");
+            }
+            full.store(true, SeqCst);
+            let mut not_taken = 0;
+            while not_taken < 3 {
+                let (was, made) = (db.live_table_bytes(), load.made.len());
+                let took = single_writes(&mut load, &mut db, Some(&h), &tag);
+                let now = db.live_table_bytes();
+                assert!(now <= SEAL + BATCH, "{tag}: {now} bytes in the table");
+                if load.made.len() == made {
+                    assert!(!took && now == was, "{tag}: {was} bytes, and {now}");
+                    assert!(now >= SEAL, "{tag}: refused at {now} bytes");
+                    not_taken += 1;
+                }
+                assert!(load.next < 40, "{tag}: premise: a table due for a seal");
+            }
+            let next = load.next;
+            let first = Load::key(next, 0);
+            let e = db.put_if(&first, None, b"none").expect_err("no room");
+            assert_eq!(e.kind(), supdb::ErrorKind::Io, "{tag}: {e}");
+            assert!(e.to_string().contains(NOT_TAKEN), "{tag}: {e}");
+            assert!(!h.put(&first, b"none").unwrap(), "{tag}: a handle's, asked");
+            assert!(!kept_by_nothing(db.commit(), &tag), "{tag}: of nothing");
+            assert_eq!(load.held_by(&h, &tag), load.made.len(), "{tag}");
+            full.store(false, SeqCst);
+            // The first call past the full disk: a conditional write, which
+            // closes the run and goes into the table made for the handles behind
+            // it, or a commit, for the handle that asked.
+            let by_writer = usize::from(before > 0);
+            if by_writer > 0 {
+                let made = db.put_if(&first, None, &val(next * 7));
+                assert!(made.unwrap(), "{tag}: with room");
+            }
+            let mut answered = 0;
+            for j in by_writer..load.keys {
+                while !h.put(&Load::key(next, j), &val(next * 7 + j)).unwrap() {
+                    answered += u32::from(!kept_by_nothing(db.commit(), &tag));
+                    assert!(answered < 2, "{tag}: refused, with room");
+                }
+            }
+            load.made.push(next);
+            load.next += 1;
+            kept_by_nothing(db.commit(), &tag);
+            for _ in 0..3 {
+                let took = single_writes(&mut load, &mut db, Some(&h), &tag);
+                assert!(took, "{tag}: with room");
+            }
+            db.sync().unwrap();
+            drop(h);
+            drop(db);
+            s.restore(Mode::Drop);
+            let db = Db::open(&d, opts).unwrap();
+            assert_eq!(load.held_by(&db, &tag), load.made.len(), "{tag}: reopened");
+            drop(db);
+            drop(s);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// A conditional write over a run that waits to be closed
+/// (`Db::hold_run_writes`) closes it first, and the table that leaves is the
+/// handles' where one has asked: the key is checked there, in the write's own hold
+/// of it, since a handle may have written it while the run's seal was waited for.
+#[test]
+fn a_conditional_write_that_closes_a_refused_run_sees_what_a_handle_wrote_meanwhile() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    for delete in [true, false] {
+        let tag = format!("a delete: {delete}");
+        let d = scratch("full-beside");
+        let s = cutfs::watch(&[&d]);
+        let mut opts = Options {
+            sync: SyncPolicy::Unlogged,
+            atomicity: supdb::Atomicity::Write,
+            direct_puts: true,
+            seal_bytes: 256 << 10,
+            ..common::options()
+        };
+        opts.segment.write_piece = 4 << 10;
+        let mut db = Db::create(&d, opts).unwrap();
+        let h = db.reader().unwrap();
+        let mut load = Load::of(1_000);
+        let full = std::sync::Arc::new(AtomicBool::new(false));
+        full_while(&s, &full, false);
+        assert!(single_writes(&mut load, &mut db, Some(&h), &tag), "{tag}");
+        full.store(true, SeqCst);
+        let key = Load::key(0, 0);
+        assert!(!h.put(&key, b"theirs").unwrap(), "{tag}: premise: it asks");
+        while !db.table_handed() {
+            single_writes(&mut load, &mut db, Some(&h), &tag);
+            assert!(load.next < 40, "{tag}: premise: a table due for a seal");
+        }
+        kept_by_nothing(db.commit(), &tag);
+        assert_eq!(read_vec(&db, &key), [val(0)], "{tag}");
+        // With room, and the handle's put made at the first step of the close
+        // that finds its table there.
+        let (wrote, theirs) = (std::sync::Arc::new(AtomicBool::new(false)), key.clone());
+        let put = wrote.clone();
+        s.fault(Box::new(move |_, _| {
+            if !put.load(SeqCst) && h.put(&theirs, b"theirs").unwrap() {
+                put.store(true, SeqCst);
+            }
+            None
+        }));
+        let made = if delete {
+            db.delete_if(&key, Some(&val(0)))
+        } else {
+            db.put_if(&key, Some(&val(0)), b"ours")
+        };
+        assert!(wrote.load(SeqCst), "{tag}: premise: the handle's was taken");
+        assert!(!made.unwrap(), "{tag}: over the handle's write");
+        assert_eq!(read_vec(&db, &key), [b"theirs".to_vec()], "{tag}");
+        s.fault(Box::new(|_, _| None));
+        db.commit().unwrap();
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
 /// The bytes of the files under `d`, a file of two names once.
 fn bytes_under(d: &Path) -> u64 {
     use std::os::unix::fs::MetadataExt;
@@ -3093,14 +3270,28 @@ fn bytes_under(d: &Path) -> u64 {
 /// keeps, so that the seal of a run that was closed had the room it took
 /// (`Db::run_close_writes`), of a small run and of one whose index is longer
 /// than what the steps give. Each time the load goes on it fills the disk again,
-/// and what it committed is what the store holds.
+/// and what it committed is what the store holds. So in a store that takes each
+/// write by itself, whose refused run goes on as it stands, and is closed once its
+/// table is due for a seal: by a commit that is refused, and by one that is not.
 #[test]
 fn an_ordered_load_given_room_a_little_at_a_time_never_keeps_a_refusal() {
     use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
     let sizes = [(20, 4 << 10), (1_000, 32 << 10)];
-    let arms = loaded(4 << 10).into_iter();
+    let mut arms = loaded(4 << 10);
+    let (_, held) = arms.last().expect("a store in files").clone();
+    assert!(held.sync == SyncPolicy::Unlogged && in_the_clear(&held));
+    arms.push((
+        "single writes".into(),
+        Options {
+            atomicity: supdb::Atomicity::Write,
+            seal_bytes: 256 << 10,
+            ..held
+        },
+    ));
+    let arms = arms.into_iter();
     for ((arm, mut opts), (keys, step)) in arms.flat_map(|a| sizes.map(|z| (a.clone(), z))) {
         let arm = format!("{arm}, {keys} keys");
+        let single = opts.atomicity == supdb::Atomicity::Write;
         // No merge lands, whose slot the disk may refuse, which the store keeps.
         opts.compact = false;
         let d = scratch("full-by-a-little");
@@ -3110,6 +3301,7 @@ fn an_ordered_load_given_room_a_little_at_a_time_never_keeps_a_refusal() {
         for _ in 0..40 {
             load.commit(&mut db, &s, opts.sync).unwrap();
         }
+        db.settle().unwrap();
         let room = std::sync::Arc::new(AtomicU64::new(bytes_under(&d)));
         let (of, has) = (d.clone(), room.clone());
         s.fault(Box::new(move |w, _| {
@@ -3118,8 +3310,15 @@ fn an_ordered_load_given_room_a_little_at_a_time_never_keeps_a_refusal() {
         }));
         let (mut refused, mut went_on) = (0, 0);
         for given in (0..).map(|i| 1 + i * 1_237 % step) {
-            let took = kept_by_nothing(load.commit(&mut db, &s, opts.sync), &arm);
-            if took && refused > 0 {
+            let held = db.table_handed();
+            let (took, goes) = if single {
+                let took = single_writes(&mut load, &mut db, None, &arm);
+                (took, held && !db.table_handed())
+            } else {
+                let took = kept_by_nothing(load.commit(&mut db, &s, opts.sync), &arm);
+                (took, took && refused > 0)
+            };
+            if goes {
                 went_on += 1;
                 refused = 0;
             }
@@ -3134,6 +3333,10 @@ fn an_ordered_load_given_room_a_little_at_a_time_never_keeps_a_refusal() {
         }
         kept_by_nothing(db.settle(), &arm);
         room.store(u64::MAX, SeqCst);
+        if single {
+            // What the last commit left to be told.
+            kept_by_nothing(db.commit(), &arm);
+        }
         load.commit(&mut db, &s, opts.sync)
             .unwrap_or_else(|e| panic!("{arm}: with room: {e}"));
         assert_eq!(load.held_by(&db, &arm), load.made.len(), "{arm}");
@@ -3147,37 +3350,77 @@ fn an_ordered_load_given_room_a_little_at_a_time_never_keeps_a_refusal() {
     }
 }
 
+/// What a store did before the run that closes for want of room.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Before {
+    /// A run sealed, and everything written of it.
+    Settled,
+    /// A run sealed and landed, its ordered index still to be written.
+    Owed,
+    /// Nothing, on a filesystem that gives no file a second name, as nothing has
+    /// found out.
+    NoLinks,
+}
+
 /// A run that closes behind a refused commit takes no more room than it asked the
 /// disk for first (`Db::run_close_writes`): on a disk with just that much its
 /// seal is made and nothing is kept, of a run of a few keys, whose files are
 /// mostly what each has of its own, and of one whose ordered index is the most of
 /// it. That index a store of one file lays on a boundary, past the end the piece
 /// before it left: one a little over a power of two, which wastes the most.
+///
+/// What the store owes of an earlier run it writes before it asks, and not into
+/// the room asked for. And it asks for the whole segment where the filesystem has
+/// no hard links, in the store's first run too, whose file it copies.
 #[test]
 fn a_run_closed_for_want_of_room_takes_no_more_than_it_asked_for() {
     for (arm, opts) in loaded(4 << 10) {
-        for (keys, commits) in [(20, 1), (1_000, if opts.one_file { 66 } else { 33 })] {
-            let tag = format!("{arm}, {commits} commits of {keys} keys");
+        for (keys, commits, before) in [
+            (20, 1, Before::Settled),
+            (1_000, if opts.one_file { 66 } else { 33 }, Before::Settled),
+            (20, 1, Before::Owed),
+            (1_000, 8, Before::NoLinks),
+        ] {
+            let tag = format!("{arm}, {commits} commits of {keys} keys, {before:?}");
             let d = scratch("full-asked");
             let s = cutfs::watch(&[&d]);
+            let links = before != Before::NoLinks;
+            let no_link = move |w: &str| (!links && w == "link").then_some(libc::EPERM);
+            s.fault(Box::new(move |w, _| no_link(w)));
             let mut db = Db::create(&d, opts.clone()).unwrap();
             let mut load = Load::of(keys);
-            load.commit(&mut db, &s, opts.sync).unwrap();
-            db.seal().unwrap();
-            db.settle().unwrap();
+            if links {
+                load.commit(&mut db, &s, opts.sync).unwrap();
+                db.hold_ords_behind(before == Before::Owed);
+                db.seal().unwrap();
+                wait_for_with(
+                    || db.in_flight() == (false, false),
+                    || format!("{tag}: the seal landed"),
+                );
+            }
+            if before == Before::Settled {
+                db.settle().unwrap();
+            }
             for _ in 0..commits {
                 load.commit(&mut db, &s, opts.sync).unwrap();
             }
+            let owes = before == Before::Owed && in_the_clear(&opts) && cfg!(target_os = "linux");
+            let owed = db.seal_waits().ords_owed;
+            assert_eq!(owed, u64::from(owes), "{tag}: premise: the index owed");
+            db.hold_ords_behind(false);
             // Of a run that holds its commits, its thread's write and then the
             // writer's.
             let held = matches!(opts.sync, SyncPolicy::Explicit | SyncPolicy::Unlogged);
             let mut left = if held { 2 } else { 1 };
             let (of, mut asked, mut has) = (d.clone(), 0, None);
             s.fault(Box::new(move |w, p| {
+                if let Some(e) = no_link(w) {
+                    return Some(e);
+                }
                 if !asks_room(w) {
                     return None;
                 }
-                let refuses = left > 0;
+                let refuses = left > 0 && !named(p, "ord-");
                 left -= i32::from(refuses);
                 let grows = cutfs::grows();
                 if !refuses && p.to_string_lossy().ends_with("held.tmp") {
@@ -3193,13 +3436,183 @@ fn a_run_closed_for_want_of_room_takes_no_more_than_it_asked_for() {
                 assert!(load.next < 1_000, "{tag}: premise: a commit refused");
             }
             assert!(db.run_written_and_held().is_none(), "{tag}: closed");
-            let asked = |l: &String| l.contains(" create") && l.contains("held.tmp");
-            assert!(s.trail().iter().any(asked), "{tag}: premise: room asked");
+            let trail = s.trail();
+            let first = |name: &str| {
+                let of = |l: &String| l.contains(" create") && l.contains(name);
+                trail.iter().position(of)
+            };
+            let asked = first("held.tmp").expect("premise: room asked");
+            if owes {
+                let index = first("ord-");
+                let before = index.is_some_and(|at| at < asked);
+                assert!(before, "{tag}: the index at {index:?}, the ask at {asked}");
+                assert_eq!(db.seal_waits().ords_owed, 0, "{tag}: and the run's own");
+            }
             kept_by_nothing(db.settle(), &tag);
             s.fault(Box::new(|_, _| None));
             load.commit(&mut db, &s, opts.sync)
                 .unwrap_or_else(|e| panic!("{tag}: with room: {e}"));
             assert_eq!(load.held_by(&db, &tag), load.made.len(), "{tag}");
+            drop(db);
+            drop(s);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// A disk whose own count says that it lacks the room a run's close takes is
+/// asked for none (`vault::room_for`): that is the answer, and no byte is written
+/// for it, where the write would take what others have. One that has it by its
+/// count, or counts nothing, is asked by a write.
+#[test]
+fn a_disk_that_counts_too_little_free_is_asked_for_no_room() {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    let opts = Options {
+        direct_puts: true,
+        ..common::options()
+    };
+    for counts in [(1 << 30, 1 << 29), (0, 0)] {
+        let tag = format!("counting {counts:?}");
+        let d = scratch("full-counted");
+        let s = cutfs::watch(&[&d]);
+        let mut db = Db::create(&d, opts.clone()).unwrap();
+        let mut load = Load::of(20);
+        load.commit(&mut db, &s, opts.sync).unwrap();
+        s.counts(Some((1 << 30, 60 << 10)));
+        let full = std::sync::Arc::new(AtomicBool::new(true));
+        full_while(&s, &full, false);
+        let asked = |call: &str| {
+            let trail = s.trail();
+            let of = |l: &&String| l.contains(call) && l.contains("held.tmp");
+            trail.iter().filter(of).count()
+        };
+        let writes = || asked("write");
+        for turn in 1..4 {
+            // Refused its own write, and then its run's close alone.
+            assert!(!kept_by_nothing(load.commit(&mut db, &s, opts.sync), &tag));
+            full.store(false, SeqCst);
+            assert_eq!(asked(" create"), turn, "{tag}: asked, in turn {turn}");
+            assert_eq!(writes(), 0, "{tag}: written, in turn {turn}");
+        }
+        s.counts(Some(counts));
+        load.commit(&mut db, &s, opts.sync)
+            .unwrap_or_else(|e| panic!("{tag}: with room: {e}"));
+        assert!(writes() > 0, "{tag}: asked by a write");
+        assert_eq!(load.held_by(&db, &tag), load.made.len(), "{tag}");
+        drop(db);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// A store under `opts`, whose run holds its commits, and a load of it: the disk
+/// has refused the run a write, its thread's alone (`by_thread`), which no call
+/// told of since the writer then made it, or the writer's; and has room for what
+/// the run holds still and little more, which the count returned says.
+fn refused_run(
+    d: &Path,
+    s: &cutfs::Session,
+    opts: &Options,
+    by_thread: bool,
+    tag: &str,
+) -> (Db, Load, std::sync::Arc<std::sync::atomic::AtomicU64>) {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+    let room = std::sync::Arc::new(AtomicU64::new(u64::MAX));
+    let refused = std::sync::Arc::new(AtomicBool::new(!by_thread));
+    let (of, has, once) = (d.to_path_buf(), room.clone(), refused.clone());
+    s.fault(Box::new(move |w, _| {
+        if !asks_room(w) {
+            return None;
+        }
+        let helps = common::panics::on().as_deref() == Some("supdb-helper");
+        let full = || bytes_under(&of) + cutfs::grows() > has.load(SeqCst);
+        ((helps && !once.swap(true, SeqCst)) || full()).then_some(libc::ENOSPC)
+    }));
+    let mut db = Db::create(d, opts.clone()).unwrap();
+    let mut load = Load::of(20);
+    while load.next < 20 || !refused.load(SeqCst) {
+        load.commit(&mut db, s, opts.sync).unwrap();
+        assert!(load.next < 1_000, "{tag}: premise: a thread refused");
+    }
+    // Its piece written by the writer, and a tail short of one behind it.
+    load.commit(&mut db, s, opts.sync).unwrap();
+    let held = |db: &Db| {
+        let run = db.run_written_and_held().expect("premise: a run");
+        assert!(run.1 > 0, "{tag}: premise: a tail held");
+        run.1
+    };
+    if !by_thread {
+        held(&db);
+        room.store(bytes_under(d), SeqCst);
+        assert!(!kept_by_nothing(db.flush(), tag), "{tag}: premise: refused");
+    }
+    room.store(bytes_under(d) + held(&db) + (8 << 10), SeqCst);
+    (db, load, room)
+}
+
+/// Whatever closes a run the disk has refused a write asks for the room of the
+/// whole close first (`Db::run_close_asks`), the refusal an earlier call's answer
+/// or its thread's, told to nobody. On a disk with room for the run's tail and not
+/// for the index behind it, given a little more at a time, each call answers the
+/// device's error, or drops what is staged, until there is room for all of it, and
+/// the store keeps none. A `sync`, which needs no run closed, leaves this one open
+/// and answers `Ok`, where it hands the table of any other to a seal.
+#[test]
+fn every_call_that_closes_a_refused_run_asks_for_the_room_first() {
+    use std::sync::atomic::Ordering::SeqCst;
+    type Call = fn(&mut Db) -> supdb::Result<()>;
+    let calls: [(&str, Call); 5] = [
+        ("a flush", |db| db.flush()),
+        ("a seal", |db| db.seal()),
+        ("a write below the run", |db| {
+            db.delete(b"a");
+            db.commit()
+        }),
+        ("a rollback", |db| {
+            db.put(b"z", b"dropped");
+            db.rollback()
+        }),
+        ("a sync", |db| db.sync()),
+    ];
+    let held = |o: &Options| matches!(o.sync, SyncPolicy::Explicit | SyncPolicy::Unlogged);
+    for (arm, opts) in loaded(4 << 10).into_iter().filter(|(_, o)| held(o)) {
+        for ((what, call), by_thread) in calls.iter().flat_map(|c| [(c, true), (c, false)]) {
+            let syncs = *what == "a sync";
+            if syncs && opts.sync != SyncPolicy::Explicit {
+                continue;
+            }
+            let tag = format!("{arm}, {what}, refused by its thread: {by_thread}");
+            let d = scratch("full-closes");
+            let s = cutfs::watch(&[&d]);
+            let opts = Options {
+                compact: false,
+                adaptive_shape: syncs,
+                ..opts.clone()
+            };
+            let (mut db, mut load, room) = refused_run(&d, &s, &opts, by_thread, &tag);
+            let mut turns = 0;
+            while db.run_written_and_held().is_some() {
+                let took = kept_by_nothing(call(&mut db), &tag);
+                turns += 1;
+                if syncs {
+                    assert!(took, "{tag}: there is room for its tail");
+                    assert!(db.run_written_and_held().is_some(), "{tag}: open");
+                    break;
+                }
+                assert_eq!(load.held_by(&db, &tag), load.made.len(), "{tag}");
+                room.fetch_add(2_000, SeqCst);
+                assert!(turns < 500, "{tag}: premise: closed with room");
+            }
+            assert!(syncs || turns > 10, "{tag}: closed in {turns} turns");
+            kept_by_nothing(db.settle(), &tag);
+            room.store(u64::MAX, SeqCst);
+            load.commit(&mut db, &s, opts.sync)
+                .unwrap_or_else(|e| panic!("{tag}: with room: {e}"));
+            assert_eq!(load.held_by(&db, &tag), load.made.len(), "{tag}");
+            db.close()
+                .unwrap_or_else(|e| panic!("{tag}: the close: {e}"));
+            let db = Db::open(&d, opts).unwrap();
+            assert_eq!(load.held_by(&db, &tag), load.made.len(), "{tag}: reopened");
             drop(db);
             drop(s);
             let _ = std::fs::remove_dir_all(&d);

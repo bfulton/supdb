@@ -8,6 +8,21 @@ use super::*;
 /// key behind it and the key following.
 const COV_MAGIC: &[u8; 8] = b"SUPDBCOV";
 
+/// What a write's refusal has to do with what waits for the next commit
+/// (`Db::pending_err`), set together and taken together with it.
+#[derive(Default)]
+pub(super) enum Refused {
+    /// Nothing: what waits, where anything does, is a failure.
+    #[default]
+    Nothing,
+    /// A write's refusal is what waits.
+    Waits,
+    /// A write was refused behind the failure that waits, for this: the answer
+    /// of a conditional write, which answers its own (`Db::cond_answer`). A
+    /// plain one's is told to nobody, its batch dropped with the failure.
+    Behind(std::io::Error),
+}
+
 /// A run the writer is taking from the live place (`MemTable::leaving`),
 /// until the table in its place is published. Between are the cut, which
 /// stores the lengths, and the state's copy and swap, where memory refused
@@ -108,15 +123,28 @@ impl Db {
     #[cold]
     #[inline(never)]
     pub(super) fn refuse_write(&mut self, e: std::io::Error) {
-        if !self.pending_refusal && self.goes_past() {
+        let first = !matches!(self.refused, Refused::Waits);
+        if first && self.goes_past() {
             if let Some(waits) = self.pending_err.take() {
                 self.owe(waits);
             }
         }
         if self.pending_err.is_none() {
             self.pending_err = Some(e);
-            self.pending_refusal = true;
+            self.refused = Refused::Waits;
+        } else if first {
+            self.refused = Refused::Behind(e);
         }
+    }
+
+    /// `e`, the device's refusal of what had to be on it ahead of a write, as
+    /// that write's own (`refuse_write`). Where each write stands by itself
+    /// (`Atomicity::Write`) a commit refused for want of the same room drops
+    /// no write, so this one says that it is of a write not taken.
+    #[cold]
+    #[inline(never)]
+    fn not_taken(e: &std::io::Error) -> std::io::Error {
+        vault::reworded(e, format!("a write was not taken: {e}"))
     }
 
     /// A write refused for `e`, the failure of the seal, or of the table, that
@@ -128,7 +156,7 @@ impl Db {
     #[inline(never)]
     fn refuse_for_room(&mut self, e: std::io::Error) {
         if self.goes_past() {
-            return self.refuse_write(e);
+            return self.refuse_write(Db::not_taken(&e));
         }
         self.pending_err.get_or_insert(e);
     }
@@ -1947,6 +1975,12 @@ impl Db {
         // shared one and could not close the run (`share`) left the ask
         // standing, and a handle that still writes makes it again.
         self.share_next = false;
+        // The run is the parent's in a child its process forked, where its
+        // close would write the parent's file.
+        if self.shared.forked.here() {
+            self.refuse_write(forked::refusal());
+            return false;
+        }
         let fresh = match self.fresh_table() {
             Ok(t) => std::sync::Arc::new(t),
             Err(e) => {
@@ -1957,28 +1991,23 @@ impl Db {
         // And what the run's commits left in the table for a whole piece, by
         // the same rule.
         if let Err(e) = self.run_tail_out() {
-            self.refuse_write(e);
+            self.refuse_write(Db::not_taken(&e));
             return false;
         }
-        if self.direct.is_some() {
-            while let Err(e) = self.land_seal() {
-                // Without room and with the queue going on, a seal in
-                // flight holds a frozen table and its landing makes room: a
-                // seal is counted out only once landed, or once it has
-                // stopped the queue (`Maint::stop_seals`).
-                self.rehold();
-                let room = self.state().frozen.len() < FROZEN_CAP;
-                // The wait keeps the stopped queue's failure where it meets
-                // it (`Db::heard`): an error it took before the stop goes
-                // round again, and the next wait meets the stop.
-                if !room && self.lost.is_some() {
+        let asked = self.run_was_refused();
+        if asked {
+            if let Err(e) = self.run_close_asks(true) {
+                if self.lost.is_some() {
                     Db::drop_kept(e);
-                    return false;
+                } else {
+                    self.refuse_write(Db::not_taken(&e));
                 }
-                self.pending_err.get_or_insert(e);
-                if room {
-                    break;
-                }
+                return false;
+            }
+        } else if self.direct.is_some() {
+            if let Err(e) = self.run_has_room() {
+                Db::drop_kept(e);
+                return false;
             }
         }
         let committed = self.direct.as_ref().map_or(0, |d| d.committed);
@@ -2024,6 +2053,13 @@ impl Db {
         }
         #[cfg(test)]
         super::dirty::look(super::dirty::At::LeftRun);
+        if asked {
+            // Ahead of anything else the store writes into the room asked for.
+            // What stops the queue is every later call's answer.
+            if let Err(e) = self.seals_land() {
+                Db::drop_kept(e);
+            }
+        }
         for (k, v) in &tail {
             self.wal.append(k, v);
         }
@@ -2291,12 +2327,17 @@ impl Db {
     /// write beside the writer, as a handle's `put_if` makes them.
     ///
     /// `Ok(false)` and `Err` leave the store and the staged batch as they
-    /// were. An `Err` is this write's own, a key or a value past the limits
-    /// `append` names or memory refused, and no later call answers it; the
-    /// failure the store keeps, as its commits answer it; or a copy of one
-    /// that waits for the next commit, which will drop the batch this write
-    /// would be part of. Such a failure stops no write of a store that takes
-    /// each by itself.
+    /// were. An `Err` is this write's own -- a key or a value past the limits
+    /// `append` names, memory refused, or what had to be on the device ahead of
+    /// it refused there -- and no later call answers it; the failure the store
+    /// keeps, as its commits answer it; or a copy of one that waits for the
+    /// next commit, which will drop the batch this write would be part of. Such
+    /// a failure stops no write of a store that takes each by itself. Where this
+    /// call is the one that meets the failure the store keeps, this writer may
+    /// read the write, which no other handle does and no commit takes.
+    ///
+    /// A failure met on the way of a write that was made is the next commit's
+    /// to answer, as one of a `put`'s is, and the answer here is `Ok(true)`.
     pub fn put_if(
         &mut self,
         key: &[u8],
@@ -2329,7 +2370,7 @@ impl Db {
                 SharedWrite::Delete => &[],
             },
         )?;
-        if self.pending_err.is_some() {
+        if self.pending_err.is_some() || (self.shared.maint_err_waits() && !self.goes_past()) {
             return self.write_if_behind(key, expect, w);
         }
         let _op = self.op();
@@ -2376,6 +2417,11 @@ impl Db {
             if !self.holds_newest(key, expect)? {
                 return Ok(false);
             }
+            // Ahead of the write for the same reason: a run that waits to be
+            // closed (`hold_run_writes`) may leave the handles' table behind it.
+            if !self.writes_go() {
+                return self.cond_answer();
+            }
             if self.shared.puts_share && matches!(w, SharedWrite::Put(_)) {
                 self.cond_put_asks(key)?;
             }
@@ -2388,7 +2434,8 @@ impl Db {
 
     /// A conditional write's answer where its own write left something for a
     /// commit: a write refused, which the store did not take, answered here and
-    /// by no commit (`refuse_write`); a write dropped behind a failure the
+    /// by no commit (`refuse_write`), behind a failure met on its way too,
+    /// which stays for the commit; a write dropped behind a failure the
     /// store keeps (`writes_go`, `leave_direct`), answered by every call; or a
     /// failure met on the way of a write that was taken, which is the
     /// commit's.
@@ -2398,19 +2445,24 @@ impl Db {
         if self.lost.is_some() {
             return Err(self.waits_copy());
         }
-        if !std::mem::take(&mut self.pending_refusal) {
-            return Ok(true);
+        match std::mem::take(&mut self.refused) {
+            Refused::Nothing => Ok(true),
+            Refused::Waits => {
+                let refusal = self.pending_err.take();
+                Err(refusal.unwrap_or_else(|| internal("no refusal waits")))
+            }
+            Refused::Behind(refusal) => Err(refusal),
         }
-        let refusal = self.pending_err.take();
-        Err(refusal.unwrap_or_else(|| internal("no refusal waits")))
     }
 
     /// `write_if` while something waits for the next commit. A copy of it is
     /// the answer, with nothing read or staged: a failure the store keeps,
     /// whose writes are in no store an open will find, or one behind which the
-    /// commit drops the batch, this write with it. Where each write stands by
-    /// itself (`Atomicity::Write`) the write is made whatever waits, and that is
-    /// put back for the commit it is for.
+    /// commit drops the batch, this write with it. One of the segment work's is
+    /// taken from where it waits, to be copied and for the commit to find all
+    /// the same. Where each write stands by itself (`Atomicity::Write`) the
+    /// write is made whatever waits, and that is put back for the commit it is
+    /// for.
     #[cold]
     #[inline(never)]
     fn write_if_behind(
@@ -2420,13 +2472,19 @@ impl Db {
         w: SharedWrite<'_>,
     ) -> Result<bool> {
         if !self.goes_past() {
+            if self.pending_err.is_none() {
+                if let Some(e) = self.shared.take_maint_err() {
+                    let e = self.heard(e);
+                    self.pending_err.get_or_insert(e);
+                }
+            }
             return Err(self.waits_copy());
         }
         let waits = self.pending_err.take();
-        let refusal = std::mem::take(&mut self.pending_refusal);
+        let refused = std::mem::take(&mut self.refused);
         let done = self.write_if(key, expect, w);
         let left = std::mem::replace(&mut self.pending_err, waits);
-        self.pending_refusal = refusal;
+        self.refused = refused;
         if let Some(e) = left {
             self.owe(e);
         }
@@ -2590,8 +2648,8 @@ impl Db {
             let told = self.table_told();
             // A batch refused already is left as it is: a seal would answer
             // for its commit, and the error put back would no longer say
-            // that it goes with the batch (`pending_refusal`). Where each
-            // write stands by itself the seal goes past what waits.
+            // that it goes with the batch (`refused`). Where each write
+            // stands by itself the seal goes past what waits.
             if self.pending_err.is_some() && !self.goes_past() {
                 return;
             }
@@ -2606,15 +2664,15 @@ impl Db {
     }
 
     /// The start of every write: whether the live table takes it, which the
-    /// one a `sync` handed to a seal and the one of a run cut at its last
-    /// commit do not (`Db::mem_handed`, `table_makes_way`).
+    /// one a `sync` handed to a seal and the one of a run that is to be closed
+    /// first do not (`Db::mem_handed`, `table_makes_way`).
     #[inline(always)]
     pub(super) fn writes_go(&mut self) -> bool {
         self.mem_handed.is_none() || self.table_makes_way()
     }
 
     /// The live table no write goes into replaced ahead of one: the handed
-    /// one's by a fresh one (`take_fresh_mem`), the cut run's by its close
+    /// one's by a fresh one (`take_fresh_mem`), a run's by its close
     /// (`leave_cut_run`).
     /// A write cannot fail, so when the replacement cannot be made -- no
     /// room in the frozen list and none to come, the seal queue stopped --
@@ -2628,18 +2686,29 @@ impl Db {
     #[cold]
     #[inline(never)]
     fn table_makes_way(&mut self) -> bool {
-        if self.direct.is_some() {
+        if self.run_waits() {
             return self.leave_cut_run();
         }
+        // Put where it waits once the wait is over: before, the wait would
+        // meet it again.
+        let mut owed = None;
         loop {
             // A handed table not yet replaced has its seal in flight, or
             // the seal has stopped the queue before it was counted out
             // (`Maint::stop_seals`), so a refusal that will not change is
             // a stopped queue's.
             match self.take_fresh_mem() {
-                Ok(()) => return true,
+                Ok(()) => {
+                    if let Some(e) = owed {
+                        self.owe(e);
+                    }
+                    return true;
+                }
                 Err(NotFresh::Refused(e)) => {
                     self.refuse_write(e);
+                    if let Some(e) = owed {
+                        self.owe(e);
+                    }
                     return false;
                 }
                 Err(NotFresh::Met(e)) => {
@@ -2649,7 +2718,13 @@ impl Db {
                         Db::drop_kept(e);
                         return false;
                     }
-                    self.pending_err.get_or_insert(e);
+                    if self.pending_err.is_none() {
+                        self.pending_err = Some(e);
+                    } else {
+                        // Behind a refusal the same commit answers, for the
+                        // one after it.
+                        owed.get_or_insert(e);
+                    }
                 }
             }
         }
@@ -2742,9 +2817,10 @@ impl Db {
     /// A store that takes each write by itself (`Atomicity::Write`) stages
     /// nothing, and a commit there is upkeep: it shows nothing that was not
     /// seen, and its `Err` drops no write. That is of the first write since the
-    /// last commit that the store did not take, its size refused or its memory,
-    /// or of a failure answered once, as above: either way every write the
-    /// store took stands, those made since the failure among them.
+    /// last commit that the store did not take, its size refused, its memory or
+    /// its room on the device, and those after it may not have been taken
+    /// either; or of a failure answered once, as above. Either way every write
+    /// the store took stands, those made since the failure among them.
     pub fn commit(&mut self) -> crate::Result<()> {
         let _op = self.op();
         if let Some(e) = self.pending_err.take() {
@@ -2757,7 +2833,7 @@ impl Db {
         // table committed everything, and a write since would have taken
         // a fresh table -- and a commit's mark is a write into the table
         // the writer promised not to touch.
-        if self.mem_handed.is_some() {
+        if self.mem_handed.is_some() && !self.held_run_closed()? {
             return Ok(());
         }
         if let Err(e) = self.share_look() {
@@ -2882,16 +2958,7 @@ impl Db {
             let threshold = self.threshold_for(self.opts.seal_idle && self.read_mode.2);
             // A shared table counts nothing toward the threshold, which is its
             // cap: it seals where a write found it full.
-            //
-            // And a table full by its records (`MemTable::note_records`),
-            // which the smallest outrun its count of bytes by, or by the
-            // room's top (`Db::room_floor`).
-            // The room's question of the table the flag was just read
-            // from: its charge's flag, one load on.
-            let due = self.mem_bytes >= threshold || {
-                let mem = self.mem();
-                mem.full() || (mem.charge.full() && self.room_floor())
-            };
+            let due = self.seal_is_due(threshold);
             // For a store that shares on demand as for one that always does:
             // a shared table made after this commit takes the threshold this
             // commit found. No test tells the two apart where the threshold is
@@ -2935,13 +3002,32 @@ impl Db {
         Ok(())
     }
 
+    /// Whether the live table is due for a seal: its writes come to
+    /// `threshold`, or it is full by its records (`MemTable::note_records`),
+    /// which the smallest outrun its count of bytes by, or by the room's top
+    /// (`Db::room_floor`).
+    // The room's question of the table the flag was just read from: its
+    // charge's flag, one load on.
+    #[inline(always)]
+    fn seal_is_due(&self, threshold: usize) -> bool {
+        self.mem_bytes >= threshold || {
+            let mem = self.mem();
+            mem.full() || (mem.charge.full() && self.room_floor())
+        }
+    }
+
     /// A commit refused by a failure kept for it (`pending_err`): the
     /// failure is the answer, and what was staged is dropped.
     #[cold]
     #[inline(never)]
     pub(super) fn refuse_commit(&mut self, e: std::io::Error) -> std::io::Error {
+        // In a child the store's process forked what waits is the parent's to
+        // hear, and the child's own refusal the answer.
+        if self.shared.forked.here() {
+            return self.keep_wedged();
+        }
         let e = self.answer_pending(e);
-        self.pending_refusal = false;
+        self.refused = Refused::Nothing;
         let e = self.fail_staged(e);
         self.answer_unsaid();
         e
@@ -3051,22 +3137,30 @@ impl Db {
     #[cold]
     #[inline(never)]
     pub(super) fn run_commit_failed(&mut self, e: std::io::Error) -> std::io::Error {
-        if self.direct.is_none() {
-            return self.fail_staged(e);
-        }
+        let Some(d) = self.direct.as_mut() else {
+            let e = self.fail_staged(e);
+            self.hold_run_writes();
+            return e;
+        };
+        d.refused = true;
+        let begun = d.committed > 0;
         if self.shared.puts_share && self.lost.is_none() {
             // Each write of this store was seen as it was made
             // (`Atomicity::Write`), and none is taken back: they are read on,
             // and the next call asks again.
             if self.run_batch_stays() {
+                self.hold_run_writes();
                 return e;
             }
-            if self.direct.as_ref().is_some_and(|d| d.committed == 0) {
+            if !begun {
                 // The next commit begins the run again over the same table.
                 let d = self.direct.take().expect("open above");
                 let tmp = d.tmp.clone();
                 drop(d);
-                return self.run_not_begun(&tmp, e);
+                self.r.mem().stream_unmarked(self.wkey.writing());
+                let e = self.run_not_begun(&tmp, e);
+                self.hold_run_writes();
+                return e;
             }
         }
         let d = self.direct.as_mut().expect("open above");
@@ -3099,11 +3193,12 @@ impl Db {
         e
     }
 
-    /// The batch of a refused commit committed all the same, in a store that
-    /// takes no write back (`Atomicity::Write`): whether the run's writer has
-    /// all of it, its marker behind it, and lacks only what the device refused,
-    /// which is in the table and is the run's tail from here on
-    /// (`run_tail_out`).
+    /// The batch of a refused commit left to its run, in a store that takes no
+    /// write back (`Atomicity::Write`): whether the run stands. One its writer
+    /// has taken nothing of, refused its marker's place, is the next commit's.
+    /// One the writer has all of, its marker behind it, lacks only what the
+    /// device refused, which is in the table and is the run's tail from here on
+    /// (`run_tail_out`): it is committed all the same.
     #[cold]
     #[inline(never)]
     fn run_batch_stays(&mut self) -> bool {
@@ -3111,6 +3206,9 @@ impl Db {
         let mem: &MemTable = self.r.mem();
         let d = self.direct.as_mut().expect("a run is open");
         let to = mem.stream_tail(wk.writing());
+        if d.stream_from < to && d.w.0.marked_to(d.stream_from) {
+            return true;
+        }
         if mem.after & RUN_LOGGED != 0 || !d.w.0.marked_to(to) {
             return false;
         }
@@ -3125,6 +3223,51 @@ impl Db {
         d.kept_to = to;
         mem.commit(wk.writing());
         true
+    }
+
+    /// Whether the live table is a run's that has yet to be closed: of one
+    /// that is open, or of one the device let nobody begin, whose writes the
+    /// next commit begins it again with (`run_commit_failed`). One a `sync`
+    /// handed is a seal's (`hand_tail`).
+    pub(super) fn run_waits(&self) -> bool {
+        let mem = self.mem();
+        self.direct.is_some() || (mem.ordered && mem.committed_len() < mem.len())
+    }
+
+    /// The table of a run the device refuses held to the size a seal holds
+    /// every other to, in a store that takes each write by itself
+    /// (`Atomicity::Write`). The writes of a refused commit stay in it there,
+    /// and the commits after it, refused too, never come to their seal: so
+    /// once the table is due for one it takes no write more (`mem_handed`).
+    /// The next write closes the run first, and is refused for as long as the
+    /// device refuses that (`leave_cut_run`), and a commit makes the same try
+    /// (`held_run_closed`).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn hold_run_writes(&mut self) {
+        if !self.shared.puts_share || self.lost.is_some() || !self.run_waits() {
+            return;
+        }
+        let threshold = self.threshold_for(self.opts.seal_idle && self.read_mode.2);
+        if self.seal_is_due(threshold) {
+            self.mem_handed = Some(self.r.mem().clone());
+        }
+    }
+
+    /// A commit over a live table no write goes into: whether it goes on. Not
+    /// over one a seal has, in which nothing is staged. A run's that takes no
+    /// more writes in a store that takes each by itself (`hold_run_writes`) is
+    /// closed ahead of it, as its next write would: what it holds stands, a
+    /// handle may be waiting for the table this commit makes it, and a program
+    /// with nothing more to write has only its commits to ask by.
+    #[cold]
+    #[inline(never)]
+    fn held_run_closed(&mut self) -> Result<bool> {
+        if !self.shared.puts_share || !self.run_waits() {
+            return Ok(false);
+        }
+        self.close_cut_run(None)?;
+        Ok(true)
     }
 
     /// The open run's table cut at its mark, under a kept failure
@@ -3264,36 +3407,40 @@ impl Db {
         self.mem_handed = Some(mem);
     }
 
-    /// The start of a write over a run whose table was cut at its last commit
-    /// (`cut_run_stays`): the run closed. What refuses the close refuses the
-    /// write, as a commit's answer (`refuse_write`), and the rest of its
-    /// batch is dropped without asking again.
+    /// The start of a write over a run that is to be closed first, its table
+    /// cut at its last commit (`cut_run_stays`) or at the size a seal takes it
+    /// at (`hold_run_writes`): the run closed. What refuses the close refuses
+    /// the write, as a commit's answer (`refuse_write`), and those after it
+    /// until that commit without asking again. A failure that waits refuses it
+    /// too where the commit drops the batch for it.
     #[cold]
     #[inline(never)]
     fn leave_cut_run(&mut self) -> bool {
-        if self.pending_err.is_some() {
+        let refused = matches!(self.refused, Refused::Waits);
+        if self.pending_err.is_some() && (refused || !self.goes_past()) {
             return false;
         }
         match self.close_cut_run(None) {
             Ok(()) => true,
             Err(e) => {
-                self.refuse_write(e);
+                self.refuse_write(Db::not_taken(&e));
                 false
             }
         }
     }
 
-    /// The run whose table was cut at its last commit (`cut_run_stays`)
-    /// closed: what its commits left in the table written, its writer made
-    /// again where it has hashed a dropped batch, and the run handed to a
-    /// seal as any is (`close_direct`).
+    /// A run the device has refused something closed: the one whose table was
+    /// cut at its last commit for it (`cut_run_stays`), and any other whose
+    /// writer was refused (`run_was_refused`). What its commits left in the
+    /// table is written, its writer made again where it has hashed a dropped
+    /// batch, and the run handed to a seal as any is (`close_direct`).
     ///
-    /// The run was cut because the device refused it something, so the
-    /// device is asked for the whole of what the close writes first
-    /// (`run_close_writes`). Where it is room that the device lacks, as where
-    /// an earlier call was refused the close, nothing of the store's but a
-    /// merge writes into what it has meanwhile: the seals in flight land
-    /// before, and the run's own behind it is waited for.
+    /// What a seal is refused is kept (`Db::lost`), so the device is asked for
+    /// the whole of what the close writes first (`run_close_writes`). Where it
+    /// is room that the device lacks, as where an earlier call was refused the
+    /// close, nothing of the store's but a merge writes into what it has
+    /// meanwhile: the seals in flight land before (`seals_land`), and the
+    /// run's own behind it is waited for.
     ///
     /// What is refused, of this or of the writes before it, is the answer, and
     /// leaves the run to be closed by the next call; a failed sync, or a writer
@@ -3307,6 +3454,9 @@ impl Db {
         if self.shared.forked.here() {
             return Err(forked::refusal());
         }
+        // Writes of a refused commit that no file has, where they stand
+        // (`hold_run_writes`).
+        self.commit_direct()?;
         if let Err(e) = self.run_tail_out() {
             return Err(self.run_failed(e));
         }
@@ -3316,11 +3466,7 @@ impl Db {
             }
         }
         let lacks_room = why.is_none_or(|e| no_room(e).is_some());
-        self.run_has_room()?;
-        if lacks_room {
-            self.seals_land()?;
-        }
-        vault::room_for(&self.dir, self.run_close_writes())?;
+        self.run_close_asks(lacks_room)?;
         let closed = self.close_direct_with_room();
         if self.direct.is_some() {
             return closed;
@@ -3333,6 +3479,42 @@ impl Db {
         Ok(())
     }
 
+    /// Whether the device has refused the open run a write, so that it may
+    /// refuse the run's close too, whatever it has taken since
+    /// (`Direct::refused`). A write of the helper's that it refused was told to
+    /// nobody where the writer then made it: the helper writes nothing after
+    /// (`AlignedWriter::take_in`).
+    pub(super) fn run_was_refused(&self) -> bool {
+        self.direct
+            .as_ref()
+            .is_some_and(|d| d.refused || (d.whole && d.w.0.out.behind == 0))
+    }
+
+    /// What the close of the open run needs asked for, before anything of the
+    /// run is taken: its table a place in the frozen list, and the device the
+    /// room for what the close writes (`run_close_writes`), which the seals in
+    /// flight have landed out of first where they are to (`land`).
+    #[cold]
+    #[inline(never)]
+    fn run_close_asks(&mut self, land: bool) -> Result<()> {
+        self.run_has_room()?;
+        if land {
+            self.seals_land()?;
+        }
+        // The close links the run's file as its segment, and copies it where
+        // the filesystem has no links, which the store's first close finds out
+        // (`name_run`). Asked under a merge's temp name of the run's own id,
+        // which no merge has and every open sweeps.
+        let d = self.direct.as_ref().expect("a run is open");
+        let links = self.r.mem().after & RUN_LOGGED == 0
+            && !self.shared.no_links.load(AtomicOrdering::Relaxed);
+        if links && !vault::takes_links(&d.tmp, &self.dir.join(format!("compact-{:08}.tmp", d.id)))
+        {
+            self.shared.no_links.store(true, AtomicOrdering::Relaxed);
+        }
+        vault::room_for(&self.dir, self.run_close_writes())
+    }
+
     /// Room in the frozen list for the open run's table, waited for; behind a
     /// seal queue that stopped there is none to come, and the kept failure is
     /// the answer. The first other error the wait met, a merge's say, is owed
@@ -3341,6 +3523,12 @@ impl Db {
     fn run_has_room(&mut self) -> Result<()> {
         let mut met = None;
         while let Err(e) = self.land_seal() {
+            // Without room and with the queue going on, a seal in flight holds
+            // a frozen table and its landing makes room: a seal is counted out
+            // only once landed, or once it has stopped the queue
+            // (`Maint::stop_seals`). The wait keeps the stopped queue's failure
+            // where it meets it (`Db::heard`): an error it took before the stop
+            // goes round again, and the next wait meets the stop.
             self.rehold();
             let room = self.state().frozen.len() < FROZEN_CAP;
             if !room && self.lost.is_some() {
@@ -3358,8 +3546,10 @@ impl Db {
         Ok(())
     }
 
-    /// Every seal in flight landed. A failure the store keeps is the answer,
-    /// and any other, a merge's say, is owed.
+    /// Every seal in flight landed, and the ordered indexes owed of what has
+    /// landed written (`Options::ords_behind`), which would go into the room a
+    /// run's close asks for. A failure the store keeps is the answer, and any
+    /// other, a merge's say, is owed.
     fn seals_land(&mut self) -> Result<()> {
         if let Err(e) = self.maint_request(MaintAsk::Seals) {
             if self.lost.is_some() {
@@ -3439,7 +3629,7 @@ impl Db {
     pub fn rollback(&mut self) -> crate::Result<()> {
         let _op = self.op();
         let pending = self.pending_err.take();
-        let refusal = std::mem::take(&mut self.pending_refusal);
+        let refusal = matches!(std::mem::take(&mut self.refused), Refused::Waits);
         let dropped = self.drop_staged();
         if pending.is_some() {
             self.answer_unsaid();
@@ -3742,8 +3932,18 @@ impl Db {
             self.run_has_room()?;
         }
         self.lock.ask_dir();
-        let asked = self.run_tail_out().and_then(|()| self.fresh_table());
-        let fresh = match asked {
+        let mut asked = false;
+        let fresh = self
+            .run_tail_out()
+            .and_then(|()| {
+                asked = self.run_was_refused();
+                match asked {
+                    true => self.run_close_asks(true),
+                    false => Ok(()),
+                }
+            })
+            .and_then(|()| self.fresh_table());
+        let fresh = match fresh {
             Ok(t) => std::sync::Arc::new(t),
             // A write or a block refused took nothing of an open run.
             Err(_) if self.direct.is_some() => {
@@ -3759,6 +3959,9 @@ impl Db {
             return Err(self.keep_lost(e));
         }
         self.max_key = greatest;
+        if asked {
+            self.seals_land()?;
+        }
         Ok(())
     }
 
@@ -4018,6 +4221,7 @@ impl Db {
                 whole,
                 kept_to: 0,
                 remake: false,
+                refused: false,
             });
         }
         // Borrowed, the table and the store's shared half: the commit
@@ -4056,12 +4260,17 @@ impl Db {
                 d.w.set_stream_source(self.r.mem().clone());
                 d.payload_from = 0;
             }
+            // The marker's place, behind the batch's records, before the
+            // writer takes any of them: a block refused there refuses the
+            // commit with the run as the last one left it
+            // (`run_commit_failed`).
+            let arena = mem.stream_arena();
+            let to = arena.reserve_contig(wk.writing(), DIRECT_MARK_LEN)?;
             if d.w.3 {
                 // The batch at once: its records lie one after another in
                 // the stream from where the last commit's marker ended,
                 // each key above the last.
                 let (a, b) = (d.committed, mem.len());
-                let to = mem.stream_tail(wk.writing());
                 let payload = mem.stream_payload() - d.payload_from;
                 let first = mem.entry(a);
                 let last = mem.entry(b - 1);
@@ -4099,12 +4308,11 @@ impl Db {
                     d.w.put_encoded(mem.key_of(e), rec_len, vlen)?;
                 }
             }
-            let to = mem.stream_tail(wk.writing());
             d.w.stream_out(d.stream_from, to)?;
             #[cfg(debug_assertions)]
             mem.uncut();
-            d.w.mark_stream(wk.writing(), mem.stream_arena())?;
-            d.stream_from = mem.stream_tail(wk.writing());
+            d.w.mark_stream(arena, to)?;
+            d.stream_from = to + DIRECT_MARK_LEN;
             mem.set_stream_committed(d.stream_from);
             if mem.recycle {
                 // The run's mapping grown over the file, whose records are
@@ -4345,6 +4553,9 @@ impl Db {
         if self.direct.as_ref().is_some_and(|d| d.w.0.sync_lost()) {
             return self.keep_lost(e);
         }
+        if let Some(d) = self.direct.as_mut() {
+            d.refused = true;
+        }
         e
     }
 
@@ -4363,7 +4574,11 @@ impl Db {
     pub(super) fn run_tail_out(&mut self) -> Result<()> {
         match self.direct.as_mut().filter(|d| d.kept_to > 0) {
             Some(_) if self.r.shared.forked.here() => Err(forked::refusal()),
-            Some(d) => d.w.write_out(),
+            Some(d) => {
+                let out = d.w.write_out();
+                d.refused |= out.is_err();
+                out
+            }
             None => Ok(()),
         }
     }
@@ -4894,6 +5109,11 @@ impl Db {
     #[cold]
     #[inline(never)]
     pub(super) fn say_loose_run(&mut self) {
+        // The log is the parent's, and the step with it, in a child its
+        // process forked.
+        if self.shared.forked.here() {
+            return;
+        }
         self.run_unsaid = false;
         let Err(e) = self.wal_after_loose_run() else {
             return;

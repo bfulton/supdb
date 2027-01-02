@@ -129,10 +129,10 @@ These are the promises of `Atomicity::Batch`, the default. Under
   drops what is staged. A failed sync is the exception: no read returns that
   batch again until the store is reopened, and only then is it known whether the
   device holds it.
-- `put_if` and `delete_if` answer for their own write: an `Err` leaves the batch
-  as it was, without that write, and no commit answers it again. Where an earlier
-  failure waits for the next commit, which will drop the batch, they answer a
-  copy of it and stage nothing.
+- `put_if` and `delete_if` answer for their own write: an `Err` that is not `Kept`
+  leaves the batch as it was, without that write, and no commit answers it again.
+  Where an earlier failure waits for the next commit, which will drop the batch,
+  they answer a copy of it and stage nothing.
 - An `Err` of `sync` or `flush` does not say whether the staged batch was
   committed before it or dropped. A caller that must know calls `commit` before
   either: an `Err` of that is the batch's, and after its `Ok` an `Err` of the
@@ -426,9 +426,13 @@ answers is `Io`, with `raw_os_error()` 28 (`ENOSPC`), or `Kept`:
 - **A commit's own write.** The commit answers `Io` and none of its batch is in
   the store. Once there is room, stage the batch again and commit it: the store
   goes on without being reopened. After a refused commit of keys that arrive in
-  order, the next write needs room for the index of those already committed too.
-  Under `Atomicity::Write`, which has no batch, the writes stand, and the next
-  call that finds room writes them.
+  order, the next write needs room for the index of those already committed too,
+  and for the whole segment of them under a cipher, or where the filesystem has
+  no hard links. Under `Atomicity::Write`, which has no batch, the writes stand,
+  and the next call that finds room writes them. Where such writes come to
+  `Options::seal_bytes`, or a write ends the ordered load they are of, no write
+  is taken until there is room, and the next call says so: `a write was not
+  taken`, and then the device's error.
 - **A seal's segment, or a manifest slot.** The store keeps the failure. Every
   commit, `sync`, `flush`, `settle` and `close` after it answers `Kept`, and
   freeing space changes nothing until the store is dropped and opened again.
@@ -442,7 +446,7 @@ the store's own thread, such as a damaged segment met by a merge, is answered
 once by the next commit, which commits nothing. Stage its batch again, but not
 under `Atomicity::Write`, where its writes stand and an `append` made again is a
 second value. A `close` that meets one goes on, and answers it once every commit
-is durable.
+is durable. A second one, met by the same step of the close, ends it.
 
 ## Readers on other threads
 
@@ -507,10 +511,11 @@ a snapshot or a scan has closed it, or no handle has written yet or for a while.
 
 Each write stands or fails by itself. A conditional write and a handle's write
 answer for their own. A `put`, an `append` or a `delete` of the `Db`'s that the
-store did not take, for its size or for want of memory, is told once, by the next
-`commit`, `rollback`, `sync`, `flush` or `close`. An `Err` of one of those drops
-no write the store took, and a failure that waits to be told stops no write made
-after it.
+store did not take, for its size, for want of memory or [for want of room on the
+device](#when-the-disk-is-full), is told once, by the next `commit`, `rollback`,
+`sync`, `flush` or `close`, which tells of the first alone where there were more.
+An `Err` of one of those drops no write the store took, and a failure that waits
+to be told stops no write made after it.
 
 A scan or a cursor there reads each key as it was at a moment of its own, and
 the moments of two keys may come in either order. What a scan has handed over, a

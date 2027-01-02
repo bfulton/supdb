@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use supdb::db::BlockSite;
-use supdb::{Atomicity, Db, Options, SyncPolicy};
+use supdb::{Atomicity, Db, Options, SegmentOptions, SyncPolicy};
 
 mod common;
 use common::beside::Beside;
@@ -930,6 +930,45 @@ fn a_batch_the_look_commits_is_answered_ok_beside_a_failure_the_store_keeps() {
     assert_eq!(values(&db, &key(2)), [b"y".to_vec(), b"y".to_vec()]);
     drop(r);
     drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A handle asks, and the look's close of the run meets a failure the store
+/// keeps before the batch written behind it is in the run, its thread's sync of
+/// the run's file: no file will have the batch, so the commit answers the failure,
+/// as every call after it does.
+#[test]
+fn a_batch_the_look_could_not_commit_is_answered_by_the_failure_the_store_keeps() {
+    let _w = Watchdog::arm("the batch in no run's test waited a minute");
+    let failed = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let d = common::scratch("look-kept");
+    let o = Options {
+        segment: SegmentOptions {
+            write_piece: 4096,
+            sync_ahead: 16384,
+            fail_helper_syncs: Some(failed.clone()),
+            ..SegmentOptions::default()
+        },
+        ..each_written()
+    };
+    let mut db = Db::create(&d, o).unwrap();
+    for i in 0..3000 {
+        db.append(&key(i), b"a");
+    }
+    db.commit().unwrap();
+    assert!(db.run_attends().is_some(), "premise: a run is open");
+    let r = db.reader().unwrap();
+    assert!(!r.put(b"handle", b"v").unwrap(), "premise: refused");
+    common::wait_for("the run's thread to fail a sync", || {
+        failed.load(std::sync::atomic::Ordering::Acquire) > 0
+    });
+    db.append(&key(3000), b"x");
+    for _ in 0..2 {
+        let e = db.commit().expect_err("a batch in no file");
+        assert_eq!(e.kind(), supdb::ErrorKind::Kept, "{e}");
+    }
+    assert_eq!(values(&db, &key(3000)), [b"x".to_vec()], "as it was made");
+    drop((r, db));
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -4144,6 +4183,87 @@ fn a_failure_a_conditional_write_is_made_past_is_the_commits() {
     }
 }
 
+/// A write refused behind a failure that waits goes with the batch the commit, or
+/// the rollback, drops for that failure, and is told to nobody after: a
+/// conditional write of the next batch, which meets such a failure itself and is
+/// made past it, answers that it was made.
+#[test]
+fn a_refusal_behind_a_failure_is_no_later_writes_answer() {
+    let log = "the log's write failed";
+    let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
+    for rolled in [false, true] {
+        let what = format!("rolled back: {rolled}");
+        let d = common::scratch("refused-behind");
+        let batches = Options {
+            sync: SyncPolicy::EveryN(1000),
+            ..Options::default()
+        };
+        let mut db = Db::create(&d, batches).unwrap();
+        db.append(&key(0), b"a");
+        for turn in 1..3 {
+            let what = format!("{what}, batch {turn}");
+            db.append(&key(turn), b"b");
+            db.commit().unwrap();
+            assert!(db.run_attends().is_some(), "{what}, premise: a run");
+            db.fail_next_wal_write(0);
+            assert!(db.delete_if(&key(0), Some(b"a")).unwrap(), "{what}: made");
+            assert!(!db.fail_no_wal_write(), "{what}, premise: refused");
+            db.append(&long, b"v");
+            let e = if rolled { db.rollback() } else { db.commit() };
+            let e = e.expect_err("the log's failure").to_string();
+            assert!(e.contains(log), "{what}: {e}");
+            db.commit()
+                .unwrap_or_else(|e| panic!("{what}: told again: {e}"));
+            assert_eq!(values(&db, &key(0)), [b"a".to_vec()], "{what}: dropped");
+            db.flush().unwrap();
+        }
+        drop(db);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// Behind a failure of the segment work's that no call has answered, a
+/// conditional write of a store that commits batches is not made: the next
+/// commit answers the failure and drops its batch, so the write answers a copy of
+/// it, whatever its key holds, and nothing is staged of it. Told once, and the
+/// same write is made after.
+#[test]
+fn a_conditional_write_behind_a_merges_failure_goes_with_its_batch() {
+    let why = "a merge met a damaged segment";
+    let d = common::scratch("cond-merge");
+    let mut db = Db::create(&d, Options::default()).unwrap();
+    db.append(&key(0), b"a");
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    for (k, expect) in [
+        (key(0), Some(&b"a"[..])),
+        (key(0), None),
+        (key(9), None),
+        (key(9), Some(b"a")),
+    ] {
+        let what = format!("{} at {expect:?}", String::from_utf8_lossy(&k));
+        db.append(&key(1), b"with the batch");
+        db.put_segment_work_err(why);
+        for made in [db.put_if(&k, expect, b"new"), db.delete_if(&k, expect)] {
+            let e = made.expect_err("a failure waits").to_string();
+            assert!(e.contains(why), "{what}: {e}");
+        }
+        assert_eq!(values(&db, &key(0)), [b"a".to_vec()], "{what}: staged");
+        assert!(values(&db, &key(9)).is_empty(), "{what}: staged");
+        let e = db.commit().expect_err("the failure is told").to_string();
+        assert!(e.contains(why), "{what}: {e}");
+        assert!(values(&db, &key(1)).is_empty(), "{what}: with its batch");
+        db.commit()
+            .unwrap_or_else(|e| panic!("{what}: told again: {e}"));
+    }
+    assert!(db.put_if(&key(0), Some(b"a"), b"new").unwrap());
+    db.commit().unwrap();
+    assert_eq!(values(&db, &key(0)), [b"new".to_vec()]);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Behind a failure the store keeps, a conditional write of a store that takes
 /// each write by itself answers that and is not made, whatever the key holds:
 /// here a failed sync of the segment a run closed as. Every commit after answers
@@ -4212,6 +4332,68 @@ fn a_conditional_write_that_cannot_end_a_run_answers_it_alone() {
             drop(db);
             let db = Db::open(&d, o.clone()).unwrap();
             let want: &[&[u8]] = if put { &[b"new"] } else { &[] };
+            assert_eq!(values(&db, &key(0)), want, "{what}");
+            assert_eq!(values(&db, &key(1)), [b"b".to_vec()], "{what}");
+            drop(db);
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// A write that answers nothing and ends a run of ordered ingest, where the disk
+/// refuses what the run's commits left for a whole piece, is not taken: the next
+/// commit says that, and not only what the disk refused, since a commit of a store
+/// that takes each write by itself answers such a refusal with every write where
+/// it was. The run stays open with every commit of it, the commit after answers
+/// nothing, and the same write is made once the disk takes it. In such a store and
+/// in one that commits batches; and a flush refused the same says nothing of a
+/// write, since it drops none.
+#[test]
+fn a_write_that_cannot_end_a_run_is_told_as_one_not_taken() {
+    let not_taken = "a write was not taken";
+    let batches = Options {
+        sync: SyncPolicy::Explicit,
+        ..Options::default()
+    };
+    for (mode, o) in [("by write", by_write()), ("batches", batches)] {
+        for call in ["put", "append", "delete", "flush"] {
+            let what = format!("{mode}, {call}");
+            let d = common::scratch("plain-tail");
+            let mut db = Db::create(&d, o.clone()).unwrap();
+            db.append(&key(0), b"a");
+            db.append(&key(1), b"b");
+            db.commit().unwrap();
+            assert!(db.run_attends().is_some(), "{what}, premise: a run");
+            let write = |db: &mut Db| match call {
+                "put" => db.put(&key(0), b"new"),
+                "append" => db.append(&key(0), b"new"),
+                _ => db.delete(&key(0)),
+            };
+            db.fail_next_run_write();
+            let e = if call == "flush" {
+                db.flush()
+            } else {
+                write(&mut db);
+                db.commit()
+            };
+            let e = e.expect_err("the disk refused").to_string();
+            assert!(!db.fail_no_run_write(), "{what}, premise: refused: {e}");
+            assert_eq!(e.contains(not_taken), call != "flush", "{what}: {e}");
+            assert!(db.run_attends().is_some(), "{what}: the run is open");
+            assert_eq!(values(&db, &key(0)), [b"a".to_vec()], "{what}");
+            db.commit()
+                .unwrap_or_else(|e| panic!("{what}: told again: {e}"));
+            write(&mut db);
+            db.commit()
+                .unwrap_or_else(|e| panic!("{what}: with the disk there: {e}"));
+            db.sync().unwrap();
+            drop(db);
+            let db = Db::open(&d, o.clone()).unwrap();
+            let want: &[&[u8]] = match call {
+                "put" => &[b"new"],
+                "append" => &[b"a", b"new"],
+                _ => &[],
+            };
             assert_eq!(values(&db, &key(0)), want, "{what}");
             assert_eq!(values(&db, &key(1)), [b"b".to_vec()], "{what}");
             drop(db);

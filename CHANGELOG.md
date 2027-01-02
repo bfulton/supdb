@@ -479,8 +479,10 @@ the open, and refuses a newer one by its version.
 - A write the device refused while an ordered index was being written was
   told to nobody, and most range scans then left keys out, with no error, also
   after a reopen while the system kept the file's pages in memory; point reads
-  were right. The store now answers the failure and takes no further commit until
-  it is reopened, and the first open by this release makes every such index again.
+  were right. The store now keeps in memory an index that the device has no room
+  for, and the next open makes it again; any other failure it answers, and it
+  takes no further commit until it is reopened. The first open by this release
+  makes every such index again.
 
 ## 0.1.0 (2026-12-03)
 

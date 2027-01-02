@@ -162,6 +162,7 @@ pub use stats::*;
 pub use txn::*;
 use upkeep::*;
 use wal::*;
+use write::Refused;
 // The seams the tests hold these two by.
 #[cfg(feature = "testing")]
 pub use segment_work::{

@@ -466,6 +466,38 @@ fn a_flush_that_schedules_its_merges_answers_a_refused_input() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A flush that meets a failure of its own while an earlier one of the segment
+/// work's waits to be told, in a store that takes each write by itself, whose
+/// flush goes past it: the flush takes the one that waits, which no call after
+/// would find, and answers both.
+#[test]
+fn a_flush_that_meets_a_second_failure_answers_both() {
+    let d = scratch("both");
+    let mut model = Model::new();
+    let o = || Options {
+        sync: SyncPolicy::Unlogged,
+        atomicity: Atomicity::Write,
+        publish_in_background: true,
+        ..opts()
+    };
+    let mut db = Db::create(&d, o()).unwrap();
+    write(&mut db, &mut model, 0..2000, 0);
+    db.flush().unwrap();
+    let last = live(&db).pop().unwrap();
+    db.close().unwrap();
+    damage(&d, &last);
+    let mut db = Db::open(&d, o()).unwrap();
+    write(&mut db, &mut model, 1990..2000, 1);
+    let first = "a merge that failed before it";
+    db.put_segment_work_err(first);
+    let e = db.flush().expect_err("the merge that met the damage");
+    let e = e.to_string();
+    assert!(e.contains(&last) && e.contains(first), "{e}");
+    db.commit().expect("both are told");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A form a commit's upkeep cannot build, over a damaged block, is no
 /// commit's failure: every commit is taken, on the upkeep's thread and on
 /// the writer's own, the block is read for a form once, and the scan that

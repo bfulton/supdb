@@ -6789,21 +6789,43 @@ impl File {
 
     /// The kind of filesystem the file is on, by the kernel's number for it
     /// (`fstatfs`). None off Linux.
-    #[cold]
-    #[inline(never)]
     fn filesystem(&self) -> Option<i64> {
         #[cfg(target_os = "linux")]
-        if let Some((fd, ..)) = self.fd_range(0, 0) {
-            // SAFETY: the call writes `st`, plain old data of the kernel's
-            // layout, over an open descriptor.
-            let st = unsafe {
-                let mut st: libc::statfs = std::mem::zeroed();
-                (libc::fstatfs(fd, &raw mut st) == 0).then_some(st)
-            };
-            #[allow(clippy::unnecessary_cast)] // its width is the architecture's
-            return st.map(|s| s.f_type as i64);
-        }
+        #[allow(clippy::unnecessary_cast)] // its width is the architecture's
+        return self.stands_on().map(|s| s.f_type as i64);
+        #[cfg(not(target_os = "linux"))]
         None
+    }
+
+    /// The bytes free on the filesystem the file is on, those it keeps for
+    /// root among them. None of one that counts no blocks, and off Linux.
+    fn bytes_free(&self) -> Option<u64> {
+        #[cfg(target_os = "linux")]
+        #[allow(clippy::unnecessary_cast)] // their width is the architecture's
+        return self.stands_on().filter(|s| s.f_blocks != 0).map(|s| {
+            // What its blocks are counted in, where it says.
+            let unit = match s.f_frsize as u64 {
+                0 => s.f_bsize as u64,
+                n => n,
+            };
+            (s.f_bfree as u64).saturating_mul(unit)
+        });
+        #[cfg(not(target_os = "linux"))]
+        None
+    }
+
+    /// What the kernel says of the filesystem the file is on (`fstatfs`).
+    #[cfg(target_os = "linux")]
+    #[cold]
+    #[inline(never)]
+    fn stands_on(&self) -> Option<libc::statfs> {
+        let (fd, ..) = self.fd_range(0, 0)?;
+        // SAFETY: the call writes `st`, plain old data of the kernel's
+        // layout, over an open descriptor.
+        unsafe {
+            let mut st: libc::statfs = std::mem::zeroed();
+            (libc::fstatfs(fd, &raw mut st) == 0).then_some(st)
+        }
     }
 
     /// Whether the file is on an overlay whose own layer is memory, as a
@@ -7772,10 +7794,15 @@ fn copy_bytes(f: &File, to: &File) -> Result<()> {
 const COPY_STEP: usize = 1 << 20;
 
 /// Whether the device has room for `len` bytes more beside the store in
-/// `dir`, asked by writing them: zeros, in a file of the directory's own that
-/// is gone again as this returns, whatever form the store is kept in. The
-/// write's refusal is the answer where it has not. For a step that is made
+/// `dir`; a refusal is the answer where it has not. For a step that is made
 /// whole once it is begun (`Db::close_cut_run`).
+///
+/// It has none where its filesystem has fewer bytes free, by its own count,
+/// and then nothing is written. Otherwise it is asked by writing them, in a
+/// file of the directory's own that is gone again as this returns, whatever
+/// form the store is kept in: a filesystem keeps some of what it counts for
+/// itself or for root, and one under a quota may count what the store is not
+/// to have. Bytes that do not compress, as zeros do to nothing.
 #[cold]
 #[inline(never)]
 pub(crate) fn room_for(dir: &Path, len: u64) -> Result<()> {
@@ -7784,13 +7811,39 @@ pub(crate) fn room_for(dir: &Path, len: u64) -> Result<()> {
     #[cfg(not(feature = "cipher"))]
     let at = dir.join(HELD);
     let f = create_plain(&at).map(File::os)?;
-    let zeros = vec![0; len.min(COPY_STEP as u64) as usize];
-    let asked = (0..len).step_by(COPY_STEP).try_for_each(|o| {
-        let n = (len - o).min(COPY_STEP as u64) as usize;
-        f.write_all_at(&zeros[..n], o)
-    });
+    let asked = if f.bytes_free().is_some_and(|free| free < len) {
+        Err(Error::from_raw_os_error(libc::ENOSPC))
+    } else {
+        let mut bytes = vec![0; len.min(COPY_STEP as u64) as usize];
+        let mut word = len;
+        (0..len).step_by(COPY_STEP).try_for_each(|o| {
+            let n = (len - o).min(COPY_STEP as u64) as usize;
+            for to in bytes[..n].chunks_mut(8) {
+                word = crate::flatindex::splitmix(word);
+                to.copy_from_slice(&word.to_le_bytes()[..to.len()]);
+            }
+            f.write_all_at(&bytes[..n], o)
+        })
+    };
     let _ = std::fs::remove_file(&at);
     asked
+}
+
+/// Whether the filesystem gives `file` a second name, asked by giving it
+/// `probe`, gone again as this returns, for a step that writes more where it
+/// gives none (`Db::name_run`). No is a refusal for good alone
+/// (`Linked::NoLinks`): any other says nothing of the next link.
+#[cold]
+#[inline(never)]
+pub(crate) fn takes_links(file: &Path, probe: &Path) -> bool {
+    match hard_link(file, probe) {
+        Ok(Linked::NoLinks(_)) => false,
+        Ok(Linked::Made) => {
+            let _ = remove_file(probe);
+            true
+        }
+        Err(_) => true,
+    }
 }
 
 /// A manifest slot's bytes made durable as the page cache holds them: an
