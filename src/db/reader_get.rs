@@ -299,12 +299,14 @@ impl Reader {
     /// long enough to want readahead, the segments it reads first. Each
     /// partition after them is asked of as the walk moves on to it
     /// (`scan_enter`). The walk finds its first partition again: asked of
-    /// there, every short scan paid for the question.
+    /// there, every short scan paid for the question. And a long one's pin is
+    /// given its end here (`scan_ends`), for the same reason.
     #[cold]
     #[inline(never)]
     pub(super) fn advise_scan(&self, long: bool, from: &[u8]) {
         self.advise(!long);
         if long {
+            self.scan_ends();
             let np = self.state().parts;
             self.scan_enters(self.first_reaching(np, from));
         }
@@ -2223,6 +2225,10 @@ impl Reader {
     /// Every value `key` holds, each handed to `f` in the order it was
     /// written. Returns the number of values handed: zero for a key that
     /// holds none, absent or deleted.
+    ///
+    /// Until it returns it keeps everything the store replaces meanwhile. An
+    /// `f` that takes long is handed its values under a snapshot
+    /// (`snapshot`), whose reads keep no more than it does.
     pub fn read_all<F: FnMut(&[u8])>(&self, key: &[u8], f: F) -> crate::Result<u64> {
         let _entered = self.entered();
         self.read_all_in::<F, false>(key, f)
@@ -3354,6 +3360,15 @@ impl Reader {
     /// value: a key a delete left no value of is no key of a scan's,
     /// wherever the delete and the values it took lie.
     ///
+    /// A scan keeps what it reads, in memory and on disk, until it returns,
+    /// the store's replacements of it beside it. One that is long by its
+    /// limit (`Options::scan_readahead_bytes`), as a scan of no limit is,
+    /// keeps no more than that however long `f` takes, as a snapshot does
+    /// (`snapshot`), but for a part of the block cache that is bounded. A
+    /// shorter one, and any under `Isolation::Dirty`, keeps everything the
+    /// store replaces while it runs; and one made inside another operation of
+    /// this handle's keeps what that one does.
+    ///
     /// `f` may call this handle: see the crate's "Calls from inside a
     /// callback".
     pub fn scan<F: FnMut(&[u8], &[u8])>(
@@ -3385,7 +3400,9 @@ impl Reader {
     /// order, and how many keys were handed over. A `to` at or below `from`
     /// holds no key.
     ///
-    /// The whole call reads one state of the store, however long it is.
+    /// The whole call reads one state of the store, however long it is. It
+    /// keeps what `scan` says, and is long once the keys it has walked make
+    /// it so, the limit saying nothing of where a range ends.
     pub fn scan_range<F: FnMut(&[u8], &[u8])>(
         &self,
         from: &[u8],
@@ -3590,7 +3607,8 @@ impl Reader {
     /// A cursor left standing keeps in memory and on disk what it reads, as
     /// a snapshot does (`snapshot`), the store's replacements of it beside
     /// it. Made inside another operation of this handle's and kept past it,
-    /// it keeps everything the store replaces meanwhile.
+    /// it keeps everything the store replaces meanwhile, or, where that
+    /// operation is a long scan, what the scan keeps (`scan`).
     ///
     /// One given to `std::mem::forget` keeps its state until the handle is
     /// dropped. Where the cursor was the store's own (`Db::cursor`), that is
@@ -4296,13 +4314,25 @@ impl Reader {
             // Asked of the span, which is the product's own: a walk of a
             // longer scan (`scan_rested`, `scan_below`, `Cursor::fill`) is
             // of one key at the least, so a limit of nought is a scan's
-            // whole span.
-            None if span == 0 => return Ok(0),
+            // whole span. By its sign, so that one test finds as well the
+            // scan of no limit over a store with nothing sealed, which has
+            // no mean to call it long by and stands as long.
+            None if span as isize <= 0 => {
+                if span == 0 {
+                    return Ok(0);
+                }
+                self.scan_ends();
+                false
+            }
             None => false,
         };
         debug_assert!(limit > 0, "a walk of no key in a scan of {span}");
-        if self.opts.read_advice == ReadAdvice::Adaptive && (long | !self.shared.advised_far()) {
-            self.advise_scan(long, from);
+        if self.opts.read_advice == ReadAdvice::Adaptive {
+            if long | !self.shared.advised_far() {
+                self.advise_scan(long, from);
+            }
+        } else if long {
+            self.scan_ends();
         }
         let gen = self.state().gen;
         // The snapshot outlives writes on both paths. With the block

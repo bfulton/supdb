@@ -331,9 +331,10 @@ the open, and refuses a newer one by its version.
   So under `SyncPolicy::EveryN` and `Explicit`, where no sync had covered either.
 - A container's memory limit is found where the container sees its group at
   another path than the machine does. The store took the machine's memory for it.
-- A store with default options that is written over in random order beside scans
-  seldom outgrows a container of about three times what its records take. In a
-  smaller one the kernel can still kill it.
+- A store with default options that is written over in random order beside
+  scans, of a few hundred keys or of the whole store, seldom outgrows a
+  container of about three times what its records take. In a smaller one the
+  kernel can still kill it.
 - A read made while its thread ends answers, where it ended the process.
 - An error at the limit of open files or of memory mappings names the limit and
   what raises it.

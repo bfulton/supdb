@@ -9,40 +9,46 @@ fn held(list: &RetireList<u32>, rd: &Readers) -> usize {
 
 /// A pin with an end holds what was published at or before it and retired
 /// after the pin, and nothing else; one with none holds whatever was
-/// retired after it. The same past the table's first array, and by the
+/// retired after it. A published form is held by an end that says so
+/// (`IN_PLACE`), whenever it was published, and by no other; a published scan
+/// snapshot by no end. The same past the table's first array, and by the
 /// walk the tables' own lists ask (`Readers::oldest_reaching`).
 #[test]
 fn a_pin_holds_what_it_stood_between_the_ends_of() {
     for asym in [false, true] {
-        for past in [false, true] {
+        for (past, words) in [(false, 0), (true, 0), (false, IN_PLACE), (true, IN_PLACE)] {
             let rd = Readers::new(asym);
             let mut slots = Vec::new();
             while slots.len() <= if past { super::READER_SLOTS + 8 } else { 1 } {
                 slots.push(rd.claim().unwrap());
             }
             let s = slots.pop().unwrap();
-            let what = format!("asym {asym}, past the first array {past}");
+            let what = format!("asym {asym}, past the first array {past}, {words:x}");
             while rd.epoch.load(AtomicOrdering::SeqCst) < 10 {
                 rd.bump();
             }
             rd.pin(s);
             rd.bump();
-            let end = rd.close_at(&rd.slots[s]);
-            assert_eq!(end, 11, "{what}");
+            let end = rd.close_holding(&rd.slots[s], words);
+            assert_eq!(end, 11 | words, "{what}");
             for _ in 0..9 {
                 rd.bump();
             }
-            // Published, retired, and whether the snapshot reaches it.
+            // Published, retired, and whether the end reaches the publish.
+            let in_place = words == IN_PLACE;
             let table = [
-                (0, 10, false),
+                (0, 10, true),
                 (0, 11, true),
                 (11, 12, true),
                 (11, 20, true),
                 (12, 13, false),
                 (12, 20, false),
+                (IN_PLACE, 10, in_place),
+                (IN_PLACE, 20, in_place),
                 (REACHED_OPEN, 20, false),
             ];
-            for (born, retired, reaches) in table {
+            for (born, retired, reached) in table {
+                let reaches = reached && retired > 10;
                 let list = RetireList::new();
                 list.push(born, retired, 0);
                 assert_eq!(
@@ -67,18 +73,16 @@ fn a_pin_holds_what_it_stood_between_the_ends_of() {
                 );
                 assert_eq!(rd.oldest_reaching(born), 10, "{what}");
                 // And lets it go once an end is set: a snapshot's, moved to
-                // by the operation that took the first away.
+                // by the operation that took the first away. A long scan's
+                // is given to no pin short of what it was found holding
+                // (`Readers::stands`).
                 rd.move_up_at(&rd.slots[s], (10, end));
-                assert_eq!(
-                    held(&open, &rd),
-                    usize::from(reaches),
-                    "{what}: {born}..{retired}"
-                );
-                assert_eq!(
-                    rd.oldest_reaching(born),
-                    if born <= end { 10 } else { u64::MAX },
-                    "{what}: {born}"
-                );
+                if !in_place {
+                    let left = usize::from(reaches);
+                    assert_eq!(held(&open, &rd), left, "{what}: {born}..{retired}");
+                }
+                let at = if reached { 10 } else { u64::MAX };
+                assert_eq!(rd.oldest_reaching(born), at, "{what}: {born}");
             }
             rd.release(s);
             assert_eq!(rd.slots[s].upto.load(AtomicOrdering::SeqCst), u64::MAX);
@@ -368,7 +372,7 @@ fn a_cursor_beside(name: &str, opts: Options) {
             at
         });
     };
-    r.scan(b"", usize::MAX, &mut f).unwrap();
+    r.scan(b"", 1, &mut f).unwrap();
     assert_eq!(in_read, Some((u64::MAX, u64::MAX)), "inside a scan");
 
     // Dropped inside a scan begun beside it, which goes on over what it
@@ -401,6 +405,311 @@ fn a_cursor_beside(name: &str, opts: Options) {
         assert_eq!((r.upto.get(), slot(&r)), (u64::MAX, u64::MAX));
     }
     drop(c);
+    drop((r, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// The end of `r`'s pin, as the handle has it and as its slot says it.
+fn ends_of(r: &Reader) -> (u64, u64) {
+    (r.upto.get(), r.own().upto.load(AtomicOrdering::SeqCst))
+}
+
+const ENDLESS: (u64, u64) = (u64::MAX, u64::MAX);
+
+/// Whether an end is a long scan's, which alone holds beside what it is past
+/// the words replaced in place there (`IN_PLACE`).
+fn a_scans((end, _): (u64, u64)) -> bool {
+    (IN_PLACE..u64::MAX).contains(&end)
+}
+
+/// A scan over `r` whose callback is the one argument.
+type Scan<'a> = &'a dyn Fn(&Reader, &mut dyn FnMut()) -> crate::Result<usize>;
+
+/// The end of `r`'s pin at the first key `scan` hands over and at its last,
+/// which is past the state it reads where there is one; and nothing of it
+/// left on the handle after.
+fn ends_over(r: &Reader, what: &str, scan: Scan) -> [(u64, u64); 2] {
+    let before = ends_of(r);
+    let mut at = Vec::new();
+    let n = scan(r, &mut || {
+        let (end, slot) = ends_of(r);
+        assert_eq!(end, slot, "{what}: the slot says what the handle has");
+        let past = end & !IN_PLACE;
+        assert!(r.state().born <= past, "{what}: short of its own state");
+        at.push((end, slot));
+    });
+    assert!(n.unwrap() > 0 && !at.is_empty(), "{what}: premise: a key");
+    assert_eq!(ends_of(r), before, "{what}: left as it was");
+    [at[0], at[at.len() - 1]]
+}
+
+/// A scan that is long by its limit, or by the keys a range has walked, gives
+/// its handle's pin an end, past the state it reads, where it is the
+/// handle's one operation in progress; and the end goes with it. One of a few
+/// keys gives none, nor does one inside another read, beside a cursor, under
+/// `Isolation::Dirty` or of the store's own; and under a snapshot the end is
+/// the snapshot's and outlives it.
+#[test]
+fn a_long_scan_alone_on_its_handle_ends_its_pin() {
+    for (name, opts) in each_store() {
+        a_long_scan_alone(name, opts);
+    }
+}
+
+fn a_long_scan_alone(name: &str, opts: Options) {
+    let (d, mut db) = fixture(&format!("scan-alone-{name}"), opts);
+    fill(&mut db, 1);
+    let r = db.reader().unwrap();
+    let all: Scan = &|r, f| r.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| f());
+    let few: Scan = &|r, f| r.scan(b"", 20, |_: &[u8], _: &[u8]| f());
+    let past = [0xff; 5];
+    let to = 20u32.to_be_bytes();
+    let at_once: [(&str, Scan); 3] = [
+        ("no limit", all),
+        ("as many keys as it holds", &|r, f| {
+            r.scan(b"", 4000, |_: &[u8], _: &[u8]| f())
+        }),
+        ("a page of it", &|r, f| {
+            r.scan_page(b"", 4000, |_: &[u8], _: &[u8]| f())
+                .map(|p| p.keys)
+        }),
+    ];
+    for (what, scan) in at_once {
+        let [first, last] = ends_over(&r, what, scan);
+        assert!(a_scans(first), "{name}, {what}: none at its first key");
+        assert_eq!(first, last, "{name}, {what}: one end");
+    }
+    let later: [(&str, Scan); 2] = [
+        ("a range", &|r, f| {
+            r.scan_range(b"", &past, usize::MAX, |_: &[u8], _: &[u8]| f())
+        }),
+        ("a prefix", &|r, f| {
+            r.scan_prefix(b"", usize::MAX, |_: &[u8], _: &[u8]| f())
+        }),
+    ];
+    for (what, scan) in later {
+        let [first, last] = ends_over(&r, what, scan);
+        assert_eq!(first, ENDLESS, "{name}, {what}: no longer yet");
+        assert!(a_scans(last), "{name}, {what}: none at its last key");
+    }
+    let short: [(&str, Scan); 2] = [
+        ("a few keys", few),
+        ("a range of a few", &|r, f| {
+            r.scan_range(b"", &to, usize::MAX, |_: &[u8], _: &[u8]| f())
+        }),
+    ];
+    for (what, scan) in short {
+        assert_eq!(ends_over(&r, what, scan), [ENDLESS; 2], "{name}, {what}");
+    }
+
+    // Inside a read, whatever its callback does; and beside a cursor of the
+    // handle's, one with an end and one with none, whose next pages are no
+    // scan's either.
+    let mut inside = None;
+    r.read_all(&7u32.to_be_bytes(), |_: &[u8]| {
+        inside = Some(ends_over(&r, "inside a read", all));
+    })
+    .unwrap();
+    assert_eq!(inside, Some([ENDLESS; 2]), "{name}: inside a read");
+    let c = r.cursor(b"", usize::MAX);
+    let end = ends_of(&r);
+    assert!(end.0 < IN_PLACE, "premise: a cursor's");
+    assert_eq!(ends_over(&r, "beside a cursor", all), [end; 2], "{name}");
+    drop(c);
+    let mut c = endless(&r);
+    assert_eq!(ends_over(&r, "beside an endless one", all), [ENDLESS; 2]);
+    let mut n = 0;
+    while c.next_value().unwrap().is_some() {
+        assert_eq!(ends_of(&r), ENDLESS, "{name}: at a page of a cursor's");
+        n += 1;
+    }
+    assert_eq!(n, 4000, "premise: pages past a long scan's first");
+    drop(c);
+
+    r.snapshot();
+    let end = ends_of(&r);
+    fill(&mut db, 2);
+    assert_eq!(ends_over(&r, "a snapshot's", all), [end; 2], "{name}");
+    sees(&r, 1);
+    r.release();
+    r.set_isolation(Isolation::Dirty);
+    assert_eq!(ends_over(&r, "a dirty one", all), [ENDLESS; 2], "{name}");
+    r.set_isolation(Isolation::Latest);
+    assert!(a_scans(ends_over(&r, "again", all)[0]), "{name}: again");
+    assert_eq!(ends_over(&db, "the store's own", all), [ENDLESS; 2]);
+    drop((r, db));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Long is long whatever the store advises the kernel, and over a store with
+/// nothing sealed, whose keys have no mean by which to call a scan of some
+/// keys long, a scan of no limit is.
+#[test]
+fn a_scan_of_no_limit_ends_its_pin_whatever_it_reads() {
+    use ReadAdvice::{Adaptive, Normal, Prefetch, Random};
+    for read_advice in [Adaptive, Normal, Random, Prefetch] {
+        for sealed in [true, false] {
+            let opts = Options {
+                read_advice,
+                ..inline()
+            };
+            let (d, mut db) = fixture("scan-advised", opts);
+            for i in 0..4000u32 {
+                db.put(&i.to_be_bytes(), &[1; 100]);
+            }
+            db.commit().unwrap();
+            if sealed {
+                db.flush().unwrap();
+                db.shared.await_owed_landing();
+            }
+            let what = format!("{read_advice:?}, sealed {sealed}");
+            let r = db.reader().unwrap();
+            {
+                let _op = r.entered();
+                assert_eq!(r.state().mean_key_bytes > 0, sealed, "premise: {what}");
+            }
+            let of = |limit: usize| {
+                ends_over(&r, &what, &|r, f| {
+                    r.scan(b"", limit, |_: &[u8], _: &[u8]| f())
+                })
+            };
+            let [first, last] = of(usize::MAX);
+            assert!(a_scans(first) && first == last, "{what}");
+            assert_eq!(of(20), [ENDLESS; 2], "{what}: of a few keys");
+            sees(&r, 1);
+            drop((r, db));
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
+}
+
+/// The end a long scan gives its handle's pin stands for every operation
+/// begun inside the scan, a cursor kept past it included, and goes with the
+/// last of them however that ends: by its keys, by a panic of the callback, or
+/// by a move of the handle inside it, which has the slot say none before the
+/// state it moves to is loaded and makes that one's end the handle's.
+#[test]
+fn a_long_scans_end_goes_with_its_handles_last_operation() {
+    for (name, opts) in each_store() {
+        a_long_scans_end_goes(name, opts);
+    }
+}
+
+fn a_long_scans_end_goes(name: &str, opts: Options) {
+    let (d, mut db) = fixture(&format!("scan-goes-{name}"), opts);
+    fill(&mut db, 1);
+    let r = db.reader().unwrap();
+    let ended = || {
+        let end = ends_of(&r);
+        assert!(end.0 == end.1 && a_scans(end), "{name}: premise: {end:?}");
+        end
+    };
+    // What is begun inside, and a cursor kept.
+    {
+        let (mut kept, mut end) = (None, ENDLESS);
+        r.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {
+            if kept.is_some() {
+                return;
+            }
+            end = ended();
+            sees(&r, 1);
+            r.read_all(&7u32.to_be_bytes(), |_: &[u8]| {}).unwrap();
+            drop(r.cursor(b"", 1));
+            assert_eq!(ends_of(&r), end, "{name}: beside what is begun inside");
+            kept = Some(r.cursor(b"", usize::MAX));
+        })
+        .unwrap();
+        fill(&mut db, 2);
+        assert_eq!(ends_of(&r), end, "{name}: a cursor made inside stands");
+        sees(&r, 1);
+        let _other = r.cursor(b"", usize::MAX);
+        let mut first = kept.take().unwrap();
+        assert_eq!(first.next_value().unwrap().unwrap().1, [1; 100]);
+        drop(first);
+        assert_eq!(ends_of(&r), end, "{name}: another beside it stands");
+    }
+    assert_eq!((ends_of(&r), r.depth.get()), (ENDLESS, 0), "{name}");
+    sees(&r, 2);
+
+    let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        r.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {
+            ended();
+            std::panic::resume_unwind(Box::new(7u8));
+        })
+    }));
+    assert!(ran.is_err_and(|e| e.is::<u8>()), "premise: a panic");
+    assert_eq!(
+        (ends_of(&r), r.depth.get()),
+        (ENDLESS, 0),
+        "{name}: a panic"
+    );
+    sees(&r, 2);
+
+    let db = std::cell::RefCell::new(db);
+    for (i, to) in [Isolation::Snapshot, Isolation::Dirty, Isolation::Latest]
+        .into_iter()
+        .enumerate()
+    {
+        let round = 2 + i as u8;
+        let what = format!("{name}, to {to:?}");
+        let mut moved = false;
+        r.scan(b"", usize::MAX, |_: &[u8], v: &[u8]| {
+            assert_eq!(v, [round; 100], "{what}: its own state to its end");
+            if moved {
+                return;
+            }
+            moved = true;
+            ended();
+            if to == Isolation::Latest {
+                // By the release of a snapshot taken here.
+                r.snapshot();
+                r.release();
+            } else {
+                r.set_isolation(to);
+            }
+            assert_eq!(ends_of(&r).1, u64::MAX, "{what}");
+            fill(&mut db.borrow_mut(), round + 1);
+            let now = if to == Isolation::Snapshot {
+                round
+            } else {
+                round + 1
+            };
+            let mut got = 0;
+            r.read_all(&7u32.to_be_bytes(), |v: &[u8]| {
+                got += usize::from(v == [now; 100] || to != Isolation::Snapshot);
+            })
+            .unwrap();
+            assert_eq!(got, 1, "{what}: read as it was moved to");
+        })
+        .unwrap();
+        let (end, slot) = ends_of(&r);
+        assert_eq!(end, slot, "{what}");
+        assert_eq!(end < IN_PLACE, to == Isolation::Snapshot, "{what}");
+        if to == Isolation::Snapshot {
+            assert!(r.state().born <= end, "{what}: short of its own state");
+            sees(&r, round);
+        }
+        r.set_isolation(Isolation::Latest);
+        assert_eq!((ends_of(&r), r.depth.get()), (ENDLESS, 0), "{what}");
+        sees(&r, round + 1);
+        assert_eq!(waits(&db.borrow().shared), [0; 5], "{what}: nothing left");
+    }
+    // A handle moved before its scan is long has none to take away.
+    for to in [Isolation::Snapshot, Isolation::Dirty] {
+        let mut n = 0;
+        r.scan_range(b"", &[0xff; 5], usize::MAX, |_: &[u8], _: &[u8]| {
+            n += 1;
+            if n == 10 {
+                r.set_isolation(to);
+            }
+            assert_eq!(ends_of(&r), ENDLESS, "{name}: to {to:?}, key {n}");
+        })
+        .unwrap();
+        assert_eq!(n, 4000, "{name}: premise: a long one");
+        r.set_isolation(Isolation::Latest);
+        assert_eq!((ends_of(&r), r.depth.get()), (ENDLESS, 0), "{name}");
+        sees(&r, 5);
+    }
     drop((r, db));
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -842,6 +1151,50 @@ fn a_sweep_leaves_a_list_to_a_pin_with_no_end_alone() {
     assert_eq!(read().0, 0);
 }
 
+/// The replaced forms' list is left as it is beside a long scan's end as
+/// beside no end, since that holds whatever a commit replaces: one it was
+/// found held by with none, and one it was found held by with the end. A
+/// snapshot's holds none of them. Another list is read again beside either
+/// end, for what it has come to hold since.
+#[test]
+fn a_sweep_leaves_the_replaced_forms_to_a_long_scans_pin() {
+    use super::state::SWEPT_READ;
+    for found_open in [true, false] {
+        let rd = Readers::new(false);
+        let (mut forms, other) = (RetireList::new(), RetireList::new());
+        forms.whole = IN_PLACE;
+        let read = |list: &RetireList<u32>| {
+            let before = SWEPT_READ.with(|n| n.get());
+            let left = held(list, &rd);
+            (left, SWEPT_READ.with(|n| n.get()) - before)
+        };
+        let s = rd.claim().unwrap();
+        rd.bump();
+        rd.pin(s);
+        let ends = || rd.close_holding(&rd.slots[s], IN_PLACE);
+        if !found_open {
+            ends();
+        }
+        for list in [&forms, &other] {
+            list.push(IN_PLACE, rd.bump(), 0);
+            assert_eq!(read(list), (1, 1), "found held");
+        }
+        ends();
+        for n in 1..4 {
+            for list in [&forms, &other] {
+                list.push(IN_PLACE, rd.bump(), n);
+            }
+            let held = n as usize + 1;
+            assert_eq!(read(&forms), (held, 0), "held with the first");
+            assert_eq!(read(&other), (held, n as u64 + 1), "read for the last");
+        }
+        rd.close_at(&rd.slots[s]);
+        assert_eq!(read(&forms), (0, 4), "a snapshot's end");
+        assert_eq!(read(&other), (0, 4), "a snapshot's end");
+        rd.release(s);
+    }
+}
+
 /// A handle that held a snapshot and released it: its next reads' pins
 /// have no end, so that what a publish replaces under one waits for it.
 #[test]
@@ -856,8 +1209,9 @@ fn a_read_after_a_release_is_held_whole() {
     let db = std::cell::RefCell::new(db);
     let mut n = 0;
     let mut waits = 0;
-    r.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {
+    r.scan(b"", 20, |_: &[u8], _: &[u8]| {
         if n == 10 {
+            assert_eq!(r.upto.get(), u64::MAX, "premise: a scan that ends nothing");
             let mut db = db.borrow_mut();
             assert_eq!(db.retired_states(), 0, "premise: nothing waits");
             fill(&mut db, 3);
@@ -966,6 +1320,288 @@ fn a_snapshots_scan_keeps_no_more_than_the_snapshot() {
     }
     assert_eq!(kept[1], kept[0], "a scan beside a snapshot at rest");
     assert_eq!(kept[2], kept[0], "a scan inside one");
+}
+
+/// Of what waits (`waits`), what a long scan's end holds as a cursor's does:
+/// all but the forms.
+fn by_the_end(w: [usize; 5]) -> [usize; 4] {
+    [w[0], w[1], w[3], w[4]]
+}
+
+/// What the store replaces beside a long scan held up in its callback goes as
+/// it does beside a cursor at rest over the same state, whatever the scan
+/// does meanwhile; beside one of a range it goes from where the range is
+/// long. Of the forms it keeps what `the_forms_a_long_scan_holds_are_bounded`
+/// says. The scan answers its own state to its end. One of a few keys keeps it
+/// all until it ends.
+#[test]
+fn a_long_scan_keeps_no_more_than_a_cursor_over_its_walk() {
+    for (name, opts) in each_store() {
+        let hows = [
+            ("a cursor", 0),
+            ("a scan", 10),
+            ("a scan with one inside", 10),
+            ("a range", 2100),
+            ("a few keys", 10),
+        ];
+        let mut kept = Vec::new();
+        for (how, at) in hows {
+            let (dir, db) = published(&format!("scan-keeps-{name}"), opts.clone());
+            let r = db.reader().unwrap();
+            let sh = db.shared.clone();
+            let db = std::cell::RefCell::new(db);
+            let mut rounds = Vec::new();
+            let mut rewrite = || {
+                for round in 2..8 {
+                    let mut db = db.borrow_mut();
+                    let mut most = [0; 5];
+                    fill(&mut db, round);
+                    sees(&db, round);
+                    for from in 5..8u32 {
+                        db.put(&from.to_be_bytes(), &[round; 100]);
+                        db.commit().unwrap();
+                        sees(&db, round);
+                        // A handle's first scan publishes its snapshot over
+                        // the last.
+                        sees(&db.reader().unwrap(), round);
+                        for (m, w) in most.iter_mut().zip(waits(&sh)) {
+                            *m = (*m).max(w);
+                        }
+                    }
+                    rounds.push(most);
+                }
+            };
+            let mut n = 0;
+            let mut see = |_: &[u8], v: &[u8]| {
+                assert_eq!(v, [1; 100], "{name}, {how}");
+                n += 1;
+                if n == at {
+                    if how == "a scan with one inside" {
+                        sees(&r, 1);
+                    }
+                    rewrite();
+                }
+            };
+            let past = [0xff; 5];
+            let walked = match how {
+                "a cursor" => {
+                    let _c = r.cursor(b"", usize::MAX);
+                    rewrite();
+                    at
+                }
+                "a range" => r.scan_range(b"", &past, usize::MAX, &mut see).unwrap(),
+                "a few keys" => r.scan(b"", 20, &mut see).unwrap(),
+                _ => r.scan(b"", usize::MAX, &mut see).unwrap(),
+            };
+            assert_eq!(walked, n, "{name}, {how}");
+            assert!(n >= at, "premise: {name}, {how}: held at a key");
+            kept.push(rounds);
+            sees(&r, 7);
+            assert_eq!(waits(&sh), [0; 5], "{name}, {how}: and nothing after");
+            drop(r);
+            drop(db);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let ends = |i: usize| kept[i].iter().map(|w| by_the_end(*w)).collect::<Vec<_>>();
+        assert!(ends(0)[0][0] > 0, "premise: its own state waits");
+        for (i, (how, _)) in hows.iter().enumerate().skip(1) {
+            let (first, last) = (kept[i][0], kept[i][5]);
+            if *how == "a few keys" {
+                assert!(last[0] > 2 * ends(0)[5][0], "{name}: {kept:?}");
+                assert!(last[3] > first[3], "{name}: premise: {kept:?}");
+            } else {
+                assert_eq!(ends(i), ends(0), "{name}: {how} beside a cursor");
+            }
+        }
+    }
+}
+
+/// A long scan walks the published forms where they lie, as any read's scan
+/// does, with no pin of a look's and none made its own. So the form its
+/// callback runs over waits for it, though a commit replaces it. A published
+/// scan snapshot does not, of the state the scan began at or of a later one:
+/// the scan walks by an `Arc` of its own, and each snapshot is of every key
+/// not yet sealed, one a commit where a new handle scans after each.
+#[test]
+fn a_long_scan_holds_the_forms_it_walks_and_no_scan_snapshot() {
+    for (name, opts) in each_store() {
+        let (dir, db) = published(&format!("scan-in-place-{name}"), opts);
+        let sh = db.shared.clone();
+        let r = db.reader().unwrap();
+        let took = || r.own().takes.load(AtomicOrdering::Relaxed);
+        sees(&r, 1);
+        let (before, own) = (took(), r.fs().cache_bytes.get());
+        sees(&r, 1);
+        let blocks = r.state().forms[0].len() as u64;
+        assert!(took() >= before + blocks, "{name}: walked where they lie");
+        assert_eq!(r.fs().cache_bytes.get(), own, "{name}: a form of its own");
+        // The snapshots looked at, kept so that no two have one address.
+        let looked = std::cell::RefCell::new(Vec::new());
+        {
+            let _op = db.op();
+            looked.borrow_mut().push(db.adopt_snapshot());
+        }
+        let db = std::cell::RefCell::new(db);
+        // The words of the state published last, over the first block.
+        let words = |st: &State| {
+            let form = st.forms[0][0].load(AtomicOrdering::Acquire);
+            (
+                form as usize,
+                st.snap.load(AtomicOrdering::Acquire) as usize,
+            )
+        };
+        // A quarter of the keys written over, across every block, and the
+        // scans that publish what they find: a handle's first its snapshot,
+        // over the last.
+        let rewrite = |from: u32, round: u8| {
+            let mut db = db.borrow_mut();
+            for i in (from..4000).step_by(4) {
+                db.put(&i.to_be_bytes(), &[round; 100]);
+            }
+            db.commit().unwrap();
+            sees_all(&db);
+            sees_all(&db.reader().unwrap());
+            let _op = db.op();
+            looked.borrow_mut().push(db.adopt_snapshot());
+            words(db.state())
+        };
+        let waiting = || {
+            let _ = waits(&sh);
+            let forms = walked(&sh, &sh.retired_forms, |f| f.0 as usize);
+            (forms, walked(&sh, &sh.retired_snaps, |s| s.0 as usize))
+        };
+        let mut n = 0;
+        r.scan(b"", usize::MAX, |_: &[u8], v: &[u8]| {
+            assert_eq!(v, [1; 100], "{name}: key {n}");
+            n += 1;
+            if n != 10 {
+                return;
+            }
+            assert!(a_scans(ends_of(&r)), "{name}: premise: a long one");
+            assert!(!r.reaching.get(), "{name}: under a look's pin");
+            let (form, snap) = words(r.state());
+            assert!(form != 0 && snap != 0, "{name}: premise: published");
+            let now = rewrite(1, 2);
+            assert!(now.0 != form && now.1 != snap, "{name}: premise: replaced");
+            assert_eq!(words(r.state()), now, "{name}: premise: in its state");
+            let (forms, snaps) = waiting();
+            assert!(forms.contains(&form), "{name}: the form walked went");
+            assert!(snaps.is_empty(), "{name}: a snapshot of its state's");
+            // One the handle looks at waits for the look.
+            let look = r.reach();
+            let seen = r.snap_of(r.state()) as usize;
+            assert_ne!(rewrite(2, 2).1, seen, "{name}: premise: replaced");
+            assert!(waiting().1.contains(&seen), "{name}: one looked at went");
+            drop(look);
+            assert!(waiting().1.is_empty(), "{name}: past the look");
+            // And in states published since.
+            for round in 3..8 {
+                fill(&mut db.borrow_mut(), round);
+                let first = rewrite(1, round);
+                let then = rewrite(2, round);
+                assert!(first.1 != 0 && then.1 != first.1, "{name}: premise");
+                assert!(waiting().1.is_empty(), "{name}: of a later state's");
+            }
+        })
+        .unwrap();
+        assert_eq!(n, 4000, "{name}");
+        assert_eq!(waits(&sh), [0; 5], "{name}: nothing after");
+        drop((r, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A commit beside a long scan leaves the replaced forms that wait for the
+/// scan where they are, however many: none of them is read again for the
+/// ones it adds.
+#[test]
+fn a_commit_beside_a_long_scan_reads_none_of_the_forms_it_holds() {
+    use super::state::SWEPT_READ;
+    let (dir, db) = published("scan-forms-read", inline());
+    let sh = db.shared.clone();
+    let (r, o) = (db.reader().unwrap(), db.reader().unwrap());
+    sees(&o, 1);
+    let db = std::cell::RefCell::new(db);
+    let (mut n, mut held, mut read) = (0, Vec::new(), 0);
+    r.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {
+        n += 1;
+        if n != 10 {
+            return;
+        }
+        let mut db = db.borrow_mut();
+        for i in 0..4000u32 {
+            db.put(&i.to_be_bytes(), &[1; 100]);
+        }
+        db.commit().unwrap();
+        sees(&db, 1);
+        for i in 0..40u32 {
+            db.put(&(i * 100).to_be_bytes(), &[1; 100]);
+            db.commit().unwrap();
+            if i == 0 {
+                read = SWEPT_READ.with(|n| n.get());
+            }
+            held.push(sh.retired_forms.len());
+        }
+        read = SWEPT_READ.with(|n| n.get()) - read;
+    })
+    .unwrap();
+    assert!(
+        held[0] > 30 && held[39] >= held[0] + 39,
+        "premise: forms held, and one more a commit: {held:?}"
+    );
+    assert!(read < held[0] as u64, "{read} read, {held:?} held");
+    assert_eq!(waits(&sh), [0; 5]);
+    drop((r, o, db));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A range that is found long gives its pin its end there, over a walk part
+/// way through: what was replaced until then and could still be reached waits
+/// for its end, what is published and replaced from there does not, and the
+/// range goes on over the state it began at.
+#[test]
+fn a_range_found_long_keeps_nothing_made_since() {
+    for (name, opts) in each_store() {
+        let (dir, mut db) = published(&format!("range-late-{name}"), opts);
+        let r = db.reader().unwrap();
+        let sh = db.shared.clone();
+        let mut round = 1;
+        let mut rewrite = |rounds: u8| {
+            for _ in 0..rounds {
+                round += 1;
+                fill(&mut db, round);
+                sees(&db, round);
+            }
+            waits(&sh)
+        };
+        let (mut n, mut kept) = (0, Vec::new());
+        r.scan_range(b"", &[0xff; 5], usize::MAX, |_: &[u8], v: &[u8]| {
+            assert_eq!(v, [1; 100], "{name}: key {n}");
+            n += 1;
+            match n {
+                10 => {
+                    assert_eq!(ends_of(&r), ENDLESS, "{name}: premise: short yet");
+                    kept.push(rewrite(1));
+                    kept.push(rewrite(3));
+                }
+                2100 => {
+                    assert!(a_scans(ends_of(&r)), "{name}: premise: long");
+                    kept.push(rewrite(1));
+                    kept.push(rewrite(6));
+                }
+                _ => {}
+            }
+        })
+        .unwrap();
+        assert_eq!(n, 4000, "{name}");
+        assert!(kept[1][0] > kept[0][0], "{name}: premise: kept {kept:?}");
+        let [then, last] = [kept[2], kept[3]];
+        assert_eq!(by_the_end(last), by_the_end(then), "{name}: {kept:?}");
+        sees(&r, round);
+        assert_eq!(waits(&sh), [0; 5], "{name}: and nothing after");
+        drop((r, db));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// A block a snapshot's scan took of the published ones is the handle's
@@ -1463,6 +2099,127 @@ fn what_is_replaced_beside_a_standing_cursor_goes_whatever_its_files_are() {
     }
 }
 
+/// The builder ahead holds the state it builds over and nothing published
+/// since: what the store replaces while it stands goes as beside a cursor at
+/// rest, tables, segments, forms and the blocks of the live table it reads
+/// among it, and the forms it makes once it goes on are of its own state.
+#[test]
+fn a_builder_ahead_keeps_its_own_state_and_nothing_since() {
+    for (name, opts) in each_store() {
+        a_builder_keeps(name, opts);
+    }
+}
+
+fn a_builder_keeps(name: &str, opts: Options) {
+    let opts = Options {
+        partition_bytes: Some(128 << 10),
+        l0_trigger: 64,
+        scan_cache_ahead: true,
+        scan_cache_ahead_min_blocks: 0,
+        // No scan of the test's starts another.
+        ahead_in_core_scans_div: 1,
+        ..opts
+    };
+    let (dir, mut db) = fixture(&format!("builder-keeps-{name}"), opts);
+    // A third of the keys, over every block.
+    let third = |db: &mut Db, from: u32, round: u8| {
+        for i in (from..4000).step_by(3) {
+            db.put(&i.to_be_bytes(), &[round; 100]);
+        }
+        db.commit().unwrap();
+    };
+    // Partitions, a piece over them and keys of the live table over them.
+    fill(&mut db, 1);
+    third(&mut db, 0, 1);
+    db.seal().unwrap();
+    db.settle().unwrap();
+    third(&mut db, 1, 1);
+    let sh = db.shared.clone();
+    db.hold_ahead(true);
+    let (blocks, segs, mem) = {
+        let _op = db.op();
+        let st = db.state();
+        assert!(st.parts > 2, "premise: {name}: partitions");
+        assert!(st.segs.len() > st.parts, "premise: {name}: a piece");
+        db.start_ahead();
+        let segs: Vec<_> = st.segs.iter().map(std::sync::Arc::downgrade).collect();
+        let blocks: usize = st.segs[..st.parts].iter().map(|s| s.blocks()).sum();
+        (blocks, segs, std::sync::Arc::downgrade(&st.mem))
+    };
+    crate::bytes::wait_for("the builder in its hold", || {
+        sh.ahead_stands.load(AtomicOrdering::Acquire)
+    });
+    assert!(sh.readers.a_caller_holds(), "premise: {name}: its pin");
+    // The keys it has yet to read written over where they lie, and then
+    // every table, piece and partition of its state replaced, with the forms
+    // the writer's scans make published for a handle that scans, which takes
+    // them.
+    let o = db.reader().unwrap();
+    sees(&o, 1);
+    let takes = || o.own().takes.load(AtomicOrdering::Relaxed);
+    let before = takes();
+    let mut kept = Vec::new();
+    for round in 2..=13 {
+        for _ in 0..3 {
+            third(&mut db, 1, round);
+        }
+        fill(&mut db, round);
+        for k in 5..8u32 {
+            sees(&db, round);
+            db.put(&k.to_be_bytes(), &[round; 100]);
+            db.commit().unwrap();
+        }
+        sees(&o, round);
+        kept.push(waits(&sh));
+    }
+    assert!(takes() > before, "premise: {name}: forms published");
+    assert!(
+        kept[2][0] > 0,
+        "premise: {name}: the builder keeps its state"
+    );
+    assert_eq!(kept[2], kept[11], "{name}: {kept:?}");
+    assert!(!sh.readers.a_caller_stands(), "{name}: a pin with an end");
+    assert!(
+        segs.iter().all(|s| s.strong_count() > 0) && mem.strong_count() > 0,
+        "{name}: a segment or the table of its state is gone"
+    );
+    db.hold_ahead(false);
+    let (mut forms, mut values) = (0, 0);
+    {
+        let _op = db.op();
+        let ahead = db.r.fs().ahead.borrow();
+        let a = ahead.as_ref().expect("the builder nobody has stopped");
+        let mut see = |_: &[u8], v: &[u8]| {
+            assert_eq!(v, [1; 100], "{name}: a value of another state's");
+            values += 1;
+        };
+        for built in a.rx.iter() {
+            for f in built.forms {
+                forms += 1;
+                match f.form {
+                    Cached::Block(b) => assert!(b.walk(0, usize::MAX, &mut see) > 0),
+                    Cached::Sparse(s) => s
+                        .ents
+                        .iter()
+                        .for_each(|e| s.each_value(e, |v| see(s.key(e), v))),
+                    _ => unreachable!("a form of no keys"),
+                }
+            }
+        }
+    }
+    assert_eq!(forms, blocks, "{name}: a form a block");
+    assert!(values >= 2 * 4000 / 3, "{name}: {values} values");
+    // Gone, and what it kept with it.
+    crate::bytes::wait_for("the builder's state to go", || {
+        let _ = waits(&sh);
+        segs.iter().all(|s| s.strong_count() == 0) && mem.strong_count() == 0
+    });
+    sees(&db, 13);
+    sees(&o, 13);
+    drop((o, db));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// What a segment gave up under a scan of an older snapshot's is not taken
 /// back by the segment returned in its place, which is stamped past that
 /// snapshot's end: given up again from there, no pin would hold it, and the
@@ -1726,14 +2483,79 @@ fn the_forms_a_standing_cursor_holds_are_bounded() {
         db.reader().unwrap(),
         db.reader().unwrap(),
     );
-    let kept = || sh.retired_forms.bytes.load(AtomicOrdering::Relaxed);
-    let standing = |db: &Db| {
-        let _op = db.op();
-        db.state().forms_bytes.load(AtomicOrdering::Relaxed)
-    };
     let mut c = endless(&r);
     assert!(c.next_value().unwrap().is_some());
-    let (mut most, mut stood) = (0, standing(&db));
+    let stood = forms_past_a_budget(&mut db, budget, [&o, &s]);
+    // The cursor goes on over what it began with.
+    let mut n = 1;
+    while let Some((_, v)) = c.next_value().unwrap() {
+        assert_eq!(v, [1; 100]);
+        n += 1;
+    }
+    assert_eq!(n, 4000);
+    drop(c);
+    assert_eq!(waits(&sh), [0; 5]);
+    assert_eq!(sh.retired_forms.bytes.load(AtomicOrdering::Relaxed), 0);
+    // A handle's claim publishes what was owed, with no write between.
+    let last = db.reader().unwrap();
+    let again = standing(&db);
+    assert!(again > stood / 2, "published again: {again}");
+    sees(&last, 11);
+    drop(last);
+    sees(&o, 11);
+    drop((r, o, s));
+    drop(db);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A long scan held up in its callback, which walks the published forms where
+/// they lie, holds no more of those replaced than a cursor whose pin has no
+/// end, and goes on over what it began with.
+#[test]
+fn the_forms_a_long_scan_holds_are_bounded() {
+    let budget = 1 << 20;
+    let (dir, db) = published(
+        "snapshot-ends-scan-forms",
+        Options {
+            scan_cache_bytes: budget,
+            ..inline()
+        },
+    );
+    let sh = db.shared.clone();
+    let [r, o, s] = [(); 3].map(|()| db.reader().unwrap());
+    let db = std::cell::RefCell::new(db);
+    let mut n = 0;
+    r.scan(b"", usize::MAX, |_: &[u8], v: &[u8]| {
+        assert_eq!(v, [1; 100]);
+        n += 1;
+        if n == 10 {
+            assert!(a_scans(ends_of(&r)), "premise: a long one");
+            forms_past_a_budget(&mut db.borrow_mut(), budget, [&o, &s]);
+        }
+    })
+    .unwrap();
+    assert_eq!(n, 4000);
+    assert_eq!(waits(&sh), [0; 5]);
+    assert_eq!(sh.retired_forms.bytes.load(AtomicOrdering::Relaxed), 0);
+    sees(&r, 11);
+    drop((r, o, s, db));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The bytes of the forms the last state publishes.
+fn standing(db: &Db) -> usize {
+    let _op = db.op();
+    db.state().forms_bytes.load(AtomicOrdering::Relaxed)
+}
+
+/// Rounds of commits and scans, by the writer and two handles, which publish
+/// every block anew many times, beside a pin the caller holds: what the pin
+/// keeps of the forms is held to a quarter of `budget` and what stood
+/// published, whose most is answered.
+fn forms_past_a_budget(db: &mut Db, budget: usize, [o, s]: [&Reader; 2]) -> usize {
+    let sh = db.shared.clone();
+    let kept = || sh.retired_forms.bytes.load(AtomicOrdering::Relaxed);
+    let (mut most, mut stood) = (0, standing(db));
     for round in 2..12u8 {
         for from in 0..40u32 {
             for i in 0..100u32 {
@@ -1748,13 +2570,13 @@ fn the_forms_a_standing_cursor_holds_are_bounded() {
             );
             db.put(&5u32.to_be_bytes(), &[round; 100]);
             db.commit().unwrap();
-            stood = stood.max(standing(&db));
+            stood = stood.max(standing(db));
             most = most.max(kept());
         }
-        sees(&db, round);
-        sees(&o, round);
+        sees(db, round);
+        sees(o, round);
         s.snapshot();
-        sees(&s, round);
+        sees(s, round);
         s.release();
         assert_eq!(
             {
@@ -1774,29 +2596,7 @@ fn the_forms_a_standing_cursor_holds_are_bounded() {
         most <= budget / 4 + 2 * stood,
         "{most} bytes wait under a budget of {budget}, {stood} standing"
     );
-    // The cursor goes on over what it began with.
-    let mut n = 1;
-    while let Some((_, v)) = c.next_value().unwrap() {
-        assert_eq!(v, [1; 100]);
-        n += 1;
-    }
-    assert_eq!(n, 4000);
-    drop(c);
-    assert_eq!(waits(&sh), [0; 5]);
-    assert_eq!(kept(), 0);
-    // A handle's claim publishes what was owed, with no write between.
-    let last = db.reader().unwrap();
-    assert!(
-        standing(&db) > stood / 2,
-        "published again: {}",
-        standing(&db)
-    );
-    sees(&last, 11);
-    drop(last);
-    sees(&o, 11);
-    drop((r, o, s));
-    drop(db);
-    let _ = std::fs::remove_dir_all(&dir);
+    stood
 }
 
 /// The bytes of the forms the census finds, each at its first owner: the
@@ -2455,6 +3255,14 @@ fn a_caller_stands(name: &str, opts: Options) {
             "{name}: a cursor at rest reaches its state alone"
         );
     }
+    let mut seen = 0;
+    r.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| {
+        seen += 1;
+        assert!(a_scans(ends_of(&r)), "{name}: premise: a long scan");
+        assert!(stands(), "{name}: a long scan walks forms in place");
+    })
+    .unwrap();
+    assert_eq!(seen, 1, "premise: a key");
     assert!(!stands());
     drop(r);
     drop(db);

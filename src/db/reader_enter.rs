@@ -165,7 +165,7 @@ impl Reader {
     /// one that stands (`enter_marked`).
     pub(super) fn enter_writer(&self) -> Entered<'_> {
         debug_assert!(
-            self.depth_plain() + 1 + WRITER_OP < RESTED,
+            self.depth_plain() + 1 + WRITER_OP < ENDED,
             "the writer's operations nested into the marks"
         );
         #[cfg(all(test, target_os = "linux", feature = "cipher"))]
@@ -287,7 +287,7 @@ impl Reader {
             // SAFETY: a read of a field of `self`, which is borrowed;
             // volatile only so that it is a load of its own.
             let depth = unsafe { std::ptr::read_volatile(self.depth.as_ptr()) };
-            if depth >= RESTED {
+            if depth >= ENDED {
                 self.leave_marked(depth, by, census);
             }
             return;
@@ -1458,6 +1458,10 @@ impl Reader {
     /// from its pin, for the operation that begins next.
     /// Under `MOVED`, an operation's end gives back what it put aside at
     /// its start, and the outermost one's makes the move the handle's.
+    /// Under `ENDED`, the outermost one's takes away the end a long scan
+    /// gave the handle's pin, before the unpin, so that the slot's next pin
+    /// is found with none, and before a move to a snapshot is made the
+    /// handle's, whose end is its own.
     ///
     /// The outermost: the handle is put where a caller who had made the
     /// same calls outside any operation would have left it, through the
@@ -1474,6 +1478,10 @@ impl Reader {
     #[inline(never)]
     pub(super) fn leave_marked(&self, depth: u32, by: u32, census: bool) {
         let plain = depth & !MARKS;
+        if plain == 0 && depth & ENDED != 0 {
+            self.shared.readers.reopen_at(self.own());
+            self.upto.set(u64::MAX);
+        }
         // The calls in progress once this one has ended: what each put
         // aside at its start is under the count it began at.
         let calls = plain.saturating_sub(self.cursors.get());
@@ -1582,7 +1590,8 @@ impl Reader {
     /// moves the handle, which takes the end away (`move_to`). Not where the
     /// handle holds a snapshot, whose end stands, nor for a cursor made
     /// while anything else is in progress: a second cursor reads under the
-    /// first's end, or beside a move under none. Nor under
+    /// first's end, one made inside a long scan under the scan's
+    /// (`scan_ends`), and one beside a move under none. Nor under
     /// `Isolation::Dirty`, where a pin with no end is what says that the
     /// writer's batch may be read (`Readers::reads_staged`).
     pub(super) fn cursor_ends(&self) {
@@ -1607,6 +1616,44 @@ impl Reader {
         if self.cursor_upto.get() && cursor_end_gone(&self.shared.readers, self.own(), left) {
             self.cursor_upto.set(false);
             self.upto.set(u64::MAX);
+        }
+    }
+
+    /// A long scan that is its handle's one operation in progress stands for
+    /// as long as its keys and its caller's callback take, over the state it
+    /// began at, as a cursor does: the handle's pin is given an end as a
+    /// cursor's is (`cursor_ends`), and where a cursor's is given none
+    /// neither is a scan's. Nor is the store's own, which reads under
+    /// `Isolation::Dirty`. `depth` says so from here (`ENDED`), and the end
+    /// goes with the handle's last operation, a cursor the callback made
+    /// and kept among them (`leave_marked`).
+    ///
+    /// The scan walks the published forms where they lie, and its caller's
+    /// callback runs with one in hand, so its end holds the forms beside what
+    /// a cursor's does (`IN_PLACE`): a walk under a look's pin for each
+    /// (`reach`), over blocks of the handle's own, would be of sparse ones
+    /// where the published are copies. The published scan snapshot it looks
+    /// at as a cursor does (`reach`), and walks by an `Arc` of its own.
+    ///
+    /// Asked where a walk finds its scan long (`scan_walked`), which a scan
+    /// of a few keys never does: it is over before much is replaced. A range
+    /// is found long some pages in (`scan_below`), and its pin is given its
+    /// end there. Late is as sound as at the start: all the scan follows is
+    /// of the state it began at, which was published before this, and a form
+    /// is the end's to hold whenever it was published.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn scan_ends(&self) {
+        // The depth with its marks, so of a handle nobody has moved; and a
+        // call's, not a cursor's at its next page.
+        if self.depth.get() == 1
+            && self.cursors.get() == 0
+            && self.upto.get() == u64::MAX
+            && self.isolation_now() != Isolation::Dirty
+        {
+            let rd = &self.shared.readers;
+            self.upto.set(rd.close_holding(self.own(), IN_PLACE));
+            self.depth.set(self.depth.get() | ENDED);
         }
     }
 
@@ -1786,10 +1833,10 @@ impl Reader {
         }
     }
 
-    /// The snapshot this handle holds is given its end (`Slot::upto`): the
-    /// state it holds is loaded, no operation of the handle's is in
-    /// progress, and what is published from here on is not the
-    /// snapshot's.
+    /// The snapshot this handle holds is given its end (`Slot::upto`), or a
+    /// pin that stands as one (`cursor_ends`, `pin_at`): the state it holds is
+    /// loaded, no operation of the handle's is in progress, and what is
+    /// published from here on is not the snapshot's.
     ///
     /// What the handle follows after this, and why each is held:
     ///
@@ -1825,7 +1872,7 @@ impl Reader {
     }
 
     /// Before a look at a word a publish replaces in place in the state this
-    /// handle holds: where the handle holds a snapshot that has an end, a
+    /// handle holds: where the handle's pin has an end, a
     /// pin at the epoch as it stands, in a slot of its own, for as long as
     /// the guard stands. An ordinary read's pin, which ends as one does:
     /// what was replaced under it is the quiet sweep's
@@ -1870,12 +1917,12 @@ impl Reader {
         }
     }
 
-    /// Whether the handle may follow a word a publish replaces in place in
-    /// the state it holds. The loads of the scan snapshot, of a canonical
-    /// form and of a marker assert it; every other stands under a `reach`
-    /// of its own.
+    /// Whether the handle may follow a word that holds a published form in
+    /// the state it holds: a long scan's may beside a look's, its end being
+    /// one that holds them (`IN_PLACE`). The loads of a canonical form and of
+    /// a marker assert it; every other stands under a `reach` of its own.
     pub(super) fn reaches(&self) -> bool {
-        self.upto.get() == u64::MAX || self.reaching.get()
+        self.upto.get() >= IN_PLACE || self.reaching.get()
     }
 
     /// What a snapshot held outside any operation of its handle's says of
@@ -1904,8 +1951,10 @@ impl Reader {
 
     /// Hold a state under the mark `gen` (`State::forms_gen`) at the commit
     /// `at` names -- its watermark, log length and entry count -- named by
-    /// the writer for its builder ahead, as `snapshot` holds the latest;
-    /// false, and nothing held, when the state has moved on already.
+    /// the writer for its builder ahead, as `snapshot` holds the latest, with
+    /// an end as a snapshot's: the builder holds it for as long as it builds,
+    /// and nothing the writer publishes meanwhile. False, and nothing held,
+    /// when the state has moved on already.
     pub(super) fn pin_at(&self, at: &AtCommit) -> bool {
         let AtCommit { gen, wm, log, len } = *at;
         let Some(_) = self.slot else { return false };
@@ -1925,6 +1974,8 @@ impl Reader {
         self.wm.set(wm);
         self.isolation.set(Isolation::Snapshot);
         self.asked.set(Isolation::Snapshot);
+        // The state is loaded, and the commit's words are of its live table.
+        self.snapshot_ends();
         true
     }
 

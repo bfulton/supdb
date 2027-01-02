@@ -42,11 +42,24 @@ thread_local! {
     pub(super) static DIRTY_ASKED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// A test's: the blocks this thread has made tables for.
     pub(super) static BLOCKS_TABLED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// A test's turn at each key this thread files into a table it makes
+    /// (`Reader::make_table`).
+    pub(super) static KEY_TABLED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
     /// The next install of a part of the builder ahead's that fails here, at
     /// making the partition's table or at its bounds, as a read of the
     /// segment that failed would.
     pub(super) static INSTALL_FAILS: std::cell::Cell<Option<InstallStep>> =
         const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn key_tabled() {
+    KEY_TABLED.with(|f| {
+        if let Some(f) = f.borrow_mut().as_mut() {
+            f();
+        }
+    });
 }
 
 /// The steps of an install that read the partition's segment
@@ -1406,7 +1419,7 @@ impl Reader {
         if held.is_none() {
             #[cfg(test)]
             install_fails_at(InstallStep::Table)?;
-            *held = Some(self.make_table(seg, l0, unsealed)?);
+            *held = Some(self.make_table_kept_up(seg, l0, unsealed)?);
             self.fs().cache_used.set(true);
         }
         let table = held.as_mut().expect("just made");
@@ -1449,11 +1462,14 @@ impl Reader {
     }
 
     /// The scan snapshot published in `st`, or null: a word a publish
-    /// replaces in place, so a snapshot's handle, whose pin has an end,
-    /// loads it under a pin of the look's own (`reach`).
+    /// replaces in place, so a handle whose pin has an end, a long scan's
+    /// among them, loads it under a pin of the look's own (`reach`).
     #[inline(always)]
     pub(super) fn snap_of(&self, st: &State) -> *mut Snapshot {
-        debug_assert!(self.reaches(), "a form followed past the snapshot's end");
+        debug_assert!(
+            self.upto.get() == u64::MAX || self.reaching.get(),
+            "a scan snapshot followed past the pin's end"
+        );
         st.snap.load(AtomicOrdering::Acquire)
     }
 
@@ -1468,8 +1484,9 @@ impl Reader {
         }
         // SAFETY: a canonical form is freed only with its state or, once
         // replaced, past every pin older than the replacement that has no
-        // end, and this handle's is one (`reaches`, asserted by the load)
-        // or it is the writer's own, which frees nothing while it reads.
+        // end or one that holds the forms (`IN_PLACE`), and this handle's is
+        // such (`reaches`, asserted by the load) or it is the writer's own,
+        // which frees nothing while it reads.
         let e = unsafe { &*e };
         // A form published past the position this read is at holds
         // writes the read must not see: the block is the reader's own to
@@ -2451,7 +2468,7 @@ impl Reader {
         retire_bumped(
             &self.shared.readers,
             &self.shared.retired_forms,
-            REACHED_OPEN,
+            IN_PLACE,
             RetiredForm(old),
         );
         #[cfg(test)]
@@ -3912,7 +3929,7 @@ impl Reader {
             let tables = self.fs().tables.borrow();
             let mut held = tables[pi].borrow_mut();
             if held.is_none() {
-                match self.make_table(seg, l0, unsealed) {
+                match self.make_table_kept_up(seg, l0, unsealed) {
                     Ok(t) => *held = Some(t),
                     Err(e) => {
                         self.form_not_made(&e);
@@ -4186,9 +4203,9 @@ impl Reader {
     /// The room read again for this cache's grant, and the live table's top
     /// set to what is left (`room_regrant`): of the state published as it is
     /// read, which a freeze may have put over the one this handle holds. A
-    /// pin with an end reaches nothing published past it, so a snapshot's
-    /// reading is of the grants alone, and the tables' top waits for the
-    /// next landing or table.
+    /// pin with an end reaches nothing published past it, so a reading under
+    /// one is of the grants alone, and the tables' top waits for the next
+    /// landing or table.
     #[cold]
     #[inline(never)]
     fn regrant(&self) {
@@ -6638,13 +6655,35 @@ impl Reader {
             .unwrap_or_else(|| seg.blob.id())
     }
 
+    /// `make_table` for the forms' upkeep, whoever makes it: an upkeep pass's
+    /// looks up from it, and the writer's own, at a commit, does not.
+    pub(super) fn make_table_kept_up(
+        &self,
+        seg: &Seg,
+        l0: &[std::sync::Arc<Seg>],
+        unsealed: &Snapshot,
+    ) -> Result<BlockTable> {
+        match self.understudy {
+            true => self.make_table::<true>(seg, l0, unsealed),
+            false => self.make_table::<false>(seg, l0, unsealed),
+        }
+    }
+
     /// A partition's table, made on its first touch: every level-0 piece
     /// meeting its range walked once against its block boundaries, the
     /// snapshot walked once, and the keys created since the snapshot filed by
     /// block. Before this every block's build seeked each of those sources
     /// from scratch: on one store of three million keys, three microseconds
     /// of a seven microsecond build.
-    pub(super) fn make_table(
+    ///
+    /// Under `LOOKS` it is an upkeep pass's, which looks for the ask to give
+    /// its forms up at every sixty-fourth of the keys created since the
+    /// snapshot, each it files a search of the partition, as it does inside
+    /// the walks of the bounds (`build::BoundsLook`): its pin holds every
+    /// table that lands behind it. Given up, no table is made, and the error
+    /// is no failure's (`form_not_made`). Of its own, so that a scan files
+    /// with no look.
+    pub(super) fn make_table<const LOOKS: bool>(
         &self,
         seg: &Seg,
         l0: &[std::sync::Arc<Seg>],
@@ -6673,11 +6712,16 @@ impl Reader {
         let (pieces, piece_ranks) = ctx.table_bounds(seg, l0, met)?;
         let mut added: Vec<Vec<(u32, u32)>> = (0..nblocks).map(|_| Vec::new()).collect();
         let mut unplaced: Vec<(u32, u32)> = Vec::new();
-        for &slot in self.fs().snap_added.borrow().iter() {
+        for (i, &slot) in self.fs().snap_added.borrow().iter().enumerate() {
+            if LOOKS && i & 63 == 63 && self.abandon_asked() {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
             let key = self.mem().key_of(self.mem().entry(slot as usize));
             if seg.below_lo(key) || seg.hi.as_ref().is_some_and(|h| key >= h.as_slice()) {
                 continue;
             }
+            #[cfg(test)]
+            key_tabled();
             let (b, cut) = self.filed_owner(seg, key, &mut unplaced);
             added[b].push((slot, cut));
         }
@@ -6738,9 +6782,9 @@ impl Reader {
     /// the kernel where the store is out of core (`Reader::blocks_willneed`),
     /// the
     /// form materialized from the sources and the snapshot, counted by its
-    /// kind, and its bytes listed and shed against the budget. In a
-    /// snapshot's scan at the published forms' position, the published one
-    /// in its place (`Reader::adopt_form`).
+    /// kind, and its bytes listed and shed against the budget. In a scan
+    /// under a pin with an end, at the published forms' position, the
+    /// published one in its place (`Reader::adopt_form`).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn build_slot(
         &self,

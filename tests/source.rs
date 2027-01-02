@@ -9291,7 +9291,7 @@ const SB_RELEASE_SITES: &[&str] = &[
     "RetireList::push",
     "Readers::read_in_flight",
     "Readers::bump",
-    "Readers::close_at",
+    "Readers::close_holding",
     "Readers::reopen_at",
     "Readers::pin_ahead",
     "Readers::pin_past",
@@ -9416,7 +9416,7 @@ fn a_weakened_access_of_the_release_and_look_pair_fails_by_its_site() {
             "self.epoch.fetch_add(1, AtomicOrdering::AcqRel) + 1",
         ),
         (
-            "Readers::close_at",
+            "Readers::close_holding",
             "        s.upto.store(e, AtomicOrdering::SeqCst);",
             "        s.upto.store(e, AtomicOrdering::Release);",
         ),

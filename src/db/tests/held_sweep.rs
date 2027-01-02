@@ -451,15 +451,17 @@ fn a_list_read_again_past_another_sweep_names_its_pin() {
 }
 
 /// What a word has no room for is said as nothing, and no word that says
-/// something is the one that says nothing.
+/// something is the one that says nothing, nor one that says a pin holds all
+/// that comes (`RetireList::whole`).
 #[test]
 fn a_pin_or_a_list_past_a_words_room_is_not_said() {
-    let (slot, at) = (0xfffe, (1 << 48) - 1);
-    assert_eq!(kept_pin((slot, at)), u64::MAX - 1);
+    let (slot, at) = (0xfffe, (1 << 47) - 1);
+    assert_eq!(kept_pin((slot, at)), IN_PLACE - 2);
     assert_eq!(kept_pin((3, 5)), 5 << 16 | 3);
     assert_eq!(kept_pin((slot + 1, 0)), KEPT_BY_NONE);
     assert_eq!(kept_pin((0x1_0003, 5)), KEPT_BY_NONE);
     assert_eq!(kept_pin((3, at + 1)), KEPT_BY_NONE);
     assert_eq!(kept_list(REACHED_OPEN, 1), REACHED_OPEN);
+    assert_eq!(kept_list(IN_PLACE | 1, 1), REACHED_OPEN);
     assert_eq!(kept_list(0, 0x1_0001), REACHED_OPEN);
 }

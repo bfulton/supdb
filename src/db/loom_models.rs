@@ -36,7 +36,7 @@ use super::{
     seq_write_begin, shared_lock, shared_release, shared_unlock, stop_over, sweep_quiet_lists,
     take_waiting, takes_staged, tell_and_take, unless_leaving, waiter_named, waiter_out,
     write_begins, write_is_out, write_nests, write_reads_closed, CommitMarks, Freer, QuietEnd,
-    QuietList, Readers, RetireList, RetireNode, LEND_BUSY, REACHED_OPEN,
+    QuietList, Readers, RetireList, RetireNode, IN_PLACE, LEND_BUSY,
 };
 use crate::sync::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64};
 use loom::cell::UnsafeCell;
@@ -217,7 +217,7 @@ impl World {
         let cur = self.state.load(Acquire);
         read(cur);
         assert!(publish_over(&self.state, cur, next), "the one publisher");
-        retire_bumped(&self.readers, &self.forms, REACHED_OPEN, Gone(cur));
+        retire_bumped(&self.readers, &self.forms, IN_PLACE, Gone(cur));
         self.leave(slot);
     }
 

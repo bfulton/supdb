@@ -324,6 +324,127 @@ fn a_pass_asked_to_give_up_leaves_its_bounds_walk() {
     a_pass_asked_leaves_its_walks("clear", Options::default());
 }
 
+/// An upkeep pass asked to give its forms up while it files the keys created
+/// since the snapshot into the table it makes, by the writer or by the tables
+/// that have landed behind its pin, is done within sixty-four of them: it
+/// makes no table and counts no form as not made. Not asked, it files every
+/// key, as the writer's own does beside the ask.
+#[test]
+fn a_pass_asked_to_give_up_makes_no_table() {
+    use reader_forms::KEY_TABLED;
+    // What asks a pass of this store to give up.
+    type Ask = &'static dyn Fn(&Shared);
+    let d = crate::scratch::path("untabled");
+    let _ = std::fs::remove_dir_all(&d);
+    let opts = Options {
+        upkeep: Upkeep::Inline,
+        scan_cache_ahead: false,
+        ..Options::default()
+    };
+    let mut db = Db::create(&d, opts).unwrap();
+    for k in 0..4000 {
+        db.put(&key(2 * k), b"value");
+    }
+    db.commit().unwrap();
+    db.flush().unwrap();
+    db.settle().unwrap();
+    db.scan(&key(0), 1, |_, _| {}).unwrap();
+    let created = 5000u32;
+    for k in 0..created {
+        db.put(&key(2 * k + 1), b"since");
+    }
+    db.commit().unwrap();
+
+    let pass = db.r.understudy();
+    // SAFETY: the handle is this test's, and nothing borrows its forms.
+    unsafe { *pass.fs.0.get() = Some(FormsState::new()) };
+    pass.fs().abandoned.set(pass.not_asked());
+    let (op, within) = (db.op(), pass.entered());
+    let segs = db.r.segs();
+    assert_eq!(segs.len(), 1, "premise: one partition");
+    let seg = &segs[0];
+    assert!(
+        seg.blocks() < build::BOUNDS_LOOK as usize,
+        "premise: no look in the walks of its bounds"
+    );
+    assert_eq!(db.r.mem().len(), created as usize, "premise: keys created");
+    let all: Vec<u32> = (0..created).collect();
+    let (own, sh) = (db.r.fs(), &db.shared);
+    *pass.fs().snap_added.borrow_mut() = all.clone();
+    let held = own.scan_keys.borrow();
+    let unsealed = &held.as_ref().expect("the scan's snapshot").1;
+
+    let filed = std::rc::Rc::new(std::cell::Cell::new(0));
+    let table = |r: &Reader| {
+        filed.set(0);
+        let made = r.make_table_kept_up(seg, &[], unsealed);
+        KEY_TABLED.set(None);
+        made.map(|t| (t.filed, filed.get()))
+    };
+    // `ask` made as the `at`th key is filed.
+    let asks = |at: u32, ask: Ask| {
+        let (n, sh) = (filed.clone(), db.shared.clone());
+        KEY_TABLED.set(Some(Box::new(move || {
+            n.set(n.get() + 1);
+            if n.get() == at {
+                ask(&sh);
+            }
+        })));
+    };
+    let whole = (created as usize, created);
+    asks(0, &|_| ());
+    assert_eq!(table(&pass).unwrap(), whole, "a pass not asked");
+    let keep = sh.keep_bytes.load(AtomicOrdering::Relaxed);
+    let by: [(&str, Ask); 2] = [
+        ("the writer", &|sh| {
+            sh.abandon_at.store(sh.scans_all(), AtomicOrdering::Release);
+        }),
+        ("its pin", &|sh| {
+            sh.keep_bytes.store(1, AtomicOrdering::Relaxed);
+            sh.tables_landed.fetch_add(1, AtomicOrdering::Release);
+        }),
+    ];
+    for (who, ask) in by {
+        for at in [1, 64, 1000, created - 64] {
+            let what = format!("asked by {who} at key {at}");
+            pass.fs()
+                .pass_landed
+                .set(sh.tables_landed.load(AtomicOrdering::Acquire));
+            pass.fs().abandon_pinned.set(false);
+            let not_made = sh.forms_not_made.load(AtomicOrdering::Relaxed);
+            asks(at, ask);
+            let e = table(&pass).expect_err(&what);
+            assert!(
+                (at..at + 64).contains(&filed.get()),
+                "{what}: {} keys filed",
+                filed.get()
+            );
+            assert!(pass.abandon_pending(), "{what}: the ask is noted");
+            assert_eq!(pass.fs().abandon_pinned.get(), who == "its pin", "{what}");
+            assert!(!pass.form_not_made(&e), "{what}: no damage");
+            assert_eq!(
+                sh.forms_not_made.load(AtomicOrdering::Relaxed),
+                not_made,
+                "{what}: no failure"
+            );
+            // The writer's own, whose commit waits for it, beside the ask.
+            let was = own.snap_added.replace(all.clone());
+            asks(0, &|_| ());
+            assert_eq!(table(&db.r).unwrap(), whole, "{what}: the writer's");
+            *own.snap_added.borrow_mut() = was;
+            sh.abandon_at.store(u64::MAX, AtomicOrdering::Release);
+            sh.keep_bytes.store(keep, AtomicOrdering::Relaxed);
+            pass.fs().abandoned.set(pass.not_asked());
+        }
+    }
+    drop(held);
+    drop(within);
+    drop(op);
+    drop(pass);
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[cfg(all(target_os = "linux", feature = "cipher"))]
 #[test]
 fn a_pass_asked_to_give_up_leaves_its_bounds_walk_under_a_cipher() {

@@ -23,11 +23,13 @@
 //!    `a_handles_read_ending_beside_a_quiet_sweep_leaves_nothing_behind`).
 //!
 //! What a word names that is replaced in place in a state that stands has no
-//! epoch a snapshot could compare (`REACHED_OPEN`): a snapshot's handle looks
-//! at it under a second pin, as any read
+//! epoch a snapshot could compare (`REACHED_OPEN`, `IN_PLACE`): a snapshot's
+//! handle looks at it under a second pin, as any read
 //! (`a_snapshots_looks_at_what_is_replaced_in_place_hold_what_they_load`),
 //! and moved inside an operation it loads its next state with no end
-//! (`a_snapshot_taken_inside_an_operation_holds_its_own_state_alone`).
+//! (`a_snapshot_taken_inside_an_operation_holds_its_own_state_alone`). A long
+//! scan, which walks the published forms, ends as a snapshot does and holds
+//! the forms beside (`Reader::scan_ends`).
 
 use super::*;
 
@@ -2577,10 +2579,25 @@ mod heads_left_raw_tests {
 /// thread every landing goes through.
 pub(super) const HEADS_A_LOOK: usize = 4;
 
-/// `RetireNode::born` of what a snapshot's own pin never holds, whenever it
-/// was published: a published form, a published scan snapshot. The slot it
-/// stood in is looked at only under a pin with no end (`Reader::reach`).
+/// The end of a pin that has none (`Slot::upto`), and `RetireNode::born` of
+/// what no pin with an end holds, whenever it was published: a published scan
+/// snapshot. The slot it stood in (`State::snap`) is looked at only under a
+/// pin with no end (`Reader::reach`).
 pub(super) const REACHED_OPEN: u64 = u64::MAX;
+
+/// The bit, past every epoch, of an end that holds the published forms
+/// whenever they were published: a long scan's (`Reader::scan_ends`), which
+/// walks them where they lie. And `RetireNode::born` of a form, which no
+/// other end holds: a snapshot's handle looks at the slot it stood in
+/// (`State::forms`) under a pin with no end (`Reader::reach`). What is kept of
+/// them has a bound of its own (`Reader::held_forms_past`).
+pub(super) const IN_PLACE: u64 = 1 << 63;
+
+/// Whether a pin that ends at `upto` holds what was published at `born`.
+#[inline(always)]
+pub(super) fn end_reaches(upto: u64, born: u64) -> bool {
+    born | (upto & IN_PLACE) <= upto
+}
 
 /// What a sweep asks of the pins: the reader table (`Readers`), or a
 /// test's stand-in.
@@ -2795,12 +2812,13 @@ pub(super) struct RetireList<T> {
     /// read began had left in it. A sweep counted beside another says none,
     /// since it has a part of the list.
     pub(super) kept_by: crate::sync::AtomicU64,
-    /// What the pin has to be to be believed. `REACHED_OPEN` asks for one
-    /// with no end (`Slot::upto`): what is retired after is retired past it
-    /// too, so while it stands so there is nothing in the list to free, but
+    /// What the pin has to be to be believed. `whole` asks for one that holds
+    /// what comes too, as one with no end does (`Slot::upto`): what is
+    /// retired after is retired past it, so while it stands so there is
+    /// nothing in the list to free, but
     /// for an item it does not hold that came late to the list: that one
-    /// waits for the pin to go, whose holder sweeps. For a pin with an end
-    /// it is the latest epoch an item kept was published at, and how many
+    /// waits for the pin to go, whose holder sweeps. For another pin with an
+    /// end it is the latest epoch an item kept was published at, and how many
     /// the sweep put back (`kept_list`), since the end says nothing of an
     /// item that has come since: the list is left while it is as long. As
     /// many are the same ones: an item goes by a sweep, past the pin that
@@ -2815,6 +2833,11 @@ pub(super) struct RetireList<T> {
     /// sweep that finds as many, each held as it was, puts them back as it
     /// took them (`RetireList::kept_apart`).
     pub(super) kept_to: crate::sync::AtomicU64,
+    /// The least end of a pin that holds whatever comes to the list while it
+    /// stands: none at all (`REACHED_OPEN`), and for the replaced forms a long
+    /// scan's too (`IN_PLACE`), beside which the list is left as beside a
+    /// read, however many forms a commit replaces.
+    pub(super) whole: u64,
     /// Told of an item a sweep finds no pin holds but snapshots' with an
     /// end (`Pins::ended`): what a snapshot does not read of it is given up
     /// there (`RetireList::of_states`).
@@ -2894,8 +2917,10 @@ thread_local! {
 }
 
 pub(super) struct RetireNode<T> {
-    /// The epoch the item was published at, or one before it: a pin that
-    /// ends short of it (`Slot::upto`) cannot reach the item.
+    /// The epoch the item was published at, or one before it, or, of what a
+    /// word named that is replaced in place, `REACHED_OPEN` or `IN_PLACE`: a
+    /// pin that ends short of it (`Slot::upto`) cannot reach the item
+    /// (`end_reaches`).
     pub(super) born: u64,
     pub(super) epoch: u64,
     /// The pin the last sweep found holding the item, by its slot and its
@@ -2920,9 +2945,10 @@ const KEPT_LOW: u64 = (1 << KEPT_BITS) - 1;
 /// `RetireList::kept_by` of no pin.
 pub(super) const KEPT_BY_NONE: u64 = u64::MAX;
 
-/// `low` and `epoch` as one word, or all ones where either has no room there.
+/// `low` and `epoch` as one word below `IN_PLACE`, or all ones where either
+/// has no room there.
 fn kept_word(epoch: u64, low: usize) -> u64 {
-    if low as u64 >= KEPT_LOW || epoch > u64::MAX >> KEPT_BITS {
+    if low as u64 >= KEPT_LOW || epoch >= IN_PLACE >> KEPT_BITS {
         return u64::MAX;
     }
     epoch << KEPT_BITS | low as u64
@@ -2955,10 +2981,10 @@ impl<T> RetireNode<T> {
 }
 
 impl RetireList<Box<State>> {
-    /// The replaced states' list. One held by snapshots alone gives up the
-    /// tables it lists for the upkeep's look (`State::replaced`), which an
-    /// operation of the writer or its upkeep reads, under a pin with no
-    /// end, and no snapshot does.
+    /// The replaced states' list. One held by pins with an end alone, a
+    /// snapshot's among them, gives up the tables it lists for the upkeep's
+    /// look (`State::replaced`), which an operation of the writer or its
+    /// upkeep reads, under a pin with no end, and no other does.
     pub(super) fn of_states() -> RetireList<Box<State>> {
         let mut l: RetireList<Box<State>> = RetireList::new();
         l.alone = |st| st.replaced().clear();
@@ -2974,6 +3000,7 @@ impl RetireList<RetiredForm> {
     /// `StoreBytes::forms_held`).
     pub(super) fn of_forms(own: &StoreBytes) -> RetireList<RetiredForm> {
         let mut l: RetireList<RetiredForm> = RetireList::new();
+        l.whole = IN_PLACE;
         // SAFETY: the list's own until it drops it.
         l.weight = |f| unsafe { &*f.0 }.bytes;
         // SAFETY: as above.
@@ -3071,6 +3098,7 @@ impl<T> RetireList<T> {
             asks: crate::sync::AtomicU64::new(0),
             kept_by: crate::sync::AtomicU64::new(KEPT_BY_NONE),
             kept_to: crate::sync::AtomicU64::new(REACHED_OPEN),
+            whole: REACHED_OPEN,
             #[cfg(feature = "testing")]
             taken_hold: std::sync::atomic::AtomicU8::new(0),
         }
@@ -3478,8 +3506,8 @@ impl<T> RetireList<T> {
         }
         let to = self.kept_to.load(AtomicOrdering::Relaxed);
         let (slot, at) = ((by & KEPT_LOW) as usize, by >> KEPT_BITS);
-        if to == REACHED_OPEN {
-            return pins.stands(slot, at, REACHED_OPEN);
+        if to >= IN_PLACE {
+            return pins.stands(slot, at, to);
         }
         pins.stands(slot, at, to >> KEPT_BITS) && to & KEPT_LOW == self.len() as u64
     }
@@ -3621,7 +3649,8 @@ impl<T> RetireList<T> {
             };
             let mut others = 0;
             // Of what is kept, the lowest tag, and the pin of the lowest
-            // epoch that has no end, with the pin asked of last.
+            // epoch that holds what comes too (`whole`), with the pin asked
+            // of last.
             let (mut low, mut open) = (u64::MAX, (usize::MAX, u64::MAX));
             let mut asked_of = open;
             // And how often the pin was another than the item's before, and
@@ -3663,7 +3692,7 @@ impl<T> RetireList<T> {
                         if by != asked_of {
                             asked_of = by;
                             pins_met += 1;
-                            if by.1 < open.1 && pins.stands(by.0, by.1, REACHED_OPEN) {
+                            if by.1 < open.1 && pins.stands(by.0, by.1, self.whole) {
                                 open = by;
                             }
                         }
@@ -3696,14 +3725,14 @@ impl<T> RetireList<T> {
                 return held;
             }
             // Of what this sweep took, which is the list only where no other
-            // sweep has a part of it: else no pin with no end is said, and
-            // the next one asked for reads the list. What was said of a pin
-            // with an end may stand: it is true of the list it was said of,
-            // and believed of no other (`kept_to`).
+            // sweep has a part of it: else no pin that holds what comes is
+            // said, and the next one asked for reads the list. What was said
+            // of another pin may stand: it is true of the list it was said
+            // of, and believed of no other (`kept_to`).
             let alone = self.asks.load(AtomicOrdering::Relaxed) == said;
             let says = match () {
                 () if open.1 < low && !alone => Some((KEPT_BY_NONE, REACHED_OPEN)),
-                () if open.1 < low => Some((kept_pin(open), REACHED_OPEN)),
+                () if open.1 < low => Some((kept_pin(open), self.whole)),
                 () if !alone || ended == 0 => None,
                 () if pins_met > 1 => Some((KEPT_BY_NONE, kept_list(0, kept))),
                 () => Some((kept_pin(asked_of), kept_list(top, kept))),

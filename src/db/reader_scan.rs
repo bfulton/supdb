@@ -329,7 +329,7 @@ impl Reader {
             let mut held = tables[pi].borrow_mut();
             if held.is_none() {
                 // A table is made against the snapshot's bounds.
-                *held = Some(self.make_table(seg, l0, unsealed)?);
+                *held = Some(self.make_table::<false>(seg, l0, unsealed)?);
                 self.fs().cache_used.set(true);
             }
             let table = held.as_mut().expect("just made");

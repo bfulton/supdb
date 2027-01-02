@@ -2492,7 +2492,7 @@ pub(super) fn asleep_seen(flag: &crate::sync::AtomicBool) -> bool {
 /// current one before its bump is held by a pin at the current one, which
 /// that count passes over, and the thread slept on it.
 /// `born` is the epoch the item was published at, or one before it, or
-/// `REACHED_OPEN`.
+/// `REACHED_OPEN`, or `IN_PLACE`.
 pub(super) fn retire_bumped<T>(readers: &Readers, list: &RetireList<T>, born: u64, item: T) {
     let tag = readers.bump();
     list.push(born, tag, item);

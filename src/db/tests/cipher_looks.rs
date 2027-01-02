@@ -1880,7 +1880,7 @@ fn a_scans_cursor_is_put_down_before_the_bounds_its_build_walks() {
     let seg = &db.segs()[0];
     let keys = db.r.fs().scan_keys.borrow();
     let unsealed = &keys.as_ref().expect("the scan's snapshot").1;
-    let table = db.r.make_table(seg, &[], unsealed).unwrap();
+    let table = db.r.make_table::<false>(seg, &[], unsealed).unwrap();
     let mut pr = PartReader::new(&db.r, seg);
     pr.at = 7;
     db.r.snap_ahead(&mut pr, &table, seg, unsealed).unwrap();
@@ -2838,7 +2838,7 @@ fn the_writers_nested_operations_reach_no_mark() {
         let marks = db.r.depth.get() & MARKS;
         assert_eq!(marks, if forgotten { RESTED } else { 0 }, "premise");
         let mut ops = Vec::new();
-        for deep in 1..RESTED / WRITER_OP {
+        for deep in 1..ENDED / WRITER_OP {
             ops.push(db.r.enter_writer());
             assert_eq!(db.r.depth.get() & MARKS, marks, "{deep} deep");
             assert_eq!(
@@ -2967,6 +2967,8 @@ struct CountsWalk<'a, 'w> {
     now: Vec<u32>,
     snap: Option<Vec<u32>>,
     steps: u64,
+    /// The looks made with the handle's pin ended by a long scan's.
+    ended: std::cell::Cell<u64>,
 }
 
 impl CountsWalk<'_, '_> {
@@ -2986,6 +2988,17 @@ impl CountsWalk<'_, '_> {
             self.snap.is_some(),
             "{at}: asked"
         );
+        // The slot says none from a move to the end of what was in progress.
+        let end = r.own().upto.load(AtomicOrdering::SeqCst);
+        if r.moved.get().is_none() {
+            assert_eq!(r.upto.get(), end, "{at}: the pin's end");
+        } else {
+            assert_eq!(end, u64::MAX, "{at}: an end short of a move");
+        }
+        let ended = r.depth.get() & ENDED != 0;
+        let a_scans = (IN_PLACE..u64::MAX).contains(&r.upto.get());
+        assert_eq!(ended, a_scans, "{at}: a long scan's end and its mark");
+        self.ended.set(self.ended.get() + u64::from(ended));
         if r.depth_plain() == 0 {
             assert_eq!(r.depth.get(), 0, "{at}: a mark left");
             assert!(
@@ -3003,6 +3016,7 @@ impl CountsWalk<'_, '_> {
                 (snap, snap),
                 "{at}: the slot at rest"
             );
+            assert_eq!(r.upto.get() < u64::MAX, snap, "{at}: an end at rest");
             assert!(!r.snap_owed.get(), "{at}: a snapshot owed");
             if let Some(slot) = r.slot {
                 let said = r.shared.write_counts[slot]
@@ -3089,12 +3103,20 @@ impl CountsWalk<'_, '_> {
                 .unwrap();
             }),
             3..=5 if deep < 5 => self.caught(|w| {
-                let (limit, mut i) = (1 + w.draw(4) as usize, 0);
+                // One in eight of no limit, whose pin has an end where it is
+                // alone on the handle, held to its first keys.
+                let limit = match w.draw(8) {
+                    0 => usize::MAX,
+                    n => 1 + n as usize / 2,
+                };
+                let mut i = 0;
                 r.scan(&key, limit, |key, v| {
                     if let (Some(want), 0) = (want, i) {
                         assert_eq!(v, want.to_le_bytes(), "key {k}");
                     }
-                    w.inside(deep, &[key, v], i == 0, boom);
+                    if i < 4 {
+                        w.inside(deep, &[key, v], i == 0, boom);
+                    }
                     i += 1;
                 })
                 .unwrap();
@@ -3172,7 +3194,7 @@ fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
             .unwrap_or(d)
     };
     let (from, to) = (env("WALK_FROM", 0), env("WALK_TO", 40));
-    let mut steps = 0;
+    let (mut steps, mut ended) = (0, 0);
     for seed in from..to {
         let mut db = store_of_keys(&format!("walk-{seed}"), 3000);
         db.commit().unwrap();
@@ -3195,6 +3217,7 @@ fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
             now: (0..3000).collect(),
             snap: None,
             steps: 0,
+            ended: std::cell::Cell::new(0),
         };
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             for _ in 0..400 {
@@ -3209,8 +3232,10 @@ fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
             std::panic::resume_unwind(e);
         }
         steps += w.steps;
+        ended += w.ended.get();
     }
     assert!(steps > 400 * (to - from), "premise: steps inside callbacks");
+    assert!(ended > 0, "premise: a step under a long scan's end");
 }
 
 /// A block's state asked while a cursor of the handle is at rest is a read

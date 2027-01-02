@@ -190,7 +190,7 @@ read of it through an open segment. Damage found by either is an error,
 never an absent key.
 
 `Blob` reads this format over any byte source (`Bytes`). Over a mapping it
-borrows every byte and copies nothing. `SparseBlob` fetches only the ranges
+borrows every byte. `SparseBlob` fetches only the ranges
 a read plans, for a segment behind a network; a segment written for
 publishing can carry copies of its small regions near the front
 (`SegmentWriter::set_head_reserve`), so that it opens in one round trip.
@@ -203,8 +203,8 @@ the next sequence number in one count for the store's whole history, so a
 manifest says what it covers with one number. The same writes go to the
 **live table**, the active memtable, a hash table.
 
-The log is laid in 4,096-byte pages. Each page begins with a header that
-names the sequence that was durable when the header was last written. That
+The log is laid in 4,096-byte pages. Each page begins with a header naming the
+sequence durable when it was last written. That
 tells damage from a torn tail at open: a commit a header names was durable, so
 losing it is damage and the open refuses, while the last commit may be torn and
 ends the log before it.
@@ -224,17 +224,17 @@ pass `Options::frozen_bytes`, or, near the memory's limit, when merges have
 fallen far behind.
 
 The log is rotated by size, not by a seal. A log file is retired once a
-durable manifest covers every record in it, and is kept to be written over
-as a later one.
+durable manifest covers every record in it, and kept to be written over as a
+later one.
 
 A **run of ordered ingest** is the path for keys that arrive above the store's
 greatest key with an inline value, while the live table is empty and nothing
 else is staged. After a write of another kind the log takes them, until the
-table is sealed. They are already in their final order, so a commit appends them
-to a segment, and that file is synced where the log would be. The keys wait in an
-ordered table in memory for reads and scans. When the run closes, its file joins level 0 as it
-is. Under a cipher the file being written is in memory, so the batch goes
-through the log, and the run saves the sort and the merge.
+table is sealed. Each commit appends them, already in order, to a segment, synced
+where the log would be. The keys wait in an ordered table in memory for reads and
+scans. When the run closes, its file joins level 0 as it is. Under a cipher the
+file being written is in memory, so the batch goes through the log, and the run
+saves the sort and the merge.
 
 Under `SyncPolicy::Explicit` a commit's frames are held in the process until
 a `sync`, a rotation or a size cap writes them. A held batch that a durable
@@ -482,12 +482,14 @@ store as of one publish: the live segments, the live table and the frozen
 tables. Two parties publish, the writer and the thread that installs seals
 and merges, each by one compare-and-swap.
 
-Memory is reclaimed by epochs. A reader pins before each operation by
-recording the current epoch in its own slot of a reader table. A publisher
+Memory is reclaimed by epochs. A reader pins before each operation, recording
+the current epoch in a slot of its own. A publisher
 that replaces something bumps the epoch, and frees what it replaced once no
 reader pinned before the bump reaches it. Neither waits for the other: a
-pin holds memory alone, a snapshot's nothing published after it. Only a cipher's
-cache waits for readers, before it frees plaintext it lent.
+pin holds memory alone. A snapshot's, a cursor's and a long scan's hold nothing
+published after them, but for a bounded part of the block cache a long scan
+walks. Only a cipher's cache waits for readers, before it frees plaintext it
+lent.
 
 The pin and the publisher's sweep are each a store and then a load of the other
 side's word, the store-buffering shape, ordered by sequentially consistent

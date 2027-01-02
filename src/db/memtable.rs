@@ -4647,8 +4647,8 @@ pub(super) struct Pins {
     /// `u64::MAX` and `usize::MAX` where there is none.
     pub(super) oldest: u64,
     pub(super) at: usize,
-    /// The snapshots' pins found, each with the epoch it is pinned at, the
-    /// end of what it holds, and its slot.
+    /// The pins found that have an end, a snapshot's and the others', each
+    /// with the epoch it is pinned at, its end, and its slot.
     pub(super) closed: Vec<(u64, u64, usize)>,
 }
 
@@ -4694,7 +4694,7 @@ impl Pins {
         }
         self.closed
             .iter()
-            .find(|&&(epoch, upto, _)| epoch < retired && born <= upto)
+            .find(|&&(epoch, upto, _)| epoch < retired && end_reaches(upto, born))
             .map(|&(epoch, _, at)| (at, epoch))
     }
 
@@ -4708,7 +4708,7 @@ impl Pins {
     pub(super) fn oldest_reaching(&self, born: u64) -> u64 {
         self.closed
             .iter()
-            .filter(|c| born <= c.1)
+            .filter(|c| end_reaches(c.1, born))
             .map(|c| c.0)
             .fold(self.oldest, u64::min)
     }
@@ -4781,7 +4781,10 @@ pub(super) struct Slot {
     /// (`Readers::close_at`); a word that is replaced in place in what it
     /// holds it looks at under another slot's pin (`Reader::reach`), and
     /// where it is moved inside an operation it takes the end away first
-    /// (`Readers::reopen_at`).
+    /// (`Readers::reopen_at`). So do the others that may stand long over one
+    /// state, a cursor (`Reader::cursor_ends`), the builder ahead
+    /// (`Reader::pin_at`) and a long scan (`Reader::scan_ends`), whose end
+    /// holds the published forms beside (`IN_PLACE`).
     pub(super) upto: crate::sync::AtomicU64,
     /// The handle's statistics, on this line rather than on the store's
     /// shared words: every scan through a handle bumped seven to
@@ -5388,7 +5391,8 @@ impl Readers {
     /// batch staged in the live table, published at `born`, stands: a pin
     /// with no end, no later than the last at which a position was taken,
     /// where one has been since the table was live. A pin with an end is a
-    /// snapshot's or a cursor's over a commit (`Reader::cursor_ends`). A
+    /// snapshot's, a cursor's (`Reader::cursor_ends`) or a long scan's
+    /// (`Reader::scan_ends`) over a commit. A
     /// handle in the middle of a read of a commit is taken for one of the
     /// batch's where another has read the batch since: a table made again
     /// and no wrong answer.
@@ -5407,12 +5411,19 @@ impl Readers {
     /// The end of what `s`'s pin holds set at the epoch as it stands
     /// (`Slot::upto`), which is answered: called by a snapshot once it has
     /// loaded its state, and holding nothing else. What it reaches by that
-    /// state was published before it: each thing's epoch of publishing was
+    /// state was published before it, however long before this call it was
+    /// loaded: each thing's epoch of publishing was
     /// taken before the publish (`Readers::birth`), the publish came before
     /// the load that found it, and this read of the epoch comes after, so
     /// it reads that epoch or a later one.
     pub(super) fn close_at(&self, s: &Slot) -> u64 {
-        let e = self.epoch.load(AtomicOrdering::SeqCst);
+        self.close_holding(s, 0)
+    }
+
+    /// `close_at`, for an end that holds the published forms as well where
+    /// `forms` says so (`IN_PLACE`).
+    pub(super) fn close_holding(&self, s: &Slot, forms: u64) -> u64 {
+        let e = self.epoch.load(AtomicOrdering::SeqCst) | forms;
         s.upto.store(e, AtomicOrdering::SeqCst);
         e
     }
@@ -5432,13 +5443,14 @@ impl Readers {
     }
 
     /// Whether a caller's handle is pinned with no end, inside an operation
-    /// or with a cursor at rest: what is replaced now in what the state
-    /// holds would wait for it. Relaxed: what it is asked for frees nothing.
+    /// or with a cursor at rest, or with a long scan's (`IN_PLACE`): a form
+    /// replaced now in what the state holds would wait for it. Relaxed: what
+    /// it is asked for frees nothing.
     #[cold]
     pub(super) fn a_caller_stands(&self) -> bool {
         self.slots.iter().skip(ENGINE_SLOTS).any(|s| {
             !matches!(s.epoch.load(AtomicOrdering::Relaxed), 0 | u64::MAX)
-                && s.upto.load(AtomicOrdering::Relaxed) == u64::MAX
+                && s.upto.load(AtomicOrdering::Relaxed) >= IN_PLACE
         })
     }
 
@@ -5477,7 +5489,9 @@ impl Readers {
     /// stands as it stood: `by`'s slot pinned at `at`, and its end not
     /// short of the item. Relaxed, as the remembered pin's look is
     /// (`pins_for`): a stale reading keeps what could go, until the next
-    /// sweep, and frees nothing.
+    /// sweep, and frees nothing. A long scan's end, past every epoch as a
+    /// number, is taken to be no shorter: it was read past the birth of what
+    /// the pin was found holding, or as that came and went.
     #[inline]
     pub(super) fn stands(&self, by: usize, at: u64, born: u64) -> bool {
         self.slots.get(by).is_some_and(|s| {
@@ -5678,8 +5692,11 @@ impl Readers {
         let mut low = u64::MAX;
         for s in self.slots.first() {
             let v = s.epoch.load(AtomicOrdering::SeqCst);
-            if v != 0 && v < low && s.upto.load(AtomicOrdering::SeqCst) >= born {
-                low = v;
+            if v != 0 && v < low {
+                let upto = s.upto.load(AtomicOrdering::SeqCst);
+                if upto == u64::MAX || end_reaches(upto, born) {
+                    low = v;
+                }
             }
         }
         if self.slots.grew() {

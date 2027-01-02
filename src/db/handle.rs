@@ -103,9 +103,9 @@ pub struct Reader {
     /// operation's end (`leave_by`).
     pub(super) snap_owed: std::cell::Cell<bool>,
     /// The end of what this handle's snapshot holds, as its slot says it
-    /// (`Slot::upto`), or its cursors where it holds none (`cursor_upto`):
-    /// `u64::MAX` where the handle has neither, or a snapshot with no end
-    /// (`Reader::pin_at`).
+    /// (`Slot::upto`), or where it holds none its cursors' (`cursor_upto`) or
+    /// its long scan's (`ENDED`): `u64::MAX` where the handle has none of
+    /// them.
     pub(super) upto: std::cell::Cell<u64>,
     /// Whether the handle looks at a word a publish replaces in place under
     /// a pin of its own (`Reader::reach`), and the slot of that pin: claimed
@@ -144,8 +144,8 @@ pub struct Reader {
     /// otherwise (`RESTED`).
     pub(super) cursors: std::cell::Cell<u32>,
     /// Whether the end the handle's pin has (`upto`) is of the cursors that
-    /// stand (`Reader::cursor_ends`) and not of a snapshot: the last of them
-    /// to go takes it away.
+    /// stand (`Reader::cursor_ends`) and not of a snapshot or a scan: the
+    /// last of them to go takes it away.
     pub(super) cursor_upto: std::cell::Cell<bool>,
     /// The state pinned by `snapshot`, or null: what `state` answers
     /// instead of the writer's latest while it is held. An atomic only
@@ -2399,7 +2399,7 @@ impl<'a> Entered<'a> {
 /// How much deeper than a read one of the writer's own operations stands
 /// in `Reader::depth` (`Reader::enter_writer`): above any depth reads
 /// nested in callbacks and cursors left standing reach (`CURSORS_MOST`),
-/// and as far under the marks (`MARKS`) as thirty-one of them nested, a
+/// and as far under the marks (`MARKS`) as fifteen of them nested, a
 /// carry into a mark being read as one: a commit that seals is two deep.
 pub(super) const WRITER_OP: u32 = 1 << 24;
 
@@ -2511,8 +2511,16 @@ pub(super) const MOVED: u32 = 1 << 30;
 /// (`Reader::enter_marked`, `Reader::leave_marked`).
 pub(super) const RESTED: u32 = 1 << 29;
 
+/// The bit `Reader::depth` carries while the handle's pin has the end a
+/// long scan gave it (`Reader::scan_ends`): as `MOVED`, so that the
+/// outermost operation's end, however it comes, finds the end to take away
+/// (`Reader::leave_marked`), and a scan that gives none pays nothing for
+/// it. Below the other marks: a nested start has nothing to look at under
+/// this one alone (`Reader::enter_by`).
+pub(super) const ENDED: u32 = 1 << 28;
+
 /// The bits `Reader::depth` carries beside the depth.
-pub(super) const MARKS: u32 = MOVED | RESTED;
+pub(super) const MARKS: u32 = MOVED | RESTED | ENDED;
 
 /// What a handle's reads see: the isolation, and under it the state, the
 /// bounds on the live table's log and entries, and the watermark, as

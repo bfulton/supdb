@@ -1356,8 +1356,9 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   read no higher.
 - **The form slots of a replaced state.** Each state the store publishes has a
   pointer for the form of every block, empty or not (`State::forms`), and a scan
-  whose callback is slow keeps every state replaced while it runs. Done when a
-  replaced state with no forms holds no slots for them.
+  of few keys whose callback is slow, or a `read_all`, keeps every state
+  replaced while it runs. Done when a replaced state with no forms holds no
+  slots for them.
 - **A settle with nothing to settle.** Each `settle` asks the kernel which pages
   of every segment's files it holds (`Maint::z_raw_settle`), whether or not
   anything changed since the last. On a store of 100-byte values already
