@@ -1,0 +1,32 @@
+room.sh: page cache dropped; the group this shell is in holds 365 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d705-5291-771d-9bb6-edd2fc50596d/claude-code-bash)
+room.sh: page cache dropped; the group this shell is in holds 365 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d705-5291-771d-9bb6-edd2fc50596d/claude-code-bash)
+room.sh: page cache dropped; the group this shell is in holds 365 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d705-5291-771d-9bb6-edd2fc50596d/claude-code-bash)
+pair.sh: sitting 1 did not finish (exit 137); see /tmp/last/out/b100ids-3000000-1.err
+  | bench: supdb 63109839f98de8d5514e7e7e113a42320f554070-dirty with features: none
+  | bench: bound 1073741824 bytes in group /sys/fs/cgroup/memory/process_api/01a2d705-5291-771d-9bb6-edd2fc50596d/claude-code-bash/supdb-bench-5104
+  | bench: each pass in a group of its own with the bound on it, this process in none
+  | bench ab: supdb-010 against supdb-020 at 3000000 keys (ids for keys), scans of 100, 6 pairs, each pass in a process of its own, under a bound of 1073741824 bytes, passes load,read,read-absent,scan,mixes,ycsb,lag,beside, ops divided by 10
+  |     80s  rep 1/6
+  |    111s  rep 2/6  supdb-010 KILLED under the bound after scan-lag_upd100pct; the rep's pair is lost
+  |    111s  rep 2/6
+  |    167s  rep 3/6  supdb-010 KILLED under the bound after scan-lag_upd100pct; the rep's pair is lost
+  |    167s  rep 3/6
+  |    197s  rep 4/6  supdb-010 KILLED under the bound after scan-lag_upd100pct; the rep's pair is lost
+  |    197s  rep 4/6
+  |    253s  rep 5/6  supdb-010 KILLED under the bound after scan-lag_upd100pct; the rep's pair is lost
+  |    253s  rep 5/6
+  |    280s  rep 6/6  supdb-010 KILLED under the bound after scan-lag_upd100pct; the rep's pair is lost
+  |    280s  rep 6/6
+  | bench ab: 5 of 6 reps killed under the bound: rep 2 supdb-010 after scan-lag_upd100pct, rep 3 supdb-010 after scan-lag_upd100pct, rep 4 supdb-010 after scan-lag_upd100pct, rep 5 supdb-010 after scan-lag_upd100pct, rep 6 supdb-010 after scan-lag_upd100pct; the table is the pairs that ran
+room.sh: page cache dropped; the group this shell is in holds 365 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d705-5291-771d-9bb6-edd2fc50596d/claude-code-bash)
+room.sh: page cache dropped; the group this shell is in holds 365 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d705-5291-771d-9bb6-edd2fc50596d/claude-code-bash)
+room.sh: page cache dropped; the group this shell is in holds 365 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d705-5291-771d-9bb6-edd2fc50596d/claude-code-bash)
+room.sh: page cache dropped; the group this shell is in holds 365 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d705-5291-771d-9bb6-edd2fc50596d/claude-code-bash)
+room.sh: page cache dropped; the group this shell is in holds 365 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d705-5291-771d-9bb6-edd2fc50596d/claude-code-bash)
+room.sh: page cache dropped; the group this shell is in holds 365 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d705-5291-771d-9bb6-edd2fc50596d/claude-code-bash)
+room.sh: page cache dropped; the group this shell is in holds 367 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d705-5291-771d-9bb6-edd2fc50596d/claude-code-bash)
+room.sh: page cache dropped; the group this shell is in holds 367 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d705-5291-771d-9bb6-edd2fc50596d/claude-code-bash)
+room.sh: page cache dropped; the group this shell is in holds 367 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d705-5291-771d-9bb6-edd2fc50596d/claude-code-bash)
+room.sh: page cache dropped; the group this shell is in holds 367 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d705-5291-771d-9bb6-edd2fc50596d/claude-code-bash)
+room.sh: page cache dropped; the group this shell is in holds 367 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d705-5291-771d-9bb6-edd2fc50596d/claude-code-bash)
+room.sh: page cache dropped; the group this shell is in holds 367 MB of a limit of 13674 MB (/sys/fs/cgroup/memory/process_api/01a2d705-5291-771d-9bb6-edd2fc50596d/claude-code-bash)
