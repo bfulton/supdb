@@ -460,9 +460,12 @@ fn scan_snapshots_kept() {
 fn a_walk_goes_on_past_what_the_writer_replaces() {
     use supdb::Upkeep;
     let (from, rounds) = (env("ZSEED", 1), env("ZROUNDS", 40));
+    // Each kind's share of the time, however few of the rounds a sanitizer makes in it.
+    let share = Duration::from_secs(env("ZSECS", 3600)) / kinds().len() as u32;
     for (name, opts) in kinds() {
         let (mut in_place, mut long, mut kept_reads, mut commits, mut merges) = (0u64, 0u64, 0u64, 0u64, 0u64);
-        for round in from..from + rounds {
+        let began = Instant::now();
+        for round in (from..from + rounds).take_while(|&r| r == from || began.elapsed() < share) {
             let mut rng = Rng(round * 7919);
             let d = scratch(&format!("zz-walk-{name}"));
             let opts = Options {

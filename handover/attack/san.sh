@@ -50,7 +50,7 @@ list() {
   echo "wide zz_widex a_wide ZZ_WIDE=$far..$((far + 900000)) ZZ_SECS=$T"
   echo "faulty zz_fault a_faulty ZZ_FAULTY=$far..$((far + 90000))"
   echo "refused zz_refuse a_refused ZZ_REFUSED=$far..$((far + 900000))"
-  for s in readers_that_stand_beside_a_writer scan_snapshots_kept a_walk_goes_on_past_what_the_writer_replaces; do echo "pins-${s%%_*} zz_pins $s ZSECS=$T ZSEED=$N"; done
+  for s in readers_that_stand_beside_a_writer scan_snapshots_kept a_walk_goes_on_past_what_the_writer_replaces; do echo "pins-${s%%_*} zz_pins $s ZSECS=$T ZSEED=$N ZROUNDS=4000"; done
   echo "tables zz_tables - ZZ_KEYS=50000"
 }
 one() { # NAME PROGRAM TEST SETTINGS...
