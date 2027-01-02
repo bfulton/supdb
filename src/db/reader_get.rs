@@ -3367,7 +3367,9 @@ impl Reader {
     /// (`snapshot`), but for a part of the block cache that is bounded. A
     /// shorter one, and any under `Isolation::Dirty`, keeps everything the
     /// store replaces while it runs; and one made inside another operation of
-    /// this handle's keeps what that one does.
+    /// this handle's keeps what that one does. A write `f` makes through this
+    /// handle, or an isolation it sets, has a long one keep everything
+    /// replaced from there on; a write through a second handle does not.
     ///
     /// `f` may call this handle: see the crate's "Calls from inside a
     /// callback".
@@ -3616,9 +3618,12 @@ impl Reader {
     ///
     /// A cursor left standing keeps in memory and on disk what it reads, as
     /// a snapshot does (`snapshot`), the store's replacements of it beside
-    /// it. Made inside another operation of this handle's and kept past it,
-    /// it keeps everything the store replaces meanwhile, or, where that
-    /// operation is a long scan, what the scan keeps (`scan`).
+    /// it. Made under [`Isolation::Dirty`], or inside another operation of
+    /// this handle's and kept past it, it keeps everything the store replaces
+    /// meanwhile, or, where that operation is a long scan, what the scan keeps
+    /// (`scan`). A write made through this handle while it stands, or an
+    /// isolation set, has it keep everything replaced from there on; a write
+    /// through a second handle does not.
     ///
     /// One given to `std::mem::forget` keeps its state until the handle is
     /// dropped. Where the cursor was the store's own (`Db::cursor`), that is

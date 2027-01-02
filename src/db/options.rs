@@ -1318,8 +1318,9 @@ pub struct Options {
     ///
     /// Under any advice, a scan at or above it is a long one, which keeps no
     /// more of the tables and files the store replaces while it runs than a
-    /// snapshot does (`Reader::scan`). Where nothing is sealed there is no
-    /// such mean, and a scan of no limit alone is long.
+    /// snapshot does, until a write is made through its own handle or an
+    /// isolation set there (`Reader::scan`). Where nothing is sealed there is
+    /// no such mean, and a scan of no limit alone is long.
     pub scan_readahead_bytes: usize,
     /// Recycle retired WAL files instead of removing them, and pre-write a
     /// file not yet written through ahead of the commits that gain by it

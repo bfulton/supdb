@@ -80,10 +80,13 @@
 //!   made from inside a read's callback, or while a [`Cursor`] of the handle
 //!   stands, is part of that read or cursor. It reads under the isolation,
 //!   and at the state and the commit, the outermost one began under, so
-//!   under [`Isolation::Latest`] it does not see a commit made since. A scan
-//!   made from inside a scan's callback merges the store's sources and takes
-//!   nothing from the scans' block cache, so a key costs it more than it
-//!   costs the same scan made outside.
+//!   under [`Isolation::Latest`] it does not see a commit made since. In a
+//!   store that takes each write by itself ([`Atomicity::Write`]) it sees the
+//!   writes the live table of that state has taken since, and a write made
+//!   there through the handle moves the reads after it to the store as it is,
+//!   as `set_isolation` does. A scan made from inside a scan's callback merges
+//!   the store's sources and takes nothing from the scans' block cache, so a
+//!   key costs it more than it costs the same scan made outside.
 //! - `Reader::snapshot`, `release` and `set_isolation`, called there, are
 //!   the handle's from the call on: a read begun after the call, inside
 //!   the callback or after it, reads as a read begun at the call. The read

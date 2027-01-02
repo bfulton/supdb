@@ -466,8 +466,10 @@ not: see [Writers on other threads](#writers-on-other-threads).
 One read is older. A read made inside another read's callback, or through a
 handle while one of its cursors stands, is part of that read or cursor and sees
 the state it began with, unless the callback has changed the handle's isolation
-since or taken a snapshot. A thread that keeps a cursor and wants the latest
-state reads through a second handle (`Db::reader`).
+since or taken a snapshot. Under `Atomicity::Write` the live table of that state
+goes on taking writes, which such a read sees, and a write through the handle
+itself moves its reads to the store as it is. A thread that keeps a cursor and
+wants the latest state reads through a second handle (`Db::reader`).
 
 A `Db` has the same read calls, and its own reads always see everything it has
 written, what is staged included. `snapshot`, `set_isolation` and `release` do

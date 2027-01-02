@@ -478,19 +478,19 @@ of building it.
 
 ## Threads and publishing
 
-A reader follows one pointer to an immutable **state**, the version of the
-store as of one publish: the live segments, the live table and the frozen
-tables. Two parties publish, the writer and the thread that installs seals
-and merges, each by one compare-and-swap.
+A reader follows one pointer to an immutable **state**, the store as of one
+publish: the live segments, the live table and the frozen tables. Two parties
+publish, the writer and the thread that installs seals and merges, each by one
+compare-and-swap.
 
 Memory is reclaimed by epochs. A reader pins before each operation, recording
-the current epoch in a slot of its own. A publisher
-that replaces something bumps the epoch, and frees what it replaced once no
-reader pinned before the bump reaches it. Neither waits for the other: a
-pin holds memory alone. A snapshot's, a cursor's and a long scan's hold nothing
-published after them, but for a bounded part of the block cache a long scan
-walks. Only a cipher's cache waits for readers, before it frees plaintext it
-lent.
+the epoch in its own slot. A publisher bumps the epoch, and frees what it
+replaced once no reader pinned before the bump reaches it. Neither waits for the
+other: a pin holds memory alone. Outside `Isolation::Dirty`, a snapshot's, a
+cursor's and a long scan's hold nothing published after them, but for a bounded
+part of the block cache the scan walks, until their own handle writes or changes
+its isolation. Only a cipher's cache waits for readers, before freeing plaintext
+it lent.
 
 The pin and the publisher's sweep are each a store and then a load of the other
 side's word, the store-buffering shape, ordered by sequentially consistent

@@ -830,6 +830,18 @@ commit named with it, which a clone [fetches](CONTRIBUTING.md#the-suite).
   is unresolved. Done when a page found there is not looked for again at every
   build, the scans beside a load held at one rate are faster for it, and the
   first scans after a burst out of core take no more major faults than now.
+- **A scan that writes through its own handle keeps all it replaces.** A write of
+  a handle's, or an isolation set, while its long scan runs or its cursor stands
+  takes the end of its pin away until they are over (`Reader::move_to`). So a
+  thread that rewrites a store as it scans it, through one handle under
+  `Atomicity::Write`, keeps every table it fills in memory and every file merged
+  away on disk until the scan ends; through a second handle it keeps what the
+  scan began at alone. Closing the pin again after each move bounds nothing: its
+  epoch stays the scan's start, and each write raises the end. Candidate: a slot
+  of its own for the view the handle moved to, as a look has one
+  (`Reader::reach`), with the scan's pin and its end left as they are. Done when
+  such a scan keeps no more than one beside another handle's writes, held by a
+  test that counts what waits.
 
 ### API and bindings
 
