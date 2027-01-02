@@ -1,0 +1,21 @@
+load 2.77 s
+sec before 1 scans 881 writes 0 slowest_us 154
+sec before 2 scans 880 writes 0 slowest_us 1872
+sec before 3 scans 890 writes 0 slowest_us 83
+part before 3.00 s, 883 scans a second, 0 writes a second
+count before snapshot_builds=1 rd_scans=2652 rd_blockpath=2652 canon_tried=2652 merge_plans=1 table_drops=1 maint_cpu_us=9027 zpage_sel_steps=30 zpage_sel_s1=3
+sec rewrite 1 scans 642 writes 201000 slowest_us 20336
+sec rewrite 2 scans 671 writes 144000 slowest_us 29652
+sec rewrite 3 scans 107 writes 738000 slowest_us 48670
+sec rewrite 4 scans 47 writes 464000 slowest_us 96302
+sec rewrite 5 scans 87 writes 559000 slowest_us 60988
+sec rewrite 6 scans 75 writes 480000 slowest_us 101997
+sec rewrite 7 scans 34 writes 414000 slowest_us 55136
+part rewrite 6.62 s, 251 scans a second, 453185 writes a second
+count rewrite wal_pages=123542 snapshot_builds=1 snapshots_stood=28 snapshot_extends=87 form_takes=840 blk_by_reader=3833 blk_by_engine=202084 rd_scans=1699 rd_blockpath=1699 canon_tried=1699 canon_hit=219 cache_bytes_at_end=112177392 seals=12 publishes=33 merges_in_flight=2 merge_in_flight_mb=132 wal_rotations=15 freeze_ms=10 frozen_ahead0=13 publish_ms=24 seal_sorts=13 seal_sort_ms=491 seal_snap_ms=841 frozen_sorts=15 seal_table_copies=12 upkeep_ms=6718 upkeep_holds=2970 upkeep_hold_us=1518330 upkeep_passes=387 upkeep_abandons=1 upkeep_abandons_pinned=1 cache_growths=1 merge_syncs=89 segments=30 pieces=29 merge_record_inputs=166 unsealed_keys=276000 pool_bytes=-9830400 pool_takes=77 pool_gives=76 merges_landed=21 merge_plans=50 merges_beside=17 keyseqs_kept=29 blk_by_upkeep=202084 table_drops=14 ahead_starts=2 ahead_installed=994 settle_notable=3215876 fill_fresh=11231 ahead_skip_overlay=45886 ahead_built=994 fill_from_form=18139 patch_at_rank=20151 copies_packed=31822 sweep_shortcuts=2480 builds_copy=31821 builds_sparse=93213 builds_wide=77050 seeks_planned=3000000 patch_asks=219799 form_heads_ahead=794194 table_lines_ahead=945335 settle_runs=396 settle_far=1 settle_keys=3000000 settle_blocks=1924151 settle_built=172831 upkeep_wait_us=126895 upkeep_cpu_us=5173209 maint_cpu_us=338814 convert_build_us=221090 pass_settle_us=4313598 pass_snap_us=1396620 pass_fillwalk_us=165731 pass_fillbuild_us=91231 fill_walked=3879469 fill_passes=385 fill_deferred=381 forms_cloned=380346 settle_placed=178862 settle_converted=18139 forms_trims=8 forms_trim_looks=15 forms_trim_us=435562 forms_rebased=28 forms_recut=102 deltas_recut=1683 zpage_stride_no_not_shaped=27 cut_asks=429569 cut_record_reads=429569 zpage_builds=27 zpage_build_pages=131086 zpage_build_bytes=548597760 zpage_build_stored=245 zpage_prebuilt=27 zpage_finish_builds=27 zpage_finish_waits=58 zpage_build_ahead_bytes=779960000 bounds_by_head=2852567 bounds_records=133449 land_bound_walks=205 bounds_walks=859 zpage_sel_steps=64 zpage_sel_s1=7 zpage_build_wall_ms=5150 zpage_build_cpu_ms=3036 zpage_refills=1
+sec after 1 scans 851 writes 0 slowest_us 40442
+sec after 2 scans 867 writes 0 slowest_us 184
+sec after 3 scans 871 writes 0 slowest_us 150
+part after 3.00 s, 863 scans a second, 0 writes a second
+count after snapshots_stood=5 blk_by_reader=6194 rd_scans=2589 rd_blockpath=2589 canon_tried=2589 seals=1 publishes=5 merges_in_flight=-2 merge_in_flight_mb=-132 publish_ms=0 seal_table_copies=1 merge_syncs=23 segments=-16 pieces=-15 merge_record_inputs=25 unsealed_keys=-227000 pool_bytes=8126464 pool_gives=6 merges_landed=4 merge_plans=6 merges_beside=3 keyseqs_kept=7 settle_notable=102032 maint_cpu_us=65266 pass_settle_us=121317 pass_snap_us=409 pass_fillwalk_us=1 fill_passes=1 fill_cuts=1 settle_placed=24140 forms_rebased=8 forms_recut=152 deltas_recut=2161 zpage_stride_no_not_shaped=9 cut_asks=38361 cut_record_reads=38361 zpage_builds=9 zpage_build_pages=42304 zpage_build_bytes=177041408 zpage_build_stored=79 zpage_prebuilt=9 zpage_finish_builds=9 zpage_finish_waits=15 zpage_build_ahead_bytes=251720000 bounds_by_head=72135 bounds_records=4460 land_bound_walks=20 bounds_walks=29 zpage_sel_steps=29 zpage_sel_s1=2 zpage_build_wall_ms=1093 zpage_build_cpu_ms=944
+exit 0
