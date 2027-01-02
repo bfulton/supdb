@@ -1,0 +1,209 @@
+diff --git a/src/db/tests/failed_merges.rs b/src/db/tests/failed_merges.rs
+index fba9fd49..360dd4a7 100644
+--- a/src/db/tests/failed_merges.rs
++++ b/src/db/tests/failed_merges.rs
+@@ -3271,3 +3271,45 @@ fn a_join_of_more_than_an_output_holds_is_not_begun() {
+     drop(db);
+     let _ = std::fs::remove_dir_all(&d);
+ }
++
++/// The ask made ahead of a step that needs the room the owed indexes take
++/// (`Db::seals_land`) has them written whatever a landing it waited for
++/// answers: a range due over a damaged input is told at the landing, and
++/// the index of the piece that landed is on its file as the ask returns.
++#[test]
++fn an_owed_index_is_written_though_a_landing_answers_a_refused_merge() {
++    let d = scratch("ords-owed-refused");
++    let laying = || Options {
++        publish_in_background: true,
++        ords_behind: true,
++        ..opts()
++    };
++    let mut model = Model::new();
++    let mut db = Db::create(&d, laying()).unwrap();
++    write(&mut db, &mut model, 0..2000, 0);
++    db.flush().unwrap();
++    let last = live(&db).pop().unwrap();
++    drop(db);
++    damage(&d, &last);
++    let mut db = Db::open(&d, laying()).unwrap();
++    write(&mut db, &mut model, (0..2000).step_by(10), 1);
++    let e = db.flush().expect_err("the damage answered").to_string();
++    assert!(e.contains(&last), "premise: {e}");
++    let mut told = 0;
++    for round in 2..8 {
++        write(&mut db, &mut model, (0..2000).step_by(10), round);
++        // Held until the ask is waiting for the landing.
++        let soon = std::time::Instant::now() + std::time::Duration::from_millis(200);
++        db.hold_seal_landing_until(soon);
++        db.seal().unwrap();
++        if let Err(e) = db.maint_request(MaintAsk::Seals) {
++            assert!(e.to_string().contains(&last), "round {round}: {e}");
++            assert_eq!(db.seal_waits().ords_owed, 0, "round {round}");
++            told += 1;
++        }
++        while db.commit().is_err() {}
++    }
++    assert!(told > 0, "premise: no landing answered the ask");
++    drop(db);
++    let _ = std::fs::remove_dir_all(&d);
++}
+diff --git a/src/db/tests/refused_threads.rs b/src/db/tests/refused_threads.rs
+index 9475b820..f5c83f5e 100644
+--- a/src/db/tests/refused_threads.rs
++++ b/src/db/tests/refused_threads.rs
+@@ -434,3 +434,38 @@ fn a_store_whose_segment_works_thread_is_refused_is_not_made_or_opened() {
+         let _ = std::fs::remove_dir_all(&d);
+     }
+ }
++
++/// A close of a run that meets a seal's thread refused has replaced the run's
++/// table all the same. A write after it goes into the fresh table, and the
++/// writer reads it until the commit that answers the kept failure drops it,
++/// whether the segment work has a thread of its own or not.
++#[test]
++fn a_write_behind_a_cut_runs_refused_seal_goes_into_the_fresh_table() {
++    for background in [true, false] {
++        let what = format!("background {background}");
++        let d = scratch(&format!("cut-run-{background}"));
++        let o = Options {
++            publish_in_background: background,
++            ..Options::default()
++        };
++        let mut db = Db::create(&d, o).unwrap();
++        for i in 0..100 {
++            db.append(&key(i), b"A");
++        }
++        db.commit().unwrap();
++        assert!(db.live_ordered(), "{what}: premise: a run");
++        db.append(&key(100), b"A");
++        db.fail_next_run_write();
++        refuse(&db, REFUSE_SEAL);
++        let e = db.commit().expect_err("the seal's refusal");
++        assert!(!standing(&db, REFUSE_SEAL), "{what}: premise: refused");
++        assert_eq!(e.kind(), crate::ErrorKind::Kept, "{what}: {e}");
++        db.append(&key(200), b"B");
++        assert_eq!(values(&db, &key(200)), [b"B".to_vec()], "{what}: staged");
++        let e = db.commit().expect_err("kept");
++        assert_eq!(e.kind(), crate::ErrorKind::Kept, "{what}: {e}");
++        assert!(values(&db, &key(200)).is_empty(), "{what}: dropped");
++        drop(db);
++        let _ = std::fs::remove_dir_all(&d);
++    }
++}
+diff --git a/tests/db.rs b/tests/db.rs
+index 431a82a3..dae79566 100644
+--- a/tests/db.rs
++++ b/tests/db.rs
+@@ -33617,3 +33617,59 @@ fn a_damaged_slot_of_a_piece_beside_a_delete_answers_no_older_value() {
+         let _ = std::fs::remove_dir_all(&d);
+     }
+ }
++
++/// A seal commits what is staged, so it answers a write the store refused as
++/// the commit would: none of the batch is committed or sealed, and the commit
++/// after it carries nothing of it.
++#[test]
++fn a_seal_answers_a_refused_write_and_commits_nothing_of_its_batch() {
++    let d = common::scratch("seal-refused-write");
++    let mut db = Db::create(&d, common::machine_options()).unwrap();
++    db.append(b"kept", b"v");
++    db.commit().unwrap();
++    db.append(b"staged", b"v");
++    db.append(&vec![b'k'; supdb::MAX_KEY_LEN + 1], b"v");
++    let e = db.seal().expect_err("the refused write");
++    assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
++    assert_eq!(db.count(b"staged").unwrap(), 0, "its batch dropped");
++    db.commit().unwrap();
++    drop(db);
++    let db = Db::open(&d, common::machine_options()).unwrap();
++    assert_eq!(db.count(b"staged").unwrap(), 0, "and never committed");
++    assert_eq!(db.count(b"kept").unwrap(), 1);
++    drop(db);
++    std::fs::remove_dir_all(&d).unwrap();
++}
++
++/// A `sync` may hand a live run of ordered ingest to its seal as it stands
++/// (`Options::adaptive_shape`). The write after it goes into a fresh table:
++/// what the sync covered is in the store once, before a reopen and after.
++#[test]
++fn a_write_behind_a_handed_run_adds_nothing_to_it() {
++    let d = common::scratch("write-behind-handed-run");
++    let o = || Options {
++        adaptive_shape: true,
++        ..common::machine_options()
++    };
++    let key = |i: u32| format!("k{i:06}").into_bytes();
++    let mut db = Db::create(&d, o()).unwrap();
++    let mut n = 0;
++    for round in 0..4 {
++        for _ in 0..200 {
++            db.append(&key(n), b"v");
++            n += 1;
++        }
++        db.commit().unwrap();
++        db.sync().unwrap();
++        for i in 0..n {
++            assert_eq!(db.count(&key(i)).unwrap(), 1, "round {round}: {i}");
++        }
++    }
++    db.close().unwrap();
++    let db = Db::open(&d, o()).unwrap();
++    for i in 0..n {
++        assert_eq!(db.count(&key(i)).unwrap(), 1, "reopened: {i}");
++    }
++    drop(db);
++    std::fs::remove_dir_all(&d).unwrap();
++}
+diff --git a/tests/power.rs b/tests/power.rs
+index c7e8471a..dd8f0bd1 100644
+--- a/tests/power.rs
++++ b/tests/power.rs
+@@ -3161,6 +3161,10 @@ fn a_refused_runs_table_of_single_writes_is_held_to_what_a_seal_takes() {
+             assert!(!h.put(&first, b"none").unwrap(), "{tag}: a handle's, asked");
+             assert!(!kept_by_nothing(db.commit(), &tag), "{tag}: of nothing");
+             assert_eq!(load.held_by(&h, &tag), load.made.len(), "{tag}");
++            // A seal closes the run first, and is refused as the run's close is.
++            let e = db.seal().expect_err("no room to close the run");
++            assert!(e.to_string().contains("space"), "{tag}: {e}");
++            assert_eq!(load.held_by(&h, &tag), load.made.len(), "{tag}: sealed");
+             full.store(false, SeqCst);
+             // The first call past the full disk: a conditional write, which
+             // closes the run and goes into the table made for the handles behind
+diff --git a/tests/share.rs b/tests/share.rs
+index ea537c84..46cc3519 100644
+--- a/tests/share.rs
++++ b/tests/share.rs
+@@ -4469,3 +4469,32 @@ fn writes_over_a_shared_tables_keys_count_toward_the_stretch_after_a_point_read(
+         }
+     }
+ }
++
++/// A conditional put asks for the shared table as a put does. A conditional
++/// delete asks for none, as a delete does not: a store that only deletes
++/// keeps the one writer's table.
++#[test]
++fn a_conditional_delete_asks_for_no_shared_table() {
++    let _w = Watchdog::arm("a conditional delete waited a minute");
++    for put in [false, true] {
++        let (d, mut db, mut model) = loaded(&format!("cond-delete-asks-{put}"), options());
++        db.flush().unwrap();
++        assert!(!db.sharing(), "premise: the one writer's table");
++        assert_eq!(db.share_counts(), [0, 0, 0], "premise");
++        let k = key(2);
++        let old = model.get(&k).cloned().expect("premise: a key loaded");
++        if put {
++            assert!(db.put_if(&k, Some(&old), b"new").unwrap());
++            model.insert(k.clone(), b"new".to_vec());
++        } else {
++            assert!(db.delete_if(&k, Some(&old)).unwrap());
++            model.remove(&k);
++        }
++        db.commit().unwrap();
++        assert_eq!(db.sharing(), put, "a put: {put}");
++        assert_eq!(db.share_counts(), [u64::from(put), 0, 0], "a put: {put}");
++        assert_eq!(values(&db, &k).len(), usize::from(put));
++        drop(db);
++        std::fs::remove_dir_all(&d).unwrap();
++    }
++}
