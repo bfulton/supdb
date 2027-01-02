@@ -158,18 +158,46 @@ fn every_kind_of_retired_file_whose_unlink_fails_is_removed_later() {
         db.close().unwrap();
         let _ = std::fs::remove_dir_all(&d);
     };
-    let words = ["wal-", "direct-", "pcs-", "par-", "ord-", "zpg-"];
+    let words = ["wal-", "direct-", "pcs-", "par-", "ord-"];
     // Each on a thread of the store's waits a second for its next try, so
-    // those are beside each other.
+    // those are beside each other. A form file is retired there under its
+    // dead name: the temp name of a build a merge cancelled is no retired
+    // file, and its unlink is counted by nobody.
     std::thread::scope(|s| {
         let case = &case;
-        for word in words {
+        for word in words.into_iter().chain(["zpg-dead-"]) {
             s.spawn(move || case(true, word));
         }
     });
-    for word in words {
+    for word in words.into_iter().chain(["zpg-"]) {
         case(false, word);
     }
+}
+
+/// A form file retired under its dead name and not unlinked yet when a
+/// settle of the forms sweeps the directory: the unlink that fails there is
+/// counted and owed as at the idle tick.
+#[test]
+fn a_settles_sweep_counts_the_unlink_of_a_retired_form_file() {
+    let d = scratch("settled");
+    let mut model = BTreeMap::new();
+    let mut db = Db::create(&d, opts(false)).unwrap();
+    write(&mut db, &mut model, 0);
+    db.with_maint(|m| {
+        let dead = d.join(zfile::zpg_dead_name(7));
+        std::fs::write(&dead, b"x").unwrap();
+        m.spares.push(dead.clone());
+        fail(&d, "zpg-dead-", 1);
+        m.z_sweep_settled().unwrap();
+        let owed: Vec<&PathBuf> = m.unlinks_owed.iter().map(|o| &o.path).collect();
+        assert_eq!(owed, [&dead]);
+        assert!(m.spares.is_empty(), "left to the tick as well");
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(db.stats().unlinks_failed, 1);
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// What is owed is tried in the order it was retired, so many a turn, at

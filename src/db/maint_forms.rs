@@ -665,6 +665,10 @@ impl Maint {
             self.z_collect(b);
             drop(op);
         }
+        // A retired form file's dead name goes the one way a retired file
+        // does, its failure counted and owed (`unlink_retired`): the sweep
+        // below drops one.
+        self.sweep_spares();
         let names: Vec<String> = {
             let _op = self.op();
             self.segs().iter().map(|s| s.name.clone()).collect()
