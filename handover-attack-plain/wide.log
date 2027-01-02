@@ -1,0 +1,42 @@
+
+running 1 test
+test a_wide ...   life 0: Unlogged/Batch held true pof true seal 4096 hold 67108864 direct false puts false spare true piece 16384 Inline inline 256 l0 4 part Some(67108864) shared 0/0 zpages Auto keys AtOpen cache false/0 ahead 262144 syncs 0 Normal Adaptive block 65536 sums true par true compact true sync_ahead 1 one true sealed 0
+    kind 4 after 126 for 55
+    step 33: commit of 27: Refused a key of 65536 bytes is longer than the 65535 a store holds: nothing staged with it was committed; again None
+    step 54: commit of 45: Refused a key of 65536 bytes is longer than the 65535 a store holds: nothing staged with it was committed; again None
+    step 55: sync of 45: Refused a key of 65536 bytes is longer than the 65535 a store holds: nothing staged with it was committed; again None
+    step 65: commit of 52: Refused a key of 65536 bytes is longer than the 65535 a store holds: nothing staged with it was committed; again None
+    step 67: commit of 53: Refused a key of 65536 bytes is longer than the 65535 a store holds: nothing staged with it was committed; again None
+    step 69: commit of 54: Refused a key of 65536 bytes is longer than the 65535 a store holds: nothing staged with it was committed; again None
+    step 79: commit of 62: Refused a key of 65536 bytes is longer than the 65535 a store holds: nothing staged with it was committed; again None
+    step 82: commit of 63: Refused a key of 65536 bytes is longer than the 65535 a store holds: nothing staged with it was committed; again None
+    drop at 64
+    the files as they lie
+  life 1: EveryN(1000)/Batch held true pof true seal 33554432 hold 67108864 direct true puts true spare true piece 1048576 Background(0) inline 256 l0 4 part Some(67108864) shared 0/0 zpages Auto keys AtOpen cache true/16384 ahead 4096 syncs 0 Normal Random block 0 sums false par true compact true sync_ahead 8388608 one true sealed 0
+    found 64 of 64 (at least 64)
+    kind 3 after 6 for 60
+    step 0: commit of 64: Refused a key of 65536 bytes is longer than the 65535 a store holds: nothing staged with it was committed; again None
+    step 2: flush of 65: Kept the store refuses every commit, sync, flush and settle until it is reopened: a seal failed to make its segments durable: seal finish: writing /tmp/attack/plain/tmp/wide/supdb-next-widex-101002660.2660-20347/store.one: No space left on device (os error 28); again Some(Kept)
+    close at 66: Some("the store refuses every commit, sync, flush and settle until it is reopened: a seal failed to make its segments durable: seal finish: writing /tmp/attack/plain/tmp/wide/supdb-next-widex-101002660.2660-20347/store.one: No space left on device (os error 28)")
+    power cut TearSlot(13527634979210497483), durable 65
+  life 2: EveryN(3)/Batch held true pof true seal 1048576 hold 67108864 direct true puts true spare true piece 1048576 Background(1) inline 4096 l0 64 part Some(67108864) shared 0/0 zpages Auto keys AtOpen cache true/0 ahead 0 syncs 0 Normal Adaptive block 65536 sums false par true compact true sync_ahead 0 one true sealed 0
+    found 65 of 66 (at least 65)
+    kind 0 after 79 for 2
+    step 12: commit of 76: Refused a key of 65536 bytes is longer than the 65535 a store holds: nothing staged with it was committed; again None
+    step 24: flush of 88: Kept the store refuses every commit, sync, flush and settle until it is reopened: a seal failed to make its segments durable: seal finish: writing /tmp/attack/plain/tmp/wide/supdb-next-widex-101002660.2660-20347/store.one: No space left on device (os error 28); again Some(Kept)
+    drop at 88
+FAILED seed 101002660: life 2: a handle under Dirty past the end reads another store; off ["k0022: 1 for 1", "k0025: 2 for 1"]; more ["k0002", "z00001310"]
+1 seeds failed, up to seed 101003724, in 602.026580471s
+
+thread 'a_wide' (20348) panicked at tests/zz_widex.rs:874:5:
+assertion failed: bad.is_empty()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    a_wide
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 602.03s
+

@@ -1,0 +1,20 @@
+
+running 1 test
+test rv_scan_as_it_comes ... RV comes: the scan gave [(2, "old"), (3, "old"), (4, "old"), (5, "old"), (6, "old"), (7, "old"), (8, "new"), (9, "old")]
+RV comes: a cursor after it [(2, "old"), (3, "old"), (4, "old"), (5, "old"), (6, "old"), (7, "new"), (8, "new"), (9, "old")]
+RV comes: a cursor made before it gives the put of NEW as (8, "NEW")
+
+thread 'rv_scan_as_it_comes' (3488) panicked at tests/rv_stress.rs:1497:5:
+assertion `left == right` failed: a scan reads each key as it comes to it
+  left: ("old", "new")
+ right: ("new", "new")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    rv_scan_as_it_comes
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.05s
+

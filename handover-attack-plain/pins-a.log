@@ -1,0 +1,15 @@
+
+running 1 test
+test a_walk_goes_on_past_what_the_writer_replaces ... 
+thread 'a_walk_goes_on_past_what_the_writer_replaces' (18466) panicked at tests/zz_pins.rs:508:40:
+called `Result::unwrap()` on an `Err` value: Error { kind: Kept, words: "the store refuses every commit, sync, flush and settle until it is reopened: a seal failed to make its segments durable: segment pcs-00056599-0000000018242894-00000708-00000960.sup: mapping /tmp/attack/plain/tmp/pins-a/supdb-next-zz-walk-plain.30-18462/ord-00056599-0000000018242894.oidx: Cannot allocate memory (os error 12); a process of many mappings meets this at `vm.max_map_count`, whatever memory is free, and `/proc/PID/maps` has a line for each it holds: raise the limit, or make fewer and larger segments with `Options::partition_bytes`" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    a_walk_goes_on_past_what_the_writer_replaces
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 276.66s
+
