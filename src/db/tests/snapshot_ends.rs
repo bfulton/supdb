@@ -1918,6 +1918,40 @@ fn a_quiet_sweep_beside_a_snapshots_looks_leaves_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// What a handle kept goes at its drop and waits for no later sweep, since
+/// the store's thread, gone quiet over a snapshot's pin, makes none: with
+/// nothing else on the handle, in the operation of a cursor given to
+/// `std::mem::forget`, which nobody ends, and where the snapshot was released
+/// beside that cursor.
+#[test]
+fn a_dropped_handle_leaves_nothing_whatever_it_forgot() {
+    for (forgets, releases) in [(false, false), (true, false), (true, true)] {
+        let what = format!("a cursor forgotten: {forgets}, released beside it: {releases}");
+        let (dir, mut db) = fixture("snapshot-ends-forgotten", inline());
+        let sh = db.shared.clone();
+        fill(&mut db, 1);
+        let r = db.reader().unwrap();
+        r.snapshot();
+        if forgets {
+            std::mem::forget(r.cursor(b"", usize::MAX));
+        }
+        fill(&mut db, 2);
+        if releases {
+            r.release();
+        }
+        assert!(waits(&sh)[0] > 0, "{what}: premise: its state waits");
+        // A look at the allocator, owed until nothing holds what was given up.
+        sh.owe_trim(1);
+        drop(r);
+        let left = sh.quiet_lists().map(|l| l.len_quiet());
+        assert_eq!(left, [0; 5], "{what}");
+        let look = [&sh.trim_owed, &sh.trim_asked].map(|n| n.load(AtomicOrdering::Relaxed));
+        assert_eq!(look[0], look[1], "{what}: the look it owed is asked for");
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// A release that finds the list in a census's hands leaves nothing behind:
 /// the census makes the sweep the release could not, which in a store at rest
 /// is the last there is.

@@ -2458,7 +2458,7 @@ pub(super) fn move_and_sweep(rd: &Readers, s: &Slot, to: (u64, u64), lists: &[&d
 
 /// Each list with anything in it swept, its length read sequentially
 /// consistent after its caller's store of a pin.
-fn sweep_waiting(rd: &Readers, lists: &[&dyn QuietList]) {
+pub(super) fn sweep_waiting(rd: &Readers, lists: &[&dyn QuietList]) {
     for l in lists {
         if l.len_quiet() > 0 {
             l.sweep_past(rd);

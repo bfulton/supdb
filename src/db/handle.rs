@@ -2653,6 +2653,14 @@ impl Drop for Reader {
                 .snapshot
                 .store(false, AtomicOrdering::SeqCst);
             self.shared.readers.release(slot);
+            // A handle whose cursor was given to `std::mem::forget` is in
+            // that cursor's operation to its drop, where `release` leaves
+            // the sweep of what the snapshot held to the operation's end:
+            // made here, behind the slot, as a release makes it.
+            if self.depth.get() > 0 {
+                sweep_waiting(&self.shared.readers, &self.shared.quiet_lists());
+                self.shared.trim_swept();
+            }
         }
         if let Some(slot) = self.look_slot.get() {
             self.shared.readers.release(slot);
