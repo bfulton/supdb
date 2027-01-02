@@ -1,0 +1,160 @@
+[New LWP 30735]
+[New LWP 30734]
+[New LWP 30733]
+[New LWP 30666]
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
+syscall () at ../sysdeps/unix/sysv/linux/x86_64/syscall.S:38
+
+warning: 38	../sysdeps/unix/sysv/linux/x86_64/syscall.S: No such file or directory
+warning: Missing auto-load script at offset 0 in section .debug_gdb_scripts
+of file /tmp/stall.power.
+Use `info auto-load python-scripts [REGEXP]' to list them.
+
+Thread 5 (Thread 0x7f2b17bff6c0 (LWP 30666) "a_failed_sync_o"):
+#0  syscall () at ../sysdeps/unix/sysv/linux/x86_64/syscall.S:38
+#1  0x00005604c86699f6 in std::sys::sync::futex::unix::futex_wait () at library/std/src/sys/sync/futex/unix.rs:63
+#2  std::sys::sync::thread_parking::futex::Parker::park () at library/std/src/sys/sync/thread_parking/futex.rs:55
+#3  std::thread::thread::Thread::park () at library/std/src/thread/thread.rs:153
+#4  0x00005604c81b4eb9 in std::sync::mpmc::context::Context::wait_until () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sync/mpmc/context.rs:143
+#5  std::sync::mpmc::list::{impl#3}::recv::{closure#1}<core::result::Result<(supdb::db::vault::File, core::option::Option<supdb::db::OrdAhead>, alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::option::Option<(supdb::db::segment::BlockedBloom, supdb::db::segment_writer::Tombs)>), core::io::error::Error>> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sync/mpmc/list.rs:453
+#6  0x00005604c81b6c67 in std::sync::mpmc::context::{impl#0}::with::{closure#0}<std::sync::mpmc::list::{impl#3}::recv::{closure_env#1}<core::result::Result<(), core::io::error::Error>>, ()> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sync/mpmc/context.rs:49
+#7  std::sync::mpmc::context::{impl#0}::with::{closure#1}<std::sync::mpmc::list::{impl#3}::recv::{closure_env#1}<core::result::Result<(), core::io::error::Error>>, ()> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sync/mpmc/context.rs:57
+#8  std::thread::local::LocalKey::try_with<core::cell::Cell<core::option::Option<std::sync::mpmc::context::Context>>, std::sync::mpmc::context::{impl#0}::with::{closure_env#1}<std::sync::mpmc::list::{impl#3}::recv::{closure_env#1}<core::result::Result<(), core::io::error::Error>>, ()>, ()> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/thread/local.rs:463
+#9  std::sync::mpmc::context::Context::with<std::sync::mpmc::list::{impl#3}::recv::{closure_env#1}<core::result::Result<(), core::io::error::Error>>, ()> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sync/mpmc/context.rs:53
+#10 std::sync::mpmc::list::Channel::recv<core::result::Result<(), core::io::error::Error>> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sync/mpmc/list.rs:442
+#11 0x00005604c85f9e2b in std::sync::mpmc::Receiver::recv<core::result::Result<(), core::io::error::Error>> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sync/mpmc/mod.rs:1025
+#12 std::sync::mpsc::Receiver::recv<core::result::Result<(), core::io::error::Error>> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sync/mpsc.rs:890
+#13 supdb::db::db_seams::{impl#4}::maint_asked::{closure#1} () at src/db/db_seams.rs:1378
+#14 supdb::db::handle::Reader::unlent<core::result::Result<core::result::Result<(), core::io::error::Error>, std::sync::mpsc::RecvError>, supdb::db::db_seams::{impl#4}::maint_asked::{closure_env#1}> () at src/db/reader_get.rs:3716
+#15 0x00005604c83cb6eb in supdb::db::handle::Db::maint_asked () at src/db/db_seams.rs:1376
+#16 0x00005604c83cc051 in supdb::db::handle::Db::maint_request () at src/db/db_seams.rs:1389
+#17 0x00005604c83b317f in supdb::db::handle::Db::seals_land () at src/db/write.rs:3645
+#18 supdb::db::handle::Db::leave_direct () at src/db/write.rs:2111
+#19 0x00005604c83c2e16 in supdb::db::handle::Db::delete () at src/db/write.rs:2344
+#20 0x00005604c7e629b8 in power::write () at tests/power.rs:819
+#21 0x00005604c7e4d91b in power::faulted_history () at tests/power.rs:2095
+#22 power::every_failed_as () at tests/power.rs:2513
+#23 0x00005604c7f3fc93 in power::every_failed_beside () at tests/power.rs:2427
+#24 power::every_failed_loose () at tests/power.rs:2409
+#25 power::a_failed_sync_of_a_run_is_kept_and_the_store_reopens_to_what_returned () at tests/power.rs:7223
+#26 power::a_failed_sync_of_a_run_is_kept_and_the_store_reopens_to_what_returned::{closure#0} () at tests/power.rs:7221
+#27 core::ops::function::FnOnce::call_once<power::a_failed_sync_of_a_run_is_kept_and_the_store_reopens_to_what_returned::{closure_env#0}, ()> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/ops/function.rs:250
+#28 0x00005604c80ed78b in core::ops::function::FnOnce::call_once<fn() -> core::result::Result<(), alloc::string::String>, ()> () at library/core/src/ops/function.rs:250
+#29 test::__rust_begin_short_backtrace<core::result::Result<(), alloc::string::String>, fn() -> core::result::Result<(), alloc::string::String>> () at library/test/src/lib.rs:701
+#30 0x00005604c80fa965 in test::run_test_in_process::{closure#0} () at library/test/src/lib.rs:724
+#31 core::panic::unwind_safe::{impl#23}::call_once<core::result::Result<(), alloc::string::String>, test::run_test_in_process::{closure_env#0}> () at library/core/src/panic/unwind_safe.rs:275
+#32 std::panicking::catch_unwind::do_call<core::panic::unwind_safe::AssertUnwindSafe<test::run_test_in_process::{closure_env#0}>, core::result::Result<(), alloc::string::String>> () at library/std/src/panicking.rs:573
+#33 std::panicking::catch_unwind<core::result::Result<(), alloc::string::String>, core::panic::unwind_safe::AssertUnwindSafe<test::run_test_in_process::{closure_env#0}>> () at library/std/src/panicking.rs:541
+#34 std::panic::catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<test::run_test_in_process::{closure_env#0}>, core::result::Result<(), alloc::string::String>> () at library/std/src/panic.rs:359
+#35 test::run_test_in_process () at library/test/src/lib.rs:724
+#36 test::run_test::{closure#0} () at library/test/src/lib.rs:645
+#37 0x00005604c80f5354 in test::run_test::{closure#1} () at library/test/src/lib.rs:675
+#38 std::sys::backtrace::__rust_begin_short_backtrace<test::run_test::{closure_env#1}, ()> () at library/std/src/sys/backtrace.rs:166
+#39 0x00005604c80fd9f2 in std::thread::lifecycle::spawn_unchecked::{closure#1}::{closure#0}<test::run_test::{closure_env#1}, ()> () at library/std/src/thread/lifecycle.rs:70
+
+Thread 4 (Thread 0x7f2b178ee6c0 (LWP 30733) "supdb-maint"):
+#0  0x00007f2b17c98b41 in __futex_abstimed_wait_common64 (private=128, cancel=true, abstime=0x0, op=265, expected=30735, futex_word=0x7f2b169ff990) at ./nptl/futex-internal.c:57
+#1  __futex_abstimed_wait_common (cancel=true, private=128, abstime=0x0, clockid=0, expected=30735, futex_word=0x7f2b169ff990) at ./nptl/futex-internal.c:87
+#2  __GI___futex_abstimed_wait_cancelable64 (futex_word=futex_word@entry=0x7f2b169ff990, expected=30735, clockid=clockid@entry=0, abstime=abstime@entry=0x0, private=private@entry=128) at ./nptl/futex-internal.c:139
+#3  0x00007f2b17c9e573 in __pthread_clockjoin_ex (threadid=139823039903424, thread_return=0x0, clockid=0, abstime=0x0, block=<optimized out>) at ./nptl/pthread_join_common.c:102
+#4  0x00005604c827679c in supdb::bytes::ThreadHandle::join<core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>> () at src/bytes.rs:898
+#5  0x00005604c85f9242 in supdb::db::segment_work::thread_joined<core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>> () at src/db/segment_work.rs:1025
+#6  supdb::db::maint::{impl#0}::land_front_whole::{closure#0} () at src/db/maint.rs:2045
+#7  supdb::db::handle::Reader::unlent<core::result::Result<core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>, alloc::boxed::Box<(dyn core::any::Any + core::marker::Send), alloc::alloc::Global>>, supdb::db::maint::{impl#0}::land_front_whole::{closure_env#0}> () at src/db/reader_get.rs:3716
+#8  0x00005604c8235d13 in supdb::db::segment_work::Maint::land_front_whole () at src/db/maint.rs:2045
+#9  0x00005604c8244b2c in supdb::db::segment_work::Maint::join_seal () at src/db/maint.rs:1937
+#10 0x00005604c823e903 in supdb::db::segment_work::Maint::answer () at src/db/maint.rs:270
+#11 0x00005604c8240f55 in supdb::db::segment_work::Maint::do_job () at src/db/maint.rs:189
+#12 supdb::db::segment_work::Maint::handle () at src/db/maint.rs:170
+#13 0x00005604c823caee in supdb::db::segment_work::Maint::run () at src/db/maint.rs:65
+#14 0x00005604c821e29e in supdb::db::db_seams::{impl#4}::go_away::{closure#0}::{closure#0} () at src/db/db_seams.rs:867
+#15 core::ops::function::FnOnce::call_once<supdb::db::db_seams::{impl#4}::go_away::{closure#0}::{closure_env#0}, ()> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/ops/function.rs:250
+#16 core::panic::unwind_safe::{impl#23}::call_once<bool, supdb::db::db_seams::{impl#4}::go_away::{closure#0}::{closure_env#0}> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/panic/unwind_safe.rs:275
+#17 std::panicking::catch_unwind::do_call<core::panic::unwind_safe::AssertUnwindSafe<supdb::db::db_seams::{impl#4}::go_away::{closure#0}::{closure_env#0}>, bool> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/panicking.rs:573
+#18 std::panicking::catch_unwind<bool, core::panic::unwind_safe::AssertUnwindSafe<supdb::db::db_seams::{impl#4}::go_away::{closure#0}::{closure_env#0}>> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/panicking.rs:541
+#19 std::panic::catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<supdb::db::db_seams::{impl#4}::go_away::{closure#0}::{closure_env#0}>, bool> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/panic.rs:359
+#20 supdb::db::db_seams::{impl#4}::go_away::{closure#0} () at src/db/db_seams.rs:867
+#21 supdb::db::segment::spent<(), supdb::db::db_seams::{impl#4}::go_away::{closure_env#0}> () at src/db/segment.rs:868
+#22 0x00005604c8639048 in supdb::db::segment_work::LifeJob::run<(), supdb::db::db_seams::{impl#4}::go_away::{closure_env#0}> () at src/db/segment_work.rs:334
+#23 0x00005604c82756a9 in supdb::db::segment_work::{impl#7}::thread::{closure#0}<(), supdb::db::db_seams::{impl#4}::go_away::{closure_env#0}> () at src/db/segment_work.rs:433
+#24 core::panic::unwind_safe::{impl#23}::call_once<(), supdb::db::segment_work::{impl#7}::thread::{closure_env#0}<(), supdb::db::db_seams::{impl#4}::go_away::{closure_env#0}>> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/panic/unwind_safe.rs:275
+#25 std::panicking::catch_unwind::do_call<core::panic::unwind_safe::AssertUnwindSafe<supdb::db::segment_work::{impl#7}::thread::{closure_env#0}<(), supdb::db::db_seams::{impl#4}::go_away::{closure_env#0}>>, ()> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/panicking.rs:573
+#26 std::panicking::catch_unwind<(), core::panic::unwind_safe::AssertUnwindSafe<supdb::db::segment_work::{impl#7}::thread::{closure_env#0}<(), supdb::db::db_seams::{impl#4}::go_away::{closure_env#0}>>> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/panicking.rs:541
+#27 std::panic::catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<supdb::db::segment_work::{impl#7}::thread::{closure_env#0}<(), supdb::db::db_seams::{impl#4}::go_away::{closure_env#0}>>, ()> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/panic.rs:359
+#28 supdb::bytes::start_thread::{closure#0}<(), supdb::db::segment_work::{impl#7}::thread::{closure_env#0}<(), supdb::db::db_seams::{impl#4}::go_away::{closure_env#0}>> () at src/bytes.rs:935
+#29 core::ops::function::FnOnce::call_once<supdb::bytes::start_thread::{closure_env#0}<(), supdb::db::segment_work::{impl#7}::thread::{closure_env#0}<(), supdb::db::db_seams::{impl#4}::go_away::{closure_env#0}>>, ()> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/ops/function.rs:250
+#30 0x00005604c816248a in alloc::boxed::{impl#31}::call_once<(), (dyn core::ops::function::FnOnce<(), Output=()> + core::marker::Send), alloc::alloc::Global> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/alloc/src/boxed.rs:2395
+#31 0x00005604c826c873 in supdb::bytes::start_boxed::run () at src/bytes.rs:979
+#32 0x00007f2b17c9c874 in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:447
+#33 0x00007f2b17d29b0c in clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 3 (Thread 0x7f2b171ff6c0 (LWP 30734) "supdb-upkeep"):
+#0  syscall () at ../sysdeps/unix/sysv/linux/x86_64/syscall.S:38
+#1  0x00005604c867b877 in std::sys::sync::futex::unix::futex_wait () at library/std/src/sys/sync/futex/unix.rs:63
+#2  std::sys::sync::thread_parking::futex::Parker::park_timeout () at library/std/src/sys/sync/thread_parking/futex.rs:75
+#3  std::thread::thread::Thread::park_timeout () at library/std/src/thread/thread.rs:164
+#4  std::thread::functions::park_timeout () at library/std/src/thread/functions.rs:603
+#5  0x00005604c83d18db in supdb::db::handle::Reader::keep_upkeep () at src/db/upkeep.rs:1677
+#6  0x00005604c821e6f5 in supdb::db::upkeep::{impl#11}::start_upkeep::{closure#0} () at src/db/upkeep.rs:2038
+#7  supdb::db::segment::spent<(), supdb::db::upkeep::{impl#11}::start_upkeep::{closure_env#0}> () at src/db/segment.rs:868
+#8  0x00005604c86390fe in supdb::db::segment_work::LifeJob::run<(), supdb::db::upkeep::{impl#11}::start_upkeep::{closure_env#0}> () at src/db/segment_work.rs:334
+#9  0x00005604c82758f7 in supdb::db::segment_work::{impl#7}::thread::{closure#0}<(), supdb::db::upkeep::{impl#11}::start_upkeep::{closure_env#0}> () at src/db/segment_work.rs:433
+#10 core::panic::unwind_safe::{impl#23}::call_once<(), supdb::db::segment_work::{impl#7}::thread::{closure_env#0}<(), supdb::db::upkeep::{impl#11}::start_upkeep::{closure_env#0}>> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/panic/unwind_safe.rs:275
+#11 std::panicking::catch_unwind::do_call<core::panic::unwind_safe::AssertUnwindSafe<supdb::db::segment_work::{impl#7}::thread::{closure_env#0}<(), supdb::db::upkeep::{impl#11}::start_upkeep::{closure_env#0}>>, ()> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/panicking.rs:573
+#12 std::panicking::catch_unwind<(), core::panic::unwind_safe::AssertUnwindSafe<supdb::db::segment_work::{impl#7}::thread::{closure_env#0}<(), supdb::db::upkeep::{impl#11}::start_upkeep::{closure_env#0}>>> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/panicking.rs:541
+#13 std::panic::catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<supdb::db::segment_work::{impl#7}::thread::{closure_env#0}<(), supdb::db::upkeep::{impl#11}::start_upkeep::{closure_env#0}>>, ()> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/panic.rs:359
+#14 supdb::bytes::start_thread::{closure#0}<(), supdb::db::segment_work::{impl#7}::thread::{closure_env#0}<(), supdb::db::upkeep::{impl#11}::start_upkeep::{closure_env#0}>> () at src/bytes.rs:935
+#15 core::ops::function::FnOnce::call_once<supdb::bytes::start_thread::{closure_env#0}<(), supdb::db::segment_work::{impl#7}::thread::{closure_env#0}<(), supdb::db::upkeep::{impl#11}::start_upkeep::{closure_env#0}>>, ()> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/ops/function.rs:250
+#16 0x00005604c816248a in alloc::boxed::{impl#31}::call_once<(), (dyn core::ops::function::FnOnce<(), Output=()> + core::marker::Send), alloc::alloc::Global> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/alloc/src/boxed.rs:2395
+#17 0x00005604c826c873 in supdb::bytes::start_boxed::run () at src/bytes.rs:979
+#18 0x00007f2b17c9c874 in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:447
+#19 0x00007f2b17d29b0c in clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 2 (Thread 0x7f2b169ff6c0 (LWP 30735) "supdb-seal"):
+#0  syscall () at ../sysdeps/unix/sysv/linux/x86_64/syscall.S:38
+#1  0x00005604c867b877 in std::sys::sync::futex::unix::futex_wait () at library/std/src/sys/sync/futex/unix.rs:63
+#2  std::sys::sync::thread_parking::futex::Parker::park_timeout () at library/std/src/sys/sync/thread_parking/futex.rs:75
+#3  std::thread::thread::Thread::park_timeout () at library/std/src/thread/thread.rs:164
+#4  std::thread::functions::park_timeout () at library/std/src/thread/functions.rs:603
+#5  0x00005604c826837a in supdb::db::segment_work::seal_hold_wait () at src/db/segment_work.rs:563
+#6  supdb::db::segment_work::seal_readable () at src/db/segment_work.rs:640
+#7  0x00005604c862d4d6 in supdb::db::write::{impl#4}::close_run::{closure#6} () at src/db/write.rs:5076
+#8  supdb::db::write::{impl#4}::close_run::{closure#7} () at src/db/write.rs:5093
+#9  supdb::db::db_seams::{impl#4}::hand_seal::{closure#0}<supdb::db::write::{impl#4}::close_run::{closure_env#7}> () at src/db/db_seams.rs:1319
+#10 core::ops::function::FnOnce::call_once<supdb::db::db_seams::{impl#4}::hand_seal::{closure_env#0}<supdb::db::write::{impl#4}::close_run::{closure_env#7}>, ()> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/ops/function.rs:250
+#11 0x00005604c816227e in alloc::boxed::{impl#31}::call_once<(), (dyn core::ops::function::FnOnce<(), Output=core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>> + core::marker::Send), alloc::alloc::Global> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/alloc/src/boxed.rs:2395
+#12 0x00005604c8638b0f in supdb::db::segment::spent<core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>, alloc::boxed::Box<(dyn core::ops::function::FnOnce<(), Output=core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>> + core::marker::Send), alloc::alloc::Global>> () at src/db/segment.rs:868
+#13 supdb::db::segment_work::LifeJob::run<core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>, alloc::boxed::Box<(dyn core::ops::function::FnOnce<(), Output=core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>> + core::marker::Send), alloc::alloc::Global>> () at src/db/segment_work.rs:334
+#14 0x00005604c8273967 in supdb::db::segment_work::{impl#7}::thread::{closure#0}<core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>, alloc::boxed::Box<(dyn core::ops::function::FnOnce<(), Output=core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>> + core::marker::Send), alloc::alloc::Global>> () at src/db/segment_work.rs:433
+#15 core::panic::unwind_safe::{impl#23}::call_once<core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>, supdb::db::segment_work::{impl#7}::thread::{closure_env#0}<core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>, alloc::boxed::Box<(dyn core::ops::function::FnOnce<(), Output=core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>> + core::marker::Send), alloc::alloc::Global>>> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/panic/unwind_safe.rs:275
+#16 std::panicking::catch_unwind::do_call<core::panic::unwind_safe::AssertUnwindSafe<supdb::db::segment_work::{impl#7}::thread::{closure_env#0}<core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>, alloc::boxed::Box<(dyn core::ops::function::FnOnce<(), Output=core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>> + core::marker::Send), alloc::alloc::Global>>>, core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/panicking.rs:573
+#17 std::panicking::catch_unwind<core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>, core::panic::unwind_safe::AssertUnwindSafe<supdb::db::segment_work::{impl#7}::thread::{closure_env#0}<core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>, alloc::boxed::Box<(dyn core::ops::function::FnOnce<(), Output=core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>> + core::marker::Send), alloc::alloc::Global>>>> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/panicking.rs:541
+#18 std::panic::catch_unwind<core::panic::unwind_safe::AssertUnwindSafe<supdb::db::segment_work::{impl#7}::thread::{closure_env#0}<core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>, alloc::boxed::Box<(dyn core::ops::function::FnOnce<(), Output=core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>> + core::marker::Send), alloc::alloc::Global>>>, core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/panic.rs:359
+#19 supdb::bytes::start_thread::{closure#0}<core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>, supdb::db::segment_work::{impl#7}::thread::{closure_env#0}<core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>, alloc::boxed::Box<(dyn core::ops::function::FnOnce<(), Output=core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>> + core::marker::Send), alloc::alloc::Global>>> () at src/bytes.rs:935
+#20 core::ops::function::FnOnce::call_once<supdb::bytes::start_thread::{closure_env#0}<core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>, supdb::db::segment_work::{impl#7}::thread::{closure_env#0}<core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>, alloc::boxed::Box<(dyn core::ops::function::FnOnce<(), Output=core::result::Result<alloc::vec::Vec<alloc::string::String, alloc::alloc::Global>, core::io::error::Error>> + core::marker::Send), alloc::alloc::Global>>>, ()> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/core/src/ops/function.rs:250
+#21 0x00005604c816248a in alloc::boxed::{impl#31}::call_once<(), (dyn core::ops::function::FnOnce<(), Output=()> + core::marker::Send), alloc::alloc::Global> () at /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/alloc/src/boxed.rs:2395
+#22 0x00005604c826c873 in supdb::bytes::start_boxed::run () at src/bytes.rs:979
+#23 0x00007f2b17c9c874 in start_thread (arg=<optimized out>) at ./nptl/pthread_create.c:447
+#24 0x00007f2b17d29b0c in clone3 () at ../sysdeps/unix/sysv/linux/x86_64/clone3.S:78
+
+Thread 1 (Thread 0x7f2b17f2a2c0 (LWP 30663) "stall.power"):
+#0  syscall () at ../sysdeps/unix/sysv/linux/x86_64/syscall.S:38
+#1  0x00005604c86699f6 in std::sys::sync::futex::unix::futex_wait () at library/std/src/sys/sync/futex/unix.rs:63
+#2  std::sys::sync::thread_parking::futex::Parker::park () at library/std/src/sys/sync/thread_parking/futex.rs:55
+#3  std::thread::thread::Thread::park () at library/std/src/thread/thread.rs:153
+#4  0x00005604c80fb785 in std::sync::mpmc::context::Context::wait_until () at library/std/src/sync/mpmc/context.rs:143
+#5  std::sync::mpmc::list::{impl#3}::recv::{closure#1}<test::event::CompletedTest> () at library/std/src/sync/mpmc/list.rs:453
+#6  0x00005604c8106da5 in std::sync::mpmc::context::{impl#0}::with::{closure#0}<std::sync::mpmc::list::{impl#3}::recv::{closure_env#1}<test::event::CompletedTest>, ()> () at library/std/src/sync/mpmc/context.rs:49
+#7  std::sync::mpmc::context::{impl#0}::with::{closure#1}<std::sync::mpmc::list::{impl#3}::recv::{closure_env#1}<test::event::CompletedTest>, ()> () at library/std/src/sync/mpmc/context.rs:57
+#8  std::thread::local::LocalKey::try_with<core::cell::Cell<core::option::Option<std::sync::mpmc::context::Context>>, std::sync::mpmc::context::{impl#0}::with::{closure_env#1}<std::sync::mpmc::list::{impl#3}::recv::{closure_env#1}<test::event::CompletedTest>, ()>, ()> () at library/std/src/thread/local.rs:463
+#9  std::sync::mpmc::context::Context::with<std::sync::mpmc::list::{impl#3}::recv::{closure_env#1}<test::event::CompletedTest>, ()> () at library/std/src/sync/mpmc/context.rs:53
+#10 std::sync::mpmc::list::Channel::recv<test::event::CompletedTest> () at library/std/src/sync/mpmc/list.rs:442
+#11 0x00005604c8114dea in std::sync::mpmc::Receiver::recv<test::event::CompletedTest> () at library/std/src/sync/mpmc/mod.rs:1025
+#12 std::sync::mpsc::Receiver::recv<test::event::CompletedTest> () at library/std/src/sync/mpsc.rs:890
+#13 test::run_tests<test::console::run_tests_console::{closure_env#2}> () at library/test/src/lib.rs:464
+#14 test::console::run_tests_console () at library/test/src/console.rs:332
+#15 0x00005604c80feffa in test::test_main_inner () at library/test/src/lib.rs:152
+#16 0x00005604c80ffbf8 in test::test_main_env_args () at library/test/src/lib.rs:179
+#17 0x00005604c7e604c6 in power::main () at tests/power.rs:1
+[Inferior 1 (process 30663) detached]

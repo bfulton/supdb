@@ -1,0 +1,37 @@
+# The stall of power:a_failed_sync_of_a_run_is_kept_and_the_store_reopens_to_what_returned, machine 07
+
+Program: the power test built from the CLEAN 51910cecb9e8e461c527d03be09aa386990752c5 (--profile checked,
+--features cipher,testing; no switch compiled in: the binary holds no ZZ_MUT). No code was changed.
+
+nproc: 4
+uname -r: 6.18.44-fc-v5796
+Model name: Intel(R) Xeon(R) Processor @ 2.80GHz
+df -h /:
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda        252G   21G   49G  30% /
+
+## The capture (snap1, snap2, 20 s apart; run0.*)
+Mounted nobarrier. The process never used no processor for 30 s: it held at about a tenth of one core to the
+900 s mark, where the snapshots were taken all the same. It printed nothing after the harness's 60 s line, and
+no file of the store was written after the first second (snap*/store-files.txt). The user stacks of the two
+snapshots are whole in snap*/gdb.txt.
+
+## Step 3
+asis-1: still running at 90 s; newest file in the store written 0.8 s after the start; store: supdb-next-fail-run-always.0-32139 ; last line: test a_failed_sync_of_a_run_is_kept_and_the_store_reopens_to_what_returned has been running for over 60 seconds; main test stack:       1 join_seal       1 leave_direct       1 seal_hold_wait       1 seals_land 
+asis-2: still running at 90 s; newest file in the store written 0.7 s after the start; store: supdb-next-fail-run-always.0-32433 ; last line: test a_failed_sync_of_a_run_is_kept_and_the_store_reopens_to_what_returned has been running for over 60 seconds; main test stack:       1 join_seal       1 leave_direct       1 seal_hold_wait       1 seals_land 
+asis-3: still running at 90 s; newest file in the store written 1.1 s after the start; store: supdb-next-fail-run-always.0-32725 ; last line: test a_failed_sync_of_a_run_is_kept_and_the_store_reopens_to_what_returned has been running for over 60 seconds; main test stack:       1 join_seal       1 leave_direct       1 seal_hold_wait       1 seals_land 
+before: /dev/vda / ext4 rw,relatime,discard,nobarrier,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534 0 0
+after: /dev/vda / ext4 rw,relatime,discard,no_prefetch_block_bitmaps,resv_strict,resuid=65534,resgid=65534 0 0
+barrier-1: still running at 90 s; newest file in the store written 1.1 s after the start; store: supdb-next-fail-run-always.0-607 ; last line: test a_failed_sync_of_a_run_is_kept_and_the_store_reopens_to_what_returned has been running for over 60 seconds; main test stack:       1 join_seal       1 leave_direct       1 seal_hold_wait       1 seals_land 
+barrier-2: still running at 90 s; newest file in the store written 0.4 s after the start; store: supdb-next-fail-run-always.0-898 ; last line: test a_failed_sync_of_a_run_is_kept_and_the_store_reopens_to_what_returned has been running for over 60 seconds; main test stack:       1 join_seal       1 leave_direct       1 seal_hold_wait       1 seals_land 
+barrier-3: still running at 90 s; newest file in the store written 0.6 s after the start; store: supdb-next-fail-run-always.0-1191 ; last line: test a_failed_sync_of_a_run_is_kept_and_the_store_reopens_to_what_returned has been running for over 60 seconds; main test stack:       1 join_seal       1 leave_direct       1 seal_hold_wait       1 seals_land 
+DONE
+(The root was left mounted with barriers.)
+
+## A reading of the stacks, not established by a further test
+The test's thread is in delete -> leave_direct -> seals_land (src/db/write.rs:2111) -> maint_asked; supdb-maint is
+in join_seal -> land_front_whole, joining the seal's thread; supdb-seal is in seal_hold_wait from seal_readable, a
+hold (SEAL_HOLD_DURABLE) that the test sets (held_seal, tests/power.rs:1022 and :2118 with loose) and lifts
+only at a later step of the same thread (land_held). So the writer waits for a seal the test holds and only the
+writer's thread would release. The tenth of a core is that hold's poll (park_timeout). By this reading a
+program with no hold would not stall here, and the test would stall on any machine; neither was checked.

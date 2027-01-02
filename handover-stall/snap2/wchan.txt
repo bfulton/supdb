@@ -1,0 +1,10 @@
+== 30663 stall.power wchan
+__futex_wait
+== 30666 a_failed_sync_o wchan
+__futex_wait
+== 30733 supdb-maint wchan
+__futex_wait
+== 30734 supdb-upkeep wchan
+__futex_wait
+== 30735 supdb-seal wchan
+__futex_wait
