@@ -1,0 +1,334 @@
+diff --git a/src/db/tests/shared_table.rs b/src/db/tests/shared_table.rs
+index b82e9f04..d04d70b5 100644
+--- a/src/db/tests/shared_table.rs
++++ b/src/db/tests/shared_table.rs
+@@ -5296,3 +5296,72 @@ fn by_the_older_names_the_writer_batches_until_a_handle_writes() {
+     drop(db);
+     std::fs::remove_dir_all(&d).unwrap();
+ }
++
++/// Under a failure the store keeps, a run that has come to a seal's size is
++/// held from no write: every call answers the failure there, and no close is
++/// asked of the device ahead of a write.
++#[test]
++fn a_kept_failure_holds_no_run_from_its_writes() {
++    const SEAL: usize = 64 << 10;
++    let dir = crate::scratch::path("kept-holds-no-run");
++    let _ = std::fs::remove_dir_all(&dir);
++    let mut db = crate::db::Db::create(
++        &dir,
++        crate::Options {
++            atomicity: crate::Atomicity::Write,
++            sync: crate::SyncPolicy::Unlogged,
++            seal_bytes: SEAL,
++            ..Default::default()
++        },
++    )
++    .unwrap();
++    let mut n = 0u32;
++    while db.live_table_bytes() < SEAL {
++        db.put(format!("k{n:08}").as_bytes(), &[7; 100]);
++        n += 1;
++    }
++    assert!(!db.table_handed(), "premise: held by nothing yet");
++    {
++        let _op = db.op();
++        assert!(db.run_waits(), "premise: a run");
++        db.keep_lost(std::io::Error::other("a barrier"));
++        db.hold_run_writes();
++    }
++    assert!(!db.table_handed(), "held for a close nobody may ask");
++    drop(db);
++    std::fs::remove_dir_all(&dir).unwrap();
++}
++
++/// A run whose close the device refused is closed by the write that ends it
++/// once the store keeps a failure: the refusal stands for no try there, since
++/// the close asks the device for nothing, and is made.
++#[test]
++fn a_kept_failure_lets_a_write_end_a_run_refused_its_close() {
++    let dir = crate::scratch::path("kept-refused-close");
++    let _ = std::fs::remove_dir_all(&dir);
++    let mut db = crate::db::Db::create(
++        &dir,
++        crate::Options {
++            sync: crate::SyncPolicy::Explicit,
++            ..Default::default()
++        },
++    )
++    .unwrap();
++    db.append(b"a", b"1");
++    db.append(b"b", b"2");
++    db.commit().unwrap();
++    assert!(db.direct.is_some(), "premise: a run");
++    db.fail_next_run_write();
++    db.delete(b"a");
++    assert!(db.direct.is_some(), "premise: the close refused");
++    assert_eq!(db.count(b"a").unwrap(), 1, "premise: not taken");
++    let e = std::io::Error::other("a seal's fsync");
++    db.shared.wedge(crate::db::KEPT_SEAL, &e);
++    db.put_if(b"c", None, b"3").expect_err("the kept failure");
++    assert!(db.lost.is_some(), "premise: kept");
++    db.delete(b"b");
++    assert!(db.direct.is_none(), "the close is made");
++    db.commit().expect_err("the kept failure");
++    drop(db);
++    std::fs::remove_dir_all(&dir).unwrap();
++}
+diff --git a/tests/power.rs b/tests/power.rs
+index c7e8471a..73b69845 100644
+--- a/tests/power.rs
++++ b/tests/power.rs
+@@ -16431,3 +16431,144 @@ fn a_held_run_its_device_refuses_beside_handles_reopens_to_one_moment_of_them_al
+     let all = [met.pieces, met.beside, met.failures, met.kept, met.short];
+     assert!(!all.contains(&0), "premise: {met:?}");
+ }
++
++/// A commit that answers for a write the store did not take, over a run that is
++/// to be closed, asks nothing of the device: the close is the next write's to
++/// try, or the next commit's, and a handle that waits for a table waits with
++/// them.
++#[test]
++fn a_commit_that_answers_a_refusal_tries_no_close() {
++    for waits in [false, true] {
++        let tag = format!("a refusal answered over a run to close, a handle waits: {waits}");
++        let d = scratch("full-answer-asks");
++        let s = cutfs::watch(&[&d]);
++        let (mut db, _load, _full) = run_to_close(&d, &s, &tag);
++        let h = db.reader().unwrap();
++        if waits {
++            assert!(!h.put(b"zz", b"1").unwrap(), "{tag}: premise: refused");
++        }
++        let failed = s.faults();
++        db.delete(&Load::key(0, 0));
++        assert!(s.faults() > failed, "{tag}: premise: the write tries");
++        let (failed, asked) = (s.faults(), s.steps());
++        let e = db.commit().expect_err("the delete's refusal");
++        assert!(e.to_string().contains(NOT_TAKEN), "{tag}: {e}");
++        assert_eq!(s.faults(), failed, "{tag}: the commit tries");
++        assert_eq!(s.steps(), asked, "{tag}: the commit asks the device");
++        assert!(db.table_handed(), "{tag}: the run waits");
++        drop((h, db));
++        drop(s);
++        let _ = std::fs::remove_dir_all(&d);
++    }
++}
++
++/// A run that has come to a seal's size by a commit that answers for a write the
++/// store did not take is held for the next write or commit to close: the commit
++/// that answers asks nothing of the device.
++#[test]
++fn a_commit_that_answers_a_refusal_holds_a_due_run_and_asks_nothing() {
++    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
++    const SEAL: usize = 256 << 10;
++    let tag = "a run due behind a refusal";
++    let d = scratch("full-answer-holds");
++    let s = cutfs::watch(&[&d]);
++    let mut opts = Options {
++        sync: SyncPolicy::Unlogged,
++        atomicity: supdb::Atomicity::Write,
++        direct_puts: true,
++        seal_bytes: SEAL,
++        ..common::options()
++    };
++    opts.segment.write_piece = 4 << 10;
++    let mut db = Db::create(&d, opts).unwrap();
++    let mut load = Load::of(1_000);
++    let full = std::sync::Arc::new(AtomicBool::new(false));
++    full_while(&s, &full, false);
++    assert!(single_writes(&mut load, &mut db, None, tag), "{tag}");
++    let mut n = 0u32;
++    while db.live_table_bytes() < SEAL {
++        db.put(format!("z{n:08}").as_bytes(), &val(n as usize));
++        n += 1;
++    }
++    db.run_pieces_written();
++    assert!(db.run_attends().is_some(), "{tag}: premise: a run");
++    assert!(!db.table_handed(), "{tag}: premise: not yet held");
++    db.append(&vec![b'k'; supdb::MAX_KEY_LEN + 1], b"v");
++    full.store(true, SeqCst);
++    let (failed, asked) = (s.faults(), s.steps());
++    let e = db.commit().expect_err("the write too long");
++    assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{tag}: {e}");
++    assert!(db.table_handed(), "{tag}: the run is held");
++    assert_eq!(s.faults(), failed, "{tag}: the commit tries the close");
++    assert_eq!(s.steps(), asked, "{tag}: the commit asks the device");
++    full.store(false, SeqCst);
++    db.commit()
++        .unwrap_or_else(|e| panic!("{tag}: nothing waits: {e}"));
++    drop(db);
++    drop(s);
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// Where the store commits batches, a run that the seal at its size was refused
++/// the close of is held from no write: the writes of the next batch are staged
++/// and read as any are, and the commit behind them answers the device.
++#[test]
++fn a_batch_behind_a_seal_refused_its_run_is_staged_and_read() {
++    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
++    const SEAL: usize = 64 << 10;
++    let tag = "a batch behind a close refused";
++    let d = scratch("full-batch-close");
++    let s = cutfs::watch(&[&d]);
++    let opts = Options {
++        sync: SyncPolicy::Unlogged,
++        seal_bytes: SEAL,
++        ..common::options()
++    };
++    let mut db = Db::create(&d, opts).unwrap();
++    let full = std::sync::Arc::new(AtomicBool::new(false));
++    full_while(&s, &full, false);
++    let mut n = 0u32;
++    let mut batch = |db: &mut Db| {
++        let first = format!("k{n:08}");
++        for _ in 0..100 {
++            db.append(format!("k{n:08}").as_bytes(), &val(n as usize));
++            n += 1;
++        }
++        first
++    };
++    batch(&mut db);
++    db.commit().unwrap();
++    let one = db.live_table_bytes();
++    while db.live_table_bytes() < SEAL - one {
++        batch(&mut db);
++        db.commit().unwrap();
++    }
++    batch(&mut db);
++    assert!(db.live_table_bytes() >= SEAL, "{tag}: premise: due");
++    full.store(true, SeqCst);
++    let failed = s.faults();
++    db.commit()
++        .unwrap_or_else(|e| panic!("{tag}: the batch is committed: {e}"));
++    assert!(s.faults() > failed, "{tag}: premise: the close refused");
++    assert!(
++        db.run_attends().is_some(),
++        "{tag}: premise: the run is open"
++    );
++    let first = batch(&mut db);
++    assert_eq!(
++        db.count(first.as_bytes()).unwrap(),
++        1,
++        "{tag}: a write of the next batch"
++    );
++    let e = db.commit().expect_err("what the seal met");
++    assert_eq!(e.kind(), supdb::ErrorKind::Io, "{tag}: {e}");
++    assert!(!e.to_string().contains(NOT_TAKEN), "{tag}: {e}");
++    full.store(false, SeqCst);
++    let first = batch(&mut db);
++    db.commit()
++        .unwrap_or_else(|e| panic!("{tag}: with room again: {e}"));
++    assert_eq!(db.count(first.as_bytes()).unwrap(), 1, "{tag}");
++    drop(db);
++    drop(s);
++    let _ = std::fs::remove_dir_all(&d);
++}
+diff --git a/tests/share.rs b/tests/share.rs
+index ea537c84..9e4eab6a 100644
+--- a/tests/share.rs
++++ b/tests/share.rs
+@@ -4469,3 +4469,103 @@ fn writes_over_a_shared_tables_keys_count_toward_the_stretch_after_a_point_read(
+         }
+     }
+ }
++
++/// A write that ends a run of ordered ingest behind another write refused, where
++/// the device has refused the run nothing, is staged as any write behind a
++/// refusal is: the writer reads it until the commit drops the batch.
++#[test]
++fn a_write_behind_a_refused_one_ends_a_run_and_is_read() {
++    let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
++    let d = common::scratch("refused-ends-run");
++    let mut db = Db::create(&d, Options::default()).unwrap();
++    db.append(&key(0), b"a");
++    db.append(&key(1), b"b");
++    db.commit().unwrap();
++    assert!(db.run_attends().is_some(), "premise: a run");
++    db.append(&long, b"v");
++    db.delete(&key(0));
++    assert!(values(&db, &key(0)).is_empty(), "the writer's own delete");
++    let e = db.commit().expect_err("the write too long");
++    assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
++    assert_eq!(values(&db, &key(0)), [b"a".to_vec()], "dropped");
++    drop(db);
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// A commit that answers a failure holds the live table to a seal's size though
++/// its look at the handles was refused the table one of them waits for.
++#[test]
++fn a_look_refused_behind_a_failure_leaves_the_table_its_seal() {
++    const SEAL: usize = 64 << 10;
++    let d = common::scratch("look-refused-seals");
++    let opts = Options {
++        atomicity: Atomicity::Write,
++        sync: SyncPolicy::Unlogged,
++        direct_ingest: false,
++        seal_bytes: SEAL,
++        compact: false,
++        ..Options::default()
++    };
++    let mut db = Db::create(&d, opts).unwrap();
++    let mut n = 0u32;
++    let mut batch = |db: &mut Db| {
++        for _ in 0..100 {
++            let k = format!("{:08x}", n.wrapping_mul(0x9e37_79b1));
++            db.append(k.as_bytes(), &[7; 100]);
++            n += 1;
++        }
++    };
++    batch(&mut db);
++    db.commit().unwrap();
++    let one = db.live_table_bytes();
++    while db.live_table_bytes() < SEAL - one {
++        batch(&mut db);
++        db.commit().unwrap();
++    }
++    let r = db.reader().unwrap();
++    assert!(!r.put(b"a handle's", b"1").unwrap(), "premise: it waits");
++    db.put_segment_work_err("a merge's");
++    batch(&mut db);
++    batch(&mut db);
++    assert!(db.live_table_bytes() >= SEAL, "premise: due");
++    db.refuse_blocks(BlockSite::Any, 0, 1);
++    let e = db.commit().expect_err("what waits").to_string();
++    assert!(e.contains("a merge's"), "{e}");
++    assert_eq!(db.blocks_refused(), 1, "premise: the look refused");
++    assert!(db.live_table_bytes() < SEAL, "sealed all the same");
++    drop((r, db));
++    let _ = std::fs::remove_dir_all(&d);
++}
++
++/// A handle refused for a full table is given room by the writer's next commit,
++/// one that answers a write the store did not take among them, in a store whose
++/// every table is shared as in one that shares on demand.
++#[test]
++fn a_commit_that_answers_a_refusal_makes_room_in_a_shared_writers_table() {
++    let long = vec![b'k'; supdb::MAX_KEY_LEN + 1];
++    let d = common::scratch("shared-refused-room");
++    let opts = Options {
++        atomicity: Atomicity::Write,
++        shared_writers: true,
++        sync: SyncPolicy::Unlogged,
++        scan_block_cache: false,
++        direct_ingest: false,
++        upkeep: supdb::db::Upkeep::Inline,
++        seal_bytes: 64 << 10,
++        compact: false,
++        ..Options::default()
++    };
++    let mut db = Db::create(&d, opts).unwrap();
++    let r = db.reader().unwrap();
++    let mut n = 0;
++    while r.put(&key(n), &[7; 200]).unwrap() {
++        n += 1;
++        assert!(n < 1 << 20, "premise: the table fills");
++    }
++    db.append(&long, b"v");
++    let e = db.commit().expect_err("the write too long");
++    assert_eq!(e.kind(), supdb::ErrorKind::Refused, "{e}");
++    assert!(r.put(&key(n), &[7; 200]).unwrap(), "that commit makes room");
++    drop((r, db));
++    let _ = std::fs::remove_dir_all(&d);
++}
