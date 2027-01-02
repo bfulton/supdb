@@ -1,0 +1,36 @@
+large-both exit 0 ok. 1 passed; 0 failed reports 0 12:34:42
+moments-onefile exit 0 ok. 1 passed; 0 failed reports 0 12:34:46
+rv_scan_then_read exit 0 ok. 1 passed; 0 failed reports 0 12:41:43
+rv_drain exit 0 ok. 1 passed; 0 failed reports 0 12:41:49
+model-both exit 0 ok. 1 passed; 0 failed reports 0 12:48:49
+beside exit 0 ok. 1 passed; 0 failed reports 0 12:49:20
+rv_c2_public exit 0 ok. 1 passed; 0 failed reports 0 12:56:20
+pins-scan exit 0 ok. 1 passed; 0 failed reports 0 12:56:31
+large-onefile exit 0 ok. 1 passed; 0 failed reports 0 13:03:31
+rv_scan_as_it_comes exit 101 FAILED. 0 passed; 1 failed reports 0 13:03:31
+stress-ownif exit 0 ok. 1 passed; 0 failed reports 0 13:10:34
+pins-a exit 124  reports 0 13:10:43
+stress-clear exit 0 ok. 1 passed; 0 failed reports 0 13:17:36
+large-clear exit 0 ok. 1 passed; 0 failed reports 0 13:17:43
+pins-readers exit 0 ok. 1 passed; 0 failed reports 0 13:23:53
+rv_c1_public exit 0 ok. 1 passed; 0 failed reports 0 13:24:37
+moments-cipher exit 0 ok. 1 passed; 0 failed reports 0 13:24:50
+rv_c2_rounds exit 0 ok. 1 passed; 0 failed reports 0 13:30:53
+wide exit 0 ok. 1 passed; 0 failed reports 0 13:31:41
+model-cipher exit 0 ok. 1 passed; 0 failed reports 0 13:31:56
+cx exit 0 ok. 1 passed; 0 failed reports 0 13:35:57
+cw exit 0 ok. 1 passed; 0 failed reports 0 13:37:28
+large-cipher exit 0 ok. 1 passed; 0 failed reports 0 13:38:57
+faulty exit 0 ok. 1 passed; 0 failed reports 0 13:41:42
+hop exit 0 ok. 1 passed; 0 failed reports 0 13:43:00
+moments-clear exit 0 ok. 1 passed; 0 failed reports 0 13:46:04
+stress-both exit 0 ok. 1 passed; 0 failed reports 0 13:48:44
+stress-onefile exit 0 ok. 1 passed; 0 failed reports 0 13:50:01
+rv_kill exit 0 ok. 1 passed; 0 failed reports 0 13:53:04
+stress-cipher exit 0 ok. 1 passed; 0 failed reports 0 13:55:47
+model-clear exit 0 ok. 1 passed; 0 failed reports 0 13:57:04
+model-onefile exit 0 ok. 1 passed; 0 failed reports 0 14:00:09
+tables exit 0 ok. 9 passed; 0 failed reports 0 14:01:27
+moments-both exit 0 ok. 1 passed; 0 failed reports 0 14:02:54
+refused exit 0 ok. 1 passed; 0 failed reports 0 14:03:46
+ALLDONE 14:03:46

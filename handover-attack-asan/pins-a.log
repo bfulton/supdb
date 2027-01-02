@@ -1,0 +1,4 @@
+
+running 1 test
+test a_walk_goes_on_past_what_the_writer_replaces ... plain: 240 long scans, 35749 takes of published forms, 738000 keys by cursors kept, 37066 commits, 7418 flushes
+budget: 240 long scans, 17974 takes of published forms, 738000 keys by cursors kept, 37066 commits, 7418 flushes
