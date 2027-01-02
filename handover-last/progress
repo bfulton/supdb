@@ -1,0 +1,5 @@
+b100 supdb-010 3000000 exit 0 15:54:59
+b100ids supdb-010 3000000 exit 1 15:59:40
+b125 supdb-010 3000000 exit 0 16:11:02
+b125ids supdb-010 3000000 exit 0 16:23:36
+FIRSTDONE
