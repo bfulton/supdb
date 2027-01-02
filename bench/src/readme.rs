@@ -1341,11 +1341,15 @@ fn tables(rows: &[Row], cells: &[(&Row, Cell)], columns: &[Column]) -> (String, 
     (s, free.filter(|l| !bounded(l)).map(|l| l.0).collect())
 }
 
-/// A line's name in a sentence, less the gloss after its comma.
+/// A line's name as a sentence takes it, less the gloss after its comma: the
+/// letter of a mix and of a workload of YCSB's own is a name, and has no
+/// article.
 fn in_words(line: &str) -> String {
-    match line.split(',').next().unwrap_or(line) {
-        l if l.starts_with("YCSB") => l.to_string(),
-        l => l.to_lowercase(),
+    let name = line.split(',').next().unwrap_or(line);
+    match name.strip_prefix("Mix ") {
+        Some(letter) => format!("mix {letter}"),
+        None if name.starts_with("YCSB") => name.to_string(),
+        None => format!("the {}", name.to_lowercase()),
     }
 }
 
@@ -1356,7 +1360,7 @@ fn not_under_a_limit(lines: &[&str]) -> String {
     for line in lines {
         let words = match line {
             l if l.starts_with("YCSB") => "YCSB's own workloads".to_string(),
-            l => format!("the {}", in_words(l)),
+            l => in_words(l),
         };
         if !of.contains(&words) {
             of.push(words);
@@ -1394,7 +1398,7 @@ fn turned_by_another(rows: &[Row]) -> Vec<String> {
             for (how, arms) in ROCKSDBS {
                 if let Some(f) = factor(&beside, line, at, arms).filter(behind) {
                     out.push(format!(
-                        "the {} {}, {} with {}",
+                        "{} {}, {} with {}",
                         in_words(line.0),
                         place_in(rows, at),
                         f.words(times),
@@ -2859,7 +2863,7 @@ fn leads_by_shape(numbered: &[Row], ids: &[Row]) -> Option<(String, String)> {
                     over.push(hashed.mean / dense.mean);
                     if hashed.mean * AHEAD < 1.0 {
                         led.push(format!(
-                            "{e} leads the {}, Supdb at {} of its rate over ids and {} over numbered \
+                            "{e} leads {}, Supdb at {} of its rate over ids and {} over numbered \
                              keys",
                             in_words(line.0),
                             hashed.words(times),
@@ -4543,9 +4547,9 @@ mod tests {
     use crate::row::Measurement;
     use Guarantee::{Durable, Memory};
 
-    /// Four banked rows, whole rosters in memory and under two limits, so
-    /// the count is of real cells, runs past a thousand and holds every
-    /// engine.
+    /// The banked rows the README counts, in memory and under two limits, the
+    /// arms that sync and the others in a row each: a count of real cells, past
+    /// a thousand, of every engine.
     const ROWS: [&str; 4] = [
         "runs/full/20261219T134122Z-4c44eb6.json",
         "runs/full/20261219T180759Z-4c44eb6.json",
@@ -6213,6 +6217,25 @@ mod tests {
             short.contains("were 0.55x those") && short.contains("average, 0.42 to 0.73 ("),
             "{short}"
         );
+        // One ahead over ids is named with the line it leads, a mix by its
+        // letter.
+        for (w, q, line) in [
+            ("read", "reads_per_s", "the point reads"),
+            ("mix100s-C", "ops_per_s", "mix C"),
+        ] {
+            let mut ahead = hashed.clone();
+            let mut over = dense.clone();
+            for (r, v) in [(&mut ahead, 4.0), (&mut over, 1.0)] {
+                r.measurements.retain(|m| m.workload != w);
+                let arms = [("supdb", Durable, w, q, 10_000_000, 1.0)];
+                let other = [("lmdb", Durable, w, q, 10_000_000, v)];
+                r.measurements.extend(row(&arms).measurements);
+                r.measurements.extend(row(&other).measurements);
+            }
+            let (short, _) = leads_by_shape(of(&over), of(&ahead)).unwrap();
+            let said = format!(" There LMDB leads {line}, Supdb at 0.25x (0.25 to 0.25) of its");
+            assert!(short.contains(&said), "{said}\n{short}");
+        }
         assert!(
             leads_by_shape(of(&numbered), of(&ids)).is_none(),
             "in memory"
@@ -6314,13 +6337,13 @@ mod tests {
     fn the_keys_shape_is_a_passage_of_the_readmes() {
         let named = read_named(&named_rows(), here()).unwrap();
         let rows = |key: &str| -> Vec<Row> { named[key].iter().map(|(_, r)| r.clone()).collect() };
-        let numbered = rows("rows")[0].clone();
+        let numbered = rows("rows");
         let mut ids = numbered.clone();
-        ids.keys = KeyShape::Ids;
+        ids.iter_mut().for_each(|r| r.keys = KeyShape::Ids);
         let mut of = Beside {
             first: rows("first-version").remove(0),
-            ids: vec![ids],
-            numbered: vec![numbered],
+            ids,
+            numbered,
             band: rows("band"),
             held_out: None,
         };
@@ -6331,7 +6354,9 @@ mod tests {
             at.map(|s| s.page == Page::Readme)
         };
         assert_eq!(on(&of), Some(true));
-        of.ids[0].machine.cpu_model = "another".into();
+        for r in &mut of.ids {
+            r.machine.cpu_model = "another".into();
+        }
         assert_eq!(on(&of), None, "no one processor took both");
     }
 
@@ -7716,8 +7741,9 @@ mod tests {
         assert_eq!(
             first_sentence(&row).unwrap(),
             format!(
-                "On the suite of 1 January 2027 at 10K to 300K keys, [the first version](bench/ARMS.md#the-first-version) can run {} of the {} \
+                "On the suite of {} at 10K to 300K keys, [the first version](bench/ARMS.md#the-first-version) can run {} of the {} \
                  cells. Of those {}, it wins {}% and the engine of that day {}%.",
+                day(&row).unwrap(),
                 sh.ran,
                 count(sh.cells),
                 sh.ran,
@@ -7813,6 +7839,10 @@ mod tests {
             ),
             (
                 ROWS[1],
+                "target/release/bench run --scale full --top 1000000 --arms supdb-nosync,",
+            ),
+            (
+                ROWS[2],
                 "target/release/bench run --scale full --bottom 3000000 --top 3000000 --arms supdb,",
             ),
             (
@@ -8128,7 +8158,7 @@ mod tests {
         new.machine.mem_limit_bytes = Some(1 << 30);
         assert!(!stands_for(&new, &old));
         let mut new = old.clone();
-        new.measurements.retain(|m| m.arm != "faster");
+        new.measurements.retain(|m| m.arm != "lmdb");
         assert!(!stands_for(&new, &old));
         assert!(stands_for(&old, &new));
 
