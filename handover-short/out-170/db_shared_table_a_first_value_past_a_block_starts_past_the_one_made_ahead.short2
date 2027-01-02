@@ -1,0 +1,17 @@
+
+running 1 test
+test db::shared_table::a_first_value_past_a_block_starts_past_the_one_made_ahead ... 
+thread 'db::shared_table::a_first_value_past_a_block_starts_past_the_one_made_ahead' (32245) panicked at src/db/tests/shared_table.rs:2815:13:
+assertion `left == right` failed: premise: one ahead
+  left: 0
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    db::shared_table::a_first_value_past_a_block_starts_past_the_one_made_ahead
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1660 filtered out; finished in 0.03s
+

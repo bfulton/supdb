@@ -1,0 +1,15 @@
+
+running 1 test
+test db::manifest::store_format::a_store_killed_in_its_first_seals_window_opens_by_a_slot ... 
+thread 'db::manifest::store_format::a_store_killed_in_its_first_seals_window_opens_by_a_slot' (19212) panicked at src/db/manifest.rs:3097:60:
+called `Result::unwrap()` on an `Err` value: Os { code: 2, kind: NotFound, message: "No such file or directory" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    db::manifest::store_format::a_store_killed_in_its_first_seals_window_opens_by_a_slot
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1660 filtered out; finished in 0.00s
+

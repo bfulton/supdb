@@ -1,0 +1,15 @@
+
+running 1 test
+test db::snapshot_ends::an_inline_store_frees_its_replaced_states_itself ... 
+thread 'db::snapshot_ends::an_inline_store_frees_its_replaced_states_itself' (4858) panicked at src/db/tests/snapshot_ends.rs:3109:5:
+no thread
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    db::snapshot_ends::an_inline_store_frees_its_replaced_states_itself
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1660 filtered out; finished in 0.08s
+

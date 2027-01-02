@@ -1,0 +1,3 @@
+
+running 1 test
+test db::platform_reading::a_table_reads_the_room_eight_times_at_most ... 

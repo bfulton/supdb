@@ -1,0 +1,3 @@
+
+running 1 test
+test db::cipher_holes::a_failed_commit_of_a_logged_run_gives_up_no_block_of_its_batch ... 

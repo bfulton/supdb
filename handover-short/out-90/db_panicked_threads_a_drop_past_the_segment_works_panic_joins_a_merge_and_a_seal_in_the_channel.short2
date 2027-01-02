@@ -1,0 +1,9 @@
+
+running 1 test
+test db::panicked_threads::a_drop_past_the_segment_works_panic_joins_a_merge_and_a_seal_in_the_channel ... 
+thread '<unnamed>' (20938) panicked at src/db/maint.rs:219:17:
+a test's panic of the segment work (Db::panic_segment_work)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread '<unnamed>' (20947) panicked at src/db/maint.rs:219:17:
+a test's panic of the segment work (Db::panic_segment_work)

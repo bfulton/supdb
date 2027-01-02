@@ -1,0 +1,3 @@
+
+running 1 test
+test db::kept_memory::a_log_file_one_long_batch_left_is_recycled_at_the_seals_size ... 

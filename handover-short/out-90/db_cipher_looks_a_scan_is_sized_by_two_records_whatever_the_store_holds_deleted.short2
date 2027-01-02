@@ -1,0 +1,3 @@
+
+running 1 test
+test db::cipher_looks::a_scan_is_sized_by_two_records_whatever_the_store_holds_deleted ... 

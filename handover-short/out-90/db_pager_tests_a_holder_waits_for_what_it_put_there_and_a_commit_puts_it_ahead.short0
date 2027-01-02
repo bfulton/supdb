@@ -1,0 +1,3 @@
+
+running 1 test
+test db::pager::tests::a_holder_waits_for_what_it_put_there_and_a_commit_puts_it_ahead ... 

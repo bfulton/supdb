@@ -1,0 +1,17 @@
+
+running 1 test
+test db::held_part::a_flush_answered_unsynced_waits_for_no_helper ... 
+thread 'db::held_part::a_flush_answered_unsynced_waits_for_no_helper' (23915) panicked at src/db/tests/held_part.rs:526:13:
+assertion `left == right` failed: blocks, synced: helpers asked
+  left: 1
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    db::held_part::a_flush_answered_unsynced_waits_for_no_helper
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1660 filtered out; finished in 0.03s
+

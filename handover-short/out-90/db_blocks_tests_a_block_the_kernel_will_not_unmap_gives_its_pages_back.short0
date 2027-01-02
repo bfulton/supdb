@@ -1,0 +1,17 @@
+
+running 1 test
+test db::blocks::tests::a_block_the_kernel_will_not_unmap_gives_its_pages_back ... 
+thread 'db::blocks::tests::a_block_the_kernel_will_not_unmap_gives_its_pages_back' (7697) panicked at src/db/blocks.rs:2773:17:
+in a process of its own, given: 
+running 1 test
+test db::blocks::tests::a_block_the_kernel_will_not_unmap_gives_its_pages_back ... 
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    db::blocks::tests::a_block_the_kernel_will_not_unmap_gives_its_pages_back
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1660 filtered out; finished in 0.13s
+

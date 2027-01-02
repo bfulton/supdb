@@ -1,0 +1,15 @@
+
+running 1 test
+test db::shared_table::a_put_between_scans_takes_the_pages_it_writes ... 
+thread 'db::shared_table::a_put_between_scans_takes_the_pages_it_writes' (25586) panicked at src/db/tests/shared_table.rs:2781:5:
+a handle's: 131072 slots
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    db::shared_table::a_put_between_scans_takes_the_pages_it_writes
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1660 filtered out; finished in 0.02s
+

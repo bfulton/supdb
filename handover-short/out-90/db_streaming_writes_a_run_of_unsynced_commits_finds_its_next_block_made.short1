@@ -1,0 +1,24 @@
+
+running 1 test
+test db::streaming_writes::a_run_of_unsynced_commits_finds_its_next_block_made ... 
+thread 'db::streaming_writes::a_run_of_unsynced_commits_finds_its_next_block_made' (8397) panicked at src/db/tests/streaming_writes.rs:372:13:
+assertion `left == right` failed: run-blocks: the next two
+  left: 0
+ right: 2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread '<unnamed>' (8400) panicked at src/db/segment_writer.rs:5781:13:
+a seam nobody met
+
+PANIC on the store's thread supdb-helper at src/db/segment_writer.rs:5781:13: a seam nobody met
+No test asked for it: this process will end with 101.
+FAILED
+
+failures:
+
+failures:
+    db::streaming_writes::a_run_of_unsynced_commits_finds_its_next_block_made
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1660 filtered out; finished in 30.01s
+
+1 panics on the store's threads that no test asked for: the run fails

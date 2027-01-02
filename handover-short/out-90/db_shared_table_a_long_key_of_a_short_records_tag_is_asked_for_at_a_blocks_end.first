@@ -1,0 +1,15 @@
+
+running 1 test
+test db::shared_table::a_long_key_of_a_short_records_tag_is_asked_for_at_a_blocks_end ... 
+thread 'db::shared_table::a_long_key_of_a_short_records_tag_is_asked_for_at_a_blocks_end' (25531) panicked at src/db/tests/shared_table.rs:3535:9:
+assertion failed: r.put(format!("filler{n:010}").as_bytes(), &[7; 40]).unwrap()
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    db::shared_table::a_long_key_of_a_short_records_tag_is_asked_for_at_a_blocks_end
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1660 filtered out; finished in 0.03s
+

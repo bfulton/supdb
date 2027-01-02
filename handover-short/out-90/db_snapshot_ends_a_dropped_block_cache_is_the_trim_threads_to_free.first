@@ -1,0 +1,15 @@
+
+running 1 test
+test db::snapshot_ends::a_dropped_block_cache_is_the_trim_threads_to_free ... 
+thread 'db::snapshot_ends::a_dropped_block_cache_is_the_trim_threads_to_free' (3845) panicked at src/db/tests/snapshot_ends.rs:2673:5:
+premise: 1931392 bytes published
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    db::snapshot_ends::a_dropped_block_cache_is_the_trim_threads_to_free
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1660 filtered out; finished in 0.28s
+

@@ -1,0 +1,6 @@
+
+running 1 test
+test db::owed_slot::a_flush_ended_by_an_earlier_seals_decision_leaves_no_seal_behind ... 
+thread '<unnamed>' (27532) panicked at src/bytes.rs:2358:13:
+waited a minute for: the flush's ask to wait for the first seal
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

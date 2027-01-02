@@ -1,0 +1,17 @@
+
+running 1 test
+test db::shared_table::the_index_for_the_writers_own_puts_is_small_until_they_fill_it ... 
+thread 'db::shared_table::the_index_for_the_writers_own_puts_is_small_until_they_fill_it' (26153) panicked at src/db/tests/shared_table.rs:2606:9:
+assertion `left == right` failed: the one after it: 67108864 bytes, 262144 slots
+  left: Some(131072)
+ right: Some(262144)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    db::shared_table::the_index_for_the_writers_own_puts_is_small_until_they_fill_it
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1660 filtered out; finished in 0.03s
+

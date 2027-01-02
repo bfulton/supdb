@@ -1,0 +1,50 @@
+1661 tests, 170 of 256 MB held, 4 at a time
+db::an_older_releases_twin_ids::a_pair_of_one_id_opens_reads_and_stops_costing_once_one_retires: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+db::blocks::tests::a_block_the_kernel_will_not_unmap_gives_its_pages_back: 101, again [101, 101, 101], with memory free [0, 0, 0]: thread 'db::blocks::tests::a_block_the_kernel_will_not_unmap_gives_its_pages_back' (15940) panicked at src/db/blocks.rs:2773:17:
+db::cipher_holes::a_log_replayed_into_several_tables_is_found_from_each_ones_slot: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+db::cipher_holes::a_table_filled_in_the_file_of_the_slots_place_leaves_the_place: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+db::cipher_looks::a_bounds_walk_holds_a_rests_worth_whatever_it_passes: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+db::cipher_looks::a_commit_fills_nothing_into_a_rooms_cache_that_is_full: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+db::cipher_looks::a_scan_is_sized_by_two_records_whatever_the_store_holds_deleted: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+-- 200 done, 27 s
+db::cipher_looks::a_scan_rests_by_the_width_of_the_records_it_is_among: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+db::cipher_looks::a_scan_that_asks_ahead_past_deleted_keys_reaches_the_end: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+db::cipher_looks::commits_beside_a_crowded_cache_rest_a_share_of_their_time: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+db::cipher_looks::forms_given_up_are_dropped_wherever_the_writers_operation_ends: 101, again [101, 101, 101], with memory free [0, 0, 0]: thread 'db::cipher_looks::forms_given_up_are_dropped_wherever_the_writers_operation_ends' (21327) panicked at src/db/tests/cipher_looks.rs:2745:9:
+db::dropped_forms::a_pass_asked_to_give_up_leaves_its_bounds_walk: 101, again [101, 101, 101], with memory free [0, 0, 0]: thread 'db::dropped_forms::a_pass_asked_to_give_up_leaves_its_bounds_walk' (22267) panicked at src/db/tests/dropped_forms.rs:286:33:
+db::dropped_forms::a_pass_asked_to_give_up_leaves_its_bounds_walk_under_a_cipher: 101, again [101, 101, 101], with memory free [0, 0, 0]: thread 'db::dropped_forms::a_pass_asked_to_give_up_leaves_its_bounds_walk_under_a_cipher' (22272) panicked at src/db/tests/dropped_forms.rs:286:33:
+db::held_part::a_flush_answered_unsynced_waits_for_no_helper: 101, again [101, 101, 101], with memory free [0, 0, 0]: thread 'db::held_part::a_flush_answered_unsynced_waits_for_no_helper' (23903) panicked at src/db/tests/held_part.rs:526:13:
+db::held_part::a_large_block_or_run_does_not_stand_to_the_output_end: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+db::kept_memory::the_tables_after_long_values_fill_their_blocks_from_the_pool: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+-- 400 done, 86 s
+db::one_file_marks::a_merge_beside_a_seal_whose_data_file_sync_failed_hears_it_at_its_own: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+db::one_file_marks::a_merge_hears_a_failed_sync_of_the_data_file_through_another_description: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+db::onefile::tests::a_refused_ask_for_room_leaves_the_data_file_as_long_as_it_was: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+db::owed_slot::a_flush_ended_by_an_earlier_seals_decision_leaves_no_seal_behind: timeout, again ['timeout', 'timeout', 'timeout'], with memory free [0, 0, 0]: thread '<unnamed>' (27532) panicked at src/bytes.rs:2358:13:
+db::platform_reading::a_cache_of_a_stated_memory_keeps_to_its_grant_and_asks_for_more: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+db::platform_reading::a_landing_beside_the_open_reads_no_platform: 101, again [101, 101, 101], with memory free [0, 0, 0]: thread 'db::platform_reading::a_landing_beside_the_open_reads_no_platform' (28248) panicked at src/db/tests/platform_reading.rs:73:5:
+-- 600 done, 1239 s
+db::platform_reading::a_table_of_deletes_seals_ahead_of_the_doubling_it_has_no_room_for: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+db::platform_reading::a_table_reads_the_room_eight_times_at_most: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+db::segment_walks::a_handles_snapshot_loses_the_table_that_landed_and_no_other: timeout, again ['timeout', 'timeout', 'timeout'], with memory free [0, 0, 0]: 
+db::segment_walks::a_writers_snapshot_loses_the_table_that_landed_across_a_freeze: timeout, again ['timeout', 'timeout', 'timeout'], with memory free [0, 0, 0]: 
+db::shared_table::a_first_value_past_a_block_starts_past_the_one_made_ahead: 101, again [101, 101, 101], with memory free [0, 0, 0]: thread 'db::shared_table::a_first_value_past_a_block_starts_past_the_one_made_ahead' (32218) panicked at src/db/tests/shared_table.rs:2815:13: | assertion `left == right` failed: premise: one ahead
+db::shared_table::a_long_key_of_a_short_records_tag_is_asked_for_at_a_blocks_end: 101, again [101, 101, 101], with memory free [0, 0, 0]: thread 'db::shared_table::a_long_key_of_a_short_records_tag_is_asked_for_at_a_blocks_end' (32339) panicked at src/db/tests/shared_table.rs:3535:9:
+db::shared_table::a_shared_index_is_sized_by_the_records_the_store_holds: 101, again [101, 101, 101], with memory free [0, 0, 0]: thread 'db::shared_table::a_shared_index_is_sized_by_the_records_the_store_holds' (32433) panicked at src/db/tests/shared_table.rs:2529:9:
+-- 800 done, 1316 s
+db::shared_table::claims_across_the_slabs_blocks_under_contention_write_every_number: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+db::shared_table::the_index_for_the_writers_own_puts_is_small_until_they_fill_it: 101, again [101, 101, 101], with memory free [0, 0, 0]: thread 'db::shared_table::the_index_for_the_writers_own_puts_is_small_until_they_fill_it' (32746) panicked at src/db/tests/shared_table.rs:2606:9:
+db::snapshot_ends::an_inline_store_frees_its_replaced_states_itself: 101, again [101, 101, 101], with memory free [0, 0, 0]: thread 'db::snapshot_ends::an_inline_store_frees_its_replaced_states_itself' (7467) panicked at src/db/tests/snapshot_ends.rs:3109:5:
+db::snapshot_ends::forms_a_lost_landing_carried_are_counted_where_they_stay: timeout, again ['timeout', 'timeout', 'timeout'], with memory free [0, 0, 0]: 
+db::snapshot_ends::merges_and_fills_beside_a_standing_cursor_keep_a_share_of_the_forms: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+db::streaming_writes::a_records_first_writers_blocks_are_held_to_a_bound: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+db::streaming_writes::a_run_of_unsynced_commits_finds_its_next_block_made: 101, again [101, 101, 101], with memory free [0, 0, 0]: thread 'db::streaming_writes::a_run_of_unsynced_commits_finds_its_next_block_made' (10971) panicked at src/db/tests/streaming_writes.rs:372:13: | thread '<unnamed>' (10974) panicked at src/db/segment_writer.rs:5781:13:
+-- 1000 done, 1407 s
+db::table_ends::dropped_keys_are_held_to_the_number_of_the_held: 101, again [101, 101, 101], with memory free [0, 0, 0]: thread 'db::table_ends::dropped_keys_are_held_to_the_number_of_the_held' (11264) panicked at src/db/tests/table_ends.rs:657:13:
+db::table_ends::logs_of_more_than_a_table_replay_into_several: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+-- 1200 done, 1407 s
+db::zpages::tests::at_or_after_is_the_least_number_rendered_at_or_after_the_key: -9, again [-9, -9, -9], with memory free [0, 0, 0]: 
+-- 1400 done, 1407 s
+-- 1600 done, 1407 s
+DONE 1661 tests in 1407 s: 39 failed at first
+ALLDONE

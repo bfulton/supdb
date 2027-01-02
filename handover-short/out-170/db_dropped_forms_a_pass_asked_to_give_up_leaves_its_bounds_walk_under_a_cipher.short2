@@ -1,0 +1,15 @@
+
+running 1 test
+test db::dropped_forms::a_pass_asked_to_give_up_leaves_its_bounds_walk_under_a_cipher ... 
+thread 'db::dropped_forms::a_pass_asked_to_give_up_leaves_its_bounds_walk_under_a_cipher' (22332) panicked at src/db/tests/dropped_forms.rs:286:33:
+called `Result::unwrap()` on an `Err` value: Kind(Interrupted)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    db::dropped_forms::a_pass_asked_to_give_up_leaves_its_bounds_walk_under_a_cipher
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1660 filtered out; finished in 0.07s
+

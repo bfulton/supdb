@@ -1,0 +1,17 @@
+
+running 1 test
+test db::shared_table::a_shared_index_is_sized_by_the_records_the_store_holds ... 
+thread 'db::shared_table::a_shared_index_is_sized_by_the_records_the_store_holds' (32443) panicked at src/db/tests/shared_table.rs:2529:9:
+assertion `left == right` failed: None
+  left: 262144
+ right: 1048576
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    db::shared_table::a_shared_index_is_sized_by_the_records_the_store_holds
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1660 filtered out; finished in 0.02s
+

@@ -1,0 +1,17 @@
+
+running 1 test
+test db::cipher_looks::forms_given_up_are_dropped_wherever_the_writers_operation_ends ... 
+thread 'db::cipher_looks::forms_given_up_are_dropped_wherever_the_writers_operation_ends' (21405) panicked at src/db/tests/cipher_looks.rs:2745:9:
+assertion `left == right` failed: check
+  left: 0
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    db::cipher_looks::forms_given_up_are_dropped_wherever_the_writers_operation_ends
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1660 filtered out; finished in 0.34s
+

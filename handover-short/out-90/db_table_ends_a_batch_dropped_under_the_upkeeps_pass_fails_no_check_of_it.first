@@ -1,0 +1,15 @@
+
+running 1 test
+test db::table_ends::a_batch_dropped_under_the_upkeeps_pass_fails_no_check_of_it ... 
+thread 'db::table_ends::a_batch_dropped_under_the_upkeeps_pass_fails_no_check_of_it' (8565) panicked at src/db/tests/table_ends.rs:857:14:
+premise: the thread files the batch: Timeout
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    db::table_ends::a_batch_dropped_under_the_upkeeps_pass_fails_no_check_of_it
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1660 filtered out; finished in 60.04s
+

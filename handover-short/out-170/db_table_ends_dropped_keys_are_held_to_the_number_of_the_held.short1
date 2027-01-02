@@ -1,0 +1,17 @@
+
+running 1 test
+test db::table_ends::dropped_keys_are_held_to_the_number_of_the_held ... 
+thread 'db::table_ends::dropped_keys_are_held_to_the_number_of_the_held' (11278) panicked at src/db/tests/table_ends.rs:657:13:
+assertion `left == right` failed
+  left: 0
+ right: 4
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    db::table_ends::dropped_keys_are_held_to_the_number_of_the_held
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 1660 filtered out; finished in 0.02s
+
