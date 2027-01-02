@@ -7822,7 +7822,10 @@ pub(crate) fn room_for(dir: &Path, len: u64) -> Result<Given> {
         (0..len).step_by(COPY_STEP).try_for_each(|o| {
             let n = (len - o).min(COPY_STEP as u64) as usize;
             for to in bytes[..n].chunks_mut(8) {
-                word = crate::flatindex::splitmix(word);
+                // xorshift64.
+                word ^= word << 13;
+                word ^= word >> 7;
+                word ^= word << 17;
                 to.copy_from_slice(&word.to_le_bytes()[..to.len()]);
             }
             f.write_all_at(&bytes[..n], o)

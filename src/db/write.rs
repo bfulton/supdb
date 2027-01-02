@@ -3545,18 +3545,24 @@ impl Db {
         if land {
             self.seals_land()?;
         }
-        // The close links the run's file as its segment, and copies it where
-        // the filesystem has no links, which the store's first close finds out
-        // (`name_run`). Asked under a merge's temp name of the run's own id,
-        // which no merge has and every open sweeps.
-        let d = self.direct.as_ref().expect("a run is open");
-        let links = self.r.mem().after & RUN_LOGGED == 0
-            && !self.shared.no_links.load(AtomicOrdering::Relaxed);
-        if links && !vault::takes_links(&d.tmp, &self.dir.join(format!("compact-{:08}.tmp", d.id)))
-        {
-            self.shared.no_links.store(true, AtomicOrdering::Relaxed);
-        }
         vault::room_for(&self.dir, self.run_close_writes()?)
+    }
+
+    /// Whether the close of the open run copies its file and does not link it
+    /// as its segment, the filesystem having no links, which the store's first
+    /// close finds out (`name_run`). Asked under a merge's temp name of the
+    /// run's own id, which no merge has and every open sweeps.
+    fn run_is_copied(&self) -> bool {
+        let none = &self.shared.no_links;
+        if !none.load(AtomicOrdering::Relaxed) {
+            let d = self.direct.as_ref().expect("a run is open");
+            let probe = self.dir.join(format!("compact-{:08}.tmp", d.id));
+            if vault::takes_links(&d.tmp, &probe) {
+                return false;
+            }
+            none.store(true, AtomicOrdering::Relaxed);
+        }
+        true
     }
 
     /// Room in the frozen list for the open run's table, waited for; behind a
@@ -3632,7 +3638,7 @@ impl Db {
         let segment = if mem.after & RUN_LOGGED != 0 {
             // Its tags are a byte to every 256.
             file(whole + whole / 128)
-        } else if self.shared.no_links.load(AtomicOrdering::Relaxed) {
+        } else if self.run_is_copied() {
             index + file(whole)
         } else {
             index
