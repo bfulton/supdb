@@ -3660,7 +3660,13 @@ impl Db {
     /// landed written (`Options::ords_behind`), which would go into the room a
     /// run's close asks for. A failure the store keeps is the answer, and any
     /// other, a merge's say, is owed.
+    ///
+    /// Not waited for once the store keeps a failure: no room is asked for under
+    /// one (`run_close_asks`), and no commit writes into any.
     fn seals_land(&mut self) -> Result<()> {
+        if self.lost.is_some() {
+            return Ok(());
+        }
         if let Err(e) = self.maint_request(MaintAsk::Seals) {
             if self.lost.is_some() {
                 Db::drop_kept(e);

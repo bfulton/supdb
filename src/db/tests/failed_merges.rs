@@ -523,6 +523,38 @@ fn a_want_of_room_left_for_a_close_is_told_once() {
     }
 }
 
+/// Once a store closes each failure left for it is kept beside those before it,
+/// in the order they came, where a store that goes on has a place for one; and
+/// so is what the seal queue's stop leaves, which takes that place itself.
+#[test]
+fn a_closing_store_is_left_every_failure() {
+    let d = scratch("close-left");
+    let db = Db::create(&d, opts()).unwrap();
+    for failure in ["the first", "the second"] {
+        db.put_segment_work_err(failure);
+    }
+    db.shared.begin_close();
+    for failure in ["the third", "the fourth"] {
+        db.put_segment_work_err(failure);
+    }
+    let stop = std::io::Error::other("the stop's");
+    db.shared.wedge(crate::db::KEPT_SEAL, &stop);
+    let left: Vec<String> = db
+        .shared
+        .left_closing()
+        .iter()
+        .map(|e| e.to_string())
+        .collect();
+    let want = ["the first", "the third", "the fourth", "the stop's"];
+    assert_eq!(left.len(), want.len(), "{left:?}");
+    for (left, want) in left.iter().zip(want) {
+        assert!(left.contains(want), "{left} where {want} was left");
+    }
+    assert!(db.shared.left_closing().is_empty(), "told twice");
+    db.close().expect_err("the seal queue stopped");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// What waits for a call once the close is past its steps is told, the writer's
 /// own and the segment work's, and so is what the store's drop then meets: a
 /// merge still in flight that fails as it is joined.

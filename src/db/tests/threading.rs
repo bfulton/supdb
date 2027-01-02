@@ -109,6 +109,12 @@ fn a_forked_childs_write_closes_no_run_of_its_parents() {
         forked_beside_held_locks(&db, |mut db| {
             db.put(key, b"v");
             let e = db.pending_err.as_ref().map(|e| e.to_string());
+            // The run stands as it did: one the write had taken to close would
+            // leave the child's next write waiting without end.
+            if db.direct.is_none() {
+                // SAFETY: a call that ends the process and takes no pointer.
+                unsafe { libc::_exit(3) };
+            }
             std::mem::forget(db);
             let refused = super::forked::refusal().to_string();
             child_holds(e.is_some_and(|e| e.ends_with(&refused)));
@@ -127,6 +133,26 @@ fn a_forked_childs_write_closes_no_run_of_its_parents() {
         drop(db);
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// Nor does the store's close there, or a failure put for it, wait for where a
+/// close gathers its failures (`Shared::met_closing`), which a thread of the
+/// parent's may have held: the close answers the child's one refusal.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_forked_childs_close_waits_for_no_lock_over_its_failures() {
+    let d = crate::scratch::path("fork-close");
+    let _ = std::fs::remove_dir_all(&d);
+    let mut db = super::Db::create(&d, super::Options::default()).unwrap();
+    db.put(b"k", b"v");
+    db.commit().unwrap();
+    forked_beside_held_locks(&db, |db| {
+        db.shared.put_maint_err(std::io::Error::other("a merge's"));
+        let refused = super::forked::refusal().to_string();
+        child_holds(db.close().is_err_and(|e| e.to_string().contains(&refused)));
+    });
+    db.close().unwrap();
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// The same of the memory a scan of the writer's left with it, the last
@@ -346,6 +372,7 @@ fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
                 pieces.as_ref().map(|p| p.hold()),
                 shared.trimmer.lock().unwrap(),
                 shared.writer_slots.lock().unwrap(),
+                shared.met_closing.lock().unwrap(),
             );
             super::blocks::hold_until_asked(
                 || {
@@ -378,7 +405,7 @@ fn forked_beside_held_locks<T: HasStore>(of: &T, child: impl FnOnce(T)) {
     });
     assert_eq!(
         status, 0,
-        "the child's end: 14 is its alarm, 512 a list left held"
+        "the child's end: 14 is its alarm, 512 a list left held, 768 its parent's run taken"
     );
 }
 

@@ -3634,8 +3634,10 @@ fn a_runs_batch_that_cannot_be_cut_back_is_kept() {
     kept(db.commit(), "a commit after");
     kept(db.sync(), "a sync after");
     std::fs::rename(&aside, d.join(&name)).unwrap();
+    let says = db.commit().expect_err("kept").to_string();
     db.append(b"k3", b"v3");
-    kept(db.commit(), "a write after");
+    let e = db.commit().expect_err("kept").to_string();
+    assert_eq!(e, says, "a write after has no failure of its own");
     run_stands(&db);
     drop(h);
     db.crash();
@@ -25435,4 +25437,113 @@ fn a_creation_v010_never_finished_is_no_store() {
         }
         let _ = std::fs::remove_dir_all(&d);
     }
+}
+
+/// A store that takes each write by itself (`Atomicity::Write`), its puts
+/// going to runs, every file of it a file of its own.
+fn single_write_runs(o: Options) -> Options {
+    common::files(Options {
+        sync: SyncPolicy::Unlogged,
+        atomicity: Atomicity::Write,
+        direct_puts: true,
+        ..o
+    })
+}
+
+/// Where a run's failed fdatasync is kept, its helper's here, a store that
+/// takes each write by itself takes no write more: one made after is read by
+/// nothing.
+#[test]
+fn a_write_behind_a_runs_kept_failure_is_not_taken() {
+    let d = scratch("dur-single-kept");
+    let fault = std::sync::Arc::new(HelperFault::default());
+    let opts = single_write_runs(Options {
+        wal_hold_bytes: 64 << 20,
+        segment: SegmentOptions {
+            write_piece: 4096,
+            sync_ahead: 16384,
+            helper_fault: Some(fault.clone()),
+            ..Default::default()
+        },
+        ..base()
+    });
+    let mut db = Db::create(&d, opts).unwrap();
+    db.put(b"a00000", b"v");
+    db.commit().unwrap();
+    let failed = fault.failed();
+    fault.arm(true);
+    // Pieces enough for the helper to write and sync, and no commit until its
+    // sync has failed.
+    for k in 1..2_000u32 {
+        db.put(format!("a{k:05}").as_bytes(), &[7; 100]);
+    }
+    db.commit().unwrap();
+    wait_for("the helper's sync failed", || fault.failed() > failed);
+    fault.arm(false);
+    db.put(b"b", b"v");
+    let e = db.commit().expect_err("the helper's failed sync");
+    assert!(e.to_string().contains(KEPT), "premise: kept: {e}");
+    db.put(b"z", b"after");
+    assert!(
+        read_vec(&db, b"z").is_empty(),
+        "a write behind the kept failure was taken"
+    );
+    db.crash();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Under a cipher a run's commits are durable by their frames in the log,
+/// which a batch refused ahead of them has none of: where no write is taken
+/// back the failure is kept, and no commit after it answers `Ok`.
+#[cfg(feature = "cipher")]
+#[test]
+fn a_single_writes_batch_refused_its_write_under_a_cipher_is_kept() {
+    let d = scratch("dur-single-cipher");
+    let mut db = Db::create(&d, single_write_runs(under_cipher())).unwrap();
+    db.put(b"k1", b"v1");
+    db.commit().unwrap();
+    assert!(db.run_written_and_held().is_some(), "premise: a run open");
+    db.fail_next_run_write();
+    db.put(b"k2", b"v2");
+    let e = db.commit().expect_err("the refused commit");
+    assert!(
+        e.to_string().contains("injected") && e.to_string().contains(KEPT),
+        "a batch the log has none of, not kept: {e}"
+    );
+    kept(db.commit(), "a commit after");
+    db.crash();
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// A run the device let nobody begin keeps its writes for the next call to
+/// begin it with: where they came to what a seal takes, the next write closes
+/// the run first, and every one of them is in the store a flush leaves.
+#[test]
+fn a_run_never_begun_and_due_for_a_seal_is_begun_by_the_next_write() {
+    let d = scratch("dur-never-begun");
+    let o = single_write_runs(Options {
+        seal_bytes: 64 << 10,
+        run_spare: false,
+        ..base()
+    });
+    let mut db = Db::create(&d, o.clone()).unwrap();
+    db.fail_next_run_note();
+    for k in 0..1000u32 {
+        db.put(format!("k{k:04}").as_bytes(), &[7; 100]);
+    }
+    injected(db.commit(), "the run refused as it begins");
+    assert!(db.run_written_and_held().is_none(), "premise: no run");
+    assert!(db.table_handed(), "premise: due for a seal, and held");
+    db.put(b"z", b"after");
+    db.commit().unwrap();
+    db.flush()
+        .expect("the run closed ahead of the write's table, and each sealed in its turn");
+    db.close().unwrap();
+    let db = Db::open(&d, o).unwrap();
+    for k in 0..1000u32 {
+        assert_eq!(db.count(format!("k{k:04}").as_bytes()).unwrap(), 1, "{k}");
+    }
+    reads(&db, "z", "after", "reopened");
+    drop(db);
+    let _ = std::fs::remove_dir_all(&d);
 }

@@ -2978,12 +2978,16 @@ struct CountsWalk<'a, 'w> {
     now: Vec<u32>,
     snap: Option<Vec<u32>>,
     steps: u64,
-    /// The looks made with the handle's pin ended by a long scan's.
+    /// The looks made with the handle's pin ended by a long scan's, and by that
+    /// of a cursor which went inside a call begun beside it.
     ended: std::cell::Cell<u64>,
-    /// Whether the last call begun on the handle at rest, with no cursor of it
-    /// standing either, began under `Isolation::Dirty`, where a long scan gives
-    /// its pin no end; and the looks made with such a scan in progress.
+    left: std::cell::Cell<u64>,
+    /// Whether the handle was under `Isolation::Dirty`, where a long scan gives
+    /// its pin no end, and whether it held a snapshot, whose end the pin has, as
+    /// the last call or cursor was begun on it at rest (`begins`); and the looks
+    /// made with a long scan begun dirty in progress.
     dirty: bool,
+    held: bool,
     dirty_scans: std::cell::Cell<u64>,
 }
 
@@ -3011,16 +3015,27 @@ impl CountsWalk<'_, '_> {
         } else {
             assert_eq!(end, u64::MAX, "{at}: an end short of a move");
         }
+        // An end is of one owner: the snapshot the handle held at rest, the
+        // cursors that stand, or the calls in progress, which a long scan gives
+        // one and the last cursor to go inside them leaves its own.
         let ended = r.depth.get() & ENDED != 0;
         let a_scans = (IN_PLACE..u64::MAX).contains(&r.upto.get());
-        let dirty = ended && self.dirty && r.slot.is_some();
+        let dirty = ended && self.dirty;
+        let held = match r.depth_plain() {
+            0 => self.snap.is_some(),
+            _ => self.held,
+        };
+        let owners = [held, r.cursor_upto.get(), ended && !dirty];
         assert_eq!(
-            ended,
-            a_scans || dirty,
-            "{at}: a long scan's end and its mark"
+            owners.iter().filter(|&&owns| owns).count(),
+            usize::from(r.upto.get() != u64::MAX),
+            "{at}: a snapshot's, the cursors', the calls': {owners:?}, {:#x}",
+            r.upto.get()
         );
-        assert!(!(a_scans && dirty), "{at}: an end under `Isolation::Dirty`");
+        assert!(ended || !a_scans, "{at}: a long scan's end and its mark");
         self.ended.set(self.ended.get() + u64::from(a_scans));
+        self.left
+            .set(self.left.get() + u64::from(ended && !dirty && !a_scans));
         self.dirty_scans
             .set(self.dirty_scans.get() + u64::from(dirty));
         if r.depth_plain() == 0 {
@@ -3093,12 +3108,18 @@ impl CountsWalk<'_, '_> {
         self.lent.pop();
     }
 
+    /// A call or a cursor begun: what the handle is at rest under, where it is.
+    fn begins(&mut self) {
+        if self.r.depth_plain() == 0 {
+            self.dirty = self.r.isolation_now() == Isolation::Dirty;
+            self.held = self.snap.is_some();
+        }
+    }
+
     /// `f`, a call whose callback may end in the walk's own panic.
     fn caught(&mut self, f: impl FnOnce(&mut Self)) {
         let calls = self.lent.len();
-        if self.r.depth_plain() == 0 {
-            self.dirty = self.r.isolation_now() == Isolation::Dirty;
-        }
+        self.begins();
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(self)));
         if let Err(e) = ran {
             if !e.is::<u8>() {
@@ -3131,25 +3152,32 @@ impl CountsWalk<'_, '_> {
             }),
             3..=5 if deep < 5 => self.caught(|w| {
                 // One in eight of no limit, whose pin has an end where it is
-                // alone on the handle, held to its first keys.
-                let limit = match w.draw(8) {
-                    0 => usize::MAX,
-                    n => 1 + n as usize / 2,
+                // alone on the handle, held to its first keys and one far on;
+                // and one in eight such a range, whose pin has it some pages in.
+                const FAR: usize = 2000;
+                let (limit, range) = match w.draw(8) {
+                    n @ 0..=1 => (usize::MAX, n == 1),
+                    n => (1 + n as usize / 2, false),
                 };
                 let mut i = 0;
-                r.scan(&key, limit, |key, v| {
+                let mut f = |key: &[u8], v: &[u8]| {
                     if let (Some(want), 0) = (want, i) {
                         assert_eq!(v, want.to_le_bytes(), "key {k}");
                     }
-                    if i < 4 {
-                        w.inside(deep, &[key, v], i == 0, boom);
+                    if i < 4 || i == FAR {
+                        w.inside(deep, &[key, v], i == 0 || i == FAR, boom);
                     }
                     i += 1;
-                })
-                .unwrap();
+                };
+                let n = match range {
+                    true => r.scan_range(&key, &[0xff; 16], limit, &mut f),
+                    false => r.scan(&key, limit, &mut f),
+                };
+                assert!(n.unwrap() > 0, "key {k}");
             }),
             6 | 7 if self.cursors.len() < 6 => {
                 let limit = [0, 1, 5, 1500, usize::MAX][self.draw(5) as usize];
+                self.begins();
                 self.cursors.push(r.cursor(&key, limit));
             }
             8 | 9 if !self.cursors.is_empty() => {
@@ -3221,7 +3249,7 @@ fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
             .unwrap_or(d)
     };
     let (from, to) = (env("WALK_FROM", 0), env("WALK_TO", 40));
-    let (mut steps, mut ended, mut dirty) = (0, 0, 0);
+    let (mut steps, mut ended, mut left, mut dirty) = (0, 0, 0, 0);
     for seed in from..to {
         let mut db = store_of_keys(&format!("walk-{seed}"), 3000);
         db.commit().unwrap();
@@ -3245,7 +3273,9 @@ fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
             snap: None,
             steps: 0,
             ended: std::cell::Cell::new(0),
+            left: std::cell::Cell::new(0),
             dirty: false,
+            held: false,
             dirty_scans: std::cell::Cell::new(0),
         };
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3262,10 +3292,12 @@ fn a_random_walk_of_a_handles_operations_leaves_its_word_and_its_view_right() {
         }
         steps += w.steps;
         ended += w.ended.get();
+        left += w.left.get();
         dirty += w.dirty_scans.get();
     }
     assert!(steps > 400 * (to - from), "premise: steps inside callbacks");
     assert!(ended > 0, "premise: a step under a long scan's end");
+    assert!(left > 0, "premise: a step under the end of a cursor gone");
     assert!(dirty > 0, "premise: a step in a long scan that began dirty");
 }
 

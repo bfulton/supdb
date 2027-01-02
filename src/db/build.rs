@@ -290,10 +290,10 @@ fn snap_bounds_rested(rd: &Reader, seg: &Seg, unsealed: &Snapshot) -> Result<Vec
 /// were set against the scans since the last commit alone.
 pub(super) struct RecordWaits<'a> {
     rd: &'a Reader,
-    /// The records read of the stretch in progress, and the thread's faults and
-    /// its stamp (`zstamp`) ahead of the first of them.
+    /// The records read of the stretch in progress, and the thread's faults,
+    /// where they can be read, and its stamp (`zstamp`) ahead of the first.
     read: Cell<u32>,
-    from: Cell<Option<(Option<u64>, (u64, std::time::Instant))>>,
+    from: Cell<Option<(u64, (u64, std::time::Instant))>>,
 }
 
 /// The boundary records a landing's walk reads between two tellings of what
@@ -327,7 +327,7 @@ impl<'a> RecordWaits<'a> {
         if let Some(i) = self.rd.opts.inject() {
             i.take_faults();
         }
-        self.from.set(Some((faults, zstamp())));
+        self.from.set(faults.map(|faults| (faults, zstamp())));
     }
 
     /// The stretch is over, and with the walk's last the walk.
@@ -336,10 +336,7 @@ impl<'a> RecordWaits<'a> {
             return;
         };
         let (cpu, wall, after) = self.rd.zcensus_since(c0, t0);
-        let (Some(before), Some(after)) = (before, after) else {
-            return;
-        };
-        if before < after {
+        if after.is_some_and(|after| before < after) {
             let wall = wall.as_nanos().min(u64::MAX as u128) as u64;
             self.rd
                 .shared

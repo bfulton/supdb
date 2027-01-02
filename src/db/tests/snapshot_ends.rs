@@ -406,20 +406,24 @@ fn a_cursor_beside(name: &str, opts: Options) {
     assert_eq!(in_read, Some((u64::MAX, u64::MAX)), "inside a scan");
 
     // Dropped inside a scan begun beside it, which goes on over what it
-    // began under; and moved beside, to a snapshot and to none.
+    // began under and keeps the end for itself until it ends; and moved
+    // beside, to a snapshot and to none.
     let mut c = Some(r.cursor(b"", usize::MAX));
+    let end = ends_of(&r);
+    assert!(end.0 < u64::MAX, "{name}: premise: a cursor's end");
     let (mut n, mut bad) = (0, 0);
     let mut f = |_: &[u8], v: &[u8]| {
         if n == 0 {
             fill(&mut db, 2);
             drop(c.take());
-            assert_eq!(slot(&r), u64::MAX, "the last gone inside the scan");
         }
+        assert_eq!(ends_of(&r), end, "{name}: the scan's, at {n}");
         n += 1;
         bad += usize::from(v[0] != 1);
     };
     r.scan(b"", usize::MAX, &mut f).unwrap();
     assert_eq!(bad, 0, "of {n}");
+    assert_eq!(ends_of(&r), ENDLESS, "{name}: none past the scan");
     for to in [Isolation::Snapshot, Isolation::Dirty] {
         let c = r.cursor(b"", usize::MAX);
         let end = r.upto.get();
@@ -497,6 +501,7 @@ fn a_long_scan_alone(name: &str, opts: Options) {
     let all: Scan = &|r, f| r.scan(b"", usize::MAX, |_: &[u8], _: &[u8]| f());
     let few: Scan = &|r, f| r.scan(b"", 20, |_: &[u8], _: &[u8]| f());
     let past = [0xff; 5];
+    let range: Scan = &|r, f| r.scan_range(b"", &past, usize::MAX, |_: &[u8], _: &[u8]| f());
     let to = 20u32.to_be_bytes();
     let at_once: [(&str, Scan); 3] = [
         ("no limit", all),
@@ -514,9 +519,7 @@ fn a_long_scan_alone(name: &str, opts: Options) {
         assert_eq!(first, last, "{name}, {what}: one end");
     }
     let later: [(&str, Scan); 2] = [
-        ("a range", &|r, f| {
-            r.scan_range(b"", &past, usize::MAX, |_: &[u8], _: &[u8]| f())
-        }),
+        ("a range", range),
         ("a prefix", &|r, f| {
             r.scan_prefix(b"", usize::MAX, |_: &[u8], _: &[u8]| f())
         }),
@@ -541,10 +544,10 @@ fn a_long_scan_alone(name: &str, opts: Options) {
     // scan's either.
     let mut inside = None;
     r.read_all(&7u32.to_be_bytes(), |_: &[u8]| {
-        inside = Some(ends_over(&r, "inside a read", all));
+        inside = Some([all, range].map(|scan| ends_over(&r, "inside a read", scan)));
     })
     .unwrap();
-    assert_eq!(inside, Some([ENDLESS; 2]), "{name}: inside a read");
+    assert_eq!(inside, Some([[ENDLESS; 2]; 2]), "{name}: inside a read");
     let c = r.cursor(b"", usize::MAX);
     let end = ends_of(&r);
     assert!(end.0 < IN_PLACE, "premise: a cursor's");
@@ -1668,10 +1671,9 @@ fn by_the_end(w: [usize; 5]) -> [usize; 4] {
 /// it does beside a cursor at rest over the same state, whatever the scan
 /// does meanwhile, its callback's own cursors included, kept or not, and the
 /// end of one that stood as the scan began; beside one of a range it goes from
-/// where the range is
-/// long. Of the forms it keeps what `the_forms_a_long_scan_holds_are_bounded`
-/// says. The scan answers its own state to its end. One of a few keys keeps it
-/// all until it ends.
+/// where the range is long. Of the forms it keeps what
+/// `the_forms_a_long_scan_holds_are_bounded` says. The scan answers its own
+/// state to its end. One of a few keys keeps it all until it ends.
 #[test]
 fn a_long_scan_keeps_no_more_than_a_cursor_over_its_walk() {
     for (name, opts) in batch_stores() {
